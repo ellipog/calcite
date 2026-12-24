@@ -1311,6 +1311,8 @@ struct Prepare {
     // place is found; and where that plugin has them respawn instead (CAL-2835).
     held: bool = false
     sent: (usize, (f64, f64, f64), (f32, f32))? = none
+    // Whether a plugin has them respawn.
+    asked: bool = false
 }
 
 impl Prepare {
@@ -11223,6 +11225,16 @@ enum Queued {
     ForPlugin(Conn, PlayerTask)
 }
 
+// A player who respawned in the middle of the call of the plugin `owner`, with what `player_respawn` says of it,
+// and the handles of the worlds they were in and are in (CAL-2835).
+struct Comeback {
+    who: u64
+    owner: String
+    fields: JavaHashMap<String, Tag>
+    from: u64
+    to: u64
+}
+
 enum PlayerTask {
     /// To respawn, where they're dead or see the credits.
     Respawn
@@ -12274,6 +12286,8 @@ pub struct Network {
     late_levels: List<(u64, i32)> = []
     // Whether a player's respawning in the middle of the call of the plugin that asks for it (CAL-2835).
     called_back: bool = false
+    // The players who respawned so, for the other plugins to hear of once the call's over.
+    late_comebacks: List<Comeback> = []
     // The world that's closing without what changed in it being saved.
     leaving_unsaved: usize? = none
     kept_away: Everyone = Everyone()
@@ -41275,6 +41289,7 @@ impl Network {
     // and before that of the players who had to leave one. One that's gone again before they heard that
     // it opened isn't told of at all, as its handle would be stale.
     fn tell_worlds(mut self) {
+        self.tell_comebacks()
         if not self.late_moves.is_empty() {
             let moves = self.late_moves.copy()
             self.late_moves.clear()
@@ -52440,7 +52455,7 @@ impl Network {
                     self.queue_chat(con, message, false)
                 }
             },
-            "respawn" => answer = self.plugin_respawn(mut con, m),
+            "respawn" => answer = self.plugin_respawn(mut con, m, plugin),
             "commands" => self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Commands)),
             // What they have on mended by experience, as an orb does it, and how much is left.
             "mend" => {
@@ -52681,10 +52696,10 @@ impl Network {
     // Has a dead player respawn, or one who's seen the credits go on, as their client's button does, after
     // the call. A plugin can have it in the middle of its call too, in two steps, so the call goes on with
     // them alive: the first, `ask`, finds where they go and answers that, for the plugin's own listeners,
-    // which can't be asked from here; the second, `go`, has them there, or where that plugin sends them, once
-    // the others are asked. Where the first has to wait, or in an event, it's after the call all the same,
-    // and they're all asked then (CAL-2835).
-    fn plugin_respawn(mut self, con: mut Connection, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+    // which can't be asked from here; the second, `go`, has them there, or where that plugin sends them. The
+    // others are asked before that where they can be, and else once the call's over, `tell_comebacks`. Where the
+    // first has to wait, or in an event, it's after the call all the same, and they're all asked then (CAL-2835).
+    fn plugin_respawn(mut self, con: mut Connection, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
         let asks = int_or(m, "ask", 0) != 0
         let goes = int_or(m, "go", 0) != 0
         if not self.loading_for_plugin or not (asks or goes) or con.closing or con.gone {
@@ -52706,15 +52721,23 @@ impl Network {
                         if to != none and place != none { con.prepare.sent = some((to!, place!, turned)) }
                     }
                 }
+                let from = self.plugin_world_handle(con.player.dim)
+                let said = self.comeback_fields(con)
                 self.called_back = true
                 self.respawned(mut con)
                 self.called_back = false
-                if not con.player.respawning { out.insert(String("back"), Tag.Byte(1)) }
+                if not con.player.respawning {
+                    out.insert(String("back"), Tag.Byte(1))
+                    // Only a live call can be stepped out of to ask the others.
+                    if self.driver.value != none {
+                        self.late_comebacks.push(Comeback { who: plugin_player(con), owner: plugin.copy(), fields: said, from: from, to: self.plugin_world_handle(con.player.dim) })
+                    }
+                }
             }
         } else if con.player.won_game or (con.player.entity_data.float(HEALTH) <= 0.0f32 and not con.player.respawning) {
             let ends = con.player.won_game
             con.player.won_game = false
-            self.start_respawn_with(mut con, ends, true)
+            self.start_respawn_with(mut con, ends, true, true)
             if con.player.respawning and con.prepare.held and con.prepare.found {
                 out = self.comeback_fields(con)
             } else {
@@ -54521,6 +54544,13 @@ impl Network {
             let pose = if c.player.sleeping != none { STANDING } else { c.player.entity_data.number(POSE_ID) }
             box_in(c.player, pose, to.x, to.y, to.z)
         } else { return }
+        if not self.area_there(d, bounds) { return }
+        // The main-thread pass can process a disconnect, so resolve the slot again.
+        self.plugin_teleport(raw, to, charge, plugin, by)
+    }
+
+    // Has the chunks of what's in `bounds` in the level `d` loaded now, and says whether they are.
+    fn area_there(mut self, d: usize, bounds: Aabb) -> bool {
         let (x0, z0) = (mth_floor(bounds.min_x), mth_floor(bounds.min_z))
         let (x1, z1) = (mth_floor(bounds.max_x), mth_floor(bounds.max_z))
         // A cached FULL peek has no ticket. Pin the whole footprint before a
@@ -54533,9 +54563,7 @@ impl Network {
                 _ = self.levels[d].dm.add_ticket(pos.pack(), Ticket.new(TicketType.Unknown, FULL_STATUS_LEVEL))
             }
         }
-        if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
-        // The main-thread pass can process a disconnect, so resolve the slot again.
-        self.plugin_teleport(raw, to, charge, plugin, by)
+        return self.read_area_now(d, x0, z0, x1, z1) and self.area_full(d, x0, z0, x1, z1)
     }
 
     // Moved by a distance, `by`, all of `Relative`'s bits are set, as `/tp ~1 ~ ~` has them, so the
@@ -67605,6 +67633,57 @@ impl Network {
         if not lent { return }
         self.tell_changed_world(con.conn.slot(), who, left, came, client)
         self.take_lent(mut con, lent)
+    }
+
+    // Has the plugins but the one whose call it was hear of the players who respawned in the middle of it. One
+    // that would have had them respawn somewhere else has them there now (CAL-2835).
+    fn tell_comebacks(mut self) {
+        if self.late_comebacks.is_empty() { return }
+        let all = self.late_comebacks.copy()
+        self.late_comebacks.clear()
+        for back in all {
+            var elsewhere: (usize, (f64, f64, f64), (f32, f32))? = none
+            if self.others_listen(EVENT_PLAYER_RESPAWN, back.owner) {
+                if let slot = self.plugin_teleport_slot(back.who) {
+                    var fields = back.fields.copy()
+                    fields.insert(String("player"), Tag.Long(i64.wrap(back.who)))
+                    self.unheard_by(EVENT_PLAYER_RESPAWN, back.owner)
+                    let outcome = self.slot_event(slot, EVENT_PLAYER_RESPAWN, fields)
+                    self.heard_by_all()
+                    if ["world", "at", "yaw", "pitch"].any(|f| outcome.changed(f)) { elsewhere = self.sent_to(outcome, (0.0f32, 0.0f32)) }
+                }
+            }
+            if back.from != back.to and self.others_listen(EVENT_PLAYER_CHANGE_WORLD, back.owner) {
+                if let slot = self.plugin_teleport_slot(back.who) {
+                    self.unheard_by(EVENT_PLAYER_CHANGE_WORLD, back.owner)
+                    self.tell_changed_world(slot, back.who, back.from, back.to, 0)
+                    self.heard_by_all()
+                }
+            }
+            if let (d, (x, y, z), (yaw, pitch)) = elsewhere { self.moved_as_back(back.who, d, (x, y, z), yaw, pitch) }
+            if self.others_listen(EVENT_PLAYER_RESPAWNED, back.owner) {
+                if let slot = self.plugin_teleport_slot(back.who) {
+                    var fields = JavaHashMap<String, Tag>()
+                    fields.insert(String("player"), Tag.Long(i64.wrap(back.who)))
+                    self.unheard_by(EVENT_PLAYER_RESPAWNED, back.owner)
+                    _ = self.slot_event(slot, EVENT_PLAYER_RESPAWNED, fields)
+                    self.heard_by_all()
+                }
+            }
+        }
+    }
+
+    // Moves the player who just respawned to where they'd have respawned, which isn't told as a teleport.
+    fn moved_as_back(mut self, who: u64, d: usize, at: (f64, f64, f64), yaw: f32, pitch: f32) {
+        let slot = self.plugin_teleport_slot(who) else return
+        let (x, y, z) = at
+        let bounds = box_in(self.connections[slot]!.value!.player, STANDING, x, y, z)
+        _ = self.area_there(d, bounds)
+        // Getting the chunks there can process a disconnect.
+        let still = self.plugin_teleport_slot(who) else return
+        let turn = if finite(yaw) { yaw } else { 0.0f32 }
+        let tilt = if finite(pitch) { pitch.max(-90.0f32).min(90.0f32) } else { 0.0f32 }
+        if let err(_) = self.perform_teleport(still, d, x, y, z, 0, turn, tilt, none, false, true, quiet: true) { return }
     }
 
     fn tell_changed_world(mut self, slot: usize, who: u64, from: u64, to: u64, client: u64) {
@@ -142370,9 +142449,9 @@ impl Network {
                 PlayerTask.Respawn => {
                     if con.player.won_game {
                         con.player.won_game = false
-                        self.start_respawn_with(mut con, true)
+                        self.start_respawn_with(mut con, true, asked: true)
                     } else if con.player.entity_data.float(HEALTH) <= 0.0f32 and not con.player.respawning {
-                        self.start_respawn(mut con)
+                        self.start_respawn_with(mut con, false, asked: true)
                     }
                 },
                 PlayerTask.Commands => self.send_commands(mut con),
@@ -162777,7 +162856,7 @@ impl Network {
     // anchored; then, not gliding, their motion up and down none and on the ground. Not where
     // `settle` isn't, as `teleportTo` alone, for `spreadplayers`, leaves them. One who's
     // been removed isn't moved.
-    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, Fare)? = none, plugin: String = "") -> bool ! Failure {
+    fn perform_teleport(mut self, slot: usize, d: usize, x: f64, y: f64, z: f64, relatives: i32, y_rot: f32, x_rot: f32, look: Toward?, from_eyes: bool, settle: bool, client: u64 = 0, cause: u32 = TELEPORT_CAUSE_COMMAND, charge: (usize, u64, Fare)? = none, plugin: String = "", quiet: bool = false) -> bool ! Failure {
         let (bx, by, bz) = (mth_floor(x), mth_floor(y), mth_floor(z))
         if by < -20000000 or by >= 20000000 or bx < -30000000 or bz < -30000000 or bx >= 30000000 or bz >= 30000000 {
             fail Failure.alone(Component.translatable("commands.teleport.invalidPosition", []))
@@ -162796,7 +162875,7 @@ impl Network {
         }
         // Turned toward something, `look`, they are only once they're there, so plugins hear of the turn before that.
         let looks = turned_to(con, wrap_degrees(if relatives & 8 != 0 { y_rot - con.player.y_rot } else { y_rot }), wrap_degrees(if relatives & 16 != 0 { x_rot - con.player.x_rot } else { x_rot }), relatives)
-        let ((dest, tx, ty, tz), turn) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
+        let ((dest, tx, ty, tz), turn) = if not quiet and self.plugins_listen(EVENT_PLAYER_TELEPORT) {
             let to = self.teleport_event(mut con, d, x, y, z, looks, cause, client)
             if to == none {
                 self.put_conn(slot, con)
@@ -180385,7 +180464,7 @@ impl Network {
     // `start_respawn`, keeping all the player has where `keep_all`, the block their spawn's set by
     // as it is, as the respawn after the credits does (D586). Where it `waits`, they aren't there once
     // the place is found, but as `plugin_respawn` says (CAL-2835).
-    fn start_respawn_with(mut self, con: mut Connection, keep_all: bool, waits: bool = false) {
+    fn start_respawn_with(mut self, con: mut Connection, keep_all: bool, waits: bool = false, asked: bool = false) {
         // The new `ServerPlayer` it makes is no cloud's victim, as those are kept by the entity,
         // though it has their ID (CAL-1208). No cloud doses them till then, dead or gone. Nor is
         // it the player a rocket's stuck to, which keeps the old one (CAL-1383).
@@ -180403,6 +180482,7 @@ impl Network {
         }
         con.prepare = Prepare()
         con.prepare.held = waits
+        con.prepare.asked = asked
         con.prepare.keep_all = keep_all
         con.prepare.keep_block = keep_all
         con.prepare.y_rot = self.effective_respawn.yaw
@@ -181421,6 +181501,7 @@ impl Network {
         fields.insert(String("kind"), Tag.Str(String(kind)))
         fields.insert(String("missing"), Tag.Byte(if con.prepare.missing { 1 } else { 0 }))
         fields.insert(String("ends"), Tag.Byte(if con.prepare.keep_all { 1 } else { 0 }))
+        fields.insert(String("asked"), Tag.Byte(if con.prepare.asked { 1 } else { 0 }))
         return fields
     }
 
@@ -181434,15 +181515,19 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         let outcome = self.slot_event_apart(con.conn.slot(), EVENT_PLAYER_RESPAWN, fields, sent: true)
         self.take_lent(mut con, lent)
-        let edited = outcome.fields else return vanilla
-        let Tag.Long(raw) = edited["world"] else return vanilla
-        let world = AbiHandle { raw: u64.wrap(raw) }
-        let to = self.plugin_world_slot(world.raw) else return vanilla
-        let place = respawn_spot(edited["at"]) else return vanilla
-        var turned = (yaw, pitch)
+        return self.sent_to(outcome, (yaw, pitch)) ?? vanilla
+    }
+
+    // Where plugins have a player respawn, as they left `player_respawn`; none where there's no such place.
+    fn sent_to(self, outcome: EventOutcome, turn: (f32, f32)) -> (usize, (f64, f64, f64), (f32, f32))? {
+        let edited = outcome.fields else return none
+        let Tag.Long(raw) = edited["world"] else return none
+        let to = self.plugin_world_slot(u64.wrap(raw)) else return none
+        let place = respawn_spot(edited["at"]) else return none
+        var turned = turn
         if let Tag.Float(to_yaw) = edited.find("yaw") { turned.0 = to_yaw }
         if let Tag.Float(to_pitch) = edited.find("pitch") { turned.1 = to_pitch }
-        return (to, place, turned)
+        return some((to, place, turned))
     }
 
     // The player of `con` as they respawn, their `ServerPlayer` removed (CAL-1356): what every

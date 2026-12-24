@@ -172,6 +172,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.25 起。 |
 | `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.25 起。 |
 | `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.25 起。 |
+| `asked` | `bool` | 否 | 是否由插件让玩家重生，而不是客户端。自 1.25 起。 |
 
 ## player_chat
 
