@@ -13,6 +13,8 @@ import jrt.log_records.{log_as}
 import jrt.logging.{logger_name}
 import java.reach.{Reach, reach_of}
 import jrt.tls_setup as setup
+import jrt.object.{text_of}
+import jrt.throwable.{init_cause}
 import jrt.tls_trust.{ask, roots_of, takes_any, untrusted}
 import jrt.vm.{PLUGIN_LOGGER, Vm}
 import jrt.waits.{CREATE_FRAME}
@@ -26,7 +28,7 @@ import jrt.waits.{CREATE_FRAME}
 // very connection, from the handshake on, which Java too begins only where a plugin asks for it or for what's read or
 // written. A plugin can say until then that the server's name counts. Nothing goes on in the clear if it fails.
 //
-// Whose certificate is checked is the server's own decision (D2595, `jrt.tls_trust`): always, but for a plugin that takes
+// Whose certificate is checked is the server's own decision (D2995, `jrt.tls_trust`): always, but for a plugin that takes
 // any, connected to this machine or in a private network. There the log says so, once for each address.
 
 // How far a handshake is. It begins as 0.
@@ -165,9 +167,13 @@ pub fn shake(vm: mut Vm, this: Ref) ! Thrown {
     if vm.peek_r(this, TLS_OVER) != NULL {
         let own_check = try does_without(vm, this)
         if let err(e) = go_under(mut vm, this, own_check) {
-            if not e.passes() {
-                vm.put_i(this, TLS_STAGE, BROKEN)
-                try close(mut vm, this)
+            if e.passes() {
+                fail e
+            }
+            vm.put_i(this, TLS_STAGE, BROKEN)
+            try close(mut vm, this)
+            if own_check {
+                fail try no_way(mut vm, this, e)
             }
             fail e
         }
@@ -190,15 +196,34 @@ fn does_without(vm: Vm, this: Ref) -> bool ! Thrown {
     return try takes_any(vm, vm.peek_r(this, TLS_MANAGERS))
 }
 
+// Where a plugin does without a check, whatever goes wrong with the handshake is an `IllegalStateException` (D2995). Java would
+// have gone on in most of these cases, and there are drivers that take an `SSLException` or a connection that broke off for a
+// server without TLS, and send the password in the clear on their next try.
+fn no_way(vm: mut Vm, this: Ref, e: Thrown) -> Thrown ! Thrown {
+    let why = try vm.landed(e)
+    if vm.is_a(why, ILLEGAL_STATE_EXCEPTION) {
+        return Thrown.Ex(why)
+    }
+    let to = try place(vm, this)
+    let text = try text_of(mut vm, why)
+    let made = vm.new_throwable(ILLEGAL_STATE_EXCEPTION, "No secure connection to {to}: {text}")
+    return Thrown.Ex(try init_cause(mut vm, made, why))
+}
+
+// What to throw where the server's own check failed, or there was nothing to check.
+fn refused(vm: mut Vm, this: Ref, to: String) -> Thrown ! Thrown {
+    if vm.peek_r(this, TLS_OVER) != NULL and try does_without(vm, this) {
+        return vm.raise(ILLEGAL_STATE_EXCEPTION, "No secure connection to {to}: its certificate isn't signed by anybody who's trusted, is for another name or is out of date, or it doesn't speak TLS. The plugin takes any certificate, which Calcite only lets it on the same machine and in a private network")
+    }
+    let managers = vm.peek_r(this, TLS_MANAGERS)
+    return try untrusted(mut vm, managers, to)
+}
+
 fn agree(vm: mut Vm, this: Ref) ! Thrown {
     let managers = vm.peek_r(this, TLS_MANAGERS)
     if vm.peek_r(this, TLS_FAILED) != NULL {
         let to = try place(vm, this)
-        if vm.peek_r(this, TLS_OVER) != NULL and try does_without(vm, this) {
-            // Java would have gone on, so a driver may go on in the clear where it's told of an `SSLException`.
-            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No secure connection to {to}: its certificate isn't signed by anybody who's trusted, is for another name or is out of date. The plugin would take it, which Calcite only lets it on the same machine and in a private network")
-        }
-        fail try untrusted(mut vm, managers, to)
+        fail try refused(mut vm, this, to)
     }
     let unchecked = vm.peek_r(this, TLS_UNCHECKED)
     if unchecked != NULL {
@@ -229,7 +254,7 @@ fn agree(vm: mut Vm, this: Ref) ! Thrown {
     if chain.is_empty() {
         // Nobody's certificate, so nothing a plugin could be asked about.
         let to = try place(vm, this)
-        fail try untrusted(mut vm, managers, to)
+        fail try refused(mut vm, this, to)
     }
     try ask(mut vm, managers, certificates, if version == 0x0303 { "ECDHE_RSA" } else { "UNKNOWN" }, this, unchecked == NULL)
     vm.put_r(this, TLS_SESSION_OF, session)
