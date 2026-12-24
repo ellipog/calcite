@@ -169,7 +169,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
 | `sockets` | 14 | nej | Öppna TCP-, UDP- och WebSocket-anslutningar. |
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
-| `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
+| `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör, eller släppa in en spelare med ett annat namn eller UUID. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
 | `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
@@ -202,7 +202,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register` |
 | `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_open`, `world_close`, `terrain_next`, `terrain_make` |
 | `console` | `command_run_console`, `server_set_setting` |
 | `net_http` | `async_http` |
 | `sockets` | `async_socket` |
@@ -218,7 +218,7 @@ En `plugin.wasm` som importerar någon av de här `calcite_v1`-funktionerna mås
 | `mining_observer` | `player_mining_views`, `mining_visibility_settings`, `mining_visibility_stats` |
 | `visibility_control` | `player_visibility_profile`, `player_set_visibility_profile` |
 | `hold_tick` | `async_wait` |
-| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result` |
+| `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified` |
 
 ## Exporter {#exports}
 

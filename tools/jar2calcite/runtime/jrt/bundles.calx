@@ -3,19 +3,23 @@ module jrt.bundles
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.chars.{from_units, give}
 import jrt.charsets.{units_of as text_units}
-import jrt.classes.{BUNDLE_CONTROL, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, MISSING_RESOURCE_EXCEPTION, PROPERTY_RESOURCE_BUNDLE, RESOURCE_BUNDLE, STRING}
+import jrt.classes.{BUNDLE_CONTROL, HASH_MAP, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIST_RESOURCE_BUNDLE, MISSING_RESOURCE_EXCEPTION, PROPERTY_RESOURCE_BUNDLE, RESOURCE_BUNDLE, STRING}
 import jrt.data.{Data, Items}
 import jrt.iterators.{enumeration}
 import jrt.lists.{unmodifiable_list}
 import jrt.locales.{bundle_locales, default_locale, locale_equals, locale_suffix, locale_text}
+import jrt.members.{construct_now, method_info, own_constructors}
+import jrt.mirrors.{ABSTRACT, PUBLIC, class_flags, member_type}
 import jrt.object.{new_table, table_entries, table_get, table_put}
 import jrt.properties.{read_properties}
+import jrt.sources.{callers, class_seen, number_of_loader}
 import jrt.streams_io.{drain, read_text}
 import jrt.throwable.{init_cause, init_message}
-import jrt.vm.{Vm, absent}
+import jrt.vm.{Vm}
 
-// `ResourceBundle` and the properties files it reads from the plugin's jar. refs: the bundle it falls
-// back on, its name and its locale. A `PropertyResourceBundle` also has a HashMap of what it says.
+// `ResourceBundle`, which is a class of the plugin's or a properties file in its jar. refs: the bundle it
+// falls back on, its name and its locale. A `PropertyResourceBundle` and a `ListResourceBundle` also have a
+// HashMap of what they say, the second once something's asked of it.
 
 const PARENT: usize = 0
 const NAME: usize = 1
@@ -23,6 +27,7 @@ const LOCALE_AT: usize = 2
 const LOOKUP: usize = 3
 
 //@ java/util/ResourceBundle.<init>()V
+//@ java/util/ListResourceBundle.<init>()V
 //@ java/util/ResourceBundle$Control.<init>()V
 pub fn init(_this: Ref) {
 }
@@ -83,6 +88,33 @@ pub fn init_reader(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
 pub fn property_object(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     try vm.not_null(key)
     let map = try vm.get_r(this, LOOKUP)
+    return try table_get(mut vm, map, key)
+}
+
+// What a list's `getContents` has, which is only asked for once.
+fn contents(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, LOOKUP)
+    if had != NULL {
+        return had
+    }
+    let pairs = try (vm.hooks.bundle_contents)(mut vm, this)
+    let map = new_table(mut vm, HASH_MAP, false)
+    for i in 0..try vm.array_length(pairs) {
+        let pair = try vm.load_r(pairs, i)
+        let key = try vm.cast(try vm.load_r(pair, 0), STRING)
+        let value = try vm.load_r(pair, 1)
+        try vm.not_null(key)
+        try vm.not_null(value)
+        _ = try table_put(mut vm, map, key, value)
+    }
+    vm.put_r(this, LOOKUP, map)
+    return map
+}
+
+//@ java/util/ListResourceBundle.handleGetObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn list_object(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let map = try contents(mut vm, this)
+    try vm.not_null(key)
     return try table_get(mut vm, map, key)
 }
 
@@ -166,6 +198,10 @@ fn own_keys(vm: mut Vm, of: Ref) -> List<Ref> ! Thrown {
     if vm.is_a(of, PROPERTY_RESOURCE_BUNDLE) {
         return (try table_entries(vm, vm.peek_r(of, LOOKUP))).map(|e| e.0)
     }
+    if vm.is_a(of, LIST_RESOURCE_BUNDLE) {
+        let map = try contents(mut vm, of)
+        return (try table_entries(vm, map)).map(|e| e.0)
+    }
     let e = try (vm.hooks.bundle_keys)(mut vm, of)
     var out: List<Ref> = []
     while (try (vm.hooks.has_more)(mut vm, e)) != 0 {
@@ -217,38 +253,45 @@ fn file_name(name: String, kind: String) -> String {
     return "{name.replace(".", "/")}.{kind}"
 }
 
-// The bundle a properties file has that a loader finds, or null. Without one it's in the plugin's jar.
-fn from_file(vm: mut Vm, loader: Ref, name: String) -> Ref ! Thrown {
-    let path = file_name(name, "properties")
-    var bytes: List<u8> = []
-    var is_there = false
-    if loader != NULL {
-        let wanted = vm.new_text(path.copy())
-        let stream = try (vm.hooks.resource_stream)(mut vm, loader, wanted)
-        if stream != NULL {
-            bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
-            is_there = true
-        }
-    } else if let found = vm.resources.find(path) {
-        bytes = found.copy()
-        is_there = true
-    }
-    if not is_there {
-        // Java looks for a class by this name first. The converter would have to make one.
-        let class = name.replace(".", "/")
-        if vm.classes.any(|c| c.name == class) {
-            return try absent<Ref>(mut vm, "java/util/ResourceBundle.getBundle of a class")
-        }
+// The bundle a class makes, or null. One that isn't a bundle, or that nobody else can make, isn't it, and
+// then it's the file of that name.
+fn from_class(vm: mut Vm, from: i32, name: String) -> Ref ! Thrown {
+    let class = class_seen(mut vm, from, name.replace(".", "/")) else return NULL
+    let flags = class_flags(mut vm, class)
+    if not vm.extends(class, RESOURCE_BUNDLE) or flags & PUBLIC == 0 or flags & ABSTRACT != 0 {
         return NULL
     }
+    for c in try own_constructors(mut vm, class) {
+        if (try member_type(vm, c)) == "()V" {
+            let info = try method_info(mut vm, c)
+            return if info.flags & PUBLIC != 0 { try construct_now(mut vm, c, info, NULL) } else { NULL }
+        }
+    }
+    return NULL
+}
+
+fn text_of_file(vm: Vm, name: String) -> List<u16>? {
+    let found = vm.resources.find(file_name(name, "properties")) else return none
+    return some(file_units(found))
+}
+
+// The bundle a properties file has that a loader finds, or null. Without a loader it's in the plugin's jar.
+fn from_file(vm: mut Vm, loader: Ref, name: String) -> Ref ! Thrown {
+    var text = text_of_file(vm, name)
+    if loader != NULL {
+        let wanted = vm.new_text(file_name(name, "properties"))
+        let stream = try (vm.hooks.resource_stream)(mut vm, loader, wanted)
+        text = if stream == NULL { none } else { some(file_units((try drain(mut vm, stream)).map(|b| u8.wrap(b)))) }
+    }
+    let units = text else return NULL
     let made = vm.new_object(PROPERTY_RESOURCE_BUNDLE)
-    try fill(mut vm, made, file_units(bytes))
+    try fill(mut vm, made, units)
     return made
 }
 
 // Goes through what can be there for a locale, the closest first, and gives the closest, with each
 // falling back on the next. `cause` gets what a plugin's own control threw.
-fn chain(vm: mut Vm, base: Ref, locale: Ref, loader: Ref, control: Ref, cause: mut List<Ref>) -> Ref ! Thrown {
+fn chain(vm: mut Vm, base: Ref, locale: Ref, from: i32, loader: Ref, control: Ref, cause: mut List<Ref>) -> Ref ! Thrown {
     let name = try vm.text(base)
     var all: List<Ref> = []
     var formats: List<Ref> = [NULL]
@@ -266,8 +309,11 @@ fn chain(vm: mut Vm, base: Ref, locale: Ref, loader: Ref, control: Ref, cause: m
         var bundle = NULL
         for format in formats {
             if control == NULL {
-                let file = try bundle_name(vm, name, at)
-                bundle = try from_file(mut vm, loader, file)
+                let called = try bundle_name(vm, name, at)
+                bundle = try from_class(mut vm, from, called)
+                if bundle == NULL {
+                    bundle = try from_file(mut vm, loader, called)
+                }
             } else {
                 match (vm.hooks.new_bundle)(mut vm, control, base, at, format, loader, 0) {
                     ok(made) => bundle = made,
@@ -315,7 +361,8 @@ fn find_bundle(vm: mut Vm, base: Ref, given: Ref, given_loader: Ref, control: Re
     let locale = if given == NULL { try default_locale(mut vm) } else { given }
     let name = try vm.text(base)
     let wanted = try locale_text(vm, locale)
-    let key = "{name}\n{wanted}\n{loader.id}"
+    let from = if loader == NULL { callers(vm) } else { number_of_loader(vm, loader) }
+    let key = "{name}\n{wanted}\n{from}"
     // Java keeps every bundle it has found, and only looks once.
     let holder = vm.single(RESOURCE_BUNDLE)
     var known: List<Ref> = []
@@ -334,7 +381,7 @@ fn find_bundle(vm: mut Vm, base: Ref, given: Ref, given_loader: Ref, control: Re
     var found = NULL
     var target = locale
     while target != NULL {
-        found = try chain(mut vm, base, target, loader, control, mut cause)
+        found = try chain(mut vm, base, target, from, loader, control, mut cause)
         if found != NULL {
             let whose = vm.peek_r(found, LOCALE_AT)
             if not (try locale_text(vm, whose)).is_empty() or (try locale_equals(vm, whose, locale)) {
@@ -502,16 +549,21 @@ pub fn get_fallback(vm: mut Vm, this: Ref, base: Ref, locale: Ref) -> Ref ! Thro
 
 //@ java/util/ResourceBundle$Control.newBundle(Ljava/lang/String;Ljava/util/Locale;Ljava/lang/String;Ljava/lang/ClassLoader;Z)Ljava/util/ResourceBundle;
 pub fn new_bundle(vm: mut Vm, this: Ref, base: Ref, locale: Ref, format: Ref, loader: Ref, _reload: bool) -> Ref ! Thrown {
-    let name = try to_bundle_name(mut vm, this, base, locale)
+    let name = try vm.text(try to_bundle_name(mut vm, this, base, locale))
     let kind = try vm.text(format)
     if kind == "java.properties" {
-        let file = try vm.text(name)
-        return try from_file(mut vm, loader, file)
+        return try from_file(mut vm, loader, name)
     }
     if kind != "java.class" {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "unknown format: {kind}")
     }
-    return NULL
+    let from = if loader == NULL { callers(vm) } else { number_of_loader(vm, loader) }
+    if let class = class_seen(mut vm, from, name.replace(".", "/")) {
+        if not vm.extends(class, RESOURCE_BUNDLE) {
+            fail Thrown.BadCast(class, RESOURCE_BUNDLE)
+        }
+    }
+    return try from_class(mut vm, from, name)
 }
 
 //@ java/util/ResourceBundle$Control.toBundleName(Ljava/lang/String;Ljava/util/Locale;)Ljava/lang/String;

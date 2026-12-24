@@ -1,0 +1,155 @@
+module tools.jar2calcite.gen_place_names
+
+import std.env.{args}
+import std.fs.{read_text, write}
+import std.json.{Json, parse}
+import tools.repo.{under}
+
+// Writes `runtime/jrt/place_names.calx`, what `java.util.Locale` calls countries, languages and scripts, from Unicode's
+// CLDR, where Java has them from too: `calx tools/jar2calcite/gen_place_names.calx FOLDER`. Java 25 has CLDR 47.
+//
+// The folder holds files of https://github.com/unicode-org/cldr-json at the tag 47.0.0. For each language there are
+// `territories.json`, `languages.json`, `scripts.json` and `localeDisplayNames.json` of
+// `cldr-json/cldr-localenames-full/main/LANGUAGE`, with the language and a dot before the name, `codes.json` is
+// `cldr-json/cldr-core/supplemental/codeMappings.json`, and `aliases.json` the one beside it.
+
+const OUT: str = "tools/jar2calcite/runtime/jrt/place_names.calx"
+/// The languages `jrt.words` has words for, and a few more that servers are run in.
+const LANGUAGES: [str; 23] = ["en", "de", "fr", "es", "it", "nl", "pt", "pl", "ru", "uk", "sv", "nb", "da", "fi", "cs", "sk", "hu", "ro", "tr", "ja", "ko", "zh", "zh-Hant"]
+/// The scripts that locales in use have.
+const SCRIPTS: [str; 24] = ["Arab", "Armn", "Beng", "Cyrl", "Deva", "Ethi", "Geor", "Grek", "Gujr", "Guru", "Hans", "Hant", "Hebr", "Jpan", "Khmr", "Knda", "Kore", "Laoo", "Latn", "Mlym", "Mymr", "Taml", "Telu", "Thai"]
+
+fn object(j: Json, key: String) -> Json ! Error {
+    let Object(fields) = j else fail "no object around {key}"
+    if let inner = fields.find(key) {
+        return inner.copy()
+    }
+    fail "there's no {key}"
+}
+
+fn read(folder: String, name: String) -> Json ! Error {
+    let text = (try read_text("{folder}/{name}").context(name)) else fail "{folder}/{name} isn't there"
+    return try parse(text).context(name)
+}
+
+// The names under `key` whose codes `takes` says yes to, as `CODE Name|CODE Name`.
+fn names<F: Fn(String) -> bool>(folder: String, language: String, key: str, takes: F) -> String ! Error {
+    let whole = try read(folder, "{language}.{key}.json")
+    let shown = try object(try object(try object(whole, "main"), language), "localeDisplayNames")
+    let Object(all) = try object(shown, key) else fail "{language}'s {key} aren't an object"
+    var out: List<String> = []
+    for (code, name) in all {
+        if let Str(text) = name {
+            if not code.contains("-") and takes(code) {
+                out.push("{code} {text}")
+            }
+        }
+    }
+    out.sort()
+    return out.join("|")
+}
+
+fn pattern(folder: String, language: String, key: str) -> String ! Error {
+    let whole = try read(folder, "{language}.localeDisplayNames.json")
+    let shown = try object(try object(try object(whole, "main"), language), "localeDisplayNames")
+    let Str(text) = try object(try object(shown, "localeDisplayPattern"), key) else fail "{language} has no {key}"
+    return text.trim_prefix("\{0\}").trim_suffix("\{1\}").copy()
+}
+
+// The three letters of each country in ISO 3166: those with a number of their own there that are still in use.
+fn country_letters(folder: String) -> String ! Error {
+    let codes = try object(try object(try read(folder, "codes.json"), "supplemental"), "codeMappings")
+    let gone = try object(try object(try object(try object(try read(folder, "aliases.json"), "supplemental"), "metadata"), "alias"), "territoryAlias")
+    let Object(old) = gone else fail "the old countries aren't an object"
+    let Object(all) = codes else fail "the codes aren't an object"
+    var out: List<String> = []
+    for (code, one) in all {
+        let Object(fields) = one else continue
+        if code.len() != 2 or old.contains(code) {
+            continue
+        }
+        if let Str(three) = fields.find("_alpha3") {
+            if let Str(number) = fields.find("_numeric") {
+                if (i32.parse(number) ?? 999) < 900 {
+                    out.push("{code} {three}")
+                }
+            }
+        }
+    }
+    out.sort()
+    return out.join("|")
+}
+
+// The three letters of each language of ISO 639-1.
+fn language_letters(folder: String) -> String ! Error {
+    let aliases = try object(try object(try object(try object(try read(folder, "aliases.json"), "supplemental"), "metadata"), "alias"), "languageAlias")
+    let Object(all) = aliases else fail "the languages' other codes aren't an object"
+    var out: List<String> = []
+    for (three, one) in all {
+        let Object(fields) = one else continue
+        if let Str(why) = fields.find("_reason") {
+            if let Str(two) = fields.find("_replacement") {
+                // CLDR has Twi for a kind of Akan and Tagalog for Filipino, where ISO has a code for each. Moldavian has none any more.
+                if three.len() == 3 and two.len() == 2 and why == "overlong" and three != "twi" and three != "mol" {
+                    out.push("{two} {three}")
+                }
+            }
+        }
+    }
+    for own_code in ["tw twi", "tl tgl"] {
+        if not out.any(|o| o == own_code) {
+            out.push(String(own_code))
+        }
+    }
+    out.sort()
+    return out.join("|")
+}
+
+fn quoted(text: String) -> String {
+    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\}", "\\\}")}\""
+}
+
+fn main() ! Error {
+    let given = args()
+    if given.is_empty() {
+        fail "which folder has CLDR's files?"
+    }
+    let folder = given[0].copy()
+    var countries = String()
+    var languages = String()
+    var scripts = String()
+    var patterns = String()
+    // By themselves, so that who asks for nothing but English names has only those.
+    var english = String()
+    for language in LANGUAGES {
+        let its = String(language)
+        // English has every name there is, since it's what the others fall back to.
+        let is_english = its == "en"
+        let its_countries = quoted(try names(folder, its, "territories", |_c| true))
+        let its_languages = quoted(try names(folder, its, "languages", |c| is_english or c.len() == 2 or c == "fil"))
+        let its_scripts = quoted(try names(folder, its, "scripts", |c| is_english or SCRIPTS.any(|s| c == s)))
+        if is_english {
+            english = "pub const ENGLISH_COUNTRIES: str = {its_countries}\npub const ENGLISH_LANGUAGES: str = {its_languages}\npub const ENGLISH_SCRIPTS: str = {its_scripts}\n\n"
+            continue
+        }
+        countries.push_str("        \"{its}\" => {its_countries},\n")
+        languages.push_str("        \"{its}\" => {its_languages},\n")
+        scripts.push_str("        \"{its}\" => {its_scripts},\n")
+        let around = try pattern(folder, its, "localePattern")
+        let between = try pattern(folder, its, "localeSeparator")
+        if between != ", " or around != " (\{1\})" {
+            let sides = around.split("\{1\}")
+            patterns.push_str("        \"{its}\" => ({quoted(sides[0].copy())}, {quoted(sides[1].copy())}, {quoted(between)}),\n")
+        }
+    }
+    let threes = try country_letters(folder)
+    let words = try language_letters(folder)
+    var out = String("module jrt.place_names\n\n// Written by tools/jar2calcite/gen_place_names.calx from Unicode's CLDR 47. Do not edit.\n// The data is under the Unicode License, `licences/unicode.txt`.\n\n")
+    out.push_str("/// The three letters of each country of ISO 3166.\npub const COUNTRY_LETTERS: str = {quoted(threes)}\n/// The three letters of each language of ISO 639-1.\npub const LANGUAGE_LETTERS: str = {quoted(words)}\n{english}")
+    for (name, what, arms) in [("countries", "The countries and regions", countries), ("languages", "The languages", languages), ("scripts", "The scripts", scripts)] {
+        out.push_str("/// {what} in a language that isn't English, or nothing for one that isn't here.\npub fn {name}(language: String) -> str \{\n    return match language \{\n{arms}        _ => \"\",\n    \}\n\}\n\n")
+    }
+    out.push_str("/// What's before and after what's told of a language, and between two such things.\npub fn patterns(language: String) -> (str, str, str) \{\n    return match language \{\n{patterns}        _ => (\" (\", \")\", \", \"),\n    \}\n\}\n")
+    try write(under(OUT), out.to_bytes()).context(OUT)
+    println("{OUT}: {out.len()} bytes, {threes.split("|").len()} countries, {words.split("|").len()} languages")
+}

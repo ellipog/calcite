@@ -155,3 +155,40 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | Its new path. |
 
 Returns 0 on success.
+
+## data_folder_space
+
+Says how big the disk is that a file or folder is on, and how much of it is free. The data folder itself has an answer before it's there, and any other path returns `not_found` when nothing is at it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The path, or empty for the data folder itself. |
+
+Result: [`layout:DataFolderSpace`](types.md#datafolderspace). The disk's space.
+
+## data_folder_set_modified
+
+Sets when a file or folder was last changed, without changing what it holds. The paths are those `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for a read-only file.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file or folder. |
+| `modified` | `i64` | The time, in milliseconds since 1970. |
+
+Returns 0 on success.

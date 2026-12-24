@@ -155,3 +155,40 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | 新路径。 |
 
 成功时返回 0。
+
+## data_folder_space
+
+返回文件或文件夹所在磁盘的大小和空闲空间。数据文件夹本身在创建之前就有结果；其他路径上什么都没有时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 路径；为空表示数据文件夹本身。 |
+
+结果： [`layout:DataFolderSpace`](types.md#datafolderspace). 磁盘空间。
+
+## data_folder_set_modified
+
+设置文件或文件夹的最后修改时间，不改变其内容。可用的路径与 `data_folder_write` 相同。什么都没有时返回 `not_found`，文件为只读时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件或文件夹。 |
+| `modified` | `i64` | 时间，自 1970 年起的毫秒数。 |
+
+成功时返回 0。

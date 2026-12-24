@@ -54,6 +54,21 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 [世界与生成器的地图](../guide/maps.md)介绍如何在不启动服务端的情况下绘制生成器的地形，以及如何检查它每次是否生成相同的区块。
 
+## 在运行中的插件里生成 {#in-the-running-plugin}
+
+提供者在插件的副本中运行，不知道插件内存里有什么。如果生成器是运行中插件的一个对象，例如由 Java 转换来的插件，插件就用 [`world_open`](worlds-and-blocks.md) 打开自己的世界，并在 `made` 中写明由它自己生成的阶段。区块工作线程随后会等待插件。
+
+| 调用 | 返回 | 规则和错误 |
+| --- | --- | --- |
+| `terrain_next()` | 下一个等待的区块，是一个 NBT 复合标签：它的 `id`、世界的 `name`、`x`、`z`、`stage`、`min_y`、`height`、目前的 `biomes`，以及原版已经生成部分内容时的 `blocks`。 | 没有区块等待时为 `not_found`。 |
+| `terrain_make(id, blocks, biomes, again)` | 无。 | 方块和生物群系按[参考](api/world.md)中的格式逐个区块段给出，留空则保持原样。没有 `again` 时，不再为世界中的其他区块向插件请求这个阶段。方块或生物群系与世界不符时为 `bad_argument`，区块会继续等待。 |
+
+`"terrain_wanted"` 表示有区块在等待。它在服务器线程上运行，会占住当前刻，因此生成几个就返回：只要还有区块等待，服务器会马上再次请求。`without` 写明原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。
+
+`chunk_load` 无法等待一个正在等同一插件的区块，会返回 0。先生成正在等待的内容，再重新加载。
+
+只有 WASM 插件能这样做，原生插件会得到 `unsupported`。`made` 和 `without` 都不会保存，因此每次打开世界时都要给出。
+
 ## 工作线程缓存 {#worker-cache}
 
 加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明，出生点和结构查找不变。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。

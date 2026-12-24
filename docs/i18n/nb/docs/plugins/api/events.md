@@ -2485,6 +2485,18 @@ En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når
 | `name` | `str` | nei | ID-en dens. |
 | `plugin` | `str` | nei | ID-en til pluginen som lukket den. |
 
+## terrain_wanted
+
+Chunker i verdener som en plugin åpnet med `made`, venter på den. Pluginen henter dem med `terrain_next` og svarer på hver med `terrain_make`. Hendelsen kommer mellom tickene, og midt i en når serveren ikke kommer videre uten chunken. En plugin som lar chunker vente, blir spurt om dem igjen et sekund senere.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til pluginen de venter på. |
+
 ## lectern_take
 
 En spiller er i ferd med å ta boken ut av en lesepult. Avbrytes hendelsen, blir den liggende.
@@ -2761,3 +2773,39 @@ Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som
 | `old` | `item` | nei | Det plassen holdt. Utelates hvis den var tom. Valgfritt. |
 | `item` | `item` | nei | Det plassen holder nå. Utelates hvis den er tom. Valgfritt. |
 | `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |
+
+## player_join_place
+
+Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | ja | Verdenen de kommer inn i. |
+| `at` | `vec3` | ja | Hvor i den. Et sted utenfor verdenens grenser endrer ingenting. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. |
+| `first` | `bool` | nei | Om de ikke har lagrede data her, så det er et sted ved verdenens startpunkt. |
+
+## login_profile
+
+Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, en proxy eller, i offline-modus, klientens eget navn, og ingenting annet er sjekket. Avbrytes hendelsen, avvises klienten med begrunnelsen. Profilen kan endres, og da går utestengelsene, hvitelisten, plassen, operatørlisten, spillerfilen og `player_login` etter den nye. En klient avvises også hvis en behandler feiler, eller etterlater et navn eller en UUID ingen spiller kan ha.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. Håndtaket gir navnet og UUID-en de kom med. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte bak en proxy. |
+| `transferred` | `bool` | nei | Om den kom ved en overføring. |
+| `name` | `str` | ja | Navnet, 1 til 16 skrivbare ASCII-tegn uten mellomrom. Bare en plugin med `auth` kan endre det. |
+| `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
+| `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
+| `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |

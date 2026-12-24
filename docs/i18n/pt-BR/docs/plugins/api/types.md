@@ -1174,3 +1174,13 @@ No que deu o `async_wait`. 16 bytes, com alinhamento de 8.
 | `op` | `u64` | 0 | A operação, para `async_result`, ou 0 se nada chegou. |
 | `waited_ms` | `u32` | 8 | Por quanto tempo o servidor foi segurado, em milissegundos, como consta no log de entrada. `server_now_millis` continua sendo o que era. |
 | `end` | `u32` | 12 | Um `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+O que `data_folder_space` encontrou, tudo em bytes. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | O tamanho do disco. |
+| `free` | `u64` | 8 | Quanto dele está livre, contando o que o sistema reserva para si. |
+| `usable` | `u64` | 16 | Quanto dele o servidor pode ocupar. |

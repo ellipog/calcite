@@ -1174,3 +1174,13 @@ Hva `async_wait` førte til. 16 byte, justert til 8 byte.
 | `op` | `u64` | 0 | Operasjonen, for `async_result`, eller 0 når ingenting kom. |
 | `waited_ms` | `u32` | 8 | Hvor lenge serveren ble holdt igjen, i millisekunder, slik det er registrert i inndataloggen. `server_now_millis` forblir det den var. |
 | `end` | `u32` | 12 | En `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+Det `data_folder_space` fant, alt i byte. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | Hvor stor disken er. |
+| `free` | `u64` | 8 | Hvor mye av den som er ledig, medregnet det systemet holder av til seg selv. |
+| `usable` | `u64` | 16 | Hvor mye av den serveren kan fylle. |

@@ -148,8 +148,10 @@ Calcite 用に書くプラグインには、上のレコードと設定か、テ
 | `data_folder_make(path)` | フォルダーと途中の足りないフォルダーを作成します。作成したら 1、すでにあれば 0。 |
 | `data_folder_remove(path)` | ファイルか空のフォルダーを削除します。 |
 | `data_folder_rename(from, to)` | ファイルかフォルダーを移動します。ファイルは移動先のファイルを置き換えます。 |
+| `data_folder_space(path)` | `DataFolderSpace`: ディスクの容量、空き容量、サーバーが使える空き容量。 |
+| `data_folder_set_modified(path, modified)` | ファイルやフォルダーの最終更新日時を設定します。1970 年からのミリ秒数です。 |
 
-リージョン、グローバルインスタンス、`NetCtx` で使えます。パスはフォルダーからの相対パスで、名前を `/` で区切り、最大 512 バイトです。`stat`、`list`、`make` では、空のパスがフォルダー自体を表します。`write`、`append`、`rename` は、ファイルの置き場所のフォルダーを作成しません。呼び出しが失敗すると、`plugins/SetHome/homes.yml: not found` のような理由を `last_error` で取得できます。
+リージョン、グローバルインスタンス、`NetCtx` で使えます。パスはフォルダーからの相対パスで、名前を `/` で区切り、最大 512 バイトです。`stat`、`list`、`make`、`space` では、空のパスがフォルダー自体を表します。`write`、`append`、`rename` は、ファイルの置き場所のフォルダーを作成しません。呼び出しが失敗すると、`plugins/SetHome/homes.yml: not found` のような理由を `last_error` で取得できます。
 
 | ステータス | 条件 |
 | --- | --- |

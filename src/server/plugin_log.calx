@@ -1,0 +1,61 @@
+/// What the plugins and their host logged, written to the server's log.
+module server.plugin_log
+
+import plugin.loader.{Notice}
+import plugin.manifest.{id_problem}
+import plugin.notices.{entries, ops_chat}
+import server.i18n.{Locale}
+import server.log.{Log, Look}
+import server.network.{Network}
+import server.plugin_set.{BACKUPS, restore_pending, rollback_point}
+import server.plugin_store.{changed_since, installed_plugins, rollback_hint}
+
+/// Logs what the plugin host has to say, and tells the operators in play, each in their own
+/// language, of a plugin disabled for its faults (CAL-1563).
+pub fn plugin_notices(network: mut Network, out: mut Log, backups_dir: String? = none) {
+    network.flush_plugin_posts()
+    log_plugins(mut network, mut out, backups_dir.copy())
+}
+
+/// The lines alone, as a hot restart needs them (CAL-2835): once the server is frozen, what plugins sent players as
+/// they stopped goes no further, and what they logged is still written.
+pub fn log_plugins(network: mut Network, out: mut Log, backups_dir: String? = none) {
+    let (window, dir, notices) = if let d = mut network.driver.value {
+        if not d.host.has_notices() { return }
+        (d.host.settings.fault_window_seconds, d.host.settings.dir.copy(), d.host.take_notices())
+    } else { return }
+    var refused = List<String>()
+    for n in notices {
+        // Some are about a file or the whole folder.
+        if let Notice.Refused(id, _) = n {
+            if id != dir and id_problem(id.copy()) == none { refused.push(id.copy()) }
+        }
+        if let Notice.Faulted(f) = n {
+            if f.disabled {
+                network.disable_plugin_pack(f.plugin)
+            }
+        }
+        for e in entries(n.copy(), out.locale(), window) {
+            out.entry(String("Server thread"), e)
+        }
+        if ops_chat(n.copy(), Locale.En, window) != none {
+            var texts = List<String>()
+            for loc in Locale.all() {
+                texts.push(ops_chat(n.copy(), loc, window) ?? String())
+            }
+            network.tell_ops(texts)
+        }
+    }
+    // Plugins are refused only as the server starts. Where the last plugin change put in the file
+    // of one, that could be why (D2520).
+    if refused.is_empty() { return }
+    let backups = backups_dir.copy() ?? String(BACKUPS)
+    if let point = rollback_point(backups.copy()) {
+        let last = changed_since(point, installed_plugins(dir).0)
+        if refused.any(|id| last.contains(id.copy())) and not restore_pending(backups) {
+            let hint = rollback_hint(out.locale())
+            out.write("Server thread", hint.level, hint.plain, Look.Plain)
+        }
+    }
+    network.plugins_refused.extend(refused)
+}

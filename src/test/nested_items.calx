@@ -1,12 +1,15 @@
 /// Checks that an item a creative client nests within items is read to 64 deep and refused past it,
 /// as are effects hidden by effects, and doesn't overflow the stack, which would end the server
-/// (D2523).
+/// (D2523). And that a stack written as a packet to a client has it is read back as it was, with how
+/// many of the bytes it took (CAL-2839).
 module test.nested_items
 
+import nbt.snbt.{parse}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams, network_id}
+import world.item.{ItemStack}
 
 // A stone whose `use_remainder` is a stone with one of its own, `depth` components deep, as a
 // creative client sends it.
@@ -68,11 +71,34 @@ fn hidden(r: Registries, depth: i32) -> List<u8> {
     return w.into_bytes()
 }
 
+// Stacks as a save has them, each written as a packet to a client has it and read again, with three bytes
+// after it that aren't its own.
+fn there_and_back(codecs: ItemCodecs, streams: Streams) {
+    for text in ["\{id:\"minecraft:stone\",count:64\}", "\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:custom_name\":\{text:\"Edge\",color:\"red\"\},\"minecraft:damage\":12\}\}", "\{id:\"minecraft:stick\",count:2,components:\{\"!minecraft:lore\":\{\}\}\}"] {
+        let saved = codecs.stack(parse(text)!, false)!
+        var bytes = ItemStack.from_saved(saved).sent(streams, codecs.item_registries().value).encoded()!
+        let size = bytes.len()
+        bytes.extend([7, 8, 9])
+        var rd = Reader.new(bytes)
+        var reading = codecs.copy()
+        match reading.read_sent(mut rd, streams) {
+            ok(some(back)) => assert(back == saved, "{text} came back as {back}"),
+            ok(none) => panic("{text} read as nothing"),
+            err(e) => panic("{text} didn't read: {e.message}"),
+        }
+        assert(rd.left() == 3 and size > 1, "{text} took {size} bytes and left {rd.left()}")
+    }
+    var empty = Reader.new([0, 7])
+    var reading = codecs.copy()
+    assert(reading.read_sent(mut empty, streams)! == none and empty.left() == 1)
+}
+
 pub fn main() {
     let shared = Shared(Registries { synced: [], builtin: builtin_registries() })
     var codecs = ItemCodecs.new(shared.copy())
     codecs.bind_defaults()
     let streams = Streams.new()
+    there_and_back(codecs, streams)
     for (what, make) in [("items", nested), ("effects", hidden)] {
         for depth in [1, 32, 64] {
             var rd = Reader.new(make(shared.value, depth))

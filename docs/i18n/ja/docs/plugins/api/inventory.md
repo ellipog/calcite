@@ -502,3 +502,39 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 | `show` | `bool` | プレイヤーにすぐ見せるかどうか。支払いはどちらの場合もこれと照合されます。 |
 
 成功時は 0 を返します。
+
+## item_to_packet
+
+クライアントへのパケットの中での形にしたアイテムスタック。プラグインが自分で書くパケットのためのものです。個数、それが0でなければアイテムの番号とそのほかに持つものが続きます。読めないものは`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `bytes` | NBTのアイテムスタック。何もなければ0バイト。 |
+
+結果: `bytes`. パケットの中でのバイト列。
+
+## item_from_packet
+
+クライアントへのパケットのある位置にあるアイテムスタック。そこになければ`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `data` | `bytes` | アイテムスタックから先のパケットのバイト列。後ろに続きがあってもかまいません。 |
+
+結果: `bytes`. NBTのコンパウンド。`item`はNBTのアイテムスタックで、何もなければ省かれます。`size`はそれが使ったバイト数。
