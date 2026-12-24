@@ -785,7 +785,7 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 
 ## world_open
 
-在调用等待期间打开一个世界；没有这个名称的世界时会创建它。在这次调用的剩余时间里就可以使用它。以前打开过的世界保留创建时的设置，不受这次给出的设置影响。如果同名世界已经打开，返回 `conflict`；无法创建或读取时返回 `io_error`，原因写入日志；正在对世界做其他工作时返回 `wrong_phase`，例如在方块自行变化的事件中。原生插件、录制和回放会得到 `unsupported`，它们用 `world_create` 打开世界。
+在调用等待期间打开一个世界；没有这个名称的世界时会创建它。在这次调用的剩余时间里就可以使用它。以前打开过的世界保留创建时的设置，不受这次给出的设置影响。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形。如果同名世界已经打开，返回 `conflict`；无法创建或读取时返回 `io_error`，原因写入日志；正在对世界做其他工作时返回 `wrong_phase`，例如在方块自行变化的事件中。原生插件、录制和回放会得到 `unsupported`，它们用 `world_create` 打开世界。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 世界的 ID，可以在任何命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID 或 `minecraft:flat`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID、`minecraft:flat`，或包含所有方块状态的世界 `minecraft:debug`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同）、可选的字符串 `biome`（使用噪声设置的世界中唯一的生物群系），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
 
 结果： [`handle:world`](README.md#handles). 该世界。
 

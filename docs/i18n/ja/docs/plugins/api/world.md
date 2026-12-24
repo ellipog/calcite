@@ -785,7 +785,7 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 
 ## world_open
 
-呼び出しの間にワールドを開きます。その名前のワールドがなければ作成します。開いたワールドは、その呼び出しの残りの間も使えます。以前に開いたことのあるワールドは、今回渡した設定に関係なく、作成時の設定のままです。その名前のワールドがすでに開いていれば `conflict`、作成も読み込みもできなければ `io_error` を返し、理由はログに残ります。ひとりでに変化するブロックのイベントのように、ワールドに関する別の処理の途中では `wrong_phase` を返します。ネイティブプラグイン、記録、再生では `unsupported` になります。その場合は `world_create` でワールドを開きます。
+呼び出しの間にワールドを開きます。その名前のワールドがなければ作成します。開いたワールドは、その呼び出しの残りの間も使えます。以前に開いたことのあるワールドは、今回渡した設定に関係なく、作成時の設定のままです。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になります。その名前のワールドがすでに開いていれば `conflict`、作成も読み込みもできなければ `io_error` を返し、理由はログに残ります。ひとりでに変化するブロックのイベントのように、ワールドに関する別の処理の途中では `wrong_phase` を返します。ネイティブプラグイン、記録、再生では `unsupported` になります。その場合は `world_create` でワールドを開きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | ワールドの ID。名前空間は問いません。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。int 型の `made` は、プラグイン自身が生成する段階です。`WorldgenStage` の `biomes`、`terrain`、`surface_and_carvers` について `1 << stage` で指定します。プラグインを待つチャンクは `terrain_wanted` で知らされます。int 型の `without` は、バニラが生成しないものです。1 はノイズ、2 は地表、4 は洞窟、8 は地物と構造物を形作るブロック、16 はチャンクと一緒に現れるモブです。どちらもワールドには保存されず、指定せずに開いたワールドはバニラの生成になります。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID、`minecraft:flat`、またはすべてのブロック状態が並ぶワールドの `minecraft:debug`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、ノイズ設定を使うワールド全体を1つのバイオームにする省略できる文字列 `biome`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。int 型の `made` は、プラグイン自身が生成する段階です。`WorldgenStage` の `biomes`、`terrain`、`surface_and_carvers` について `1 << stage` で指定します。プラグインを待つチャンクは `terrain_wanted` で知らされます。int 型の `without` は、バニラが生成しないものです。1 はノイズ、2 は地表、4 は洞窟、8 は地物と構造物を形作るブロック、16 はチャンクと一緒に現れるモブです。どちらもワールドには保存されず、指定せずに開いたワールドはバニラの生成になります。 |
 
 結果: [`handle:world`](README.md#handles). ワールド。
 

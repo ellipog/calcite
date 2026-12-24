@@ -12359,6 +12359,8 @@ pub struct Network {
     // the plugins to be told of once it's over: the world, the place, and whether they're new
     // (CAL-2839).
     loading_for_plugin: bool = false
+    // The worlds plugins made whose spawn is still being found.
+    finding_spawns: List<usize> = List<usize>()
     // Why the entity that's added next comes, in the words of `entity_spawn`, and why the one being
     // added now does; whether it's a plugin's; and whether what's added is back rather than new, as
     // from another dimension, so no plugin is asked (CAL-2835, D2585).
@@ -39435,6 +39437,8 @@ impl Network {
         let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
         let plan = plan_of(try generation_nbt(settings), by)
         if plan != none and self.terrain_desk == none { self.terrain_desk = some(TerrainDesk.new()) }
+        // A chunk that waits for the plugin itself can't come while the call waits.
+        let finds_spawn = self.kept_settings(name) == none and if let p = plan { p.made == 0 } else { true }
         let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
             ok(made) => made,
             err(why) => {
@@ -39448,6 +39452,7 @@ impl Network {
         var state = current.value.copy()
         state.opened(name, d, id)
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
+        if finds_spawn { self.choose_world_spawn(d, by, mut b) }
         self.frame_block_rules(false)
         if rules { self.open_rules() }
         let handle = WorldOpens.handle(sequence)
@@ -39456,13 +39461,69 @@ impl Network {
         return handle
     }
 
+    // The file with the settings of the world `name`, where it was made before.
+    fn kept_settings(self, name: Identifier) -> String? {
+        let root = self.dynamic_root else return none
+        let kept = join_path(root, "dimensions/{name.namespace}/{name.path}/calcite-world.dat")
+        return if let ok(some(FsKind.File)) = fs_kind(kept.copy()) { some(kept) } else { none }
+    }
+
+    // Finds the spawn of the new world `d`, as `setInitialSpawn` finds a new server's, for the call of
+    // the plugin `by` that made it and waits (CAL-2839). Where a tick's time for that runs out it's
+    // found later.
+    fn choose_world_spawn(mut self, d: usize, by: String, b: mut Bindings) {
+        if self.world.dims[d].spawn_override != none { return }
+        if self.world.dims[d].debug {
+            self.found_world_spawn(d, BlockPos { x: 0, y: 80, z: 0 })
+            return
+        }
+        if not self.levels[d].generates() { return }
+        let began = unsafe { Instant.now() }
+        self.finding_spawns.push(d)
+        self.plugin_waits = some(if let driver = self.driver.value { driver.host.wait_left_ns() } else { 0 })
+        self.waits_by = by.copy()
+        self.give_back_draws(b.draws)
+        self.loading_for_plugin = true
+        let previous = self.sequences_at
+        self.levels[d].ask_spawn()
+        if let opened = self.pass_open(some(d), false) {
+            var p = opened
+            loop {
+                let found = not self.finding_spawns.contains(d)
+                if not self.pass_more(mut p, found) { break }
+                self.pass_settle(p)
+            }
+            self.pass_close(p)
+        }
+        self.restore_sequences(previous)
+        self.loading_for_plugin = false
+        self.plugin_waits = none
+        let fresh = self.lend_draws()
+        if let driver = mut self.driver.value {
+            if b.draws != none {
+                b.draws = some(fresh)
+                driver.host.bindings.draws = some(fresh)
+            }
+            driver.host.waited(unsafe { Instant.now() }.nanos_since(began))
+        }
+    }
+
+    // The generator found the spawn of the world `d` that a plugin made, which is that unless it was
+    // given one meanwhile.
+    fn found_world_spawn(mut self, d: usize, pos: BlockPos) {
+        self.finding_spawns = self.finding_spawns.filter(|one| one != d)
+        if self.world.dims[d].inactive or self.world.dims[d].spawn_override != none { return }
+        self.world.dims[d].spawn_override = some(Spawn { dimension: self.world.dims[d].id.copy(), pos: pos, yaw: 0.0f32, pitch: 0.0f32 })
+        self.world.dims[d].border.dirty = true
+        self.levels[d].spawn_chunk_made = some(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }.pack())
+    }
+
     // What `prepare_anvil_world` and `open_dynamic_stores` make of `settings`, or of those the world
     // has already where it was opened before.
     fn world_made_now(mut self, sequence: u64, name: Identifier, settings: List<u8>) -> (Dimension, DimensionStores, WorldId) ! String {
         let root = self.dynamic_root.copy() else fail String("the server has no world folder")
-        let kept = join_path(root, "dimensions/{name.namespace}/{name.path}/calcite-world.dat")
         var asked = settings.copy()
-        if let ok(some(FsKind.File)) = fs_kind(kept.copy()) {
+        if let kept = self.kept_settings(name) {
             var limit = Accounter.new(65536, 16)
             let given = try read_compressed(kept, mut limit)
             asked = List<u8>()
@@ -46784,7 +46845,8 @@ impl Network {
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
         let flat = if let given = fields.find(String("flat")) { some(given.copy()) } else { none }
-        var dim = try source.build(open.name, dimension_type, generator, seed, flat)
+        let biome = if let Tag.Str(named) = fields.find(String("biome")) { some(named.copy()) } else { none }
+        var dim = try source.build(open.name, dimension_type, generator, seed, flat, biome)
         if let Tag.Byte(structures) = fields.find(String("structures")) {
             var gen = dim.gen.take()!
             gen.structures = structures != 0
@@ -46837,7 +46899,7 @@ impl Network {
             settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
             settings.insert("generator", Tag.Str(generator.copy()))
             settings.insert("seed", Tag.Long(gen.seed))
-            for name in ["flat", "structures"] {
+            for name in ["flat", "biome", "structures"] {
                 if let given = fields.find(String(name)) { settings.insert(String(name), given.copy()) }
             }
         }
@@ -175855,8 +175917,12 @@ impl Network {
                     for e in lines {
                         self.logs.push(e.copy())
                     }
-                    self.link.spawn_found(pos)
-                    self.found_spawn(pos)
+                    if dim != 0 {
+                        self.found_world_spawn(dim, pos)
+                    } else {
+                        self.link.spawn_found(pos)
+                        self.found_spawn(pos)
+                    }
                 },
                 Done.Closed(lines, flushed) => {
                     // As the server stops, after the last chunk taken in: nothing reads after it.
