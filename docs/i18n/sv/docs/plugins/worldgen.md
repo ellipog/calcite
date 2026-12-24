@@ -52,6 +52,8 @@ För `structure_starts` returnerar en ersättning en NBT-lista med strukturstart
 
 Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte behålla tillstånd mellan dem. Allt som en chunk behöver kommer från steget, seeden och chunkens egna sektioner. Ett anrop som misslyckas eller kraschar räknas mot pluginens kraschgräns, och när den har inaktiverats genererar nästa anspråk eller vanilla senare chunkar.
 
+[Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
+
 ## Arbetarcache {#worker-cache}
 
 Välj `init` (3) med `provider_claim_ops(claim, 9)` vid laddningen, eller `init` och `shutdown` (4) med masken `25`. Bara chunkanspråk stöder detta; spawn och lokalisering är oförändrade. `init` får rå seed, minsta Y, höjd och världens id. Returnera upp till 64 KiB med `invocation_output`. Chunksteg läser de bytena efter åtgärdens id i `invocation_input`. Värden håller bytena oföränderliga för det anspråket i varje arbetarkopia.

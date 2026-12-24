@@ -52,6 +52,8 @@ For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter
 
 Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Slås pluginen av, genereres senere chunker av neste registrerte leverandør eller vanilla.
 
+[Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
+
 ## Arbeiderbuffer {#worker-cache}
 
 Velg `init` (3) med `provider_claim_ops(claim, 9)` ved lasting, eller `init` og `shutdown` (4) med maske `25`. Dette gjelder bare chunkgenerering, ikke spawnposisjon eller strukturoppslag. `init` får rå seed, minste Y, høyde og verdens-ID. Returner opptil 64 KiB med `invocation_output`. Chunktrinn leser dataene etter operasjons-ID-en i `invocation_input`. Hosten holder dataene uforanderlige for registreringen i hver arbeiderkopi.

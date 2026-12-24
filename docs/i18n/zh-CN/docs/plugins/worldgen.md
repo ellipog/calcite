@@ -52,6 +52,8 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 调用会同时在多个工作线程上运行，因此提供者不能在调用之间保留状态。区块所需的一切都来自阶段、种子和区块自身的区块段。失败或出错的调用会计入插件的故障上限。插件被禁用后，后续区块由下一个声明者或原版生成。
 
+[世界与生成器的地图](../guide/maps.md)介绍如何在不启动服务端的情况下绘制生成器的地形，以及如何检查它每次是否生成相同的区块。
+
 ## 工作线程缓存 {#worker-cache}
 
 加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明，出生点和结构查找不变。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。

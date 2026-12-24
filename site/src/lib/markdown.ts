@@ -32,6 +32,13 @@ export function slugify(text: string) {
 
 export const plain = (c: Inline[]): string => c.map((i) => (i.t === 'text' || i.t === 'code' ? i.v : plain(i.c))).join('');
 
+/** The picture a paragraph is, where there's nothing in it but `![alt](src)`, which reads as a "!"
+ *  and a link. The repo's own pages draw it; a store description's stays as it reads. */
+export function picture(c: Inline[]): { src: string; alt: string } | undefined {
+	const [mark, link] = c;
+	return c.length === 2 && mark.t === 'text' && mark.v === '!' && link.t === 'link' ? { src: link.href, alt: plain(link.c) } : undefined;
+}
+
 export function inline(s: string): Inline[] {
 	const out: Inline[] = [];
 	let text = '';

@@ -3365,9 +3365,9 @@ CALCITE_V1_IMPORT("storage_current_handle") int32_t calcite_v1_storage_current_h
  * callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload
  * and a hot restart keep it; publish it again after an ordinary start. Publishing the same name
  * again replaces the pack once the new one is ready, and leaves the old one up if it fails. No
- * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64
- * MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside
- * the folder or with 256 operations in flight. (ID 249)
+ * player is offered the pack: give them the address from `resource_pack_url`. A pack can be 250
+ * MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB together. Returns
+ * `denied` for a path outside the folder or with 256 operations in flight. (ID 249)
  */
 CALCITE_V1_IMPORT("resource_pack_publish") int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
 /* Takes back one of this plugin's published packs, or all of them. From the region scope it takes
