@@ -554,3 +554,32 @@ I calcite.properties, lästa när servern startar och igen före varje start eft
 Behåll `restart: unless-stopped` eller `Restart=on-failure`. Supervisorn hanterar krascher själv. Den avslutas bara när servern stoppas, med serverns status, eller med status 1 när den ombeds stoppa medan den har lämnat servern stoppad. Ge `docker stop` tid att spara, som förut: `--stop-timeout 60`.
 
 Precis som Java höjer Calcite sin gräns för öppna filer så långt systemet tillåter. Är den ändå under 4096 varnar loggen när servern startar. Höj den med `LimitNOFILE=` i systemd-enheten eller med `docker run --ulimit nofile=`.
+
+## Viloläge {#deep-sleep}
+
+Med `deep-sleep=true` i `calcite.properties` stängs servern av när ingen är inloggad och startar igen när någon ansluter. Det är av som standard. Det är gjort för maskiner som kör många servrar: i en ny värld använde en server som bara var pausad (`pause-when-empty-seconds`) 120 MB minne, medan en i viloläge på Linux använde under 0,1 MB. På Linux använder en server i viloläge ingen processortid alls förrän någon ansluter. På macOS, eller där systemet inte tillåter `execveat` eller `memfd_create`, ligger hela supervisorn kvar i minnet, vilket tar omkring 11 MB på Linux.
+
+När ingen har varit inloggad på `deep-sleep-after-seconds` sekunder sparar servern och stoppas, precis som med `stop`. [Supervisorn](#when-the-server-crashes) fortsätter köra med samma process-ID, så en hostingpanel eller en container ser fortfarande servern som igång. Medan servern är i viloläge gör supervisorn detta:
+
+- svarar serverlistan med serverns senaste status, så att den visas som online utan spelare
+- startar servern när en spelare ansluter. Spelaren väntar på inloggningsskärmen tills den är uppe: under en sekund i en liten platt värld, och lika länge som servern brukar ta på sig att starta i en större
+- startar servern när något skrivs i konsolen, som sedan körs, och vid SIGUSR2
+- avslutas med status 0 vid SIGTERM, SIGINT eller SIGHUP
+
+Att se servern i serverlistan väcker den inte, och det gör inte heller en hälsokontroll som bara ansluter. Alla inloggningar väcker den, även från en bot eller en spelare som inte står på vitlistan.
+
+Innan du slår på det:
+
+- **Världen står still.** Inget växer eller rör sig, precis som när servern är pausad.
+- **Plugins stoppas också.** De laddas ur när servern går i viloläge och laddas in igen när den vaknar. Däremellan gör de ingenting, och servern letar inte efter uppdateringar. Om en plugin ändrar det serverlistan visar, visas det senaste svaret den gav medan ingen var inloggad.
+- **RCON, query och hanteringsservern måste vara av**, eftersom inget skulle svara dem. Är någon av dem på håller servern sig vaken och säger till i loggen. Det gör den också när ett plugin har en öppen TCP-port, för en webbkarta eller för röster.
+- **Supervisorn måste hålla anslutningarna**: Linux eller macOS, med `crash-guard` och `crash-keep-players` på och `record-inputs` av. Annars håller servern sig vaken och säger till i loggen.
+- Ett kommando som skrivs medan servern sparar för att gå i viloläge går förlorat. Det gör inte `stop`.
+- Servern går inte in i viloläge medan den letar efter eller laddar ner en uppdatering. Om den fortfarande håller på att stoppa 10 minuter efter att den började avslutar supervisorn den och startar den igen, som efter en [krasch](#when-the-server-crashes). `crash-hang-seconds=0` stänger av den gränsen.
+
+Båda inställningarna finns i calcite.properties och läses när servern startar:
+
+| Inställning | Standard | Vad den gör |
+| --- | --- | --- |
+| `deep-sleep` | `false` | `true` stänger av servern när ingen är inloggad och startar den igen när någon ansluter |
+| `deep-sleep-after-seconds` | 60 | Hur många sekunder ingen ska ha varit inloggad innan servern går i viloläge, minst 1 |
