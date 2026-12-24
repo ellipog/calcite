@@ -141,7 +141,7 @@ Resultat: `bytes`. En NBT-lista med ID:t för varje, i taggens ordning.
 
 ## registry_read
 
-En post i ett register som datapaket definierar, till exempel en förtrollning, en låt eller en målning. Den är densamma tills servern startar om. `not_found` om registret eller posten inte finns, och `unsupported` för en som servern bara har ID:t för: de som spelet definierar i kod, som föremål, och det mesta som världsgenereringen använder. Effekter finns med: `category`, `color` och `instant`, och `attribute_modifiers` på första nivån, så som ett föremål har dem.
+En post i ett register som datapaket definierar, till exempel en förtrollning, en låt eller en målning. Den är densamma tills servern startar om. `not_found` om registret eller posten inte finns, och `unsupported` för en som servern bara har ID:t för: de som spelet definierar i kod, som föremål, och de få vars fil inte är ett objekt, som en densitetsfunktion som är ett tal. Effekter finns med: `category`, `color` och `instant`, och `attribute_modifiers` på första nivån, så som ett föremål har dem.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

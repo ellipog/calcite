@@ -141,7 +141,7 @@ Resultado: `bytes`. Una lista NBT con el ID de cada una, en el orden de la etiqu
 
 ## registry_read
 
-Una entrada de un registro que definen los paquetes de datos, como un encantamiento, una canción o un cuadro. No cambia hasta que el servidor se reinicia. `not_found` si no existe ese registro o esa entrada, y `unsupported` si el servidor solo tiene su ID: las que el juego define en su código, como los objetos, y casi todo lo que usa la generación del mundo. Los efectos sí están: su `category`, `color` e `instant`, y sus `attribute_modifiers` en el primer nivel, como los de un objeto.
+Una entrada de un registro que definen los paquetes de datos, como un encantamiento, una canción o un cuadro. No cambia hasta que el servidor se reinicia. `not_found` si no existe ese registro o esa entrada, y `unsupported` si el servidor solo tiene su ID: las que el juego define en su código, como los objetos, y las pocas cuyo archivo no es un objeto, como una función de densidad que es un número. Los efectos sí están: su `category`, `color` e `instant`, y sus `attribute_modifiers` en el primer nivel, como los de un objeto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

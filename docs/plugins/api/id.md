@@ -141,7 +141,7 @@ Result: `bytes`. An NBT list with the ID of each, in the tag's order.
 
 ## registry_read
 
-An entry of a registry that data packs define, such as an enchantment, a song or a painting. It stays the same until the server restarts. `not_found` if there's no such registry or entry, and `unsupported` for one the server only has the ID of: those the game defines in code, such as items, and most of what worldgen uses. A mob effect is there: its `category`, `color` and `instant`, and its `attribute_modifiers` at the first level, as an item has them.
+An entry of a registry that data packs define, such as an enchantment, a song or a painting. It stays the same until the server restarts. `not_found` if there's no such registry or entry, and `unsupported` for one the server only has the ID of: those the game defines in code, such as items, and the few whose file isn't an object, such as a density function that's a number. A mob effect is there: its `category`, `color` and `instant`, and its `attribute_modifiers` at the first level, as an item has them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
