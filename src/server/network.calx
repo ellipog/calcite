@@ -101,7 +101,7 @@ import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, generation_nbt, opt
 import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{LentLive, LiveAct, LiveAnswer, LiveCommand, LiveRun}
-import server.command_events.{Causes, anything, caused_by}
+import server.command_events.{Causes, STACKS, anything, caused_by}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
@@ -367,7 +367,7 @@ import world.drops.{award_experience, checked_roll, clone_with_block_entity, get
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
-import world.beacon.{beacon_data, beacon_effect, valid_effects}
+import world.beacon.{beacon_data, beacon_effect, known_power, valid_effects}
 import world.consume_effects.{ConsumeEffect, ConsumeSound, death_effects}
 import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order, read_consumable, read_food, stew_effects, template_stack}
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
@@ -393,7 +393,7 @@ import world.tickets.{Ticket, TicketStorage, TicketType, saved_id as tickets_id}
 import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, Weather, WeatherEvent, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, shown as weather_shown, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{BrewDecision, BrewOffer, brewing_data, potions_match}
-import world.furnace.{furnace_data, furnace_slots, input_set}
+import world.furnace.{burn_duration, furnace_data, furnace_slots, input_set}
 import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
@@ -43900,6 +43900,22 @@ impl Network {
             self.send_menu_data(mut con, false)
             return
         }
+        // So are a beacon's effects, as its `dataAccess` sets them: one that no beacon has is none.
+        if kind == BEACON_MENU and (which == 1 or which == 2) {
+            if let (x, y, z) = at {
+                let d = con.player.dim
+                let names = effect_names()
+                let power = if value >= 1 and usize.wrap(value) <= names.len() { known_power("minecraft:{names[usize.wrap(value) - 1]}") } else { String() }
+                let beacon = self.levels[d].beacon(x, y, z)
+                if which == 1 and beacon.beam {
+                    self.levels[d].play_sound(x, y, z, String("block.beacon.power_select"), 1.0f32, 1.0f32)
+                }
+                self.store_power(d, x, y, z, if which == 1 { "primary_effect" } else { "secondary_effect" }, power)
+                self.levels[d].set_block_entity_value(x, y, z, "Levels", Tag.Int(beacon.levels))
+                self.send_menu_data(mut con, false)
+                return
+            }
+        }
         if let open = mut con.player.container {
             id = open.id
             if open.opening.kind == ANVIL_MENU {
@@ -46720,6 +46736,7 @@ impl Network {
         }
         if self.missed != 0 {
             _ = take_missed(self.missed)
+            known.extend(self.caused_before(ask))
         } else {
             if self.any_heard(known) and not (if let p = typed { self.gives_only(asked, p) } else { false }) { return LiveRun.Waits("heard") }
             if self.any_heard(self.caused_before(ask)) { return LiveRun.Waits("heard") }
@@ -48314,6 +48331,11 @@ impl Network {
             if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
             return if what == "get_ray" { self.plugin_ray(usize.wrap(entity), m) } else { self.plugin_near(usize.wrap(entity), m) }
         }
+        if what == "get_burn" {
+            let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+            if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
+            return self.plugin_burn_look(usize.wrap(entity), m)
+        }
         if what == "get_data" {
             if let saved = self.data_lent(entity) { return data_asked(saved, with) }
         }
@@ -48684,6 +48706,19 @@ impl Network {
         out.insert(String("at"), Tag.List([Tag.Double(hit.x), Tag.Double(hit.y), Tag.Double(hit.z)]))
         out.insert(String("block"), Tag.IntArray([hit.bx, hit.by, hit.bz]))
         out.insert(String("face"), Tag.Int(hit.face))
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `get_burn`: how many ticks the stack `item` burns as a fuel, as its `cooking_fuel` says outside of any
+    // furnace, so not what one that's fast makes of it.
+    fn plugin_burn_look(mut self, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if not m.contains("item") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no item") }
+        let shared = self.levels[d].world_loot() else return LiveAnswer.Later
+        let env = self.levels[d].shared_env() else return LiveAnswer.Later
+        let Env { facts: f, .. } = env.value
+        let ticks = burn_duration(f, mut self.levels[d], shared.value, LootParams {}, some(m["item"].copy()))
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("ticks"), Tag.Int(ticks))
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
@@ -51645,8 +51680,10 @@ impl Network {
 
     // `broadcastChanges` of the menu the player has open, `containerMenu`, as `ServerPlayer.tick`
     // and each click run it: a container's, where they have one open (CAL-144), else their
-    // inventory menu's.
+    // inventory menu's. A command within a plugin's call leaves it to the player's part of the tick
+    // where somebody listens to what it brings, as no plugin can be told then (D2905).
     fn broadcast_menu(mut self, con: mut Connection) {
+        if self.queue_asked and self.any_heard(STACKS.to_list()) { return }
         if con.player.container != none {
             self.broadcast_container(mut con)
         } else {
@@ -173827,12 +173864,18 @@ impl Network {
             match v {
                 HudView.Boss(b) => {
                     let bar = hud_uuid(id, false)
-                    if old == none {
-                        self.send(mut con, ClientboundBossEvent { bar: bar, operation: BossOperation.Add(b.copy()) }, State.Play)
-                    } else {
-                        for op in [BossOperation.Name(b.name.copy()), BossOperation.Progress(b.progress), BossOperation.Style(b.color, b.overlay), BossOperation.Properties(b.flags)] {
+                    if let HudView.Boss(had) = old {
+                        // Only what changed, as vanilla sends it.
+                        var ops = List<BossOperation>()
+                        if not same_text(b.name, had.name) { ops.push(BossOperation.Name(b.name.copy())) }
+                        if b.progress != had.progress { ops.push(BossOperation.Progress(b.progress)) }
+                        if b.color != had.color or b.overlay != had.overlay { ops.push(BossOperation.Style(b.color, b.overlay)) }
+                        if b.flags != had.flags { ops.push(BossOperation.Properties(b.flags)) }
+                        for op in ops {
                             self.send(mut con, ClientboundBossEvent { bar: bar, operation: op.copy() }, State.Play)
                         }
+                    } else {
+                        self.send(mut con, ClientboundBossEvent { bar: bar, operation: BossOperation.Add(b.copy()) }, State.Play)
                     }
                 },
                 HudView.Sidebar(s) => {

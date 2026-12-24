@@ -3,29 +3,34 @@ import code.{start}
 import jrt.bags.{Bag, Made, Station}
 import jrt.bukkit_text.{plain}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ANVIL_VIEW, BREWING_STAND_FUEL_EVENT, BREW_EVENT, CRAFT_ITEM_EVENT, ENCHANT_ITEM_EVENT, EVENT_PRIORITY, FURNACE_BURN_EVENT, FURNACE_EXTRACT_EVENT, FURNACE_SMELT_EVENT, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_MOVE_ITEM_EVENT, INVENTORY_OPEN_EVENT, INVENTORY_TYPE, INVENTORY_VIEW, JAVA_PLUGIN, LOCATION_INVENTORY_VIEW_BUILDER, MERCHANT_RECIPE, OBJECT, PREPARE_ANVIL_EVENT, PREPARE_ITEM_CRAFT_EVENT, PREPARE_ITEM_ENCHANT_EVENT, TRADE_SELECT_EVENT, VIEW_PROPERTY}
+import jrt.classes.{ANVIL_VIEW, BREWING_STAND_FUEL_EVENT, BREW_EVENT, CRAFT_ITEM_EVENT, ENCHANTMENT_OFFER, ENCHANT_ITEM_EVENT, EVENT_PRIORITY, FURNACE_BURN_EVENT, FURNACE_EXTRACT_EVENT, FURNACE_SMELT_EVENT, INVENTORY_CLICK_EVENT, INVENTORY_CLOSE_EVENT, INVENTORY_MOVE_ITEM_EVENT, INVENTORY_OPEN_EVENT, INVENTORY_TYPE, INVENTORY_VIEW, JAVA_PLUGIN, LOCATION_INVENTORY_VIEW_BUILDER, MERCHANT_RECIPE, OBJECT, PREPARE_ANVIL_EVENT, PREPARE_ITEM_CRAFT_EVENT, PREPARE_ITEM_ENCHANT_EVENT, TRADE_SELECT_EVENT, VIEW_PROPERTY}
 import jrt.clicks.{Clicked, action_name, click_name}
 import jrt.clicks as clicked
 import jrt.craft_events
 import jrt.enchants.{enchantment_ref}
 import jrt.enums_bukkit.{constant_name, known}
 import jrt.events
+import jrt.game.{array_of}
 import jrt.inventories
 import jrt.locations.{new_location}
 import jrt.happenings.{Happening, Reply}
 import jrt.hopper_events
+import jrt.input_recipes
+import jrt.menu_checks
 import jrt.menu_events
 import jrt.menu_types
 import jrt.menus
 import jrt.merchants
 import jrt.object.{box_int, table_put, text_of}
 import jrt.outside.{Uuid}
-import jrt.players.{player_ref, uuid_of}
+import jrt.players.{get_name, player_ref, uuid_of}
 import jrt.plugins
 import jrt.recipes
 import jrt.registries
 import jrt.slots.{new_item, stack_of, stacks_in}
 import jrt.stack.{Stack}
+import jrt.potions
+import jrt.table_views
 import jrt.trades
 import jrt.views
 import jrt.vm.{Vm}
@@ -51,12 +56,15 @@ fn main() {
     in_an_anvil()
     menu_types_open()
     menu_types_at_a_place()
+    menus_stay_open_by_a_check()
     tables()
     numbers()
     trading()
     hoppers()
     furnaces()
     enchanting()
+    what_takes_an_input()
+    beacons_and_offers()
     println("menus: all passed")
 }
 
@@ -267,6 +275,55 @@ fn menu_types_open() {
     assert(menu_types.typed_as(mut vm, anvil, class)! == anvil, "as an anvil is")
 }
 
+fn once_more(vm: mut Vm, check: Ref, player: Ref) -> i32 ! Thrown {
+    let called = try get_name(mut vm, player)
+    let who = try vm.text(called)
+    let left = vm.peek_i(check, 0)
+    vm.put_i(check, 0, left - 1)
+    vm.host.bags.done.push("asked for {who}, {left} left")
+    return if left > 0 { 1 } else { 0 }
+}
+
+fn on_click_or_close(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, INVENTORY_CLOSE_EVENT) {
+        try on_menu(mut vm, executor, listener, event)
+    } else {
+        try on_click(mut vm, executor, listener, event)
+    }
+}
+
+/// A builder's check: asked each tick and before a click, and the menu closes once it says no.
+fn menus_stay_open_by_a_check() {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let was = vm.hooks.test_one
+    vm.hooks.test_one = once_more
+    let rows = registries.menu_type_constant(mut vm, "GENERIC_9X2")!
+    let check = box_int(mut vm, 2)
+    var builder = menu_types.builder(mut vm, rows)!
+    builder = menu_checks.set_validator(mut vm, builder, check)!
+    builder = menu_types.copy(mut vm, builder)!
+    let view = menu_types.build(mut vm, builder, ann)!
+    menus.open(mut vm, view)!
+    listen(mut vm, INVENTORY_CLOSE_EVENT, on_click_or_close)
+    listen(mut vm, INVENTORY_CLICK_EVENT, on_click_or_close)
+    _ = done(mut vm)
+    plugins.tick(mut vm)
+    assert(click(mut vm, 3).cancelled == none, "a click that's fine")
+    same_lines(done(mut vm), ["asked for Ann, 2 left", "asked for Ann, 1 left", "3 CONTAINER NOTHING"], "a tick and a click")
+    assert(click(mut vm, 3).cancelled == some(true), "a click that isn't")
+    same_lines(done(mut vm), ["asked for Ann, 0 left", "InventoryCloseEvent Box CANT_USE", "close Ann"], "it closes and nobody hears of the click")
+    plugins.tick(mut vm)
+    assert(done(mut vm).is_empty() and not menus.is_open(mut vm, view), "and it isn't asked for any more")
+    builder = menu_checks.set_validator(mut vm, builder, NULL)!
+    let free = menu_types.build(mut vm, builder, ann)!
+    menus.open(mut vm, free)!
+    _ = done(mut vm)
+    plugins.tick(mut vm)
+    assert(done(mut vm).is_empty() and menus.is_open(mut vm, free), "one without a check stays")
+    vm.hooks.test_one = was
+}
+
 /// A builder with a place: the block there if it's of its kind, else a menu of its own.
 fn menu_types_at_a_place() {
     let (made_vm, ann, _) = server()
@@ -282,7 +339,7 @@ fn menu_types_at_a_place() {
     let view = menu_types.build(mut vm, builder, ann)!
     assert(title_of(mut vm, view) == "Loot", "the chest's own name")
     let bare = menu_types.create(mut vm, rows, ann)!
-    assert(title_of(mut vm, bare) == "Chest", "and what a chest is called without one")
+    assert(title_of(mut vm, bare) == "Box", "and what a chest is called without one")
     _ = done(mut vm)
     menus.open(mut vm, view)!
     same_lines(done(mut vm), ["station Ann minecraft:generic_9x3 at 1 71 1"], "its slots, under its own name")
@@ -407,6 +464,76 @@ fn numbers() {
     same_lines(done(mut vm), ["property Ann 0 50", "property Ann 0 60", "property Ann 0 50", "property Ann 1 200", "property Ann 2 150", "property Ann 3 200"], "what the server's told")
 }
 
+/// The recipes a furnace, a stonecutter and a smithing table have for what's in them.
+fn what_takes_an_input() {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    for (id, snbt) in [
+        ("my:ore", "\{type:\"minecraft:smelting\",ingredient:\"minecraft:iron_ore\",result:\{id:\"minecraft:iron_ingot\"\}\}"),
+        ("my:fish", "\{type:\"minecraft:smoking\",ingredient:[\"minecraft:cod\",\"minecraft:salmon\"],result:\{id:\"minecraft:cooked_cod\"\}\}"),
+        ("my:slab", "\{type:\"minecraft:stonecutting\",ingredient:\"minecraft:stone\",result:\{id:\"minecraft:stone_slab\",count:2\}\}"),
+        ("my:bricks", "\{type:\"minecraft:stonecutting\",ingredient:\"minecraft:stone\",result:\{id:\"minecraft:stone_bricks\"\}\}"),
+        ("my:sword", "\{type:\"minecraft:smithing_transform\",base:\"minecraft:diamond_sword\",addition:\"minecraft:netherite_ingot\",result:\{id:\"minecraft:netherite_sword\"\}\}"),
+    ] {
+        vm.host.bags.recipes.insert(String(id), parse_snbt(String(snbt))!)
+    }
+    let ore = new_item(mut vm, Stack.new("minecraft:iron_ore", 1))
+    let salmon = new_item(mut vm, Stack.new("minecraft:salmon", 3))
+    for (kind, takes_ore, takes_fish) in [("FURNACE", true, false), ("SMOKER", false, true), ("BLAST_FURNACE", false, false)] {
+        let type_of_it = known(mut vm, INVENTORY_TYPE, kind)
+        let oven = inventories.create_type(mut vm, NULL, type_of_it)!
+        assert(input_recipes.can_smelt(mut vm, oven, ore)! == takes_ore and input_recipes.can_smelt(mut vm, oven, salmon)! == takes_fish and not input_recipes.can_smelt(mut vm, oven, NULL)!, "what a {kind} cooks")
+    }
+    let cutter = registries.menu_type_constant(mut vm, "STONECUTTER")!
+    let view = menu_types.create(mut vm, cutter, ann)!
+    assert(input_recipes.cutting_amount(mut vm, view)! == 0, "nothing to cut")
+    let stone = new_item(mut vm, Stack.new("minecraft:stone", 1))
+    menus.set_item(mut vm, view, 0, stone)!
+    let all = input_recipes.cutting_recipes(mut vm, view)!
+    assert(input_recipes.cutting_amount(mut vm, view)! == 2 and (vm.hooks.size)(mut vm, all)! == 2, "what a stone is cut to")
+    let smith = known(mut vm, INVENTORY_TYPE, "SMITHING")
+    let table = inventories.create_type(mut vm, NULL, smith)!
+    assert(input_recipes.smithing_recipe(mut vm, table)! == NULL, "an empty table")
+    put(mut vm, table, 1, "minecraft:diamond_sword", 1)
+    put(mut vm, table, 2, "minecraft:netherite_ingot", 1)
+    let found = input_recipes.smithing_recipe(mut vm, table)!
+    assert(found != NULL and recipe_name(mut vm, found) == "my:sword", "what's on it")
+    put(mut vm, table, 0, "minecraft:stick", 1)
+    assert(input_recipes.smithing_recipe(mut vm, table)! == NULL, "the recipe takes no template")
+}
+
+/// What a plugin chooses in a beacon's menu and an enchanting table's.
+fn beacons_and_offers() {
+    let (made_vm, ann, _) = server()
+    var vm = made_vm
+    let beacon = registries.menu_type_constant(mut vm, "BEACON")!
+    let light = menu_types.create(mut vm, beacon, ann)!
+    menus.open_view(mut vm, ann, light)!
+    let speed = potions.type_constant(mut vm, "SPEED")!
+    table_views.set_beacon_effect(mut vm, "1", light, speed)!
+    assert(views.beacon_effect(mut vm, "1", light)! == speed and views.beacon_effect(mut vm, "2", light)! == NULL, "a beacon's effect")
+    table_views.set_beacon_effect(mut vm, "1", light, NULL)!
+    assert(views.beacon_effect(mut vm, "1", light)! == NULL, "and none")
+    for id in ["minecraft:sharpness", "minecraft:mending"] {
+        vm.host.bags.tell("enchantment", id, "\{\}")
+    }
+    let enchants = registries.menu_type_constant(mut vm, "ENCHANTMENT")!
+    let table = menu_types.create(mut vm, enchants, ann)!
+    menus.open_view(mut vm, ann, table)!
+    let mending = enchantment_ref(mut vm, "minecraft:mending")
+    let offer = vm.new_object(ENCHANTMENT_OFFER)
+    work_events.init_offer(mut vm, offer, mending, 1, 25)!
+    let three = array_of(mut vm, "org/bukkit/enchantments/EnchantmentOffer", [NULL, offer, NULL])
+    table_views.set_offers(mut vm, table, three)!
+    let now = table_views.get_offers(mut vm, table)!
+    let again = vm.load_r(now, 1)!
+    assert(vm.load_r(now, 0)! == NULL and work_events.offer_enchantment(vm, again)! == mending and work_events.offer_cost(vm, again)! == 25, "an offer of a plugin's")
+    table_views.set_seed(mut vm, table, 77)!
+    assert(views.enchantment_seed(mut vm, table)! == 77, "a seed")
+    let two = array_of(mut vm, "org/bukkit/enchantments/EnchantmentOffer", [NULL, offer])
+    assert(if let err(_) = table_views.set_offers(mut vm, table, two) { true } else { false }, "two offers aren't enough")
+}
+
 fn on_move(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
     let from = menus.type_of(vm, vm.peek_r(event, 1))
     let to = menus.type_of(vm, vm.peek_r(event, 3))
@@ -519,6 +646,7 @@ fn enchanting() {
 // A machine with a plugin that's enabled, the overworld, Ann and Bob.
 fn server() -> (Vm, Ref, Ref) {
     var vm = start()
+    vm.host.words.insert("container.chest", "Box")
     vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
     vm.host.add_world("minecraft:overworld", -64, 384)
     let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
@@ -549,14 +677,19 @@ fn listen(vm: mut Vm, class: i32, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
 fn done(vm: mut Vm) -> List<String> {
     let all = vm.host.bags.done.copy()
     vm.host.bags.done.clear()
-    return all.map(|line| without_json(line.replace(who_is(vm, 1), "Ann").replace(who_is(vm, 2), "Bob")))
+    var out: List<String> = []
+    for line in all {
+        let clear = line.replace(who_is(vm, 1), "Ann").replace(who_is(vm, 2), "Bob")
+        out.push(without_json(mut vm, clear))
+    }
+    return out
 }
 
 /// A line with its title as plain text. The title comes third, before what's opened.
-fn without_json(line: String) -> String {
+fn without_json(vm: mut Vm, line: String) -> String {
     let at = (if line.starts_with("open") { line.find("\{") } else { none }) else return line.copy()
     let end = line.find_last("\}") else return line.copy()
-    return "{line[..at]}{plain(line[at..end + 1].copy())}{line[end + 1..]}"
+    return "{line[..at]}{plain(mut vm, line[at..end + 1].copy())}{line[end + 1..]}"
 }
 
 fn who_is(vm: Vm, handle: u64) -> String {

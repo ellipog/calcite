@@ -449,7 +449,7 @@ Result: `bytes`. What came of it as an NBT compound, or nothing.
 
 ## world_act
 
-Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`, `get_near` and `get_saved`, which only look. The entities guide lists what each needs.
+Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`, `get_near`, `get_burn` and `get_saved`, which only look. The entities guide lists what each needs.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
