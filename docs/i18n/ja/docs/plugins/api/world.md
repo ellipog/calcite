@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `particle` | `bytes` | 名前のないバイナリ NBT の compound。`type` と、その種類のオプションを `/particle` と同じ形で入れます。 |
+| `particle` | `bytes` | 名前のないバイナリ NBT の compound。`type` と、その種類のオプションを `/particle` と同じ形で入れます。1.21 からは、`speed` の代わりに各軸の速さを表す 3 つの浮動小数点数 `speeds` と、`default`、`alternative`、`alternative_with_speed` のいずれかの `randomization` も入れられます。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
 | `count` | `i32` | パーティクルの数。0 の場合は、`spread` の方向へ `speed` の速さで動くパーティクルを 1 つ表示します。 |
@@ -685,7 +685,7 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 ## world_look
 
-ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `structures` と、雨が降りうる場合に 1 になる `weather` があります。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
+ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、止まっているなら `paused`、進む速さの `rate`、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `autosave`、`view_distance`、`simulation_distance`、`structures` と、雨が降りうる場合に 1 になる `weather` があります。`spawning` には、自然にスポーンするなら 1 になる `monsters` と `animals`、プレイヤー1人あたりの上限 `limits` と、何ティックごとに増えるかの `every` があり、`monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature`、`water_ambient` の順に並びます。`ticks` には、サーバーのティックの速さ `rate`、`frozen` か `sprinting` か、残りの `steps` と `sprint`、最近のティックにかかった時間 `times` とその平均 `average`（ナノ秒）があります。`raids` には `raids` があり、それぞれ番号 `raid`、`started`、`ongoing`、`victory`、`loss`、`stopped` のどれかの `status`、`ticks`、`omen`、`waves` のうち出てきた数 `spawned`、`pos`、`heroes` の UUID、`raiders` のハンドル、その体力の合計 `health` を持ちます。`battle` には、ドラゴン戦のあるワールドなら、`killed`、`previously_killed`、`dragon` の UUID、出口のポータルの場所 `portal`、復活の段階 `stage`（0 から 4）、まだ出ていない `gateways` の数、復活させる `crystals` の UUID があります。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`spawn` の `first` は、プレイヤーが最初に来るワールドかどうかです。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`ticket` は `held` に従って同じことをプラグインのために行い、解放するかプラグインが止まるまで続きます。`load` は後のティックでチャンク `x`、`z` をロードし、その後まもなく解放します。いつロードされたかは `chunk_loaded` で分かります。`inhabited` はプレイヤーが近くにいたティック数を `ticks` にします。`resend` はそのチャンクを持つプレイヤーにもう一度送ります。`save` はワールドを保存します。`weather` と `border` で省略したものはそのままです。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`first` が 1 なら、以後プレイヤーは最初にそのワールドに来ます。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`clock` はワールドの時計を `paused` で止めるか、`rate` を変えます。`autosave` はワールドを自動で保存するかどうかです。`distances` は、プレイヤーがそこで見える距離 `view` と、周りで動く距離 `simulation` を 2 から 32 チャンクで設定し、-1 ならサーバーの値に戻します。`spawning` は `monsters` と `animals` が自然にスポーンするかと、`minecraft:monster` などの `category` 1つの `limit` と `every` を設定し、-1 ならゲームの値に戻します。`ticks` はサーバーのティックの `rate` を設定し、`frozen` で凍結し、凍結中に `steps` だけ進めるか、その数のティックを `sprint` で走らせます。どちらも 0 で止まります。`raid` は番号 `raid` の襲撃の `omen` と `waves` を設定します。`battle` は `previously_killed` を設定し、`respawn` でドラゴンを復活させます。使うのは、その UUID の `crystals` か、ポータルの周りのものです。それを段階 `stage`（0 から 4）に進めるか、-1 で終わらせ、`reset` で塔のクリスタルを元に戻し、`gateway` で、あれば `pos` にゲートウェイを作り、出口の `portal` を、1 なら開いた状態で作ります。`game_event` は、3 つの double の `at` でゲームイベント `event`（`minecraft:step` など）を起こし、スカルクに聞こえるようにします。`by` があれば、そのハンドルのエンティティが起こしたことになります。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`ticket` は `held` に従って同じことをプラグインのために行い、解放するかプラグインが止まるまで続きます。`load` は後のティックでチャンク `x`、`z` をロードし、その後まもなく解放します。いつロードされたかは `chunk_loaded` で分かります。`inhabited` はプレイヤーが近くにいたティック数を `ticks` にします。`resend` はそのチャンクを持つプレイヤーにもう一度送ります。`save` はワールドを保存します。`weather` と `border` で省略したものはそのままです。 |
 
 成功時は 0 を返します。
 
@@ -743,7 +743,7 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 ## chunk_look
 
-チャンクをロードせずに、今の様子の一部を読み取ります。`state` には `loaded`、`generated`、`forced`、プレイヤーが近くにいたティック数の `inhabited`、どこまでティックするかの `ticking`（0 はなし、1 はブロック、2 はエンティティも）、ロードしたままにしているプラグインの ID の `tickets` があります。`contents` には、各ブロックエンティティの X、Y、Z を順に並べた `block_entities` があります。`viewers` には、クライアントがそのチャンクを持つプレイヤーのハンドルの `players` があります。`structures` には、そこに届く構造物のリスト `structures` があり、それぞれに `id`、始まりのチャンクの `x` と `z`、各部品の最も低い角と最も高い角を 6 つずつの数で並べた `pieces` があります。ほかの部分には `bad_argument` を返します。ネイティブプラグインは、ロードされていないチャンクの `state` には `unsupported` を受け取ります。
+チャンクをロードせずに、今の様子の一部を読み取ります。`state` には `loaded`、`generated`、`forced`、プレイヤーが近くにいたティック数の `inhabited`、どこまでティックするかの `ticking`（0 はなし、1 はブロック、2 はエンティティも）、ロードしたままにしているプラグインの ID の `tickets` があります。フラットワールドで何も置かれていないチャンクは保存されないので、`generated` になるのはサーバーが起動してからの分だけです。`contents` には、各ブロックエンティティの X、Y、Z を順に並べた `block_entities` があります。`viewers` には、クライアントがそのチャンクを持つプレイヤーのハンドルの `players` があります。`structures` には、そこに届く構造物のリスト `structures` があり、それぞれに `id`、始まりのチャンクの `x` と `z`、各部品の最も低い角と最も高い角を 6 つずつの数で並べた `pieces` があります。ほかの部分には `bad_argument` を返します。ネイティブプラグインは、ロードされていないチャンクの `state` には `unsupported` を受け取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -945,6 +945,6 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `act` | `bytes` | `act` で何をするかを示す NBT compound。`make` はハンドル `world` のワールドの、`x`、`z` を中心とする地図を、`map_look` と同じ `scale`、`tracking`、`unlimited` で作ります。`set` は `x`、`z`、`scale`、`world`、`tracking`、`unlimited`、`locked` のうちあるものを `map` に設定します。`draw` はプラグイン自身が `map` を描くかどうかを `drawn` で示します。そのような地図をサーバーは誰にも送りません。`map_wanted` がプラグインに求め、プラグインは `entity_act` の `show_map` で見せます。 |
+| `act` | `bytes` | `act` で何をするかを示す NBT compound。`make` はハンドル `world` のワールドの、`x`、`z` を中心とする地図を、`map_look` と同じ `scale`、`tracking`、`unlimited` で作ります。`explore` は、`world` の `x`、`z` を中心に `scale` で、探検家の地図のように地形の輪郭を示す地図を作ります。`set` は `x`、`z`、`scale`、`world`、`tracking`、`unlimited`、`locked` のうちあるものを `map` に設定します。`draw` はプラグイン自身が `map` を描くかどうかを `drawn` で示します。そのような地図をサーバーは誰にも送りません。`map_wanted` がプラグインに求め、プラグインは `entity_act` の `show_map` で見せます。 |
 
 結果: `bytes`. `map` の番号を持つ NBT compound。

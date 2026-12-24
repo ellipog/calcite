@@ -5,14 +5,18 @@ import std.fs.{is_dir, is_file, list, make_dir_all, metadata, read, read_text, w
 import std.path
 import std.process.{exit}
 import std.time.{Instant}
+import tools.jar2calcite.downloads.{Refused, Wishes, jars_downloaded}
 import tools.jar2calcite.emit.{Written, write as write_program}
 import tools.jar2calcite.flow.{Names, read_names}
 import tools.jar2calcite.group.{Group, PluginJar, grouped}
-import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, names as listed, platform_name, read_jar}
+import tools.jar2calcite.event_classes.{make_event_classes}
+import tools.jar2calcite.held.{jars_within}
+import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, is_for_mods, names as listed, platform_name, read_jar}
 import tools.jar2calcite.library.{Lib, read_library}
 import tools.jar2calcite.licences.{data_notices, judge}
-import tools.jar2calcite.loaders.{LibraryJar, Member, World, new_world, open_library}
+import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, World, new_world, open_library}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact, is_not_there, open_store}
+import tools.jar2calcite.moved.{put_back}
 import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, server_files, unheard, write_all}
 import tools.jar2calcite.old_names.{names_for}
 import tools.jar2calcite.program.{Program, shown}
@@ -38,12 +42,20 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
   calx tools/jar2calcite.calx --traces ...
       The same as without it, for a plugin whose errors in the log also say where in its code they are.
       It runs somewhat slower. Use it to find out what's wrong.
+  calx tools/jar2calcite.calx --libraries FOLDER ...
+      For a plugin that downloads libraries as it runs. FOLDER has them: the plugin's own folder on a
+      Paper server where it has run once. What isn't there is downloaded.
+  calx tools/jar2calcite.calx --no-downloads ...
+      Doesn't download those libraries. The plugin works without what isn't there already.
   calx tools/jar2calcite.calx --help
       Shows this.
 
 A plugin can use libraries that aren't in its jar: Paper's own, and those it has Paper download. They're
 downloaded once, from where Paper gets them, and kept in the system's folder for caches, or in
 JAR2CALCITE_CACHE if that's set. After that it needs no network.
+
+Some plugins download libraries themselves as they run. This gets the same ones from the same places,
+says which before it does, and lists them in the bundle, in licenses/DOWNLOADS.txt.
 
 For work on the converter itself:
 
@@ -61,6 +73,9 @@ gets there.
 
 /// The option for a plugin that says where its errors are.
 const TRACES: str = "--traces"
+/// The options for the libraries a plugin downloads itself: where they are, and not to download them.
+const FOLDER: str = "--libraries"
+const OFFLINE: str = "--no-downloads"
 const RUNTIME: str = "tools/jar2calcite/runtime"
 /// The classes Paper has, for a plugin that looks for one by its name.
 const PAPER: str = "tools/jar2calcite/paper.txt"
@@ -119,8 +134,39 @@ fn clean(text: String, most: usize) -> String {
     return out
 }
 
+// The arguments without the options that go with any of the rest.
+fn plain_args(all: List<String>) -> List<String> {
+    var out: List<String> = []
+    var i: usize = 0
+    while i < all.len() {
+        if all[i] == FOLDER {
+            if i + 1 >= all.len() {
+                wrong("{FOLDER} takes the folder with the libraries, such as the plugin's own on a server where it has run")
+            }
+            i += 1
+        } else if all[i] != TRACES and all[i] != OFFLINE {
+            out.push(all[i].copy())
+        }
+        i += 1
+    }
+    return out
+}
+
+fn wishes_of(all: List<String>) -> Wishes {
+    var w = Wishes()
+    for (i, a) in all.enumerate() {
+        if a == OFFLINE {
+            w.is_offline = true
+        }
+        if a == FOLDER and i + 1 < all.len() {
+            w.folder = all[i + 1].copy()
+        }
+    }
+    return w
+}
+
 fn run() ! Error {
-    let given = args().filter(|a| a != TRACES)
+    let given = plain_args(args())
     if given.any(|a| a == "--help" or a == "-h") {
         println(HELP.trim())
         return
@@ -256,6 +302,7 @@ struct Ready {
 }
 
 fn ready(jars: own List<PluginJar>) -> Ready ! Error {
+    let wishes = wishes_of(args())
     let group = try grouped(jars)
     if let why = group.trouble() {
         fail "{if group.all.len() == 1 { String("it") } else { group.title() }} can't be converted: {why}"
@@ -264,29 +311,47 @@ fn ready(jars: own List<PluginJar>) -> Ready ! Error {
     var members: List<Member> = []
     let table = (try read_text(path.join(runtime_folder(), "jrt/old_names.calx"))) ?? ""
     var notes: List<List<String>> = []
-    var left_out: List<(usize, Artifact, String)> = []
+    var left_out: List<(usize, Refused)> = []
     for (n, p) in group.all.enumerate() {
         var said: List<String> = []
-        var refused: List<(Artifact, String)> = []
-        let libraries = try own_libraries(mut store, p.info, mut said, mut refused)
+        var refused: List<Refused> = []
+        let libraries = try own_libraries(mut store, p.info, wishes, mut said, mut refused)
         var classes = p.jar.classes.copy()
         let old_names = Shared(names_for(table, p.info))
         for i in 0..classes.len() {
             classes[i].old_names = some(old_names.copy())
         }
         let named = p.jar.named_in_files(classes)
-        members.push(Member { classes: classes, libraries: libraries, services: p.jar.services(), named: named, sees: group.sees(n), refused: refused.map(|r| library_of(r.0)) })
+        var held = jars_within(p.jar, mut said)
+        make_event_classes(p.jar, mut held)
+        let downloaded = try jars_downloaded(mut store, p.jar, held, p.info, wishes, say, mut said, mut refused)
+        held.extend(downloaded)
+        for i in 0..held.len() {
+            held[i].old_names = some(old_names.copy())
+        }
+        members.push(Member { classes: classes, libraries: libraries, held: held, services: p.jar.services(), named: named, sees: group.sees(n), refused: refused.map(|r| library_of(r.artifact)) })
         notes.push(said)
-        for (a, why) in refused {
-            left_out.push((n, a.copy(), why.copy()))
+        for r in refused {
+            left_out.push((n, r.copy()))
         }
     }
     var world = try new_world(store)
+    for (n, r) in left_out {
+        let first = world.first_names(library_of(r.artifact), r.rules)
+        put_back(mut members[n].classes, first, with_files: false)
+        for i in 0..members[n].held.len() {
+            members[n].held[i].first_names.extend(first.copy())
+        }
+    }
     world.add_plugins(members)
-    for (n, a, why) in left_out {
-        let has_ours = world.stands_in_for(library_of(a))
-        let instead: String = if has_ours { "so it has Calcite's own in its place" } else { "so it isn't, and what the plugin calls in it is listed as missing" }
-        notes[n].push("it uses {a.shown()}, which has {why}. That doesn't let it be in a plugin somebody passes on, {instead}")
+    for (n, r) in left_out {
+        let is_there = world.stands_in_for(library_of(r.artifact))
+        if r.mark != 0 {
+            world.left_out.push((n, r.mark, is_there))
+        }
+        let instead = if is_there { "it has Calcite's own in its place" } else if r.is_downloaded { "it isn't, and the plugin doesn't find its classes" } else { "it isn't, and what the plugin calls in it is listed as missing" }
+        let how = if r.is_downloaded { "it downloads {r.artifact.shown()} as it runs" } else { "it uses {r.artifact.shown()}" }
+        notes[n].push("{how}, which has {r.why}. That doesn't let it be in a plugin somebody passes on, so {instead}")
     }
     return Ready { group: group, world: world, notes: notes }
 }
@@ -297,7 +362,7 @@ fn library_of(a: Artifact) -> String {
 
 // The libraries a plugin has Paper download, with what they need. `refused` gets those that can't be in a plugin,
 // with their licences.
-fn own_libraries(store: mut Store, info: PluginInfo, said: mut List<String>, refused: mut List<(Artifact, String)>) -> List<LibraryJar> ! Error {
+fn own_libraries(store: mut Store, info: PluginInfo, wishes: Wishes, said: mut List<String>, refused: mut List<Refused>) -> List<LibraryJar> ! Error {
     var wanted: List<Artifact> = []
     for text in info.libraries {
         match artifact(text) {
@@ -305,29 +370,56 @@ fn own_libraries(store: mut Store, info: PluginInfo, said: mut List<String>, ref
             err(e) => said.push("{e}, so Paper can't get it either"),
         }
     }
-    var lost: List<String> = []
+    // Those `plugin.yml` lists are on Maven Central, and a plugin with a loader says where Paper is to look too.
+    var places: List<String> = [CENTRAL]
+    if not wishes.is_offline {
+        places.extend(info.repositories)
+    }
+    var shop = if info.repositories.is_empty() { store.copy() } else { store.for_downloads(places, false) }
+    let others = shop.places().filter(|h| h != CENTRAL)
+    if not others.is_empty() and wanted.any(|a| not shop.has_jar(a, [])) {
+        say("  {info.name} has Paper get its libraries, so this gets the same. What isn't on Maven Central comes from {others.join(" or ")}")
+    }
+    var lost: List<Artifact> = []
     var out: List<LibraryJar> = []
-    for r in try store.resolve(wanted, mut lost) {
-        let (id, source) = match judge(r.licences) {
-            Fine(id) => (id, String()),
-            WithSource(id) => (id, r.artifact.source()),
+    for r in try shop.resolve(wanted, mut lost) {
+        let (id, needs_source) = match judge(r.licences) {
+            Fine(id) => (id, false),
+            WithSource(id) => (id, true),
             No(why) => {
-                refused.push((r.artifact.copy(), why))
+                refused.push(Refused { artifact: r.artifact.copy(), why: why })
                 continue
             },
         }
-        match store.jar(r.artifact, CENTRAL, "") {
-            ok(bytes) => out.push(try open_library(r.artifact, bytes, id, r.about, source)),
+        match shop.own_jar(r.artifact, []) {
+            ok(got) => {
+                let source = if needs_source { r.artifact.source(got.host) } else { String() }
+                var l = try open_library(r.artifact, got.bytes, id, r.about, source)
+                if got.host != CENTRAL {
+                    l.got_from = "{r.artifact.shown()} from {r.artifact.address(got.host)}, SHA-256 {got.sum}"
+                }
+                out.push(l)
+            },
             err(e) => {
                 if not is_not_there("{e}") {
                     fail e
                 }
-                lost.push("{r.artifact.shown()} isn't on Maven Central")
+                lost.push(r.artifact.copy())
             },
         }
     }
+    if not info.repositories.is_empty() {
+        store.count(shop)
+    }
     for l in lost {
-        said.push("it uses a library that can't be got: {l}, the one place this gets a plugin's own from. What it calls there is listed as missing")
+        let where = if not others.is_empty() {
+            String("isn't on Maven Central, nor in a repository its loader names")
+        } else if info.repositories.is_empty() {
+            String("isn't on Maven Central, the one place this gets a plugin's own from")
+        } else {
+            String("isn't on Maven Central, and nothing comes from elsewhere with --no-downloads")
+        }
+        said.push("it uses a library that can't be got: {l.shown()} {where}. What it calls there is listed as missing")
     }
     return out
 }
@@ -342,7 +434,9 @@ fn tell_differences(p: PluginJar, notes: List<String>, alone: bool) {
         say("{start}{n}")
     }
     for inner in p.jar.inner {
-        say("{start}it holds another jar, {inner}, which isn't converted")
+        if not p.jar.opens_jars or is_for_mods(inner) {
+            say("{start}it holds another jar, {inner}, which isn't converted")
+        }
     }
     for note in p.jar.notes {
         say("{start}couldn't read {note}. It only matters if the plugin gets to it")
@@ -351,7 +445,7 @@ fn tell_differences(p: PluginJar, notes: List<String>, alone: bool) {
 
 // The libraries that are in the program, and why some it wanted aren't.
 fn tell_libraries(p: Program) {
-    let used = p.world.libraries.filter(|l| l.is_used).map(|l| l.name.copy())
+    let used = p.world.libraries.filter(|l| l.is_used and not l.is_plugins).map(|l| l.name.copy())
     if not used.is_empty() {
         say("  it has code of {listed(used)} in it. Their licences are in the bundle, under licenses/")
     }
@@ -593,11 +687,23 @@ fn jars_files(g: Group, p: Program) -> List<(String, List<u8>)> ! String {
         }
     }
     for (i, l) in p.world.libraries.enumerate() {
-        if l.is_used and (l.reads_files or l.gives_services) {
+        if l.is_used and not l.is_held and (l.reads_files or l.gives_services) {
             for (name, bytes) in try l.files() {
                 out.push(("\u{1}{g.all.len() + i}/{name}", bytes.copy()))
             }
         }
+    }
+    return out
+}
+
+// The plugins' bootstrappers, in the same order, by the names the program has for them.
+fn boots_of(r: Ready) -> List<Boot> {
+    if not r.group.all.any(|p| not p.info.bootstrapper.is_empty()) {
+        return []
+    }
+    var out: List<Boot> = []
+    for (n, p) in r.group.all.enumerate() {
+        out.push(if p.info.bootstrapper.is_empty() { Boot {} } else { Boot { name: r.world.main_name(n, p.info.bootstrapper), creates: p.info.is_made_by_bootstrapper } })
     }
     return out
 }
@@ -613,10 +719,17 @@ fn mains_of(r: Ready) -> List<String> {
 
 fn notices_of(p: Program) -> List<(String, String)> ! Error {
     var out: List<(String, String)> = []
+    var downloads: List<String> = []
     for l in p.world.libraries {
-        if l.is_used {
+        if l.is_used and not l.is_plugins {
             out.extend(try l.notices())
+            if not l.got_from.is_empty() {
+                downloads.push("{l.got_from}\n")
+            }
         }
+    }
+    if not downloads.is_empty() {
+        out.push(("licenses/DOWNLOADS.txt", "On Paper these are downloaded as the plugin starts or runs. It has their code in it already:\n\n{downloads.join("")}"))
     }
     out.extend(try data_notices(|name| p.uses(name)))
     return out
@@ -631,6 +744,7 @@ fn convert(r: Ready) -> Program ! Error {
     let lib = try read_library(runtime_folder())
     var world = r.world.copy()
     world.keep_own_names(lib.by_name)
+    world.boots = boots_of(r)
     var p = try build(lib, world, mains_of(r), try paper_names())
     p.has_traces = args().any(|a| a == TRACES)
     var statements: usize = 0

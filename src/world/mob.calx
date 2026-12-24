@@ -161,7 +161,7 @@ import world.leash.{ELASTIC_DISTANCE, GHAST_ELASTIC_DISTANCE, GHAST_SNAP_DISTANC
 import world.fireball.{BREEZE_WIND_CHARGE, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WITHER_SKULL}
 import world.event_source.{EventSource}
 import world.loot.{Drawless, Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
-import world.living.{BURNS_FIRE, BURNS_LAVA, BURNS_SUN, HEARS_DAMAGE, HEARS_HEAL, KNOCK_HURT, LEAP_ASKS, LEAP_MAY, LEAP_NONE, LEAP_WAITS, SavedLiving, WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
+import world.living.{BODY_SLOT, BURNS_FIRE, BURNS_LAVA, BURNS_SUN, Barter, Common, Creep, CrossbowShot, CubeKnock, Death, FireballFired, Fired, Flung, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, Hunt, Hurled, Hurt, KNOCK_HURT, Kinetic, LEAP_ASKS, LEAP_MAY, LEAP_NONE, LEAP_WAITS, Laid, Listening, Living, LivingFacts, Reach, Removed, SavedLiving, Sent, Shown, Spilled, Split, Spread, StabDue, Stepped, Tossed, Wake, Ward, Warding, Wings, WornLocated, consumed_sound, drawn_block, equip_sound, floatable_depth, infested_silverfish, kinetic_of, random_teleport_spot, reach_of, view_vector}
 import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component, template_string}
 import world.menu.{count_of, empty_stack, same_components, same_stack, with_count}
@@ -2938,6 +2938,8 @@ pub struct Mob {
     /// summoned it, by UUID, `owner` (CAL-200).
     pub vex_bound: (i32, i32, i32)? = none
     pub vex_life: i32? = none
+    /// What it was as it died, till plugins have said whether it does, `lives_on` (CAL-2835).
+    pub before_death: Box<Mob>? = none
     pub vex_owner: (i64, i64)? = none
     /// An evoker's: its ticks left casting, `spellCastingTickCount`, saved as `SpellTicks`; and
     /// the sheep it means to turn red, by ID, `wololoTarget` (CAL-200).
@@ -26518,6 +26520,24 @@ impl Mob {
         }
     }
 
+    /// Whether it carries things of its own, `InventoryCarrier`. `getSlot` doesn't reach an allay's.
+    pub fn has_pack(self) -> bool {
+        return [VILLAGER, WANDERING_TRADER, PIGLIN, PILLAGER, ALLAY].contains(self.species)
+    }
+
+    /// What it carries of its own, read, as many slots as there are (CAL-2835).
+    pub fn pack(mut self, f: Facts) -> List<Tag?> {
+        self.ready_inventory(f)
+        while self.inventory.len() < self.inventory_size() { self.inventory.push(none) }
+        return self.inventory.copy()
+    }
+
+    /// Slot `k` of it, `SimpleContainer.setItem`.
+    pub fn set_pack(mut self, f: Facts, k: usize, stack: Tag?) {
+        _ = self.pack(f)
+        if k < self.inventory.len() { self.inventory[k] = limited(f, stack) }
+    }
+
     /// `SlotAccess.set` of its own slot `at` to `stack` (CAL-490), whether it took it: its
     /// inventory's or its chest's, `SimpleContainer.setItem`, read first, the stack no more than
     /// its most or 99, `limitSize`; its chest taken off where it's given nothing, put on where it's
@@ -26526,11 +26546,7 @@ impl Mob {
     pub fn put_own_slot(mut self, f: Facts, at: OwnSlot, stack: Tag?) -> bool {
         match at {
             OwnSlot.Inventory(k) => {
-                self.ready_inventory(f)
-                while self.inventory.len() < self.inventory_size() {
-                    self.inventory.push(none)
-                }
-                self.inventory[k] = limited(f, stack)
+                self.set_pack(f, k, stack)
                 return true
             },
             OwnSlot.Chest(k) => {
@@ -42669,7 +42685,7 @@ impl Mob {
         }
         if h.dies {
             let catalyst = blocks.catalyst_near(self.living.body.x, self.living.body.y, self.living.body.z)
-            self.die_here(items, d, sounds.len(), List<f32>(), catalyst)
+            self.die_here(items, d, sounds.len(), List<f32>(), catalyst, blocks.hears_of(HEARS_DEATH))
         }
         // Reinforcements called in its own tick, made by its level once its tick's done, the
         // level's random's draws for them before the next entity's, its own after the rest of
@@ -42973,9 +42989,20 @@ impl Mob {
 
     /// `die_outside` with its slots' chances as what killed it makes them, `chances`, each
     /// slot's, `processEquipmentDropChance` (CAL-864), and whether a sculk catalyst within 8
-    /// blocks will hear `ENTITY_DIE` before `dropAllDeathLoot` (CAL-1479).
-    pub fn die_outside_by<W: Wearing>(mut self, items: W, d: Damage, chances: List<f32>, catalyst_near: bool) {
-        self.die_here(items, d, 0, chances, catalyst_near)
+    /// blocks will hear `ENTITY_DIE` before `dropAllDeathLoot` (CAL-1479); `may_save` as `die_here` has it.
+    pub fn die_outside_by<W: Wearing>(mut self, items: W, d: Damage, chances: List<f32>, catalyst_near: bool, may_save: bool = false) {
+        self.die_here(items, d, 0, chances, catalyst_near, may_save)
+    }
+
+    /// Alive as it was before it died, `before`, with `health`, or its most (CAL-2835). What it has still
+    /// to show stays.
+    pub fn lives_on(mut self, lf: LivingFacts, before: Mob, health: f32?) {
+        var back = before.copy()
+        back.living.shown = self.living.shown.copy()
+        back.living.shown_after = self.living.shown_after.copy()
+        let most = back.living.max_health(lf)
+        back.living.set_health(lf, health ?? most)
+        self = back
     }
 
     /// Whether it's pickable, `isPickable`, which a projectile or a spear may hit: not an ender
@@ -43070,7 +43097,9 @@ impl Mob {
     // left to its level shown, `Shown.Died`; then it lies dying. Where what killed it turns
     // it into its own kind, `killedEntity`, it drops nothing, `Death.converted_by` (CAL-244).
     // Unless it does, its level posts its `ENTITY_DIE` before its drops (CAL-275).
-    fn die_here<W: Wearing>(mut self, items: W, d: Damage, heard: usize, chances: List<f32>, catalyst_near: bool) {
+    // Where plugins `may_save` it, it's kept as it was, `before_death` (CAL-2835).
+    fn die_here<W: Wearing>(mut self, items: W, d: Damage, heard: usize, chances: List<f32>, catalyst_near: bool, may_save: bool = false) {
+        if may_save { self.before_death = some(Box(self.copy())) }
         if self.species == SNIFFER {
             // `Sniffer.die`: idle first (CAL-207).
             self.set_sniffer_state(SNIFF_IDLING)
