@@ -1,0 +1,428 @@
+module rig.judge.box
+
+// Where a server with untrusted plugins runs: on Linux, with no way to the network, as a user who
+// can't read this machine's files, and with a witness of every place it tried to reach.
+//
+// There are two walls. The judge itself runs in namespaces of its own (`enter`): a network with
+// nothing but a loopback, on which every address in the world leads back to this machine and is
+// refused, so a plugin's calls fail at once and can be seen. Inside that, each server runs under
+// bwrap (`Pen.command`): it sees /usr, its own folder and what it's shown, read-only, and nothing
+// else, as a user ID that owns nothing outside its folder, with no capabilities, no way to get
+// any, and without the system calls an escape from a container tends to need.
+
+import std.env.{args, os, variable}
+import std.fs
+import std.io.{read}
+import std.process.{Command, Stdio, current_exe, exit}
+import std.text.utf8.{decode_lossy}
+import std.thread.{Task}
+
+extern "C" {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+    fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, size: u32) -> i32
+    fn recvfrom(fd: i32, to: *u8, n: usize, flags: i32, from: *u8, size: *u32) -> i64
+    fn open(path: *const u8, flags: i32) -> i32
+    fn lseek(fd: i32, to: i64, from: i32) -> i64
+    fn waitid(which: i32, id: i32, info: *u8, how: i32) -> i32
+    fn waitpid(pid: i32, status: *i32, how: i32) -> i32
+}
+
+// Set in the environment of the judge that's inside.
+const INSIDE: str = "PLUGIN_JUDGE_INSIDE"
+
+// The user a server runs as, inside: one of the many IDs that `/etc/subuid` gives this user for
+// such things, which owns nothing on this machine.
+const USER: str = "1000"
+
+pub fn inside() -> bool {
+    return (variable(INSIDE) ?? String()) == "yes"
+}
+
+/// Whether servers can be shut in here.
+pub fn can() -> bool {
+    return os() == "linux"
+}
+
+/// Starts this program again in namespaces of its own, with the memory and processes it may use
+/// limited, and gives how it ended.
+pub fn enter() -> i32 {
+    var run: List<String> = ["--user", "--scope", "--quiet", "-p", "MemoryMax=5G", "-p", "MemorySwapMax=1G", "-p", "TasksMax=1500", "-p", "CPUWeight=40", "nice", "-n", "10"]
+    run.extend(["unshare", "--user", "--map-auto", "--map-root-user", "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc"])
+    run.push(current_exe())
+    run.extend(args())
+    let inner = match Command.new("systemd-run").args(run).env(INSIDE, "yes").stdin(Stdio.Pipe).spawn() {
+        ok(c) => c,
+        err(e) => {
+            eprintln("the sandbox didn't start: {e}")
+            return 1
+        },
+    }
+    // Its input stays open for as long as this program runs, which is how it knows.
+    loop {
+        if let status = inner.wait_timeout(3_600_000) {
+            return status.code ?? 1
+        }
+    }
+}
+
+// Ends the judge that's inside when the one that started it has ended, killed too. With it goes
+// all that runs in its namespace. It's in a scope of its own, so nobody else would stop it.
+struct Follower {}
+
+impl Task for Follower {
+    fn run(own self) {
+        var said = List<u8>()
+        while read(mut said, 64) > 0 {
+            said.clear()
+        }
+        exit(1)
+    }
+}
+
+/// Makes this program, inside, end with the one that started it.
+pub fn follow() {
+    _ = unsafe { Thread.spawn(Follower {}) }
+}
+
+/// Collects the processes that have ended and that nobody waits for. A box leaves one behind each
+/// time, and inside, this program is the first process, to which those fall. `mine` is a child it
+/// waits for itself.
+pub fn collect(mine: u32?) {
+    if not inside() {
+        return
+    }
+    loop {
+        // What `waitid` fills in is 128 bytes, with the process's number at the fifth word.
+        var info = [0u8; 128]
+        // Any child that has ended, without waiting for one, and left as it is.
+        if unsafe { waitid(0, 0, info.as_mut_ptr(), 4 | 1 | 0x01000000) } != 0 {
+            return
+        }
+        let pid = u32(info[16]) | u32(info[17]) << 8 | u32(info[18]) << 16 | u32(info[19]) << 24
+        if pid == 0 or mine == some(pid) {
+            return
+        }
+        var status = 0i32
+        if unsafe { waitpid(i32.wrap(pid), addr_of(mut status), 1) } <= 0 {
+            return
+        }
+    }
+}
+
+fn must(program: str, with: List<String>) ! String {
+    match Command.new(String(program)).args(with).run() {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+/// Sets up the network inside: a loopback, and every address there is on it.
+pub fn set_up() ! String {
+    try must("ip", ["link", "set", "lo", "up"])
+    try must("ip", ["route", "add", "local", "default", "dev", "lo"])
+    // A machine without IPv6 has none to lead back.
+    match Command.new("ip").args(["-6", "route", "add", "local", "default", "dev", "lo"]).output() {
+        ok(_) => {},
+        err(e) => fail "{e}",
+    }
+}
+
+/// A place for one server.
+pub struct Pen {
+    /// The server's folder, as this machine names it.
+    pub folder: String
+    /// What it may read besides, each as this machine names it and as the server does.
+    pub shows: List<(String, String)> = []
+    // The folder that holds its /etc and its filter of system calls.
+    needs: String
+    filter: i32 = -1
+}
+
+impl Pen {
+    /// A place for a server whose folder is `folder`. `needs` is a folder for what the box needs.
+    pub fn new(folder: String, needs: String) -> Pen ! String {
+        var b = Pen { folder: folder.copy(), needs: needs.copy() }
+        if not inside() {
+            return b
+        }
+        let files = [("passwd", "root:x:0:0::/:/bin/false\nserver:x:{USER}:{USER}::/server:/bin/false\n"), ("group", "root:x:0:\nserver:x:{USER}:\n"), ("hosts", "127.0.0.1 localhost judge\n::1 localhost\n"), ("resolv.conf", "nameserver 127.0.0.1\noptions attempts:1 timeout:1\n"), ("nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")]
+        match fs.make_dir_all("{needs}/etc") {
+            ok => {},
+            err(e) => fail "{needs}/etc: {e}",
+        }
+        for (name, text) in files {
+            if let err(e) = fs.write_text("{needs}/etc/{name}", text) {
+                fail "{needs}/etc/{name}: {e}"
+            }
+        }
+        let rules = "{needs}/calls.bpf"
+        if let err(e) = fs.write(rules, call_filter()) {
+            fail "{rules}: {e}"
+        }
+        let path = "{rules}\u{0}"
+        b.filter = unsafe { open(path.as_ptr(), 0) }
+        if b.filter < 0 {
+            fail "{rules} can't be read"
+        }
+        // The folder is its user's, whom nothing else here belongs to.
+        try must("chown", ["-R", "-h", "{USER}:{USER}", folder.copy()])
+        return b
+    }
+
+    /// Shows it something of this machine's, read-only, at the same path or at another.
+    pub fn show(mut self, path: String, at: String) {
+        self.shows.push((path.copy(), at.copy()))
+    }
+
+    /// Gives its user the files that were put in the server's folder from outside.
+    pub fn hand_over(self) ! String {
+        if inside() {
+            try must("chown", ["-R", "-h", "{USER}:{USER}", self.folder.copy()])
+        }
+    }
+
+    /// How a server names its own folder.
+    pub fn home(self) -> String {
+        return if inside() { String("/server") } else { self.folder.copy() }
+    }
+
+    /// How a server names something it's shown.
+    pub fn named(self, path: String) -> String {
+        if inside() {
+            for (from, at) in self.shows {
+                if from == path {
+                    return at.copy()
+                }
+            }
+        }
+        return path.copy()
+    }
+
+    /// Runs a program in the box, in the server's folder.
+    pub fn command(self, program: List<String>) -> Command {
+        if not inside() {
+            return Command.new(program[0].copy()).args(program[1..]).dir(self.folder.copy()).ends_with_this()
+        }
+        var a: List<String> = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--hostname", "judge", "--new-session", "--die-with-parent", "--clearenv"]
+        a.extend(["--cap-drop", "ALL", "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID", "--cap-add", "CAP_SETPCAP"])
+        a.extend(["--ro-bind", "/usr", "/usr"])
+        for top in ["/lib", "/lib64", "/bin", "/sbin"] {
+            if let ok(some(link)) = fs.read_link(top) {
+                a.extend(["--symlink", link.target.copy(), String(top)])
+            } else if fs.is_dir(top) {
+                a.extend(["--ro-bind", String(top), String(top)])
+            }
+        }
+        a.extend(["--proc", "/proc", "--dev", "/dev", "--perms", "1777", "--size", "268435456", "--tmpfs", "/tmp"])
+        // bwrap makes the folders it needs its own user's only.
+        a.extend(["--perms", "0755", "--dir", "/etc", "--perms", "0755", "--dir", "/shown"])
+        for name in ["passwd", "group", "hosts", "resolv.conf", "nsswitch.conf"] {
+            a.extend(["--ro-bind", "{self.needs}/etc/{name}", "/etc/{name}"])
+        }
+        // Java keeps its settings and certificates in /etc, which hold nothing of this machine's.
+        let settings = match fs.list("/etc") {
+            ok(names) => names,
+            err(_) => List<String>(),
+        }
+        for name in settings {
+            if name.starts_with("java") or name == "ssl" or name == "ca-certificates" {
+                a.extend(["--ro-bind", "/etc/{name}", "/etc/{name}"])
+            }
+        }
+        for (from, at) in self.shows {
+            a.extend(["--ro-bind", from.copy(), at.copy()])
+        }
+        a.extend(["--bind", self.folder.copy(), "/server", "--chdir", "/server"])
+        a.extend(["--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/server", "--setenv", "LANG", "C.UTF-8", "--setenv", "TZ", "UTC", "--setenv", "USER", "server"])
+        a.extend(["--seccomp", "{self.filter}", "--"])
+        a.extend(["prlimit", "--fsize=1073741824", "--nproc=1200", "--core=0", "--nofile=8192"])
+        a.extend(["setpriv", "--reuid={USER}", "--regid={USER}", "--clear-groups", "--inh-caps=-all", "--bounding-set=-all", "--no-new-privs"])
+        a.extend(program)
+        // The last program that started has read the filter to its end.
+        _ = unsafe { lseek(self.filter, 0, 0) }
+        return Command.new("bwrap").args(a).pass(i64(self.filter))
+    }
+}
+
+// The system calls a server may not make, as the program the kernel runs on each: those that make
+// or enter namespaces, mount, trace, load code into the kernel, reach other processes' files, and
+// sockets of kinds a network namespace doesn't shut in.
+fn call_filter() -> List<u8> {
+    let denied = [101, 103, 135, 153, 155, 161, 163, 164, 165, 166, 167, 168, 169, 172, 173, 175, 176, 179, 180, 227, 246, 248, 249, 250, 272, 298, 303, 304, 308, 310, 311, 313, 320, 321, 323, 425, 426, 427, 428, 429, 430, 431, 432, 433, 438, 442]
+    let refuse = 0x00050001u32
+    var out = List<u8>()
+    // Another processor's calls have other numbers.
+    rule(mut out, 0x20, 0, 0, 4)
+    rule(mut out, 0x15, 1, 0, 0xC000003E)
+    rule(mut out, 0x06, 0, 0, 0x80000000)
+    rule(mut out, 0x20, 0, 0, 0)
+    rule(mut out, 0x35, 0, 1, 0x40000000)
+    rule(mut out, 0x06, 0, 0, refuse)
+    for n in denied {
+        rule(mut out, 0x15, 0, 1, u32.wrap(n))
+        rule(mut out, 0x06, 0, 0, refuse)
+    }
+    // `clone3`, whose flags can't be read here, isn't there, so `clone` is used.
+    rule(mut out, 0x15, 0, 1, 435)
+    rule(mut out, 0x06, 0, 0, 0x00050026)
+    // `clone` makes threads and processes but no namespaces.
+    rule(mut out, 0x15, 0, 4, 56)
+    rule(mut out, 0x20, 0, 0, 16)
+    rule(mut out, 0x45, 0, 1, 0x7E020000)
+    rule(mut out, 0x06, 0, 0, refuse)
+    rule(mut out, 0x20, 0, 0, 0)
+    // Sockets are local, IPv4, IPv6 or the kernel's list of addresses.
+    rule(mut out, 0x15, 0, 6, 41)
+    rule(mut out, 0x20, 0, 0, 16)
+    rule(mut out, 0x15, 4, 0, 1)
+    rule(mut out, 0x15, 3, 0, 2)
+    rule(mut out, 0x15, 2, 0, 10)
+    rule(mut out, 0x15, 1, 0, 16)
+    rule(mut out, 0x06, 0, 0, 0x00050061)
+    rule(mut out, 0x06, 0, 0, 0x7FFF0000)
+    return out
+}
+
+// An instruction of the kernel's: what it does, how far it jumps if it's so and if it isn't, and
+// its number.
+fn rule(out: mut List<u8>, code: u8, yes: u8, no: u8, k: u32) {
+    out.push(code)
+    out.push(0)
+    out.push(yes)
+    out.push(no)
+    for shift in [0u32, 8, 16, 24] {
+        out.push(u8.wrap(k >> shift))
+    }
+}
+
+/// Sees every name a server asks for and every connection it tries to make.
+pub struct Witness {
+    fd: i32 = -1
+}
+
+impl Witness {
+    pub fn new() -> Witness ! String {
+        if not inside() {
+            return Witness()
+        }
+        // Every packet there is, from its IP header on.
+        let fd = unsafe { socket(17, 2 | 2048, 0x0300) }
+        if fd < 0 {
+            fail String("the network can't be watched")
+        }
+        var f = List<u8>()
+        rule(mut f, 0x30, 0, 0, 0)
+        rule(mut f, 0x54, 0, 0, 0xF0)
+        rule(mut f, 0x15, 0, 7, 0x40)
+        // IPv4: all of UDP, and of TCP what opens a connection.
+        rule(mut f, 0x30, 0, 0, 9)
+        rule(mut f, 0x15, 12, 0, 17)
+        rule(mut f, 0x15, 0, 12, 6)
+        rule(mut f, 0xB1, 0, 0, 0)
+        rule(mut f, 0x50, 0, 0, 13)
+        rule(mut f, 0x54, 0, 0, 0x12)
+        rule(mut f, 0x15, 7, 8, 2)
+        rule(mut f, 0x15, 0, 7, 0x60)
+        rule(mut f, 0x30, 0, 0, 6)
+        rule(mut f, 0x15, 4, 0, 17)
+        rule(mut f, 0x15, 0, 4, 6)
+        rule(mut f, 0x30, 0, 0, 53)
+        rule(mut f, 0x54, 0, 0, 0x12)
+        rule(mut f, 0x15, 0, 1, 2)
+        rule(mut f, 0x06, 0, 0, 65535)
+        rule(mut f, 0x06, 0, 0, 0)
+        // `struct sock_fprog`: how many instructions there are, then where they are.
+        var program = List<u8>()
+        let n = f.len() / 8
+        let at = unsafe { f.as_ptr().addr() }
+        program.extend([u8.wrap(n), u8.wrap(n >> 8), 0, 0, 0, 0, 0, 0])
+        for i in 0u32..8 {
+            program.push(u8.wrap(at >> (i * 8)))
+        }
+        if unsafe { setsockopt(fd, 1, 26, program.as_ptr(), 16) } != 0 {
+            fail String("the network's watch can't be narrowed")
+        }
+        return Witness { fd: fd }
+    }
+
+    /// What was tried since it was last asked: `looked up NAME`, or `tcp ADDRESS:PORT`. A
+    /// connection to `port`, which is the server's own, isn't.
+    pub fn read(self, port: u16) -> List<String> {
+        var out = List<String>()
+        if self.fd < 0 {
+            return out
+        }
+        loop {
+            var data: List<u8> = [0; 2048]
+            var from: List<u8> = [0; 32]
+            var size = 32u32
+            let n = unsafe { recvfrom(self.fd, data.as_mut_ptr(), 2048, 64, from.as_mut_ptr(), addr_of(mut size)) }
+            if n <= 0 {
+                break
+            }
+            // Each packet passes twice on a loopback: out, then in.
+            if from[10] != 4 {
+                continue
+            }
+            if let what = tried(data[..usize.wrap(n)], port) {
+                if not out.contains(what) {
+                    out.push(what)
+                }
+            }
+        }
+        return out
+    }
+}
+
+fn two(p: List<u8>, at: usize) -> u16 {
+    return u16.wrap((u32(p[at]) << 8) | u32(p[at + 1]))
+}
+
+fn tried(p: List<u8>, port: u16) -> String? {
+    if p.len() < 28 {
+        return none
+    }
+    let v6 = p[0] & 0xF0 == 0x60
+    let start = if v6 { 40usize } else { usize(p[0] & 15) * 4 }
+    if p.len() < start + 8 {
+        return none
+    }
+    let kind = if v6 { p[6] } else { p[9] }
+    let to = two(p, start + 2)
+    var address = String()
+    if v6 {
+        for i in 0usize..8 {
+            let part = two(p, 24 + i * 2)
+            address.push_str("{if i > 0 { ":" } else { "" }}{part:x}")
+        }
+        address = "[{address}]"
+    } else {
+        address = "{p[16]}.{p[17]}.{p[18]}.{p[19]}"
+    }
+    if kind == 6 {
+        if to == port and (address == "127.0.0.1" or v6) {
+            return none
+        }
+        return some("tcp {address}:{to}")
+    }
+    if to == 53 {
+        // A question's name is after the headers, a length before each part.
+        var name = String()
+        var i = start + 20
+        while i < p.len() and p[i] != 0 {
+            let n = usize(p[i])
+            if n > 63 or i + n >= p.len() {
+                break
+            }
+            if not name.is_empty() {
+                name.push_str(".")
+            }
+            name.push_str(decode_lossy(p, i + 1, i + 1 + n))
+            i += n + 1
+        }
+        return some("looked up {name}")
+    }
+    let source = two(p, start)
+    // An answer to a question isn't one.
+    return if source == 53 { none } else { some("udp {address}:{to}") }
+}

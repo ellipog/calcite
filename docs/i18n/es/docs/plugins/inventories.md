@@ -301,6 +301,7 @@ Solicita `commands`, `world_write` y `whole_world`. Lo que tiene desaparece cuan
 | Llamada | Qué hace |
 | --- | --- |
 | `menu_open`, `menu_close` | Abre un menú cuando termina la llamada, y cierra el que tenga el jugador. Un yunque, una mesa de trabajo y otros menús que funcionan por sí mismos no necesitan estar sobre nada, y el de un comerciante recibe `offers`. |
+| `menu_leave` | Cierra un menú sin avisar al cliente, que lo muestra hasta que se abre el siguiente. El puntero del ratón se queda donde está. |
 | `menu_info` | El menú que un jugador tiene abierto. |
 | `menu_set_title`, `menu_refresh` | Cambia su título, y envía de nuevo al jugador todo lo que contiene. |
 | `menu_property`, `menu_set_property` | Un número que muestra, como el coste de un yunque. |

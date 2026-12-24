@@ -1,16 +1,16 @@
 module jrt.collectors
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BOX, CHARACTERISTICS, COLLECTOR_IMPL, CONCURRENT_HASH_MAP, DOUBLE_SUMMARY_STATISTICS, HASH_MAP, HASH_SET, ILLEGAL_STATE_EXCEPTION, INT_SUMMARY_STATISTICS, LONG_SUMMARY_STATISTICS, NULL_POINTER_EXCEPTION, PARTITION}
+import jrt.classes.{BOX, CHARACTERISTICS, COLLECTOR, COLLECTOR_ADD, COLLECTOR_FINISH, COLLECTOR_IMPL, COLLECTOR_JOIN, COLLECTOR_START, CONCURRENT_HASH_MAP, DOUBLE_SUMMARY_STATISTICS, HASH_MAP, HASH_SET, ILLEGAL_STATE_EXCEPTION, INT_SUMMARY_STATISTICS, LINKED_HASH_SET, LONG_SUMMARY_STATISTICS, NULL_POINTER_EXCEPTION, PARTITION}
 import jrt.data.{Data, Str}
-import jrt.functions.{compare, constant}
+import jrt.functions.{compare, constant, identity}
 import jrt.iterators.{array_items, elements, gathered}
 import jrt.lang.{library_enum}
 import jrt.lists.{fixed_list}
 import jrt.maps.{fixed_map, pairs_of}
 import jrt.object.{box_bool, box_double, box_int, box_long, hash_of, text_of}
 import jrt.optionals.{of_nullable}
-import jrt.sets.{fixed_set}
+import jrt.sets.{fixed_set, unmodifiable_set}
 import jrt.table.{Table}
 import jrt.vm.{Vm}
 
@@ -48,8 +48,14 @@ const PARTITIONING: i32 = 25
 const TO_MAP: i32 = 26
 const TO_FIXED_MAP: i32 = 27
 const TEEING: i32 = 28
-/// The plugin's own: its supplier, accumulator and finisher or null.
+/// The plugin's own: its supplier, accumulator and finisher or null, and its combiner or what to ask for it.
 const OWN: i32 = 29
+
+/// What a collector says of itself, each as a bit of a number: these are the first two and the last.
+const CONCURRENT: i32 = 1
+const UNORDERED: i32 = 2
+const AS_IT_IS: i32 = 4
+const SAID: [(i32, str); 3] = [(CONCURRENT, "CONCURRENT"), (UNORDERED, "UNORDERED"), (AS_IT_IS, "IDENTITY_FINISH")]
 
 fn collector(vm: mut Vm, which: i32, a: Ref, b: Ref, c: Ref, d: Ref) -> Ref {
     let o = vm.new_object(COLLECTOR_IMPL)
@@ -74,10 +80,24 @@ pub fn opened(vm: mut Vm, c: Ref) -> Ref ! Thrown {
     let make = try (vm.hooks.supplier)(mut vm, c)
     let take = try (vm.hooks.accumulator)(mut vm, c)
     let about = try (vm.hooks.characteristics)(mut vm, c)
-    let identity = characteristic(mut vm, "IDENTITY_FINISH")
+    let xs = try elements(mut vm, about)
+    let said = said_of(mut vm, xs)
     // Java never asks for the finisher of one that says it does nothing.
-    let last = if (try elements(mut vm, about)).contains(identity) { NULL } else { try (vm.hooks.finisher)(mut vm, c) }
-    return collector(mut vm, OWN, make, take, last, NULL)
+    let last = if said & AS_IT_IS != 0 { NULL } else { try (vm.hooks.finisher)(mut vm, c) }
+    let o = collector(mut vm, OWN, make, take, last, c)
+    vm.put_i(o, 1, said)
+    return o
+}
+
+fn said_of(vm: mut Vm, about: List<Ref>) -> i32 {
+    var out: i32 = 0
+    for (bit, name) in SAID {
+        let one = characteristic(mut vm, String(name))
+        if about.contains(one) {
+            out |= bit
+        }
+    }
+    return out
 }
 
 //@ java/util/stream/Collector$Characteristics.*:Ljava/util/stream/Collector$Characteristics;
@@ -348,8 +368,11 @@ pub fn of(vm: mut Vm, make: Ref, take: Ref, join: Ref, about: Ref) -> Ref ! Thro
     try vm.not_null(make)
     try vm.not_null(take)
     try vm.not_null(join)
-    _ = try array_items(vm, about)
-    return collector(mut vm, OWN, make, take, NULL, NULL)
+    let xs = try array_items(vm, about)
+    let o = collector(mut vm, OWN, make, take, NULL, join)
+    let said = said_of(mut vm, xs)
+    vm.put_i(o, 1, said | AS_IT_IS)
+    return o
 }
 
 //@ java/util/stream/Collector.of(Ljava/util/function/Supplier;Ljava/util/function/BiConsumer;Ljava/util/function/BinaryOperator;Ljava/util/function/Function;[Ljava/util/stream/Collector$Characteristics;)Ljava/util/stream/Collector;
@@ -358,8 +381,11 @@ pub fn of_finished(vm: mut Vm, make: Ref, take: Ref, join: Ref, last: Ref, about
     try vm.not_null(take)
     try vm.not_null(join)
     try vm.not_null(last)
-    _ = try array_items(vm, about)
-    return collector(mut vm, OWN, make, take, last, NULL)
+    let xs = try array_items(vm, about)
+    let o = collector(mut vm, OWN, make, take, last, join)
+    let said = said_of(mut vm, xs)
+    vm.put_i(o, 1, said)
+    return o
 }
 
 // Running them.
@@ -578,9 +604,13 @@ pub fn add(vm: mut Vm, c: Ref, into: Ref, x: Ref) ! Thrown {
 fn add_pair(vm: mut Vm, c: Ref, map: Ref, x: Ref) ! Thrown {
     let key_of = vm.peek_r(c, 0)
     let value_of = vm.peek_r(c, 1)
-    let merge = vm.peek_r(c, 2)
     let key = try (vm.hooks.apply)(mut vm, key_of, x)
     let value = try (vm.hooks.apply)(mut vm, value_of, x)
+    try put_pair(mut vm, c, map, key, value)
+}
+
+fn put_pair(vm: mut Vm, c: Ref, map: Ref, key: Ref, value: Ref) ! Thrown {
+    let merge = vm.peek_r(c, 2)
     if merge != NULL {
         _ = try (vm.hooks.merge)(mut vm, map, key, value, merge)
         return
@@ -658,7 +688,8 @@ pub fn finish(vm: mut Vm, c: Ref, from: Ref) -> Ref ! Thrown {
         },
         OWN => {
             let last = vm.peek_r(c, 2)
-            return if last == NULL { from } else { try (vm.hooks.apply)(mut vm, last, from) }
+            let is_done = last == NULL or vm.peek_i(c, 1) & AS_IT_IS != 0
+            return if is_done { from } else { try (vm.hooks.apply)(mut vm, last, from) }
         },
         GROUPING => {
             let set = try (vm.hooks.entry_set)(mut vm, from)
@@ -698,6 +729,204 @@ pub fn finish(vm: mut Vm, c: Ref, from: Ref) -> Ref ! Thrown {
         },
         _ => return from,
     }
+}
+
+/// Puts what the second gathered to what the first did, and gives what has both.
+fn joined(vm: mut Vm, c: Ref, into: Ref, other: Ref) -> Ref ! Thrown {
+    let a = vm.peek_r(c, 0)
+    let b = vm.peek_r(c, 1)
+    let which = vm.peek_i(c, 0)
+    match which {
+        TO_LIST | TO_FIXED_LIST | TO_SET | TO_FIXED_SET | TO_COLLECTION => {
+            for x in try gathered(mut vm, other) {
+                _ = try (vm.hooks.add)(mut vm, into, x)
+            }
+        },
+        OWN => {
+            let f = try own_join(mut vm, c)
+            return try (vm.hooks.apply_two)(mut vm, f, into, other)
+        },
+        JOINING => {
+            let count = vm.peek_l(other, COUNT)
+            let had = vm.peek_l(into, COUNT)
+            let between = if had > 0 and count > 0 { try text_of(mut vm, a) } else { String() }
+            let shown = try vm.text(other)
+            if let Text(s) = mut vm.objects[into.page()].value[into.slot()].data {
+                s.text.push_str(between)
+                s.text.push_str(shown)
+                s.units += i32.wrap(between.utf16_len() + shown.utf16_len())
+            }
+            vm.put_l(into, COUNT, had + count)
+        },
+        COUNTING | SUM_INT | SUM_LONG | MEAN_INT | MEAN_LONG => {
+            for at in [COUNT, SUM] {
+                let both = vm.peek_l(into, at) + vm.peek_l(other, at)
+                vm.put_l(into, at, both)
+            }
+        },
+        SUM_DOUBLE | MEAN_DOUBLE => {
+            join_doubles(mut vm, into, other, SUM)
+            let both = vm.peek_l(into, COUNT) + vm.peek_l(other, COUNT)
+            vm.put_l(into, COUNT, both)
+        },
+        STATS_INT | STATS_LONG => try combine(mut vm, into, other),
+        STATS_DOUBLE => try combine_doubles(mut vm, into, other),
+        LEAST | GREATEST | REDUCING_ANY => {
+            if vm.peek_l(other, COUNT) > 0 {
+                let x = vm.peek_r(other, 0)
+                try add(mut vm, c, into, x)
+            }
+        },
+        REDUCING => {
+            let (had, x) = (vm.peek_r(into, 0), vm.peek_r(other, 0))
+            let now = try (vm.hooks.apply_two)(mut vm, b, had, x)
+            vm.put_r(into, 0, now)
+        },
+        MAPPING | FILTERING | FLAT_MAPPING | THEN => return try joined(mut vm, b, into, other),
+        GROUPING | TO_MAP | TO_FIXED_MAP => {
+            let set = try (vm.hooks.entry_set)(mut vm, other)
+            for e in try gathered(mut vm, set) {
+                let key = try (vm.hooks.get_key)(mut vm, e)
+                let value = try (vm.hooks.get_value)(mut vm, e)
+                if which != GROUPING {
+                    try put_pair(mut vm, c, into, key, value)
+                    continue
+                }
+                let had = try (vm.hooks.map_get)(mut vm, into, key)
+                let now = if had == NULL { value } else { try joined(mut vm, b, had, value) }
+                if now != had {
+                    _ = try (vm.hooks.map_put)(mut vm, into, key, now)
+                }
+            }
+        },
+        _ => {
+            // Two sides of a partition, or two collectors at once.
+            let one = if which == TEEING { a } else { b }
+            for (at, inner) in [one, b].enumerate() {
+                let (had, x) = (vm.peek_r(into, at), vm.peek_r(other, at))
+                let now = try joined(mut vm, inner, had, x)
+                vm.put_r(into, at, now)
+            }
+        },
+    }
+    return into
+}
+
+fn join_doubles(vm: mut Vm, into: Ref, other: Ref, at: usize) {
+    let plain = vm.peek_d(into, at + 2) + vm.peek_d(other, at + 2)
+    let (sum, lost) = (vm.peek_d(other, at), vm.peek_d(other, at + 1))
+    add_double(mut vm, into, at, sum)
+    add_double(mut vm, into, at, -lost)
+    vm.put_d(into, at + 2, plain)
+}
+
+// The four functions of a collector, for a plugin that runs one itself or wraps it in one of its own.
+
+fn part_of(vm: mut Vm, class: i32, c: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, 0, c)
+    return o
+}
+
+//@ java/util/stream/Collectors$CollectorImpl.supplier()Ljava/util/function/Supplier;
+pub fn supplier(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) == OWN {
+        return vm.peek_r(this, 0)
+    }
+    return part_of(mut vm, COLLECTOR_START, this)
+}
+
+//@ java/util/stream/Collectors$CollectorImpl.accumulator()Ljava/util/function/BiConsumer;
+pub fn accumulator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) == OWN {
+        return vm.peek_r(this, 1)
+    }
+    return part_of(mut vm, COLLECTOR_ADD, this)
+}
+
+//@ java/util/stream/Collectors$CollectorImpl.combiner()Ljava/util/function/BinaryOperator;
+pub fn combiner(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) == OWN {
+        return try own_join(mut vm, this)
+    }
+    return part_of(mut vm, COLLECTOR_JOIN, this)
+}
+
+// The combiner of a plugin's own, which is asked for only here, as no stream runs in parts.
+fn own_join(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    let from = vm.peek_r(c, 3)
+    return if vm.is_a(from, COLLECTOR) { try (vm.hooks.combiner)(mut vm, from) } else { from }
+}
+
+//@ java/util/stream/Collectors$CollectorImpl.finisher()Ljava/util/function/Function;
+pub fn finisher(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) == OWN {
+        let last = vm.peek_r(this, 2)
+        return if last == NULL { identity(mut vm) } else { last }
+    }
+    return part_of(mut vm, COLLECTOR_FINISH, this)
+}
+
+//@ java/util/stream/Collectors$CollectorImpl.characteristics()Ljava/util/Set;
+pub fn characteristics(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let said = says(mut vm, this)
+    let set = vm.new_with(LINKED_HASH_SET, Data.Table(Table.new(true, -1)))
+    for (bit, name) in SAID {
+        if said & bit != 0 {
+            let one = characteristic(mut vm, String(name))
+            _ = try (vm.hooks.add)(mut vm, set, one)
+        }
+    }
+    return try unmodifiable_set(mut vm, set)
+}
+
+// Who skips the finisher of one that says it does nothing gets what it gathered into. A partition's
+// isn't the map it gives, so it doesn't say so here, though Java's does.
+fn says(vm: mut Vm, c: Ref) -> i32 {
+    let a = vm.peek_r(c, 0)
+    let b = vm.peek_r(c, 1)
+    let concurrent = concurrent_class(mut vm)
+    return match vm.peek_i(c, 0) {
+        TO_LIST | TO_COLLECTION | STATS_INT | STATS_LONG | STATS_DOUBLE => AS_IT_IS,
+        TO_SET => UNORDERED | AS_IT_IS,
+        TO_FIXED_SET => UNORDERED,
+        MAPPING | FILTERING | FLAT_MAPPING => says(mut vm, b),
+        THEN => says(mut vm, b) & ~AS_IT_IS,
+        GROUPING => (says(mut vm, b) & AS_IT_IS) | if vm.peek_r(c, 2) == concurrent { CONCURRENT | UNORDERED } else { 0 },
+        TO_MAP => AS_IT_IS | if vm.peek_r(c, 3) == concurrent { CONCURRENT | UNORDERED } else { 0 },
+        TEEING => says(mut vm, a) & says(mut vm, b) & ~AS_IT_IS,
+        OWN => vm.peek_i(c, 1),
+        _ => 0,
+    }
+}
+
+//@ calcite/CollectorStart.get()Ljava/lang/Object;
+pub fn run_start(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = vm.peek_r(this, 0)
+    return try start(mut vm, c)
+}
+
+//@ calcite/CollectorAdd.accept(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn run_add(vm: mut Vm, this: Ref, into: Ref, x: Ref) ! Thrown {
+    try vm.not_null(into)
+    let c = vm.peek_r(this, 0)
+    try add(mut vm, c, into, x)
+}
+
+//@ calcite/CollectorJoin.apply(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn run_join(vm: mut Vm, this: Ref, into: Ref, other: Ref) -> Ref ! Thrown {
+    try vm.not_null(into)
+    try vm.not_null(other)
+    let c = vm.peek_r(this, 0)
+    return try joined(mut vm, c, into, other)
+}
+
+//@ calcite/CollectorFinish.apply(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn run_finish(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(from)
+    let c = vm.peek_r(this, 0)
+    return try finish(mut vm, c, from)
 }
 
 // `IntSummaryStatistics` and the other two. The places of their numbers.
@@ -774,6 +1003,18 @@ pub fn combine(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
     vm.put_l(this, STAT_SUM, sum)
     vm.put_l(this, STAT_MIN, if low < least { low } else { least })
     vm.put_l(this, STAT_MAX, if high > most { high } else { most })
+}
+
+//@ java/util/DoubleSummaryStatistics.combine(Ljava/util/DoubleSummaryStatistics;)V
+pub fn combine_doubles(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try vm.not_null(this)
+    let count = vm.peek_l(this, STAT_COUNT) + try vm.get_l(other, STAT_COUNT)
+    let least = end_double(vm.peek_d(this, STAT_DOUBLE_MIN), vm.peek_d(other, STAT_DOUBLE_MIN), false)
+    let most = end_double(vm.peek_d(this, STAT_DOUBLE_MAX), vm.peek_d(other, STAT_DOUBLE_MAX), true)
+    vm.put_l(this, STAT_COUNT, count)
+    join_doubles(mut vm, this, other, STAT_SUM)
+    vm.put_d(this, STAT_DOUBLE_MIN, least)
+    vm.put_d(this, STAT_DOUBLE_MAX, most)
 }
 
 //@ java/util/IntSummaryStatistics.getCount()J

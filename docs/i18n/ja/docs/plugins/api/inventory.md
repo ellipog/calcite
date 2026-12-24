@@ -292,7 +292,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 
-結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、パケットが使うコンテナーIDの`id`（自分のものは0）、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`、金床に入力された`name`、商人が売るものの`offers`。
+結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、パケットが使うコンテナーIDの`id`（自分のものは0）、プレイヤーのメニューが最後に使ったIDの`last_id`（1から100までで、次のメニューはその次）、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`、金床に入力された`name`、商人が売るものの`offers`。
 
 ## inventory_find
 
@@ -347,7 +347,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 | `menu` | `str` | メニュータイプのID。空ならブロックまたはエンティティに合わせます。 |
 | `title` | `bytes` | NBTテキストコンポーネントのタイトル。空なら元のタイトルです。 |
-| `over` | `bytes` | 表示するもの。`inventory_find`と同じ`player`、`ender_chest`、`entity`、`block`、`container`で、新しいものにはプラグインが好きな番号を付けます。金床のようにそれだけで動くメニューなら空にします。プレイヤーのワールドの位置の`station`なら、そのブロックで同じメニューを開き、`stay`が1でなければ離れると閉じます。`menu_set_offers`が受け取るのと同じリストの`offers`なら、それを売る商人のメニューです。 |
+| `over` | `bytes` | 表示するもの。`inventory_find`と同じ`player`、`ender_chest`、`entity`、`block`、`container`で、新しいものにはプラグインが好きな番号を付けます。金床のようにそれだけで動くメニューなら空にします。プレイヤーのワールドの位置の`station`なら、そのブロックで同じメニューを開き、`stay`が1でなければ離れると閉じます。`keep`が1なら、そのメニュー自身のスロットにあるものはプラグインのもののままで、閉じてもプレイヤーには戻りません。1から100までの`id`は、次の番号の代わりに使うコンテナーIDです。`menu_set_offers`が受け取るのと同じリストの`offers`なら、それを売る商人のメニューです。 |
 | `items` | `bytes` | 新しいコンテナ、またはそれだけで動くメニューに最初から入っているもの。`inventory_read`が返す形です。空なら何も入りません。 |
 
 結果: `i64`. メニューの番号。開いたあと`menu_info`が返すものです。
@@ -538,3 +538,21 @@ int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_
 | `data` | `bytes` | アイテムスタックから先のパケットのバイト列。後ろに続きがあってもかまいません。 |
 
 結果: `bytes`. NBTのコンパウンド。`item`はNBTのアイテムスタックで、何もなければ省かれます。`size`はそれが使ったバイト数。
+
+## menu_leave
+
+呼び出しが終わると、プレイヤーが開いているメニューをクライアントに知らせずに閉じます。クライアントは、代わりに別のメニューが開くまで、または`menu_close`まで、そのメニューを表示し続けます。マウスポインターの位置も変わりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+成功時は 0 を返します。
