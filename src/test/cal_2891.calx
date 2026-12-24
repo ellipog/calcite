@@ -731,7 +731,13 @@ fn full_save(f: mut Files, n: i32) {
 fn crashes(f: Files, n: i32, what: str) {
     let case = "{f.case}-crash"
     copy_dir_all("{f.case}/world", "{case}/world")!
-    copy_dir_all("{f.case}/rescue", "{case}/rescue")!
+    // A merge may move its file into place meanwhile, so it's copied till none does.
+    var tries = 0
+    while let err(why) = copy_dir_all("{f.case}/rescue", "{case}/rescue") {
+        tries += 1
+        check(tries < 100, "{what}, the journal can't be copied: {why}")
+        remove_dir_all("{case}/rescue")!
+    }
     var had = 0i64
     for t in 1i64..100 {
         if read("{case}/world/level.dat")! == level(t) { had = t }
@@ -811,6 +817,65 @@ fn level_after_a_new_file(dir: String, name: str, merge_from: u64) {
     full_save(mut f, n + 2)
     _ = f.done()
     crashes(f, n + 2, "after the next full save")
+    _ = f.stop()
+    check(f.journals() == 0, "a clean stop left its journal")
+}
+
+// A batch of `count` saves of 400 bytes that hardly get smaller, none of them the player's or `level.dat`.
+fn fill(f: mut Files, count: i32) {
+    f.tick += 1
+    var saves = List<Save>()
+    for i in 0..count {
+        var x = u32.wrap(f.tick * 1000) + u32.wrap(i) + 1
+        var bytes = List<i8>()
+        for _ in 0..400 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 17)
+            x = x ^ (x << 5)
+            bytes.push(i8.wrap(x))
+        }
+        saves.push(Save.Data(Identifier { namespace: "test", path: "fill_{f.tick}_{i}" }, compound([("bytes", Tag.ByteArray(bytes))])))
+    }
+    f.saving.snapshot(f.tick, saves, batch_seq: f.tick)
+    _ = f.done()
+}
+
+// A `level.dat` that's written late is the last one the journal has, but its newest file was started before
+// that, and names the one the world had then. As soon as there's a newer one, a merge of the files before
+// would drop it, and the next start refuse the journal. The journal is full `before` the full save whose
+// `level.dat` waits, or after it.
+fn level_after_a_merge(dir: String, name: str, before: bool) {
+    var f = open_files(dir, name)
+    open_small(mut f, 4000, 0)
+    full_save(mut f, 2)
+    _ = f.done()
+    if before { fill(mut f, 16) }
+    let backup = "{f.case}/world/level.dat_old"
+    if is_file(backup.copy()) { remove_file(backup.copy())! }
+    make_dir_all("{backup}/kept")!
+    full_save(mut f, 3)
+    let lines = f.done()
+    if not before {
+        fill(mut f, 16)
+        fill(mut f, 1)
+    }
+    check(f.saving.kept_for_test().files == 1 and read("{f.case}/world/level.dat")! == level(2), "level.dat doesn't wait: {lines}")
+    remove_dir_all(backup)!
+    check(f.whole() and read("{f.case}/world/level.dat")! == level(3), "level.dat isn't written once it can be")
+    crashes(f, 3, "once level.dat can be written")
+    var old = numbers("{f.case}/rescue")
+    _ = old.pop()
+    var n = 3
+    while n < 9 or numbers("{f.case}/rescue").any(|k| old.contains(k)) {
+        n += 1
+        check(n < 90, "{old} are never merged: {numbers("{f.case}/rescue")}")
+        snapshot(mut f, n)
+        _ = f.done()
+        crashes(f, n, "with the files being merged that have the world's level.dat")
+    }
+    full_save(mut f, n + 1)
+    _ = f.done()
+    crashes(f, n + 1, "after the next full save")
     _ = f.stop()
     check(f.journals() == 0, "a clean stop left its journal")
 }
@@ -1582,6 +1647,10 @@ pub fn main() {
     level_after_a_new_file(dir, "level-beside", 0)
     level_after_a_new_file(dir, "level-again", 1 << 30)
     println("ok level_after_a_new_file")
+    level_after_a_merge(dir, "level-merged", true)
+    println("ok level_after_a_merge, full before")
+    level_after_a_merge(dir, "level-merged-later", false)
+    println("ok level_after_a_merge")
     stops_without_the_journal(dir)
     println("ok stops_without_the_journal")
     no_older_record_wins(dir)

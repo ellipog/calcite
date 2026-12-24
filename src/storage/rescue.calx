@@ -33,7 +33,10 @@
 /// journal of its own, synced, before it writes it, so a chunk's newest record, by tick, is never
 /// older than the region file's. A full save has the journal go on in a new file, and the files
 /// before stay until the chunk threads say their chunks are on the disk; a clean stop removes them
-/// all. The entity threads' journals let go of a full save's records only once the saver's holds no
+/// all. The full save's own files are written meanwhile (CAL-3049, D2647): the new file starts once
+/// they're all in the journal, and their records are let go of once they're on the disk, with another
+/// new file, which names the `level.dat` there is by then. The first names none, as the world may have
+/// either. The entity threads' journals let go of a full save's records only once the saver's holds no
 /// file but those it still needs, so none holds a chunk's newer write the saver's older snapshot
 /// would be recovered without (CAL-1945, D2322). Each record is marked, in memory only, with the number
 /// of the last full save whose base came before it was taken: once the threads say they've written
@@ -5204,6 +5207,8 @@ struct Merge {
     records: List<(String, LatestMeta)>
     stop: Receiver<bool>
     done: Sender<Merged>
+    // What it waits for before its file is moved into its place, in a test.
+    pause: Receiver<bool>? = none
 }
 
 impl Task for Merge {
@@ -5237,6 +5242,7 @@ impl Merge {
             },
         }
         try file.close()
+        if let p = mut self.pause { _ = p.wait() }
         try rename_synced(temp, self.into.copy())
         return out
     }
@@ -5371,6 +5377,20 @@ pub struct Journal {
     // last let go of a key: only files up to it may have a newer record of one than an older file.
     stuck: bool = false
     forgot: u64 = 0
+    // The full save whose files are being written while it goes on, by its number, and whether the file it
+    // writes may not name the `level.dat` the world has, for that or as one was written late (CAL-3049): no
+    // merge then lets go of a record of one.
+    writing: u64? = none
+    unnamed: bool = false
+    // Where a file that's to name it couldn't be started: how many batches after that it's tried again,
+    // twice as many each time, and at how many batches in all that is.
+    name_wait: u64 = 0
+    name_at: u64 = 0
+    // The last full save before the first one whose files aren't known to be on the disk, none where
+    // every one's are: no prune lets go of what was taken after its base.
+    unsaved_from: u64? = none
+    // What the next merge waits for before its file is moved into its place, in a test.
+    merge_pause: Receiver<bool>? = none
     /// Lines for the log that don't say that the last batch failed.
     pub notes: List<Entry> = []
 }
@@ -5438,6 +5458,15 @@ impl Journal {
         }
     }
 
+    /// Has the next merge wait, once its file is written beside its place, till something's sent or the
+    /// sender's gone (for tests).
+    pub fn pause_merge(mut self) -> Sender<bool> {
+        let pause = Receiver<bool>()
+        let go = pause.sender()
+        self.merge_pause = some(pause)
+        return go
+    }
+
     /// Injects a single post-write sync failure on the next `add()` frame (for tests).
     pub fn fail_next_sync(mut self) {
         self.fail_syncs(1)
@@ -5466,7 +5495,8 @@ impl Journal {
     // A new journal file started after the newest of its prefix, with its header and what `keep`
     // keeps as one batch, synced; and, with `older`, those before it removed. Returns `false` and
     // preserves the previous journal file and metadata intact if retained records cannot be read
-    // and validated or if writing/opening the replacement fails.
+    // and validated or if writing/opening the replacement fails. Never while a full save's files are
+    // being written: it names the `level.dat` there is, and the world may then have another.
     fn start_file(mut self, keep: Keep, older: bool, lines: mut List<Entry>) -> bool {
         self.stop_merge()
         var want = Map<String, LatestMeta>()
@@ -5481,7 +5511,8 @@ impl Journal {
             let kept = match keep {
                 Keep.Nothing => false,
                 Keep.Spatial => spatial(key),
-                Keep.Since(from, keys) => spatial(key) and (m.gen >= from or keys.contains(key)),
+                // A file's record is still held only where a base hasn't let go of it.
+                Keep.Since(from, keys) => not spatial(key) or m.gen >= from or keys.contains(key),
                 Keep.All => true,
             }
             if kept {
@@ -5594,6 +5625,7 @@ impl Journal {
             Keep.All => {},
             _ => self.forgot = n - 1,
         }
+        self.unnamed = false
         self.closed = []
         self.merge_due = false
         self.shared = not shared_frames.is_empty()
@@ -5695,6 +5727,8 @@ impl Journal {
         self.tail = false
         self.lost = false
         self.passed_by = 0
+        self.name_wait = 0
+        self.name_at = 0
         if self.renewed {
             self.renewed = false
             self.renewed_at = n
@@ -5720,8 +5754,25 @@ impl Journal {
     // failed may be after the last one it has: that's written over first, or it would stay in the file
     // that's closed (CAL-2891).
     fn apart(self) -> bool {
-        if self.setup.prefix != SAVER or self.file == none or self.shared or self.tail { return false }
+        if self.setup.prefix != SAVER or not self.may_close() { return false }
         return self.held() > self.setup.merge_from and not self.overdue()
+    }
+
+    // Whether the file it writes may be closed for a new one, by what's in it.
+    fn may_close(self) -> bool { return self.file != none and not self.shared and not self.tail }
+
+    /// Whether the next batch starts another file than the one it writes, as far as it knows (CAL-3049).
+    pub fn starts_next(self) -> bool {
+        return self.renewed or self.lost or self.passed_by != 0 or self.file == none
+    }
+
+    // A file that's to name the world's `level.dat` couldn't be started, so it's tried again some batches
+    // later: whether it's the first time.
+    fn put_off_name(mut self) -> bool {
+        let first = self.name_wait == 0
+        self.name_wait = if first { NAME_FIRST } else { (self.name_wait * 2).min(NAME_MOST) }
+        self.name_at = self.batches + self.name_wait
+        return first
     }
 
     // Whether a full save's prune hasn't come yet though the next full save has.
@@ -5729,35 +5780,41 @@ impl Journal {
         return self.closed.any(|f| f.newest + 1 < self.gen)
     }
 
-    // It goes on in a new, empty file, the one before closed, unless that has no batch. The number
-    // between the two is left for what a merge makes of the closed ones. Where the new one can't
-    // be started, it goes on in the one before, and the line says why.
-    fn rotate(mut self) ! String {
-        if self.seq == 0 { return }
+    // It goes on in a new, empty file, the one before closed. One with no batch it goes on in, but with
+    // `always`, which removes it. The number between the two is left for what a merge makes of the closed
+    // ones. Where the new one can't be started, it goes on in the one before, and the line says why.
+    // While a full save's files are being written the new one names no `level.dat`, as the world may have
+    // the one from before it or its own.
+    fn rotate(mut self, always: bool = false) ! String {
+        let empty = self.seq == 0
+        if empty and not always { return }
         let n = self.last_number() + 2
-        let start = self.start_bytes(true)
+        let start = self.start_bytes(self.writing == none)
         let file = try self.make_file(n, start)
         let old = self.current_path.copy() else panic("the journal writes no file")
         var newest = self.oldest ?? self.gen
         for (_, m) in self.meta {
             if m.file == self.number { newest = newest.max(m.gen) }
         }
-        self.closed.push(ClosedFile { number: self.number, path: old, size: self.size, oldest: self.oldest ?? self.gen, newest: newest })
+        if not empty { self.closed.push(ClosedFile { number: self.number, path: old.copy(), size: self.size, oldest: self.oldest ?? self.gen, newest: newest }) }
         self.oldest = none
         self.seq = 0
         self.bytes += u64(start.len())
         self.size = u64(start.len())
         self.write_to(n, file)
+        self.unnamed = self.writing != none
         self.publish()
+        if empty { forget(old) }
     }
 
     // While its files hold more than they may, starts a merge of the first closed ones that need
     // it, those of one full save, of which no prune lets go of a part: a file with each one's last
     // record, and none that's in a later file or that a full save's base let go of. One merge at a
     // time, and none while a prune is overdue: the files of the full save before last may then have
-    // an older record of a key that those merged let go of.
+    // an older record of a key that those merged let go of. Nor while only the closed ones may say
+    // which `level.dat` the world has.
     fn start_merge(mut self) {
-        if not self.merge_due or self.merging != none or self.overdue() { return }
+        if not self.merge_due or self.merging != none or self.unnamed or self.overdue() { return }
         var from: usize = 0
         var to: usize = 0
         for i in 0..self.closed.len() {
@@ -5792,7 +5849,7 @@ impl Journal {
         let done = Receiver<Merged>()
         let stop = Receiver<bool>()
         let to_stop = stop.sender()
-        let thread = unsafe { Thread.spawn(Merge { number: into.number, into: into.path.copy(), start: self.start_bytes(false), files: files, records: records, stop: stop, done: done.sender() }) }
+        let thread = unsafe { Thread.spawn(Merge { number: into.number, into: into.path.copy(), start: self.start_bytes(false), files: files, records: records, stop: stop, done: done.sender(), pause: self.merge_pause.take() }) }
         self.merging = some(Merging { first: first, into: into, thread: thread, stop: to_stop, done: done })
     }
 
@@ -5936,10 +5993,14 @@ impl Journal {
 
     // A file to write the next batch to. Where the one before can't be written on, or a newer one may be
     // there, a new one, with what its files still have. Files older than the first it starts are left, as
-    // `open` leaves them.
+    // `open` leaves them. None is started while a full save's files are being written, as `start_file` says.
     fn ready_file(mut self, lines: mut List<Entry>) -> bool {
         if self.renewed { return self.start_file(Keep.Nothing, false, mut lines) }
         if not self.lost and self.passed_by == 0 and (self.file != none or self.resume()) { return true }
+        if self.writing != none {
+            lines.push(Entry.error(log_rescue_write_failed(self.setup.locale, self.setup.folder.copy(), String(NO_FILE))))
+            return false
+        }
         let before = self.current_path.copy() else return self.start_file(Keep.Nothing, false, mut lines)
         self.stop_merge()
         for f in self.closed.copy() {
@@ -6082,9 +6143,18 @@ impl Journal {
         }
         // Before the batch, not after it, as the files of the one before are in the world by now,
         // `level.dat` as its header has it among them.
-        if self.held() > self.compact_at and self.apart() {
-            if let err(why) = self.rotate() { self.notes.push(Entry.warn(why)) } else { self.merge_due = true }
-            self.set_cap()
+        let full = self.held() > self.compact_at and self.apart()
+        // One started while a full save's files were being written goes on without the world's `level.dat`
+        // only till they are. It mustn't be closed as long as it's to be written over or again, though.
+        let name = self.unnamed and self.writing == none and self.may_close() and self.batches >= self.name_at
+        if full or name {
+            if let err(why) = self.rotate(name) {
+                let again = name and not self.put_off_name()
+                if full or not again { self.notes.push(Entry.warn(why)) }
+            } else if full {
+                self.merge_due = true
+            }
+            if full { self.set_cap() }
             var also = List<Entry>()
             if self.passed_by != 0 and not self.ready_file(mut also) {
                 self.not_added(also, mut lines)
@@ -6146,7 +6216,7 @@ impl Journal {
         self.batches += 1
         self.last_ok = true
         self.now_added(mut lines)
-        if self.held() > self.compact_at and not self.apart() and not self.start_file(Keep.All, true, mut lines) {
+        if self.writing == none and self.held() > self.compact_at and not self.apart() and not self.start_file(Keep.All, true, mut lines) {
             // The batch is on the disk all the same: the old files go on, and are made smaller later.
             self.compact_at = self.held() + (self.setup.max_bytes / 4).max(1)
             self.last_ok = self.file != none or self.resume()
@@ -6171,30 +6241,90 @@ impl Journal {
     pub fn base(mut self, lines: mut List<Entry>, gen: u64 = 0) {
         self.settle()
         if self.stuck { self.sweep() }
+        // An empty file that doesn't name the world's `level.dat` goes for one that does, as the last record
+        // of that is let go of.
+        let name = self.unnamed
         if self.stuck and self.file != none {
             self.last_ok = true
         } else if not self.apart() {
             let keep = if self.stuck { Keep.All } else { Keep.Spatial }
             self.last_ok = self.start_file(keep, true, mut lines)
-        } else if let err(why) = self.rotate() {
+            if self.last_ok and not self.stuck { self.unsaved_from = none }
+        } else if let err(why) = self.rotate(name) {
             self.last_ok = false
             lines.push(Entry.error(why))
         } else {
             self.last_ok = true
-            self.forget_keys(0, true)
+            self.unsaved_from = none
+            self.forget_keys(0, none)
             self.sweep()
         }
         self.since_base(gen)
     }
 
-    // Lets go of each key whose last record is marked with a number below `gen`, and with
-    // `files`, of every key but the chunks'. A recovery may find their records till the files
+    /// The first step of a `base` whose files are only now to be written, while the journal goes on
+    /// (CAL-3049): it goes on in a new file, and each record from here on is marked as taken after the
+    /// base of the full save numbered `gen`, but nothing's let go of before `end_base`. Returns `false`
+    /// with nothing done where it can't, as it has to be written again or a new file can't be started:
+    /// the files are then written first, and `base` follows.
+    pub fn begin_base(mut self, gen: u64) -> bool {
+        self.settle()
+        if self.stuck { self.sweep() }
+        if self.writing != none or self.stuck or not self.apart() { return false }
+        self.writing = some(gen)
+        if let err(_) = self.rotate() {
+            self.writing = none
+            return false
+        }
+        self.unnamed = true
+        self.unsaved_from = some(self.unsaved_from ?? self.gen)
+        self.since_base(gen)
+        return true
+    }
+
+    /// The second step: the files are written, and with `saved` they're all on the disk. One more file
+    /// is started, which names the `level.dat` that's there now, and with `saved` each file's record
+    /// from before the base is let go of. One from after it stays, as what it holds is in no file yet.
+    pub fn end_base(mut self, saved: bool, lines: mut List<Entry>) {
+        let gen = self.writing.take() else return
+        self.settle()
+        // It goes on in the file it writes, whose next batch comes over one that failed, or which has a
+        // provider's records. Till the next full save it lets go of nothing.
+        if not self.may_close() { return }
+        if let err(why) = self.rotate(true) {
+            self.last_ok = false
+            _ = self.put_off_name()
+            lines.push(Entry.error(why))
+            return
+        }
+        self.last_ok = true
+        // One recorded since the first step may be written soon, as the next full save's or as the world
+        // couldn't take this one's, so the next batch starts a file that names what's there by then.
+        if let m = self.meta.get(String("level.dat")) { self.unnamed = m.gen >= gen }
+        if self.stuck { self.sweep() }
+        if not saved or self.stuck { return }
+        self.unsaved_from = none
+        self.forget_keys(0, some(gen))
+        self.sweep()
+    }
+
+    /// The world's `level.dat` was just written, as the last one it was given (CAL-3049). Where that isn't in
+    /// the file it writes, which may name the one from before, a recovery knows it only till a merge drops
+    /// it for a newer one. So the next batch starts a file that names it, and no merge starts till then.
+    pub fn level_written(mut self) {
+        let here = if let m = self.meta.get(String("level.dat")) { m.file == self.number } else { false }
+        if not here { self.unnamed = true }
+    }
+
+    // Lets go of each chunk whose last record is marked with a number below `chunks`, and each file
+    // whose is with one below `files`, or every file. A recovery may find their records till the files
     // they're in are gone, as what they hold is in the world.
-    fn forget_keys(mut self, gen: u64, files: bool) {
+    fn forget_keys(mut self, chunks: u64, files: u64?) {
         var order = List<String>()
         for key in self.order {
             let m = self.meta.get(key) else continue
-            if m.gen < gen or (files and not spatial(key)) { _ = self.meta.remove(key) } else { order.push(key.copy()) }
+            let goes = if spatial(key) { m.gen < chunks } else { m.gen < (files ?? (m.gen + 1)) }
+            if goes { _ = self.meta.remove(key) } else { order.push(key.copy()) }
         }
         self.order = order
         self.forgot = self.number - 1
@@ -6214,34 +6344,51 @@ impl Journal {
     /// Whatever their tick: the game's time can stand, and a batch can come between ticks. The
     /// records of the keys `held` stay, whenever they were taken: a storage provider hasn't made
     /// them durable (CAL-2828). While a file it's done with can't be removed they all stay, as at
-    /// `base`, till a later prune.
+    /// `base`, till a later prune. Whatever number it's given, nothing goes that was taken after the
+    /// last base that's done, as `may_prune` says (CAL-3049).
     pub fn prune(mut self, gen: u64, lines: mut List<Entry>, held: List<String> = []) {
         self.settle()
         if self.stuck { self.sweep() }
         if self.stuck { return }
-        // Whole files are only removed, where none holds a record that stays beside one that goes.
-        var again = (self.oldest ?? gen) < gen or self.closed.any(|f| f.oldest < gen and f.newest >= gen)
+        let below = gen.min(self.last_base())
+        var again = self.mixed(below)
         for key in held {
-            if let m = self.meta.get(key) { again = again or m.gen < gen }
+            if let m = self.meta.get(key) { again = again or m.gen < below }
         }
         if again {
+            if self.writing != none { return }
             var keys = Set<String>()
             for key in held { keys.insert(key.copy()) }
-            self.last_ok = self.start_file(Keep.Since(gen, keys), true, mut lines)
+            self.last_ok = self.start_file(Keep.Since(below, keys), true, mut lines)
             // What it kept closed, or the next full save's prune would have it written again.
             if self.last_ok and (self.oldest ?? self.gen) < self.gen and self.apart() {
                 if let err(why) = self.rotate() { self.notes.push(Entry.warn(why)) }
             }
-        } else if self.closed.any(|f| f.newest < gen) {
-            let merged = if let m = self.merging { m.into.newest < gen } else { false }
+        } else if self.closed.any(|f| f.newest < below) {
+            let merged = if let m = self.merging { m.into.newest < below } else { false }
             if merged { self.stop_merge() }
-            self.forget_keys(gen, false)
-            self.closed.retain(|f| f.newest >= gen)
+            self.forget_keys(below, some(below))
+            self.closed.retain(|f| f.newest >= below)
             self.publish()
             self.sweep()
             self.set_cap()
         }
     }
+
+    // Whether a file of its holds a record that a prune by `gen` lets go of beside one that stays.
+    fn mixed(self, gen: u64) -> bool {
+        return (self.oldest ?? gen) < gen or self.closed.any(|f| f.oldest < gen and f.newest >= gen)
+    }
+
+    // The number of the last full save whose base is done, its files on the disk.
+    fn last_base(self) -> u64 { return self.unsaved_from ?? self.gen }
+
+    /// Whether a prune by `gen` lets go of all it's given. It wouldn't of what was taken after the last
+    /// base that's done.
+    pub fn may_prune(self, gen: u64) -> bool { return gen <= self.last_base() }
+
+    /// Whether it may come while a full save's files are being written, as it only removes whole files.
+    pub fn prunes_beside(self, gen: u64) -> bool { return self.may_prune(gen) and not self.mixed(gen) }
 
     /// Whether the journal currently has an open, synced file holding its recorded metadata and
     /// its most recent open/add/base/prune operation succeeded.
@@ -6303,6 +6450,11 @@ impl Journal {
 pub const FAILED_FOR_TEST: str = "a test has it fail"
 
 const NO_FILE: str = "no file is open"
+
+// How many batches after a file couldn't be started that's to name the world's `level.dat` it's tried
+// again: at the usual interval, about a second's at first and half a minute's in the end.
+const NAME_FIRST: u64 = 4
+const NAME_MOST: u64 = 120
 
 // Whether `file` has its first `size` bytes, or can't be looked at just now.
 fn whole_file(file: String, size: u64) -> bool {
