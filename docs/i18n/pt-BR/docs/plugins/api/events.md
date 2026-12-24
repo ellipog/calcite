@@ -2678,6 +2678,129 @@ Chunks de mundos que um plugin abriu com `made` esperam por ele. O plugin os peg
 | --- | --- | --- | --- |
 | `plugin` | `str` | não | O ID do plugin por quem esperam. |
 
+## map_ready
+
+Um mapa foi feito, ou lido pela primeira vez desde que o servidor iniciou. Dispara no fim do tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 173 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `map` | `i32` | não | O número do mapa. |
+
+## map_wanted
+
+Um jogador tem um mapa que um plugin desenha, no inventário ou em uma moldura por perto. Dispara no fim de cada tick para cada um deles, e de cada décimo para um em uma moldura.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 174 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `map` | `i32` | não | O número do mapa. |
+| `whole` | `bool` | não | Se ele nunca o recebeu. |
+| `due` | `bool` | não | Se é a vez dele de receber o que está no mapa, uma vez a cada cinco. |
+
+## loot_generate
+
+O loot de um baú, outro recipiente ou um veículo com baú foi sorteado da loot table dele, porque alguém o abre ou algo olha dentro dele, e está prestes a ser colocado. Cancelar o deixa vazio.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 175 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O recipiente, ou o bloco em que um veículo está. |
+| `at` | `vec3` | não | O lugar para o qual o loot é feito: o meio do recipiente, ou onde o veículo está. |
+| `table` | `str` | não | A loot table, como `minecraft:chests/simple_dungeon`. |
+| `items` | `list:item` | sim | O que saiu, antes de ser dividido e espalhado pelos espaços. |
+| `luck` | `f32` | não | A sorte com que foi sorteado. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O veículo, onde é um. Opcional. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## crafter_craft
+
+Um fabricador está prestes a fabricar. Cancelar deixa o que está nele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 176 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O fabricador. |
+| `recipe` | `str` | não | A receita. |
+| `result` | `item` | sim | O que ele faz. |
+
+## block_cook
+
+A comida começa a cozinhar em uma fogueira ou está pronta nela, ou um suporte de poções começa a preparar. Cancelar deixa a comida pronta na fogueira, onde se pergunta por ela de novo no próximo tick, e não faz nada com o que começa. Fornalhas têm `furnace_start` e `furnace_smelt`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 177 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A fogueira ou o suporte de poções. |
+| `what` | `str` | não | `campfire_start`, `campfire` para a comida pronta, ou `brewing_start`. |
+| `item` | `item` | não | A comida, ou o ingrediente do que é preparado. |
+| `result` | `item` | sim | O que a comida pronta vira. Opcional. |
+| `recipe` | `str` | não | A receita, ou vazio para um suporte de poções. |
+| `slot` | `i32` | não | O espaço da fogueira ou do suporte de poções em que está. |
+| `ticks` | `i32` | sim | Quantos ticks leva a partir de agora, para o que começa. |
+| `total` | `i32` | sim | Quantos ticks a seta de um suporte de poções conta como o total. |
+| `source` | `str` | não | O tipo da entidade que colocou comida em uma fogueira, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem a colocou ali, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## block_destroy
+
+Um bloco está prestes a quebrar sem ninguém o minerar, como uma tocha que fica sem parede, uma planta que a água alcança, ou um que um comando destrói. Cancelar o deixa como está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 178 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `was` | `u32` | não | O ID de estado de bloco em execução que ele tem agora. |
+| `state` | `u32` | não | O ID de estado de bloco em execução que ele deixa: ar, ou a água em que estava. |
+| `effect` | `u32` | sim | O ID de estado de bloco em execução do bloco cujas partículas e som são reproduzidos. O ar não tem. |
+| `drops` | `bool` | sim | Se ele solta os seus itens. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## block_ring
+
+Um bloco musical está prestes a tocar ou um sino a soar, ou um sino que soou mostra os saqueadores por perto. Cancelar deixa os dois primeiros em silêncio.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 179 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `what` | `str` | não | `note`, `bell`, ou `resonate` para os saqueadores. |
+| `instrument` | `str` | sim | O instrumento de um bloco musical, como o estado de bloco dele o chama, por exemplo `harp`. Opcional. |
+| `note` | `i32` | sim | A nota dele, de 0 a 24. Opcional. |
+| `side` | [`enum:Face`](types.md#face) | não | O lado em que um sino é atingido. Opcional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | não | Os saqueadores que vão brilhar. Opcional. |
+| `source` | `str` | não | O tipo da entidade que toca um sino, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem o toca, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
 ## lectern_take
 
 Um jogador está tirando o livro de um atril. Cancelar o deixa lá.

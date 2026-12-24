@@ -35,7 +35,7 @@ import world.sources.{sculk_tick, source_placed_with_notice, source_removed_with
 import world.water_blocks.{frosted_neighbour_changed_with_notice, frosted_placed, frosted_tick, sponge_absorb_with_notice, wet_sponge_placed_with_notice}
 import world.game_events.{post, post_at_block}
 import world.event_source.{EventSource}
-import world.plugin_asks.{WorkAsk}
+import world.plugin_asks.{WorkAsk, who_tag}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{DOWN, EAST, FULL, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_LAMP, NEIGH_NONE, NEIGH_PISTON, NEIGH_TORCH, NEIGH_WIRE, NORTH, SIGNAL_COMPARATOR, SIGNAL_REPEATER, SOUTH, TICK_COMPARATOR, TICK_DIODE, TICK_FALLING, TICK_LAMP, TICK_NONE, TICK_OBSERVER, TICK_SCULK_SENSOR, TICK_TORCH, UP, WATER_FLUID, WEST, clockwise, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
@@ -409,11 +409,24 @@ fn hopper_check_with_notice<L: BlockAccess + BlockLevel, F: FnMut(L.NoticeLevel)
 /// seed drawn from the level's random, and the event's sent. A player head's own sound is sent by
 /// its name (CAL-503); with none, nothing plays and the event isn't sent (CAL-124).
 pub fn note_block_event<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) -> bool ! Thrown {
-    let played = f.get_name(state, "instrument") ?? String("harp")
+    var played = f.get_name(state, "instrument") ?? String("harp")
+    var note = f.get_int(state, "note") ?? 0
+    if level.asks_work(WorkAsk.BlockRing) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("what"), Tag.Str(String("note")))
+        fields.insert(String("instrument"), Tag.Str(played.copy()))
+        fields.insert(String("note"), Tag.Int(note))
+        let said = level.ask_aside(WorkAsk.BlockRing, x, y, z, fields, false)
+        if said.cancelled { return false }
+        note = said.int("note", note).max(0).min(24)
+        if let Tag.Str(other) = said.fields.find("instrument")?.copy() ?? Tag.End {
+            // One there isn't stays as it was.
+            if let ok(_) = f.with_name(state, "instrument", other.copy()) { played = other.copy() }
+        }
+    }
     var pitch = 1.0f32
     if base_instrument(played) {
         // `getPitchFromNote`.
-        let note = f.get_int(state, "note") ?? 0
         pitch = f32.nearest(pow(2.0, f64(note - 12) / 12.0))
     }
     if played == "custom_head" {
@@ -437,6 +450,18 @@ pub fn play_note<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32
         level.block_event(x, y, z, f.block(state), 0, 0)
         try post(f, mut level, String("minecraft:note_block_play"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, source, none)
     }
+}
+
+/// Whether plugins let the bell at `x`, `y`, `z` be rung toward `side` by `who`, of the type `by`, or
+/// by nobody.
+pub fn let_ring<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, side: i32, who: (i64, i64)?, by: String) -> bool {
+    if not level.asks_work(WorkAsk.BlockRing) { return true }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("what"), Tag.Str(String("bell")))
+    fields.insert(String("side"), Tag.Int(side))
+    fields.insert(String("source"), Tag.Str(by.copy()))
+    if let one = who { fields.insert(String("actor"), who_tag(one)) }
+    return not level.ask_aside(WorkAsk.BlockRing, x, y, z, fields, false).cancelled
 }
 
 // Whether the note block instrument `played` is a block's under it, `BASE_BLOCK`, tuned to its
@@ -917,7 +942,7 @@ pub fn on_neighbour_changed<L: BlockAccess + BlockLevel + RandomSource, F: FnMut
         // (CAL-124, CAL-698).
         let powered = try has_neighbour_signal(f, level, x, y, z, true)
         if powered != f.get_bool(state, "powered") {
-            if powered {
+            if powered and let_ring(mut level, x, y, z, try facing_of(f, state), none, String()) {
                 level.block_event(x, y, z, f.block(state), 1, try facing_of(f, state))
                 level.play_sound(x, y, z, "block.bell.use", 2.0f32, 1.0f32)
                 try post_at_block(f, mut level, "block_change", x, y, z, none)
@@ -1547,10 +1572,19 @@ fn crafter_craft<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mu
         return
     }
     let front = crafter_front(f, state)
+    var going = assembled.copy()
+    if level.asks_work(WorkAsk.CrafterCraft) {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("result"), assembled.copy())
+        fields.insert(String("recipe"), Tag.Str(level.recipe_name(recipe)))
+        let said = level.ask_aside(WorkAsk.CrafterCraft, x, y, z, fields, false)
+        if said.cancelled { return }
+        if let other = said.fields.find("result") { going = other.copy() }
+    }
     level.keep_block_entity_value(x, y, z, "crafting_ticks_remaining", Tag.Int(6))
     _ = level.set_block_limited(x, y, z, try f.with_bool(state, "crafting", true), 2, UPDATE_LIMIT)
     // `onCraftedBySystem`, a map's post-processing done (CAL-495).
-    let result = level.crafted_by_system(assembled)
+    let result = level.crafted_by_system(going)
     try crafter_dispense(f, mut level, x, y, z, front, result, recipe, grid)
     for r in left {
         if let s = r {
