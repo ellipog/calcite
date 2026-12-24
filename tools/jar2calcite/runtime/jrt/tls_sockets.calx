@@ -1,0 +1,536 @@
+module jrt.tls_sockets
+
+import jrt.addresses.{socket_host}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.certificates.{new_certificate, subject}
+import jrt.charsets.{byte_array}
+import jrt.classes.{BYTE_ARRAY, CERTIFICATE_ARRAY, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, SOCKET_EXCEPTION, SSLPARAMETERS, SSLPEER_UNVERIFIED_EXCEPTION, STRING_ARRAY, TLS_SESSION, TLS_SOCKET_IMPL, UNSUPPORTED_OPERATION_EXCEPTION, X509_CERTIFICATE_ARRAY}
+import jrt.iterators.{array_items}
+import jrt.maps
+import jrt.sockets.{TLS_CIPHER, TLS_FAILED, TLS_MANAGERS, TLS_NAME, TLS_PARAMETERS, TLS_ROOTS, TLS_SENT, TLS_SESSION_OF, TLS_STAGE, TLS_VERSION, close, connect_within as connect_plain, has_spoken, init as init_socket, init_to, input_of, is_closed, is_connected, output_of, remote, remote_port}
+import jrt.tls_setup as setup
+import jrt.tls_trust.{ask, roots_of, untrusted}
+import jrt.vm.{Vm}
+import jrt.waits.{CREATE_FRAME}
+
+// `SSLSocket` and its `SSLSession`. The server Calcite runs on makes the connection and its handshake in one, as the plugin
+// connects, so what a plugin sets on the socket before it only says what it wanted. A handshake that failed is told of
+// where Java tells of it: at `startHandshake`, or where the plugin first wants to read or write. `jrt.tls_trust` has who is
+// trusted.
+//
+// A socket over another that's open already, as many HTTP clients make one: where nothing has been sent or has come on
+// that yet, it's closed, and this one connects to the same port of the host that's named. Where something has, as after a
+// STARTTLS, that isn't possible, and nothing goes on in the clear instead.
+
+// How far a handshake is. It begins as 0.
+const DONE: i32 = 1
+const BROKEN: i32 = 2
+
+// Making one. A factory has its context's managers, a TrustManager[] or null.
+
+fn new_socket(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
+    let managers = try vm.get_r(factory, 0)
+    let made = vm.new_object(TLS_SOCKET_IMPL)
+    init_socket(mut vm, made)
+    vm.put_r(made, TLS_MANAGERS, managers)
+    let roots = try roots_of(mut vm, managers)
+    if not roots.is_empty() {
+        let text = vm.new_text(roots)
+        vm.put_r(made, TLS_ROOTS, text)
+    }
+    return made
+}
+
+/// For a class of the plugin's own.
+//@ javax/net/ssl/SSLSocket.<init>()V
+pub fn init(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    init_socket(mut vm, this)
+}
+
+/// One that isn't connected.
+//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket()Ljava/net/Socket;
+pub fn create(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try new_socket(mut vm, this)
+}
+
+// One that's connected, to a name, which may be null for this machine, or an InetAddress. It's in the frame while it
+// connects.
+//~ pausable
+fn create_to(vm: mut Vm, this: Ref, to: Ref, port: i32) -> Ref ! Thrown {
+    var made = NULL
+    if let f = vm.back_to(CREATE_FRAME) {
+        made = f.refs[0]
+    } else {
+        made = try new_socket(mut vm, this)
+    }
+    if let err(e) = init_to(mut vm, made, to, port) {
+        fail vm.leave(e, CREATE_FRAME, [made], [])
+    }
+    return made
+}
+
+//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/lang/String;I)Ljava/net/Socket;
+//~ pausable
+pub fn create_to_name(vm: mut Vm, this: Ref, host: Ref, port: i32) -> Ref ! Thrown {
+    return try create_to(mut vm, this, host, port)
+}
+
+//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/lang/String;ILjava/net/InetAddress;I)Ljava/net/Socket;
+//~ pausable
+pub fn create_to_name_from(vm: mut Vm, this: Ref, host: Ref, port: i32, _from: Ref, _from_port: i32) -> Ref ! Thrown {
+    return try create_to(mut vm, this, host, port)
+}
+
+//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/net/InetAddress;I)Ljava/net/Socket;
+//~ pausable
+pub fn create_to_address(vm: mut Vm, this: Ref, address: Ref, port: i32) -> Ref ! Thrown {
+    try vm.not_null(address)
+    return try create_to(mut vm, this, address, port)
+}
+
+//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/net/InetAddress;ILjava/net/InetAddress;I)Ljava/net/Socket;
+//~ pausable
+pub fn create_to_address_from(vm: mut Vm, this: Ref, address: Ref, port: i32, _from: Ref, _from_port: i32) -> Ref ! Thrown {
+    return try create_to_address(mut vm, this, address, port)
+}
+
+// What to say where a connection that's in use would have to be encrypted. It isn't an `SSLException`: a database's driver
+// takes that for a server without TLS, and sends the password in the clear on its next try. Nor does what's open stay open.
+fn in_use(vm: mut Vm, host: String, port: i32) -> Thrown {
+    return vm.raise(ILLEGAL_STATE_EXCEPTION, "Calcite can't encrypt a connection to {host}:{port} that's already in use, only one from its start. To connect without encryption, say so in the plugin's settings (sslmode=disable or useSSL=false)")
+}
+
+/// Over a connection that's open, which ends with this. That it should stay open when this one closes makes no difference,
+/// as nothing can go on in it.
+//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/net/Socket;Ljava/lang/String;IZ)Ljava/net/Socket;
+//~ pausable
+pub fn create_over(vm: mut Vm, this: Ref, socket: Ref, host: Ref, port: i32, _closes: bool) -> Ref ! Thrown {
+    if vm.goes_on() {
+        return try create_to(mut vm, this, NULL, 0)
+    }
+    try vm.not_null(socket)
+    if not try is_connected(vm, socket) {
+        fail vm.raise(SOCKET_EXCEPTION, "Underlying socket is not connected")
+    }
+    // A driver that doesn't check whose certificate it is doesn't say whose it should be either.
+    var named = host
+    if named == NULL {
+        let to = try remote(vm, socket)
+        named = try socket_host(mut vm, to)
+    }
+    let there = try remote_port(vm, socket)
+    let is_in_use = try has_spoken(mut vm, socket)
+    try (vm.hooks.close)(mut vm, socket)
+    if is_in_use {
+        let name = if named == NULL { String("the server") } else { try vm.text(named) }
+        fail in_use(mut vm, name, if there > 0 { there } else { port })
+    }
+    return try create_to(mut vm, this, named, if there > 0 { there } else { port })
+}
+
+//@ sun/security/ssl/SSLSocketImpl.connect(Ljava/net/SocketAddress;)V
+//~ pausable
+pub fn connect(vm: mut Vm, this: Ref, address: Ref) ! Thrown {
+    try connect_plain(mut vm, this, address, 0)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.connect(Ljava/net/SocketAddress;I)V
+//~ pausable
+pub fn connect_within(vm: mut Vm, this: Ref, address: Ref, millis: i32) ! Thrown {
+    try connect_plain(mut vm, this, address, millis)
+}
+
+// The handshake, which is over by the time a plugin can ask: what's left of it is what the plugin has a say in.
+
+fn place(vm: Vm, this: Ref) -> String ! Thrown {
+    let name = vm.peek_r(this, TLS_NAME)
+    let host = if name == NULL { String("the server") } else { try vm.text(name) }
+    return "{host}:{try remote_port(vm, this)}"
+}
+
+//@ javax/net/ssl/SSLSocket.startHandshake()V
+pub fn shake(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, TLS_STAGE)) == DONE {
+        return
+    }
+    if try is_closed(vm, this) {
+        fail vm.raise(SOCKET_EXCEPTION, "Socket is closed")
+    }
+    if not try is_connected(vm, this) {
+        fail vm.raise(SOCKET_EXCEPTION, "Socket is not connected")
+    }
+    if let err(e) = agree(mut vm, this) {
+        vm.put_i(this, TLS_STAGE, BROKEN)
+        try close(mut vm, this)
+        fail e
+    }
+    vm.put_i(this, TLS_STAGE, DONE)
+}
+
+fn agree(vm: mut Vm, this: Ref) ! Thrown {
+    let managers = vm.peek_r(this, TLS_MANAGERS)
+    if vm.peek_r(this, TLS_FAILED) != NULL {
+        let to = try place(vm, this)
+        fail try untrusted(mut vm, managers, to)
+    }
+    var chain: List<Ref> = []
+    let sent = vm.peek_r(this, TLS_SENT)
+    if sent != NULL {
+        for der in try vm.items(sent) {
+            let bytes = try byte_array(vm, der)
+            chain.push(try new_certificate(mut vm, bytes))
+        }
+    }
+    let session = vm.new_object(TLS_SESSION)
+    let certificates = vm.new_array_of(X509_CERTIFICATE_ARRAY, chain.copy())
+    let (version, cipher) = (vm.peek_i(this, TLS_VERSION), vm.peek_i(this, TLS_CIPHER))
+    let name = vm.peek_r(this, TLS_NAME)
+    let port = try remote_port(vm, this)
+    let now = vm.now_millis()
+    vm.put_r(session, CERTIFICATES, certificates)
+    vm.put_r(session, HOST, name)
+    vm.put_i(session, IS_VALID, 1)
+    vm.put_i(session, S_VERSION, version)
+    vm.put_i(session, S_CIPHER, cipher)
+    vm.put_i(session, PORT, port)
+    vm.put_l(session, SINCE, now)
+    if chain.is_empty() {
+        // Nobody's certificate, so nothing a plugin could be asked about.
+        let to = try place(vm, this)
+        fail try untrusted(mut vm, managers, to)
+    }
+    try ask(mut vm, managers, certificates, if version == 0x0303 { "ECDHE_RSA" } else { "UNKNOWN" }, this)
+    vm.put_r(this, TLS_SESSION_OF, session)
+}
+
+/// Nothing is read or written before the plugin's own say in whom it's to.
+//@ sun/security/ssl/SSLSocketImpl.getInputStream()Ljava/io/InputStream;
+pub fn get_input(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try shake(mut vm, this)
+    return try input_of(mut vm, this)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getOutputStream()Ljava/io/OutputStream;
+pub fn get_output(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try shake(mut vm, this)
+    return try output_of(mut vm, this)
+}
+
+/// One that says it isn't valid, if the handshake failed.
+//@ javax/net/ssl/SSLSocket.getSession()Ljavax/net/ssl/SSLSession;
+pub fn get_session(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if let err(e) = shake(mut vm, this) {
+        if e.passes() {
+            fail e
+        }
+        _ = try vm.landed(e)
+        return vm.new_object(TLS_SESSION)
+    }
+    return vm.peek_r(this, TLS_SESSION_OF)
+}
+
+/// Null, as there's none going on that a plugin could see.
+//@ javax/net/ssl/SSLSocket.getHandshakeSession()Ljavax/net/ssl/SSLSession;
+//@ javax/net/ssl/SSLSocket.getHandshakeApplicationProtocol()Ljava/lang/String;
+pub fn none_going_on(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+/// No protocol is offered, so none is agreed: empty after the handshake, and null before.
+//@ javax/net/ssl/SSLSocket.getApplicationProtocol()Ljava/lang/String;
+pub fn application(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return if (try vm.get_i(this, TLS_STAGE)) == DONE { vm.new_text("") } else { NULL }
+}
+
+// What a plugin wants of a handshake. The server's own TLS chooses the best version and cipher both sides have, 1.2 at the
+// least, whatever is asked for here.
+
+const PROTOCOLS: [str; 2] = ["TLSv1.3", "TLSv1.2"]
+const SUITES: [(i32, str); 26] = [
+    (0x1302, "TLS_AES_256_GCM_SHA384"), (0x1301, "TLS_AES_128_GCM_SHA256"), (0x1303, "TLS_CHACHA20_POLY1305_SHA256"),
+    (0xC02C, "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"), (0xC02B, "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"), (0xCCA9, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"),
+    (0xC030, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"), (0xCCA8, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"), (0xC02F, "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"),
+    (0x009F, "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"), (0xCCAA, "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256"), (0x009E, "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256"),
+    (0xC024, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"), (0xC028, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"), (0xC023, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"),
+    (0xC027, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"), (0xC00A, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"), (0xC014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"),
+    (0xC009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"), (0xC013, "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"), (0x009D, "TLS_RSA_WITH_AES_256_GCM_SHA384"),
+    (0x009C, "TLS_RSA_WITH_AES_128_GCM_SHA256"), (0x003D, "TLS_RSA_WITH_AES_256_CBC_SHA256"), (0x003C, "TLS_RSA_WITH_AES_128_CBC_SHA256"),
+    (0x0035, "TLS_RSA_WITH_AES_256_CBC_SHA"), (0x002F, "TLS_RSA_WITH_AES_128_CBC_SHA"),
+]
+
+fn text_array(vm: mut Vm, all: List<String>) -> Ref {
+    var out: List<Ref> = []
+    for t in all {
+        out.push(vm.new_text(t.copy()))
+    }
+    return vm.new_array_of(STRING_ARRAY, out)
+}
+
+fn suites(vm: mut Vm) -> Ref {
+    return text_array(mut vm, SUITES.to_list().map(|s| String(s.1)))
+}
+
+//@ sun/security/ssl/SSLSocketFactoryImpl.getDefaultCipherSuites()[Ljava/lang/String;
+//@ sun/security/ssl/SSLSocketFactoryImpl.getSupportedCipherSuites()[Ljava/lang/String;
+//@ sun/security/ssl/SSLSocketImpl.getSupportedCipherSuites()[Ljava/lang/String;
+pub fn supported_ciphers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return suites(mut vm)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getSupportedProtocols()[Ljava/lang/String;
+pub fn supported_protocols(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return text_array(mut vm, PROTOCOLS.to_list().map(|p| String(p)))
+}
+
+// The parameters a socket has, which begin as all that's supported.
+fn wanted(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, TLS_PARAMETERS)
+    if had != NULL {
+        return had
+    }
+    let ciphers = suites(mut vm)
+    let protocols = try supported_protocols(mut vm, this)
+    let made = vm.new_object(SSLPARAMETERS)
+    try setup.parameters_init_both(mut vm, made, ciphers, protocols)
+    vm.put_r(this, TLS_PARAMETERS, made)
+    return made
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getSSLParameters()Ljavax/net/ssl/SSLParameters;
+pub fn get_parameters(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try wanted(mut vm, this)
+    return setup.parameters_copy(mut vm, had)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.setSSLParameters(Ljavax/net/ssl/SSLParameters;)V
+pub fn set_parameters(vm: mut Vm, this: Ref, given: Ref) ! Thrown {
+    try vm.not_null(given)
+    let had = try wanted(mut vm, this)
+    let made = setup.parameters_copy(mut vm, given)
+    // Null says nothing of these two.
+    let (ciphers, protocols) = (try setup.get_ciphers(mut vm, had), try setup.get_protocols(mut vm, had))
+    if (try setup.get_ciphers(mut vm, given)) == NULL {
+        try setup.set_ciphers(mut vm, made, ciphers)
+    }
+    if (try setup.get_protocols(mut vm, given)) == NULL {
+        try setup.set_protocols(mut vm, made, protocols)
+    }
+    vm.put_r(this, TLS_PARAMETERS, made)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getEnabledCipherSuites()[Ljava/lang/String;
+pub fn enabled_ciphers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try wanted(mut vm, this)
+    return try setup.get_ciphers(mut vm, had)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getEnabledProtocols()[Ljava/lang/String;
+pub fn enabled_protocols(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try wanted(mut vm, this)
+    return try setup.get_protocols(mut vm, had)
+}
+
+fn check_names(vm: mut Vm, names: Ref, what: str) ! Thrown {
+    if names == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{what} cannot be null")
+    }
+    for name in try array_items(vm, names) {
+        if name == NULL or (try vm.text(name)).is_empty() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "An element of {what} is null or empty")
+        }
+    }
+}
+
+//@ sun/security/ssl/SSLSocketImpl.setEnabledCipherSuites([Ljava/lang/String;)V
+pub fn enable_ciphers(vm: mut Vm, this: Ref, names: Ref) ! Thrown {
+    try check_names(mut vm, names, "CipherSuites")
+    let had = try wanted(mut vm, this)
+    try setup.set_ciphers(mut vm, had, names)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.setEnabledProtocols([Ljava/lang/String;)V
+pub fn enable_protocols(vm: mut Vm, this: Ref, names: Ref) ! Thrown {
+    try check_names(mut vm, names, "Protocols")
+    let had = try wanted(mut vm, this)
+    try setup.set_protocols(mut vm, had, names)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getUseClientMode()Z
+//@ sun/security/ssl/SSLSocketImpl.getEnableSessionCreation()Z
+pub fn always(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ sun/security/ssl/SSLSocketImpl.setUseClientMode(Z)V
+pub fn use_client_mode(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.not_null(this)
+    if not on {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can only be the client's side of TLS")
+    }
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getNeedClientAuth()Z
+pub fn needs_client(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try setup.get_needs(vm, try wanted(mut vm, this))
+}
+
+//@ sun/security/ssl/SSLSocketImpl.getWantClientAuth()Z
+pub fn wants_client(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return try setup.get_wants(vm, try wanted(mut vm, this))
+}
+
+//@ sun/security/ssl/SSLSocketImpl.setNeedClientAuth(Z)V
+pub fn need_client(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let had = try wanted(mut vm, this)
+    try setup.set_needs(mut vm, had, on)
+}
+
+//@ sun/security/ssl/SSLSocketImpl.setWantClientAuth(Z)V
+pub fn want_client(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let had = try wanted(mut vm, this)
+    try setup.set_wants(mut vm, had, on)
+}
+
+// `SSLSession`. refs: the server's certificates, an X509Certificate[], or null for one that isn't valid, its host, and what
+// the plugin keeps in it, a HashMap or null.
+const CERTIFICATES: usize = 0
+const HOST: usize = 1
+const KEPT: usize = 2
+const IS_VALID: usize = 0
+const S_VERSION: usize = 1
+const S_CIPHER: usize = 2
+const PORT: usize = 3
+const SINCE: usize = 4
+
+fn peers(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    let all = try vm.get_r(this, CERTIFICATES)
+    if all == NULL {
+        fail vm.raise(SSLPEER_UNVERIFIED_EXCEPTION, "peer not authenticated")
+    }
+    return try array_items(vm, all)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getPeerCertificates()[Ljava/security/cert/Certificate;
+pub fn session_certificates(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try peers(mut vm, this)
+    return vm.new_array_of(CERTIFICATE_ARRAY, all)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getPeerPrincipal()Ljava/security/Principal;
+pub fn session_peer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try peers(mut vm, this)
+    return try subject(mut vm, all[0])
+}
+
+/// No certificate of the client's is ever sent.
+//@ sun/security/ssl/SSLSessionImpl.getLocalCertificates()[Ljava/security/cert/Certificate;
+//@ sun/security/ssl/SSLSessionImpl.getLocalPrincipal()Ljava/security/Principal;
+//@ sun/security/ssl/SSLSessionImpl.getSessionContext()Ljavax/net/ssl/SSLSessionContext;
+pub fn session_has_none(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+/// Where the system won't say which cipher was agreed, the one every TLS 1.3 has. Nothing rests on it.
+//@ sun/security/ssl/SSLSessionImpl.getCipherSuite()Ljava/lang/String;
+pub fn session_cipher(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(this, S_CIPHER)
+    if vm.peek_r(this, CERTIFICATES) == NULL {
+        return vm.new_text("SSL_NULL_WITH_NULL_NULL")
+    }
+    for (known, name) in SUITES {
+        if known == number {
+            return vm.new_text(String(name))
+        }
+    }
+    return vm.new_text(if number == 0 { "TLS_AES_128_GCM_SHA256" } else { "TLS_UNKNOWN_{number:04X}" })
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getProtocol()Ljava/lang/String;
+pub fn session_protocol(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(this, S_VERSION)
+    let is_real = vm.peek_r(this, CERTIFICATES) != NULL
+    return vm.new_text(if not is_real { "NONE" } else if number == 0x0303 { "TLSv1.2" } else { "TLSv1.3" })
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getPeerHost()Ljava/lang/String;
+pub fn session_host(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, HOST)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getPeerPort()I
+pub fn session_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PORT)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getId()[B
+pub fn session_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try vm.new_bytes(BYTE_ARRAY, 0)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getCreationTime()J
+//@ sun/security/ssl/SSLSessionImpl.getLastAccessedTime()J
+pub fn session_since(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, SINCE)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.isValid()Z
+pub fn session_is_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_VALID)) != 0
+}
+
+//@ sun/security/ssl/SSLSessionImpl.invalidate()V
+pub fn session_invalidate(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, IS_VALID, 0)
+}
+
+/// The most a record of TLS takes, and the most of it that's the program's.
+//@ sun/security/ssl/SSLSessionImpl.getPacketBufferSize()I
+pub fn session_packet(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 16709
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getApplicationBufferSize()I
+pub fn session_part(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 16704
+}
+
+fn kept(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, KEPT)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(HASH_MAP)
+    maps.init(mut vm, made)
+    vm.put_r(this, KEPT, made)
+    return made
+}
+
+fn check_key(vm: mut Vm, name: Ref) ! Thrown {
+    if name == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "argument can not be null")
+    }
+}
+
+//@ sun/security/ssl/SSLSessionImpl.putValue(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn session_put(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try check_key(mut vm, name)
+    try check_key(mut vm, value)
+    let map = try kept(mut vm, this)
+    _ = try (vm.hooks.map_put)(mut vm, map, name, value)
+}
+
+//@ sun/security/ssl/SSLSessionImpl.getValue(Ljava/lang/String;)Ljava/lang/Object;
+pub fn session_get(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try check_key(mut vm, name)
+    let map = try kept(mut vm, this)
+    return try (vm.hooks.map_get)(mut vm, map, name)
+}
