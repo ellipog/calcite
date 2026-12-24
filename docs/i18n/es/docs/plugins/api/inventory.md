@@ -428,7 +428,7 @@ Resultado: `i32`. El número, 0 si el menú no tiene ninguno ahí.
 
 ## menu_set_property
 
-Cambia uno de esos números. En un menú que lo conserva, como el coste de un yunque, la página de un atril o las ranuras de un fabricador, cuenta. En otro solo lo ve el jugador, hasta que el servidor envíe el suyo.
+Cambia uno de esos números. En un menú que lo conserva, como el coste de un yunque, la página de un atril, los efectos de un faro o las ranuras de un fabricador, cuenta. En otro solo lo ve el jugador, hasta que el servidor envíe el suyo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

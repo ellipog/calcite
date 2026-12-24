@@ -428,7 +428,7 @@ Resultat: `i32`. Talet, 0 om menyn inte har något där.
 
 ## menu_set_property
 
-Ändrar ett av de talen. I en meny som behåller det, som kostnaden i ett städ, sidan på en läspulpet eller platserna i en tillverkare, gäller det. I andra ser bara spelaren det, tills servern nästa gång skickar sitt eget.
+Ändrar ett av de talen. I en meny som behåller det, som kostnaden i ett städ, sidan på en läspulpet, effekterna i en fyr eller platserna i en tillverkare, gäller det. I andra ser bara spelaren det, tills servern nästa gång skickar sitt eget.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

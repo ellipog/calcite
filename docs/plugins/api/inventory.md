@@ -428,7 +428,7 @@ Result: `i32`. The number, 0 if the menu has none there.
 
 ## menu_set_property
 
-Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page or a crafter's slots, it counts. In another only the player sees it, until the server next sends its own.
+Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, a lectern's page, a beacon's effects or a crafter's slots, it counts. In another only the player sees it, until the server next sends its own.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
