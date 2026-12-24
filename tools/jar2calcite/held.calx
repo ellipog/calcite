@@ -1,0 +1,96 @@
+module tools.jar2calcite.held
+
+import std.zip.{Zip}
+import tools.jar2calcite.jar.{Jar, MOST_FILES, MOST_UNPACKED, check_sizes, is_for_mods, is_inner, short}
+import tools.jar2calcite.loaders.{LibraryJar, open_nested}
+
+// The jars that a plugin opens itself as it runs, with a class loader it makes, and that are in its own jar. Their
+// classes are converted with the plugin's, and `runtime/jrt/url_loaders.calx` finds them once the plugin has opened
+// the jar. A plugin without a class loader has none.
+//
+// They're as little to be trusted as the plugin's jar, so its limits are theirs too, for all of them together.
+
+/// How far down they're looked for: a jar in the plugin's, one in that, and one in that.
+const MOST_DEEP: usize = 3
+const MOST_JARS: usize = 100
+
+struct Waiting {
+    name: String
+    bytes: List<u8>
+    deep: usize
+}
+
+fn is_zip(bytes: List<u8>) -> bool {
+    return bytes.len() > 4 and bytes[..4] == [b'P', b'K', 3, 4]
+}
+
+/// Every jar with classes in the plugin's own. What's wrong with one is said, and it's left out.
+pub fn jars_within(jar: Jar, said: mut List<String>) -> List<LibraryJar> {
+    var out: List<LibraryJar> = []
+    if not jar.opens_jars {
+        return out
+    }
+    var waiting: List<Waiting> = []
+    for name in jar.names() {
+        if is_for_mods(name) {
+            continue
+        }
+        // One can be called anything, so that nobody takes it for a library.
+        let is_one = is_inner(name)
+        match jar.unpacked(name) {
+            ok(bytes) => {
+                if is_one or is_zip(bytes) {
+                    waiting.push(Waiting { name: name.copy(), bytes: bytes, deep: 1 })
+                }
+            },
+            err(why) => {
+                if is_one {
+                    said.push("the jar {short(name)} in it can't be unpacked: {why}")
+                }
+            },
+        }
+    }
+    var files: usize = 0
+    var size: usize = 0
+    var at: usize = 0
+    while at < waiting.len() {
+        let w = waiting[at].copy()
+        waiting[at].bytes = []
+        at += 1
+        let ok(z) = Zip.open(w.bytes.copy()) else {
+            if is_inner(w.name) {
+                said.push("the jar {short(w.name)} in it isn't whole, so nothing of it is converted")
+            }
+            continue
+        }
+        if not z.entries().any(|e| e.name.ends_with(".class") or is_inner(e.name)) {
+            continue
+        }
+        if let err(why) = check_sizes(z, w.bytes.len()) {
+            said.push("the jar {short(w.name)} in it isn't converted: {why}")
+            continue
+        }
+        files += z.len()
+        for e in z.entries() {
+            size += e.size
+        }
+        if out.len() >= MOST_JARS or files > MOST_FILES or size > MOST_UNPACKED {
+            said.push("the jars in it come to more than the most this converts: {MOST_JARS} jars, {MOST_FILES} files and {MOST_UNPACKED / 1048576} MiB. {short(w.name)} and those after it aren't in the plugin")
+            break
+        }
+        for (i, e) in z.entries().enumerate() {
+            if is_inner(e.name) and not is_for_mods(e.name) and not e.is_dir() {
+                if w.deep >= MOST_DEEP {
+                    said.push("the jar {short(e.name)} is {MOST_DEEP + 1} jars down in it, and this looks {MOST_DEEP} down, so it isn't converted")
+                } else if let ok(bytes) = z.read(i) {
+                    waiting.push(Waiting { name: "{w.name}!/{e.name}", bytes: bytes, deep: w.deep + 1 })
+                }
+            }
+        }
+        match open_nested(w.name, w.bytes) {
+            ok(l) => out.push(l),
+            err(why) => said.push("the jar {short(w.name)} in it isn't converted: {why}"),
+        }
+    }
+    return out
+}

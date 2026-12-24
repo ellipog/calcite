@@ -15,7 +15,7 @@ import jrt.object.{new_table, table_entries, table_get, table_put}
 import jrt.packing.{LEVEL, RAW}
 import jrt.streams_io.{drain, new_input, put_bytes}
 import jrt.vm.{Vm}
-import jrt.zip_format.{DEFLATED, Entry, LEFT_OUT, NO_CODE, STORED, content, descriptor, directory, ending, local_header, next_entry, passing_content}
+import jrt.zip_format.{AFTER, DEFLATED, Entry, HEADER, LEFT_OUT, NO_CODE, STORED, content, descriptor, directory, ending, header_length, local_header, next_entry, passing_content}
 import std.zlib.{Format, compress, crc32_range}
 
 // `java.util.zip`: checksums, deflate a piece at a time, and zip files. `jrt.zip_format` has the format, and
@@ -1026,11 +1026,21 @@ pub fn zip_comment(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.peek_r(this, F_COMMENT)
 }
 
+// At most `n` bytes of a zip that's an object's payload, from `at` on. A jar can have thousands of entries, so
+// nothing here may go over all of it for each.
+fn window(vm: Vm, this: Ref, at: usize, n: usize) -> List<u8> {
+    let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data else return []
+    let from = at.min(xs.len())
+    return unsigned(xs[from..from + n.min(xs.len() - from)])
+}
+
 /// What's in an entry of a `ZipFile`.
 pub fn entry_content(vm: mut Vm, this: Ref, entry: Ref) -> List<u8> ! Thrown {
-    let e = try entry_of(vm, entry)
-    let all = try byte_array(vm, this)
-    match content(all, e) {
+    var e = try entry_of(vm, entry)
+    let header = header_length(window(vm, this, e.at, HEADER))
+    let its_own = window(vm, this, e.at, header + usize.wrap(e.packed.max(0).min(i64(i32.MAX))))
+    e.at = 0
+    match content(its_own, e) {
         ok(bytes) => return bytes,
         err(why) => fail zip_failure(mut vm, why),
     }
@@ -1093,14 +1103,15 @@ fn need_stream(vm: mut Vm, this: Ref) ! Thrown {
 pub fn next_in(vm: mut Vm, this: Ref, class: i32) -> Ref ! Thrown {
     try need_stream(mut vm, this)
     try finish_entry(mut vm, this)
-    let all = try byte_array(vm, this)
-    match next_entry(all, usize.wrap(vm.peek_i(this, I_AT))) {
+    let at = usize.wrap(vm.peek_l(this, I_AT))
+    let header = header_length(window(vm, this, at, HEADER))
+    match next_entry(window(vm, this, at, header), 0) {
         ok(found) => {
             let (e, from) = found else return NULL
             let made = new_entry(mut vm, class, e)
             vm.put_r(this, I_ENTRY, made)
             vm.put_r(this, I_BYTES, NULL)
-            vm.put_l(this, I_AT, i64.wrap(from))
+            vm.put_l(this, I_AT, i64.wrap(at + from))
             vm.put_i(this, I_READ, 0)
             vm.put_i(this, I_OPEN, 1)
             return made
@@ -1115,18 +1126,31 @@ fn open_entry(vm: mut Vm, this: Ref) ! Thrown {
         return
     }
     let entry = vm.peek_r(this, I_ENTRY)
-    var e = try entry_of(vm, entry)
-    let all = try byte_array(vm, this)
-    match passing_content(all, mut e, usize.wrap(vm.peek_i(this, I_AT))) {
-        ok((bytes, end)) => {
-            let held = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
-            vm.put_r(this, I_BYTES, held)
-            vm.put_l(this, I_AT, i64.wrap(end))
-            vm.put_l(entry, E_CRC, e.crc)
-            vm.put_l(entry, E_PACKED, e.packed)
-            vm.put_l(entry, E_SIZE, e.size)
-        },
-        err(why) => fail zip_failure(mut vm, why),
+    let at = usize.wrap(vm.peek_l(this, I_AT))
+    // How long it is may only come after it. What's read of it is checked by its sizes and its checksum, so if it
+    // isn't whole in the bytes it's looked for in, more of them are tried until there are none.
+    let first = try entry_of(vm, entry)
+    var n = AFTER + (if first.flags & 8 == 0 { usize.wrap(first.packed.max(0).min(i64(i32.MAX))) } else { 16384 })
+    loop {
+        var e = try entry_of(vm, entry)
+        let some_of = window(vm, this, at, n)
+        match passing_content(some_of, mut e, 0) {
+            ok((bytes, end)) => {
+                let held = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(bytes)))
+                vm.put_r(this, I_BYTES, held)
+                vm.put_l(this, I_AT, i64.wrap(at + end))
+                vm.put_l(entry, E_CRC, e.crc)
+                vm.put_l(entry, E_PACKED, e.packed)
+                vm.put_l(entry, E_SIZE, e.size)
+                return
+            },
+            err(why) => {
+                if some_of.len() < n {
+                    fail zip_failure(mut vm, why)
+                }
+                n *= 4
+            },
+        }
     }
 }
 

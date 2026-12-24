@@ -1,0 +1,783 @@
+module jrt.tooltip_lines
+
+import jrt.attributes.{sentiment}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Modifier}
+import jrt.classes.{CRAFT_ENCHANTMENT}
+import jrt.colors.{firework_dye, numbers_in}
+import jrt.component_names.{component_ids}
+import jrt.component_types.{held}
+import jrt.effect_attributes.{effect_changes}
+import jrt.enchants.{display_name}
+import jrt.entity_host.{attribute}
+import jrt.game.{component, json_of, need}
+import jrt.items.{as_json, chat_name, own_name, rarity_color, rarity_name}
+import jrt.lists.{fixed_list_with_nulls}
+import jrt.map_views.{is_so, scale_value, view_of}
+import jrt.materials.{item_name_key}
+import jrt.meta_fields.{modifiers_in}
+import jrt.players.{is_op, uuid_of}
+import jrt.potions.{effect_category, potion_effects, tag_effect}
+import jrt.registry_data.{entry_field, entry_there}
+import jrt.registry_things.{ENCHANTMENTS}
+import jrt.slots.{stack_of}
+import jrt.stack.{Effect, Stack, child, compound, int_in, is_set, listed_tags, text_in, whole}
+import jrt.tooltips.{is_advanced, is_creative}
+import jrt.vm.{Vm}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// The lines a client shows for an item, `ItemStack.computeTooltipLines`: its name, then what each of its
+// components says, in the game's order.
+
+/// The components with lines, in the order of those. The attributes come between them.
+const BEFORE: str = "tropical_fish/pattern instrument map_id bees container_loot container banner_patterns pot_decorations written_book_content charged_projectiles fireworks firework_explosion potion_contents jukebox_playable trim stored_enchantments enchantments dyed_color profile lore sulfur_cube_content"
+const AFTER: str = "intangible_projectile unbreakable sign_text_front sign_text_back ominous_bottle_amplifier suspicious_stew_effects block_state"
+const GROUPS: str = "any mainhand offhand hand feet legs chest head armor body saddle"
+const OP_ONLY: str = "command_block lectern sign hanging_sign mob_spawner trial_spawner"
+
+// Who looks, or null, and how.
+struct Look {
+    who: Ref
+    advanced: bool
+    creative: bool
+}
+
+// Texts.
+
+fn words(key: own String, with: List<Json>) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert("translate", Json.Str(key))
+    if not with.is_empty() {
+        m.insert("with", Json.Array(with.copy()))
+    }
+    return Json.Object(m)
+}
+
+fn number(n: i32) -> Json {
+    return Json.Int(i64(n))
+}
+
+fn fields(t: Json) -> LinkedMap<String, Json> {
+    if let Object(m) = t {
+        return m.copy()
+    }
+    var out = LinkedMap<String, Json>()
+    if let Str(s) = t {
+        out.insert("text", Json.Str(s.copy()))
+    } else if let Array(all) = t {
+        // The first of a list has the others in it.
+        if not all.is_empty() {
+            out = fields(all[0])
+            out.insert("extra", Json.Array(all[1..].copy()))
+        }
+    }
+    return out
+}
+
+fn colored(t: Json, color: str) -> Json {
+    var m = fields(t)
+    m.insert("color", Json.Str(String(color)))
+    return Json.Object(m)
+}
+
+fn italic(t: Json) -> Json {
+    var m = fields(t)
+    m.insert("italic", Json.Bool(true))
+    return Json.Object(m)
+}
+
+// In `color` where it has none of its own.
+fn colored_if_plain(t: Json, color: str) -> Json {
+    return if fields(t).contains("color") { t.copy() } else { colored(t, color) }
+}
+
+// `text` with others after it.
+fn before(text: str, after: List<Json>) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert("text", Json.Str(String(text)))
+    m.insert("extra", Json.Array(after.copy()))
+    return Json.Object(m)
+}
+
+fn gap() -> Json {
+    return Json.Str("")
+}
+
+// A number with two places at most, as `DecimalFormat("#.##")` has it.
+fn short_number(n: f64) -> Json {
+    var text = "{n:.2}"
+    while text.ends_with("0") {
+        text = text[..text.len() - 1].copy()
+    }
+    if text.ends_with(".") {
+        text = text[..text.len() - 1].copy()
+    }
+    return Json.Str(text)
+}
+
+// The lines.
+
+//@ org/bukkit/inventory/ItemStack.computeTooltipLines(Lio/papermc/paper/inventory/tooltip/TooltipContext;Lorg/bukkit/entity/Player;)Ljava/util/List;
+pub fn compute_lines(vm: mut Vm, this: Ref, context: Ref, player: Ref) -> Ref ! Thrown {
+    try need(mut vm, context, "tooltipContext cannot be null")
+    let s = try stack_of(vm, this)
+    let look = Look { who: player, advanced: try is_advanced(vm, context), creative: try is_creative(vm, context) }
+    var lines: List<Json> = []
+    let display = compound(held(mut vm, s, "minecraft:tooltip_display"))
+    if look.creative or not is_set(display, "hide_tooltip", false) {
+        lines.push(styled_name(mut vm, s))
+        try details(mut vm, s, look, mut lines)
+    } else {
+        try op_warning(mut vm, s, look, mut lines)
+    }
+    var out: List<Ref> = []
+    for line in lines {
+        out.push(component(mut vm, some("{line}")))
+    }
+    return fixed_list_with_nulls(mut vm, out)
+}
+
+fn styled_name(vm: mut Vm, s: Stack) -> Json {
+    let name = own_name(mut vm, s)
+    let whole_name = colored(before("", [name]), rarity_color(rarity_name(s)))
+    return if s.has("custom_name") { italic(whole_name) } else { whole_name }
+}
+
+fn details(vm: mut Vm, s: Stack, look: Look, lines: mut List<Json>) ! Thrown {
+    let display = compound(held(mut vm, s, "minecraft:tooltip_display"))
+    let hidden = listed_tags(some(at_name(display, "hidden_components"))).map(|t| whole(t.as_str() ?? ""))
+    by_kind(mut vm, s, look, hidden, mut lines)
+    for name in BEFORE.split(" ") {
+        try part(mut vm, s, look, hidden, name, mut lines)
+    }
+    if not hidden.contains("minecraft:attribute_modifiers") {
+        try attributes(mut vm, s, look, mut lines)
+    }
+    for name in AFTER.split(" ") {
+        try part(mut vm, s, look, hidden, name, mut lines)
+    }
+    if (s.id == "minecraft:spawner" or s.id == "minecraft:trial_spawner") and not hidden.contains("minecraft:block_entity_data") {
+        spawner(mut vm, s, mut lines)
+    }
+    for (name, title) in [("can_break", "item.canBreak"), ("can_place_on", "item.canPlace")] {
+        if hidden.contains("minecraft:{name}") {
+            continue
+        }
+        if let t = held(mut vm, s, "minecraft:{name}") {
+            lines.push(gap())
+            lines.push(colored(words(String(title), []), "gray"))
+            blocks_in(vm, t, mut lines)
+        }
+    }
+    if look.advanced {
+        let hurt = int_of(held(mut vm, s, "minecraft:damage"))
+        let most = int_of(held(mut vm, s, "minecraft:max_damage"))
+        if hurt > 0 and most > 0 and not hidden.contains("minecraft:damage") and held(mut vm, s, "minecraft:unbreakable") == none {
+            lines.push(words("item.durability", [number(most - hurt), number(most)]))
+        }
+        lines.push(colored(Json.Str(s.id.copy()), "dark_gray"))
+        var parts = 0
+        for id in component_ids() {
+            // Nothing at all has no components, though air as a kind of item does.
+            if s.id != "minecraft:air" and held(mut vm, s, id) != none {
+                parts += 1
+            }
+        }
+        if parts > 0 {
+            lines.push(colored(words("item.components", [number(parts)]), "dark_gray"))
+        }
+    }
+    try op_warning(mut vm, s, look, mut lines)
+}
+
+fn at_name(m: LinkedMap<String, Tag>, name: str) -> Tag {
+    return if let t = m.find(name) { t.copy() } else { Tag.End }
+}
+
+fn int_of(t: own Tag?) -> i32 {
+    return i32.wrap((t ?? Tag.End).as_int() ?? 0)
+}
+
+// An operator is told of an item that could do anything with the data it has.
+fn op_warning(vm: mut Vm, s: Stack, look: Look, lines: mut List<Json>) ! Thrown {
+    if look.who == NULL or not try is_op(vm, look.who) {
+        return
+    }
+    let data = compound(held(mut vm, s, "minecraft:block_entity_data"))
+    let kind = whole(text_in(data, "id") ?? "").trim_prefix("minecraft:").copy()
+    if OP_ONLY.split(" ").any(|n| n == kind) {
+        var first = fields(colored(words("item.op_warning.line1", []), "red"))
+        first.insert("bold", Json.Bool(true))
+        lines.push(Json.Object(first))
+        lines.push(colored(words("item.op_warning.line2", []), "red"))
+        lines.push(colored(words("item.op_warning.line3", []), "red"))
+    }
+}
+
+// What some kinds of items say of themselves.
+fn by_kind(vm: mut Vm, s: Stack, look: Look, hidden: List<String>, lines: mut List<Json>) {
+    let kind = s.id.trim_prefix("minecraft:").copy()
+    if kind == "disc_fragment_5" {
+        lines.push(colored(words("item.minecraft.disc_fragment_5.desc", []), "gray"))
+    } else if kind.ends_with("_smithing_template") {
+        let use_of = if kind.starts_with("netherite_upgrade") { "netherite_upgrade" } else { "armor_trim" }
+        let base = "item.minecraft.smithing_template"
+        lines.push(colored(words(String(base), []), "gray"))
+        lines.push(gap())
+        for title in ["applies_to", "ingredients"] {
+            lines.push(colored(words("{base}.{title}", []), "gray"))
+            lines.push(before(" ", [colored(words("{base}.{use_of}.{title}", []), "blue")]))
+        }
+    } else if kind == "painting" and not hidden.contains("minecraft:painting/variant") {
+        if let of = held(mut vm, s, "minecraft:painting/variant") {
+            let id = whole(of.as_str() ?? "")
+            for name in ["title", "author"] {
+                let t = entry_field(mut vm, "painting_variant", id, name)
+                if t != Tag.End {
+                    lines.push(as_json(t))
+                }
+            }
+            let (wide, high) = (int_of(some(entry_field(mut vm, "painting_variant", id, "width"))), int_of(some(entry_field(mut vm, "painting_variant", id, "height"))))
+            lines.push(words("painting.dimensions", [number(wide), number(high)]))
+        } else if look.creative {
+            lines.push(colored(words("painting.random", []), "gray"))
+        }
+    }
+}
+
+fn spawner(vm: mut Vm, s: Stack, lines: mut List<Json>) {
+    let data = compound(held(mut vm, s, "minecraft:block_entity_data"))
+    if let id = text_in(child(child(data, "SpawnData"), "entity"), "id") {
+        lines.push(colored(words("entity.{whole(id).replace(":", ".")}", []), "gray"))
+        return
+    }
+    lines.push(gap())
+    lines.push(colored(words("block.minecraft.spawner.desc1", []), "gray"))
+    lines.push(before(" ", [colored(words("block.minecraft.spawner.desc2", []), "blue")]))
+}
+
+// The blocks of a predicate, or that it isn't by blocks alone.
+fn blocks_in(vm: Vm, t: Tag, lines: mut List<Json>) {
+    let all = if let List(each) = t { each.copy() } else { [t.copy()] }
+    var ids: List<String> = []
+    for one in all {
+        let of = one.get("blocks") else {
+            lines.push(colored(words("item.canUse.unknown", []), "gray"))
+            return
+        }
+        for name in listed_tags(some(if let List(_) = of { of } else { Tag.List([of]) })) {
+            let word = name.as_str() ?? ""
+            let these = if word.starts_with("#") { vm.host.bags.tagged("block", whole(word[1..].copy())) ?? List<String>() } else { [whole(word)] }
+            for id in these {
+                if not ids.contains(id) {
+                    ids.push(id.copy())
+                }
+            }
+        }
+    }
+    for id in ids {
+        lines.push(colored(words("block.{id.replace(":", ".")}", []), "dark_gray"))
+    }
+}
+
+fn part(vm: mut Vm, s: Stack, look: Look, hidden: List<String>, name: String, lines: mut List<Json>) ! Thrown {
+    if hidden.contains("minecraft:{name}") {
+        return
+    }
+    let t = held(mut vm, s, "minecraft:{name}") else return
+    let m = compound(some(t.copy()))
+    match name {
+        "tropical_fish/pattern" => {
+            let (base, over) = (dye(held(mut vm, s, "minecraft:tropical_fish/base_color")), dye(held(mut vm, s, "minecraft:tropical_fish/pattern_color")))
+            lines.push(italic(colored(words("entity.minecraft.tropical_fish.type.{t.as_str() ?? ""}", []), "gray")))
+            var shades = fields(words("color.minecraft.{base}", []))
+            if base != over {
+                shades.insert("extra", Json.Array([Json.Str(", "), words("color.minecraft.{over}", [])]))
+            }
+            lines.push(italic(colored(Json.Object(shades), "gray")))
+        },
+        "instrument" => lines.push(colored_if_plain(described(mut vm, "instrument", t), "gray")),
+        "jukebox_playable" => {
+            let song = if let String(_) = t { t.copy() } else { at_name(m, "song") }
+            lines.push(colored_if_plain(described(mut vm, "jukebox_song", song), "gray"))
+        },
+        "map_id" => try map_lines(mut vm, s, look, i32.wrap(t.as_int() ?? 0), mut lines),
+        "bees" => lines.push(colored(words("container.beehive.bees", [number(i32.wrap(listed_tags(some(t.copy())).len())), number(3)]), "gray")),
+        "container_loot" => lines.push(words("item.container.loot_table.unknown", [])),
+        "container" => container(mut vm, t, mut lines),
+        "banner_patterns" => {
+            for (at, layer) in listed_tags(some(t.copy())).enumerate() {
+                if at == 6 {
+                    break
+                }
+                let one = compound(some(layer.copy()))
+                let pattern = at_name(one, "pattern")
+                let key = (pattern.get("translation_key") ?? entry_field(mut vm, "banner_pattern", whole(pattern.as_str() ?? ""), "translation_key")).as_str() ?? ""
+                lines.push(colored(words("{key}.{text_in(one, "color") ?? "white"}", []), "gray"))
+            }
+        },
+        "pot_decorations" => {
+            let all = pot_sides(t)
+            if not all.is_empty() {
+                lines.push(gap())
+                for id in all {
+                    let key = item_name_key(mut vm, id)
+                    lines.push(colored(words(key, []), "gray"))
+                }
+            }
+        },
+        "written_book_content" => {
+            let writer = text_in(m, "author") ?? ""
+            if not writer.trim().is_empty() {
+                lines.push(colored(words("book.byAuthor", [Json.Str(writer)]), "gray"))
+            }
+            lines.push(colored(words("book.generation.{int_in(m, "generation", 0)}", []), "gray"))
+        },
+        "charged_projectiles" => try projectiles(mut vm, t, mut lines),
+        "fireworks" => fireworks(m, mut lines),
+        "firework_explosion" => {
+            lines.push(colored(words("item.minecraft.firework_star.shape.{text_in(m, "shape") ?? "small_ball"}", []), "gray"))
+            for line in explosion(m) {
+                lines.push(line.copy())
+            }
+        },
+        "potion_contents" => {
+            var all: List<Effect> = []
+            let kind = if let String(_) = t { t.as_str() } else { m.find("potion")?.as_str() }
+            if let name_of = kind {
+                all = potion_effects(whole(name_of))
+            }
+            for one in listed_tags(some(at_name(m, "custom_effects"))) {
+                all.push(tag_effect(one))
+            }
+            let scale = held(mut vm, s, "minecraft:potion_duration_scale")?.as_float() ?? 1.0
+            effects(mut vm, all, f32.nearest(scale), mut lines)
+        },
+        "ominous_bottle_amplifier" => {
+            effects(mut vm, [Effect { key: "minecraft:bad_omen", duration: 120000, amplifier: i32.wrap(t.as_int() ?? 0) }], 1.0, mut lines)
+        },
+        "suspicious_stew_effects" => {
+            if look.creative {
+                effects(mut vm, listed_tags(some(t.copy())).map(|one| Effect { key: whole(one.get("id")?.as_str() ?? ""), duration: i32.wrap(one.get("duration")?.as_int() ?? 160) }), 1.0, mut lines)
+            }
+        },
+        "trim" => {
+            let material = described(mut vm, "trim_material", at_name(m, "material"))
+            var pattern = fields(described(mut vm, "trim_pattern", at_name(m, "pattern")))
+            for (field, value) in fields(material) {
+                if ["color", "bold", "italic", "underlined", "strikethrough", "obfuscated", "font", "shadow_color"].any(|f| f == field) {
+                    pattern.insert(field.copy(), value.copy())
+                }
+            }
+            lines.push(colored(words("item.minecraft.smithing_template.upgrade", []), "gray"))
+            lines.push(before(" ", [Json.Object(pattern)]))
+            lines.push(before(" ", [material]))
+        },
+        "stored_enchantments" | "enchantments" => try enchantments(mut vm, m, mut lines),
+        "dyed_color" => {
+            let rgb = (if let Compound(_) = t { int_in(m, "rgb", 0) } else { i32.wrap(t.as_int() ?? 0) }) & 0xFFFFFF
+            lines.push(if look.advanced { colored(words("item.color", [Json.Str("#{rgb:06X}")]), "gray") } else { italic(colored(words("item.dyed", []), "gray")) })
+        },
+        "profile" => {
+            // One that's looked up each time it's seen, by a name or an ID alone.
+            if not m.contains("properties") and m.contains("name") != m.contains("id") {
+                lines.push(colored(words("component.profile.dynamic", []), "gray"))
+            }
+        },
+        "lore" => {
+            for line in listed_tags(some(t.copy())) {
+                let shown = as_json(line)
+                let has = fields(shown).contains("italic")
+                let shaded = colored_if_plain(shown, "dark_purple")
+                lines.push(if has { shaded } else { italic(shaded) })
+            }
+        },
+        "sulfur_cube_content" => {
+            let inner = Stack.from_nbt(t)
+            let inside = own_name(mut vm, inner)
+            lines.push(italic(colored(words("entity.minecraft.sulfur_cube.content", [inside]), "gray")))
+        },
+        "intangible_projectile" => lines.push(colored(words("item.intangible", []), "gray")),
+        "unbreakable" => lines.push(colored(words("item.unbreakable", []), "blue")),
+        "sign_text_front" | "sign_text_back" => {
+            let messages = listed_tags(some(at_name(m, "messages")))
+            if messages.any(|line| line != Tag.String("")) or (text_in(m, "color") ?? "black") != "black" or is_set(m, "has_glowing_text", false) {
+                lines.push(colored(words(if name == "sign_text_front" { "sign.front_text" } else { "sign.back_text" }, []), "gray"))
+                for line in messages {
+                    lines.push(before("  ", [as_json(line)]))
+                }
+            }
+        },
+        "block_state" => {
+            if let honey = text_in(m, "honey_level") {
+                lines.push(colored(words("container.beehive.honey", [number(i32.parse(honey) ?? 0), number(5)]), "gray"))
+            }
+        },
+        _ => {},
+    }
+}
+
+fn dye(t: own Tag?) -> String {
+    return (t ?? Tag.End).as_str() ?? "white"
+}
+
+// An entry's description, one written out in the item or one the server has.
+fn described(vm: mut Vm, registry: str, t: Tag) -> Json {
+    if let own_one = t.get("description") {
+        return as_json(own_one)
+    }
+    return as_json(entry_field(mut vm, registry, whole(t.as_str() ?? ""), "description"))
+}
+
+fn map_lines(vm: mut Vm, s: Stack, look: Look, id: i32, lines: mut List<Json>) ! Thrown {
+    let view = if look.who == NULL { NULL } else { view_of(mut vm, id) }
+    if view == NULL {
+        lines.push(colored(words("filled_map.unknown", []), "gray"))
+        return
+    }
+    // What the map still does to itself once it's looked at: 0 to lock it, 1 to show more.
+    let after = held(mut vm, s, "minecraft:map_post_processing")
+    let doing = if let t = after { int_of(some(t.copy())) } else { -1 }
+    if doing < 0 and not s.has("custom_name") {
+        lines.push(colored(words("filled_map.id", [number(id)]), "gray"))
+    }
+    if doing == 0 or try is_so(vm, "locked", view) {
+        lines.push(colored(words("filled_map.locked", []), "gray"))
+    }
+    if look.advanced {
+        let scale = (i32(try scale_value(vm, view)) + (if doing == 1 { 1 } else { 0 })).min(4)
+        lines.push(colored(words("filled_map.scale", [number(1 << scale)]), "gray"))
+        lines.push(colored(words("filled_map.level", [number(scale), number(4)]), "gray"))
+    }
+}
+
+fn container(vm: mut Vm, t: Tag, lines: mut List<Json>) {
+    var there = 0
+    for one in listed_tags(some(t.copy())) {
+        let inside = one.get("item") else continue
+        there += 1
+        if there <= 5 {
+            let inner = Stack.from_nbt(inside)
+            let name = own_name(mut vm, inner)
+            lines.push(words("item.container.item_count", [number(inner.count), name]))
+        }
+    }
+    if there > 5 {
+        lines.push(italic(words("item.container.more_items", [number(there - 5)])))
+    }
+}
+
+// The front, the left, the right and the back of a pot, those that have something.
+fn pot_sides(t: Tag) -> List<String> {
+    var out: List<String> = []
+    for side in ["front", "left", "right", "back"] {
+        if let one = t.get(side) {
+            out.push(whole((one.get("id") ?? one).as_str() ?? ""))
+        }
+    }
+    return out
+}
+
+fn projectiles(vm: mut Vm, t: Tag, lines: mut List<Json>) ! Thrown {
+    let all = listed_tags(some(t.copy()))
+    var at = 0usize
+    while at < all.len() {
+        var n = 1usize
+        while at + n < all.len() and all[at + n] == all[at] {
+            n += 1
+        }
+        let one = Stack.from_nbt(all[at])
+        if n == 1 {
+            let name = chat_name(mut vm, one)
+            lines.push(words("item.minecraft.crossbow.projectile.single", [name]))
+        } else {
+            let name = own_name(mut vm, one)
+            lines.push(words("item.minecraft.crossbow.projectile.multiple", [Json.Int(i64.wrap(n)), name]))
+        }
+        var its: List<Json> = []
+        try details(mut vm, one, Look { who: NULL, advanced: false, creative: false }, mut its)
+        for line in its {
+            lines.push(colored(before("  ", [line.copy()]), "gray"))
+        }
+        at += n
+    }
+}
+
+fn fireworks(m: LinkedMap<String, Tag>, lines: mut List<Json>) {
+    let flight = int_in(m, "flight_duration", 0)
+    if flight > 0 {
+        lines.push(colored(words("item.minecraft.firework_rocket.flight_duration", [number(flight)]), "gray"))
+    }
+    let all = listed_tags(some(at_name(m, "explosions")))
+    var at = 0usize
+    while at < all.len() {
+        var n = 1usize
+        while at + n < all.len() and all[at + n] == all[at] {
+            n += 1
+        }
+        let one = compound(some(all[at].copy()))
+        let shape = words("item.minecraft.firework_star.shape.{text_in(one, "shape") ?? "small_ball"}", [])
+        lines.push(colored(if n == 1 { words("item.minecraft.firework_rocket.single_star", [shape]) } else { words("item.minecraft.firework_rocket.multiple_stars", [Json.Int(i64.wrap(n)), shape]) }, "gray"))
+        for line in explosion(one) {
+            lines.push(before("  ", [line.copy()]))
+        }
+        at += n
+    }
+}
+
+// What a star of a firework says beside its shape.
+fn explosion(m: LinkedMap<String, Tag>) -> List<Json> {
+    var out: List<Json> = []
+    let shades = |colors_of: List<i32>| {
+        var all: List<Json> = []
+        for (at, one) in colors_of.enumerate() {
+            if at > 0 {
+                all.push(Json.Str(", "))
+            }
+            all.push(words("item.minecraft.firework_star.{firework_dye(one) ?? "custom_color"}", []))
+        }
+        all
+    }
+    let colors = shades(numbers_in(m, "colors"))
+    if not colors.is_empty() {
+        out.push(colored(before("", colors), "gray"))
+    }
+    let fades = shades(numbers_in(m, "fade_colors"))
+    if not fades.is_empty() {
+        var line = fields(words("item.minecraft.firework_star.fade_to", []))
+        var after: List<Json> = [Json.Str(" ")]
+        for one in fades {
+            after.push(one.copy())
+        }
+        line.insert("extra", Json.Array(after))
+        out.push(colored(Json.Object(line), "gray"))
+    }
+    if is_set(m, "has_trail", false) {
+        out.push(colored(words("item.minecraft.firework_star.trail", []), "gray"))
+    }
+    if is_set(m, "has_twinkle", false) {
+        out.push(colored(words("item.minecraft.firework_star.flicker", []), "gray"))
+    }
+    return out
+}
+
+// How long an effect lasts, as a clock has it.
+fn clock(e: Effect, scale: f32) -> Json {
+    if e.duration == -1 {
+        return words("effect.duration.infinite", [])
+    }
+    let seconds = i32.saturate(f64(f32.nearest(f64(e.duration)) * scale)) / 20
+    let (minutes, hours) = (seconds / 60 % 60, seconds / 3600)
+    let rest = "{minutes:02}:{seconds % 60:02}"
+    return Json.Str(if hours > 0 { "{hours:02}:{rest}" } else { rest })
+}
+
+fn effects(vm: mut Vm, all: List<Effect>, scale: f32, lines: mut List<Json>) {
+    var changed: List<(String, Modifier)> = []
+    for e in all {
+        for (on, one) in effect_changes(mut vm, e.key) {
+            var its = one.copy()
+            its.amount = its.amount * (f64(e.amplifier) + 1.0)
+            changed.push((on.copy(), its))
+        }
+        var line = words("effect.{e.key.replace(":", ".")}", [])
+        if e.amplifier > 0 {
+            line = words("potion.withAmplifier", [line, words("potion.potency.{e.amplifier}", [])])
+        }
+        if e.duration == -1 or e.duration > 20 {
+            line = words("potion.withDuration", [line, clock(e, scale)])
+        }
+        lines.push(colored(line, if effect_category(e.key) == "bad" { "red" } else { "blue" }))
+    }
+    if all.is_empty() {
+        lines.push(colored(words("effect.none", []), "gray"))
+    }
+    if changed.is_empty() {
+        return
+    }
+    lines.push(gap())
+    lines.push(colored(words("potion.whenDrank", []), "dark_purple"))
+    for (on, its) in changed {
+        change_line(on, its, "blue", "red", mut lines)
+    }
+}
+
+fn operation_at(name: String) -> i32 {
+    return match name {
+        "add_value" => 0,
+        "add_multiplied_base" => 1,
+        _ => 2,
+    }
+}
+
+fn shown_amount(its: Modifier) -> f64 {
+    if its.operation != "add_value" {
+        return its.amount * 100.0
+    }
+    return its.amount
+}
+
+// More of an attribute, or less.
+fn change_line(on: String, its: Modifier, more: str, less: str, lines: mut List<Json>) {
+    let (amount, at) = (shown_amount(its), operation_at(its.operation))
+    let name = words("attribute.name.{on.trim_prefix("minecraft:")}", [])
+    if its.amount > 0.0 {
+        lines.push(colored(words("attribute.modifier.plus.{at}", [short_number(amount), name]), more))
+    } else if its.amount < 0.0 {
+        lines.push(colored(words("attribute.modifier.take.{at}", [short_number(-amount), name]), less))
+    }
+}
+
+// What the item changes of who has it in each group of slots, its own and its enchantments'.
+fn attributes(vm: mut Vm, s: Stack, look: Look, lines: mut List<Json>) ! Thrown {
+    let own_ones = listed_tags(held(mut vm, s, "minecraft:attribute_modifiers"))
+    let by_enchantments = enchanted_changes(mut vm, s)
+    for group in GROUPS.split(" ") {
+        var its: List<Json> = []
+        var any_shown = false
+        for one in own_ones {
+            let (on, change) = modifiers_in(some(Tag.List([one.copy()])))[0].copy()
+            if change.slot != group {
+                continue
+            }
+            let shown = compound(one.get("display"))
+            let how = whole(text_in(shown, "type") ?? "default").trim_prefix("minecraft:").copy()
+            if how == "hidden" {
+                continue
+            }
+            any_shown = true
+            if how == "override" {
+                its.push(as_json(at_name(shown, "value")))
+            } else {
+                try attribute_line(vm, look, on, change, mut its)
+            }
+        }
+        for (slots, on, change) in by_enchantments {
+            if slots.any(|name| name == group) {
+                any_shown = true
+                try attribute_line(vm, look, on, change, mut its)
+            }
+        }
+        if any_shown {
+            lines.push(gap())
+            lines.push(colored(words("item.modifiers.{group}", []), "gray"))
+            for line in its {
+                lines.push(line.copy())
+            }
+        }
+    }
+}
+
+fn attribute_line(vm: Vm, look: Look, on: String, change: Modifier, lines: mut List<Json>) ! Thrown {
+    var its = change.copy()
+    // With what a player has by themself, where they're known.
+    let base = match its.id {
+        "minecraft:base_attack_damage" => "minecraft:attack_damage",
+        "minecraft:base_attack_speed" => "minecraft:attack_speed",
+        _ => "",
+    }
+    if on == "minecraft:knockback_resistance" and its.operation == "add_value" {
+        its.amount = its.amount * 10.0
+    }
+    if look.who != NULL and not base.is_empty() {
+        let who = try uuid_of(vm, look.who)
+        its.amount = its.amount + (attribute(vm.host, who, base)?.base ?? 0.0)
+        let line = words("attribute.modifier.equals.{operation_at(its.operation)}", [short_number(shown_amount(its)), words("attribute.name.{on.trim_prefix("minecraft:")}", [])])
+        lines.push(colored(before(" ", [line]), "dark_green"))
+        return
+    }
+    let (more, less) = match sentiment(on) {
+        "+" => ("blue", "red"),
+        "-" => ("red", "blue"),
+        _ => ("gray", "gray"),
+    }
+    change_line(on, its, more, less, mut lines)
+}
+
+// The slots an enchantment works in, and each attribute it changes there.
+fn enchanted_changes(vm: mut Vm, s: Stack) -> List<(List<String>, String, Modifier)> {
+    var out: List<(List<String>, String, Modifier)> = []
+    for (id, level) in levels_in(compound(held(mut vm, s, "minecraft:enchantments"))) {
+        let effects_of = compound(some(entry_field(mut vm, "enchantment", id, "effects")))
+        let all = listed_tags(some(at_name(effects_of, "minecraft:attributes")))
+        if all.is_empty() {
+            continue
+        }
+        let slots = listed_tags(some(entry_field(mut vm, "enchantment", id, "slots"))).map(|t| t.as_str() ?? "")
+        for one in all {
+            let m = compound(some(one.copy()))
+            let amount = f64(level_value(at_name(m, "amount"), level))
+            out.push((slots.copy(), whole(text_in(m, "attribute") ?? ""), Modifier { id: whole(text_in(m, "id") ?? ""), amount: amount, operation: text_in(m, "operation") ?? "add_value", slot: "any" }))
+        }
+    }
+    return out
+}
+
+fn real(t: own Tag?) -> f32 {
+    return f32.nearest((t ?? Tag.End).as_float() ?? 0.0)
+}
+
+// A number that depends on an enchantment's level, `LevelBasedValue`.
+fn level_value(t: Tag, level: i32) -> f32 {
+    if let Compound(_) = t {
+        let n = f32.nearest(f64(level))
+        return match whole(t.get("type")?.as_str() ?? "") {
+            "minecraft:linear" => real(t.get("base")) + real(t.get("per_level_above_first")) * (n - 1.0),
+            "minecraft:levels_squared" => n * n + real(t.get("added")),
+            "minecraft:clamped" => level_value(t.get("value") ?? Tag.End, level).max(real(t.get("min"))).min(real(t.get("max"))),
+            "minecraft:fraction" => {
+                let under = level_value(t.get("denominator") ?? Tag.End, level)
+                if under == 0.0 { 0.0 } else { level_value(t.get("numerator") ?? Tag.End, level) / under }
+            },
+            "minecraft:lookup" => {
+                let values = listed_tags(t.get("values"))
+                if level >= 1 and usize.wrap(level) <= values.len() { real(some(values[usize.wrap(level) - 1].copy())) } else { level_value(t.get("fallback") ?? Tag.End, level) }
+            },
+            _ => 0.0,
+        }
+    }
+    return real(some(t.copy()))
+}
+
+fn levels_in(m: LinkedMap<String, Tag>) -> List<(String, i32)> {
+    let levels = if let Compound(inner) = at_name(m, "levels") { inner.copy() } else { m.copy() }
+    var out: List<(String, i32)> = []
+    for (id, level) in levels {
+        if let n = level.as_int() {
+            out.push((whole(id.copy()), i32.wrap(n)))
+        }
+    }
+    return out
+}
+
+// Those the game has an order for come first.
+fn enchantments(vm: mut Vm, m: LinkedMap<String, Tag>, lines: mut List<Json>) ! Thrown {
+    let all = levels_in(m)
+    let order = vm.host.bags.tagged("enchantment", "minecraft:tooltip_order") ?? List<String>()
+    var sorted: List<(String, i32)> = []
+    for id in order {
+        if let at = all.position(|one| one.0 == id) {
+            sorted.push(all[at].copy())
+        }
+    }
+    for one in all {
+        if not order.contains(one.0) {
+            sorted.push(one.copy())
+        }
+    }
+    for (id, level) in sorted {
+        if level <= 0 {
+            continue
+        }
+        let enchantment = entry_there(mut vm, CRAFT_ENCHANTMENT, "enchantment", ENCHANTMENTS, id)
+        if enchantment == NULL {
+            continue
+        }
+        let name = try display_name(mut vm, enchantment, level)
+        let text = (try json_of(vm, name)) ?? "\"\""
+        if let ok(line) = parse(text) {
+            lines.push(line)
+        }
+    }
+}

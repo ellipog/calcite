@@ -180,3 +180,22 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 | `timeout_ms` | `u32` | Det längsta den ska vänta, i millisekunder. |
 
 Resultat: [`layout:AsyncWait`](types.md#asyncwait). Vad som kom, och hur lång tid det tog.
+
+## async_tcp_listen
+
+Lyssnar efter TCP-anslutningar. Det första resultatet säger att porten är öppen, med `address` och `port`, eller varför den inte är det. Varje anslutning som kommer är ett resultat med `connection`, en egen operation med samma återanrop, och `address` och `port` den kommer från. Det den skickar och dess slut är resultat av den operationen, som för en TCP-socket. Avbryts lyssnaren stängs porten, medan anslutningarna förblir öppna. `denied` för en adress som operatörens `listen` inte tillåter, och under inspelning eller uppspelning. Servern loggar varje port en plugin öppnar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | versionstålig |
+
+```c
+int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `address` | `str` | `värd:port`, med en av maskinens IP-adresser, `localhost`, eller `*` för alla adresser. Port 0 är en som systemet väljer. En under 1024 kräver operatörens `listen`. |
+| `callback` | `u32` | Återanropsnumret. |
+
+Resultat: [`handle:async_op`](README.md#handles). Lyssnaren. `async_cancel` stänger porten.
