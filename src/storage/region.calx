@@ -12,9 +12,10 @@ module storage.region
 
 import resources.identifier.{Identifier}
 import server.log.{Entry}
-import storage.world.{temp_path}
+import storage.world.{replace_file, temp_path}
 import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
+import std.path.{parent_dir}
 import std.text.mutf8.{decode as utf_decode}
 import std.zlib.{Error as ZipError, Format, compress_into as zlib_compress, decompress_into as zlib_decompress}
 import world.pos.{ChunkPos}
@@ -52,6 +53,8 @@ const EXTERNAL_FLAG: u8 = 128
 const INFLATE_LIMIT: usize = 33554432
 // What the error for more than that says, by which it's known.
 const INFLATES_PAST: str = " inflates past "
+// About how many bytes of chunks `write_chunks_again` holds at once.
+const AGAIN_BYTES: usize = 8388608
 // Maximum capacity kept in `RegionFile.staging` after a batch write so huge batches don't pin RSS.
 const STAGING_KEEP_MAX: usize = 2097152
 
@@ -1528,16 +1531,44 @@ pub fn saved_times(path: String) -> List<i32> ! FsError {
     return times
 }
 
-/// Writes the header of the region file at `path`, if there's one, again as it reads, on the disk before it
-/// returns. After a sync that failed the system goes on showing a header that never got there, and `clear`
-/// leaves a chunk alone that reads as cleared (CAL-2953).
-pub fn write_header_again(path: String) ! FsError {
+/// Puts the chunks at `positions` on the disk once more as the region file at `path` shows them, if there's one:
+/// their bytes where they are, with the file of its own of one that has it, then the header, by which others are
+/// gone. It reads as it did after, also when each was saved. After a sync that failed, the system goes on
+/// showing what never got to the disk (CAL-2953).
+pub fn write_chunks_again(path: String, positions: List<ChunkPos>) ! FsError {
     let header = match read_part(path, 0, HEADER) {
         ok(b) => b,
         err(FsError.NotFound) => return,
         err(e) => fail e,
     }
-    if not header.is_empty() { try write_parts(path, [(0, header)], true) }
+    if header.is_empty() { return }
+    let folder = parent_dir(path) ?? String(".")
+    var parts = List<(u64, List<u8>)>()
+    var held: usize = 0
+    for pos in positions {
+        let entry = int_at(header, index_of(pos) * 4)
+        if entry == 0 { continue }
+        let from = u64.wrap(i64(sector_of(entry)) * SECTOR)
+        let bytes = try read_part(path, from, usize.wrap(i64(count_of(entry)) * SECTOR))
+        if bytes.is_empty() { continue }
+        if bytes.len() >= 5 and bytes[4] & EXTERNAL_FLAG != 0 {
+            let beside = "{folder}/c.{pos.x}.{pos.z}.mcc"
+            match read(beside.copy()) {
+                ok(b) => try replace_file(beside, b, anew: true),
+                err(FsError.NotFound) => {},
+                err(e) => fail e,
+            }
+        }
+        held += bytes.len()
+        parts.push((from, bytes))
+        if held >= AGAIN_BYTES {
+            try write_parts(path, parts, true)
+            parts = List<(u64, List<u8>)>()
+            held = 0
+        }
+    }
+    if not parts.is_empty() { try write_parts(path, parts, true) }
+    try write_parts(path, [(0, header)], true)
 }
 
 fn int_at(bytes: List<u8>, at: usize) -> i32 {
