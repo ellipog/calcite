@@ -1,0 +1,681 @@
+/// Has the graphics card work out chunks' terrain ahead of the workers that need it. Nothing ever
+/// waits for it: a worker takes what's ready and works out the rest itself, so a card that's
+/// missing, slow, busy with a game or gone only leaves more to the processor (D2619).
+module gpu.service
+
+import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY, TIMES, this_build}
+import gpu.plan.{Plan, Reader, put_count, put_u32, u32_of}
+import gpu.system.{prompt}
+import server.i18n.{CardFault, CardLine}
+import std.env.{os}
+import std.process.{Child, Command, ProcessError, Stdio}
+import std.thread.{Task, set_name}
+import std.time.{Instant}
+
+/// How many requests the card has at once: one it's doing and one it goes on with.
+const AT_ONCE: usize = 2
+/// How long the card may take to start, its driver's compiler included, and to answer.
+const START_MS: u64 = 120000
+const ANSWER_MS: u64 = 15000
+/// How long after the last request the helper process is let go of, and its memory with it.
+const IDLE_NANOS: u64 = 60000000000
+/// How often it looks whether the card's been given up while there's nothing to do.
+const LOOK_NANOS: u64 = 500000000
+/// How many times in a row the helper may go wrong before the card's left alone.
+const MOST_FAILURES: u32 = 3
+/// How long the card is given work for at a time, in microseconds, so what else it draws isn't
+/// held up: with players on, and in a pregeneration.
+const LIVE_US: u32 = 2000
+const BULK_US: u32 = 5000
+/// How long the chunks asked of it together may take: they're all given back at once.
+const TOGETHER_US: u32 = 10000
+/// How many chunks go at a time before it's known how long one takes.
+const FIRST_SLICE: usize = 8
+/// How long a helper that's been killed may take to end. One stuck in a driver may never.
+const END_MS: u64 = 5000
+/// How many of the first chunks a helper gives have to be right before any goes unchecked.
+pub const CHECKED_FIRST: u64 = 16
+
+const WAITING: u32 = 0
+const READY: u32 = 1
+const UNWANTED: u32 = 2
+const USED_UP: u32 = 3
+
+/// What's asked ahead of a chunk, and what the card gives of it once it's ready.
+pub struct Ticket {
+    pub x: i32
+    pub z: i32
+    // Where it's got to, which helper gave it, counted from 1, and how many that one gave before.
+    state: List<u32>
+    /// Read only once `take` says they've come.
+    pub values: List<f32>
+}
+
+impl Ticket {
+    pub fn new(x: i32, z: i32, count: usize) -> Ticket {
+        return Ticket { x: x, z: z, state: [WAITING, 0u32, 0u32], values: [0.0f32; count] }
+    }
+
+    /// Whether `values` have come. If not, they aren't wanted any more.
+    pub fn take(self) -> bool {
+        if self.ready() {
+            return true
+        }
+        unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_store_release(UNWANTED) }
+        return false
+    }
+
+    pub fn ready(self) -> bool {
+        return self.at() == READY
+    }
+
+    pub fn wanted(self) -> bool {
+        return self.at() == WAITING
+    }
+
+    /// Says a chunk's made with `values`.
+    pub fn use_up(self) {
+        unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_store_release(USED_UP) }
+    }
+
+    /// Whether a chunk was made with `values`.
+    pub fn used(self) -> bool {
+        return self.at() == USED_UP
+    }
+
+    fn at(self) -> u32 {
+        return unsafe { self.state.as_ptr().addr().to_ptr<u32>().atomic_load_acquire() }
+    }
+
+    /// The helper that gave the values, and how many chunks it gave before.
+    pub fn given_by(self) -> (u32, u32) {
+        return (self.state[1], self.state[2])
+    }
+
+    // Only the service writes, and only before it says so.
+    fn give(self, from: List<u8>, at: usize, helper: u32, before: u32) {
+        unsafe {
+            self.values.as_ptr().addr().to_ptr<u8>().copy_from(from.as_ptr().add(at), self.values.len() * 4)
+            let state = self.state.as_ptr().addr().to_ptr<u32>()
+            state.add(1).write(helper)
+            state.add(2).write(before)
+            self.state.as_ptr().addr().to_ptr<u32>().atomic_store_release(READY)
+        }
+    }
+}
+
+const OFF: usize = 0
+const BULK: usize = 1
+const USED: usize = 2
+const MISSED: usize = 3
+const CHECKED: usize = 4
+const WRONG: usize = 5
+const DONE: usize = 6
+const CARD_US: usize = 7
+const RUNNING: usize = 8
+const HELPER: usize = 9
+const PASSED: usize = 10
+const HELD: usize = 11
+const WRONG_AT: usize = 12
+
+/// Whether the graphics card has been found faulty. It's one for the whole server: a card that's
+/// faulty in one dimension isn't used in another.
+pub struct Verdict {
+    // Whether it's faulty, and whether that was a wrong value, which chunks may have been made with
+    // before.
+    cells: List<u32>
+}
+
+impl Verdict {
+    pub fn new() -> Verdict {
+        return Verdict { cells: [0u32, 0u32] }
+    }
+
+    fn faulty(self) -> bool {
+        return unsafe { self.cells.as_ptr().addr().to_ptr<u32>().atomic_load_acquire() } != 0
+    }
+
+    fn wrong(self) -> bool {
+        return unsafe { self.cells.as_ptr().addr().to_ptr<u32>().add(1).atomic_load_acquire() } != 0
+    }
+
+    fn fall(self, wrong: bool) {
+        unsafe {
+            let cells = self.cells.as_ptr().addr().to_ptr<u32>()
+            if wrong {
+                cells.add(1).atomic_store_release(1u32)
+            }
+            cells.atomic_store_release(1u32)
+        }
+    }
+}
+
+/// What the service, the workers and the server know of each other in a dimension, read and
+/// written at any time.
+pub struct Standing {
+    cells: List<u64>
+    verdict: Shared<Verdict>
+}
+
+impl Standing {
+    pub fn new(verdict: own Shared<Verdict>) -> Standing {
+        return Standing { cells: [0u64; 16], verdict: verdict }
+    }
+
+    fn get(self, at: usize) -> u64 {
+        return unsafe { self.cells.as_ptr().addr().to_ptr<u64>().add(at).atomic_load_relaxed() }
+    }
+
+    fn set(self, at: usize, v: u64) {
+        unsafe { self.cells.as_ptr().addr().to_ptr<u64>().add(at).atomic_store_relaxed(v) }
+    }
+
+    fn add(self, at: usize, v: u64) -> u64 {
+        return unsafe { self.cells.as_ptr().addr().to_ptr<u64>().add(at).atomic_fetch_add_relaxed(v) }
+    }
+
+    /// Whether the card's been given up on, here or for being faulty anywhere.
+    pub fn off(self) -> bool {
+        return self.get(OFF) != 0 or self.verdict.value.faulty()
+    }
+
+    pub fn turn_off(self) {
+        self.set(OFF, 1u64)
+    }
+
+    pub fn set_bulk(self, bulk: bool) {
+        self.set(BULK, if bulk { 1u64 } else { 0u64 })
+    }
+
+    /// Counts a chunk made with the card's values, and says how many there were before it.
+    pub fn count_used(self) -> u64 {
+        return self.add(USED, 1u64)
+    }
+
+    pub fn count_missed(self) {
+        _ = self.add(MISSED, 1u64)
+    }
+
+    /// Whether the values a helper gave have to be compared with the processor's: the first ones
+    /// each helper gives, and all of them till enough of its were right. A driver that failed may
+    /// not be what it was once it's started again.
+    pub fn unproven(self, ticket: Ticket) -> bool {
+        let (helper, before) = ticket.given_by()
+        return u64(before) < CHECKED_FIRST or u64(helper) != self.get(HELPER) or self.get(PASSED) < CHECKED_FIRST
+    }
+
+    /// Counts a chunk whose values were compared with the processor's, and gives the card up in
+    /// every dimension if they weren't the same.
+    pub fn count_checked(self, ticket: Ticket, same: bool) {
+        _ = self.add(CHECKED, 1u64)
+        if not same {
+            self.set(WRONG_AT, (u64(u32.wrap(ticket.z)) << 32) | u64(u32.wrap(ticket.x)))
+            _ = self.add(WRONG, 1u64)
+            self.verdict.value.fall(true)
+            return
+        }
+        if u64(ticket.given_by().0) == self.get(HELPER) {
+            _ = self.add(PASSED, 1u64)
+        }
+    }
+
+    /// Whether the card's been wrong, here or in another dimension, so that what it gave before may
+    /// be too. It isn't where the card gave two answers for a chunk: the others had one.
+    pub fn found_wrong(self) -> bool {
+        return self.verdict.value.wrong()
+    }
+
+    /// The chunk of this dimension the card was wrong about, if it was, once it's `off`.
+    pub fn wrong_at(self) -> (i32, i32)? {
+        if self.get(WRONG) == 0 {
+            return none
+        }
+        let at = self.get(WRONG_AT)
+        return some((i32.wrap(at), i32.wrap(at >> 32)))
+    }
+
+    // A helper's ready: what it gives is to be checked anew.
+    fn start_helper(self) {
+        self.set(PASSED, 0u64)
+        _ = self.add(HELPER, 1u64)
+        self.set(RUNNING, 1u64)
+    }
+
+    /// How many chunks asked for the service still has.
+    pub fn held(self) -> u64 {
+        return self.get(HELD)
+    }
+
+    fn let_go(self, n: usize) {
+        _ = self.add(HELD, 0u64.wrapping_sub(u64(n)))
+    }
+
+    pub fn used(self) -> u64 {
+        return self.get(USED)
+    }
+
+    pub fn missed(self) -> u64 {
+        return self.get(MISSED)
+    }
+
+    pub fn checked(self) -> u64 {
+        return self.get(CHECKED)
+    }
+
+    pub fn wrong(self) -> u64 {
+        return self.get(WRONG)
+    }
+
+    /// The chunks the card has done, and how long it took, in microseconds.
+    pub fn done(self) -> (u64, u64) {
+        return (self.get(DONE), self.get(CARD_US))
+    }
+
+    /// Whether the helper process is running and ready.
+    pub fn running(self) -> bool {
+        return self.get(RUNNING) != 0
+    }
+}
+
+/// When the card's used, `gpu-worldgen` in calcite.properties.
+pub enum CardUse {
+    /// While a pregeneration runs in the dimension.
+    Pregen
+    Always
+}
+
+/// How the server uses the graphics card, in all its dimensions.
+pub struct CardSettings {
+    pub use: CardUse
+    /// Part of the name of the card to use, `gpu-worldgen-device`, or empty for the best.
+    pub device: String = String()
+    /// The server's own file, which is run again as the helper.
+    pub program: String
+    pub verdict: Shared<Verdict>
+}
+
+/// The card's part in making a dimension's chunks.
+pub struct CardSetup {
+    pub settings: CardSettings
+    pub standing: Shared<Standing>
+}
+
+/// One chunk in this many has what the card gave for it worked out by the processor as well.
+pub const CHECK_EVERY: u64 = 16
+
+/// The server's end of the service: what it asks through and hears from.
+pub struct Card {
+    asks: Sender<Shared<Ticket>>?
+    lines: Receiver<CardLine>
+    pub standing: Shared<Standing>
+}
+
+impl Card {
+    pub fn ask(mut self, ticket: own Shared<Ticket>) {
+        if let asks = mut self.asks {
+            _ = self.standing.value.add(HELD, 1u64)
+            asks.send(ticket)
+        }
+    }
+
+    /// Asks for nothing more: the service ends, and its helper with it. What it said is still here.
+    pub fn close(mut self) {
+        self.asks = none
+    }
+
+    /// The next thing it has to say to the server's log.
+    pub fn says(mut self) -> CardLine? {
+        return self.lines.next()
+    }
+}
+
+/// Starts the service. `program` is the server's own file, run again as the helper, and `want`
+/// part of the name of the card to use, or empty for the best. The helper starts with the first
+/// request, and the service ends once the `Card` is gone.
+pub fn start_card(plan: own Plan, program: String, want: String, standing: own Shared<Standing>) -> Card {
+    let asks = Receiver<Shared<Ticket>>()
+    let lines = Receiver<CardLine>()
+    let sender = asks.sender()
+    _ = unsafe { Thread.spawn(Service { plan: plan, program: program.copy(), want: want.copy(), asks: asks, says: lines.sender(), standing: standing.copy() }) }
+    return Card { asks: some(sender), lines: lines, standing: standing }
+}
+
+struct Service {
+    plan: Plan
+    program: String
+    want: String
+    asks: Receiver<Shared<Ticket>>
+    says: Sender<CardLine>
+    standing: Shared<Standing>
+}
+
+struct Sent {
+    number: u32
+    tickets: List<Shared<Ticket>>
+    at: Instant
+}
+
+struct Helper {
+    child: Child
+    got: List<u8> = List<u8>()
+    sent: List<Sent> = List<Sent>()
+    next: u32 = 1
+    given: u32 = 0
+    here: bool = false
+    ready: bool = false
+    started: Instant
+}
+
+impl Task for Service {
+    fn run(own self) {
+        set_name("GPU worldgen")
+        prompt(false)
+        let Service { plan: plan, program: program, want: want, asks: given, says: given_says, standing: standing } = self
+        var asks = given
+        var says = given_says
+        let per = plan.result_bytes()
+        var queue = List<Shared<Ticket>>()
+        var helper: Helper? = none
+        var failures: u32 = 0
+        var before_failure: u64 = 0
+        var hold_until: Instant? = none
+        var slice = FIRST_SLICE
+        var together = plan.most
+        loop {
+            if queue.is_empty() and helper == none {
+                queue.push(asks.wait() ?? { return })
+            }
+            while let t = asks.next() {
+                queue.push(t)
+            }
+            // What the workers did themselves meanwhile isn't kept, with the memory it takes.
+            let had = queue.len()
+            queue = wanted_of(queue)
+            standing.value.let_go(had - queue.len())
+            if standing.value.off() {
+                end_helper(mut helper, standing.value)
+                standing.value.let_go(queue.len())
+                queue.clear()
+                // Whatever still comes is dropped, till the server's end goes.
+                while let _ = asks.wait() {
+                    standing.value.let_go(1)
+                }
+                return
+            }
+            var h = match helper.take() {
+                some(up) => up,
+                none => {
+                    if let until = hold_until {
+                        if unsafe { Instant.now() }.nanos_since(until) < HOLD_NANOS * u64(failures) {
+                            // It went wrong a moment ago: the workers do these.
+                            standing.value.let_go(queue.len())
+                            queue.clear()
+                            queue.push(unsafe { asks.wait_for(HOLD_NANOS) } ?? { continue })
+                            continue
+                        }
+                    }
+                    match launch(program, want) {
+                        ok(up) => up,
+                        err(e) => {
+                            says.send(CardLine.Off(e))
+                            standing.value.turn_off()
+                            continue
+                        },
+                    }
+                },
+            }
+            var wrong: CardFault? = none
+            if h.ready {
+                while wrong == none and h.sent.len() < AT_ONCE and not queue.is_empty() {
+                    // The last asked for are needed the latest: a card that can't do them all does
+                    // those, not the ones the workers get to first.
+                    var batch = List<Shared<Ticket>>()
+                    let waiting = queue.len()
+                    while batch.len() < together {
+                        let t = queue.pop() ?? { break }
+                        if t.value.wanted() {
+                            batch.push(t)
+                        }
+                    }
+                    standing.value.let_go(waiting - queue.len())
+                    if batch.is_empty() {
+                        break
+                    }
+                    var out = List<u8>()
+                    put_u32(mut out, MARK)
+                    put_u32(mut out, h.next)
+                    put_count(mut out, batch.len())
+                    put_count(mut out, slice)
+                    for t in batch {
+                        put_u32(mut out, u32.wrap(t.value.x))
+                        put_u32(mut out, u32.wrap(t.value.z))
+                    }
+                    if let err(e) = h.child.write(out) {
+                        wrong = some(CardFault.Deaf("{e}"))
+                    }
+                    h.sent.push(Sent { number: h.next, tickets: batch, at: unsafe { Instant.now() } })
+                    h.next = h.next.wrapping_add(1u32)
+                }
+            }
+            if wrong == none and h.ready and h.sent.is_empty() {
+                // Nothing's on the way: wait for something to ask for, or for a worker to have
+                // found the card out, after which nothing's asked for.
+                var waited: u64 = 0
+                while queue.is_empty() and waited < IDLE_NANOS and not standing.value.off() {
+                    if let t = unsafe { asks.wait_for(LOOK_NANOS) } {
+                        queue.push(t)
+                    }
+                    waited += LOOK_NANOS
+                }
+                helper = some(h)
+                if queue.is_empty() and not standing.value.off() {
+                    end_helper(mut helper, standing.value)
+                }
+                continue
+            }
+            if wrong == none {
+                let more = h.child.read(20)
+                h.got.extend(more)
+                loop {
+                    match hear(mut h, per, standing.value) {
+                        Heard.Nothing => break,
+                        Heard.Here => {
+                            // It's reading, so this doesn't wait for one that never would.
+                            if let err(e) = send_plan(h, plan) {
+                                wrong = some(CardFault.Deaf("{e}"))
+                                break
+                            }
+                        },
+                        Heard.Ready(about) => says.send(CardLine.Using(about)),
+                        Heard.Done(n, us) => {
+                            if us > 0 {
+                                let aim = if standing.value.get(BULK) != 0 { BULK_US } else { LIVE_US }
+                                slice = (usize(aim) * usize(TIMES) * n / usize(us)).max(1).min(plan.most)
+                                together = (usize(TOGETHER_US) * n / usize(us)).max(1).min(plan.most)
+                            }
+                        },
+                        Heard.Refused(e) => {
+                            // It won't be otherwise next time.
+                            let faulty = if let CardFault.TwoAnswers = e { true } else { false }
+                            says.send(CardLine.Off(e))
+                            standing.value.turn_off()
+                            if faulty {
+                                standing.value.verdict.value.fall(false)
+                            }
+                            break
+                        },
+                        Heard.Wrong(e) => {
+                            wrong = some(e)
+                            break
+                        },
+                    }
+                }
+                if standing.value.off() {
+                    helper = some(h)
+                    continue
+                }
+                if wrong == none and h.child.ended() {
+                    wrong = some(CardFault.Ended)
+                }
+            }
+            if wrong == none {
+                let now = unsafe { Instant.now() }
+                if not h.ready and now.nanos_since(h.started) > START_MS * 1000000 {
+                    wrong = some(CardFault.Slow)
+                } else if h.ready and not h.sent.is_empty() and now.nanos_since(h.sent[0].at) > ANSWER_MS * 1000000 {
+                    wrong = some(CardFault.Silent)
+                }
+            }
+            if let e = wrong {
+                let ended = kill(h.child)
+                standing.value.set(RUNNING, 0u64)
+                standing.value.let_go(queue.len())
+                queue.clear()
+                if not ended {
+                    says.send(CardLine.Stuck(e))
+                    standing.value.turn_off()
+                    continue
+                }
+                let (done, _) = standing.value.done()
+                failures = if done > before_failure + GOOD_AGAIN { 1u32 } else { failures + 1 }
+                before_failure = done
+                hold_until = some(unsafe { Instant.now() })
+                if failures >= MOST_FAILURES {
+                    says.send(CardLine.GaveUp(failures, e))
+                    standing.value.turn_off()
+                } else {
+                    says.send(CardLine.Again(e))
+                }
+                continue
+            }
+            helper = some(h)
+        }
+    }
+}
+
+/// How long it's left alone after going wrong, times how often it has, and how many chunks it
+/// must have done since for that to be forgotten.
+const HOLD_NANOS: u64 = 5000000000
+const GOOD_AGAIN: u64 = 20000
+
+fn wanted_of(queue: List<Shared<Ticket>>) -> List<Shared<Ticket>> {
+    var out = List<Shared<Ticket>>()
+    for t in queue {
+        if t.value.wanted() {
+            out.push(t.copy())
+        }
+    }
+    return out
+}
+
+// The helper is this program, not what has been put at its path since, where the system can say so;
+// where it can't, `hear` compares what they were built from. It's in a process group of its own, so
+// Ctrl+C in the server's terminal is the server's alone, and it ends when the server does.
+fn launch(program: String, want: String) -> Helper ! CardFault {
+    let me = if os() == "linux" { String("/proc/self/exe") } else { program.copy() }
+    let child = match Command.new(me).arg(String("--internal-gpu")).arg(want.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Null).own_group().ends_with_this().spawn() {
+        ok(c) => c,
+        err(e) => fail CardFault.Other("{e}"),
+    }
+    return Helper { child: child, started: unsafe { Instant.now() } }
+}
+
+fn send_plan(h: Helper, plan: Plan) ! ProcessError {
+    var body = List<u8>()
+    plan.write(mut body)
+    var out = List<u8>()
+    put_u32(mut out, MARK)
+    put_count(mut out, body.len())
+    out.extend(body)
+    try h.child.write(out)
+}
+
+fn end_helper(helper: mut Helper?, standing: Standing) {
+    if let h = helper.take() {
+        h.child.close_input()
+        if h.child.wait_timeout(2000) == none {
+            _ = kill(h.child)
+        } else {
+            var child = h.child
+            _ = child.wait()
+        }
+        standing.set(RUNNING, 0u64)
+    }
+}
+
+// Kills it, and says whether it ended: one that's stuck in its driver may not, and is left.
+fn kill(child: own Child) -> bool {
+    var c = child
+    c.kill()
+    if c.wait_timeout(END_MS) == none {
+        return false
+    }
+    _ = c.wait()
+    return true
+}
+
+enum Heard {
+    Nothing
+    /// It's started, and waits for the plan.
+    Here
+    Ready(String)
+    Done(usize, u32)
+    /// Why the card won't do.
+    Refused(CardFault)
+    Wrong(CardFault)
+}
+
+// The next whole message of what's come.
+fn hear(h: mut Helper, per: usize, standing: Standing) -> Heard {
+    if h.got.len() < 12 {
+        return Heard.Nothing
+    }
+    let kind = u32_of(h.got, 4)
+    let len = usize(u32_of(h.got, 8))
+    if u32_of(h.got, 0) != MARK or (kind == SAY_DONE and (h.sent.is_empty() or len != 8 + per * h.sent[0].tickets.len())) or (kind != SAY_DONE and len > 65536) {
+        return Heard.Wrong(CardFault.Garbled)
+    }
+    if h.got.len() < 12 + len {
+        return Heard.Nothing
+    }
+    if kind == SAY_DONE {
+        let sent = h.sent.remove(0)
+        if u32_of(h.got, 12) != sent.number {
+            return Heard.Wrong(CardFault.Garbled)
+        }
+        let us = u32_of(h.got, 16)
+        let helper = u32.wrap(standing.get(HELPER))
+        for i in 0..sent.tickets.len() {
+            sent.tickets[i].value.give(h.got, 20 + i * per, helper, h.given.saturating_add(u32.wrap(i)))
+        }
+        h.given = h.given.saturating_add(u32.wrap(sent.tickets.len()))
+        h.got = h.got[12 + len..].copy()
+        _ = standing.add(DONE, u64(sent.tickets.len()))
+        _ = standing.add(CARD_US, u64(us))
+        return Heard.Done(sent.tickets.len(), us)
+    }
+    var reader = Reader.new(h.got[12..12 + len].copy())
+    h.got = h.got[12 + len..].copy()
+    if kind == SAY_FAILED {
+        return match reader.fault() ?? CardFault.Garbled {
+            // What the driver says may pass, as when a game has all the card's memory.
+            CardFault.Other(why) => Heard.Wrong(CardFault.Other(why)),
+            CardFault.Garbled => Heard.Wrong(CardFault.Garbled),
+            why => Heard.Refused(why),
+        }
+    }
+    let text = reader.text()
+    if kind == SAY_HERE and not h.here {
+        if text != this_build() {
+            return Heard.Refused(CardFault.Replaced)
+        }
+        h.here = true
+        return Heard.Here
+    }
+    if kind == SAY_READY and h.here and not h.ready {
+        h.ready = true
+        standing.start_helper()
+        return Heard.Ready(text)
+    }
+    return Heard.Wrong(CardFault.Garbled)
+}
