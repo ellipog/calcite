@@ -539,7 +539,12 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
-| `to` | [`handle:world`](README.md#handles) | いいえ | 移動先のワールド。 |
+| `to` | [`handle:world`](README.md#handles) | はい | 移動先のワールド。 |
+| `kind` | `str` | いいえ | 種類。`nether`、`end`、`gateway`。プレイヤーの場合のみ、1.21 から。 省略できます。 |
+| `at` | `vec3` | はい | 出口を探す前の行き先。ネザーポータルでは変更できます。プレイヤーの場合のみ、1.21 から。 省略できます。 |
+| `search_radius` | `i32` | はい | 行き先でポータルを探す範囲。ブロック単位で最大 256。ネザーポータルの場合のみ、1.21 から。 省略できます。 |
+| `creates` | `bool` | はい | ポータルが見つからないときに作るかどうか。作らなければどこにも行きません。ネザーポータルの場合のみ、1.21 から。 省略できます。 |
+| `creation_radius` | `i32` | はい | ポータルを作る場所を探す範囲。最大 64。ネザーポータルの場合のみ、1.21 から。 省略できます。 |
 
 ## chunk_load
 

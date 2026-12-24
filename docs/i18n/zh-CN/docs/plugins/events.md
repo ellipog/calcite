@@ -462,7 +462,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"explosion"` | 是 | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | 是 | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
-| `"portal_use"` | 是 | `entity`、`from`、`to` |
+| `"portal_use"` | 是 | `entity`、`from`、`to`*、`kind`?、`at`*?、`search_radius`*?、`creates`*?、`creation_radius`*? |
 
 `"entity_spawn"`、`"entity_remove"` 和 `"entity_target"` 可以加载，但目前从不触发。
 

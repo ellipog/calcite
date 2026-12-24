@@ -462,7 +462,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | はい | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | はい | `entity`, `target`*? |
-| `"portal_use"` | はい | `entity`, `from`, `to` |
+| `"portal_use"` | はい | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_spawn"`、`"entity_remove"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。
 

@@ -462,7 +462,7 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to` |
+| `"portal_use"` | ja | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 Hanterare för `"entity_spawn"`, `"entity_remove"` och `"entity_target"` laddas, men händelserna utlöses aldrig ännu.
 

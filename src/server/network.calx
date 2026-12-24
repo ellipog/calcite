@@ -5527,6 +5527,7 @@ struct Player {
     changing_dimension: bool = false
     entered_nether: (f64, f64, f64)? = none
     portal_known: (usize, Set<i64>)? = none
+    portal_plan: PortalPlan? = none
     carried_path: (List<PathStep>, i32)? = none
     // Whether they've won the game, `wonGame`, taken out of the End through its portal and shown
     // the credits, till they ask to respawn; and whether they've seen them, `seenCredits`, saved
@@ -5556,7 +5557,18 @@ struct Player {
 // whether it's an end portal's way (D587); and whether it comes out of the portal's middle
 // however far in front of it it went in, as what's alive, a minecart and a boat do,
 // `resetForwardDirectionOfRelativePortalPosition` (CAL-492).
+// Where a plugin has a nether portal take a player, in place of where it would (CAL-2835): the level, the
+// block there it looks for a portal about, how far, whether it builds one, and how far it looks for room.
+struct PortalPlan {
+    to: usize
+    aim: BlockPos
+    radius: i32
+    creates: bool
+    reach: i32
+}
+
 struct Traveller {
+    plan: PortalPlan? = none
     from: usize
     x: f64
     y: f64
@@ -86486,7 +86498,7 @@ impl Network {
     fn traveller_of(self, con: Connection) -> Traveller? {
         let p = con.player.portal else return none
         let (w, h) = scaled_pose_size(con.player.entity_data.number(POSE_ID), con.player.scale)
-        return some(Traveller { from: con.player.dim, x: con.player.x, y: con.player.y, z: con.player.z, width: w, height: h, fall: con.player.fall, descending: con.player.shift, spectator: con.player.mode == GameType.Spectator, entry: (p.x, p.y, p.z), end: p.end, centred: true, walks_on_snow: self.player_walks_on_snow(con) })
+        return some(Traveller { plan: con.player.portal_plan, from: con.player.dim, x: con.player.x, y: con.player.y, z: con.player.z, width: w, height: h, fall: con.player.fall, descending: con.player.shift, spectator: con.player.mode == GameType.Spectator, entry: (p.x, p.y, p.z), end: p.end, centred: true, walks_on_snow: self.player_walks_on_snow(con) })
     }
 
     // The types of point of interest in `#village` and in `#bee_home` as the world's tags have
@@ -106395,6 +106407,7 @@ impl Network {
         } else if let exit = self.portal_exit(mut con) {
             self.portal_travel(mut con, exit)
         }
+        con.player.portal_plan = none
         con.player.portal_known = none
     }
 
@@ -106416,6 +106429,19 @@ impl Network {
         }
         let to = target else return true
         if self.dim_is(to, "the_nether") and not self.world.nether_portals { return true }
+        con.player.portal_plan = none
+        // Where it takes them before a way out is looked for, and how a nether portal looks for one.
+        var at: (f64, f64, f64)? = none
+        var way: PortalPlan? = none
+        if p.end {
+            at = some(if self.dim_is(d, "the_end") { (con.prepare.x, con.prepare.y, con.prepare.z) } else { (f64(END_SPAWN_X) + 0.5, f64(END_SPAWN_Y), f64(END_SPAWN_Z) + 0.5) })
+        } else if not p.gateway {
+            if let t = self.traveller_of(con) {
+                let aim = self.portal_aim(t, to)
+                at = some((f64(aim.x), f64(aim.y), f64(aim.z)))
+                way = some(PortalPlan { to: to, aim: aim, radius: self.portal_radius(to), creates: not t.spectator, reach: 16 })
+            }
+        }
         let player = plugin_player(con)
         let entity = player_handle(mut con.player, mut self.plugin_entities)
         let world = self.plugin_world_handle(to)
@@ -106425,11 +106451,50 @@ impl Network {
         fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
         fields.insert(String("from"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
         fields.insert(String("to"), Tag.Long(i64.wrap(world)))
+        fields.insert(String("kind"), Tag.Str(String(if p.gateway { "gateway" } else if p.end { "end" } else { "nether" })))
+        if let (x, y, z) = at { fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])) }
+        if let w = way {
+            fields.insert(String("search_radius"), Tag.Int(w.radius))
+            fields.insert(String("creates"), Tag.Byte(if w.creates { 1 } else { 0 }))
+            fields.insert(String("creation_radius"), Tag.Int(w.reach))
+        }
         let outcome = self.slot_event(con.conn.slot(), EVENT_PORTAL_USE, fields, sent: true)
         let live = self.plugin_teleport_slot(player) != none
         self.take_lent(mut con, true)
         if outcome.cancelled or not live or not can_use_portal(con) or self.plugin_world_slot(world) != some(to) { return false }
-        return before == (con.player.dim, con.player.x, con.player.y, con.player.z, con.player.teleport_id)
+        if before != (con.player.dim, con.player.x, con.player.y, con.player.z, con.player.teleport_id) { return false }
+        let had = way else return true
+        let now = self.portal_changed(had, outcome)
+        if now == had { return true }
+        // Somewhere else, so what's there is read first.
+        con.player.portal_plan = some(now)
+        con.player.portal_known = none
+        if self.portal_ready_now(mut con) { return true }
+        con.player.portal_plan = none
+        self.levels[d].unimplemented(String("A portal's way to where a plugin had it go couldn't be read"))
+        return false
+    }
+
+    // The nether portal's way `had` as the handlers of `portal_use` left it.
+    fn portal_changed(self, had: PortalPlan, outcome: EventOutcome) -> PortalPlan {
+        var now = had
+        if outcome.changed("to") {
+            if let Tag.Long(raw) = outcome.field("to") ?? Tag.End { now.to = self.plugin_world_slot(u64.wrap(raw)) ?? had.to }
+        }
+        if outcome.changed("at") {
+            if let Tag.List(at) = outcome.field("at") ?? Tag.End {
+                if at.len() == 3 {
+                    let (west, north, east, south) = self.border_of(now.to)
+                    let x = clamp_f64(at[0].number_double() ?? 0.0, west, east - f64(1.0e-5f32))
+                    let z = clamp_f64(at[2].number_double() ?? 0.0, north, south - f64(1.0e-5f32))
+                    now.aim = BlockPos { x: i32.saturate(x.floor()), y: i32.saturate((at[1].number_double() ?? 0.0).floor()), z: i32.saturate(z.floor()) }
+                }
+            }
+        }
+        if outcome.changed("search_radius") { now.radius = ((outcome.field("search_radius") ?? Tag.End).number_int() ?? had.radius).max(0).min(256) }
+        if outcome.changed("creation_radius") { now.reach = ((outcome.field("creation_radius") ?? Tag.End).number_int() ?? had.reach).max(0).min(64) }
+        if outcome.changed("creates") { now.creates = had.creates and (outcome.field("creates") ?? Tag.Byte(1)) != Tag.Byte(0) }
+        return now
     }
 
     // `getPortalTransitionTime` of the portal `p` the player's in: an end portal's and an end
@@ -106631,6 +106696,14 @@ impl Network {
         return self.world.dimension_of(Identifier { namespace: "minecraft", path: String(path) })
     }
 
+    // The level a nether portal takes `t` to, the block there it aims at, and how far about it a portal is
+    // looked for: as a plugin has it, or as the portal has it.
+    fn portal_way(self, t: Traveller) -> (usize, BlockPos, i32)? {
+        if let p = t.plan { return some((p.to, p.aim, p.radius)) }
+        let to = self.portal_target(t.from) else return none
+        return some((to, self.portal_aim(t, to), self.portal_radius(to)))
+    }
+
     // Where a nether portal aims what it takes, `t`, for the dimension at `to` (D577): where it
     // is, across scaled by `getTeleportationScale`, clamped within its border, less 1.0E-5 at its
     // far sides, `clampToBounds`, the block it's in.
@@ -106812,13 +106885,12 @@ impl Network {
     // the chunks about where it's aimed at a level that's full are kept in `known`, as
     // `createPortal`'s `getHeight` asks after them, `hasChunk`. Whether it's all loaded.
     fn nether_read_now(mut self, t: Traveller, known: mut (usize, Set<i64>)?) -> bool {
-        let to = self.portal_target(t.from) else return true
-        let aim = self.portal_aim(t, to)
-        let radius = self.portal_radius(to)
+        let (to, aim, radius) = self.portal_way(t) else return true
+        let around = (if let p = t.plan { p.reach } else { 16 }) + 5
         if known == none {
             var kept = Set<i64>()
-            for cx in (aim.x - 21) >> 4..((aim.x + 21) >> 4) + 1 {
-                for cz in (aim.z - 21) >> 4..((aim.z + 21) >> 4) + 1 {
+            for cx in (aim.x - around) >> 4..((aim.x + around) >> 4) + 1 {
+                for cz in (aim.z - around) >> 4..((aim.z + around) >> 4) + 1 {
                     let c = ChunkPos { x: cx, z: cz }
                     if self.levels[to].has_chunk(c) {
                         kept.insert(c.pack())
@@ -106859,11 +106931,9 @@ impl Network {
     fn nether_next_read(mut self, t: Traveller, known: (usize, Set<i64>)?) -> (usize, ChunkPos)? {
         let (px, py, pz) = t.entry
         let from = t.from
-        let to = self.portal_target(from) else return none
+        let (to, aim, radius) = self.portal_way(t) else return none
         let shared = self.levels[to].shared_env() else return none
         let Env { facts: f, .. } = shared.value
-        let aim = self.portal_aim(t, to)
-        let radius = self.portal_radius(to)
         let points = self.portal_points(to, aim, radius)
         for pos in points {
             let c = ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
@@ -106880,7 +106950,7 @@ impl Network {
                 return some((to, ChunkPos { x: mx >> 4, z: mz >> 4 }))
             }
         } else {
-            if t.spectator {
+            if t.spectator or not builds(t) {
                 return none
             }
             if not self.levels[from].full(went_in) {
@@ -106898,7 +106968,7 @@ impl Network {
                 loaded.insert(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }.pack())
             }
             let heights = Heights { min_y: self.world.dims[to].min_y, height: self.world.dims[to].height, logical: self.world.dims[to].logical_height }
-            let site = portal_site_reading(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, self.border_of(to), heights, mut missing)
+            let site = portal_site_reading(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, self.border_of(to), heights, mut missing, if let p = t.plan { p.reach } else { 16 })
             if let (mx, mz) = missing {
                 return some((to, ChunkPos { x: mx >> 4, z: mz >> 4 }))
             }
@@ -106992,7 +107062,7 @@ impl Network {
     // (D577): `portal_site`, the chunks kept as the way began in `known`, where they're that
     // level's, and those of the portal blocks looked at, which reading them loaded, being those
     // whose heights it reads, `getHeight`. None where there's nowhere.
-    fn build_site(mut self, to: usize, f: Facts, aim: BlockPos, radius: i32, along_x: bool, known: (usize, Set<i64>)?) -> PortalSite? {
+    fn build_site(mut self, to: usize, f: Facts, aim: BlockPos, radius: i32, along_x: bool, known: (usize, Set<i64>)?, reach: i32 = 16) -> PortalSite? {
         var loaded = Set<i64>()
         if let (d, kept) = known {
             if d == to {
@@ -107003,7 +107073,7 @@ impl Network {
             loaded.insert(ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }.pack())
         }
         let heights = Heights { min_y: self.world.dims[to].min_y, height: self.world.dims[to].height, logical: self.world.dims[to].logical_height }
-        return portal_site(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, self.border_of(to), heights)
+        return portal_site(f, self.levels[to], mut loaded, (aim.x, aim.y, aim.z), along_x, self.border_of(to), heights, reach)
     }
 
     // Whether the nether portal that takes what isn't a player, `t`, leads anywhere,
@@ -107058,11 +107128,9 @@ impl Network {
         }
         let (px, py, pz) = t.entry
         let from = t.from
-        let to = self.portal_target(from) else return none
+        let (to, aim, radius) = self.portal_way(t) else return none
         let shared = self.levels[to].shared_env() else return none
         let Env { facts: f, .. } = shared.value
-        let aim = self.portal_aim(t, to)
-        let radius = self.portal_radius(to)
         let (w, h) = (t.width, t.height)
         let went = self.block_at(from, f, px, py, pz) ?? f.ids.air_state
         var along_x = true
@@ -107083,10 +107151,10 @@ impl Network {
             rect = largest_rectangle(self.levels[to], at.x, at.y, at.z, portal_along_x(f, state), 21, 21, state)
             found = some((at.x, at.y, at.z))
         } else {
-            if t.spectator {
+            if t.spectator or not builds(t) {
                 return none
             }
-            let site = self.build_site(to, f, aim, radius, along_x, known.take()) else {
+            let site = self.build_site(to, f, aim, radius, along_x, known.take(), if let p = t.plan { p.reach } else { 16 }) else {
                 self.logs.push(Entry.error("Unable to create a portal, likely target out of worldborder"))
                 return none
             }
@@ -107314,6 +107382,12 @@ impl Network {
         }
         if leads and not gateway {
             allowed = self.portal_allowed(mut con, process)
+            let elsewhere = if let _ = con.player.portal_plan { true } else { false }
+            if allowed and elsewhere {
+                exit = self.portal_exit(mut con)
+                leads = exit != none
+            }
+            con.player.portal_plan = none
         }
         if not allowed {
             con.player.portal = saved
@@ -175273,6 +175347,11 @@ fn move_fields(con: Connection, from: (f64, f64, f64), to: (f64, f64, f64), faci
     fields.insert(String("to_yaw"), Tag.Float(wrap_degrees(facing.0) % 360.0))
     fields.insert(String("to_pitch"), Tag.Float(clamp_f32(wrap_degrees(facing.1), -90.0, 90.0) % 360.0))
     return fields
+}
+
+// Whether a nether portal builds one where it finds none for `t`.
+fn builds(t: Traveller) -> bool {
+    return if let p = t.plan { p.creates } else { true }
 }
 
 // What the commands of `all` are called.

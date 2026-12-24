@@ -462,7 +462,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | sim | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
-| `"portal_use"` | sim | `entity`, `from`, `to` |
+| `"portal_use"` | sim | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_spawn"`, `"entity_remove"` e `"entity_target"` são aceitos no carregamento, mas ainda nunca disparam.
 

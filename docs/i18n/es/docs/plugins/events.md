@@ -462,7 +462,7 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"explosion"` | sí | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | sí | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | sí | `entity`, `target`*? |
-| `"portal_use"` | sí | `entity`, `from`, `to` |
+| `"portal_use"` | sí | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_spawn"`, `"entity_remove"` y `"entity_target"` se cargan, pero aún no se disparan nunca.
 
