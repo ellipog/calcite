@@ -2371,20 +2371,18 @@ impl Guard {
             // A call held up past the backstop says so where the watchdog stopped it too, not that
             // it spent a budget it had most of left.
             let stopped = stopped_at != -1 or (if let Stop.OutOfFuel(_) = stop.copy() { true } else { false })
-            let used = f64.nearest(spent) / 1000000.0
-            let passed = f64.nearest(wall) / 1000000.0
-            // One that may hold the tick up was stopped for time the machine took, if it has some left.
-            let message = if held and spent <= limit_ns { "{passed:.6} ms on the wall clock / {backstop / 1000000} ms, {used:.6} ms on the CPU" } else if stopped and self.budgets.holds and not over { "ran past its {limit} ms budget on the wall clock: {used:.6} ms on the CPU" } else if stopped { "ran past its {limit} ms budget: {used:.6} ms on the CPU, {passed:.6} ms on the wall clock" } else { "{used:.6} ms / {limit} ms" }
+            let message = if stopped or (held and spent <= limit_ns) { self.stopped_words(spent, limit_ns, wall, backstop) } else { "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms" }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, none)
             Outcome { status: some(status), fault: some(fault), micros: micros }
         } else if verdict == CLOCK_EPOCH {
-            let detail = match stop {
-                some(Stop.Panicked(p)) => some(p.copy()),
-                _ => none,
+            // A replay's own clock saw none of the time that stopped the call in the recording.
+            let message = if over or self.budgets.holds { self.stopped_words(spent, limit_ns, wall, backstop) } else { "ran past its {limit} ms budget" }
+            var detail: Panic? = none
+            if let Stop.Panicked(p) = stop {
+                var told = p.copy()
+                told.message = message.copy()
+                detail = some(told)
             }
-            // A plugin that may hold the tick up is stopped by this clock when it never ends, so its
-            // operator reads what limit that was.
-            let message = if self.budgets.holds { "ran past its {ms} ms budget on the wall clock" } else { String("wasm epoch deadline reached") }
             let fault = self.fault(handler, FaultKind.OverBudget, message, micros, detail)
             Outcome { status: none, fault: some(fault), micros: micros }
         } else if verdict == CLOCK_FUEL {
@@ -2392,7 +2390,7 @@ impl Guard {
                 some(Stop.OutOfFuel(p)) => some(p.copy()),
                 _ => none,
             }
-            let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, p)
+            let fault = self.fault(handler, FaultKind.OutOfFuel, fuel_words(ms), micros, p)
             Outcome { status: none, fault: some(fault), micros: micros }
         } else {
             match stop {
@@ -2409,7 +2407,7 @@ impl Guard {
                     Outcome { status: none, fault: some(fault), micros: micros }
                 },
                 some(Stop.OutOfFuel(p)) => {
-                    let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, some(p.copy()))
+                    let fault = self.fault(handler, FaultKind.OutOfFuel, fuel_words(ms), micros, some(p.copy()))
                     Outcome { status: none, fault: some(fault), micros: micros }
                 },
                 some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
@@ -2417,6 +2415,20 @@ impl Guard {
         }
         out.nanos = ns
         return out
+    }
+
+    // What the clock stopped a call for: the `spent` CPU time past its budget of `limit_ns`, or, with
+    // some of that to spare, the `wall` time past `backstop`, which a busy machine can take too.
+    fn stopped_words(self, spent: u64, limit_ns: u64, wall: u64, backstop: u64) -> String {
+        let used = f64.nearest(spent) / 1000000.0
+        let passed = f64.nearest(wall) / 1000000.0
+        let limit = limit_ns / 1000000
+        if spent > limit_ns or wall <= backstop {
+            // One that may hold the tick up was stopped for time the machine took, if it has some left.
+            if self.budgets.holds and spent <= limit_ns { return "ran past its {limit} ms budget on the wall clock: {used:.6} ms on the CPU" }
+            return "ran past its {limit} ms budget: {used:.6} ms on the CPU, {passed:.6} ms on the wall clock"
+        }
+        return "{passed:.6} ms on the wall clock / {backstop / 1000000} ms, {used:.6} ms on the CPU"
     }
 
     /// Counts a call in `handler` that returned an answer its kind doesn't take as failed, as a
@@ -2555,6 +2567,12 @@ impl Guard {
         if deferred { self.deferred_notice = some(fault.copy()) }
         return fault
     }
+}
+
+// Why a call on a budget of `ms` milliseconds that ran out of fuel was stopped, which can be long before
+// its time is up.
+fn fuel_words(ms: i64) -> String {
+    return "ran out of fuel, the instructions its {ms} ms budget allows"
 }
 
 fn count_frame(value: mut u64, trap: bool) -> u64 {
@@ -2956,6 +2974,24 @@ fn a_stopped_call_names_the_limit_it_hit() {
     let slow = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Stopped), 11500000, none, 7)
     let worked = slow.fault!.message.copy()
     assert(worked == "ran past its 10 ms budget: 11.500000 ms on the CPU, 11.500000 ms on the wall clock", "over its budget: {worked}")
+
+    // One that the epoch clock stopped, as it does a WebAssembly plugin's, says the same, and so does
+    // the exception in its crash report (CAL-2801).
+    let trap = Panic { message: "it ran past its 10 ms budget", location: "wasm", thread: "", trace: "", context: [] }
+    let epoch = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 11500000, none, epoch: true)
+    let report = g.take_report()!
+    assert(epoch.fault!.message == worked and report.message == worked and report.panic!.message == worked, "stopped at an epoch: {epoch.fault!.message}")
+    let began = g.begin_call(Budget.Packet)
+    let slept = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.Panicked(trap.copy())), 62000000, some(began), epoch: true)
+    let paused = slept.fault!.message.copy()
+    assert(paused.starts_with("62.000000 ms on the wall clock / 50 ms, ") and paused.ends_with(" ms on the CPU"), "held up at an epoch: {paused}")
+    // A replay knows only that the recording's clock stopped it.
+    g.forced = some(Clocked { ms: 10, fault: CLOCK_EPOCH })
+    let again = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.OutOfFuel(trap.copy())), 1000)
+    assert(again.fault!.message == "ran past its 10 ms budget", "replayed: {again.fault!.message}")
+    // Running out of fuel isn't running out of time (CAL-2751).
+    let burned = g.settle(String("net"), Budget.Packet, true, 10, none, some(Stop.OutOfFuel(trap)), 1000)
+    assert(burned.fault!.message == "ran out of fuel, the instructions its 10 ms budget allows", "out of fuel: {burned.fault!.message}")
 }
 
 @test
