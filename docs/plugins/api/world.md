@@ -1010,3 +1010,40 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 | `chunks` | `bytes` | Each chunk's X and Z as little-endian `i32`s. |
 
 Result: `u32`. How many of them are loaded now. Fewer than asked for where the server can't wait, or has waited all it may in this tick.
+
+## world_remove
+
+Deletes the folder of a world that isn't open, while the call waits. The name can be used again for a new world. It's moved aside in one step first, so a server that stops meanwhile leaves the world whole or gone. For a folder the server didn't make, such as one copied in by hand, the plugin needs `whole_world` too. Returns `not_found` where there's no such folder, `denied` without that capability or for a world of the server's own, `conflict` where the world is open or on its way, a storage provider keeps it, or another world or a link is in its folder, `io_error` where the disk fails, and otherwise what `world_open` does. `last_error` has the reason.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The world's ID, in any namespace. |
+
+Returns 0 on success.
+
+## world_clone
+
+Copies a world's folder to a new name, while the call waits. Its chunks, mobs, points of interest and data go with it, and the settings it was made with, and `world_open` opens the copy. An open world is saved first. The copy is made beside its place and moved in whole, so a server that stops meanwhile leaves none. For a folder the server didn't make the plugin needs `whole_world` too. Returns `not_found` where there's no such world, `conflict` where the new name is taken or a storage provider keeps the world, `io_error` where it can't be saved or the disk fails, and otherwise what `world_remove` does. `last_error` has the reason.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `from` | `str` | The ID of the world to copy, open or not. |
+| `to` | `str` | The ID of the copy, in any namespace. |
+
+Returns 0 on success.

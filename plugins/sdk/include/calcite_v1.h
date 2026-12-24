@@ -2614,7 +2614,9 @@ typedef struct CalciteHostV1 {
     void* reserved_671[9];
     int32_t (*world_folder_stat)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_folder_list)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_682[18];
+    int32_t (*world_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*world_clone)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+    void* reserved_684[16];
     int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
     int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
@@ -5156,6 +5158,25 @@ CALCITE_V1_IMPORT("world_folder_stat") int32_t calcite_v1_world_folder_stat(uint
  * `world_folder_stat`. (ID 681)
  */
 CALCITE_V1_IMPORT("world_folder_list") int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Deletes the folder of a world that isn't open, while the call waits. The name can be used again
+ * for a new world. It's moved aside in one step first, so a server that stops meanwhile leaves the
+ * world whole or gone. For a folder the server didn't make, such as one copied in by hand, the
+ * plugin needs `whole_world` too. Returns `not_found` where there's no such folder, `denied`
+ * without that capability or for a world of the server's own, `conflict` where the world is open
+ * or on its way, a storage provider keeps it, or another world or a link is in its folder,
+ * `io_error` where the disk fails, and otherwise what `world_open` does. `last_error` has the
+ * reason. (ID 682)
+ */
+CALCITE_V1_IMPORT("world_remove") int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Copies a world's folder to a new name, while the call waits. Its chunks, mobs, points of
+ * interest and data go with it, and the settings it was made with, and `world_open` opens the
+ * copy. An open world is saved first. The copy is made beside its place and moved in whole, so a
+ * server that stops meanwhile leaves none. For a folder the server didn't make the plugin needs
+ * `whole_world` too. Returns `not_found` where there's no such world, `conflict` where the new
+ * name is taken or a storage provider keeps the world, `io_error` where it can't be saved or the
+ * disk fails, and otherwise what `world_remove` does. `last_error` has the reason. (ID 683)
+ */
+CALCITE_V1_IMPORT("world_clone") int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
 /* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
  * each bottle it takes into the result. Mixes come before recipes, the last one added first. They
  * aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there

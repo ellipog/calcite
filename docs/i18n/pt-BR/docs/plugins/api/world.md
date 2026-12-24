@@ -1010,3 +1010,40 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 | `chunks` | `bytes` | O X e o Z de cada chunk como `i32` little-endian. |
 
 Resultado: `u32`. Quantos deles estão carregados agora. Menos do que o pedido quando o servidor não pode esperar, ou já esperou tudo o que pode neste tick.
+
+## world_remove
+
+Exclui a pasta de um mundo que não está aberto, enquanto a chamada espera. O nome pode ser usado de novo para um mundo novo. Primeiro ela é posta de lado em um só passo, então um servidor que pare nesse meio-tempo deixa o mundo inteiro ou excluído. Para uma pasta que o servidor não criou, como uma copiada à mão, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver essa pasta, `denied` sem essa capacidade ou para um mundo do próprio servidor, `conflict` se o mundo estiver aberto ou a caminho, se um provedor de armazenamento o guardar ou se houver outro mundo ou um link na pasta, `io_error` se o disco falhar e, nos outros casos, o mesmo que `world_open`. `last_error` dá o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID do mundo, em qualquer namespace. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clone
+
+Copia a pasta de um mundo para um nome novo, enquanto a chamada espera. Os chunks, as criaturas, os pontos de interesse e os dados vão junto, assim como as configurações com que ele foi criado, e `world_open` abre a cópia. Um mundo aberto é salvo antes. A cópia é feita ao lado do seu lugar e movida inteira, então um servidor que pare nesse meio-tempo não deixa nenhuma. Para uma pasta que o servidor não criou, o plugin também precisa de `whole_world`. Retorna `not_found` se não houver esse mundo, `conflict` se o nome novo estiver ocupado ou um provedor de armazenamento guardar o mundo, `io_error` se não for possível salvá-lo ou o disco falhar e, nos outros casos, o mesmo que `world_remove`. `last_error` dá o motivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `from` | `str` | O ID do mundo a copiar, aberto ou não. |
+| `to` | `str` | O ID da cópia, em qualquer namespace. |
+
+Retorna 0 se a operação for bem-sucedida.

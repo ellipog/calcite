@@ -4320,6 +4320,22 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
     return t->world_folder_list(t->host, ctx, path_ptr, path_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 682u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_remove) + sizeof(t->world_remove) || t->world_remove == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_remove(t->host, ctx, name_ptr, name_len);
+}
+
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 683u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_clone) + sizeof(t->world_clone) || t->world_clone == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_clone(t->host, ctx, from_ptr, from_len, to_ptr, to_len);
+}
+
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 700u || (size_t)t->struct_size < offsetof(CalciteHostV1, brew_mix_add) + sizeof(t->brew_mix_add) || t->brew_mix_add == NULL) {

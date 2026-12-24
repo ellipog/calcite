@@ -56,6 +56,8 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
 | `world_open(name, settings)` | 在调用等待期间打开任意命名空间中的世界，不存在时会创建它。句柄立即可用。 | 世界已经打开或正在打开时为 `conflict`。`bad_argument` 与 `world_create` 相同。无法创建或读取时为 `io_error`。在加载期间、服务调用中，以及正在对世界做其他工作时（例如方块自行变化的事件中）为 `wrong_phase`。在原生插件中，以及录制或回放输入时为 `unsupported`。 |
 | `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。同一调用送往其他世界的玩家会先离开它。 | 世界里有玩家时为 `conflict`。服务器自己的世界为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_remove(name)` | 在调用等待期间删除一个未打开的世界的文件夹。 | 世界已打开或正在打开，或其文件夹中有另一个世界或链接时为 `conflict`。服务器自己的世界，以及插件没有 `whole_world` 时不是由服务器创建的文件夹，为 `denied`。不存在时为 `not_found`。磁盘出错时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_clone(from, to)` | 在调用等待期间把一个世界连同区块、生物、数据和设置复制为新的名称。用 `world_open` 打开副本。已打开的世界会先保存。 | 新名称已被使用时为 `conflict`。其他情况与 `world_remove` 相同。 |
 
 `settings` 是一个 NBT 复合标签：
 

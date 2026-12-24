@@ -1010,3 +1010,40 @@ int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chun
 | `chunks` | `bytes` | Varje chunks X och Z som little-endian `i32`. |
 
 Resultat: `u32`. Hur många av dem som är inlästa nu. Färre än begärt när servern inte kan vänta, eller har väntat så länge den får i denna tick.
+
+## world_remove
+
+Tar bort mappen för en värld som inte är öppen, medan anropet väntar. Namnet kan användas igen för en ny värld. Den flyttas först åt sidan i ett steg, så en server som stannar under tiden lämnar världen hel eller borta. För en mapp som servern inte gjorde, som en som kopierats in för hand, behöver pluginen också `whole_world`. Returnerar `not_found` när mappen inte finns, `denied` utan den behörigheten eller för en av serverns egna världar, `conflict` när världen är öppen eller på väg, en lagringsleverantör har den, eller en annan värld eller en länk finns i mappen, `io_error` när disken fallerar, och annars samma som `world_open`. `last_error` ger orsaken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Världens ID, i vilken namnrymd som helst. |
+
+Returnerar 0 vid framgång.
+
+## world_clone
+
+Kopierar en världs mapp till ett nytt namn, medan anropet väntar. Dess chunkar, varelser, intressepunkter och data följer med, och inställningarna den gjordes med, och `world_open` öppnar kopian. En öppen värld sparas först. Kopian görs bredvid sin plats och flyttas in hel, så en server som stannar under tiden lämnar ingen. För en mapp som servern inte gjorde behöver pluginen också `whole_world`. Returnerar `not_found` när världen inte finns, `conflict` när det nya namnet är upptaget eller en lagringsleverantör har världen, `io_error` när den inte kan sparas eller disken fallerar, och annars samma som `world_remove`. `last_error` ger orsaken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `from` | `str` | ID för världen som kopieras, öppen eller inte. |
+| `to` | `str` | Kopians ID, i vilken namnrymd som helst. |
+
+Returnerar 0 vid framgång.

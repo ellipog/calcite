@@ -56,6 +56,8 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `world_delete(world)` | Unloads the world and deletes it and its snapshot. The template stays. | The same. |
 | `world_open(name, settings)` | Opens a world in any namespace while the call waits, and makes it where there's none. The handle works at once. | `conflict` for a world that's open or on its way. `bad_argument` as for `world_create`. `io_error` when it couldn't be made or read. `wrong_phase` during load, in a service call and in the middle of other work with the worlds, as in an event about a block that changes by itself. `unsupported` in a native plugin, and while input is recorded or replayed. |
 | `world_close(world, save)` | Closes a world that a plugin opened while the call waits. Without `save`, what changed in it since it was last saved is dropped. Players the same call sent to another world are out of it first. | `conflict` while a player is in the world. `denied` for one of the server's own. `io_error` when it couldn't be saved. Otherwise as `world_open`. |
+| `world_remove(name)` | Deletes the folder of a world that isn't open, while the call waits. | `conflict` for a world that's open or on its way, or with another world or a link in its folder. `denied` for one of the server's own, and for a folder the server didn't make when the plugin has no `whole_world`. `not_found` when there's none. `io_error` when the disk fails. Otherwise as `world_open`. |
+| `world_clone(from, to)` | Copies a world to a new name while the call waits, with its chunks, mobs, data and settings. `world_open` opens the copy. An open world is saved first. | `conflict` when the new name is taken. Otherwise as `world_remove`. |
 
 `settings` is an NBT compound:
 
