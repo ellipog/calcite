@@ -197,7 +197,7 @@ I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker
 
 `"resource_pack_status"` melder hva klienten sier at den gjorde med en resource pack. `pack` er UUID-en til pakken, og `action` er statusen. Under konfigureringen har hendelsen `connection` og kjører i nettverkets virkeområde. Under spill har den `player` og kjører i spillerens region. En håndterer med `NetCtx` får bare det første tilfellet, og en med `RegionCtx` bare det andre. En med `u64` får begge og ser etter hvilket av feltene som finnes. Hendelsen endrer ikke hva serveren gjør med en påkrevd resource pack.
 
-`"player_login"` utløses når serveren har kontrollert utestengelse, hvitelisten og ledig plass. Hvis serveren avviser påloggingen, starter hendelsen som avbrutt med serverens begrunnelse. Å oppheve avbruddet slipper spilleren forbi kontrollen som avviste påloggingen. Serverens øvrige kontroller gjelder fortsatt. Hvis du avbryter en pålogging som serveren godtok, avvises den med `reason`.
+`"player_login"` utløses når serveren har kontrollert utestengelse, hvitelisten og ledig plass. Hvis serveren avviser påloggingen, starter hendelsen som avbrutt med serverens begrunnelse. Å oppheve avbruddet slipper spilleren forbi kontrollen som avviste påloggingen. Serverens øvrige kontroller gjelder fortsatt. Hvis du avbryter en pålogging som serveren godtok, avvises den med `reason`. Spilleren er ikke pålogget ennå, men en håndterer kan spørre `player_op_level` og `permission_check_default` om spilleren.
 
 En tick utløser opptil 16 `"player_login"`-hendelser. Flere pålogginger og pålogginger der håndtereren ikke kjørte, venter til en senere tick som for `"pre_auth"` nedenfor, med én pålogging per adresse om gangen.
 

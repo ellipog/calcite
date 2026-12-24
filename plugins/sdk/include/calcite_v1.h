@@ -1676,7 +1676,8 @@ typedef struct CalciteHostV1 {
     int32_t (*players_known)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
     int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_317[8];
+    int32_t (*command_names)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_318[7];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -3250,6 +3251,10 @@ CALCITE_V1_IMPORT("server_data_version") int32_t calcite_v1_server_data_version(
  * after it isn't read. (ID 316)
  */
 CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+/* The names of every command there is, the server's own and the plugins', each of a plugin's also
+ * after its namespace, as `shop:balance`. A command this call has added is among them. (ID 317)
+ */
+CALCITE_V1_IMPORT("command_names") int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */

@@ -197,7 +197,7 @@ In `"status_ping"`, `protocol` starts as the version the client said it speaks. 
 
 `"resource_pack_status"` reports what a client says it did with a resource pack: `pack` is the pack's UUID and `action` the status. While the player is configuring it has `connection` and runs in the net scope. In play it has `player` and runs in the player's region. A handler with `NetCtx` gets only the first, and one with `RegionCtx` only the second. One with `u64` gets both and looks at which field is there. It doesn't change what the server does about a required pack.
 
-`"player_login"` fires once the server has checked the player's ban, the whitelist and whether there's room. Where the server refuses the login, the event starts cancelled with the server's reason, and uncancelling it lets the player past the check that refused them, though the server's other checks still apply. Cancelling a login the server let in refuses it with `reason`.
+`"player_login"` fires once the server has checked the player's ban, the whitelist and whether there's room. Where the server refuses the login, the event starts cancelled with the server's reason, and uncancelling it lets the player past the check that refused them, though the server's other checks still apply. Cancelling a login the server let in refuses it with `reason`. The player isn't online yet, but a handler can ask `player_op_level` and `permission_check_default` about them.
 
 A tick fires at most 16 `"player_login"` events, and a login past that, or one whose handler didn't run, waits for a later tick as at `"pre_auth"` below, one login from an address at a time.
 

@@ -79,6 +79,8 @@ pub struct Host {
     answers_console: bool = false
     /// A player who's leaving, whom the plugin still finds online.
     leaving: Uuid? = none
+    /// A player who's logging in, whom the server only knows in this call, by this handle.
+    arriving: (Uuid, u64)? = none
     /// Whether the server is stopping.
     pub stopping: bool = false
     /// The blocks the plugin sees another way while an event goes on.
@@ -136,6 +138,7 @@ impl Host {
         self.loading = loading
         self.answers_console = false
         self.leaving = none
+        self.arriving = none
         self.shown.clear()
         self.waiting = Waiting()
         if let ok(now) = self.ctx().server_now_millis() {
@@ -176,6 +179,15 @@ impl Host {
         self.leaving = some(who)
         _ = self.titles.remove((who.most, who.least))
         self.going.retain(|g| g.who != who)
+    }
+
+    /// A player is logging in, who has the permissions they'll have.
+    pub fn greet(mut self, who: Uuid, raw: u64) {
+        self.arriving = some((who, raw))
+    }
+
+    pub fn is_arriving(self, who: Uuid) -> bool {
+        return if let (id, _) = self.arriving { id == who } else { false }
     }
 
     /// Shows the plugin a block in the state it's about to have, till `take_shown`.
@@ -953,14 +965,24 @@ impl Host {
         self.owed.push((who, nodes.copy()))
     }
 
+    // Whom the server is asked about: one who's here, or is logging in.
+    fn asked_of(self, who: Uuid) -> u64? {
+        if let (id, raw) = self.arriving {
+            if id == who {
+                return some(raw)
+            }
+        }
+        return if let p = self.here(who) { some(p.raw) } else { none }
+    }
+
     pub fn has_permission(self, who: Uuid, node: String) -> bool {
-        let p = self.here(who) else return false
+        let raw = self.asked_of(who) else return false
         // Bukkit gives a permission nobody has heard of to operators.
         let default = self.nodes.get(node) ?? PERMISSION_DEFAULT_OP_LEVEL_1
         if default == PERMISSION_DEFAULT_OP_LEVEL_1 and self.made_op(who) == some(true) {
             return true
         }
-        return abi.permission_check_default(self.token, p.raw, node, default) == 1
+        return abi.permission_check_default(self.token, raw, node, default) == 1
     }
 
     // What a player sees.
@@ -1367,12 +1389,30 @@ impl Host {
         return typed.copy()
     }
 
+    // The line as the server has it, or nothing if there's no such command. Bukkit has the game's own
+    // after `minecraft:` too, which the server has only where a plugin's took the name.
+    fn known_line(self, line: String) -> String? {
+        let ok(bytes) = self.ctx().command_names() else return some(line.copy())
+        let ok(tag) = from_bytes(bytes) else return some(line.copy())
+        let List(names) = tag else return some(line.copy())
+        let word = line.split(" ")[0].copy()
+        if names.any(|n| n.as_str() == some(word.copy())) {
+            return some(line.copy())
+        }
+        let bare = word.trim_prefix("minecraft:").copy()
+        if bare != word and names.any(|n| n.as_str() == some(bare.copy())) {
+            return some(line.trim_prefix("minecraft:").copy())
+        }
+        return none
+    }
+
     pub fn run_console(mut self, line: String) -> bool {
-        let code = abi.command_run_console(self.token, line)
+        let known = self.known_line(line) else return false
+        let code = abi.command_run_console(self.token, known)
         if not self.did("a console command", code) {
             return false
         }
-        self.own_lines.push(line.copy())
+        self.own_lines.push(known)
         return true
     }
 
@@ -1386,7 +1426,8 @@ impl Host {
 
     pub fn run_as(mut self, who: Uuid, line: String) -> bool {
         let p = self.here(who) else return false
-        let code = abi.player_run_command(self.token, p.raw, line)
+        let known = self.known_line(line) else return false
+        let code = abi.player_run_command(self.token, p.raw, known)
         return self.did("a player's command", code)
     }
 }
