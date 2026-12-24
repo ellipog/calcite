@@ -310,6 +310,7 @@ Ele solicita `commands`, `world_write` e `whole_world`. O que está nele some qu
 | `player_select_slot` | Faz um jogador segurar outro slot da barra rápida. |
 | `player_cooldown`, `player_set_cooldown` | Quanto falta para um jogador poder usar um item de novo. |
 | `item_upgrade` | Um item salvo por uma versão mais antiga do jogo, como esta o salva. |
+| `item_to_packet`, `item_from_packet` | Um item como um pacote para um cliente o tem, para plugins que escrevem ou leem pacotes por conta própria. |
 | `tag_entries` | O que há em uma tag, como todos os troncos. |
 
 Estes eventos vêm antes de algo acontecer em um menu ou com um item, e um tratador pode impedir ou mudar o que acontece:

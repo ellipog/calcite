@@ -1,0 +1,266 @@
+// Minecraft's block states, sections and the packet a chunk comes in, as plugins that hide ores change
+// them, against the stand-in host.
+import code.{start}
+import jrt.base.{Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, LEVEL_CHUNK_SECTION}
+import jrt.data.{Data}
+import jrt.minecraft_blocks as blocks
+import jrt.minecraft_chunks as chunks
+import jrt.minecraft_levels as levels
+import jrt.minecraft_packets.{Body, bytes_of, packet_from, world_in}
+import jrt.minecraft_sections as sections
+import jrt.netty.{buffer_with, next_bytes, readable}
+import jrt.packet_ids as packets
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag}
+
+const WORLD: str = "minecraft:overworld"
+
+fn main() {
+    one_object_for_each_state()
+    a_section_and_back()
+    a_section_changed()
+    a_packet_taken_apart()
+    a_chunk_as_it_is_now()
+    the_world_they_are_in()
+    println("minecraft_chunks: all passed")
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+fn state(vm: mut Vm, name: str) -> Ref {
+    let number = block_table(mut vm).value.parse(name)!
+    return blocks.state_ref(mut vm, number)
+}
+
+fn text(vm: Vm, o: Ref) -> String {
+    return vm.text(o)!
+}
+
+fn bytes_in(vm: Vm, array: Ref) -> List<i8> {
+    let Bytes(all) = vm.objects[array.page()].value[array.slot()].data else panic("no bytes")
+    return all.copy()
+}
+
+fn one_object_for_each_state() {
+    var vm = start()
+    let stone = state(mut vm, "minecraft:stone")
+    assert(state(mut vm, "minecraft:stone") == stone, "one object for each")
+    let block = blocks.get_block(mut vm, stone)!
+    assert(blocks.is_block(mut vm, stone, block)! and blocks.default_state(mut vm, block)! == stone)
+    let log = state(mut vm, "minecraft:oak_log[axis=x]")
+    let named = blocks.state_text(mut vm, log)!
+    assert(text(vm, named) == "Block\{minecraft:oak_log\}[axis=x]", text(vm, named))
+    let its_block = blocks.get_block(mut vm, log)!
+    let its_name = blocks.block_text(mut vm, its_block)!
+    assert(text(vm, its_name) == "Block\{minecraft:oak_log\}" and its_block != block)
+    let definition = blocks.definition(mut vm, its_block)!
+    let states = blocks.possible_states(mut vm, definition)!
+    assert(vm.items(states)!.len() == 3 and vm.items(states)!.contains(log), "one for each way it lies")
+    let air = state(mut vm, "minecraft:cave_air")
+    assert(blocks.is_air(vm, air)! and not blocks.is_air(vm, stone)!)
+    let chest = state(mut vm, "minecraft:chest")
+    assert(blocks.has_block_entity(mut vm, chest)! and not blocks.has_block_entity(mut vm, stone)!)
+    // A number that no state has is air, and Bukkit's data goes there and back.
+    let beyond = blocks.state_ref(mut vm, 10000000)
+    assert(blocks.is_air(vm, beyond)!)
+    let data = blocks.data_of(mut vm, log)!
+    assert(blocks.state_in(mut vm, data)! == log)
+}
+
+// A section of these states, as a chunk packet has it.
+fn section_bytes(vm: mut Vm, full: i32, wet: i32, states: List<i32>) -> List<u8> {
+    let total = block_table(mut vm).value.total
+    var out = Body {}
+    sections.put_states(mut out, full, wet, states, total)
+    // All plains, or two biomes in a palette of one bit.
+    if states.len() == 1 {
+        out.byte(0)
+        out.varint(1)
+    } else {
+        out.byte(1)
+        out.varint(2)
+        out.varint(1)
+        out.varint(5)
+        out.long(0xF0F0)
+    }
+    return out.so_far()
+}
+
+fn read_section(vm: mut Vm, bytes: List<u8>) -> Ref {
+    let made = vm.new_object(LEVEL_CHUNK_SECTION)
+    let from = buffer_with(mut vm, bytes.map(|b| i8.wrap(b)))!
+    sections.read(mut vm, made, from)!
+    assert(readable(vm, from)! == 0, "all of it is read")
+    return made
+}
+
+fn written(vm: mut Vm, section: Ref) -> List<u8> {
+    let to = buffer_with(mut vm, [])!
+    sections.write(mut vm, section, to)!
+    let n = readable(vm, to)!
+    let all = next_bytes(mut vm, to, n)!
+    return all.map(|b| u8.wrap(b))
+}
+
+fn a_section_and_back() {
+    var vm = start()
+    let stone = block_table(mut vm).value.parse("minecraft:stone")!
+    let dirt = block_table(mut vm).value.parse("minecraft:dirt")!
+    var few: List<i32> = [stone; 4096]
+    few[17] = dirt
+    few[4095] = 0
+    // 20 kinds take five bits each, and 300 have no palette.
+    var some_kinds: List<i32> = []
+    var many: List<i32> = []
+    for n in 0..4096 {
+        some_kinds.push(n % 20)
+        many.push(n % 300)
+    }
+    let ways: List<(i32, List<i32>)> = [(4096, [stone]), (4095, few), (3000, some_kinds), (4000, many)]
+    for (full, states) in ways {
+        let bytes = section_bytes(mut vm, full, 7, states)
+        let section = read_section(mut vm, bytes)
+        assert(written(mut vm, section) == bytes, "{states.len()} states come out as they came")
+        for at in [0usize, 17, 4095] {
+            let (x, y, z) = (i32.wrap(at & 15), i32.wrap(at >> 8), i32.wrap(at >> 4 & 15))
+            let there = sections.get_state(mut vm, section, x, y, z)!
+            let number = if states.len() == 1 { states[0] } else { states[at] }
+            assert(there == blocks.state_ref(mut vm, number), "at {x} {y} {z}")
+        }
+        if let err(e) = sections.get_state(mut vm, section, 0, 16, 0) { assert(why(mut vm, e).starts_with("java.lang.IndexOutOfBoundsException")) } else { panic("past the end") }
+    }
+}
+
+fn a_section_changed() {
+    var vm = start()
+    let stone = state(mut vm, "minecraft:stone")
+    let ore = state(mut vm, "minecraft:diamond_ore[lit=false]")
+    let air = state(mut vm, "minecraft:air")
+    let water = state(mut vm, "minecraft:water[level=0]")
+    let only = vm.peek_i(stone, blocks.NUMBER)
+    let bytes = section_bytes(mut vm, 4096, 0, [only])
+    let section = read_section(mut vm, bytes)
+    assert(sections.set_state(mut vm, section, 3, 2, 1, ore, false)! == stone, "it gives what was there")
+    assert(sections.get_state(mut vm, section, 3, 2, 1)! == ore and sections.get_state(mut vm, section, 3, 2, 2)! == stone)
+    _ = sections.set_state(mut vm, section, 0, 0, 0, air, false)!
+    _ = sections.set_state(mut vm, section, 1, 0, 0, water, false)!
+    let again = written(mut vm, section)
+    assert(again[..4] == [0x0f, 0xff, 0, 1], "one more of air and one of water: {again[..4]}")
+    let back = read_section(mut vm, again)
+    assert(sections.get_state(mut vm, back, 3, 2, 1)! == ore and sections.get_state(mut vm, back, 1, 0, 0)! == water and sections.get_state(mut vm, back, 0, 0, 0)! == air)
+    _ = sections.set_state(mut vm, section, 0, 0, 0, stone, false)!
+    _ = sections.set_state(mut vm, section, 1, 0, 0, stone, false)!
+    _ = sections.set_state(mut vm, section, 3, 2, 1, stone, false)!
+    assert(written(mut vm, section) == bytes, "all as it was, in the shortest form")
+    assert(not sections.has_only_air(vm, section)!)
+}
+
+// A chunk's packet with two sections, a height map, a block entity and something for its light.
+fn whole_chunk(vm: mut Vm) -> (List<u8>, List<u8>) {
+    let stone = block_table(mut vm).value.parse("minecraft:stone")!
+    var held = section_bytes(mut vm, 4096, 0, [stone])
+    held.extend(section_bytes(mut vm, 0, 0, [0]))
+    var out = Body {}
+    out.int(-3)
+    out.int(12)
+    out.varint(1)
+    out.varint(4)
+    out.varint(2)
+    out.long(0x0102030405060708)
+    out.long(0x1112131415161718)
+    out.varint(i32.wrap(held.len()))
+    out.plain(held)
+    out.varint(1)
+    out.byte(0x5A)
+    out.short(-20)
+    out.varint(2)
+    out.tag(Tag.Compound(LinkedMap<String, Tag>()))
+    out.plain([9, 8, 7, 6])
+    return (out.so_far(), held)
+}
+
+fn a_packet_taken_apart() {
+    var vm = start()
+    let (whole, held) = whole_chunk(mut vm)
+    let packet = packet_from(mut vm, false, packets.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT, whole)
+    assert(vm.class_of(packet)! == CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET)
+    assert(chunks.chunk_place(vm, "x", packet)! == -3 and chunks.chunk_place(vm, "z", packet)! == 12)
+    let data = chunks.chunk_data(mut vm, packet)!
+    assert(chunks.chunk_data(mut vm, packet)! == data, "one each time")
+    let buffer = chunks.buffer(vm, data)!
+    assert(bytes_in(vm, buffer).map(|b| u8.wrap(b)) == held, "the sections")
+    let tiles = chunks.block_entities(vm, data)!
+    let tile = vm.items(tiles)![0]
+    assert(chunks.packed_xz(vm, tile)! == 0x5A and chunks.tile_y(vm, tile)! == -20)
+    assert(bytes_of(mut vm, packet)!.1 == whole, "put together as it was")
+
+    // Shorter sections and no block entity, with the light after them as it was.
+    let other = vm.new_bytes(BYTE_ARRAY, 0)!
+    vm.set_data(other, Data.Bytes([1, 2, 3]))
+    chunks.set_buffer(mut vm, data, other)!
+    let none_left = vm.new_list([])
+    chunks.set_block_entities(mut vm, data, none_left)!
+    let (id, now) = bytes_of(mut vm, packet)!
+    assert(id == packets.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT)
+    let start_of = whole[..27].copy()
+    assert(now[..27] == start_of and now[27..] == [3, 1, 2, 3, 0, 9, 8, 7, 6], "{now}")
+    assert(bytes_of(mut vm, packet)!.1 == now, "and once more")
+
+    let cut = packet_from(mut vm, false, packets.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT, whole[..40].copy())
+    if let err(e) = chunks.chunk_data(mut vm, cut) { assert(why(mut vm, e).contains("ends in the middle")) } else { panic("half a packet") }
+}
+
+fn a_chunk_as_it_is_now() {
+    var vm = start()
+    vm.host.add_world(WORLD, 0, 32)
+    _ = vm.host.set_block(WORLD, 1, 17, 2, "minecraft:diamond_ore[lit=false]", false)
+    let world = world_ref(mut vm, String(WORLD))
+    let level = levels.level_of(mut vm, world)!
+    assert(levels.level_of(mut vm, world)! == level and levels.world_of_level(vm, level)! == world)
+    let chunk = levels.chunk_at(mut vm, level, 0, 0)!
+    let data = vm.new_object(CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA)
+    chunks.data_of_chunk(mut vm, data, chunk)!
+    let buffer = chunks.buffer(vm, data)!
+    let all = bytes_in(vm, buffer)
+    let from = buffer_with(mut vm, all)!
+    let lower = vm.new_object(LEVEL_CHUNK_SECTION)
+    sections.read(mut vm, lower, from)!
+    let upper = vm.new_object(LEVEL_CHUNK_SECTION)
+    sections.read(mut vm, upper, from)!
+    assert(readable(vm, from)! == 0, "two sections")
+    assert(sections.has_only_air(vm, lower)! and not sections.has_only_air(vm, upper)!)
+    let ore = state(mut vm, "minecraft:diamond_ore[lit=false]")
+    assert(sections.get_state(mut vm, upper, 1, 1, 2)! == ore)
+}
+
+// The packets that bring a client into a world say which it is.
+fn the_world_they_are_in() {
+    var login = Body {}
+    login.int(7)
+    login.boolean(false)
+    login.varint(2)
+    login.text(String(WORLD))
+    login.text(String("minecraft:the_end"))
+    for n in [20, 10, 10] {
+        login.varint(n)
+    }
+    for _ in 0..3usize {
+        login.boolean(true)
+    }
+    login.varint(2)
+    login.text(String("minecraft:the_end"))
+    login.long(1)
+    assert(world_in(packets.CLIENTBOUND_LOGIN, login.so_far()) == some(String("minecraft:the_end")))
+    var respawn = Body {}
+    respawn.varint(1)
+    respawn.text(String("minecraft:the_nether"))
+    respawn.long(1)
+    assert(world_in(packets.CLIENTBOUND_RESPAWN, respawn.so_far()) == some(String("minecraft:the_nether")))
+    assert(world_in(packets.CLIENTBOUND_RESPAWN, [1]) == none and world_in(1, respawn.so_far()) == none)
+}
