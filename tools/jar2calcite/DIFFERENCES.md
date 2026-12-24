@@ -79,7 +79,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| A connection to MySQL is encrypted if the server offers it, unless the settings switch that off. | It's never encrypted. If the server offers it and the settings say nothing, a connection to the same machine goes on, one to a private address goes on with a warning in the log, and any other is refused unless the settings have `useSSL=false`. Settings that ask for encryption are refused with the name of the setting. | TLS as a client on a connection that's already open. Calx's `std.net` only has the server's side of that. |
+| A connection to MySQL is encrypted if the server offers it, unless the settings switch that off. | It's never encrypted. If the server offers it and the settings say nothing, a connection to the same machine goes on, one to a private address goes on with a warning in the log, and any other is refused unless the settings have `useSSL=false`. Settings that ask for encryption are refused with the name of the setting. | TLS as a client on a connection that's already open. Calx's `std.net.tls` only has it from a connection's start. |
 | Every setting in the address of a MySQL database does what the driver's documentation says. | Those for accounts, timeouts, connecting again, several servers, time zones, session variables, batches, statements the server prepares and how values are read do that. The others do nothing. | Each of them written from the documentation, as the driver itself is under the GPL. |
 | A plugin that asks for MariaDB's driver in its `libraries` gets that driver. | It gets Calcite's own, by the same names. It's the one for MySQL with this one's settings, words and types. A copy in the plugin's own jar is converted with the rest of it instead. | Nothing: MariaDB's is under the LGPL, so it can't be in a converted plugin that somebody passes on. |
 
@@ -134,8 +134,19 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| `HttpClient.Builder` takes a proxy, an `Authenticator`, a `CookieHandler`, an `SSLContext`, `SSLParameters` and an address of its own to send from. | Each throws an `UnsupportedOperationException` that says what isn't done yet, and what works instead. `ProxySelector.getDefault()`, `NO_PROXY` and `SSLContext.getDefault()` are taken, as they ask for what a client does anyway. | The server's own client taking them, which sends every plugin's requests. |
+| `HttpClient.Builder` takes a proxy, an `Authenticator`, a `CookieHandler`, an `SSLContext`, `SSLParameters` and an address of its own to send from. | Each throws an `UnsupportedOperationException` that says what isn't done yet, and what works instead. `ProxySelector.getDefault()`, `NO_PROXY` and an `SSLContext` that trusts the system's list are taken, as they ask for what a client does anyway. | The server's own client taking them, which sends every plugin's requests. |
 | `BodyPublishers.ofFile` and `ofInputStream` are read as the request is sent. | They're read as the publisher is made. | A request that waits for its body as well as for its answer. |
+
+## Connections under TLS
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A plugin's own `TrustManager` takes the place of Java's check, so one that accepts everything reaches a server whose certificate nobody has signed. | The certificate is always checked: by whom it's signed, for which name and for which dates. A `TrustManager` of the plugin's own is asked after that and can only refuse more. With one that accepts everything, such a server gives an `SSLHandshakeException` that says why. | Nothing, it's meant: with no check, anybody on the way can read and change what's sent. To trust a certificate of its own, a plugin gives it to `TrustManagerFactory.init` in a `KeyStore`. |
+| An `SSLSocket` checks the server's name only if its `SSLParameters` say so. | It always does. | The same. |
+| Which TLS version and cipher are used follows what a plugin enables. | The server's own TLS picks the best both sides have, 1.2 at the least. No application protocol is offered, and no certificate of the client's is sent. | Handing those choices to the system's TLS. |
+| A connection that's in use can be encrypted from then on, as mail and databases do with `STARTTLS`. | That's refused, and the connection is closed. Where nothing has been sent or has come yet, as in most HTTP clients, a new one under TLS takes its place. | Handing an open connection to the system's TLS, which Calx's `std.net.tls` can't do yet. |
+| `HttpsURLConnection` takes any `SSLSocketFactory`. | One whose context trusts the system's list, with a `TrustManager` of the plugin's own if it wants, which costs a second connection to each host. A `KeyStore` of the plugin's own, or a factory of its own class, gives an `SSLException`. A socket of the same context works. | Sending requests over such a socket. |
+| `getCipherSuite()` and `getProtocol()` say what was agreed. | The same, but on a server under macOS, or with a libcurl that isn't built with OpenSSL, they say `TLS_AES_128_GCM_SHA256` and `TLSv1.3` whatever was agreed. | A system that says so. |
 
 ## Ports that plugins open
 
