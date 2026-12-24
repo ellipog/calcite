@@ -131,6 +131,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
+| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.21 on send it. Optional. |
 
 ## player_change_world
 

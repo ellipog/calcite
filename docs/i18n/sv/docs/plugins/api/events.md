@@ -131,6 +131,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
+| `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.21. Valfritt. |
 
 ## player_change_world
 
