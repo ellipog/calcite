@@ -34,7 +34,7 @@ Om en spiller har en tillatelsesnode. Spør tilgangsleverandøren hvis en plugin
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 84 | 1.0 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -72,7 +72,7 @@ Om en spiller har en rettighetsnode, slik `permission_check` svarer, men med kal
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 299 | 1.20 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
@@ -92,7 +92,7 @@ Gir en spiller tillatelser eller tar dem fra spilleren, uansett hva nivået, sta
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.21 | region, global, server | `player_admin` | `core` | versjonsuavhengig |
+| 507 | 1.23 | region, global, server, live | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);

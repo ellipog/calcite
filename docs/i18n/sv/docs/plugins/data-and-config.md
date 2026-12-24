@@ -5,7 +5,7 @@ description: Behålla poster per spelare, entitet, chunk, värld eller för plug
 
 # Data och konfiguration
 
-Värden förvarar en plugins data åt den: NBT-poster som hör till en spelare, en entitet, en chunk, en värld eller pluginens globala instans. En post flyttar med sin ägare från region till region, och sparade poster skrivs bredvid världen med dess sparningar. En native plugin behåller inget eget tillstånd mellan anrop, så allt som den måste komma ihåg hamnar här. Dess inställningar ligger i `plugins/<id>/config.toml`, som värden läser och pluginen fyller med sina standardvärden.
+Värden förvarar en plugins data åt den: NBT-poster som hör till en spelare, en entitet, en chunk, en värld eller pluginens globala instans. En post flyttar med sin ägare från region till region, och sparade poster skrivs bredvid världen med dess sparningar. En native plugin behåller inget eget tillstånd mellan anrop, utom i en [liveinstans](live-instance.md), så allt som den måste komma ihåg hamnar här. Dess inställningar ligger i `plugins/<id>/config.toml`, som värden läser och pluginen fyller med sina standardvärden.
 
 ## Exempel {#example}
 

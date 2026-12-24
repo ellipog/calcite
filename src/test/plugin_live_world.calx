@@ -1,0 +1,187 @@
+/// Checks what a live instance reads of its worlds and data packs, and what it shows in them
+/// (CAL-2676), on a server that loaded the plugin's own data pack: the worlds and their time and
+/// weather; lines through blocks and water; light, biomes and what survives; tags that name the
+/// plugin's blocks, items and entity types; files of the packs and items' defaults; and sounds,
+/// particles, level events and cracks, which reach the players near.
+module test.plugin_live_world
+
+import std.env.{variable}
+import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, VANILLA_FEATURES}
+import world.modes.{Difficulty, GameType}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, BlockBox, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_ANY, LIVE_CLIP_FLUID_NONE, LIVE_CLIP_FLUID_WATER, LIVE_CLIP_OUTLINE, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, Vec3"
+
+const CODE: str = #"
+import std.bytes.{u64_le}
+
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "cog", nbt("\{template:'minecraft:stone'\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "wrench", nbt("\{max_stack:1\}"))
+    _ = try ctx.registry_register(REGISTRY_SOUND_EVENT, "clank", nbt("\{\}"))
+    _ = try ctx.registry_register(REGISTRY_PARTICLE_TYPE, "steam", nbt("\{\}"))
+}
+
+fn ids(bytes: List<u8>) -> List<u32> {
+    var out: List<u32> = []
+    var at = 0usize
+    while at < bytes.len() {
+        out.push(u32_le(bytes, at))
+        at += 4
+    }
+    return out
+}
+
+fn vec(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 { x: x, y: y, z: z }
+}
+
+fn line(ctx: LiveCtx, world: World, y: f64, blocks: u32, fluids: u32) ! AbiError {
+    let hit = try ctx.live_clip(world, vec(4.5, y, 0.5), vec(9.5, y, 0.5), blocks, fluids)
+    say(ctx, "{hit.hit} at {hit.x} block {hit.block_x} {hit.block_y} {hit.block_z} side {hit.side} inside {hit.inside}")
+}
+
+impl Probe {
+    fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        let nobody: Player? = none
+        self.calls += 1
+        if n == 0 {
+            let all = try ctx.live_worlds()
+            let w = try ctx.live_world(world)
+            say(ctx, "{all.len() / 8} worlds, first {u64_le(all, 0) == world.raw}")
+            say(ctx, "y {w.min_y} height {w.height} sea {w.sea_level} difficulty {w.difficulty} flags {w.flags} cramming {w.max_entity_cramming} rate {w.tick_rate} rain {w.rain}")
+            say(ctx, "day {w.day_time} ran {w.game_time > 0} darken {w.sky_darken}")
+            if let err(e) = ctx.live_world(World { raw: 1 }) { say(ctx, "world 1: {e.name()}") }
+        } else if n == 1 {
+            // A slab, then water behind it.
+            try line(ctx, world, -59.75, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+            try line(ctx, world, -59.25, LIVE_CLIP_OUTLINE, LIVE_CLIP_FLUID_NONE)
+            try line(ctx, world, -59.25, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_WATER)
+            try line(ctx, world, -58.5, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_ANY)
+            let inside = try ctx.live_clip(world, vec(6.5, -59.75, 0.5), vec(6.5, -50.0, 0.5), LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+            say(ctx, "inside {inside.hit} {inside.inside} side {inside.side}")
+        } else if n == 2 {
+            let sky = try ctx.live_light(world, 2, -59, 3, LIVE_LIGHT_SKY)
+            let block = try ctx.live_light(world, 12, -59, 0, LIVE_LIGHT_BLOCK)
+            let both = try ctx.live_light(world, 12, -60, 1, LIVE_LIGHT_BOTH)
+            say(ctx, "light {sky} {block} {both}, biome {String.from_utf8(try ctx.live_biome(world, 2, -59, 3)) ?? "?"}")
+            let torch = u32_le(try ctx.live_blocks_read(world, BlockBox { min_x: 12, min_y: -60, min_z: 0, max_x: 12, max_y: -60, max_z: 0 }), 0)
+            say(ctx, "survives {try ctx.live_survives(world, 13, -60, 0, torch)} {try ctx.live_survives(world, 13, -50, 0, torch)}")
+            if let err(e) = ctx.live_light(world, 40000, 0, 0, LIVE_LIGHT_SKY) { say(ctx, "far: {e.name()}") }
+        } else if n == 3 {
+            let cog = u32.wrap((try ctx.id_resolve(REGISTRY_BLOCK, "probe:cog")).raw)
+            let wrench = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "probe:wrench")).raw)
+            let crate_ = u32.wrap((try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate")).raw)
+            let blocks = ids(try ctx.live_tag("minecraft:block", "minecraft:mineable/pickaxe"))
+            let items = ids(try ctx.live_tag("minecraft:item", "probe:tools"))
+            let entities = ids(try ctx.live_tag("entity_type", "probe:things"))
+            say(ctx, "tags {blocks.contains(cog)} {blocks.len() > 100} {items == [wrench, 1]} {entities == [crate_]}")
+            if let err(e) = ctx.live_tag("minecraft:item", "probe:nothing") { say(ctx, "no tag: {e.name()}") }
+        } else if n == 4 {
+            let files = String.from_utf8(try ctx.live_resources("recipe")) ?? "?"
+            let names = files.split("\0")
+            say(ctx, "{names.len() > 1000} {names.contains("probe:recipe/turning/cog.json")} {names.contains("minecraft:recipe/acacia_boat.json")}")
+            say(ctx, String.from_utf8(try ctx.live_resource("probe:recipe/turning/cog.json")) ?? "?")
+            say(ctx, "{(try ctx.live_resources("recipe/turning")).len()}")
+            if let err(e) = ctx.live_resource("probe:recipe/none.json") { say(ctx, "no file: {e.name()}") }
+        } else if n == 5 {
+            let wrench = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "probe:wrench")).raw)
+            let coal = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "coal")).raw)
+            say(ctx, "{text(try ctx.live_item(wrench)).contains("\"minecraft:max_stack_size\":1")} {text(try ctx.live_item(coal)).contains("\"minecraft:max_stack_size\":64")}")
+            say(ctx, "burns {try ctx.live_burn_time(stack(coal, 1, ""))} {try ctx.live_burn_time(stack(wrench, 1, ""))} {try ctx.live_burn_time([])}")
+            if let err(e) = ctx.live_burn_time(stack(999999, 1, "")) { say(ctx, "no item: {e.name()}") }
+        } else if n == 6 {
+            let clank = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "probe:clank")
+            let pling = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "block.note_block.pling")
+            try ctx.live_sound(world, clank, 4, vec(2.0, -60.0, 3.0), 1.0f32, 1.0f32, nobody)
+            try ctx.live_sound(world, pling, 4, vec(2.0, -60.0, 3.0), 1.0f32, 1.0f32, nobody)
+            try ctx.live_sound(world, pling, 4, vec(2.0, -60.0, 3.0), 1.0f32, 1.0f32, some(player))
+            try ctx.live_sound(world, pling, 4, vec(200.0, -60.0, 3.0), 1.0f32, 1.0f32, nobody)
+        } else if n == 7 {
+            try ctx.live_particles(world, nbt("\{type:'probe:steam'\}"), vec(2.0, -60.0, 3.0), vec(0.1, 0.1, 0.1), 0.0f32, 3, false, nobody)
+            try ctx.live_particles(world, nbt("\{type:'block',block_state:'minecraft:stone'\}"), vec(2.0, -60.0, 3.0), vec(0.1, 0.1, 0.1), 0.0f32, 3, false, some(player))
+            try ctx.live_particles(world, nbt("\{type:'flame'\}"), vec(102.0, -60.0, 3.0), vec(0.1, 0.1, 0.1), 0.0f32, 3, false, nobody)
+            try ctx.live_particles(world, nbt("\{type:'flame'\}"), vec(102.0, -60.0, 3.0), vec(0.1, 0.1, 0.1), 0.0f32, 3, true, nobody)
+            if let err(e) = ctx.live_particles(world, nbt("\{type:'nothing'\}"), vec(2.0, -60.0, 3.0), vec(0.0, 0.0, 0.0), 0.0f32, 3, false, nobody) { say(ctx, "no particle: {e.name()}") }
+        } else if n == 8 {
+            try ctx.live_level_event(world, 2, -60, 3, 1500, 1, nobody)
+            try ctx.live_level_event(world, 2, -60, 3, 1500, 1, some(player))
+            try ctx.live_destroy_progress(world, -7, 2, -61, 3, 5)
+            try ctx.live_game_event(world, "minecraft:block_change", vec(20.5, -59.5, 0.5), none)
+            if let err(e) = ctx.live_game_event(world, "minecraft:nothing", vec(20.5, -59.5, 0.5), none) { say(ctx, "no event: {e.name()}") }
+        } else if n == 9 {
+            say(ctx, "carts {(try ctx.live_world(world)).flags & 4096}")
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_WORLD") == none {
+        let built = live_fixture("world", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_world", "CALCITE_LIVE_WORLD", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_LIVE_WORLD")!
+    let data = join(dir.copy(), "plugins/probe/data")
+    for (path, text) in [
+        ("minecraft/tags/block/mineable/pickaxe.json", #"{"values":["probe:cog"]}"#),
+        ("probe/tags/item/tools.json", #"{"values":["probe:wrench","minecraft:stone"]}"#),
+        ("probe/tags/entity_type/things.json", #"{"values":["probe:crate"]}"#),
+        ("probe/recipe/turning/cog.json", #"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stone"],"result":{"id":"probe:wrench"}}"#),
+    ] {
+        let file = join(data.copy(), String(path))
+        make_dir_all(file[0..file.find_last("/")!].copy())!
+        write_text(file, String(text))!
+    }
+    var rig = probe_server(dir, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    for set in ["6 -60 0 minecraft:stone_slab", "7 -60 0 minecraft:water", "12 -60 0 minecraft:torch", "20 -60 0 minecraft:sculk_sensor"] {
+        rig.console("setblock {set}")
+    }
+    rig.tick_n(2)
+    says(mut rig, steve, 0, ["3 worlds, first true", "y -64 height 384 sea -63 difficulty 2 flags 3492 cramming 24 rate 20.0 rain 0.0", "day 11 ran true darken 0", "world 1: bad_handle"])
+    rig.clients[steve].listening = true
+    for n in 1..9 {
+        let said = step(mut rig, steve, n)
+        got.push("{n}: {said} {hears(mut rig, steve).filter(|p| p != "block_update" and p != "section_blocks_update")}")
+    }
+    rig.console("reload")
+    got.push("{lines(mut rig)}")
+    says(mut rig, steve, 3, ["tags true true true true", "no tag: not_found"])
+    says(mut rig, steve, 9, ["carts 0"])
+    let packs = DataPacks { enabled: ["vanilla"], disabled: [] }
+    rig.server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, packs, VANILLA_FEATURES | MINECART_IMPROVEMENTS)), String("world"), String("calcite"))
+    says(mut rig, steve, 9, ["carts 4096"])
+    stopped(mut rig)
+    went(got, [
+        "1: [1 at 6.0 block 6 -60 0 side 4 inside 0, 0 at 9.5 block 9 -60 0 side 4 inside 0, 1 at 7.0 block 7 -60 0 side 4 inside 0, 0 at 9.5 block 9 -59 0 side 4 inside 0, inside 1 1 side 0] []",
+        "2: [light 15 13 15, biome minecraft:plains, survives true false, far: not_found] []",
+        "3: [tags true true true true, no tag: not_found] []",
+        "4: [true true true, \{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":\{\"id\":\"probe:wrench\"\}\}, 30, no file: not_found] []",
+        "5: [true true, burns 1600 0 0, no item: bad_argument] []",
+        "6: [] [sound, sound]",
+        "7: [no particle: bad_argument] [level_particles, level_particles, level_particles]",
+        "8: [no event: not_found] [level_event, block_destruction, level_particles]",
+        "[]",
+    ])
+}
