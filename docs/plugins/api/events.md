@@ -398,6 +398,7 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `stack` | `item` | no | The item `placer` holds. Hosts from 1.21 on send it. Optional. |
 | `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.21 on send it. Optional. |
 
 ## entity_remove
 
@@ -425,6 +426,7 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 
@@ -1480,6 +1482,7 @@ A boat or a minecart is about to be hurt by an attack, a projectile or an explos
 | `entity` | [`handle:entity`](README.md#handles) | no | The boat or minecart. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
 | `amount` | `f32` | yes | The damage. One changed where `breaks` is true counts for nothing. |
 | `breaks` | `bool` | no | Whether it's about to break. |
 
@@ -1496,6 +1499,7 @@ A painting, an item frame, a leash's knot or a cushion is about to break, or a f
 | `entity` | [`handle:entity`](README.md#handles) | no | What hangs there. |
 | `cause` | `str` | no | `physics` where nothing holds it any more, `obstruction` where something is in its place, `entity`, `explosion` or `default`. |
 | `by` | [`handle:entity`](README.md#handles) | no | Who or what breaks it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `by`, such as the arrow. Optional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type, where it's hurt. Optional. |
 | `item` | `bool` | no | Whether only a frame's item is knocked out, and the frame stays. |
 
@@ -1714,6 +1718,104 @@ A hot restart is about to save the world and hand its players to the new process
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
 | 112 | 1.21 | global | no | `core` |
+
+## item_despawn
+
+An item has lain there for five minutes and is about to go. Cancelling keeps it, for as long again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 113 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The item. |
+| `at` | `vec3` | no | Where it lies. |
+
+## potion_splash
+
+A thrown potion broke, before it does anything to anybody. Cancelling keeps its effects and its water off them, and a lingering one from leaving a cloud. Fire at the place it hit is out already.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 114 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The potion. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `at` | `vec3` | no | Where it is. |
+| `hit` | [`handle:entity`](README.md#handles) | no | The entity it hit. Optional. |
+| `pos` | `block_pos` | no | The block it hit. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Optional. |
+| `lingering` | `bool` | no | Whether it's a lingering potion. |
+| `targets` | [`list:handle:entity`](README.md#handles) | yes | Who gets its effects, if it has any: mobs and players near it. A handler can add others in the same world. Empty for a lingering potion. |
+| `strengths` | `nbt` | yes | A list of doubles, one for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | yes | Those its water hurts. A handler can take some out and add other mobs. Optional. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | yes | Those on fire that its water puts out. Optional. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | yes | The axolotls that its water gives air. Optional. |
+| `cloud` | [`handle:entity`](README.md#handles) | no | The cloud a lingering potion leaves. It isn't in the world yet, and a handler can change it. Optional. |
+
+## entity_breed
+
+Two animals or villagers are about to have a baby. Cancelling keeps it from being born. `entity_spawn` comes after. Not fired for those that lay eggs or spawn: turtles, frogs and sniffers.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 115 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The baby. It isn't in the world yet, and a handler can change it. |
+| `mother` | [`handle:entity`](README.md#handles) | no | The one that has it. |
+| `father` | [`handle:entity`](README.md#handles) | no | The other one. |
+| `breeder` | [`handle:player`](README.md#handles) | no | The player who fed them. Optional. |
+| `xp` | `i32` | yes | The experience it gives, 0 for none. |
+
+## player_totem
+
+A player is about to die, unless a totem of undying saves them. Fired whether or not they hold one, but not for what a totem never saves from, such as the void and `/kill`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 116 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the totem, left out where neither does. Optional. |
+| `saves` | `bool` | yes | Whether they live, which uses the totem up. A handler can save them without one too. |
+
+## slime_split
+
+A slime, a magma cube or a sulfur cube died and is about to split into smaller ones. Cancelling leaves none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 117 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `body` | `nbt` | no | What it was, as `entity_body` has it, without everything it wore or did. It's gone already. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `count` | `i32` | yes | How many it splits into, up to 1024. |
+
+## stand_swap
+
+A player is about to give an armor stand something, take something from it, or both. Cancelling leaves both as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 118 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The armor stand. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they use. |
+| `slot` | `str` | no | Where on the stand: `mainhand`, `offhand`, `feet`, `legs`, `chest` or `head`. |
+| `held` | `item` | no | What they hold. Optional. |
+| `has` | `item` | no | What the stand has there. Optional. |
 
 ## menu_drag
 

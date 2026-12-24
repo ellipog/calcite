@@ -226,7 +226,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | `show_block`, `show_blocks` | Outros blocos. | `pos` e `state`, ou `blocks`, um array de int com `x`, `y`, `z` e estado de cada um. |
 | `show_tile` | Outros dados em uma entidade de bloco. | `pos`, `type` e `data`. |
 | `show_crack` | Um bloco sendo quebrado. | `pos`, `id`, um número para cada bloco mostrado, e `stage`, de 0 a 9. |
-| `show_level_event` | Um evento de nível. | `pos`, `event` e `data`. |
+| `show_level_event` | Um evento de nível. | `pos`, `event` e `data`, ou `record`, o item do disco cuja música um evento usa. |
 | `show_experience` | Outra barra de experiência. | `progress`, `level` e `total`. |
 | `show_health` | Outros corações e outra comida, ou os dele de novo. | `health`, `food` e `saturation`. |
 | `health_scale` | A vida cheia como tantos pontos, dois por coração, até ele sair. | `scale` e `on`. |

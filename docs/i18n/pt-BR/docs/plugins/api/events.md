@@ -398,6 +398,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `stack` | `item` | não | O item que `placer` segura. Enviado por hosts a partir da 1.21. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Enviado por hosts a partir da 1.21. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Enviado por hosts a partir da 1.21. Opcional. |
+| `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_remove
 
@@ -425,6 +426,7 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.21. Opcional. |
 | `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
 | `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
 
@@ -1480,6 +1482,7 @@ Um barco ou um carrinho de mina está prestes a sofrer dano de um ataque, um pro
 | `entity` | [`handle:entity`](README.md#handles) | não | O barco ou o carrinho de mina. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
 | `amount` | `f32` | sim | O dano. Mudá-lo quando `breaks` é verdadeiro não tem efeito. |
 | `breaks` | `bool` | não | Se está prestes a quebrar. |
 
@@ -1496,6 +1499,7 @@ Uma pintura, uma moldura, o nó de um laço ou uma almofada está prestes a queb
 | `entity` | [`handle:entity`](README.md#handles) | não | O que está pendurado ali. |
 | `cause` | `str` | não | `physics` quando nada mais o segura, `obstruction` quando há algo no lugar, `entity`, `explosion` ou `default`. |
 | `by` | [`handle:entity`](README.md#handles) | não | Quem ou o que o quebra. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `by`, como a flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano, quando sofre dano. Opcional. |
 | `item` | `bool` | não | Se só o item da moldura cai, e a moldura fica. |
 
@@ -1714,6 +1718,104 @@ Um hot restart está prestes a salvar o mundo e entregar os jogadores ao novo pr
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
 | 112 | 1.21 | global | não | `core` |
+
+## item_despawn
+
+Um item está ali há cinco minutos e está prestes a sumir. Cancelar o mantém por mais esse mesmo tempo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 113 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O item. |
+| `at` | `vec3` | não | Onde ele está. |
+
+## potion_splash
+
+Uma poção arremessada quebrou, antes de fazer algo a alguém. Cancelar evita os efeitos e a água dela, e que uma prolongada deixe uma nuvem. O fogo no lugar que ela atingiu já está apagado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 114 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A poção. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. |
+| `at` | `vec3` | não | Onde ela está. |
+| `hit` | [`handle:entity`](README.md#handles) | não | A entidade que ela atingiu. Opcional. |
+| `pos` | `block_pos` | não | O bloco que ela atingiu. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
+| `lingering` | `bool` | não | Se é uma poção prolongada. |
+| `targets` | [`list:handle:entity`](README.md#handles) | sim | Quem recebe os efeitos, se ela tiver algum: criaturas e jogadores por perto. Um manipulador pode acrescentar outros do mesmo mundo. Vazia para uma poção prolongada. |
+| `strengths` | `nbt` | sim | Uma lista de números decimais, um para cada um de `targets`: com que força ela os alcança, até 1. Quem tem 0 não recebe nada. |
+| `hurt` | [`list:handle:entity`](README.md#handles) | sim | Quem a água fere. Um manipulador pode tirar alguns e acrescentar outras criaturas. Opcional. |
+| `put_out` | [`list:handle:entity`](README.md#handles) | sim | Quem está em chamas e a água apaga. Opcional. |
+| `refreshed` | [`list:handle:entity`](README.md#handles) | sim | Os axolotes a quem a água dá ar. Opcional. |
+| `cloud` | [`handle:entity`](README.md#handles) | não | A nuvem que uma poção prolongada deixa. Ela ainda não está no mundo, e um manipulador pode mudá-la. Opcional. |
+
+## entity_breed
+
+Dois animais ou aldeões estão prestes a ter um filhote. Cancelar impede que ele nasça. `entity_spawn` vem depois. Não é enviado para os que põem ovos ou desovam: tartarugas, sapos e farejadores.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 115 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O filhote. Ele ainda não está no mundo, e um manipulador pode mudá-lo. |
+| `mother` | [`handle:entity`](README.md#handles) | não | Quem o tem. |
+| `father` | [`handle:entity`](README.md#handles) | não | O outro. |
+| `breeder` | [`handle:player`](README.md#handles) | não | O jogador que os alimentou. Opcional. |
+| `xp` | `i32` | sim | A experiência que isso dá, 0 para nenhuma. |
+
+## player_totem
+
+Um jogador está prestes a morrer, a menos que um totem da imortalidade o salve. É enviado esteja ele segurando um ou não, mas não para aquilo de que um totem nunca salva, como o vazio e `/kill`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 116 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o totem, omitida quando nenhuma segura. Opcional. |
+| `saves` | `bool` | sim | Se ele sobrevive, o que gasta o totem. Um manipulador também pode salvá-lo sem um. |
+
+## slime_split
+
+Um slime, um cubo de magma ou um cubo de enxofre morreu e está prestes a se dividir em menores. Cancelar faz com que não reste nenhum.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 117 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `body` | `nbt` | não | O que ele era, como em `entity_body`, sem tudo o que vestia ou fazia. Ele já se foi. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dele. |
+| `count` | `i32` | sim | Em quantos ele se divide, até 1024. |
+
+## stand_swap
+
+Um jogador está prestes a dar algo a um suporte de armaduras, tirar algo dele, ou as duas coisas. Cancelar deixa os dois como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 118 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O suporte de armaduras. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que ele usa. |
+| `slot` | `str` | não | Onde no suporte: `mainhand`, `offhand`, `feet`, `legs`, `chest` ou `head`. |
+| `held` | `item` | não | O que ele segura. Opcional. |
+| `has` | `item` | não | O que o suporte tem ali. Opcional. |
 
 ## menu_drag
 
