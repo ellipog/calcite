@@ -20,6 +20,9 @@
 /// - **Ports.** `async_tcp_listen` opens one where the plugin may (`plugin.tcp_listen`). Each
 ///   connection that comes is an operation of its own from the cut that finds it, whose handle is in
 ///   a result of the port's.
+/// - **Whose certificate.** A TLS connection's is checked, but for one case (D2595): the plugin says it
+///   does without, and the socket is really connected to this machine or to a private address
+///   (`java.reach`). The driver looks at the socket for that, and never at what the plugin says of it.
 /// - **TLS over an open connection.** `async_start_tls` has a TCP connection go on under TLS. Nothing
 ///   can be sent until that has answered, so nothing goes in the clear that wasn't meant to, and what
 ///   the server said too early is never given to the plugin as if it had come under TLS: a result
@@ -51,9 +54,11 @@ import plugin.packs.{MAX_PACK, Pack, PackTable, make_pack, named, plain_file_nam
 import plugin.tcp_listen.{Came, ListenOn, MAX_CALLERS, MAX_PLUGIN_PORTS, MAX_UNSENT, PortNote, Ports, Waiting}
 import server.link.{Link, PlayerFileTape}
 import protocol.wire.{DecodeError, Reader, Writer}
+import java.reach.{Reach, reach_of as of_bytes}
 import std.bytes.{from_base64, hex}
 import std.crypto.{random_bytes}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, real_path, remove_file, rename, metadata}
+import std.hash.{sha256}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
 import std.nbt.{Tag, decode_any, encode_any}
@@ -469,10 +474,13 @@ fn are_certificates(pem: String) -> bool {
 }
 
 // A TLS socket's first result: it's open, with TLS's numbers for its version and its cipher, 0 where
-// the system won't say, and the certificates the server sent, its own first.
-fn tls_opened(agreed: Agreed?) -> List<u8> {
+// the system won't say, and the certificates the server sent, its own first. One nobody checked says so,
+// with the IP address it's to.
+fn tls_opened(agreed: Agreed?, unchecked: String?) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("checked"), Tag.Byte(if unchecked == none { 1 } else { 0 }))
+    if let address = unchecked { m.insert(String("address"), Tag.String(address.copy())) }
     if let a = agreed {
         m.insert(String("version"), Tag.Int(i32(a.version)))
         m.insert(String("cipher"), Tag.Int(i32(a.cipher)))
@@ -483,12 +491,23 @@ fn tls_opened(agreed: Agreed?) -> List<u8> {
 
 // Gives a TLS connection's first result once it's open: before anything the server sent, and before
 // the end of one that was open for a moment only.
-fn tell_open(told: mut Set<u64>, done: mut List<(u64, List<u8>, bool)>, h: u64, conn: TlsConn) {
+fn tell_open(told: mut Set<u64>, done: mut List<(u64, List<u8>, bool)>, h: u64, conn: TlsConn, unchecked: Map<u64, String>) {
     if told.contains(h) { return }
     let agreed = conn.agreed()
     if agreed == none and not conn.is_open() { return }
     told.insert(h)
-    done.push((h, tls_opened(agreed), false))
+    var address: String? = none
+    if let a = unchecked.find(h) { address = some(a.copy()) }
+    done.push((h, tls_opened(agreed, address), false))
+}
+
+// How near the other end of a connection is.
+fn reach_of(to: Address?) -> Reach {
+    let a = to else return Reach.Far
+    return match peer_ip(a.ip) {
+        Ip.V4(b) => of_bytes(b.to_list()),
+        Ip.V6(b, _) => of_bytes(b.to_list()),
+    }
 }
 
 /// The host and port `host:port` names, a bracketed IPv6 address too, or `none`.
@@ -677,8 +696,8 @@ enum Command {
     Admit(u64, u64)
     Send(u64, List<u8>)
     // To go on under TLS over a TCP connection, to a host and with the certificates it trusts after a
-    // line break.
-    StartTls(u64, String)
+    // line break, and whether the plugin does without a check of the server's.
+    StartTls(u64, String, bool)
     Cancel(u64)
     Collect(Sender<Collected>)
     Await(Sender<Collected>, Limit)
@@ -928,7 +947,9 @@ struct DriverState {
     told: Set<u64> = Set<u64>()
     // The TCP connections that are to go on under TLS, with the host and the certificates it's to trust,
     // and since when.
-    switching: Map<u64, (String, Instant)> = Map<u64, (String, Instant)>()
+    switching: Map<u64, (String, bool, Instant)> = Map<u64, (String, bool, Instant)>()
+    // The TLS connections whose server's certificate nobody checks, with the IP address each is to.
+    unchecked: Map<u64, String> = Map<u64, String>()
     closing: Map<u64, Thread>
     closed: Receiver<u64>
     net: Net?
@@ -1140,8 +1161,8 @@ impl DriverState {
                 self.took(came)
             },
             Command.Send(h, data) => self.send(h, data),
-            Command.StartTls(h, to) => {
-                self.switching.insert(h, (to, unsafe { Instant.now() }))
+            Command.StartTls(h, to, own_check) => {
+                self.switching.insert(h, (to, own_check, unsafe { Instant.now() }))
                 self.switch(h)
             },
             Command.Cancel(h) => {
@@ -1292,18 +1313,23 @@ impl DriverState {
     fn switch_on(mut self, n: Net, conn: Conn, h: u64) -> str? {
         if self.done.any(|d| d.0 == h) or n.unread(conn) { return some(TOO_EARLY) }
         if self.websockets >= MAX_IN_FLIGHT { return some("too many TLS connections") }
+        let peer = n.peer(conn)
         let socket = n.let_go(conn) else {
-            if let (_, since) = self.switching.find(h) {
+            if let (_, _, since) = self.switching.find(h) {
                 if unsafe { Instant.now() }.nanos_since(since) > u64(HTTP_TIMEOUT_MS) * 1000000 { return some("timed out") }
             }
             return none
         }
         _ = self.conns.remove(conn.id())
-        let (to, _) = self.switching.remove(h) ?? (String(), unsafe { Instant.now() })
+        let (to, own_check, _) = self.switching.remove(h) ?? (String(), false, unsafe { Instant.now() })
         let (host, roots) = tls_address(to)
-        let trust = if roots.is_empty() { self.trust.copy() } else { [roots] }
+        // The one case where a certificate that nobody signed will do. Whoever could stand in between
+        // there could as well read what's sent in the clear, which is allowed there too.
+        let is_near = own_check and reach_of(peer) != Reach.Far
+        if is_near { if let a = peer { self.unchecked.insert(h, peer_ip(a.ip).to_string()) } }
+        let trust = if is_near { List<String>() } else if roots.is_empty() { self.trust.copy() } else { [roots] }
         self.websockets += 1
-        let under = tls_start(socket, host, HTTP_TIMEOUT_MS, trust)
+        let under = tls_start(socket, host, HTTP_TIMEOUT_MS, trust, judge: is_near)
         if let w = self.waker { under.wake_on(w) }
         self.live.insert(h, Live.Tls(under))
         return none
@@ -1389,6 +1415,7 @@ impl DriverState {
 
     fn close_later(mut self, h: u64, what: own Closing) {
         self.told.remove(h)
+        _ = self.unchecked.remove(h)
         let task = CloseSocket { socket: some(what), handle: h, closed: Line { to: self.closed.sender(), waker: self.waker } }
         self.closing.insert(h, unsafe { Thread.spawn(task) })
     }
@@ -1496,11 +1523,15 @@ impl DriverState {
                     }
                 },
                 Live.Tls(conn) => {
-                    tell_open(mut self.told, mut self.done, h, conn)
+                    // It only asks where `switch_on` had it.
+                    if let shown = conn.asked() {
+                        if not shown.certificates.is_empty() { _ = conn.accept(sha256(shown.certificates[0])) }
+                    }
+                    tell_open(mut self.told, mut self.done, h, conn, self.unchecked)
                     loop {
                         match conn.receive(0) {
                             ok(some(bytes)) => {
-                                tell_open(mut self.told, mut self.done, h, conn)
+                                tell_open(mut self.told, mut self.done, h, conn, self.unchecked)
                                 var at: usize = 0
                                 while at < bytes.len() {
                                     let end = at + MAX_BYTES.min(bytes.len() - at)
@@ -1510,7 +1541,7 @@ impl DriverState {
                             },
                             ok(none) => break,
                             err(e) => {
-                                tell_open(mut self.told, mut self.done, h, conn)
+                                tell_open(mut self.told, mut self.done, h, conn, self.unchecked)
                                 self.done.push((h, failure("{e}"), true))
                                 finished.push(h)
                                 break
@@ -1865,7 +1896,7 @@ enum Ask {
     Sql(u64, String, u32, String, List<Value>)
     Socket(u64, String, u32, u32, String)
     Send(String, u64, List<u8>)
-    StartTls(String, u64, String)
+    StartTls(String, u64, String, bool)
     Cancel(String, u64)
     Pack(u64, String, u32, String, String, u32, List<u8>)
     // One that's refused, as those that wait hold too much, without what it was to be made from.
@@ -1883,7 +1914,7 @@ enum Submission {
     // A port, and the operation of the version before that has it open, or 0.
     Port(ListenOn, u64)
     Send(List<u8>)
-    StartTls(String)
+    StartTls(String, bool)
     Pack(u32, List<u8>)
     Withdraw(String, String)
 }
@@ -2039,7 +2070,7 @@ impl IoQueue {
             Ask.Sql(_, p, _, _, _) => p != plugin,
             Ask.Socket(_, p, _, _, _) => p != plugin,
             Ask.Send(p, _, _) => p != plugin,
-            Ask.StartTls(p, _, _) => p != plugin,
+            Ask.StartTls(p, _, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
             Ask.Pack(_, p, _, _, _, _, _) => p != plugin,
             Ask.BigPack(_, p, _, _, _) => p != plugin,
@@ -2242,7 +2273,7 @@ impl AsyncIo {
             Submission.Socket(kind_of, address) => self.tell(Command.Socket(h, kind_of, address)),
             Submission.Port(on, old) => self.tell(Command.Port(h, on, old)),
             Submission.Send(data) => self.tell(Command.Send(h, data)),
-            Submission.StartTls(to) => {
+            Submission.StartTls(to, own_check) => {
                 // What a call that waited took from the driver, and the plugin hasn't got: the driver
                 // would have refused the same (`switch`).
                 if self.early.any(|e| e.0 == h) {
@@ -2251,7 +2282,7 @@ impl AsyncIo {
                     self.tell(Command.Cancel(h))
                     return
                 }
-                self.tell(Command.StartTls(h, to))
+                self.tell(Command.StartTls(h, to, own_check))
             },
             Submission.File(op, rel, data) => {
                 let root = self.folder(self.ops[h].plugin)
@@ -2689,7 +2720,7 @@ impl AsyncIo {
         while let a = queue.asks.pop() {
             let waits = match a {
                 Ask.Send(_, _, _) => true,
-                Ask.StartTls(_, _, _) => true,
+                Ask.StartTls(_, _, _, _) => true,
                 Ask.Cancel(_, _) => true,
                 _ => false,
             }
@@ -2712,8 +2743,10 @@ impl AsyncIo {
     }
 
     /// `async_start_tls`: has `plugin`'s open TCP connection go on under TLS with `to`, the server's name and
-    /// after a line break the certificates it trusts in place of the system's. `seen` is as in `send`.
-    pub fn start_tls(mut self, queue: mut IoQueue?, plugin: String, handle: u64, to: String, seen: OpSeen) -> i32 {
+    /// after a line break the certificates it trusts in place of the system's. `own_check` is whether the
+    /// plugin does without a check of the server's certificate, which only holds nearby. `seen` is as in
+    /// `send`.
+    pub fn start_tls(mut self, queue: mut IoQueue?, plugin: String, handle: u64, to: String, own_check: bool, seen: OpSeen) -> i32 {
         if seen.status != STATUS_OK { return seen.status }
         if seen.starts_tls { return STATUS_PENDING }
         if not seen.is_tcp { return STATUS_BAD_HANDLE }
@@ -2723,18 +2756,18 @@ impl AsyncIo {
         if seen.coming { return STATUS_CONFLICT }
         if let q = mut queue {
             q.note_tls(plugin, handle)
-            q.asks.push(Ask.StartTls(plugin.copy(), handle, to.copy()))
+            q.asks.push(Ask.StartTls(plugin.copy(), handle, to.copy(), own_check))
         } else {
-            self.go_under_tls(plugin, handle, to)
+            self.go_under_tls(plugin, handle, to, own_check)
         }
         return STATUS_OK
     }
 
     // Nothing is sent on it from here on until its next result, which says how that went.
-    fn go_under_tls(mut self, plugin: String, handle: u64, to: String) {
+    fn go_under_tls(mut self, plugin: String, handle: u64, to: String, own_check: bool) {
         if self.owned(plugin, handle) != STATUS_OK or self.ops[handle].ended { return }
         self.ops[handle].starts_tls = true
-        self.submit(handle, Submission.StartTls(to.copy()))
+        self.submit(handle, Submission.StartTls(to.copy(), own_check))
     }
 
     // As a result of `handle`'s is taken in: the first after `go_under_tls` is the answer to that, as
@@ -2826,7 +2859,7 @@ impl AsyncIo {
         while let a = asks.pop() {
             match a {
                 Ask.Send(plugin, h, data) => self.write(plugin, h, data),
-                Ask.StartTls(plugin, h, to) => self.go_under_tls(plugin, h, to),
+                Ask.StartTls(plugin, h, to, own_check) => self.go_under_tls(plugin, h, to, own_check),
                 Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
                 _ => {},
             }
@@ -2842,7 +2875,7 @@ impl AsyncIo {
         for h in gone { _ = self.staged.remove(h) }
         self.later.retain(|a| match a {
             Ask.Send(p, _, _) => p != plugin,
-            Ask.StartTls(p, _, _) => p != plugin,
+            Ask.StartTls(p, _, _, _) => p != plugin,
             Ask.Cancel(p, _) => p != plugin,
             _ => true,
         })
@@ -3108,7 +3141,7 @@ impl AsyncIo {
                     }
                 },
                 Ask.Send(plugin, h, data) => self.write(plugin, h, data),
-                Ask.StartTls(plugin, h, to) => self.go_under_tls(plugin, h, to),
+                Ask.StartTls(plugin, h, to, own_check) => self.go_under_tls(plugin, h, to, own_check),
                 Ask.Cancel(plugin, h) => self.stop_op(plugin, h),
                 Ask.Pack(h, plugin, cb, name, file_name, source, data) => {
                     if self.ops.contains(h) {

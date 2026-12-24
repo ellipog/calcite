@@ -237,12 +237,13 @@ Goes on under TLS over an open TCP socket, for a protocol that begins in the cle
 | 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | version-resilient |
 
 ```c
-int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `op` | [`handle:async_op`](README.md#handles) | The socket. |
 | `server` | `str` | Who the server's certificate has to be for: the name the plugin connected to, without the port. Certificates in PEM after a line break are trusted in place of the system's. |
+| `own_check` | `bool` | Whether the plugin does without Calcite's check of that certificate, as it checks it itself or takes any. That only holds for a server on this machine or at a private address, by where the socket is really connected to. The result's `checked` is 0 then, with the IP `address`. Anywhere else it's checked all the same. |
 
 Returns 0 on success.

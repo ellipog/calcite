@@ -237,12 +237,13 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 | 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `op` | [`handle:async_op`](README.md#handles) | ソケット。 |
 | `server` | `str` | サーバー証明書の対象であるべき相手。プラグインが接続した名前で、ポートは含みません。改行の後に PEM 形式の証明書を書くと、システムの証明書の代わりにそれらを信頼します。 |
+| `own_check` | `bool` | プラグインが自分で証明書を確認する、またはどの証明書でも受け入れるため、Calcite による確認を省くかどうか。ソケットの実際の接続先が、このマシン上のサーバーかプライベートアドレスのサーバーである場合にだけ有効です。その場合、結果の `checked` は 0 になり、`address` に IP アドレスが入ります。それ以外の接続先では、指定にかかわらず確認します。 |
 
 成功時は 0 を返します。

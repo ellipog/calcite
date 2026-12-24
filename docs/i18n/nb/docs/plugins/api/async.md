@@ -237,12 +237,13 @@ Fortsetter med TLS over en åpen TCP-socket, for en protokoll som begynner ukryp
 | 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `op` | [`handle:async_op`](README.md#handles) | Socketen. |
 | `server` | `str` | Hvem serverens sertifikat må gjelde for: navnet pluginen koblet til, uten porten. Sertifikater i PEM etter et linjeskift stoles på i stedet for systemets. |
+| `own_check` | `bool` | Om pluginen klarer seg uten Calcites kontroll av det sertifikatet, fordi den kontrollerer det selv eller godtar et hvilket som helst. Det gjelder bare for en server på denne maskinen eller på en privat adresse, etter hvor socketen faktisk er koblet til. Da er `checked` i resultatet 0, med IP-adressen i `address`. Alle andre steder kontrolleres det uansett. |
 
 Returnerer 0 når kallet lykkes.

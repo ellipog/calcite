@@ -4392,12 +4392,12 @@ int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_
     return t->data_pack_read(t->host, ctx, folder_ptr, folder_len, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len) {
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 705u || (size_t)t->struct_size < offsetof(CalciteHostV1, async_start_tls) + sizeof(t->async_start_tls) || t->async_start_tls == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->async_start_tls(t->host, ctx, op, server_ptr, server_len);
+    return t->async_start_tls(t->host, ctx, op, server_ptr, server_len, own_check);
 }
 
 #endif

@@ -237,12 +237,13 @@ Continúa con TLS sobre un socket TCP abierto, para un protocolo que empieza sin
 | 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `op` | [`handle:async_op`](README.md#handles) | El socket. |
 | `server` | `str` | Para quién debe ser el certificado del servidor: el nombre al que se conectó el plugin, sin el puerto. Se confía en los certificados en PEM que sigan a un salto de línea, en lugar de los del sistema. |
+| `own_check` | `bool` | Si el plugin prescinde de la comprobación de ese certificado por parte de Calcite, porque lo comprueba él mismo o acepta cualquiera. Solo vale para un servidor en esta máquina o en una dirección privada, según adónde esté conectado realmente el socket. En ese caso, `checked` es 0 en el resultado, con la IP en `address`. En cualquier otro lugar se comprueba igualmente. |
 
 Devuelve 0 si la operación se completa correctamente.

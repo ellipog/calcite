@@ -32,6 +32,7 @@ fn main() {
     a_plugins_say()
     own_certificates()
     over_another()
+    takes_anybody()
     what_is_wanted()
     requests()
     println("tls_sockets: all passed")
@@ -248,35 +249,137 @@ fn own_certificates() {
     }
 }
 
+// A new Socket that's connected to a `host:port`.
+fn plain_to(vm: mut Vm, to: str) -> Ref {
+    let (name, port) = to.split_once(":") ?? panic("no port")
+    let s = vm.new_object(SOCKET)
+    let host = vm.new_text(name)
+    sockets.init_to_name(mut vm, s, host, i32.parse(port)!)!
+    return s
+}
+
 fn over_another() {
     var vm = world(true)
     let factory = tls.default_factory(mut vm)
-    // Nothing has been said on it: this one takes its place.
-    let quiet = vm.new_object(SOCKET)
-    let a1 = t(mut vm, "db.example.com")
-    sockets.init_to_name(mut vm, quiet, a1, 5432)!
-    let a2 = t(mut vm, "db.example.com")
-    let s = secure.create_over(mut vm, factory, quiet, a2, 5432, true)!
-    assert(sockets.is_closed(vm, quiet)! and vm.host.sockets[0].closed, "the other is closed")
-    assert(vm.host.sockets[1].address == "db.example.com:5432" and vm.host.sockets[1].roots != none, "and this one connected")
-    let output = secure.get_output(mut vm, s)!
-    say(mut vm, output, "ping")!
-    let a3 = secure.get_input(mut vm, s)!
-    assert(read(mut vm, a3)! == "pong", "it works as any")
-    // Something has: written by the plugin, or come and not read yet. That can't be encrypted, and doesn't go on.
-    for place in ["db.example.com:5432", "mail.example.com:993"] {
-        let (name, port) = place.split_once(":") ?? panic("no port")
-        let busy = vm.new_object(SOCKET)
-        let a4 = vm.new_text(name.copy())
-        sockets.init_to_name(mut vm, busy, a4, i32.parse(port)!)!
-        if name.starts_with("db") {
-            let words = sockets.output_of(mut vm, busy)!
-            say(mut vm, words, "STARTTLS")!
+    // It goes on over the very connection, from the handshake on, whether anything has been said on that or not.
+    for words in ["", "STARTTLS"] {
+        let n = vm.host.sockets.len()
+        let plain = plain_to(mut vm, "db.example.com:5432")
+        sockets.set_patience(mut vm, plain, 1500)!
+        if words != "" {
+            let begins = sockets.output_of(mut vm, plain)!
+            say(mut vm, begins, words)!
         }
-        vm.host.clock += 50
-        if let err(e) = secure.create_over(mut vm, factory, busy, NULL, 0, true) { threw(mut vm, e, "java.lang.IllegalStateException: Calcite can't encrypt a connection to {name}:{port} that's already in use") } else { panic("it was in use") }
-        assert(sockets.is_closed(vm, busy)!, "it doesn't stay open")
+        let a1 = t(mut vm, "db.example.com")
+        let s = secure.create_over(mut vm, factory, plain, a1, 5432, true)!
+        let patience = sockets.read_timeout(mut vm, s)!
+        assert(vm.host.sockets[n].roots == none and sockets.is_connected(vm, s)! and patience == 1500, "it's connected, and the handshake is still to come")
+        let output = secure.get_output(mut vm, s)!
+        assert(vm.host.sockets.len() == n + 1 and vm.host.sockets[n].over == "db.example.com" and vm.host.sockets[n].roots == some(String()) and not vm.host.sockets[n].own_check, "under TLS, by the system's list")
+        say(mut vm, output, "ping")!
+        let a2 = secure.get_input(mut vm, s)!
+        assert(read(mut vm, a2)! == "pong", "it works as any")
+        assert(vm.host.sockets[n].sent == "{words}ping".to_bytes(), "all of it on the one connection")
+        // The other has nothing left of its own.
+        let a3 = sockets.input_of(mut vm, plain)!
+        let a4 = sockets.output_of(mut vm, plain)!
+        assert(read(mut vm, a3)! == "the end", "it reads nothing")
+        if let err(e) = say(mut vm, a4, "in the clear") { threw(mut vm, e, "java.net.SocketException: Broken pipe") } else { panic("it went in the clear") }
+        // Either ends both.
+        if words == "" { sockets.close(mut vm, s)! } else { sockets.close(mut vm, plain)! }
+        assert(sockets.is_closed(vm, plain)! and sockets.is_closed(vm, s)! and vm.host.sockets[n].closed, "both are closed")
     }
+
+    // What has come and wasn't read can't be trusted, and it doesn't go on. Nor does one of the plugin's own class.
+    let greeted = plain_to(mut vm, "mail.example.com:993")
+    vm.host.clock += 50
+    let s = secure.create_over(mut vm, factory, greeted, NULL, 0, true)!
+    if let err(e) = secure.shake(mut vm, s) { threw(mut vm, e, "java.lang.IllegalStateException: No secure connection to mail.example.com: it sent more than was asked before the encryption began") } else { panic("it had said something") }
+    assert(sockets.is_closed(vm, s)! and sockets.is_closed(vm, greeted)!, "it doesn't stay open")
+    if let err(e) = secure.shake(mut vm, s) { threw(mut vm, e, "java.net.SocketException: Socket is closed") } else { panic("it was closed") }
+
+    // Under one that's under TLS already nothing can go.
+    let first = plain_to(mut vm, "db.example.com:5432")
+    let a5 = t(mut vm, "db.example.com")
+    let inner = secure.create_over(mut vm, factory, first, a5, 5432, true)!
+    let a6 = t(mut vm, "db.example.com")
+    if let err(e) = secure.create_over(mut vm, factory, inner, a6, 5432, true) { threw(mut vm, e, "java.lang.IllegalStateException: Calcite can't encrypt the connection to db.example.com:5432, as it isn't one of java.net.Socket's own") } else { panic("TLS within TLS") }
+
+    // A certificate that won't do. Where Java would say so too it's an `SSLException`.
+    vm.host.secured = []
+    let bad = plain_to(mut vm, "db.example.com:5432")
+    let a7 = t(mut vm, "db.example.com")
+    let refused = secure.create_over(mut vm, factory, bad, a7, 5432, true)!
+    if let err(e) = secure.shake(mut vm, refused) { threw(mut vm, e, "javax.net.ssl.SSLHandshakeException: No secure connection to db.example.com:5432") } else { panic("nobody signed it") }
+    assert(sockets.is_closed(vm, bad)!, "it isn't the plain one again")
+}
+
+fn warnings(vm: Vm) -> usize {
+    return vm.host.done.filter(|l| l.contains("nobody checks whose it is")).len()
+}
+
+// A plugin whose manager takes anybody, as a database's driver has it unless it's told to check.
+fn takes_anybody() {
+    var vm = world(true)
+    vm.host.is_signed = false
+    vm.hooks.check_server = takes_all
+    let manager = own_manager(mut vm)
+    let factory = own_factory(mut vm, manager)!
+    // The server's certificate isn't checked in a private network. The log says so once.
+    vm.host.nearby = "192.168.1.5"
+    for _ in 0..2 {
+        let plain = plain_to(mut vm, "db.example.com:5432")
+        let a1 = t(mut vm, "db.example.com")
+        let s = secure.create_over(mut vm, factory, plain, a1, 5432, true)!
+        secure.shake(mut vm, s)!
+        assert(warnings(vm) == 1, "a warning, once: {vm.host.done}")
+    }
+    assert(vm.host.sockets[0].own_check, "it said it does without")
+    // On the same machine there's nothing to warn of.
+    vm.host.nearby = "127.0.0.1"
+    let here = plain_to(mut vm, "db.example.com:5432")
+    let a2 = t(mut vm, "db.example.com")
+    let there = secure.create_over(mut vm, factory, here, a2, 5432, true)!
+    secure.shake(mut vm, there)!
+    assert(warnings(vm) == 1, "none for this machine")
+    // Its manager still has its say.
+    vm.hooks.check_server = takes_none
+    let pinned = plain_to(mut vm, "db.example.com:5432")
+    let a3 = t(mut vm, "db.example.com")
+    let not_it = secure.create_over(mut vm, factory, pinned, a3, 5432, true)!
+    if let err(e) = secure.shake(mut vm, not_it) { threw(mut vm, e, "javax.net.ssl.SSLHandshakeException: java.security.cert.CertificateException: not pinned") } else { panic("it was refused") }
+    vm.hooks.check_server = takes_all
+
+    // Anywhere else the certificate counts, whatever the plugin takes. That's no `SSLException`, or its driver could go on
+    // in the clear, as it thinks the server has no TLS.
+    vm.host.nearby = ""
+    let far = plain_to(mut vm, "db.example.com:5432")
+    let a4 = t(mut vm, "db.example.com")
+    let gone = secure.create_over(mut vm, factory, far, a4, 5432, true)!
+    if let err(e) = secure.shake(mut vm, gone) { threw(mut vm, e, "java.lang.IllegalStateException: No secure connection to db.example.com:5432: its certificate isn't signed by anybody") } else { panic("nobody signed it") }
+    assert(sockets.is_closed(vm, far)!, "and it's closed")
+
+    // One that wants the server's name checked, or whose manager asks Java's own, doesn't do without.
+    vm.host.nearby = "127.0.0.1"
+    vm.host.is_signed = true
+    let named = plain_to(mut vm, "db.example.com:5432")
+    let a5 = t(mut vm, "db.example.com")
+    let checked = secure.create_over(mut vm, factory, named, a5, 5432, true)!
+    let wants = secure.get_parameters(mut vm, checked)!
+    let a6 = t(mut vm, "HTTPS")
+    setup.set_named_by(mut vm, wants, a6)!
+    secure.set_parameters(mut vm, checked, wants)!
+    secure.shake(mut vm, checked)!
+    assert(not vm.host.sockets[vm.host.sockets.len() - 1].own_check, "the name counts")
+    let asking = own_manager(mut vm)
+    let javas = vm.new_object(TRUST_MANAGER_IMPL)
+    vm.put_r(asking, 0, javas)
+    let careful = own_factory(mut vm, asking)!
+    let last = plain_to(mut vm, "db.example.com:5432")
+    let a7 = t(mut vm, "db.example.com")
+    let asks = secure.create_over(mut vm, careful, last, a7, 5432, true)!
+    secure.shake(mut vm, asks)!
+    assert(not vm.host.sockets[vm.host.sockets.len() - 1].own_check, "Java's own is asked in turn")
 }
 
 fn answer(status: i32, body: str, to: str) -> HttpResult {

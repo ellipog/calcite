@@ -237,12 +237,13 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 | 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
 ```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `op` | [`handle:async_op`](README.md#handles) | 套接字。 |
 | `server` | `str` | 服务器证书必须对应的主机：插件所连接的名称，不含端口。换行之后的 PEM 证书会代替系统的证书受到信任。 |
+| `own_check` | `bool` | 插件是否不需要 Calcite 检查该证书，因为它自行检查或接受任何证书。只有当套接字实际连接到本机或私有地址上的服务器时才有效。此时结果中的 `checked` 为 0，并在 `address` 中给出 IP 地址。连接到其他任何地方时，证书照常检查。 |
 
 成功时返回 0。
