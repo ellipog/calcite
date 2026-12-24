@@ -208,7 +208,7 @@ De här är för spelare:
 | --- | --- | --- |
 | `kick` | Kopplar från spelaren. | `reason`. |
 | `say` | Säger något i chatten som om spelaren skrev det, så plugins får veta det. | `text`, upp till 256 tecken. |
-| `respawn` | Får en död spelare att återuppstå. | |
+| `respawn` | Får en död spelare att återuppstå när anropet är klart. För att det ska ske under anropet använder du först `ask`: Det hittar platsen och svarar med `world`, `at`, `yaw`, `pitch`, `kind` och `missing` som `player_respawn` har dem, eller `later` om det måste vänta tills anropet är klart. Sedan placerar `go` spelaren där. Då tillfrågas inte din egen `player_respawn`-hanterare, bara andra plugins. | `ask` eller `go`. Med `go` även `world`, `at`, `yaw` och `pitch`, för att placera spelaren någon annanstans. |
 | `respawn_point` | Sätter var spelaren återuppstår, eller glömmer det. | `pos`, `dimension`, `yaw`, `pitch` och `forced`. |
 | `sleep`, `wake` | Lägger spelaren i en säng eller väcker spelaren. `sleep` svarar med `slept`. | `pos`, och `forced` för att sova vad klockan än är. |
 | `sleep_ignored` | Låter natten gå utan spelaren. | `on`. |

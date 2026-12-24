@@ -208,7 +208,7 @@ These are for players:
 | --- | --- | --- |
 | `kick` | Disconnects them. | `reason`. |
 | `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
-| `respawn` | Has them respawn if they're dead. | |
+| `respawn` | Has them respawn if they're dead, once the call is done. To have it during the call, `ask` first: that finds where and answers `world`, `at`, `yaw`, `pitch`, `kind` and `missing` as `player_respawn` has them, or `later` if it has to wait until the call is done. Then `go` has them there. Your own `player_respawn` handler isn't asked that way, only other plugins'. | `ask` or `go`. With `go` also `world`, `at`, `yaw` and `pitch`, to have them somewhere else. |
 | `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |

@@ -33,6 +33,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Effects, equipment and passengers that a plugin changes in the handler of an event about a hit are there at once for every plugin. | They're there at once for the plugin itself, and for others once the hit is over. | The same. |
 | A plugin that listens for `EntityDamageEvent` hears of a shulker's bullet that's hit. | It doesn't. | The server asking before one is hit, as it does for items and end crystals. |
 | `EntityCombustEvent` comes for boats, armor stands and small fireballs too. | It comes for mobs, players, items and orbs. | The server asking before it sets the others alight. |
+| `spigot().respawn()` brings a player back before it returns, also in `PlayerDeathEvent`. | It does in a command, a task and the like. In the handler of an event it's once the event is over. | A respawn in the middle of a hit. |
+| `sleep` and `wakeup` have `PlayerBedEnterEvent` and `PlayerBedLeaveEvent` told while they run, and one that refuses the first keeps the player up. | The player lies down or gets up all the same, and nobody hears of it. | The server asking the other plugins in the middle of a call, as it does for a respawn. |
+| `getLastPlayed`, `getFirstPlayed`, `getLastLogin` and `getLastSeen` of a player who isn't on the server are 0 where the file has no `bukkit` or `Paper` tag. | They're the time the file was last written. | Nothing: a plugin that removes who's been away for long would remove everybody a server had before it changed to Calcite. |
 
 ## Databases
 

@@ -208,7 +208,7 @@ Estas são para jogadores:
 | --- | --- | --- |
 | `kick` | Desconecta o jogador. | `reason`. |
 | `say` | Diz algo no chat como se ele tivesse digitado, então os plugins ficam sabendo. | `text`, até 256 caracteres. |
-| `respawn` | Faz um jogador morto renascer. | |
+| `respawn` | Faz um jogador morto renascer quando a chamada termina. Para que aconteça durante a chamada, use primeiro `ask`: ele encontra o lugar e responde `world`, `at`, `yaw`, `pitch`, `kind` e `missing` como `player_respawn` os tem, ou `later` se tiver que esperar a chamada terminar. Depois, `go` coloca o jogador lá. Assim, o seu próprio manipulador de `player_respawn` não é consultado, só os de outros plugins. | `ask` ou `go`. Com `go`, também `world`, `at`, `yaw` e `pitch`, para que renasça em outro lugar. |
 | `respawn_point` | Define onde ele renasce, ou esquece isso. | `pos`, `dimension`, `yaw`, `pitch` e `forced`. |
 | `sleep`, `wake` | Põe o jogador na cama ou o acorda. `sleep` responde `slept`. | `pos`, e `forced` para dormir a qualquer hora. |
 | `sleep_ignored` | Deixa a noite passar sem contar com o jogador. | `on`. |
