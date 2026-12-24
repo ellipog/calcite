@@ -1364,6 +1364,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `cause` | [`enum:StateCause`](types.md#statecause) | 否 | 改变它的原因，有多个时为最后一个。 |
 | `before` | `str` | 否 | 之前的值：`true`、`false` 或整数。 |
 | `after` | `str` | 否 | 现在的值。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 独自拥有该规则的世界，由插件创建。若为其他世界共用的服务器规则则省略。1.26 起的宿主会发送。 可选。 |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | 否 | 更改者所在的世界。规则在所有世界中都会改变。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 更改者所在的世界。规则在所有世界中都会改变，但若该世界由插件创建，`pvp` 和 `spawn_mobs` 只在该世界中改变。 |
 | `rule` | `str` | 否 | 规则，例如 `keep_inventory`。 |
 | `was` | `i32` | 否 | 当前值。开关类规则为 1 或 0。 |
 | `value` | `i32` | 是 | 将变为的值。规则不允许的值会变为最接近的允许值。 |

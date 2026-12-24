@@ -1364,6 +1364,7 @@ Una regla de juego tiene un valor nuevo. Se entrega en la siguiente barrera de p
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | Qué la cambió, lo último si fueron varias cosas. |
 | `before` | `str` | no | El valor anterior: `true`, `false` o un número entero. |
 | `after` | `str` | no | El valor actual. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del que es la regla, uno creado por un plugin. Falta si es una regla del servidor, que comparten los demás mundos. Los servidores lo envían desde la versión 1.26. Opcional. |
 
 ## explosion_blocks
 
@@ -2674,7 +2675,7 @@ Un comando, un jugador o un plugin está a punto de cambiar una regla de juego. 
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | no | El mundo de quien la cambia. La regla cambia en todos los mundos. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de quien la cambia. La regla cambia en todos los mundos, pero `pvp` y `spawn_mobs` solo en ese si lo creó un plugin. |
 | `rule` | `str` | no | La regla, como `keep_inventory`. |
 | `was` | `i32` | no | Lo que vale ahora. Una regla de sí o no es 1 o 0. |
 | `value` | `i32` | sí | Lo que va a valer. Un valor que la regla no admite pasa a ser el más cercano que admite. |

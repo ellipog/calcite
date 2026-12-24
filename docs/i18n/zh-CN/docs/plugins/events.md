@@ -764,7 +764,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"dispenser_shear"` | 是 | `entity`, `world`, `pos`, `item`, `items`* |
 | `"beacon_change"` | 是 | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | 否 | `world`、`what`、`cause`、`before`、`after` |
-| `"game_rule_change"` | 否 | `rule`、`cause`、`before`、`after` |
+| `"game_rule_change"` | 否 | `rule`、`cause`、`before`、`after`、`world`? |
 
 `"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
 
@@ -816,7 +816,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告诉插件什么已经改变，而不是事先征求意见。无论原因为何，当世界的时间被改动，时钟开始或停止，或其天气、难度、PvP 或生物生成改变时，就会触发 `"world_state_change"`。`what` 是 `WORLD_STATE_FIELD_` 常量，说明如何解读 `before` 和 `after`。`cause` 是 `STATE_CAUSE_` 常量：命令、睡眠、天气周期、插件、管理员的菜单、管理服务器或游戏测试。影响多个世界的命令会为每个世界产生一个事件。
 
-两者都在下一个插件屏障处于全局实例中运行，并按更改发生的顺序送达。已用完 tick 预算的插件会在之后的游戏刻收到。期间对同一内容的多次更改合并为一个事件，最终恢复原状则没有事件。时间流逝、将规则设为其已有的值，以及世界的加载或卸载都不会触发它们。`/gamerule pvp false` 会为该规则触发 `"game_rule_change"`，并为每个没有自己 PvP 设置的世界触发 `"world_state_change"`。处理函数可以把值改回去，这会在下一个游戏刻作为另一个事件送达。
+两者都在下一个插件屏障处于全局实例中运行，并按更改发生的顺序送达。已用完 tick 预算的插件会在之后的游戏刻收到。期间对同一内容的多次更改合并为一个事件，最终恢复原状则没有事件。时间流逝、将规则设为其已有的值，以及世界的加载或卸载都不会触发它们。`/gamerule pvp false` 会为该规则触发 `"game_rule_change"`，并为每个没有自己 PvP 设置的世界触发 `"world_state_change"`。处理函数可以把值改回去，这会在下一个游戏刻作为另一个事件送达。插件创建的世界有自己的 `pvp` 和 `spawn_mobs`，在该世界中用 `/gamerule` 设置。从 API 1.26 起，此时事件的 `world` 为该世界。若为服务器的规则，则省略该字段。不读取 `world` 的插件会把这种更改当作服务器规则的更改，但其他世界的值并未改变：`world_game_rule` 会给出每个世界的值。
 
 `"piston_move"` 事件在活塞伸出或收回前于活塞所在区域触发。`blocks` 列出活塞将要推动或拉动的方块的原始位置，不包括会被破坏的方块。API 1.5 新增 `destroyed`，即这次移动会破坏的方块，以及 `affected`，即这次移动会改变的每个位置：活塞本身、活塞头、每个被移动方块的起点和终点，以及每个被破坏的方块，每个位置只列一次。粘性活塞收回时，如果前方第二格的方块仍在沿同一方向被推出（不论是被它还是被其他活塞推动），`affected` 还包含该位置，即该方块停下的位置。如果活塞要拉动的东西在事件和移动之间发生变化，使移动会改变 `affected` 未列出的位置，则只有活塞头缩回。移动之后由方块更新改变的方块（例如失去支撑的火把）不会列出。保护插件检查 `affected`，这样领地外的活塞就无法把方块推进领地。取消事件会阻止活塞移动。
 
