@@ -1,0 +1,112 @@
+/// What a station makes of the stacks a plugin put in it, for the reads of the same call (CAL-2839). The
+/// server does the puts once the call is over, and makes the result then, so nothing here changes a menu.
+module plugin.station_results
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import plugin.crafting.{RecipeReader}
+import plugin.live_recipes.{read_live}
+import plugin.menus.{BagKey, MenuOp, MenuView}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import resources.identifier.{Identifier}
+import world.inventory.{Inventory}
+import world.menu.{CRAFTING_MENU, Effect, GRINDSTONE_MENU, SMITHING_MENU, Slots, set_slot}
+import world.recipes.{Recipes}
+
+// A menu that makes something of what's in it: its kind, its result's slot, and for each slot of its
+// kind that takes a stack, the menu's own.
+struct Station {
+    kind: i32
+    result: usize
+    inputs: List<(usize, usize)>
+}
+
+fn station_of(view: MenuView) -> Station? {
+    // One shown over slots of its own makes nothing of them.
+    if view.container != none or view.entity != 0 { return none }
+    return match view.menu {
+        "minecraft:smithing" => some(Station { kind: SMITHING_MENU, result: 3, inputs: [(0, 0), (1, 1), (2, 2)] }),
+        "minecraft:grindstone" => some(Station { kind: GRINDSTONE_MENU, result: 2, inputs: [(0, 0), (1, 1)] }),
+        "minecraft:crafting" => some(Station { kind: CRAFTING_MENU, result: 0, inputs: [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9)] }),
+        // A player's own grid is a corner of a table's.
+        "inventory" => some(Station { kind: CRAFTING_MENU, result: 0, inputs: [(1, 1), (2, 2), (4, 3), (5, 4)] }),
+        _ => none,
+    }
+}
+
+/// The slot of `view` that has what the menu makes, none for one that makes nothing.
+pub fn result_slot(view: MenuView) -> usize? {
+    let station = station_of(view) else return none
+    return some(station.result)
+}
+
+/// The slot of the result of the menu `view` that `player` has open, and what's in it, as `ops` left the menu
+/// with `slots`. None where `ops` changed nothing it's made of since the result was put there.
+/// `recipes` are the server's, and after them those plugins added since, and `gone` of the server's they
+/// took away.
+pub fn station_result(view: MenuView, player: u64, ops: List<MenuOp>, slots: List<Tag?>, recipes: List<Shared<Recipes>>, gone: Set<String>, items: ItemCodecs) -> (usize, Tag?)? {
+    let station = station_of(view) else return none
+    var due = false
+    for op in ops {
+        match op {
+            MenuOp.Put(BagKey.Menu(who), at, _) => if who == player {
+                if at == i32.wrap(station.result) {
+                    due = false
+                } else if station.inputs.any(|i| i32.wrap(i.1) == at) {
+                    due = true
+                }
+            },
+            MenuOp.Open(o) => if o.player == player { due = o.items.any(|i| i != none) },
+            MenuOp.Close(who) => if who == player { due = false },
+            MenuOp.Leave(who) => if who == player { due = false },
+            _ => {},
+        }
+    }
+    if not due { return none }
+    var last = 0usize
+    var held = List<Tag?>()
+    for _ in 0..10 { held.push(none) }
+    for (to, from) in station.inputs {
+        if from < slots.len() { held[to] = slots[from].copy() }
+        last = to
+    }
+    for n in 0..recipes.len() {
+        let table = recipes[n].copy()
+        var made = Slots { inv: Inventory(), kind: station.kind, container: held.copy(), recipes: some(table) }
+        var ignored = List<Effect>()
+        set_slot(mut made, last, held[last].copy(), items, mut ignored)
+        let stack = made.container[station.result].copy()
+        if stack == none { continue }
+        if let used = made.used { if n == 0 and gone.contains(used.id) { continue } }
+        return some((station.result, stack))
+    }
+    return some((station.result, none))
+}
+
+@test
+fn a_plugins_stacks_make_a_result_at_once() {
+    let registries = Shared(Registries { builtin: builtin_registries(), synced: [] })
+    let items = ItemCodecs.new(registries.copy())
+    let stick: Tag? = some(parse_compound(#"{id:"minecraft:stick",count:3}"#)!)
+    let recipe = read_live(RecipeReader.new(), parse_compound(#"{type:"smithing_transform",base:"stick",addition:"stone",result:{id:"minecraft:diamond",count:2}}"#)!, items)!
+    let added = Recipes.of_plugins(registries.value, [(Identifier.parse("mine:smith")!, recipe)])
+    let table = MenuView { number: 1, menu: String("minecraft:smithing"), size: 4, slots: 40 }
+    let puts: List<MenuOp> = [MenuOp.Put(BagKey.Menu(7), 1, stick.copy())]
+    let stone: Tag? = some(parse_compound(#"{id:"minecraft:stone",count:1}"#)!)
+    let slots: List<Tag?> = [none, stick.copy(), stone, none]
+    let both: List<Shared<Recipes>> = [Shared(Recipes()), Shared(added.copy())]
+    var taken = Set<String>()
+    taken.insert(String("mine:smith"))
+    let (at, made) = station_result(table, 7, puts, slots, both, taken, items)!
+    let said = (made ?? Tag.End).to_snbt()
+    assert(at == 3 and said == #"{count:2,id:"minecraft:diamond"}"#, said)
+    // One the server has that a plugin took away makes nothing.
+    assert(station_result(table, 7, puts, slots, [Shared(added.copy())], taken, items)! == (3usize, none))
+    // Another player's menu, nothing put in it, or the result put there after.
+    assert(station_result(table, 8, puts, slots, both, taken, items) == none)
+    assert(station_result(table, 7, [], slots, both, taken, items) == none)
+    assert(station_result(table, 7, [puts[0].copy(), MenuOp.Put(BagKey.Menu(7), 3, stick)], slots, both, taken, items) == none)
+    // One shown over a plugin's own slots makes nothing.
+    assert(station_result(MenuView { menu: String("minecraft:smithing"), container: some((0u32, 1u64, 1i64)) }, 7, puts, slots, both, taken, items) == none)
+}
