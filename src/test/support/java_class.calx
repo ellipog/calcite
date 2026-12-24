@@ -51,8 +51,11 @@
 /// `raw 1 2 3` writes bytes as they are, `again N` the last instruction N more times (not a jump, which
 /// would go elsewhere from there), `stack STACK LOCALS` says how much a method needs (20 and
 /// 20 without it), `attribute NAME BYTE...` adds one to the class, or to the field or method being
-/// written, and `version N` sets the class's Java. There are no stack maps, so a real Java machine
-/// would refuse these.
+/// written, and `version N` sets the class's Java.
+///
+/// `frame TYPE... [stack TYPE...]` after a label says what's in the local variables there and on the
+/// stack, as descriptors, with `-` for a variable that has nothing yet. The converter needs none, but a
+/// real Java machine refuses a method that has a jump or a handler without one at each.
 module test.support.java_class
 
 import std.bytes.{put_u16_be, put_u32_be, put_u64_be}
@@ -95,6 +98,8 @@ struct Code {
     labels: Map<String, usize> = Map()
     jumps: List<Jump> = []
     catches: List<(String, String, String, String)> = []
+    /// What each `frame` says, by where it is.
+    frames: SortedMap<usize, (List<String>, List<String>)> = SortedMap()
     annotations: List<List<u8>> = []
     /// Each parameter's.
     on_parameters: SortedMap<usize, List<List<u8>>> = SortedMap()
@@ -536,6 +541,13 @@ impl Class {
                     m.locals = u16.wrap(number(w[2]))
                 }
             },
+            "frame" => {
+                let at = self.at()
+                let cut = w.position(|x| x == "stack") ?? w.len()
+                if let m = mut self.method {
+                    m.frames.insert(at, (w[1..cut].copy(), if cut < w.len() { w[cut + 1..].copy() } else { [] }))
+                }
+            },
             "catch" => {
                 if let m = mut self.method {
                     m.catches.push((w[1].copy(), w[2].copy(), w[3].copy(), w[4].copy()))
@@ -823,6 +835,35 @@ impl Class {
         return out
     }
 
+    // Every frame written out whole.
+    fn stack_map(mut self, frames: SortedMap<usize, (List<String>, List<String>)>) -> List<u8> {
+        var b: List<u8> = []
+        put_u16_be(mut b, u16.wrap(frames.len()))
+        var next: usize = 0
+        for (at, (locals, stack)) in frames {
+            b.push(255)
+            put_u16_be(mut b, u16.wrap(at - next))
+            next = at + 1
+            for types in [locals.copy(), stack.copy()] {
+                put_u16_be(mut b, u16.wrap(types.len()))
+                for t in types {
+                    match t {
+                        "-" => b.push(0),
+                        "I" | "Z" | "B" | "S" | "C" => b.push(1),
+                        "F" => b.push(2),
+                        "D" => b.push(3),
+                        "J" => b.push(4),
+                        _ => {
+                            b.push(7)
+                            put_u16_be(mut b, self.one(7, if t.starts_with("L") { t[1..t.len() - 1].copy() } else { t.copy() }))
+                        },
+                    }
+                }
+            }
+        }
+        return self.attribute("StackMapTable", b)
+    }
+
     fn end_method(mut self) {
         var m = self.method.take() ?? panic("`end` outside a method, in {self.name}")
         for j in m.jumps {
@@ -850,7 +891,12 @@ impl Class {
                 }
                 put_u16_be(mut c, if kind == "any" { 0 } else { self.one(7, kind) })
             }
-            put_u16_be(mut c, 0)
+            if m.frames.is_empty() {
+                put_u16_be(mut c, 0)
+            } else {
+                put_u16_be(mut c, 1)
+                c.extend(self.stack_map(m.frames))
+            }
             attributes.push(self.attribute("Code", c))
         }
         attributes.extend(self.counted("RuntimeVisibleAnnotations", m.annotations))
