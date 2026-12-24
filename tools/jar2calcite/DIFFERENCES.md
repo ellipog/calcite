@@ -31,6 +31,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `PlayerKickEvent` comes inside `kick()`. | It comes once the plugin's call is over, as a kick can only be done then. | Letting the server call plugins while a call waits (D2905). |
 | `PlayerStatisticIncrementEvent` comes in the middle of what's counted: `MOB_KILLS` before the dead mob's drops are there. | It comes as the player's tick ends, in the same tick. What's cancelled is taken back all the same. `LEAVE_GAME` isn't told. | An event in the middle of everything the server counts, some of it while the player is out of their level. |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
+| `PluginManager.loadPlugin(File)` and `loadPlugins(File)` load the plugins of jars while the server runs. | They load none. The first throws the `InvalidPluginException` Paper has for a jar without a plugin, the other gives an empty array, and the log says for each jar that it has to be converted first. | A converter in the server, or a file of the same plugin that's converted already beside the jar. |
 
 ## Databases
 
