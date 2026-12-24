@@ -318,7 +318,7 @@ import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GAT
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import protocol.play.{ClientboundInitializeBorder, ClockUpdate, ServerboundChunkBatchReceived, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundMovePlayerStatusOnly, ServerboundPlayerInput}
 import world.clocks.{Clocks, saved_id as clocks_id}
-import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
+import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, TickBits, WORLD_SURFACE}
 import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
@@ -14320,35 +14320,7 @@ impl Network {
         // Confirm the saver's freeze batch and live files are durable before flushing region IO,
         // so a failed freeze saver batch cannot push uncommitted chunks ahead of the journal
         // (CAL-1761), respecting the hot-restart settle deadline (CAL-1974).
-        var saver_ans: bool? = some(true)
-        if let s = self.saving {
-            var flusher = s.flusher()
-            var barrier = flusher.ask()
-            saver_ans = match deadline {
-                none => barrier.wait(),
-                some(limit) => {
-                    let left = limit.left_ns()
-                    if left == 0 { barrier.next() } else { unsafe { barrier.wait_for(left) } }
-                },
-            }
-        }
-        match saver_ans {
-            some(true) => {},
-            some(false) => {
-                self.restart_io_failed = true
-                for d in self.all_levels() {
-                    self.levels[d].clear_preflushed()
-                }
-                return RestartSettle.Failed([(String("saver"), String("world"))])
-            },
-            none => {
-                self.restart_io_failed = true
-                for d in self.all_levels() {
-                    self.levels[d].clear_preflushed()
-                }
-                return RestartSettle.Late([(String("saver"), String("world"))])
-            },
-        }
+        if let unsaved = self.saver_unsettled(deadline) { return unsaved }
         // Every level's IO threads asked at once, then waited on, as each writes by itself, each
         // named by its folder and its dimension (CAL-1761, CAL-1974).
         var asked = List<(String, String, Receiver<bool>)>()
@@ -14402,7 +14374,25 @@ impl Network {
             }
             return RestartSettle.Late(late)
         }
+        // What the chunk IO threads of a storage provider's worlds had went by the saver, since it was
+        // asked (CAL-2890).
+        if not self.shared_provider_dimensions.is_empty() {
+            if let unsaved = self.saver_unsettled(deadline) { return unsaved }
+        }
         return RestartSettle.Settled
+    }
+
+    // What `restart_settle` gives where the saver says that something it was handed isn't durable, or
+    // doesn't say by `deadline` that everything is.
+    fn saver_unsettled(mut self, deadline: RestartDeadline?) -> RestartSettle? {
+        let durable = self.saver_durable_within(deadline)
+        if durable == some(true) { return none }
+        self.restart_io_failed = true
+        for d in self.all_levels() {
+            self.levels[d].clear_preflushed()
+        }
+        let who: List<(String, String)> = [(String("saver"), String("world"))]
+        return some(if durable == none { RestartSettle.Late(who) } else { RestartSettle.Failed(who) })
     }
 
     /// Once what the freeze saved is on the disk, before the new process starts: each level's IO
@@ -18175,14 +18165,24 @@ impl Network {
     }
 
     fn saver_durable(self) -> bool {
-        let saving = self.saving else return true
+        return self.saver_durable_within(none) ?? false
+    }
+
+    // Whether everything the saver was handed before this is durable: none where it hasn't said so by
+    // `deadline`.
+    fn saver_durable_within(self, deadline: RestartDeadline?) -> bool? {
+        let saving = self.saving else return some(true)
         var flusher = saving.flusher()
         var reply = flusher.ask()
-        return reply.wait() ?? false
+        let limit = deadline else return reply.wait()
+        let left = limit.left_ns()
+        return if left == 0 { reply.next() } else { unsafe { reply.wait_for(left) } }
     }
 
     fn sync_level(mut self, d: usize) -> bool {
         var durable = self.levels[d].sync_saves_checked()
+        // What its chunk IO thread had for a storage provider went by the saver (CAL-2890).
+        if self.shared_provider_dimensions.contains(d) and not self.saver_durable() { durable = false }
         var es = self.take_entities(d)
         let began = self.tick_waits.start()
         if let jobs = mut es.jobs {
@@ -44699,6 +44699,7 @@ impl Network {
         if let saving = mut self.saving {
             saving.provider(key.copy(), provider)
             saving.read_by(key.copy(), readers)
+            if let answers = self.levels[d].saver_answers() { self.levels[d].hand_to_saver(saving.chunks_of(key.copy(), answers)) }
             if let c = context {
                 let folder = "dimensions/{key.replace(":", "/")}/region"
                 saving.context(folder, c.copy())
@@ -44724,6 +44725,14 @@ impl Network {
     /// opened (CAL-2902).
     pub fn plugin_worlds_journal_for_test(self) -> LiveJournal? {
         return self.dynamic_journal.copy()
+    }
+
+    /// For a test: the dimension `d` unloaded, as a plugin has a world it made unloaded, and whether it
+    /// was.
+    pub fn unload_world_for_test(mut self, d: usize) -> bool {
+        if self.flush_dynamic_world(d) != STATUS_OK { return false }
+        self.close_dynamic_world(d)
+        return true
     }
 
     fn open_dynamic_anvil_journal(mut self, d: usize) {
@@ -124189,10 +124198,6 @@ impl Network {
         self.link.drained(d)
         let who = DRAINED_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
-        if self.shared_provider_dimensions.contains(d) {
-            self.levels[d].close_decorated()
-            self.journal_closing(d)
-        }
         self.levels[d].drained()
         self.light_waits_taken(d, who, "as its generator drained")
     }
@@ -153505,6 +153510,23 @@ impl Network {
 
     pub fn block_state_for_test(self, d: usize, x: i32, y: i32, z: i32) -> u32 {
         return self.levels[d].state_here(x, y, z) ?? 0u32
+    }
+
+    /// For tests: whether chunks that tick have their `TickBits`, in every level (CAL-3062).
+    pub fn use_tick_bits_for_test(mut self, on: bool) {
+        for d in 0..self.levels.len() {
+            self.levels[d].use_tick_bits_for_test(on)
+        }
+    }
+
+    /// For tests: the `TickBits` of the chunk at `x`, `z` as they're held (CAL-3062).
+    pub fn tick_bits_for_test(self, d: usize, x: i32, z: i32) -> TickBits? {
+        return self.levels[d].tick_bits_of(ChunkPos { x: x, z: z })
+    }
+
+    /// For tests: how many chunks of the level have their `TickBits`, and the bytes they take.
+    pub fn tick_bits_held_for_test(self, d: usize) -> (usize, usize) {
+        return self.levels[d].tick_bits_held()
     }
 
     fn nav_sent_seen(self, d: usize) -> u64 {
