@@ -641,3 +641,41 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 | `payload` | `bytes` | The payload, up to 1 MiB. |
 
 Returns 0 on success.
+
+## connection_go_on
+
+Lets go of a connection this plugin holds since `connection_configured`, as the next tick starts. The client goes on once no other plugin holds it. Does nothing to a connection this plugin doesn't hold.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.21 | region, global, net, server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+
+Returns 0 on success.
+
+## connection_act
+
+Does something to a connection in configuration or play, as the next tick starts, in the order of the calls. `show_dialog` takes `dialog`, the ID of one the server has or a whole one, and closes the open one without it. `store_cookie` takes `key` and `value`, a byte array of up to 5120. `ask_cookie` takes `key`, and the answer comes as `cookie_answer`. `show_links` takes `links`, each with a `type` from 0 to 9 or a `name`, and a `url`. `report_details` takes `details`, up to 32 texts by their titles, for the client's crash reports. `transfer` takes `host` and `port`, and fires no `player_transfer`. `disconnect` takes `reason`, a text component, and fires no `player_kick`. `payload` takes `channel`, which the plugin has opened with `channel_open`, and `payload`, a byte array, and is dropped if the client hasn't announced the channel. `reset_chat` makes a client in configuration forget its signed chat. `transfer` and `disconnect` also need `player_admin`, and `payload` needs `modded_clients`. An act that can't be done after all, such as with a dialog the server doesn't have, is logged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.21 | region, global, net, server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+| `act` | `str` | What to do. Another word is `bad_argument`. |
+| `with` | `bytes` | What the act takes, an NBT compound. |
+
+Returns 0 on success.

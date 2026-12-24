@@ -641,3 +641,41 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 | `payload` | `bytes` | Innehållet, upp till 1 MiB. |
 
 Returnerar 0 vid framgång.
+
+## connection_go_on
+
+Släpper en anslutning som den här pluginen håller kvar sedan `connection_configured`, när nästa tick startar. Klienten går vidare när ingen annan plugin håller kvar den. Gör inget med en anslutning som den här pluginen inte håller kvar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.21 | region, global, net, server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+
+Returnerar 0 vid framgång.
+
+## connection_act
+
+Gör något med en anslutning under konfigurationen eller i spel när nästa tick startar, i samma ordning som anropen. `show_dialog` tar `dialog`, ID:t för en som servern har eller en hel dialog, och stänger den öppna utan den. `store_cookie` tar `key` och `value`, en rad på upp till 5120 byte. `ask_cookie` tar `key`, och svaret kommer som `cookie_answer`. `show_links` tar `links`, var och en med en `type` från 0 till 9 eller ett `name`, och en `url`. `report_details` tar `details`, upp till 32 texter efter titel, till klientens kraschrapporter. `transfer` tar `host` och `port`, och utlöser inte `player_transfer`. `disconnect` tar `reason`, en textkomponent, och utlöser inte `player_kick`. `payload` tar `channel`, som pluginen har öppnat med `channel_open`, och `payload`, en rad byte, och kastas om klienten inte har anmält kanalen. `reset_chat` får en klient under konfigurationen att glömma sin signerade chatt. `transfer` och `disconnect` behöver också `player_admin`, och `payload` behöver `modded_clients`. Går det ändå inte, till exempel med en dialog som servern inte har, står det i loggen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.21 | region, global, net, server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+| `act` | `str` | Vad som ska göras. Ett annat ord är `bad_argument`. |
+| `with` | `bytes` | Det som handlingen tar, en NBT-compound. |
+
+Returnerar 0 vid framgång.

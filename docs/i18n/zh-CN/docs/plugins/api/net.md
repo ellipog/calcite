@@ -641,3 +641,41 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 | `payload` | `bytes` | 数据，最大 1 MiB。 |
 
 成功时返回 0。
+
+## connection_go_on
+
+在下一刻开始时，放行此插件自 `connection_configured` 起保持的连接。没有其他插件保持它时，客户端继续。对此插件未保持的连接不做任何事。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.21 | region, global, net, server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+
+成功时返回 0。
+
+## connection_act
+
+在下一刻开始时，按调用顺序对处于配置阶段或游戏阶段的连接执行某个操作。`show_dialog` 接受 `dialog`，即服务器已有对话框的 ID 或完整的对话框；不给出时关闭已打开的对话框。`store_cookie` 接受 `key` 和 `value`，后者是最多 5120 字节的字节数组。`ask_cookie` 接受 `key`，应答以 `cookie_answer` 传来。`show_links` 接受 `links`，每个包含 0 到 9 的 `type` 或 `name`，以及 `url`。`report_details` 接受 `details`，即按标题给出的最多 32 段文本，用于客户端的崩溃报告。`transfer` 接受 `host` 和 `port`，不触发 `player_transfer`。`disconnect` 接受文本组件 `reason`，不触发 `player_kick`。`payload` 接受插件用 `channel_open` 打开的 `channel` 和字节数组 `payload`，客户端未声明该通道时丢弃。`reset_chat` 让处于配置阶段的客户端忘记其签名聊天。`transfer` 和 `disconnect` 还需要 `player_admin`，`payload` 需要 `modded_clients`。最终无法完成的操作，例如使用服务器没有的对话框，会记入日志。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.21 | region, global, net, server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+| `act` | `str` | 要做什么。其他词返回 `bad_argument`。 |
+| `with` | `bytes` | 该操作接受的内容，一个 NBT compound。 |
+
+成功时返回 0。

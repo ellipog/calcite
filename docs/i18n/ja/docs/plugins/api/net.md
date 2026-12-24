@@ -641,3 +641,41 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 | `payload` | `bytes` | ペイロード。最大 1 MiB。 |
 
 成功時は 0 を返します。
+
+## connection_go_on
+
+このプラグインが `connection_configured` から待たせている接続を、次のティックの始まりに解放します。ほかに待たせているプラグインがなければ、クライアントは先へ進みます。このプラグインが待たせていない接続には何もしません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.21 | region, global, net, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+
+成功時は 0 を返します。
+
+## connection_act
+
+設定中またはプレイ中の接続に対して、次のティックの始まりに、呼び出した順で何かをします。`show_dialog` は `dialog`（サーバーにあるものの ID か、ダイアログ全体）を取り、なければ開いているものを閉じます。`store_cookie` は `key` と、最大 5120 のバイト配列の `value` を取ります。`ask_cookie` は `key` を取り、応答は `cookie_answer` で届きます。`show_links` は `links` を取り、それぞれに 0 から 9 の `type` か `name` と、`url` があります。`report_details` は `details`、つまりクライアントのクラッシュレポートに載せる、見出しごとの最大 32 個のテキストを取ります。`transfer` は `host` と `port` を取り、`player_transfer` は発火しません。`disconnect` はテキストコンポーネントの `reason` を取り、`player_kick` は発火しません。`payload` は、プラグインが `channel_open` で開いた `channel` とバイト配列の `payload` を取り、クライアントがそのチャンネルを知らせていなければ破棄されます。`reset_chat` は、設定中のクライアントに署名付きチャットを忘れさせます。`transfer` と `disconnect` には `player_admin` も、`payload` には `modded_clients` も必要です。サーバーにないダイアログなど、結局できなかったことはログに記録されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.21 | region, global, net, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+| `act` | `str` | すること。ほかの語は `bad_argument` です。 |
+| `with` | `bytes` | その操作が取るもの。NBT compound。 |
+
+成功時は 0 を返します。

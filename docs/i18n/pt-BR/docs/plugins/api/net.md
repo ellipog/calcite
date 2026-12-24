@@ -641,3 +641,41 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 | `payload` | `bytes` | Os dados, até 1 MiB. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_go_on
+
+Solta uma conexão que este plugin segura desde `connection_configured`, quando o próximo tick começa. O cliente segue quando nenhum outro plugin o segura. Não faz nada com uma conexão que este plugin não segura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 442 | 1.21 | region, global, net, server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## connection_act
+
+Faz algo com uma conexão em configuração ou no jogo quando o próximo tick começa, na ordem das chamadas. `show_dialog` recebe `dialog`, o ID de um que o servidor tem ou um inteiro, e sem ele fecha o que estiver aberto. `store_cookie` recebe `key` e `value`, uma matriz de até 5120 bytes. `ask_cookie` recebe `key`, e a resposta chega como `cookie_answer`. `show_links` recebe `links`, cada um com um `type` de 0 a 9 ou um `name`, e uma `url`. `report_details` recebe `details`, até 32 textos pelos títulos, para os relatórios de falha do cliente. `transfer` recebe `host` e `port`, e não dispara `player_transfer`. `disconnect` recebe `reason`, um componente de texto, e não dispara `player_kick`. `payload` recebe `channel`, que o plugin abriu com `channel_open`, e `payload`, uma matriz de bytes, e é descartado se o cliente não anunciou o canal. `reset_chat` faz um cliente em configuração esquecer o chat assinado. `transfer` e `disconnect` precisam também de `player_admin`, e `payload` precisa de `modded_clients`. O que no fim não puder ser feito, como um diálogo que o servidor não tem, fica no log.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 443 | 1.21 | region, global, net, server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+| `act` | `str` | O que fazer. Outra palavra é `bad_argument`. |
+| `with` | `bytes` | O que a ação recebe, um compound NBT. |
+
+Retorna 0 se a operação for bem-sucedida.

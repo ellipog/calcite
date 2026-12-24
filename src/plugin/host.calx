@@ -24,7 +24,7 @@ import nbt.tag.{merge_compound, Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
-import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, CAP_PLAYER_ADMIN, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
@@ -1580,6 +1580,19 @@ pub enum Post {
     Channel(u32, String, bool)
     // `player_send_payload`: the plugin, the player, the channel and the payload.
     Message(u32, u64, String, List<u8>)
+    // `connection_go_on` and `connection_act`: the plugin, the connection, the act and what it takes.
+    GoOn(u32, u64)
+    Act(u32, u64, String, Shared<Tag>)
+}
+
+// Whether `act` is one of `connection_act`'s, and the capability it needs beyond the function's own, if any.
+fn connection_act_needs(act: String) -> (bool, u32?) {
+    return match act {
+        "show_dialog" | "store_cookie" | "ask_cookie" | "show_links" | "report_details" | "reset_chat" => (true, none),
+        "transfer" | "disconnect" => (true, some(CAP_PLAYER_ADMIN)),
+        "payload" => (true, some(CAP_MODDED_CLIENTS)),
+        _ => (false, none),
+    }
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -3510,6 +3523,9 @@ fn weigh(r: Routed) -> usize {
             Post.LoginComplete(_, _, profile) => profile.len(),
             Post.Channel(_, channel, _) => channel.len(),
             Post.Message(_, _, channel, payload) => channel.len() + payload.len(),
+            Post.GoOn(_, _) => 0,
+            // What it took is in what the call reserved.
+            Post.Act(_, _, act, _) => act.len(),
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -10752,6 +10768,31 @@ impl HostV1 for CoreHost {
         } else {
             e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
         }
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_go_on(mut self, ctx: CtxToken, connection: AbiHandle) -> i32 {
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.GoOn(s.value.bindings!.plugin, live))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_act(mut self, ctx: CtxToken, connection: AbiHandle, act: String, with: List<u8>) -> i32 {
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let (is_act, needs) = connection_act_needs(act)
+        if not is_act { return STATUS_BAD_ARGUMENT }
+        if let cap = needs { if (self.granted >> u64(cap)) & 1 == 0 { return STATUS_DENIED } }
+        let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(act.len() + with.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.Act(s.value.bindings!.plugin, live, act.copy(), Shared(Tag.Compound(given))))
         return leave(s, e, STATUS_OK)
     }
 

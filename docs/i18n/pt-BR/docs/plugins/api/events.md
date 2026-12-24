@@ -32,6 +32,7 @@ Um cliente consultou o estado do servidor na lista. Alterar os campos muda a res
 | `sample` | `list:str` | sim | Os nomes que um cliente mostra ao passar o ponteiro sobre o número de jogadores. São enviados os primeiros 100, de até 256 bytes cada. |
 | `hide_players` | `bool` | sim | Se os números e os nomes são omitidos, de modo que os clientes mostram `???`. |
 | `icon` | `str` | sim | Um ícone mostrado no lugar do ícone do servidor: um PNG de 64 por 64 em base64. É omitido até que um manipulador dê um. Um vazio não mostra nenhum, e um que não seja base64 ou passe de 64 KiB não muda nada. Opcional. |
+| `contact` | `str` | sim | Como falar com quem cuida do servidor, `status-contact-details` em `server.properties`. Vazio se não houver, e um com mais de 1 KiB não muda nada. Adicionado no Calcite 1.21. |
 
 ## pre_auth
 
@@ -690,6 +691,8 @@ A fase de processamento do mundo de um tick terminou, em cada região e na fase 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `tick` | `i64` | não | O tempo de jogo. |
+| `took` | `i64` | não | Quanto o tick durou até agora, em nanossegundos. Adicionado no Calcite 1.21. |
+| `left` | `i64` | não | Quanto falta para o próximo tick, em nanossegundos. Menor que 0 se ele já está atrasado. Adicionado no Calcite 1.21. |
 
 ## datapack_reload
 
@@ -829,6 +832,9 @@ Um jogador pediu sugestões de um comando. O host envia as primeiras 1000 que re
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `command` | `str` | não | O que o jogador digitou, sem a barra inicial. |
 | `suggestions` | `list:str` | sim | As sugestões. Cada uma substitui o mesmo trecho do comando. |
+| `from` | `i32` | sim | Onde essa parte começa em `command`, em unidades UTF-16. Ela fica sempre dentro do comando. Adicionado no Calcite 1.21. |
+| `length` | `i32` | sim | O comprimento dessa parte, em unidades UTF-16. Adicionado no Calcite 1.21. |
+| `tooltips` | `nbt` | sim | O que o cliente mostra sobre a sugestão sob o ponteiro: uma lista de compounds, cada um com a sugestão em `text` e um componente de texto em `tooltip`. As que não têm dica não aparecem. Adicionado no Calcite 1.21. |
 
 ## virtual_interact
 
@@ -3405,3 +3411,110 @@ Um cliente em jogo clicou em um texto ou em um botão de um diálogo cujo clique
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `id` | `str` | não | O ID do clique. |
 | `payload` | `nbt` | não | O que o clique leva, uma tag de qualquer tipo. Os campos de um diálogo chegam como um composto. Opcional. |
+
+## whitelist_toggled
+
+A lista de permissões foi ativada ou desativada, com `/whitelist`, pelo servidor de gerenciamento ou por um plugin.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 311 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `on` | `bool` | não | Se agora está ativada. |
+
+## whitelist_change
+
+Um jogador está prestes a entrar na lista de permissões ou sair dela, com `/whitelist`, pelo servidor de gerenciamento ou por um plugin. Cancelar deixa a lista como está. Não dispara quando o arquivo é lido de novo nem quando a lista inteira é esvaziada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 312 | 1.21 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `name` | `str` | não | O nome dele, vazio se não for conhecido. |
+| `uuid` | `str` | não | O UUID dele, em minúsculas e com hífens. |
+| `add` | `bool` | não | True se ele entra nela, false se sai. |
+
+## query
+
+Um programa pediu o estado do servidor pela consulta GameSpy4, que se ativa com `enable-query`. Mudar os campos muda a resposta. Um tick dispara no máximo 16, e um pedido além disso recebe a resposta do próprio servidor. O estado completo é guardado por 5 segundos, como o Minecraft faz, e enviado de novo sem perguntar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 313 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `address` | `str` | não | O endereço de onde veio. |
+| `full` | `bool` | não | Se pediu o estado completo. O básico não inclui `game_version`, `server_version`, `players` nem `plugins`. |
+| `motd` | `str` | sim | A mensagem do dia. |
+| `game_version` | `str` | sim | A versão do Minecraft. |
+| `map` | `str` | sim | O nome do mundo. |
+| `online` | `i32` | sim | O número de jogadores. |
+| `max_players` | `i32` | sim | Quantos jogadores cabem. |
+| `port` | `i32` | sim | A porta do servidor. |
+| `host` | `str` | sim | O endereço do servidor. |
+| `server_version` | `str` | sim | O programa do servidor e a versão dele. Vazio se `query-plugins` está desativado ou não há plugins. |
+| `players` | `list:str` | sim | Os nomes dos jogadores. |
+| `plugins` | `list:str` | sim | Os plugins, cada um com o nome, um espaço e a versão. |
+
+## connection_configured
+
+Um cliente terminou a configuração, menos o lugar do jogador no mundo, que é preparado em seguida. Um plugin que ativa `hold` segura o cliente aqui até chamar `connection_go_on`. Se vários plugins o seguram, ele segue quando todos soltarem. Um plugin que é desativado ou recarregado solta todas as conexões que segurava. O servidor continua enviando keep-alives e desconecta um cliente que não responde. Um cliente segurado não está online nem conta para `max-players`, que é verificado no login e de novo quando o jogador entra. Se um cliente fica seguro por 5 minutos, o log avisa uma vez.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 314 | 1.21 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
+| `hold` | `bool` | sim | Se este plugin segura a conexão. Cada plugin recebe false no começo. |
+
+## configuration_click
+
+Um cliente em configuração clicou em um botão de um diálogo cujo clique é do tipo `custom`. No jogo é `custom_click`. O próprio cliente envia o ID e os dados, então nenhum deles prova o que foi mostrado ao jogador.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 315 | 1.21 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
+| `id` | `str` | não | O ID do clique. |
+| `payload` | `nbt` | não | O que o clique leva, uma tag de qualquer tipo. Os campos de um diálogo chegam como um composto. Opcional. |
+
+## cookie_answer
+
+Um cliente respondeu sobre um cookie que este plugin pediu com `connection_act`. Nenhum outro plugin fica sabendo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 316 | 1.21 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração ou no jogo. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador da conexão. Em configuração ele ainda não está online. |
+| `key` | `str` | não | A chave do cookie. |
+| `value` | `nbt` | não | O que o cookie contém, uma matriz de bytes. Falta se o cliente não o tem. Opcional. |
+
+## code_of_conduct
+
+Um cliente em configuração está prestes a receber o código de conduta, que o jogador precisa aceitar para entrar. Também dispara se o servidor não tem nenhum, para que um handler possa dar um.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 317 | 1.21 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
+| `text` | `str` | sim | O texto, no idioma do cliente se o servidor o tiver. Falta se o servidor não tem nenhum. Um vazio não pede nada, e um com mais de 32767 caracteres não muda nada. Opcional. |
