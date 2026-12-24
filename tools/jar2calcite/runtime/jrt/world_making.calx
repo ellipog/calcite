@@ -1,8 +1,8 @@
 module jrt.world_making
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ENVIRONMENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, TRI_STATE, UNSUPPORTED_OPERATION_EXCEPTION, WORLD_CREATOR, WORLD_INIT_EVENT, WORLD_LOAD_EVENT, WORLD_TYPE, WORLD_UNLOAD_EVENT}
-import jrt.enums_bukkit.{constant_name, known, minecraft_key, whole_key}
+import jrt.classes.{ENVIRONMENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JSON_PARSE_EXCEPTION, TRI_STATE, UNSUPPORTED_OPERATION_EXCEPTION, WORLD_CREATOR, WORLD_INIT_EVENT, WORLD_LOAD_EVENT, WORLD_TYPE, WORLD_UNLOAD_EVENT}
+import jrt.enums_bukkit.{constant_name, known, new_key, whole_key}
 import jrt.events.{new_event}
 import jrt.game.{need}
 import jrt.happenings.{Happening}
@@ -12,7 +12,7 @@ import jrt.player_events.{tell}
 import jrt.plugins.{plugin_named}
 import jrt.vm.{Vm, int}
 import jrt.world_state.{generates_structures, put_spawn, seed as seed_of, world_type}
-import jrt.worlds.{get_environment, id_of, name_world, world_named, world_ref}
+import jrt.worlds.{bukkit_name, get_environment, id_of, name_world, world_named, world_ref}
 import std.json.{Json, parse}
 import std.nbt.{Tag}
 
@@ -55,14 +55,26 @@ fn new_creator(vm: mut Vm, this: Ref, name: own String, key: Ref) {
     vm.put_i(this, STRUCTURES, 1)
 }
 
+// The path of the key a world of this name gets.
+fn path_of(vm: mut Vm, name: String) -> String ! Thrown {
+    let path = name.to_lower_root().replace(" ", "_")
+    for (i, r) in path.runes().enumerate() {
+        let fine = (r >= 'a' and r <= 'z') or (r >= '0' and r <= '9') or r == '.' or r == '_' or r == '-' or r == '/'
+        if fine { continue }
+        let bytes = "{r}".to_bytes().map(|b| "{i8.wrap(b)}")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Non [a-z0-9_-./] character in key '{path}' at index {i} ('{r}', bytes: [{bytes.join(", ")}])")
+    }
+    return path
+}
+
 //@ org/bukkit/WorldCreator.<init>(Ljava/lang/String;)V
 pub fn creator_named(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
     if name == NULL {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "World name and key cannot both be null")
     }
     let text = try vm.text(name)
-    let path = vm.new_text(text.to_lower_root().replace(" ", "_"))
-    let key = try minecraft_key(mut vm, path)
+    let path = try path_of(mut vm, text)
+    let key = new_key(mut vm, "minecraft", path)
     new_creator(mut vm, this, text, key)
 }
 
@@ -72,7 +84,7 @@ pub fn creator_keyed(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "World name and key cannot both be null")
     }
     let id = try whole_key(vm, key)
-    let name = if let (_, path) = id.split_once(":") { path.copy() } else { id }
+    let name = bukkit_name(vm, id)
     new_creator(mut vm, this, name, key)
 }
 
@@ -101,7 +113,15 @@ pub fn of_key(vm: mut Vm, key: Ref) -> Ref ! Thrown {
 //@ org/bukkit/WorldCreator.ofNameAndKey(Ljava/lang/String;Lorg/bukkit/NamespacedKey;)Lorg/bukkit/WorldCreator;
 pub fn of_both(vm: mut Vm, name: Ref, key: Ref) -> Ref ! Thrown {
     let o = vm.new_object(WORLD_CREATOR)
-    try creator_with(mut vm, o, name, key)
+    if name == NULL or key == NULL {
+        try creator_with(mut vm, o, name, key)
+        return o
+    }
+    try creator_named(mut vm, o, name)
+    let own_key = vm.peek_r(o, KEY)
+    if (try whole_key(vm, own_key)) != (try whole_key(vm, key)) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot create world with mismatched name and key identities.")
+    }
     return o
 }
 
@@ -318,10 +338,13 @@ fn layer(block: str, height: i32) -> Tag {
     return Tag.Compound(one)
 }
 
-// A flat world's settings: those given, or vanilla's own where they aren't any.
-fn flat_settings(given: String) -> Tag {
-    if let ok(read) = parse(given) {
-        if read.get("layers") != none { return tag_of(read) }
+// A flat world's settings: those given, or vanilla's own where they have no layers.
+fn flat_settings(vm: mut Vm, given: String) -> Tag ! Thrown {
+    if not given.is_empty() {
+        match parse(given) {
+            ok(read) => { if read.get("layers") != none { return tag_of(read) } },
+            err(e) => fail vm.raise(JSON_PARSE_EXCEPTION, "com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line {e.line} column {e.column} path $"),
+        }
     }
     var out: LinkedMap<String, Tag> = LinkedMap()
     out.insert("layers", Tag.List([layer("minecraft:bedrock", 1), layer("minecraft:dirt", 2), layer("minecraft:grass_block", 1)]))
@@ -358,7 +381,7 @@ fn settings_for(vm: mut Vm, creator: Ref) -> Tag ! Thrown {
     if generator == "minecraft:flat" {
         let given = vm.peek_r(creator, SETTINGS)
         let text = if given == NULL { String() } else { try vm.text(given) }
-        out.insert("flat", flat_settings(text))
+        out.insert("flat", try flat_settings(mut vm, text))
     }
     return Tag.Compound(out)
 }
@@ -370,9 +393,11 @@ pub fn create_world(vm: mut Vm, _this: Ref, creator: Ref) -> Ref ! Thrown {
     try need(mut vm, creator, "Creator cannot be null")
     let id = try whole_key(vm, vm.peek_r(creator, KEY))
     let name = try vm.text(vm.peek_r(creator, NAME))
-    if vm.host.loaded_worlds().any(|w| w.id == id) { return world_ref(mut vm, id) }
     let there = world_named(mut vm, name)
     if there != NULL { return there }
+    if vm.host.loaded_worlds().any(|w| w.id == id) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot create a world with key {id} and name {name} one (or both) already match a world that exists")
+    }
     if vm.peek_r(creator, GENERATOR) != NULL or vm.peek_r(creator, BIOMES) != NULL {
         fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't make a world with a plugin's own generator yet, which {name} needs")
     }
