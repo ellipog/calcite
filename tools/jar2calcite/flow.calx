@@ -49,6 +49,30 @@ pub enum Value {
     Over(i32)
 }
 
+/// Which of the limits on what's followed were reached, after which some of it isn't told apart any more.
+pub struct Full {
+    pub texts: bool = false
+    pub held: bool = false
+    pub patterns: bool = false
+    pub joins: bool = false
+}
+
+impl Full {
+    /// What each of them says in the report.
+    pub fn said(self) -> List<String> {
+        var out: List<String> = []
+        for (is_full, name, most, what) in [
+            (self.texts, "MOST_TEXTS", MOST_TEXTS, "texts in one place"), (self.held, "MOST_HELD", MOST_HELD, "values in all places together"),
+            (self.patterns, "MOST_PATTERNS", MOST_PATTERNS, "names of classes that are only partly known"), (self.joins, "MOST_JOINS", MOST_JOINS, "texts put together from others"),
+        ] {
+            if is_full {
+                out.push("it has more {what} than the {most} the converter follows ({name}), so what it finds by name as it runs may be missing classes, methods or fields")
+            }
+        }
+        return out
+    }
+}
+
 pub enum Taken: u8 { Same = 0, Objects = 1, Above = 2, AboveObjects = 3 }
 
 /// The most texts a place has before it's any text, which only a jar that's made for it gets to: which
@@ -148,7 +172,7 @@ struct Walked {
     /// the texts among those.
     is_read: bool = false
     nodes: List<(i32, i32)> = []
-    texts: Set<i32> = Set()
+    texts: Ids = Ids {}
 }
 
 /// A name that can be that of any class something found in a jar, and where that class goes.
@@ -217,11 +241,63 @@ struct Edge {
     next: i32
 }
 
+/// The kinds of values that edges and nodes tell apart: a text, a class or a count, one that stands for what's shared,
+/// and the classes of objects.
+const TEXT: u8 = 1
+const CLASS: u8 = 2
+const SHARED: u8 = 4
+const OBJECT: u8 = 8
+const ANY_KIND: u8 = 15
+
+impl Lets {
+    // The kinds that get by.
+    fn kinds(self) -> u8 {
+        return match self {
+            All => ANY_KIND,
+            Classes => CLASS | SHARED,
+            Texts => TEXT,
+            NoTexts => ANY_KIND & ~TEXT,
+        }
+    }
+}
+
+/// A set of numbers: a bit for each, in pieces of `PIECE` of them that are only there if one of them is.
+struct Ids {
+    /// Where each piece starts in `bits`, or -1.
+    starts: List<i32> = []
+    bits: List<u64> = []
+}
+
+const PIECE: usize = 512
+
+impl Ids {
+    // Puts a number in, and says whether it's new.
+    fn put(mut self, id: i32) -> bool {
+        let n = usize.wrap(id)
+        while self.starts.len() <= n / PIECE {
+            self.starts.push(-1)
+        }
+        if self.starts[n / PIECE] < 0 {
+            self.starts[n / PIECE] = i32.wrap(self.bits.len())
+            for _ in 0..PIECE / 64 {
+                self.bits.push(0)
+            }
+        }
+        let at = usize.wrap(self.starts[n / PIECE]) + n % PIECE / 64
+        let bit = 1u64 << u32.wrap(n % 64)
+        if self.bits[at] & bit != 0 {
+            return false
+        }
+        self.bits[at] |= bit
+        return true
+    }
+}
+
 /// The values at a node, by their numbers.
 struct Held {
     ids: List<i32> = []
     /// The same, once there are many.
-    known: Set<i32> = Set()
+    known: Ids = Ids {}
     texts: usize = 0
     /// How many have gone on from here.
     sent: usize = 0
@@ -272,7 +348,11 @@ impl Queue {
 }
 
 pub struct Flow {
+    /// Which of the limits were reached.
+    pub full: Full = Full {}
     values: List<Value> = []
+    /// The kind of each.
+    kinds: List<u8> = []
     text_ids: Map<String, i32> = Map()
     other_ids: Map<i64, i32> = Map()
     /// Each node's place in `sets`, or -1 while it has nothing, and its first edge or -1.
@@ -616,6 +696,12 @@ impl Flow {
         } else {
             self.other_ids.insert(key, id)
         }
+        self.kinds.push(match v {
+            Text(_) | Between(_, _) | AnyText => TEXT,
+            Class(_) | Below(_) | Near(_) | Count(_) => CLASS,
+            From(_, _) => SHARED,
+            Exact(_) | Kin(_) | Over(_) => OBJECT,
+        })
         self.values.push(v)
         return id
     }
@@ -632,17 +718,14 @@ impl Flow {
         }
     }
 
-    // Whether a value matters at a node, once that's known.
-    fn matters(self, node: usize, id: i32) -> bool {
+    // The kinds of values that matter at a node, once that's known.
+    fn matter_at(self, node: usize) -> u8 {
         if self.needs.is_empty() {
-            return true
+            return ANY_KIND
         }
+        let needed = self.needs[node]
         // What's shared can be read as a text too.
-        if let From(_, _) = self.values[usize.wrap(id)] {
-            return self.needs[node] != 0
-        }
-        let bit = if self.lets_by(Lets.Texts, id) { FOR_TEXTS } else { FOR_CLASSES }
-        return self.needs[node] & bit != 0
+        return (if needed != 0 { SHARED } else { 0 }) | (if needed & FOR_TEXTS != 0 { TEXT } else { 0 }) | (if needed & FOR_CLASSES != 0 { CLASS | OBJECT } else { 0 })
     }
 
     // The node that has a node's values.
@@ -652,9 +735,13 @@ impl Flow {
 
     fn add_id(mut self, for_node: usize, id: i32) {
         let node = self.one(for_node)
-        if not self.matters(node, id) {
-            return
+        if self.matter_at(node) & self.kinds[usize.wrap(id)] != 0 {
+            self.put_id(node, id)
         }
+    }
+
+    // Puts a value that matters there at a node that has its own.
+    fn put_id(mut self, node: usize, id: i32) {
         if self.set_of[node] < 0 {
             self.set_of[node] = i32.wrap(self.sets.len())
             self.sets.push(Held {})
@@ -666,14 +753,16 @@ impl Flow {
                 return
             }
             if self.sets[set].texts == MOST_TEXTS {
+                self.full.texts = true
                 new_id = self.value(Value.AnyText)
             }
         }
         if self.held_by_all >= MOST_HELD and self.sets[set].ids.len() >= FEW {
+            self.full.held = true
             new_id = self.any_like(new_id)
         }
         let many = self.sets[set].ids.len() > 16
-        if (many and self.sets[set].known.contains(new_id)) or (not many and self.sets[set].ids.contains(new_id)) {
+        if if many { not self.sets[set].known.put(new_id) } else { self.sets[set].ids.contains(new_id) } {
             return
         }
         self.sets[set].ids.push(new_id)
@@ -683,10 +772,8 @@ impl Flow {
         }
         if self.sets[set].ids.len() == 17 {
             for had in self.sets[set].ids.copy() {
-                self.sets[set].known.insert(had)
+                _ = self.sets[set].known.put(had)
             }
-        } else if many {
-            self.sets[set].known.insert(new_id)
         }
         // `join_nodes` goes over them all once more, so until then none has to wait.
         if not self.rank_of.is_empty() and not self.is_waiting.contains(node) {
@@ -821,6 +908,12 @@ impl Flow {
     fn count_at(self, node: usize) -> usize {
         let set = self.set_of[self.one(node)]
         return if set < 0 { 0 } else { self.sets[usize.wrap(set)].ids.len() }
+    }
+
+    /// The numbers of what can be at a place. Two places with the same ones have the same there.
+    pub fn ids_at(self, for_node: usize) -> List<i32> {
+        let set = self.set_of[self.one(for_node)]
+        return if set < 0 { [] } else { self.sets[usize.wrap(set)].ids.copy() }
     }
 
     /// What can be at a place.
@@ -2240,28 +2333,6 @@ impl Flow {
 
     // Running it.
 
-    fn lets_by(self, lets: Lets, id: i32) -> bool {
-        return match lets {
-            All => true,
-            Classes => match self.values[usize.wrap(id)] {
-                Class(_) | Below(_) | Near(_) | Count(_) | From(_, _) => true,
-                _ => false,
-            },
-            Texts => match self.values[usize.wrap(id)] {
-                Text(_) | Between(_, _) | AnyText => true,
-                _ => false,
-            },
-            NoTexts => not self.lets_by(Lets.Texts, id),
-        }
-    }
-
-    fn is_shared(self, id: i32) -> bool {
-        return match self.values[usize.wrap(id)] {
-            From(_, _) => true,
-            _ => false,
-        }
-    }
-
     // Marks the nodes that matter: what gets to where the plugin reflects or finds a class.
     fn find_needs(mut self, p: Program) {
         var needs: List<u8> = [0; self.set_of.len()]
@@ -2554,16 +2625,20 @@ impl Flow {
         self.is_waiting.remove(n)
         let set = usize.wrap(self.set_of[n])
         let had = self.sets[set].sent
-        let fresh = self.sets[set].ids[had..].filter(|id| self.matters(n, id))
+        let matter = self.matter_at(n)
+        let fresh = self.sets[set].ids[had..].filter(|id| self.kinds[usize.wrap(id)] & matter != 0)
         self.sets[set].sent = self.sets[set].ids.len()
         var e = self.first_edge[n]
         while e >= 0 {
             let to = self.edges[usize.wrap(e)].to
             let lets = self.edges[usize.wrap(e)].lets
+            let node = self.one(to)
+            let by = lets.kinds() & self.matter_at(node)
             for id in fresh {
-                if self.lets_by(lets, id) {
-                    self.add_id(to, id)
-                } else if lets == Lets.Texts and self.is_shared(id) {
+                let kind = self.kinds[usize.wrap(id)]
+                if kind & by != 0 {
+                    self.put_id(node, id)
+                } else if lets == Lets.Texts and kind == SHARED {
                     // The library's texts aren't kept apart.
                     self.add(to, Value.AnyText)
                 }
@@ -2601,6 +2676,7 @@ impl Flow {
         }
         self.joins_done += 1
         if self.joins_done > MOST_JOINS {
+            self.full.joins = true
             self.add(to, Value.AnyText)
         } else if does == Does.Join {
             let pieces = self.steps[i].pieces.copy()
@@ -2957,6 +3033,7 @@ impl Flow {
             Between(start, end) => {
                 self.patterns += 1
                 if self.patterns > MOST_PATTERNS {
+                    self.full.patterns = true
                     self.find_class(mut p, server, Value.AnyText, from, to)
                     return
                 }
@@ -3161,7 +3238,7 @@ impl Flow {
             let count = self.sets[usize.wrap(set)].ids.len()
             for at in usize.wrap(seen)..count {
                 let id = self.sets[usize.wrap(set)].ids[at]
-                if self.is_text(id) {
+                if self.kinds[usize.wrap(id)] == TEXT {
                     fresh.push(id)
                 }
             }
@@ -3170,10 +3247,9 @@ impl Flow {
         let before = self.walked[who].packages.len()
         for id in fresh {
             // The same few texts are at many nodes.
-            if self.walked[who].texts.contains(id) {
+            if not self.walked[who].texts.put(id) {
                 continue
             }
-            self.walked[who].texts.insert(id)
             let package = if let Text(text) = self.values[usize.wrap(id)] { as_package(text) } else { none }
             if let name = package {
                 self.walked[who].packages.insert(name)
