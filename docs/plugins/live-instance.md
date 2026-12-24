@@ -21,7 +21,7 @@ Only native plugins built with the SDK of 1.22 or later can have one: `abi.live_
 The ordinary API also does these better:
 
 - A handler that fails changes nothing. A live call that fails has changed what it has changed.
-- A handler has a tick budget, so a slow plugin is stopped. A live call can hold the server up for a minute.
+- A handler has a tick budget, so a slow plugin is stopped. A live call can hold the server up for 5 seconds.
 - Records kept with [`@save`](data-and-config.md) are saved for you. What a live instance has in memory is lost if it doesn't write it out.
 - Handlers have the tick's other work go on around them where it can. During a live call the rest of the tick waits.
 - The plugin can also be built as [WebAssembly](wasm.md).
@@ -166,7 +166,7 @@ A command goes to the live instance with the scope `"live"` in its [`command_spe
 | `LIVE_CALL_BLOCK_ENTITY_DATA` | The server put NBT into one of the plugin's block entities. | |
 | `LIVE_CALL_BLOCK_ENTITY_READ` | The server is about to read one. | |
 | `LIVE_CALL_BLOCK_FIT` | `/setblock`, `/fill` or a structure puts down a block with the `shape` callback. | The state it has there. |
-| `LIVE_CALL_USE_BLOCK`, `LIVE_CALL_ITEM_USE_ON`, `LIVE_CALL_ITEM_USE`, `LIVE_CALL_USE_ENTITY`, `LIVE_CALL_ATTACK_BLOCK`, `LIVE_CALL_ATTACK_ENTITY` | A player's click, before anything comes of it. `use_block`, `item_use`, `use_entity` and the attacks come for any block, item and entity. `item_use_on` comes for the plugin's own items. | The byte 1 if it's handled. `use_block` also takes 2, see the reference. |
+| `LIVE_CALL_USE_BLOCK`, `LIVE_CALL_ITEM_USE_ON`, `LIVE_CALL_ITEM_USE`, `LIVE_CALL_USE_ENTITY`, `LIVE_CALL_ATTACK_BLOCK`, `LIVE_CALL_ATTACK_ENTITY` | A player's click, before anything comes of it. `use_block`, `item_use`, `use_entity` and the attacks come for any block, item and entity. `item_use_on` comes for the plugin's own items. Where it isn't handled, the server goes on with what the call left in the hand if it's still the same item, and does nothing more if it isn't. | The byte 1 if it's handled. `use_block` also takes 2, see the reference. |
 | `LIVE_CALL_BLOCK_MINED`, `LIVE_CALL_ENTITY_HIT` | A player broke a block, or hit a living entity. | |
 | `LIVE_CALL_PROJECTILE_HIT` | A projectile hit a block. Only where one of the plugin's blocks has the `projectile` callback. | |
 | `LIVE_CALL_MENU_CLICK`, `LIVE_CALL_MENU_BUTTON`, `LIVE_CALL_MENU_CLOSE` | A player used a menu of the plugin's. | |
@@ -200,11 +200,11 @@ fn places(input: List<u8>) -> List<(i32, i32, i32)> {
 1. **Load.** `part_load` runs in the ordinary heap, before any world is open. Register blocks, items, commands and channels here. Nothing it keeps in memory reaches the instance.
 2. **Start.** Once the worlds are open the instance is made, and gets `start`. Then come `chunk_load` for each loaded chunk with block entities of the plugin's, `entity_load` for each entity of its types and `player_join` for each player.
 3. **Running.** Ticks, callbacks and the rest.
-4. **Stop.** `save` and then `stop` come before the last save. The memory is freed with the server.
+4. **Stop.** The plugin's open menus are closed, with `menu_close` for each, so what a cursor holds there can go back to its player. `save` and then `stop` come after that, before the last save. The memory is freed with the server.
 
 A pre-warmed `/restart` hands the world to a new process. The old instance gets `save` before that, not `stop`, and the new process starts one of its own. If the restart fails, the old instance goes on with all it has in memory. Players stay in the game, and those with the plugin's mod keep their channels and IDs. Everyone is configured again, a moment's loading screen, if what plugins register has changed, or what `pack_registry_send` sent.
 
-`/plugin reload` replaces the instance. The old one gets `entity_save` for its entities, `save` and `stop`, as when the server stops. Then `on_unload` runs in the ordinary heap, without the instance. The new one gets the call with the kind `CALL_KIND_RELOAD` in the global scope if the part passes it on, then `start`, and `chunk_load`, `entity_load` and `player_join` for all there is, as after a restart. Its menus are closed. If the new version is refused after the old one stopped, the old one's memory is still there, and it gets `start` and the rest again. So clear everything at `start`. A plugin that registers blocks can only be reloaded where the [rules for reloading](reloading.md#when-its-refused) let it.
+`/plugin reload` replaces the instance. The old one gets `menu_close` for its open menus, `entity_save` for its entities, `save` and `stop`, as when the server stops. Then `on_unload` runs in the ordinary heap, without the instance. The new one gets the call with the kind `CALL_KIND_RELOAD` in the global scope if the part passes it on, then `start`, and `chunk_load`, `entity_load` and `player_join` for all there is, as after a restart. If the new version is refused after the old one stopped, the old one's memory is still there, and it gets `start` and the rest again. So clear everything at `start`. A plugin that registers blocks can only be reloaded where the [rules for reloading](reloading.md#when-its-refused) let it.
 
 ### Ticks
 
@@ -235,7 +235,7 @@ A `data_write` counts only if the call it's in doesn't fail. The server cancels 
 
 ### Faults
 
-A call that panics or runs out of its budget is stopped, and the instance's memory is freed. What it had changed in the world with `live_*` functions stays. What it had asked of the ordinary API is dropped. Its open menus are closed. The next call makes a new instance and starts it as above, usually within the same tick.
+A call that panics or runs out of its budget is stopped, and the instance's memory is freed. What it had changed in the world with `live_*` functions stays. What it had asked of the ordinary API is dropped. Its open menus are closed. The next call makes a new instance and starts it as above, usually within the same tick, or in the next tick after a call that ran out of its budget. Events and tasks run in the instance too, so one of those that fails ends it just the same, and what it held is gone without a `save`.
 
 A call that returns a negative status is a fault too, but the memory isn't freed: the same instance gets `start`, `chunk_load` and the rest again. So clear everything at `start`, or each block entity is there twice. Better, never return a negative status. Log the error and return 0, as the example does.
 
@@ -511,7 +511,7 @@ impl Notes {
 
 | Limit | |
 | --- | --- |
-| Time | 60 seconds for each call, apart from the plugin's tick budget. That only stops a call that hangs. A tick has 50 ms for everything, so aim for a few. This goes for all calls that have the instance's memory, events and tasks too, but not for its services and its handlers of other plugins' events, which have the [tick budget](capabilities-and-budgets.md#budgets) for each call. `hold_tick` changes nothing about it, and live calls don't count against plugins that have it. |
+| Time | 5 seconds for each call, or a fifth of `crash-hang-seconds` or `max-tick-time` where that's less, apart from the plugin's tick budget. A `tick-budget-ms` above that in `plugins/capabilities.toml` counts instead. That only stops a call that hangs. A tick has 50 ms for everything, so aim for a few. This goes for all calls that have the instance's memory, events and tasks too, but not for its services and its handlers of other plugins' events, which have the [tick budget](capabilities-and-budgets.md#budgets) for each call. `hold_tick` changes nothing about it, and live calls don't count against plugins that have it. |
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |

@@ -135,7 +135,7 @@ The host calls the plugin that registered a custom block or entity type for each
 | Block `tick` | After the template's, as a tick scheduled for it comes. | A delay, or nothing. |
 | Block `random_tick` | After the template's, as it ticks randomly. Its states tick randomly unless a state says otherwise. | A delay, or nothing. |
 | Block `place` | After the template's, as it's placed. | A delay, or nothing. |
-| Block `use` | Before the template's, as a player uses it. | 1 when the plugin handled it, so the template's use doesn't run, or nothing. |
+| Block `use` | Before the template's, as a player uses it. | 1 when the plugin handled it, so the template's use doesn't run, or nothing. After nothing, the click still ends there if the call changed what the hand holds. |
 | Block `break` | After the template's, as a player breaks it outside creative mode with something that harvests it, where vanilla's `playerDestroy` runs. | Nothing. |
 | Block `remove` | As another block takes its place. | Nothing. |
 | Block `shape` | After the template's, as a block next to it changes shape. | Nothing. |
@@ -150,7 +150,7 @@ The host calls the plugin that registered a custom block or entity type for each
 | Block `pick` | As a player picks it, in place of its `picked` item. | The stack it's picked as, with its length before it as a little-endian `u32`, or nothing for none. |
 | Block `drops` | In place of its loot table, before it drops. As a player breaks it, the block and its block entity are still there. | The stacks to drop, each with its length before it as a little-endian `u32`. |
 | Item `use_tick` | Each tick a player goes on using it. | Nothing. |
-| Item `finish` | As its use has lasted all its ticks. | 1 when the plugin did what it does, or nothing to use it up as its `minecraft:consumable` says. |
+| Item `finish` | As its use has lasted all its ticks. | 1 when the plugin did what it does, or nothing to use up what the call left in the hand, if it's still the same item, as its `minecraft:consumable` says. |
 | Item `release` | As the player lets go of it before then. | 1 where that did something, or nothing. |
 | Item `stacked_on` | As a player clicks a slot with it on the cursor. Creative players' clicks in their own inventory happen on the client. | What the slot and then the cursor hold instead, each stack with its length before it as a little-endian `u32`, or nothing for the click's own effect. |
 | Item `stacked_on_me` | As a player clicks a slot it's in, and the cursor's stack didn't take the click. | As `stacked_on`. |

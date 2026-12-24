@@ -13523,10 +13523,14 @@ impl Network {
         return none
     }
 
-    // What plugins know of `con`'s connection, as `handed` hands it over (CAL-2676).
+    // What plugins know of `con`'s connection, as `handed` hands it over (CAL-2676). With no plugin to
+    // know it, not the channels a modded client told of, so it still restarts into an older build.
     fn handed_hooks(self, con: Connection) -> HandedHooks {
         let h = con.hooks.copy()
-        var out = HandedHooks { channels: h.client_channel_list(), remaps: h.remap.pairs(), server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
+        var out = HandedHooks { remaps: h.remap.pairs(), server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
+        if let dr = self.driver.value {
+            if not dr.host.plugins.is_empty() { out.channels = h.client_channel_list() }
+        }
         for (plugin, data) in h.plugin_state {
             // Its translator's goes with what it's claimed with again, `handed_claim`.
             if h.resumes != none and h.translator == some(plugin) { continue }
@@ -38415,7 +38419,7 @@ impl Network {
         put_u32_le(mut input, bit)
         input.extend(rest)
         // One that keeps a live instance is called in it, with the server lent to it (CAL-2676).
-        let live = if let dr = self.driver.value { dr.host.live_epoch(plugin) != none } else { false }
+        let live = if let dr = self.driver.value { dr.host.keeps_one(plugin) } else { false }
         if live {
             if not self.live_ready(plugin) { return none }
             let before = self.levels[d].queue.generation
@@ -38590,7 +38594,7 @@ impl Network {
     fn fall_asked(mut self, d: usize, ask: BlockAsk, generation: u32) {
         var handled = false
         if let caller = self.callback_caller(REGISTRY_BLOCK, ask.state) {
-            let live = if let dr = self.driver.value { dr.host.live_epoch(caller.0) != none } else { false }
+            let live = if let dr = self.driver.value { dr.host.keeps_one(caller.0) } else { false }
             if caller.2 & BLOCK_FALL_ON != 0 and (live or self.levels[d].read_block(ask.x, ask.y, ask.z) == some(ask.state)) {
                 let input = self.ask_input(d, ask, live)
                 if let answer = self.call_back(d, caller, BLOCK_FALL_ON, input, ask.x >> 4, ask.z >> 4, generation) { handled = answered_handled(answer) }
@@ -38705,7 +38709,7 @@ impl Network {
         }
         // A live instance keeps count of its blocks, so it's told of each that came and went,
         // whatever's there now (CAL-2676).
-        let live = if let dr = self.driver.value { dr.host.live_epoch(caller.0) != none } else { false }
+        let live = if let dr = self.driver.value { dr.host.keeps_one(caller.0) } else { false }
         if not live and ask.bit != BLOCK_REMOVE and self.levels[d].read_block(ask.x, ask.y, ask.z) != some(ask.state) { return }
         var asked = ask.copy()
         if ask.bit == BLOCK_OPEN {
@@ -66459,7 +66463,8 @@ impl Network {
         // does after it (CAL-493).
         all.list.give_back_mob(mob)
         all = self.mob_piercing_effects(all, d, id, captured)
-        mob = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
+        let after = all.list.lend_mob(id) else return all
+        mob = after
         var ignite: i32? = none
         let empty = if captured != none { held == none } else { mob.living.equipment[0] == none }
         let on_fire = if let hit = captured { hit.brief.on_fire } else { mob.living.on_fire() }
@@ -80316,9 +80321,10 @@ impl Network {
     // connections back (CAL-493): given back for them, then lent again.
     fn lent_mob_piercing(mut self, d: usize, mob: own Mob, blow: MobAttack) -> Mob {
         let id = mob.living.body.id
+        let was = self.kept_for_live(mob)
         var all = self.mob_back(d, mob)
         all = self.mob_piercing_effects(all, d, id, if blow.brief.frozen { some(blow.copy()) } else { none })
-        let back = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
+        let back = lent_again(mut all.list, id, was, "a mob whose post-piercing effects ran")
         self.put_entities(d, all)
         return back
     }
@@ -100569,10 +100575,10 @@ impl Network {
         self.send_level_events_with(d, mut con)
         // What they wear does to it, `doPostAttackEffects`.
         var again = self.take_entities(d)
-        if let lent_again = again.list.lend_mob(id) {
+        if let there = again.list.lend_mob(id) {
             self.put_entities(d, again)
-            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, lent_again, con), self.damage_types(), source.kind)
-            let touched = self.victim_post_attack(mut con, d, lent_again, context)
+            let context = mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, there, con), self.damage_types(), source.kind)
+            let touched = self.victim_post_attack(mut con, d, there, context)
             again = self.take_entities(d)
             again.list.give_back_mob(touched)
         }
@@ -101051,6 +101057,7 @@ impl Network {
         es = es_back
         m = m_back
         if let t = h.reinforce {
+            let was = self.kept_for_live(m)
             es.list.give_back_mob(m)
             self.put_entities(d, es)
             let same_dim = con.player.dim == d and not con.player.removed
@@ -101061,7 +101068,7 @@ impl Network {
                 self.add_mob_with(d, r.copy(), mut con)
             }
             es = self.take_entities(d)
-            m = es.list.lend_mob(id) ?? panic("a zombie thorns hurt that called reinforcements went missing")
+            m = lent_again(mut es.list, id, was, "a zombie thorns hurt that called reinforcements")
         }
         self.put_entities(d, es)
         return m
@@ -106061,15 +106068,17 @@ impl Network {
             return true
         }
         if self.live_block_only or self.live_new_hand { return false }
-        let stack = held else return false
+        let before = held else return false
         // Not where it's on cooldown, `isOnCooldown` (D579).
-        if self.held_cooling(con, stack.copy()) {
+        if self.held_cooling(con, before.copy()) {
             return false
         }
-        let used = stack.copy()
-        if let owner = self.item_plugin(stack) {
+        if let owner = self.item_plugin(before) {
             if self.live_use_block(mut con, LIVE_CALL_ITEM_USE_ON, hand, face, x, y, z, (at_x, at_y, at_z), some(owner)) { return true }
         }
+        let stack = still_held(con, hand, before) else return false
+        placement.held = some(stack.copy())
+        let used = stack.copy()
         if self.item_use_on(mut con, hand, stack, placement, can_place) {
             // An item interaction, as every `Item.useOn` that succeeds is, so
             // `applyAfterUseComponentSideEffects` of what it was (CAL-495).
@@ -106126,8 +106135,11 @@ impl Network {
     // player put in `handed`. What it'd do that Calcite doesn't yet is told of.
     fn block_used(mut self, con: mut Connection, d: usize, f: Facts, p: PlaceFacts, state: u32, x: i32, y: i32, z: i32, who: User, handed: mut List<Handed>) -> i32? {
         // A custom block's `use` that its plugin handled is the block's own use, and its
-        // template's doesn't run (CAL-2160, D2371).
+        // template's doesn't run (CAL-2160, D2371). Nor does anything else of the click where the
+        // plugin changed what they hold, as `who` and what's used after it have that from before.
+        let before = held_in(con, who.hand)
         if self.block_use_callback(mut con, d, state, x, y, z, who) { return some(2) }
+        if held_in(con, who.hand) != before { return none }
         let items = self.items.take() else return some(0)
         var missing = List<String>()
         let lent_maps = self.maps_acquire(d)
@@ -116686,6 +116698,7 @@ impl Network {
         // The reinforcements a zombie called, after its death, as `Zombie.hurtServer` calls them,
         // the attacker among the level's players while their connection's out.
         if let t = s.reinforce {
+            let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             self.grants_due(mut con)
@@ -116696,7 +116709,7 @@ impl Network {
                 self.add_mob_with(d, m.copy(), mut con)
             }
             es = self.take_entities(d)
-            mob = es.list.lend_mob(id) ?? panic("a zombie that called reinforcements went missing")
+            mob = lent_again(mut es.list, id, was, "a zombie that called reinforcements")
         }
         let this = self.mob_brief_by(d, mob, con)
         if let (st, _) = stab {
@@ -118572,28 +118585,33 @@ impl Network {
         con.player.hurt_mob = some(id)
         con.player.hurt_mob_stamp = con.player.own_ticks
         self.hurt_enemy(mut con, d, a.living.body.copy())
-        if s.enchanted or s.armored {
-            let w = attack_weapon(con)
-            if gone {
-                _ = self.post_attack_stand(mut con, d, mut a, true, w, s.source.kind)
-            } else {
-                var es = self.take_entities(d)
-                var again = es.list.lend_stand(id) ?? panic("an armor stand attacked went missing")
-                self.put_entities(d, es)
-                let here = self.post_attack_stand(mut con, d, mut again, false, w, s.source.kind)
-                es = self.take_entities(d)
-                if here {
-                    es.list.give_back_stand(again)
-                }
-                self.put_entities(d, es)
-            }
-            self.send_level_events_with(d, mut con)
-        }
+        if s.enchanted or s.armored { self.stand_struck_effects(mut con, d, id, mut a, gone, s.source.kind) }
         self.put_conn(slot, con)
         self.run_bursts(d)
         var after = self.take_conn(slot) else return
         self.attack_after(mut after, d, s, dealt, at)
         self.put_conn(slot, after)
+    }
+
+    // What the player's weapon's enchantments do after they hurt the armor stand `id` of the level
+    // `d`, `a` as it was hurt: on what's left of it where it broke, `gone`, or where a live
+    // instance's call took it out since (CAL-2676).
+    fn stand_struck_effects(mut self, con: mut Connection, d: usize, id: i32, a: mut ArmorStand, gone: bool, kind: i32) {
+        let w = attack_weapon(con)
+        var es = self.take_entities(d)
+        var lent: ArmorStand? = none
+        if not gone { lent = es.list.lend_stand(id) }
+        self.put_entities(d, es)
+        if let there = lent {
+            var again = there
+            let here = self.post_attack_stand(mut con, d, mut again, false, w, kind)
+            es = self.take_entities(d)
+            if here { es.list.give_back_stand(again) }
+            self.put_entities(d, es)
+        } else {
+            _ = self.post_attack_stand(mut con, d, mut a, true, w, kind)
+        }
+        self.send_level_events_with(d, mut con)
     }
 
     // `Player.attack` on the boat `id` of the level `d` by the player in the slot `slot`
@@ -119865,11 +119883,16 @@ impl Network {
         // Its breath's cloud the hurt ended, discarded as its `setPhase` follows `reallyHurt`,
         // before the rest of the attack (CAL-465).
         if let cloud = mob.take_quench() {
+            let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             self.put_conn(slot, con)
             es = self.show_one(es, d, owner, Shown.Quenched(cloud))
-            con = self.take_conn(slot) ?? panic("a player attacking an ender dragon went missing")
-            mob = es.list.lend_mob(owner) ?? panic("an ender dragon hurt went missing")
+            let back = self.take_conn(slot) else {
+                self.put_entities(d, es)
+                return
+            }
+            con = back
+            mob = lent_again(mut es.list, owner, was, "an ender dragon hurt")
         }
         s.hurt = hurt.hurt
         s.dies = hurt.dies
@@ -119981,11 +120004,12 @@ impl Network {
         mob = mob_back
         let slot = con.conn.slot()
         if let cloud = mob.take_quench() {
+            let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             self.put_conn(slot, con.copy())
             es = self.show_one(es, d, dragon, Shown.Quenched(cloud))
-            con = self.take_conn(slot) ?? panic("a player hurting an ender dragon's part went missing")
-            mob = es.list.lend_mob(dragon) ?? panic("an ender dragon hurt through its part went missing")
+            if let back = self.take_conn(slot) { con = back }
+            mob = lent_again(mut es.list, dragon, was, "an ender dragon hurt through its part")
         }
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
@@ -120494,6 +120518,7 @@ impl Network {
             let blame = Blame { cause: some(shown.copy()), direct: some(shown) }
             let was_lent = self.lent_mob.take()
             let saved_armor = self.armor_pending.take()
+            let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             self.lent_mob = some((gid, this.copy()))
@@ -120501,7 +120526,13 @@ impl Network {
             self.lent_mob = was_lent
             self.armor_pending = saved_armor
             es = self.take_entities(d)
-            mob = es.list.lend_mob(gid) ?? panic("a guardian spiking a player went missing")
+            let here = es.list.is_mob(gid)
+            mob = lent_again(mut es.list, gid, was, "a guardian spiking a player")
+            // What a live instance took out as the player was hurt isn't hurt, `isRemoved`.
+            if not here {
+                self.living_facts = some(lf)
+                return (es, mob, Hurt())
+            }
         }
         let items = self.items.take() else {
             self.living_facts = some(lf)
@@ -120631,11 +120662,12 @@ impl Network {
                         self.send_level_events_with(d, mut con)
                     },
                     Shown.HeartHurt(home) => {
+                        let was = self.kept_for_live(mob)
                         es.list.give_back_mob(mob)
                         self.put_entities(d, es)
                         self.heart_hurt_with(d, home, mut con)
                         es = self.take_entities(d)
-                        mob = es.list.lend_mob(id) ?? panic("a creaking whose heart was hurt went missing")
+                        mob = lent_again(mut es.list, id, was, "a creaking whose heart was hurt")
                     },
                     _ => {},
                 }
@@ -120855,6 +120887,7 @@ impl Network {
                 }
             }
         }
+        let was = self.kept_for_live(mob)
         es.list.give_back_mob(mob)
         if h.totem {
             es = self.waypoint_moved_with(es, d, id, mut con)
@@ -120893,9 +120926,10 @@ impl Network {
             self.send_level_events_with(d, mut con)
         }
         es = self.take_entities(d)
-        mob = es.list.lend_mob(id) ?? panic("a mob hurt went missing")
+        let here = es.list.is_mob(id)
+        mob = lent_again(mut es.list, id, was, "a mob hurt")
         lf = self.living_facts.take() ?? panic("living_facts went missing during hurt_mob")
-        if mob.species == SHULKER and (mob.teleport_due or mob.split_due) {
+        if here and mob.species == SHULKER and (mob.teleport_due or mob.split_due) {
             // `Shulker.hurtServer`: `teleportSomewhere` synchronously after `super.hurtServer`
             // when health drops below 50% and `random.nextInt(4) == 0`, before `Player.attack`
             // continues with sweep/post-attack/damage hearts (CAL-1487).
@@ -120931,9 +120965,10 @@ impl Network {
                 self.movement = some(held)
             }
             if tp_did_move {
+                let before = self.kept_for_live(mob)
                 es.list.give_back_mob(mob)
                 es = self.waypoint_moved_with(es, d, id, mut con)
-                mob = es.list.lend_mob(id) ?? panic("a teleporting shulker went missing")
+                mob = lent_again(mut es.list, id, before, "a teleporting shulker")
             }
             var tk = 0usize
             for n in 0..tp_shown.len() {
@@ -120941,9 +120976,10 @@ impl Network {
                 self.send_level_events_with(d, mut con)
                 match tp_shown[n].copy() {
                     Shown.Unride(from) => {
+                        let before = self.kept_for_live(mob)
                         es.list.give_back_mob(mob)
                         es = self.shown_unride(es, d, id, from)
-                        mob = es.list.lend_mob(id) ?? panic("a teleporting shulker went missing")
+                        mob = lent_again(mut es.list, id, before, "a teleporting shulker")
                     },
                     Shown.GameEvent(g) => {
                         self.post_shown(d, [g])
@@ -121548,6 +121584,7 @@ impl Network {
         m = m_back
         // Reinforcements a zombie called on a sweep hit, inside `Zombie.hurtServer` (CAL-1419).
         if let t = h.reinforce {
+            let was = self.kept_for_live(m)
             es.list.give_back_mob(m)
             self.put_entities(d, es)
             let alive = con.player.entity_data.float(HEALTH) > 0.0f32
@@ -121557,7 +121594,7 @@ impl Network {
                 self.add_mob_with(d, r.copy(), mut con)
             }
             es = self.take_entities(d)
-            m = es.list.lend_mob(id) ?? panic("a zombie swept that called reinforcements went missing")
+            m = lent_again(mut es.list, id, was, "a zombie swept that called reinforcements")
         }
         var heard = List<EntitySound>()
         if h.hurt {
@@ -123279,11 +123316,12 @@ impl Network {
         // What it ate heals it, once plugins have heard of it: cancelled, it's eaten all the same
         // (CAL-2822).
         if done.heals > 0.0f32 {
+            let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             let lent = self.lend_player(con)
             es = self.heal_mob(es, d, p.entity_id, done.heals, "eating")
             self.take_lent(mut con, lent)
-            mob = es.list.lend_mob(p.entity_id) ?? panic("the mob fed is gone")
+            mob = lent_again(mut es.list, p.entity_id, was, "a mob fed")
         }
         // Only the winning interaction rolls. Keep its drops staged until the usual spawn
         // point, but reject before sounds, wear, game events or a mooshroom conversion.
@@ -123298,11 +123336,12 @@ impl Network {
                     // The brushing player's sight ray and relations need the whole list,
                     // including the armadillo. Reclaim both loans even when the roll fails.
                     let params = LootParams { target: some(mob.loot_entity()), interacting: self.looted(con), has_tool: true, tool: held.copy() }
+                    let was = self.kept_for_live(mob)
                     es.list.give_back_mob(mob)
                     self.put_entities(d, es)
                     let drops = self.checked_loot_with(con, d, name, params, 0, ENTITY_ITEM_DEPTH)
                     es = self.take_entities(d)
-                    mob = es.list.lend_mob(p.entity_id) ?? panic("armadillo missing after brush roll")
+                    mob = lent_again(mut es.list, p.entity_id, was, "an armadillo brushed")
                     drops
                 }
                 let rolled = staged else {
@@ -123362,6 +123401,7 @@ impl Network {
         var dismounted_growth = false
         if let (v, width) = outgrown_now {
             let grown_id = mob.living.body.id
+            let was = self.kept_for_live(mob)
             es.list.give_back_mob(mob)
             var outgrew_boat = false
             if es.list.vehicle_of(grown_id) == some(v) {
@@ -123382,7 +123422,7 @@ impl Network {
                 dismounted_growth = true
                 extra_heard = true
             }
-            mob = es.list.lend_mob(grown_id) ?? panic("mob {grown_id} went missing during growth dismount")
+            mob = lent_again(mut es.list, grown_id, was, "a mob that outgrew its boat")
         }
         if grew_now or dismounted_growth {
             let (nx, ny, nz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
@@ -153472,12 +153512,13 @@ impl Network {
         if con.player.mode == GameType.Spectator {
             return
         }
-        let held = held_in(con, hand) else return
-        if self.held_cooling(con, held.copy()) {
+        let before = held_in(con, hand) else return
+        if self.held_cooling(con, before.copy()) {
             return
         }
         if self.plugins_listen(EVENT_PLAYER_USE_ITEM) and not self.allow_hand_use(mut con, hand) { return }
         if self.live_use(mut con, LIVE_CALL_ITEM_USE, hand, none) { return }
+        let held = still_held(con, hand, before) else return
         let d = con.player.dim
         let item = stack_item(some(held.copy()))
         // Thrown items keep the stack directly in their entity compound.
@@ -158423,7 +158464,8 @@ impl Network {
                                         self.player_post_attack(mut thrower, slot, d, h.item.copy(), kind, some(spit.copy()))
                                         self.put_conn(pslot, thrower)
                                     }
-                                    con = self.take_conn(slot) ?? panic("player target went missing")
+                                    let back = self.take_conn(slot) else return self.take_entities(d)
+                                    con = back
                                 }
                             }
                         }
@@ -159205,11 +159247,12 @@ impl Network {
             mob = mob_back
             // Its breath's cloud the hurt ended, as `attack_part` has it.
             if let cloud = mob.take_quench() {
+                let was = self.kept_for_live(mob)
                 es.list.give_back_mob(mob)
                 let lent = self.lent_back(con)
                 es = self.show_one(es, d, owner, Shown.Quenched(cloud))
                 self.took_back(mut con, lent)
-                mob = es.list.lend_mob(owner) ?? panic("an ender dragon stabbed went missing")
+                mob = lent_again(mut es.list, owner, was, "an ender dragon stabbed")
             }
             st.hurt = hurt.hurt
             st.dies = hurt.dies
@@ -159357,23 +159400,7 @@ impl Network {
         con.player.hurt_mob = some(s.target)
         con.player.hurt_mob_stamp = con.player.own_ticks
         self.hurt_enemy(mut con, d, a.living.body.copy())
-        if (enchanted or armored) and st.hurt {
-            let w = attack_weapon(con)
-            if gone {
-                _ = self.post_attack_stand(mut con, d, mut a, true, w, source.kind)
-            } else {
-                es = self.take_entities(d)
-                var again = es.list.lend_stand(s.target) ?? panic("an armor stand stabbed went missing")
-                self.put_entities(d, es)
-                let here = self.post_attack_stand(mut con, d, mut again, false, w, source.kind)
-                es = self.take_entities(d)
-                if here {
-                    es.list.give_back_stand(again)
-                }
-                self.put_entities(d, es)
-            }
-            self.send_level_events_with(d, mut con)
-        }
+        if (enchanted or armored) and st.hurt { self.stand_struck_effects(mut con, d, s.target, mut a, gone, source.kind) }
         self.stab_bursts(mut con, d)
         self.attack_after(mut con, d, st, dealt, at)
         return true
@@ -160404,7 +160431,10 @@ impl Network {
             base = base * (0.2f32 + strength * strength * 0.8f32)
         }
         let blame = self.blame_of(con)
-        var target = self.take_conn(t) ?? panic("a player stabbed went missing")
+        var target = self.take_conn(t) else {
+            self.living_facts = some(lf)
+            return false
+        }
         let old = (target.player.vx, target.player.vy, target.player.vz)
         let old_health = target.player.entity_data.float(HEALTH)
         var hurt = false
@@ -160448,7 +160478,8 @@ impl Network {
                     if let w = weapon.copy() {
                         self.put_conn(t, target)
                         power = self.enchanted_on_player(d, con, w, "minecraft:knockback", t, power, source.kind)
-                        target = self.take_conn(t) ?? panic("a player stabbed went missing")
+                        let back = self.take_conn(t) else return hurt
+                        target = back
                     }
                     power = power / 2.0f32
                 }
@@ -160679,8 +160710,12 @@ impl Network {
             self.stop_using(mut con)
             return
         }
+        let finished = still_held(con, hand, used) else {
+            self.stop_using(mut con)
+            return
+        }
         let c = consumable else {
-            self.after_use(mut con, hand, used.copy())
+            self.after_use(mut con, hand, finished.copy())
             self.stop_using(mut con)
             return
         }
@@ -160688,8 +160723,8 @@ impl Network {
             self.stop_using(mut con)
             return
         }
-        let last_use = not con.player.abilities.instabuild and count_of(used.copy()) <= 1
-        let left = self.consume_held(mut con, lf, used, c, true)
+        let last_use = not con.player.abilities.instabuild and count_of(finished.copy()) <= 1
+        let left = self.consume_held(mut con, lf, finished, c, true)
         self.living_facts = some(lf)
         set_held(mut con, hand, left)
         if last_use {
@@ -169685,6 +169720,14 @@ fn held_in(con: Connection, hand: i32) -> Tag? {
         return con.player.inventory.selected(con.player.selected)
     }
     return con.player.inventory.menu_slot(45)
+}
+
+// What the player's hand `hand` holds of the stack `was` after a plugin was asked about it and left
+// the use to the server: what the plugin made of it, or none where it's another item or gone, which
+// the use isn't of (CAL-2676).
+fn still_held(con: Connection, hand: i32, was: Tag) -> Tag? {
+    let now = held_in(con, hand) else return none
+    return if stack_item(some(now.copy())) == stack_item(some(was.copy())) { some(now) } else { none }
 }
 
 // The stack in inventory menu slot `n`, marked with its `BundleContents.selectedItem` if any (CAL-1466).
@@ -180021,6 +180064,11 @@ impl Network {
     fn live_call(mut self, plugin: u32, kind: u32, target: u64, input: List<u8>) -> List<u8>? {
         // The host is in the middle of a call that waits for a chunk, whose bindings these would be.
         if self.driver.value == none or self.loading_for_plugin { return none }
+        // Only its start makes an instance: a call to one that's gone would reach another that knows
+        // nothing, and have it save that. Its stop comes once it's off `live_on`.
+        self.live_forget()
+        let apart = kind == CALL_KIND_LIVE and target == u64(LIVE_CALL_STOP)
+        if not apart and not self.live_on.contains(plugin) { return none }
         // It can move or change any player in the middle of one's packet, so nothing kept of where they
         // are holds within it, nor after it what it kept itself.
         self.clear_waypoint_defaults()
@@ -180083,6 +180131,7 @@ impl Network {
     // be made within another, so these come as each ends.
     fn live_follow(mut self) {
         if self.live_following or self.driver.value == none { return }
+        self.live_forget()
         self.live_following = true
         // What each round sets off is the next's, up to so many: the rest waits for the next call.
         for _ in 0..64 {
@@ -180290,10 +180339,17 @@ impl Network {
         let head = self.live_death(d, sight_of(mob), source.kind, source.cause, source.player)
         let late = self.live_drops_asked(d, at, head, mut stacks, mut star)
         var back = self.take_entities(d)
-        if let m = back.list.lend_mob(id) { mob = m }
+        if let m = back.list.lend_mob(id) { mob = m } else { mob.living.body.removed = true }
         if out { rest = back } else { self.put_entities(d, back) }
         self.take_lent(mut con, lent)
         return (late, rest)
+    }
+
+    // `mob` as it is before it's given back where a live instance may be called, which may take it
+    // out of its level, for `lent_again`; none where there's no live instance. One that's gone
+    // already is kept as well.
+    fn kept_for_live(self, mob: Mob) -> Box<Mob>? {
+        return if mob.living.body.removed or self.has_live() { some(Box(mob.copy())) } else { none }
     }
 
     // Tells the live instances `call` of the player of `con`, who joined or is about to leave.
@@ -180341,6 +180397,25 @@ impl Network {
         self.live_tells(mut con, call, asked, some(plugin))
     }
 
+    // Closes the menus the live instances have open, or only plugin `only`'s, as their players' own
+    // close does, before those save for the last time: each is told while it's still up, so what a
+    // cursor holds goes back to its player.
+    fn live_menus_close(mut self, only: u32? = none) {
+        for slot in self.by_joining() {
+            if not self.playing(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            let theirs = if let open = con.player.live_menu { only == none or only == some(open.plugin) } else { false }
+            if theirs and con.outbound == State.Play and not con.closing and not con.gone {
+                self.close_and_tell(mut con)
+                // Their inventory as the plugin left it, which the client's own menu shows again.
+                self.send_inventory(mut con)
+            } else if theirs {
+                self.close_container(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
     // Closes the menus an earlier live instance of plugin `plugin` opened, which the new one
     // doesn't know.
     fn live_menus_shut(mut self, plugin: u32) {
@@ -180369,6 +180444,18 @@ impl Network {
         return up
     }
 
+    // Takes the live instances whose memory a call that failed freed, an event's or a task's too,
+    // off those that are up, so what's next for them starts one anew first (CAL-2676).
+    fn live_forget(mut self) {
+        var lost = List<u32>()
+        if let dr = self.driver.value {
+            for (p, epoch) in self.live_on {
+                if dr.host.live_epoch(p) != some(epoch) { lost.push(p) }
+            }
+        }
+        for p in lost { _ = self.live_on.remove(p) }
+    }
+
     // `live_ready`, which shows no player a plugin's entity till this is done.
     fn live_start(mut self, plugin: u32) -> bool {
         var found: u64? = none
@@ -180380,6 +180467,8 @@ impl Network {
         let epoch = found else return false
         if held and self.live_on.get(plugin) == some(epoch) { return true }
         if not self.live_open or self.loading_for_plugin or self.live_shut.contains(plugin) { return false }
+        // Those that came before it are among what it's told of after its start.
+        self.live_late_chunks()
         self.live_menus_shut(plugin)
         // Its entities there already, told after its start as its chunks are.
         self.live_customs_told()
@@ -180846,7 +180935,12 @@ impl Network {
     // Has the live instances write what they changed, as everything's about to be saved, for the
     // last time where the server's stopping.
     fn live_save(mut self, stopping: bool) {
-        if self.live_on.is_empty() { return }
+        self.live_forget()
+        if self.live_on.is_empty() {
+            if stopping { self.live_open = false }
+            return
+        }
+        if stopping { self.live_menus_close() }
         self.live_saving_all()
         for (p, _) in self.live_on.copy() {
             _ = self.live_call(p, CALL_KIND_LIVE, u64(LIVE_CALL_SAVE), [])
@@ -180865,8 +180959,10 @@ impl Network {
     // the old one, started again, where its new version is refused.
     fn live_reloading(mut self) {
         let due = if let d = mut self.driver.value { if d.host.reloading() { d.host.reloads_due() } else { return } } else { return }
+        self.live_forget()
         for p in due {
             if not self.live_on.contains(p) { continue }
+            self.live_menus_close(some(p))
             self.live_saving_all(some(p))
             _ = self.live_call(p, CALL_KIND_LIVE, u64(LIVE_CALL_SAVE), [])
             self.live_shut.insert(p)
@@ -184738,6 +184834,16 @@ impl Network {
         self.live_saving(d, customs)
         self.take_lent(mut con, lent)
     }
+}
+
+// The mob `id` of `list` lent again after what may have called live instances, or `was`, as it was
+// before, `kept_for_live`, gone, where one took it out of its level: giving that back does nothing.
+fn lent_again(list: mut Entities, id: i32, was: own Box<Mob>?, what: str) -> Mob {
+    if let mob = list.lend_mob(id) { return mob }
+    let kept = was ?? panic("{what} went missing")
+    var gone = kept.value.copy()
+    gone.living.body.removed = true
+    return gone
 }
 
 // The `Vec3` a live call answered, none for any other answer.
