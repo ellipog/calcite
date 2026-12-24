@@ -297,7 +297,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值。 |
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
-| 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw`，身体的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
+| 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
 | 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
 | 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
