@@ -48,6 +48,8 @@ Desde Paper:
 
 Los bloques que añadieron los plugins de Calcite desaparecen allí.
 
+Un mundo que vino de Paper 26.4.1 sigue allí con las reglas de juego, la hora, el tiempo atmosférico y las funciones programadas que Paper guardó por última vez. Lo que se haya cambiado de eso en Calcite no se traspasa.
+
 ### Mundos más antiguos {#older-worlds}
 
 Calcite actualiza un mundo de una versión anterior igual que vanilla, con las correcciones de datos de vanilla de 1.9 en adelante; como vanilla, lee cualquier mundo más antiguo como si fuera de 1.9. Un mundo que sigue en el formato McRegion, de antes de 1.2, no se abre. Una vez actualizado, un mundo ya no se abre en la versión antigua.

@@ -48,6 +48,8 @@ Fra Paper:
 
 Blokker som Calcite-plugins har lagt til, blir borte der.
 
+En verden som kom fra Paper 26.4.1, fortsetter der med spillreglene, tiden, været og de planlagte funksjonene Paper lagret sist. Endringer du har gjort i dem i Calcite, blir ikke med.
+
 ### Eldre verdener {#older-worlds}
 
 Calcite oppgraderer en verden fra en eldre versjon på samme måte som vanilla gjør, med vanillas datafikser fra 1.9 og oppover. Alt som er eldre, leser den som om det var fra 1.9, akkurat som vanilla. En verden som fortsatt er i McRegion-formatet, fra før 1.2, åpnes ikke. Når en verden er oppgradert, kan den ikke lenger åpnes i den gamle versjonen.

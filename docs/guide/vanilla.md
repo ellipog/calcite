@@ -48,6 +48,8 @@ From Paper:
 
 Blocks that Calcite's plugins added are gone there.
 
+A world that came from Paper 26.4.1 goes on there with the game rules, time, weather and scheduled functions Paper saved last. Changes made to those in Calcite don't come along.
+
 ### Older worlds
 
 Calcite upgrades a world from an older version as vanilla upgrades it, with vanilla's fixes from 1.9 on; like vanilla, it reads anything older as 1.9's. A world still in the McRegion format, from before 1.2, isn't opened. Once upgraded, a world doesn't open in the older version any more.
