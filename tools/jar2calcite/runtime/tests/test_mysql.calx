@@ -17,7 +17,7 @@ import jrt.mysql_lists as lists
 import jrt.mysql_more as more
 import jrt.mysql_binary.{Given, quoted, run_packet, text_row}
 import jrt.mysql_objects as objects
-import jrt.mysql_parts.{Run, changes_too, first_word, joined_rows, keys_given, routine_in, split}
+import jrt.mysql_parts.{Run, first_word, joined_rows, keys_given, keys_of, routine_in, split}
 import jrt.mysql_rows as rows
 import jrt.mysql_settings as of_source
 import jrt.mysql_source as of_mysql
@@ -119,7 +119,8 @@ fn coming_back(vm: mut Vm, w: Ref) {
         // The third time goes well, and otherwise the third is the last. A rest is two seconds.
         ("third/homes?autoReconnect=true", 4000, "", "third third third"),
         ("nobody/homes?autoReconnect=true", 4000, "{gives_up} 3 times. Giving up. 08001 0", "nobody nobody nobody"),
-        ("nobody/homes?autoReconnectForPools=true&maxReconnects=2&initialTimeout=1", 1000, "{gives_up} 2 times. Giving up. 08001 0", "nobody nobody"),
+        ("nobody/homes?autoReconnect=true&maxReconnects=2&initialTimeout=1", 1000, "{gives_up} 2 times. Giving up. 08001 0", "nobody nobody"),
+        ("nobody/homes?autoReconnectForPools=true&maxReconnects=2", 0, String(link), "nobody"),
         ("nobody/homes?autoReconnect=false&maxReconnects=2", 0, String(link), "nobody"),
         // What the driver can't do it doesn't try again.
         ("tls.far/homes?autoReconnect=true", 0, unsigned("tls.far"), "tls.far"),
@@ -165,13 +166,45 @@ fn coming_back(vm: mut Vm, w: Ref) {
     is("{asks.update(mut vm, s, sql)!}", "3", "a question once it's back")
     is(heard_since(from), "  hears hang up\n  logs in to other\n  hears SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED\n  hears hang up\n  logs in to other\n  hears SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED\n  hears update homes set x = 1", "what it heard")
 
-    // With a transaction open there's nothing to go on with.
+    // With a transaction open there's nothing to go on with until that's over.
     mysql.set_commits_itself(mut vm, c, false)!
-    for closes in [false, true] {
-        if let ok(_) = asks.execute(mut vm, s, ends) {
-            panic("an answer")
+    let before = heard()
+    for _ in 0..3 {
+        match asks.execute(mut vm, s, ends) {
+            ok(_) => panic("an answer"),
+            err(e) => assert(shown_error(vm, vm.caught(e)).starts_with("CommunicationsException: "), "it stays lost"),
         }
-        assert(mysql.is_closed(vm, c)! == closes, "it stays lost")
+        assert(not mysql.is_closed(vm, c)! and not mysql.commits_itself(mut vm, c)!, "it isn't closed")
+    }
+    match mysql.rollback(mut vm, c) {
+        ok => panic("a rollback of nothing"),
+        err(e) => is(shown_error(vm, vm.caught(e)), "SQLNonTransientConnectionException: Communications link failure during rollback(). Transaction resolution unknown. 08007 0", "its rollback"),
+    }
+    mysql.set_commits_itself(mut vm, c, true)!
+    is("{asks.update(mut vm, s, sql)!}", "3", "a question once the transaction is over")
+    is("{heard_since(before).split("logs in to").len() - 1}", "1", "how often it came back")
+
+    // One that doesn't come back is closed at once, and its statement with it, but not by an update.
+    for closes in [true, false] {
+        let plain = connect(mut vm, w, "jdbc:mysql://loud/homes?jdbcCompliantTruncation=false", "me", "secret")!
+        let st = mysql.statement(mut vm, plain)!
+        var words = String()
+        if closes {
+            if let err(e) = asks.execute(mut vm, st, ends) {
+                words = shown_error(vm, vm.caught(e))
+            }
+        } else if let err(e) = asks.update(mut vm, st, ends) {
+            words = shown_error(vm, vm.caught(e))
+        }
+        assert(words.starts_with("CommunicationsException: "), "it's lost: {words}")
+        assert(mysql.is_closed(vm, plain)! == closes and asks.is_closed(vm, st)! == closes, "closed by what it was asked: {closes}")
+        assert(mysql.commits_itself(mut vm, plain)!, "it commits by itself")
+        words.clear()
+        if let err(e) = asks.update(mut vm, st, sql) {
+            words = shown_error(vm, vm.caught(e))
+        }
+        assert(words.starts_with(if closes { "SQLException: No operations allowed after statement closed. S1009" } else { "CommunicationsException: " }), "the next question: {words}")
+        assert(mysql.is_closed(vm, plain)!, "it's closed")
     }
 
     // One that isn't valid any more is over, and another one takes its place.
@@ -190,7 +223,7 @@ fn setting_up(vm: mut Vm, w: Ref) {
     let cases: List<(str, str, List<str>, str)> = [
         ("loud/homes", "homes", [mode], ""),
         ("loud/homes?jdbcCompliantTruncation=false", "homes", [], ""),
-        ("loud/homes?sessionVariables=sql_mode%3D'ANSI,TRADITIONAL',@a%3Dconcat('x',%20'y');wait_timeout%3D9", "homes", ["SET SESSION sql_mode='ANSI,TRADITIONAL', @a=concat('x', 'y'), SESSION wait_timeout=9"], ""),
+        ("loud/homes?sessionVariables=sql_mode%3D'ANSI,TRADITIONAL',@a%3Dconcat('x',%20'y');wait_timeout%3D9", "homes", ["SET SESSION sql_mode='ANSI,TRADITIONAL', @a=concat('x', 'y'), SESSION wait_timeout=9", mode], ""),
         ("loud/ho`mes?createDatabaseIfNotExist=true&connectionCollation=utf8mb4_bin&jdbcCompliantTruncation=false", "", ["CREATE DATABASE IF NOT EXISTS `ho``mes`", "USE `ho``mes`", "SET collation_connection=utf8mb4_bin"], ""),
         ("loud.off/homes", "homes", [mode, "SET autocommit=1"], ""),
         ("loud/homes?serverTimezone=UTC&forceConnectionTimeZoneToSession=true", "homes", [mode, "SET SESSION time_zone='+00:00'"], ""),
@@ -438,7 +471,7 @@ fn calling(vm: mut Vm, c: Ref) {
     assert(not calls.was_null(mut vm, p)!)
     if let err(e) = calls.run_calls(mut vm, p) { wrong_call(mut vm, e, "SQLException: Can't call executeBatch() on CallableStatement with OUTPUT parameters S1009 0") } else { panic("a batch") }
     let its_text = asks.describe(mut vm, p)!
-    is(vm.text(its_text)!, "com.mysql.cj.jdbc.CallableStatement: CALL homes.swap(5, 'it''s', ** NOT SPECIFIED **)", "as a text")
+    is(vm.text(its_text)!, "com.mysql.cj.jdbc.CallableStatement: CALL homes.swap(5, 'it's', ** NOT SPECIFIED **)", "as a text")
 
     from = heard()
     let grow = t(mut vm, "\{ ? = call grow(?) \}")
@@ -928,15 +961,25 @@ fn texts() {
     is(first_word("  /* hi */ -- there\n (select 1)"), "SELECT", "the first word")
     joining()
     routines()
-    let several = String("&Records: 3  Duplicates: 0  Warnings: 0")
-    is("{keys_given(Outcome { count: 1, id: 7 }, false)}", "1", "one row's ID")
-    is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, false)}", "3", "the IDs of several rows")
-    is("{keys_given(Outcome { count: 2, id: 7, info: several.copy() }, false)}", "2", "the IDs with a row left out")
-    is("{keys_given(Outcome { count: 5, id: 7, info: several.copy() }, false)}", "3", "the IDs with rows replaced")
-    is("{keys_given(Outcome { count: 2, id: 7 }, false)}", "1", "the ID of a row that's replaced")
-    is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, true)}", "1", "the ID of rows that may be changed")
-    is("{keys_given(Outcome { count: 3, id: 0, info: several.copy() }, false)}", "0", "no IDs")
-    is("{changes_too("insert into a values (1) ON DUPLICATE KEY UPDATE b = 1")} {changes_too("select 'on duplicate key'")}", "true false", "what changes rows that are there")
+    // As a plugin got them on Paper.
+    let insert = "insert into a values (1)"
+    let changes = "insert into a values (1) ON DUPLICATE KEY UPDATE b = 1"
+    let keys: List<(str, bool, i64, i64, str, i64)> = [
+        (insert, false, 1, 7, "", 1),
+        (insert, false, 3, 7, "Records: 3  Duplicates: 0  Warnings: 0", 3),
+        (insert, false, 2, 7, "Records: 3  Duplicates: 1  Warnings: 1", 2),
+        (insert, false, 3, 0, "Records: 3  Duplicates: 0  Warnings: 0", 0),
+        (changes, false, 2, 7, "", 2),
+        (changes, false, 4, 7, "Records: 3  Duplicates: 1  Warnings: 0", 4),
+        (changes, true, 2, 7, "", 1),
+        ("replace into a values (1)", false, 5, 7, "Records: 3  Duplicates: 2  Warnings: 0", 1),
+        ("replace into a values (1)", false, 10, 7, "Records: 5  Duplicates: 5  Warnings: 0", 0),
+        ("replace into a values (1)", true, 2, 7, "", 2),
+    ]
+    for (text, in_batch, count, id, said, wanted) in keys {
+        let given = keys_given(Outcome { count: count, id: id, info: String(said) }, keys_of(text, in_batch))
+        assert(given == wanted, "{text}, {count} rows, {said}: {given} IDs, not {wanted}")
+    }
 }
 
 fn joining() {
@@ -1443,9 +1486,9 @@ MysqlDataTruncation: Data truncation: Data too long for column 'name' at row 1 2
 MySQLTransactionRollbackException: Deadlock found when trying to get lock; try restarting transaction 40001 1213
 com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values (** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **)
 SQLException: No value specified for parameter 1 07001 0
-com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it''s \\ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
+com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it's \ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
   the server hears insert into homes (name, x, y, at, data, d, b) values ('it''s \\ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
-com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it''s \\ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
+com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it's \ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
 changed 1
 [GENERATED_KEY:BIGINT UNSIGNED/-5] [BigInteger 9]
 SQLException: Parameter index out of range (8 > number of parameters, which is 7). S1009 0
@@ -1468,12 +1511,12 @@ true
 [2:BIGINT/-5] [Long 2]
 false -1
 CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
-CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+SQLException: No operations allowed after statement closed. S1009 0
 closed: true, valid: false
 SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
   by com.mysql.cj.exceptions.ConnectionIsClosedException: No operations allowed after connection closed.
   by com.mysql.cj.exceptions.CJCommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago.
-  by java.io.IOException: Socket is closed.
+  by java.io.EOFException: Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost.
 connected to jdbc:mysql://native:3306/homes
 closed: true
 SQLNonTransientConnectionException: The database at native can't encrypt the connection, and the settings ask for it with sslMode=VERIFY_CA 08001 0
@@ -1488,14 +1531,16 @@ SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
 SQLNonTransientConnectionException: No secure connection to the database at offers: its certificate isn't signed by anybody who's trusted, is for another name or is out of date 08001 0
 SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
 SQLNonTransientConnectionException: Unable to load authentication plugin 'mysql_clear_password'. 08001 0
-SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
+SQLException: No operations allowed after statement closed. S1009 0
 the third time goes well: 3
   logs in to homes
   hears SET SESSION sql_mode=''
+  hears SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))
   hears hang up
-CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+CommunicationsException: Communications link failure//The last packet successfully received from the server was 0 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
   logs in to homes
   hears SET SESSION sql_mode=''
+  hears SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))
   hears update homes set x = 1
 changed 3
   logs in to homes

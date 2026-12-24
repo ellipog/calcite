@@ -43,6 +43,8 @@ pub const TYPES: usize = 5
 pub const RUNS: usize = 6
 /// The loss that closed it, or null.
 const CLOSED_BY: usize = 7
+/// A statement's number: whether what it asks only counts rows, as an update and a batch do.
+pub const ONLY_COUNTS: usize = 11
 // Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
 // own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
 // something last went out and came in, whether something came that nobody has looked at yet, how long it waits
@@ -69,7 +71,7 @@ const SERVER: usize = 16
 // When the time of the question it answers is up, or 0, and why the server was told to stop with it.
 const RUNS_UNTIL: usize = 17
 const STOPPED: usize = 18
-// Whether the line is gone, which the next question finds out: only that one closes it.
+// Whether the line went as an update was asked: the driver on Paper leaves it to the next question to close it.
 const IS_CUT: usize = 19
 
 /// By the statement's own limit, or by `cancel`.
@@ -123,6 +125,7 @@ fn warn_of(vm: mut Vm, c: Ref) ! Thrown {
 
 //@ com/mysql/cj/jdbc/NonRegisteringDriver.<init>()V
 //@ com/mysql/cj/jdbc/Driver.<init>()V
+//@ com/mysql/jdbc/Driver.<init>()V
 pub fn driver_init(vm: Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
 }
@@ -144,7 +147,7 @@ pub fn major(_this: Ref) -> i32 {
 //@ com/mysql/cj/jdbc/NonRegisteringDriver.getMinorVersion()I
 //@ com/mysql/cj/jdbc/DatabaseMetaData.getDriverMinorVersion()I
 pub fn minor(_this: Ref) -> i32 {
-    return 0
+    return 2
 }
 
 /// It doesn't log by `java.util.logging`, for which JDBC has an exception.
@@ -190,7 +193,7 @@ pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: 
     var ways = try ways_of(mut vm, settings)
     ways.kinds.is_maria = class == MARIA_CONNECTION
     let c = vm.new_object(class)
-    let back = try comes_back(mut vm, settings, address.servers.len())
+    let back = try comes_back(mut vm, settings, address.servers.len(), ways.kinds.is_maria)
     vm.put_i(c, COMES_BACK, back)
     let name = vm.new_text(address.database.copy())
     vm.put_r(c, ADDRESS, url)
@@ -255,7 +258,8 @@ fn open(vm: mut Vm, c: Ref) ! Thrown {
     vm.put_i(c, IS_OPENING, 1)
     let count = i64.wrap(servers_of(vm, c).len())
     let info = vm.peek_r(c, INFO)
-    let tries = try tries_of(mut vm, info, usize.wrap(count))
+    let of_maria = is_maria(vm, c)
+    let tries = try tries_of(mut vm, info, usize.wrap(count), of_maria)
     loop {
         if stage == RESTS {
             let ends = until(mut vm, tries.rest)
@@ -332,7 +336,7 @@ fn dial(vm: mut Vm, c: Ref, at: usize) ! Thrown {
     let database = text_or_none(vm, vm.peek_r(c, CATALOG))
     let info = vm.peek_r(c, INFO)
     let logs_in_to: String = if try makes_database(mut vm, info) { String() } else { database }
-    let ahead = try sent_ahead(mut vm, info)
+    let ahead = try sent_ahead(mut vm, info, false)
     var fresh: Talk? = none
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = b.value {
@@ -386,6 +390,13 @@ fn log_in(vm: mut Vm, c: Ref) ! Thrown {
     }
     if let Rows(r) = answers[answers.len() - 1] {
         try take_zone(mut vm, c, r)
+    }
+    let info = vm.peek_r(c, INFO)
+    let more = try sent_ahead(mut vm, info, true)
+    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = mut b.value {
+            t.ahead.extend(more)
+        }
     }
 }
 
@@ -508,7 +519,9 @@ pub fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
             ok(_) => try is_open(mut vm, c),
             err(e) => fail vm.leave(e, TALK_FRAME, [], [stage]),
         }
-        if vm.peek_i(c, IS_CUT) != 0 {
+        // Within a transaction it doesn't come back: what was done in that is gone.
+        let stays_lost = vm.peek_i(c, IS_LOST) != 0 and vm.peek_i(c, COMMITS) == 0 and not is_maria(vm, c)
+        if vm.peek_i(c, IS_CUT) != 0 or stays_lost {
             fail lost(mut vm, c, IOEXCEPTION, "Socket is closed.")
         }
         stage = if vm.peek_i(c, IS_LOST) != 0 { OPENS } else { stage }
@@ -820,17 +833,26 @@ fn over(vm: mut Vm, c: Ref) -> Thrown {
     return lost(mut vm, c, CONNECT_EXCEPTION, if maria { "{words} (connect failed)" } else { words })
 }
 
-// A connection that ended is closed by the next question, as Paper's is, unless it comes back. While it's being
-// opened it's `open` that knows what becomes of it.
+// A connection that ended is closed, unless it comes back. While it's being opened it's `open` that knows what
+// becomes of it. After an update the driver on Paper only sees with the next question that it has ended.
 fn gone(vm: mut Vm, c: Ref) {
     vm.host.socket_close(vm.peek_l(c, SOCKET))
     if vm.peek_i(c, IS_OPENING) != 0 {
         return
     }
     let back = vm.peek_i(c, COMES_BACK)
-    let is_kept = back == ALWAYS_COMES_BACK or (back != STAYS_LOST and vm.peek_i(c, COMMITS) != 0)
-    let is_cut = vm.peek_i(c, IS_CUT) != 0 or is_maria(vm, c)
-    vm.put_i(c, if is_kept { IS_LOST } else if is_cut { IS_CLOSED } else { IS_CUT }, 1)
+    if is_maria(vm, c) {
+        let is_kept = back == ALWAYS_COMES_BACK or (back != STAYS_LOST and vm.peek_i(c, COMMITS) != 0)
+        vm.put_i(c, if is_kept { IS_LOST } else { IS_CLOSED }, 1)
+        return
+    }
+    let s = vm.peek_r(c, RUNS)
+    if s != NULL and vm.peek_i(s, ONLY_COUNTS) != 0 and vm.peek_i(c, IS_CUT) == 0 and vm.peek_i(c, IS_LOST) == 0 {
+        vm.put_i(c, IS_CUT, 1)
+        return
+    }
+    vm.put_i(c, IS_CUT, 0)
+    vm.put_i(c, if back == STAYS_LOST { IS_CLOSED } else { IS_LOST }, 1)
 }
 
 // The connection is gone, with what it says of when it last did anything.
@@ -939,6 +961,11 @@ pub fn is_open(vm: mut Vm, c: Ref) ! Thrown {
         init_code_cause(mut vm, e, words, state, 0, inner)
         fail Thrown.Ex(e)
     }
+}
+
+/// Whether it's closed, and its statements with it.
+pub fn has_ended(vm: Vm, c: Ref) -> bool {
+    return c != NULL and vm.peek_i(c, IS_CLOSED) != 0
 }
 
 pub fn info_of(vm: Vm, c: Ref) -> Ref {
@@ -1051,7 +1078,10 @@ pub fn native(_this: Ref, sql: Ref) -> Ref {
 
 //@ com/mysql/cj/jdbc/ConnectionImpl.getAutoCommit()Z
 pub fn commits_itself(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    try is_open(mut vm, this)
+    // MySQL's driver tells of a closed one too.
+    if is_maria(vm, this) {
+        try is_open(mut vm, this)
+    }
     return vm.peek_i(this, COMMITS) != 0
 }
 
@@ -1059,7 +1089,11 @@ pub fn commits_itself(vm: mut Vm, this: Ref) -> bool ! Thrown {
 //~ pausable
 pub fn set_commits_itself(vm: mut Vm, this: Ref, v: bool) ! Thrown {
     try is_open(mut vm, this)
-    if v != (vm.peek_i(this, COMMITS) != 0) {
+    if v != (vm.peek_i(this, COMMITS) != 0) or vm.goes_on() {
+        // That's what brings back one that was lost within a transaction.
+        if v and vm.peek_i(this, IS_LOST) != 0 {
+            vm.put_i(this, COMMITS, 1)
+        }
         _ = try ask(mut vm, this, "SET autocommit={if v { 1 } else { 0 }}")
         vm.put_i(this, COMMITS, if v { 1 } else { 0 })
     }
@@ -1082,7 +1116,18 @@ pub fn rollback(vm: mut Vm, this: Ref) ! Thrown {
     if vm.peek_i(this, COMMITS) != 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Can't call rollback when autocommit=true", NOT_OPEN)
     }
-    _ = try ask(mut vm, this, "ROLLBACK")
+    let e = match ask(mut vm, this, "ROLLBACK") {
+        ok(_) => return,
+        err(e) => e,
+    }
+    if e == Thrown.Waiting {
+        fail e
+    }
+    let thrown = vm.caught(e)
+    if vm.class_at(thrown) == MYSQL_COMMUNICATIONS_EXCEPTION {
+        fail said_of(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Communications link failure during rollback(). Transaction resolution unknown.", "08007", 0, NULL)
+    }
+    fail Thrown.Ex(thrown)
 }
 
 /// Waits for what another thread asks on it. Where nothing would end that, it closes at once.
@@ -1142,6 +1187,8 @@ pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
         if is_maria(vm, this) {
             fail misused(mut vm, this, SQLSYNTAX_ERROR_EXCEPTION, "the value supplied for timeout is negative", "42000")
         }
+        // What isn't valid is closed.
+        hang_up(mut vm, this)
         return false
     }
     if not vm.goes_on() and vm.peek_i(this, IS_CLOSED) != 0 {
@@ -1380,7 +1427,10 @@ pub fn get_save_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ com/mysql/cj/jdbc/MysqlSavepoint.getSavepointId()I
 pub fn get_save_number(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     if (try vm.get_r(this, 0)) != NULL {
-        fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Only valid for unnamed savepoints.", "0A000")
+        if is_maria(vm, this) {
+            fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Only valid for unnamed savepoints.", "0A000")
+        }
+        fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Only named savepoints are supported.", "S1C00")
     }
     return vm.peek_i(this, 0)
 }
