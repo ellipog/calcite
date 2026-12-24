@@ -41,7 +41,7 @@ import world.damage.{Damage, DamageTypes}
 import world.entity_data.{Value}
 import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_fluid_tag_fluids, path_fluid_tag_names}
 import world.experience_orb.{Follower, Mask}
-import world.goals.{FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
+import world.goals.{FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, PlayerIndex, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_avoided_indexed, nearest_enemy, nearest_player, nearest_player_indexed, sees}
 import world.inside.{Rain, GatewayExit, Gateways}
 import world.entities.{Entities, Stabber}
 import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue, Ward, after_absorb, Warding}
@@ -1661,6 +1661,7 @@ pub fn main() {
     tempt_range_float(s)
     stab_invulnerable(s)
     dolphin_liquid(s)
+    player_index_parity(s)
     println("ok")
 }
 
@@ -2001,4 +2002,66 @@ fn dolphin_liquid(s: Setup) {
     }
     ensure(wanted >= 0, "a dolphin on the ground never wanted the still water, it wants {a.moves.wanted_x}, {a.moves.wanted_y}, {a.moves.wanted_z}")
     println("dolphin liquid: on the ground, it wanted the still water at tick {wanted}, not the flowing water")
+}
+
+// `PlayerIndex` indexed queries match linear `nearest_player` and `nearest_avoided` across
+// scattered players, visibility masks > 1.0, scaled boxes, temptations, ties, and wall LOS.
+fn player_index_parity(s: Setup) {
+    let grass = default_of(s.f, "minecraft:grass_block")
+    let stone = default_of(s.f, "minecraft:stone")
+    var wall = List<(i32, i32, i32, u32)>()
+    for y in 1..4 {
+        wall.push((3, y, 0, stone))
+    }
+    let w = World { set: wall, ground: grass }
+    var players = List<Follower>()
+    // 20 players in non-sorted X order with ties, spectators, creative, masks, temptations, and scaled boxes.
+    let xs: List<f64> = [500.0, -500.0, 5.5, 5.5, 10.5, -6.5, 4.5, 25.0, -12.0, 7.5, 100.0, -100.0, 2.5, 8.5, 14.0, -4.5, 6.5, 18.0, 0.5, 300.0]
+    for (idx, px) in xs.enumerate() {
+        var p = player(i32.wrap(idx) + 1, px, 0.5, idx == 2, idx == 6)
+        p.enemy = idx % 3 != 0
+        p.creative = idx == 4
+        if idx == 5 or idx == 9 {
+            p.tempts = TEMPT_COW
+        }
+        if idx == 13 {
+            p.masks = [Mask { types: [ZOMBIE], visibility: 2.0 }]
+        }
+        if idx == 15 {
+            p.bounds = some(Aabb { min_x: px - 2.5, min_y: 1.0, min_z: -2.0, max_x: px + 2.5, max_y: 3.0, max_z: 3.0 })
+        } else {
+            p.bounds = some(Aabb { min_x: px - 0.3, min_y: 1.0, min_z: 0.2, max_x: px + 0.3, max_y: 2.8, max_z: 0.8 })
+        }
+        players.push(p)
+    }
+    let index = PlayerIndex.build(players)
+    let lookers: List<Looker> = [
+        Looker { id: 99, kind: ZOMBIE, x: 0.5, y: 1.0, z: 0.5, eye_y: 2.74, mover: Mover { y: 1.0, fall: 0.0 } },
+        Looker { id: 98, kind: COW, x: 6.0, y: 1.0, z: 0.5, eye_y: 2.2, mover: Mover { y: 1.0, fall: 0.0 } },
+        Looker { id: 97, kind: ZOMBIE, x: 500.0, y: 1.0, z: 0.5, eye_y: 2.74, mover: Mover { y: 1.0, fall: 0.0 } },
+    ]
+    for who in lookers {
+        for range in [6.0, 12.0, 20.0] {
+            for (from_y, need_los) in [(who.y, false), (who.eye_y, false), (who.y, true)] {
+                var lin_s = Sensing()
+                var idx_s = Sensing()
+                let want = nearest_player(s.m, s.f, w, mut lin_s, who, players, range, from_y, need_los, 0u64)
+                let got = nearest_player_indexed(s.m, s.f, w, mut idx_s, who, players, index, range, from_y, need_los, 0u64)
+                ensure(got == want, "nearest_player_indexed mismatch at x={who.x} r={range} y={from_y} los={need_los}: got {got} want {want}")
+            }
+            var lin_t = Sensing()
+            var idx_t = Sensing()
+            let want_t = nearest_player(s.m, s.f, w, mut lin_t, who, players, range, who.y, false, TEMPT_COW)
+            let got_t = nearest_player_indexed(s.m, s.f, w, mut idx_t, who, players, index, range, who.y, false, TEMPT_COW)
+            ensure(got_t == want_t, "nearest_player_indexed tempt mismatch at x={who.x} r={range}: got {got_t} want {want_t}")
+
+            let box = Aabb { min_x: who.x - range, min_y: -3.0, min_z: who.z - range, max_x: who.x + range, max_y: 5.0, max_z: who.z + range }
+            var lin_a = Sensing()
+            var idx_a = Sensing()
+            let want_a = nearest_avoided(s.m, s.f, w, mut lin_a, who, players, range, box, false)
+            let got_a = nearest_avoided_indexed(s.m, s.f, w, mut idx_a, who, players, index, range, box, false)
+            ensure(got_a == want_a, "nearest_avoided_indexed mismatch at x={who.x} r={range}: got {got_a} want {want_a}")
+        }
+    }
+    println("ok player_index_parity")
 }

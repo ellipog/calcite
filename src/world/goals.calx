@@ -3216,6 +3216,175 @@ pub struct Looker {
     pub side: Allegiance = Allegiance()
 }
 
+/// Sorted-by-X spatial index over non-spectator alive players for mob goal queries.
+pub struct PlayerIndex {
+    /// `(x, index_in_players)` sorted by ascending `x`.
+    pub by_x: List<(f64, usize)> = List<(f64, usize)>()
+    /// Bitwise OR of `p.tempts` across all non-spectator alive players.
+    pub tempts_union: u64 = 0u64
+    /// Whether any non-spectator alive player has `p.enemy`.
+    pub has_enemy: bool = false
+    /// Upper bound on `p.visibility(kind)` across all non-spectator alive players (>= 1.0).
+    pub max_vis: f64 = 1.0
+    /// Upper bound on horizontal half-width of any player's bounding box (>= 0.3).
+    pub max_half_width: f64 = 0.3
+}
+
+impl PlayerIndex {
+    pub fn build(players: List<Follower>) -> PlayerIndex {
+        var by_x = List<(f64, usize)>()
+        by_x.reserve(players.len())
+        var tempts_union = 0u64
+        var has_enemy = false
+        var max_vis = 1.0
+        var max_half_width = 0.3
+        for (i, p) in players.enumerate() {
+            if p.spectator or p.dead {
+                continue
+            }
+            by_x.push((p.x, i))
+            tempts_union = tempts_union | p.tempts
+            if p.enemy {
+                has_enemy = true
+            }
+            if not p.masks.is_empty() {
+                var mv = 1.0
+                for mask in p.masks {
+                    let v = f64(mask.visibility)
+                    if v > 1.0 {
+                        mv *= v
+                    }
+                }
+                if mv > 10.0 { mv = 10.0 }
+                if mv > max_vis { max_vis = mv }
+            }
+            if let b = p.bounds {
+                let hw = (b.max_x - p.x).abs().max((p.x - b.min_x).abs())
+                if hw > max_half_width { max_half_width = hw }
+            }
+        }
+        by_x.sort_by(|a, b| a.0.total_cmp(b.0))
+        return PlayerIndex { by_x: by_x, tempts_union: tempts_union, has_enemy: has_enemy, max_vis: max_vis, max_half_width: max_half_width }
+    }
+
+    /// Original indices in `players` whose `x` lies in `[min_x, max_x]`, in ascending original
+    /// order so line-of-sight caching and tie-breaking match a full linear scan.
+    pub fn indices_in_x(self, min_x: f64, max_x: f64) -> List<usize> {
+        let n = self.by_x.len()
+        var lo: usize = 0
+        var hi: usize = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if self.by_x[mid].0 < min_x {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var out = List<usize>()
+        var k = lo
+        while k < n and self.by_x[k].0 <= max_x {
+            let idx = self.by_x[k].1
+            var pos = out.len()
+            out.push(idx)
+            while pos > 0 and out[pos - 1] > idx {
+                out[pos] = out[pos - 1]
+                pos -= 1
+            }
+            out[pos] = idx
+            k += 1
+        }
+        return out
+    }
+}
+
+/// `nearest_player` accelerated with `PlayerIndex`, preserving exact `sensing` order and ties.
+pub fn nearest_player_indexed<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, index: PlayerIndex, range: f64, from_y: f64, sight: bool, tempting: u64) -> i32? {
+    if tempting != 0u64 and (index.tempts_union & tempting) == 0u64 {
+        return none
+    }
+    let max_r = (range * index.max_vis).max(2.0)
+    let cand = index.indices_in_x(who.x - max_r, who.x + max_r)
+    if cand.is_empty() {
+        return none
+    }
+    var best = -1.0
+    var found: i32? = none
+    for pi in cand {
+        if players[pi].id == who.id or players[pi].spectator or players[pi].dead {
+            continue
+        }
+        if tempting != 0u64 and players[pi].tempts & tempting == 0u64 {
+            continue
+        }
+        let visibility = players[pi].visibility(who.kind)
+        let seen_within = if range * visibility > 2.0 { range * visibility } else { 2.0 }
+        let fx = who.x - players[pi].x
+        let fy = who.y - players[pi].y
+        let fz = who.z - players[pi].z
+        if fx * fx + fy * fy + fz * fz > seen_within * seen_within {
+            continue
+        }
+        if sight and not sees_player(m, f, blocks, mut sensing, who, players[pi]) {
+            continue
+        }
+        let ex = players[pi].x - who.x
+        let ey = players[pi].y - from_y
+        let ez = players[pi].z - who.z
+        let d = ex * ex + ey * ey + ez * ez
+        if best == -1.0 or d < best {
+            best = d
+            found = some(players[pi].id)
+        }
+    }
+    return found
+}
+
+/// `nearest_avoided` accelerated with `PlayerIndex`, preserving exact `sensing` order and ties.
+pub fn nearest_avoided_indexed<B: CollisionBlocks>(m: MovementStates, f: Facts, blocks: B, sensing: mut Sensing, who: Looker, players: List<Follower>, index: PlayerIndex, range: f64, near: Aabb, peaceful: bool, fox_trust: ((i64, i64)?, (i64, i64)?)? = none) -> i32? {
+    if peaceful or not index.has_enemy {
+        return none
+    }
+    let cand = index.indices_in_x(near.min_x - index.max_half_width, near.max_x + index.max_half_width)
+    if cand.is_empty() {
+        return none
+    }
+    var best = -1.0
+    var found: i32? = none
+    for pi in cand {
+        if players[pi].id == who.id or players[pi].spectator or players[pi].dead or not players[pi].enemy or who.side.allied(players[pi].side) {
+            continue
+        }
+        if let (first, second) = fox_trust {
+            if players[pi].discrete or (players[pi].uuid != none and (players[pi].uuid == first or players[pi].uuid == second)) {
+                continue
+            }
+        }
+        let half = 0.3
+        let b = players[pi].bounds ?? Aabb { min_x: players[pi].x - half, min_y: players[pi].y, min_z: players[pi].z - half, max_x: players[pi].x + half, max_y: players[pi].y + f64(players[pi].height), max_z: players[pi].z + half }
+        if not b.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
+            continue
+        }
+        let visibility = players[pi].visibility(who.kind)
+        let seen_within = if range * visibility > 2.0 { range * visibility } else { 2.0 }
+        let fx = who.x - players[pi].x
+        let fy = who.y - players[pi].y
+        let fz = who.z - players[pi].z
+        let d = fx * fx + fy * fy + fz * fz
+        if d > seen_within * seen_within {
+            continue
+        }
+        if not sees_player(m, f, blocks, mut sensing, who, players[pi]) {
+            continue
+        }
+        if best == -1.0 or d < best {
+            best = d
+            found = some(players[pi].id)
+        }
+    }
+    return found
+}
+
 /// `getNearestPlayer(TargetingConditions, mob, x, y, z)` with `forNonCombat().range(range)`, from
 /// the mob's x and z and `from_y`, its eyes' for `LookAtPlayerGoal` and its feet's for
 /// `TemptGoal`: of `players`, in the level's order, those seen by anyone, alive and not spectating,

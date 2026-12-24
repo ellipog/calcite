@@ -390,6 +390,7 @@ struct Columns {
     hopper_pending: Set<i64> = Set<i64>()
     chunk_hoppers_held: Map<i64, Set<i64>> = Map<i64, Set<i64>>()
     chunk_hoppers_pending: Map<i64, Set<i64>> = Map<i64, Set<i64>>()
+    spawner_ranges: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
     // The order a chunk the generator made puts its block entities in its map, its
     // `ProtoChunk`'s map's, as the `LevelChunk` made of it sets them, till it has a map of its own
     // (CAL-1212).
@@ -443,7 +444,7 @@ fn scan_saved(chunk: Chunk, bits: Shared<TickBits>?, table: BlockStates, sec: us
     return chunk.scan_random_ticks(table, sec, roll, speed, rv)
 }
 
-const TERRAIN_BUCKETS: usize = 256
+const TERRAIN_BUCKETS: usize = 1024
 
 // How many chunks may have changed since the terrain natural spawning keeps was made before a tick
 // that spawns nothing brings it up to date (CAL-2804).
@@ -460,7 +461,7 @@ fn spawn_lap(on: bool, at: mut Instant) -> u64 {
 
 fn terrain_bucket_of(k: i64) -> usize {
     let u = u64.wrap(k)
-    return usize.wrap(((u ^ (u >> 32)) * 0x9e3779b97f4a7c15u64) >> 56)
+    return usize.wrap(((u ^ (u >> 32)) * 0x9e3779b97f4a7c15u64) >> 54)
 }
 
 // One immutable read set per mob wave sequence, never the level's IO,
@@ -1703,7 +1704,13 @@ impl Columns {
         _ = self.shared_rests.remove(k)
         _ = self.shared_block_entities.remove(k)
         _ = self.occludes_masks.remove(k)
-        _ = self.block_entities.remove(k)
+        if let prev_be = self.block_entities.remove(k) {
+            if not self.spawner_ranges.is_empty() {
+                for (pos, _) in prev_be {
+                    _ = self.spawner_ranges.remove(pos.pack())
+                }
+            }
+        }
         _ = self.pending.remove(k)
         self.clear_chunk_hoppers_held(k)
         self.clear_chunk_hoppers_pending(k)
@@ -1842,6 +1849,13 @@ impl Columns {
         _ = self.occludes_masks.remove(k)
         let changed = self.remove_live(k)
         let entities = self.block_entities.remove(k)
+        if not self.spawner_ranges.is_empty() {
+            if let prev_be = entities {
+                for (pos, _) in prev_be {
+                    _ = self.spawner_ranges.remove(pos.pack())
+                }
+            }
+        }
         _ = self.orders.remove(k)
         let save_order = self.save_orders.remove(k)
         let waiting = self.pending.remove(k)
@@ -3503,7 +3517,7 @@ pub struct Level {
     weather_readiness_limit: usize = 0
     weather_loan_revisions: OpenHashMap<i64, (u64, bool)> = OpenHashMap<i64, (u64, bool)>()
     weather_sequence: u64 = 0
-    weather_dirty_log: List<(u64, i64)> = List<(u64, i64)>()
+    weather_dirty_log: OpenHashMap<i64, u64> = OpenHashMap<i64, u64>()
     weather_dirty_floor: u64 = 0u64
     weather_written_keys: List<i64> = List<i64>()
     terrain_flat_rev: u64 = u64.MAX
@@ -5090,12 +5104,16 @@ impl Level {
 
     fn record_weather_dirty(mut self, k: i64) {
         self.weather_sequence += 1
-        if self.weather_dirty_log.len() >= 512usize {
+        if self.weather_dirty_log.len() >= 4096usize and not self.weather_dirty_log.contains(k) {
             self.weather_dirty_log.clear()
             self.weather_dirty_floor = self.weather_sequence
         } else {
-            self.weather_dirty_log.push((self.weather_sequence, k))
+            self.weather_dirty_log.insert(k, self.weather_sequence)
         }
+    }
+
+    pub fn mark_weather_chunk_for_test(mut self, k: i64) {
+        self.mark_weather_chunk(k)
     }
 
     fn mark_weather_chunk(mut self, k: i64) {
@@ -5119,12 +5137,16 @@ impl Level {
         self.record_weather_dirty(k)
     }
 
+    pub fn has_weather_written(self) -> bool {
+        return not self.weather_written_keys.is_empty()
+    }
+
     pub fn weather_dirty_since(self, seen_seq: u64) -> (List<i64>, bool) {
         if seen_seq < self.weather_dirty_floor {
             return ([], true)
         }
         var out = List<i64>()
-        for (seq, k) in self.weather_dirty_log {
+        for (k, seq) in self.weather_dirty_log {
             if seq > seen_seq {
                 out.push(k)
             }
@@ -5217,11 +5239,13 @@ impl Level {
         if full {
             if not self.full_chunks.contains(k) {
                 self.weather_full_revision += 1
+                self.mark_weather_chunk(k)
             }
             self.full_chunks.insert(k)
         } else {
             if self.full_chunks.contains(k) {
                 self.weather_full_revision += 1
+                self.forget_weather_chunk(k)
             }
             self.full_chunks.remove(k)
         }
@@ -14468,6 +14492,7 @@ impl Level {
             }
             if Tag.Compound(after.copy()) == Tag.Compound(before.copy()) { return false }
             self.columns.block_entities[k].insert(pos, Tag.Compound(after))
+            _ = self.columns.spawner_ranges.remove(pos.pack())
             self.touched(k)
             self.block_updated(x, y, z)
             if let state = self.block_state(x, y, z) { self.data_given(x, y, z, state) }
@@ -14569,6 +14594,7 @@ impl Level {
             }
         }
         self.columns.block_entities[k].insert(pos, Tag.Compound(after.copy()))
+        _ = self.columns.spawner_ranges.remove(pos.pack())
         // A structure block's block takes the mode it loaded, `updateBlockState`, set with flags
         // 2, its block entity kept as loaded (CAL-952).
         if kind == "minecraft:structure_block" {
@@ -17233,6 +17259,9 @@ impl Level {
     }
 
     fn note_pos_mutated(mut self, p: i64) {
+        if not self.columns.spawner_ranges.is_empty() {
+            _ = self.columns.spawner_ranges.remove(p)
+        }
         self.note_inventory_mutated_keep_cooldown(p)
         if not self.hopper_cool_until.is_empty() {
             self.flush_hopper_cooldown(p)
@@ -19108,7 +19137,13 @@ impl Level {
             // draws from the level's random come between those of the block entities before and
             // after it in the list, as vanilla's do (CAL-752).
             if ticker == SPAWNER_TICKER {
-                let range = self.block_entity_int(t.pos.x, t.pos.y, t.pos.z, "RequiredPlayerRange") ?? 16
+                let range = if let cached = self.columns.spawner_ranges.get(p) {
+                    cached
+                } else {
+                    let v = self.block_entity_int(t.pos.x, t.pos.y, t.pos.z, "RequiredPlayerRange") ?? 16
+                    self.columns.spawner_ranges.insert(p, v)
+                    v
+                }
                 if not self.place.player_within(f64(t.pos.x) + 0.5, f64(t.pos.y) + 0.5, f64(t.pos.z) + 0.5, f64(range)) {
                     self.be_done(be_t0, t.kind, t.pos)
                     continue
@@ -19547,6 +19582,9 @@ impl Level {
 
     fn remove_binding(mut self, p: i64) {
         self.flush_hoppers()
+        if not self.columns.spawner_ranges.is_empty() {
+            _ = self.columns.spawner_ranges.remove(p)
+        }
         let old = self.bindings.remove(p) else return
         _ = self.resting.remove(p)
         if old.ticker == HOPPER_TICKER {
@@ -25768,6 +25806,9 @@ impl Level {
         self.mark_terrain_dirty(k)
         let Tag.Compound(given) = tag else return
         let pos = BlockPos { x: x, y: y, z: z }
+        if not self.columns.spawner_ranges.is_empty() {
+            _ = self.columns.spawner_ranges.remove(pos.pack())
+        }
         self.own_block_entity(k, pos)
         if not self.columns.block_entities[k].contains(pos) {
             return
@@ -29529,6 +29570,11 @@ impl Level {
         var rest = self.columns.rests.take(k) else return
         let order = self.columns.save_orders.remove(k)
         if let map = self.columns.block_entities.remove(k) {
+            if not self.columns.spawner_ranges.is_empty() {
+                for (pos, _) in map {
+                    _ = self.columns.spawner_ranges.remove(pos.pack())
+                }
+            }
             rest = rest.with_block_entities(saved_in_order(map, order))
         }
         saved.rest = some(rest)
@@ -37377,6 +37423,9 @@ impl BlockLevel for Level {
         } else {
             return
         }
+        if key == "RequiredPlayerRange" and not self.columns.spawner_ranges.is_empty() {
+            _ = self.columns.spawner_ranges.remove(pos.pack())
+        }
         if key == "id" {
             let hopper = is_hopper_tag(self.columns.block_entities[k][pos])
             self.columns.set_held_hopper(k, pos, hopper)
@@ -38270,6 +38319,9 @@ impl BlockLevel for Level {
         } else {
             return
         }
+        if key == "RequiredPlayerRange" and not self.columns.spawner_ranges.is_empty() {
+            _ = self.columns.spawner_ranges.remove(pos.pack())
+        }
         if key == "id" {
             let hopper = is_hopper_tag(self.columns.block_entities[k][pos])
             self.columns.set_held_hopper(k, pos, hopper)
@@ -38285,6 +38337,9 @@ impl BlockLevel for Level {
     fn remove_block_entity_value(mut self, x: i32, y: i32, z: i32, key: str) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
+        if key == "RequiredPlayerRange" and not self.columns.spawner_ranges.is_empty() {
+            _ = self.columns.spawner_ranges.remove(pos.pack())
+        }
         self.own_block_entity(k, pos)
         if let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) {
             if not tags.contains(key) {
