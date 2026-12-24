@@ -51,8 +51,11 @@ typedef struct Deadline {
     HANDLE thread;
     double ns_per_cycle;
     // The ticker's last look at the thread, on the real clock and its CPU clock, and how long it found
-    // it asleep or waiting on something so far.
+    // it asleep or waiting on something so far. `switched` is how often the thread had left its processor
+    // by then, where `seen` says a look has asked.
     uint64_t looked, looked_cpu, asleep;
+    uint32_t switched;
+    int seen;
 #elif defined(__APPLE__)
     mach_port_t thread;
 #else
@@ -294,8 +297,9 @@ int calcite_waits_read(uint64_t cpu, uint64_t wait) {
 #ifdef _WIN32
 // The reasons for a context switch, KWAIT_REASON's, of a thread that could have run on: its time slice
 // was over, another thread or an interrupt came first, or it let others go. A CPU limit on the process's
-// job shows as these too.
-static const uint64_t HELD_BACK_REASONS = 1ull << 30 | 1ull << 31 | 1ull << 32 | 1ull << 33 | 1ull << 38;
+// job shows as these too, or as its own, WrCpuRateControl, 24.
+static const uint64_t HELD_BACK_REASONS =
+    1ull << 24 | 1ull << 30 | 1ull << 31 | 1ull << 32 | 1ull << 33 | 1ull << 38;
 
 static _Thread_local HANDLE switches;
 static _Thread_local int switches_asked;
@@ -304,6 +308,7 @@ static INIT_ONCE switches_once = INIT_ONCE_STATIC_INIT;
 
 static void WINAPI end_switches(void *handle) {
     if (handle) DisableThreadProfiling(handle);
+    switches = NULL;
 }
 
 static BOOL CALLBACK make_switches_slot(INIT_ONCE *once, void *arg, void **out) {
@@ -414,9 +419,10 @@ static void begin_cpu(Deadline *d, uint64_t reading, uint64_t limit) {
 }
 
 #ifdef _WIN32
-// Whether the thread sleeps or waits on something now, and not for a processor. 1 where Windows doesn't
-// say, as all of a call's time is its own then.
-static int thread_asleep(HANDLE thread) {
+// Whether the call's thread sleeps or waits on something now, and not for a processor, or did so last if
+// it left its processor since the last look. 1 where Windows doesn't say, as all of a call's time is its
+// own then.
+static int thread_asleep(Deadline *d) {
     typedef LONG(WINAPI * Query)(HANDLE, int, void *, ULONG, ULONG *);
     // Only the tickers ask, and each would find the same.
     static Query query;
@@ -427,22 +433,26 @@ static int thread_asleep(HANDLE thread) {
         if (!ask) return 1;
         __atomic_store_n(&query, ask, __ATOMIC_RELAXED);
     }
-    // ThreadSystemThreadInformation, a SYSTEM_THREAD_INFORMATION: its ThreadState is at byte 68, where 5
-    // is Waiting.
+    // ThreadSystemThreadInformation, a SYSTEM_THREAD_INFORMATION: its ContextSwitches are at byte 64, its
+    // ThreadState at 68, where 5 is Waiting, and its WaitReason at 72, which stays once the wait is over.
     uint64_t info[10] = { 0 };
-    if (ask(thread, 40, info, sizeof info, NULL) < 0) return 1;
-    return (uint32_t)(info[8] >> 32) == 5;
+    if (ask(d->thread, 40, info, sizeof info, NULL) < 0) return 1;
+    uint32_t switched = (uint32_t)info[8], state = (uint32_t)(info[8] >> 32), why = (uint32_t)info[9];
+    // Before the first look, what it waited for last may be from before the call.
+    int left = d->seen && switched != d->switched;
+    d->seen = 1;
+    d->switched = switched;
+    return (state == 5 || left) && !(why < 64 && HELD_BACK_REASONS >> why & 1);
 }
 
-// Looks at the call's thread, another one: if it's asleep, so was it for all the time off its processor
-// since the last look. A look comes each millisecond, so that's right to within one, and over many short
-// sleeps it evens out.
+// Looks at the call's thread, another one, each millisecond: if it sleeps, or did last, all its time off
+// its processor since the last look was the call's own.
 static void look(Deadline *d, uint64_t now) {
     if (d->cpu_clock <= 0 || now < d->looked + 1000000) return;
     uint64_t cpu = cpu_ns(d);
     uint64_t ran = cpu > d->looked_cpu ? cpu - d->looked_cpu : 0;
     uint64_t went = now - d->looked;
-    if (went > ran && thread_asleep(d->thread)) d->asleep += went - ran;
+    if (thread_asleep(d) && went > ran) d->asleep += went - ran;
     d->looked = now;
     d->looked_cpu = cpu;
 }
@@ -521,6 +531,7 @@ static enum Expiry budget_expiry(const Deadline *d, uint64_t wall) {
 // `now` on the clock the call is timed on. With `fresh`, what its thread waited for a processor since
 // it last read that is off it too, which reads a file, so only a call that's over asks for it. On
 // Windows that's what's left once the thread's CPU time and the time it was found asleep are taken away.
+// The call's own thread asks for its reasons there instead.
 static uint64_t call_time(const Deadline *d, uint64_t now, int fresh) {
     uint64_t seen = __atomic_load_n(&d->waits->wait, __ATOMIC_ACQUIRE);
     uint64_t wall = now - __atomic_load_n(&d->waits->held, __ATOMIC_RELAXED);
@@ -529,6 +540,11 @@ static uint64_t call_time(const Deadline *d, uint64_t now, int fresh) {
     uint64_t took = wall - d->began_wall;
 #ifdef _WIN32
     (void)seen;
+    if (d->waits == &waits) {
+        calcite_waits_switches();
+        wall = now - waits.held;
+        return wall < d->began_wall ? d->began_wall : wall;
+    }
     if (d->cpu_clock <= 0) return wall;
     uint64_t cpu = cpu_ns(d);
     if (cpu < d->began_cpu) return wall;
