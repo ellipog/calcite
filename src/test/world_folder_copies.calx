@@ -1,0 +1,124 @@
+/// Checks deleting and copying the folders of worlds that aren't open for a plugin's call (CAL-2839),
+/// with no server: what's refused, what goes along, and that a stop at any step leaves a world whole or
+/// gone, and never half a copy.
+module test.world_folder_copies
+
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{copy_dir_all, exists, is_dir, is_file, list, make_dir_all, make_link, read_text, remove_dir_all, rename, temp_dir, write_text}
+import std.hash.{sha256}
+import std.path.{join}
+import storage.world_templates.{FolderProblem, clone_world, is_managed, look_to_clone, look_to_remove, mark_managed, remove_world}
+
+fn place(root: String, path: str) -> String {
+    var at = join(join(root, "dimensions"), "minecraft")
+    for part in path.split("/") { at = join(at, part) }
+    return at
+}
+
+fn world(root: String, path: str, is_made: bool) -> String {
+    let at = place(root, path)
+    for part in ["region", "entities", "poi", "data/raids"] { make_dir_all(join(at, part))! }
+    write_text(join(at, "region/r.0.0.mca"), "chunks of {path}")!
+    write_text(join(at, "data/raids/one.dat"), "raids")!
+    write_text(join(at, "uid.dat"), "whose it is")!
+    if is_made {
+        write_text(join(at, "calcite-world.dat"), "settings")!
+        mark_managed(at.copy())!
+    }
+    return at
+}
+
+fn removable(root: String, path: str) -> String {
+    return match look_to_remove(root, "minecraft", String(path)) {
+        ok(is_made) => "made {is_made}",
+        err(why) => problem(why),
+    }
+}
+
+fn problem(why: FolderProblem) -> String {
+    return match why {
+        Missing => String("missing"),
+        Refused(what) => "refused {what}",
+        Failed(what) => "failed {what}",
+    }
+}
+
+fn removed(root: String, path: str) -> String {
+    return if let err(why) = remove_world(root, "minecraft", String(path)) { problem(why) } else { String("done") }
+}
+
+fn copied(root: String, from: str, to: str, is_open: bool) -> String {
+    let target = match look_to_clone(root.copy(), "minecraft", String(to)) { ok(at) => at, err(why) => return problem(why) }
+    return if let err(why) = clone_world(root, "minecraft", String(from), target, is_open) { problem(why) } else { String("done") }
+}
+
+// Where the world `path` is while it's being deleted.
+fn aside(root: String, path: str) -> String {
+    return join(root, ".calcite-world-ops/{hex(sha256("minecraft:{path}".to_bytes()))}-deleted")
+}
+
+fn is(got: String, want: String) {
+    assert(got == want, "it's {got} and not {want}")
+}
+
+pub fn main() {
+    let root = temp_dir()!
+    let arena = world(root, "arena", true)
+    let brought = world(root, "brought", false)
+
+    is(removable(root, "arena"), String("made true"))
+    is(removable(root, "brought"), String("made false"))
+    is(removable(root, "nowhere"), String("missing"))
+    is(removable(root, "arena/deep"), "refused {arena} is another world")
+
+    // The files of a copy are the world's, but for whose it is, and it's the server's.
+    is(copied(root, "arena", "kept/twin", false), String("done"))
+    let twin = place(root, "kept/twin")
+    var names = list(twin.copy())!
+    names.sort()
+    assert(names == [String("calcite-world-managed"), String("calcite-world.dat"), String("data"), String("entities"), String("poi"), String("region")], "a copy has {names}")
+    assert(read_text(join(twin, "region/r.0.0.mca"))! == some(String("chunks of arena")) and read_text(join(twin, "data/raids/one.dat"))! == some(String("raids")))
+    is(copied(root, "arena", "kept/twin", false), "refused {twin} already exists")
+    is(copied(root, "nowhere", "other", false), String("missing"))
+    is(copied(root, "arena", "arena/deep", false), "refused {arena} is another world")
+    // One the server didn't make has no settings yet, so it's opened with those it's given.
+    is(copied(root, "brought", "named", true), String("done"))
+    let named = place(root, "named")
+    assert(is_managed(named.copy()) and not exists(join(named, "calcite-world.dat")))
+
+    // A world with others in its folder, and one with a link.
+    is(removable(root, "kept"), "refused another world is in {twin}")
+    is(removed(root, "kept"), "refused another world is in {twin}")
+    assert(is_file(join(twin, "calcite-world.dat")))
+    if os() != "windows" {
+        make_link(brought.copy(), join(named, "elsewhere"))!
+        is(removed(root, "named"), "refused {join(named, "elsewhere")} is not a regular file or directory")
+        assert(is_dir(brought.copy()) and is_dir(named.copy()))
+    }
+
+    // Stopped as it was copied: what's there is no world, and doesn't stand in the way.
+    make_dir_all(join(root, "dimensions/minecraft/~calcite-clone/region"))!
+    write_text(join(root, "dimensions/minecraft/~calcite-clone/region/r.9.9.mca"), "half")!
+    is(copied(root, "arena", "third", false), String("done"))
+    assert(not exists(join(root, "dimensions/minecraft/~calcite-clone")) and not exists(join(root, "dimensions/minecraft/third/region/r.9.9.mca")))
+
+    // Stopped after it was moved aside: it's gone, and the rest goes as the name's used next.
+    copy_dir_all(arena.copy(), join(root, "saved"))!
+    make_dir_all(join(root, ".calcite-world-ops"))!
+    rename(arena.copy(), aside(root, "arena"))!
+    is(removable(root, "arena"), String("missing"))
+    assert(not exists(aside(root, "arena")))
+    rename(join(root, "saved"), arena.copy())!
+    rename(join(root, "dimensions/minecraft/third"), aside(root, "third"))!
+    is(copied(root, "arena", "third", false), String("done"))
+    assert(not exists(aside(root, "third")) and is_dir(join(root, "dimensions/minecraft/third/region")))
+
+    is(removed(root, "arena"), String("done"))
+    assert(not exists(arena) and not exists(aside(root, "arena")))
+    is(removed(root, "arena"), String("missing"))
+    is(removed(root, "brought"), String("done"))
+    assert(not exists(brought) and is_dir(twin))
+    remove_dir_all(root)!
+    println("ok")
+}

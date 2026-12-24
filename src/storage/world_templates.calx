@@ -269,3 +269,138 @@ pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: ow
         try replace_world(stage, target, backup_for(root, name, "previous"))
     }
 }
+
+/// Why a world's folder isn't removed or copied for a plugin's call.
+pub enum FolderProblem {
+    /// There's no such folder.
+    Missing
+    /// It isn't one that may be, or not now.
+    Refused(String)
+    /// The disk didn't let it.
+    Failed(String)
+}
+
+impl FolderProblem {
+    pub fn words(self) -> String {
+        return match self {
+            Missing => String("there's no such world"),
+            Refused(why) => why.copy(),
+            Failed(why) => why.copy(),
+        }
+    }
+}
+
+// Where the world `namespace:path` has its folder, whether it's there or not, with those it's in made
+// where `makes` says so. A world can't be inside another.
+fn place_of(root: String, namespace: String, path: String, makes: bool) -> String ! FolderProblem {
+    var at = root.copy()
+    let parts = "dimensions/{namespace}/{path}".split("/")
+    for i in 0..parts.len() {
+        at = join(at, parts[i].copy())
+        if i + 1 == parts.len() { break }
+        match kind(at.copy()) {
+            ok(some(Kind.Dir)) => {},
+            ok(none) => {
+                if not makes { fail FolderProblem.Missing }
+                if let err(why) = directory(at.copy()) { fail FolderProblem.Failed(why) }
+            },
+            _ => fail FolderProblem.Refused("{at} is not a directory"),
+        }
+        let ok(none) = kind(join(at.copy(), "calcite-world.dat")) else fail FolderProblem.Refused("{at} is another world")
+    }
+    return at
+}
+
+// Fails unless `folder` has only files and folders, so no link to anything elsewhere, and no folder of
+// another world. `is_world` for the world's own, which may have a `region` and settings.
+fn only_own(folder: String, is_world: bool) ! FolderProblem {
+    let names = match list(folder.copy()) { ok(all) => all, err(e) => fail FolderProblem.Failed("{folder}: {e}") }
+    if not is_world and (names.contains("region") or names.contains("calcite-world.dat")) {
+        fail FolderProblem.Refused("another world is in {folder}")
+    }
+    for name in names {
+        let at = join(folder.copy(), name)
+        match kind(at.copy()) {
+            ok(some(Kind.Dir)) => try only_own(at, false),
+            ok(some(Kind.File)) => {},
+            _ => fail FolderProblem.Refused("{at} is not a regular file or directory"),
+        }
+    }
+}
+
+/// Looks whether the folder of the closed world `namespace:path` can be removed, with nothing of it
+/// changed but what a crash cut short put right. Gives whether the server made it.
+pub fn look_to_remove(root: String, namespace: String, path: String) -> bool ! FolderProblem {
+    let target = try place_of(root.copy(), namespace.copy(), path.copy(), false)
+    if let err(why) = recover_world(root, "{namespace}:{path}", target.copy()) { fail FolderProblem.Failed(why) }
+    match kind(target.copy()) {
+        ok(some(Kind.Dir)) => {},
+        ok(none) => fail FolderProblem.Missing,
+        _ => fail FolderProblem.Refused("{target} is not a directory"),
+    }
+    let ok(none) = pin_read(target.copy()) else fail FolderProblem.Refused(String("a storage provider keeps it"))
+    try only_own(target.copy(), true)
+    return is_managed(target)
+}
+
+/// Removes that folder, whole or not at all: it's moved aside first, and what can't be cleared away then
+/// goes as the name's used next.
+pub fn remove_world(root: String, namespace: String, path: String) ! FolderProblem {
+    _ = try look_to_remove(root.copy(), namespace.copy(), path.copy())
+    let target = try place_of(root.copy(), namespace.copy(), path.copy(), false)
+    let name = "{namespace}:{path}"
+    if let err(why) = directory(join(root.copy(), ".calcite-world-ops")) { fail FolderProblem.Failed(why) }
+    if let err(why) = publish(target, backup_for(root.copy(), name.copy(), "deleted")) { fail FolderProblem.Failed(why) }
+    if let err(_) = clear_deleted(root, name) {}
+}
+
+// What a copy of a world is called till it's moved in, as `NEW`.
+const CLONE: str = "~calcite-clone"
+
+/// The folder a copy of the world `namespace:path` can go to, which isn't there yet.
+pub fn look_to_clone(root: String, namespace: String, path: String) -> String ! FolderProblem {
+    let target = try place_of(root.copy(), namespace.copy(), path.copy(), true)
+    if let err(why) = recover_world(root, "{namespace}:{path}", target.copy()) { fail FolderProblem.Failed(why) }
+    let ok(none) = kind(target.copy()) else fail FolderProblem.Refused("{target} already exists")
+    return target
+}
+
+/// Copies the folder of the world `namespace:path` to `target`, from `look_to_clone`, whole or not at
+/// all. Its chunks, mobs, points of interest and data go with it, and the settings it was made with,
+/// where it has them. Nothing else does. `is_open` for a world that's open, whose files are as saved.
+pub fn clone_world(root: String, namespace: String, path: String, target: String, is_open: bool) ! FolderProblem {
+    let source = try place_of(root.copy(), namespace.copy(), path.copy(), false)
+    if not is_open {
+        if let err(why) = recover_world(root, "{namespace}:{path}", source.copy()) { fail FolderProblem.Failed(why) }
+    }
+    match kind(source.copy()) {
+        ok(some(Kind.Dir)) => {},
+        ok(none) => fail FolderProblem.Missing,
+        _ => fail FolderProblem.Refused("{source} is not a directory"),
+    }
+    let ok(none) = pin_read(source.copy()) else fail FolderProblem.Refused(String("a storage provider keeps it"))
+    let stage = join(parent_dir(target.copy()) ?? ".", CLONE)
+    if let err(why) = clone_parts(source, stage.copy()) {
+        if let err(_) = clear_stage(stage) {}
+        fail FolderProblem.Failed(why)
+    }
+    if let err(why) = publish(stage, target) { fail FolderProblem.Failed(why) }
+}
+
+fn clone_parts(source: String, stage: String) ! String {
+    var gate: Receiver<bool>? = none
+    try clear_stage(stage.copy())
+    try directory(stage.copy())
+    for part in ["region", "entities", "poi", "data"] {
+        let from = join(source.copy(), String(part))
+        let to = join(stage.copy(), String(part))
+        match kind(from.copy()) {
+            ok(none) => try directory(to),
+            ok(some(Kind.Dir)) => try files_from(from, to, mut gate),
+            _ => fail "{from} is not a directory",
+        }
+    }
+    let settings = join(source, "calcite-world.dat")
+    if let ok(some(Kind.File)) = kind(settings.copy()) { try copy_file(settings, join(stage.copy(), "calcite-world.dat"), mut gate) }
+    try mark_managed(stage)
+}

@@ -991,3 +991,40 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 | `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
 
 结果： `bytes`. 该部分的数据，为 NBT 复合标签。
+
+## world_remove
+
+在调用等待期间删除一个未打开的世界的文件夹。之后该名称可以用于新的世界。它会先一步移到别处，因此服务器中途停止时，世界要么完整保留，要么已被删除。对于不是由服务器创建的文件夹，例如手动复制进来的，插件还需要 `whole_world`。没有该文件夹时返回 `not_found`；没有该权限或是服务器自己的世界时返回 `denied`；世界已打开或正在打开、由存储提供者保存，或其文件夹中有另一个世界或链接时返回 `conflict`；磁盘出错时返回 `io_error`；其他情况与 `world_open` 相同。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 世界的 ID，可以是任何命名空间。 |
+
+成功时返回 0。
+
+## world_clone
+
+在调用等待期间把一个世界的文件夹复制为新的名称。它的区块、生物、兴趣点和数据以及创建时的设置会一并复制，用 `world_open` 打开副本。已打开的世界会先保存。副本在旁边制作完成后整个移入，因此服务器中途停止时不会留下残缺的副本。对于不是由服务器创建的文件夹，插件还需要 `whole_world`。没有该世界时返回 `not_found`；新名称已被使用或该世界由存储提供者保存时返回 `conflict`；无法保存或磁盘出错时返回 `io_error`；其他情况与 `world_remove` 相同。原因见 `last_error`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `from` | `str` | 要复制的世界的 ID，无论是否打开。 |
+| `to` | `str` | 副本的 ID，可以是任何命名空间。 |
+
+成功时返回 0。

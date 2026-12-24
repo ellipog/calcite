@@ -340,7 +340,8 @@ import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
-import storage.world_templates.{stage_new, write_settings}
+import server.i18n.{log_world_folder_slow}
+import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, remove_world as remove_world_folder, stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
@@ -4017,6 +4018,22 @@ impl LentChunks for ChunkLoads {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
         let status = network.value.plugin_world_close(world, save, by, mut b, mut before)
+        unsafe { _ = network.into_ptr() }
+        return status
+    }
+
+    fn remove_world(self, name: Identifier, whole: bool, by: String, why: mut String) -> i32 {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let status = network.value.plugin_world_remove(name, whole, by, mut why)
+        unsafe { _ = network.into_ptr() }
+        return status
+    }
+
+    fn clone_world(self, from: Identifier, to: Identifier, whole: bool, by: String, b: mut Bindings, before: mut BeforeClosing, why: mut String) -> i32 {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let status = network.value.plugin_world_clone(from, to, whole, by, mut b, mut before, mut why)
         unsafe { _ = network.into_ptr() }
         return status
     }
@@ -40499,6 +40516,161 @@ impl Network {
         return status
     }
 
+    // Why the folder of a world called `name` can't be deleted or made for a plugin's call, as there's one
+    // of that name open, on its way or waiting for its journal: `STATUS_OK` where there's none.
+    fn world_name_taken(self, name: Identifier, why: mut String) -> i32 {
+        let opens = if let d = self.driver.value { d.host.bindings.world_opens.copy() } else { none }
+        let current = opens else return STATUS_UNSUPPORTED
+        for main in ["overworld", "the_nether", "the_end"] {
+            if name.namespace == "minecraft" and name.path == main {
+                why.push_str("it's the server's own")
+                return STATUS_DENIED
+            }
+        }
+        if current.value.contains(name) or self.world.dimension_of(name) != none {
+            why.push_str("a world of that name is open or on its way")
+            return STATUS_CONFLICT
+        }
+        if let waits = self.deferred_worlds.find(name.to_string()) {
+            why.push_str(waits)
+            return STATUS_CONFLICT
+        }
+        // Another server's journal could write into the folder again.
+        if not self.journal_alone() {
+            why.push_str("the rescue folder holds the journal of another start")
+            return STATUS_CONFLICT
+        }
+        return STATUS_OK
+    }
+
+    fn folder_problem(problem: FolderProblem, why: mut String) -> i32 {
+        why.push_str(problem.words())
+        return match problem {
+            Missing => STATUS_NOT_FOUND,
+            Refused(_) => STATUS_CONFLICT,
+            Failed(_) => STATUS_IO_ERROR,
+        }
+    }
+
+    // Says so in the log where work with the folder of the world `name`, for a call of the plugin `by`
+    // that waited since `began`, took longer than a tick has.
+    fn say_world_folder_slow(mut self, name: Identifier, by: String, began: Instant) {
+        let ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
+        if ms > 50 { self.logs.push(Entry.warn(log_world_folder_slow(self.locale, by, name.to_string(), ms))) }
+    }
+
+    // Deletes the folder of the closed world `name` for a call in the server scope of the plugin `by`,
+    // which waits for it (CAL-2839), with what the rescue journal has of it gone first, as `WORLD_DELETE`
+    // does off the tick.
+    fn plugin_world_remove(mut self, name: Identifier, whole: bool, by: String, why: mut String) -> i32 {
+        let may = self.worlds_may_change()
+        if may != STATUS_OK { return may }
+        let taken = self.world_name_taken(name, mut why)
+        if taken != STATUS_OK { return taken }
+        let root = self.dynamic_root.copy() else return STATUS_UNSUPPORTED
+        let began = unsafe { Instant.now() }
+        match look_to_remove(root.copy(), name.namespace.copy(), name.path.copy()) {
+            ok(is_made) => if not is_made and not whole {
+                why.push_str("the server didn't make that folder, which only a plugin with whole_world may delete")
+                return STATUS_DENIED
+            },
+            err(problem) => return Network.folder_problem(problem, mut why),
+        }
+        if let journal = self.journal_of(name) {
+            var records = journal
+            if let err(problem) = records.forget() {
+                why.push_str(problem)
+                return STATUS_IO_ERROR
+            }
+        }
+        if let err(problem) = remove_world_folder(root, name.namespace.copy(), name.path.copy()) { return Network.folder_problem(problem, mut why) }
+        if let driver = mut self.driver.value { driver.host.forget_world_uuid(name.to_string()) }
+        self.say_world_folder_slow(name, by, began)
+        return STATUS_OK
+    }
+
+    // Copies the folder of the world `from` to `to` for a call in the server scope of the plugin `by`,
+    // which waits for it (CAL-2839). An open one is saved first, with what the call did `before`, and
+    // nothing writes to it till it's copied.
+    fn plugin_world_clone(mut self, from: Identifier, to: Identifier, whole: bool, by: String, b: mut Bindings, before: mut BeforeClosing, why: mut String) -> i32 {
+        let may = self.worlds_may_change()
+        if may != STATUS_OK { return may }
+        let taken = self.world_name_taken(to, mut why)
+        if taken != STATUS_OK { return taken }
+        let root = self.dynamic_root.copy() else return STATUS_UNSUPPORTED
+        let began = unsafe { Instant.now() }
+        let open = self.world.dimension_of(from)
+        if open == none {
+            let opens = if let d = self.driver.value { d.host.bindings.world_opens.copy() } else { none }
+            if let current = opens {
+                if current.value.contains(from) {
+                    why.push_str("the world is on its way")
+                    return STATUS_CONFLICT
+                }
+            }
+            if let waits = self.deferred_worlds.find(from.to_string()) {
+                why.push_str(waits)
+                return STATUS_CONFLICT
+            }
+            match look_to_remove(root.copy(), from.namespace.copy(), from.path.copy()) {
+                ok(is_made) => if not is_made and not whole {
+                    why.push_str("the server didn't make that folder, which only a plugin with whole_world may copy")
+                    return STATUS_DENIED
+                },
+                err(problem) => return Network.folder_problem(problem, mut why),
+            }
+        }
+        let target = match look_to_clone(root.copy(), to.namespace.copy(), to.path.copy()) {
+            ok(folder) => folder,
+            err(problem) => return Network.folder_problem(problem, mut why),
+        }
+        var status = STATUS_OK
+        if let d = open {
+            if self.provider_dimensions.contains(d) or self.shared_provider_dimensions.contains(d) {
+                why.push_str("a storage provider keeps it")
+                return STATUS_CONFLICT
+            }
+            status = self.copy_open_world(d, target, by, mut b, mut before, mut why)
+        } else if let err(problem) = clone_world_folder(root, from.namespace.copy(), from.path.copy(), target, false) {
+            status = Network.folder_problem(problem, mut why)
+        }
+        self.say_world_folder_slow(to, by, began)
+        return status
+    }
+
+    // Saves the level `d` and copies its folder to `target` before anything else is written to it, as
+    // `plugin_world_close` saves one it closes.
+    fn copy_open_world(mut self, d: usize, target: String, by: String, b: mut Bindings, before: mut BeforeClosing, why: mut String) -> i32 {
+        let root = self.dynamic_root.copy() else return STATUS_UNSUPPORTED
+        let rules = self.rule_window
+        self.close_rules()
+        self.give_back_draws(b.draws)
+        self.loading_for_plugin = true
+        let previous = self.sequences_at
+        self.do_before_closing(d, true, by, before)
+        before.done = true
+        self.levels[d].hold_terrain(true)
+        self.wait_for_level(d)
+        var status = self.flush_level(d)
+        if status == STATUS_CONFLICT { why.push_str("the server still loads or makes chunks of it") }
+        if status == STATUS_OK {
+            let id = self.world.dims[d].id.copy()
+            if let err(problem) = clone_world_folder(root, id.namespace, id.path, target, true) { status = Network.folder_problem(problem, mut why) }
+        }
+        self.levels[d].hold_terrain(false)
+        self.restore_sequences(previous)
+        self.loading_for_plugin = false
+        let fresh = self.lend_draws()
+        if b.draws != none {
+            b.draws = some(fresh)
+            if let driver = mut self.driver.value { driver.host.bindings.draws = some(fresh) }
+        }
+        self.frame_block_rules(false)
+        if rules { self.open_rules() }
+        self.lend_worlds_again(mut b)
+        return status
+    }
+
     fn players_in(self, d: usize) -> bool {
         for entry in self.connections {
             let cell = entry else continue
@@ -48623,15 +48795,25 @@ impl Network {
     // had written took every chunk staged for the journal, nothing's staged between that and the
     // close, and the snapshots kept of unloaded chunks went with the level.
     fn world_journal(mut self, d: usize) -> WorldJournal? {
+        let id = self.world.dims[d].id.copy()
+        return self.journal_of(id)
+    }
+
+    // The same for the closed world `id`, whichever start had it open last.
+    fn journal_of(mut self, id: Identifier) -> WorldJournal? {
         let steps = self.lifecycle_steps_for_test.take()
         let setup = self.journal_setup else return none
         let saving = self.saving else return none
-        return some(WorldJournal { saver: saving.flusher(), world: self.dim_folder(d), rescue: setup.folder.copy(), logs: self.dynamic_log(d), steps: steps })
+        return some(WorldJournal { saver: saving.flusher(), world: "dimensions/{id.namespace}/{id.path}", rescue: setup.folder.copy(), logs: Network.entity_log_of(id), steps: steps })
     }
 
     // The prefix of the journals the entity thread of the dynamic world `d` keeps.
     fn dynamic_log(self, d: usize) -> String {
-        return "entities-dynamic-{hashed(self.world.dims[d].id.to_string().to_bytes())}"
+        return Network.entity_log_of(self.world.dims[d].id)
+    }
+
+    fn entity_log_of(id: Identifier) -> String {
+        return "entities-dynamic-{hashed(id.to_string().to_bytes())}"
     }
 
     fn settle_world_lifecycle(mut self) {
@@ -48681,6 +48863,11 @@ impl Network {
                 if in_world(c) and c.player.dim == d { return STATUS_CONFLICT }
             }
         }
+        return self.flush_level(d)
+    }
+
+    // Saves all of the level `d` and waits till it's on the disk, with nothing on its way.
+    fn flush_level(mut self, d: usize) -> i32 {
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
         self.save_dimension(d)
