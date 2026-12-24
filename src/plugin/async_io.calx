@@ -3,9 +3,9 @@
 /// tick, whose results enter it as recorded inputs, so `--replay` gives every plugin the same
 /// results at the same ticks with no network, disk or database.
 ///
-/// - **Off the tick.** A driver started on first use polls requests and sockets. File and SQL
+/// - **Off the tick.** A driver started on first use waits on requests and sockets. File and SQL
 ///   work, making resource packs (`plugin.packs`), TCP hostname lookups and WebSocket close
-///   handshakes run on separate threads.
+///   handshakes run on separate threads, which wake it.
 /// - **Starting.** The global phase starts an operation at once. A region's tick queues it in its
 ///   `IoQueue`, with a handle the queue makes from the region's ID, and the barrier starts each
 ///   region's in ascending region order, so handles and order don't depend on threads.
@@ -46,11 +46,11 @@ import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Address, Conn, Event, Ip, Net, Udp, resolve}
+import std.net.{Address, Conn, Event, Ip, Net, Udp, Waker, resolve}
 import std.path
 import std.sqlite.{Value}
 import std.text.mutf8
-import std.thread.{Task, set_name as thread_name, sleep}
+import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
 
 /// The most operations a plugin may have in flight at once.
@@ -452,6 +452,8 @@ pub struct UdpInbox {
     messages: usize = 0
     handle: u64
     batch: Writer? = none
+    // Whether some came since the last cut that there's no room for.
+    crowded: bool = false
 }
 
 impl UdpInbox {
@@ -486,15 +488,21 @@ impl UdpInbox {
     }
 
     pub fn accept(mut self, from: Address, data: List<u8>, next: mut u64) {
-        if data.len() > MAX_DATAGRAM or self.messages >= BATCH_MESSAGES { return }
+        if data.len() > MAX_DATAGRAM { return }
         let current_bytes = if let b = self.batch { b.len() } else { 0usize }
-        if current_bytes + 10 + data.len() > BATCH_BYTES { return }
+        if self.messages >= BATCH_MESSAGES or current_bytes + 10 + data.len() > BATCH_BYTES {
+            self.crowded = true
+            return
+        }
         let key = from.to_string()
         var route = self.routes.get(key) ?? 0u64
         var replied = false
         if route != 0 {
             let (used_msgs, used_bytes) = self.peer_counts.get(route) ?? (0usize, 0usize)
-            if used_msgs >= PEER_BATCH_MESSAGES or used_bytes + data.len() > PEER_BATCH_BYTES { return }
+            if used_msgs >= PEER_BATCH_MESSAGES or used_bytes + data.len() > PEER_BATCH_BYTES {
+                self.crowded = true
+                return
+            }
             if let existing = self.peers.get(route) { replied = existing.replied }
         } else {
             if next == 0xffffffffffffffffu64 { return }
@@ -517,6 +525,7 @@ impl UdpInbox {
 
     pub fn collect(mut self) -> List<u8>? {
         self.cut += 1
+        self.crowded = false
         self.peer_counts.clear()
         if self.cut % 20 == 0 {
             var stale = List<u64>()
@@ -548,7 +557,8 @@ impl UdpInbox {
 // --- the driver ----------------------------------------------------------------------------------
 
 // What the driver thread is asked: to start an operation, by its handle, to send on a socket, to
-// cancel one, to hand over what's completed, or to stop.
+// cancel one, to hand over what's completed, now for the cut or as soon as there's something, or to
+// stop.
 enum Command {
     Http(u64, HttpAsk)
     Work(u64, Job)
@@ -563,7 +573,34 @@ enum Command {
     Send(u64, List<u8>)
     Cancel(u64)
     Collect(Sender<List<(u64, List<u8>, bool)>>)
+    Await(Sender<List<(u64, List<u8>, bool)>>, Limit)
     Stop(Sender<bool>)
+}
+
+// Until when somebody waits.
+struct Limit {
+    began: Instant
+    ns: u64
+}
+
+impl Limit {
+    fn left(self) -> u64 {
+        let gone = unsafe { Instant.now() }.nanos_since(self.began)
+        return if gone < self.ns { self.ns - gone } else { 0 }
+    }
+}
+
+// A queue whose taker also waits for its sockets, so each message wakes it.
+struct Line<T: Send> {
+    to: Sender<T>
+    waker: Waker?
+}
+
+impl<T: Send> Line<T> {
+    fn send(mut self, m: own T) {
+        self.to.send(m)
+        if let w = self.waker { w.wake() }
+    }
 }
 
 // What an operation waits on, live, on the driver.
@@ -593,7 +630,8 @@ enum Job {
     FenceForTest(Sender<bool>)
 }
 
-// How long the driver waits for a command while something's in flight, before it looks again.
+// How long the driver waits for a command while something's in flight, before it looks again, where the
+// system gave it nothing to be woken by, or datagrams there's no room for would wake it all the time.
 const POLL_NS: u64 = 1000000
 
 // How long the worker waits for a job while a copy of a database can't go on, before it tries again.
@@ -613,7 +651,7 @@ fn next_job(jobs: mut Receiver<Job>, copies: mut Copier, dbs: mut Map<String, Da
 // in the order it's given them, and hands each result back to the driver.
 struct Worker {
     jobs: Receiver<Job>
-    back: Sender<(u64, List<u8>)>
+    back: Line<(u64, List<u8>)>
 }
 
 impl Task for Worker {
@@ -693,11 +731,13 @@ impl Task for Worker {
 
 // The thread that holds everything outside the tick: HTTP requests, sockets, and the worker. It
 // keeps each result, with its operation's handle and whether it ends the operation, as it comes,
-// and hands them over when the cut collects them; the cut puts them in order. It never blocks on
-// anything but its commands, so a collect is answered at once.
+// and hands them over when the cut collects them; the cut puts them in order. It waits for its
+// sockets and its commands at once, so a collect is answered at once.
 struct Driver {
     commands: Receiver<Command>
     trust: List<String>
+    net: Net?
+    waker: Waker?
 }
 
 // WebSocket.close waits for the peer. Transfer sole ownership to a closer so
@@ -705,7 +745,7 @@ struct Driver {
 struct CloseSocket {
     socket: WebSocket
     handle: u64
-    closed: Sender<u64>
+    closed: Line<u64>
 }
 
 impl Task for CloseSocket {
@@ -722,7 +762,7 @@ impl Task for CloseSocket {
 struct Lookup {
     host: String
     handle: u64
-    back: Sender<(u64, Ip?)>
+    back: Line<(u64, Ip?)>
 }
 
 impl Task for Lookup {
@@ -749,8 +789,11 @@ struct DriverState {
     closing: Map<u64, Thread>
     closed: Receiver<u64>
     net: Net?
+    waker: Waker?
     conns: Map<u32, u64>
     done: List<(u64, List<u8>, bool)>
+    // A call that waits for the next result, whoever's that is, and until when.
+    waiting: (Sender<List<(u64, List<u8>, bool)>>, Limit)? = none
     jobs: Sender<Job>?
     worker: Thread? = none
     // Packs can take seconds, so files and statements don't wait for them.
@@ -769,10 +812,32 @@ impl Task for Driver {
     fn run(own self) {
         thread_name("Plugin IO")
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, trust: me.trust.copy() }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: me.net, waker: me.waker, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, trust: me.trust.copy() }
         loop {
-            let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty() or not s.lookups.is_empty()
-            let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
+            var next = me.commands.next()
+            // How long to wait for the sockets, or a wake: not at all, some milliseconds, or -1 for
+            // as long as it takes.
+            var ms: i64 = 0
+            if next == none {
+                if s.is_idle() {
+                    next = me.commands.wait()
+                    if next == none {
+                        // Every sender is gone: the host stopped.
+                        s.stop()
+                        return
+                    }
+                } else {
+                    let left = s.waits_ns()
+                    let sleeps = me.waker != none and not s.is_crowded()
+                    if sleeps and left == none {
+                        ms = -1
+                    } else if sleeps and (left ?? 0) >= 1000000 {
+                        ms = i64.wrap((left ?? 0) / 1000000)
+                    } else {
+                        next = unsafe { me.commands.wait_for(POLL_NS.min(left ?? POLL_NS)) }
+                    }
+                }
+            }
             if let c = next {
                 match c {
                     Command.Stop(reply) => {
@@ -782,33 +847,59 @@ impl Task for Driver {
                         return
                     },
                     Command.Collect(reply) => {
-                        s.poll()
+                        s.poll(0)
                         for inbox in mut s.listeners.values() {
                             if let payload = inbox.collect() { s.done.push((inbox.handle, success(some(payload)), false)) }
                         }
-                        for (h, _, _) in s.done { _ = s.pack_files.remove(h) }
-                        var to = reply
-                        to.send(s.done.copy())
-                        s.done.clear()
+                        s.hand_over(reply)
                     },
+                    Command.Await(reply, limit) => s.waiting = some((reply, limit)),
                     other => s.start(other),
                 }
-            } else if not busy {
-                // Every sender is gone: the host stopped.
-                s.stop()
-                return
             }
-            s.poll()
+            s.poll(ms)
+            s.answer()
         }
     }
 }
 
 impl DriverState {
+    // Whether nothing can come but a command.
+    fn is_idle(self) -> bool {
+        return self.waiting == none and self.live.is_empty() and self.jobs_out == 0 and self.closing.is_empty() and self.lookups.is_empty()
+    }
+
+    fn is_crowded(self) -> bool {
+        for (_, inbox) in self.listeners {
+            if inbox.crowded { return true }
+        }
+        return false
+    }
+
+    // How long the call that waits still does, none where none waits.
+    fn waits_ns(self) -> u64? {
+        let (_, limit) = self.waiting else return none
+        return some(limit.left())
+    }
+
+    fn hand_over(mut self, reply: own Sender<List<(u64, List<u8>, bool)>>) {
+        for (h, _, _) in self.done { _ = self.pack_files.remove(h) }
+        var to = reply
+        to.send(self.done.copy())
+        self.done.clear()
+    }
+
+    // Gives the call that waits what has come, or nothing once its time is up.
+    fn answer(mut self) {
+        if self.done.is_empty() and (self.waits_ns() ?? 1) > 0 { return }
+        if let (reply, _) = self.waiting.take() { self.hand_over(reply) }
+    }
+
     fn job(mut self, j: own Job, reports: bool = true) {
         if self.jobs == none {
             let jobs = Receiver<Job>()
             self.jobs = some(jobs.sender())
-            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: self.job_results.sender() }) })
+            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: Line { to: self.job_results.sender(), waker: self.waker } }) })
         }
         if let to = mut self.jobs {
             to.send(j)
@@ -820,7 +911,7 @@ impl DriverState {
         if self.pack_jobs == none {
             let jobs = Receiver<Job>()
             self.pack_jobs = some(jobs.sender())
-            self.pack_worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: self.job_results.sender() }) })
+            self.pack_worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: Line { to: self.job_results.sender(), waker: self.waker } }) })
         }
         if let to = mut self.pack_jobs {
             to.send(j)
@@ -842,7 +933,9 @@ impl DriverState {
                     return
                 }
                 self.requests += 1
-                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, ask.timeout_ms, MAX_BYTES, redirects: ask.redirects, trust: self.trust.copy()), false))
+                let asked = request(ask.method, ask.url, ask.headers, ask.body, ask.timeout_ms, MAX_BYTES, redirects: ask.redirects, trust: self.trust.copy())
+                if let w = self.waker { asked.wake_on(w) }
+                self.live.insert(h, Live.Http(asked, false))
             },
             Command.Work(h, job) => {
                 self.wanted.insert(h)
@@ -886,7 +979,9 @@ impl DriverState {
                 return
             }
             self.websockets += 1
-            self.live.insert(h, Live.Ws(ws_open(address, [], HTTP_TIMEOUT_MS, MAX_BYTES)))
+            let ws = ws_open(address, [], HTTP_TIMEOUT_MS, MAX_BYTES)
+            if let w = self.waker { ws.wake_on(w) }
+            self.live.insert(h, Live.Ws(ws))
             return
         }
         if self.net == none {
@@ -906,7 +1001,7 @@ impl DriverState {
             } else if self.lookups.len() >= MAX_IN_FLIGHT {
                 self.done.push((h, failure(String("too many address lookups")), true))
             } else {
-                let task = Lookup { host: host, handle: h, back: self.resolved.sender() }
+                let task = Lookup { host: host, handle: h, back: Line { to: self.resolved.sender(), waker: self.waker } }
                 self.lookups.insert(h, unsafe { Thread.spawn(task) })
                 self.live.insert(h, Live.Resolving(port, []))
             }
@@ -1019,7 +1114,7 @@ impl DriverState {
     }
 
     fn close_ws(mut self, h: u64, ws: own WebSocket) {
-        let task = CloseSocket { socket: ws, handle: h, closed: self.closed.sender() }
+        let task = CloseSocket { socket: ws, handle: h, closed: Line { to: self.closed.sender(), waker: self.waker } }
         self.closing.insert(h, unsafe { Thread.spawn(task) })
     }
 
@@ -1059,9 +1154,11 @@ impl DriverState {
         }
     }
 
-    // Keeps what came since the last look: the worker's results, HTTP responses, WebSocket
-    // messages, and what the sockets got.
-    fn poll(mut self) {
+    // Waits `ms` for the sockets, or a wake, and keeps what came since the last look: the worker's
+    // results, HTTP responses, WebSocket messages, and what the sockets got.
+    fn poll(mut self, ms: i64) {
+        var events = List<Event>()
+        if let n = self.net { n.poll(ms, mut events) }
         while let (h, ip) = self.resolved.next() {
             if let thread = self.lookups.remove(h) {
                 thread.join()
@@ -1138,8 +1235,6 @@ impl DriverState {
             }
         }
         let n = self.net else return
-        var events = List<Event>()
-        n.poll(0, mut events)
         for e in events {
             match e {
                 Event.Received(c) => {
@@ -1603,7 +1698,7 @@ pub struct AsyncIo {
     ops: SortedMap<u64, Op>
     count: u32
     replays: bool
-    to: Sender<Command>?
+    to: Line<Command>?
     submitted: u64 = 0
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
@@ -1856,8 +1951,14 @@ impl AsyncIo {
     fn drive(mut self, c: own Command) {
         if self.to == none {
             let commands = Receiver<Command>()
-            self.to = some(commands.sender())
-            _ = unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy() }) }
+            // Where the system has none to give, it looks every now and then, and a socket says why.
+            let net: Net? = if let ok(n) = Net.new() { some(n) } else { none }
+            var waker: Waker? = none
+            if let n = net {
+                if let ok(w) = n.waker() { waker = some(w) }
+            }
+            self.to = some(Line { to: commands.sender(), waker: waker })
+            _ = unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy(), net: net, waker: waker }) }
         }
         if let t = mut self.to {
             t.send(c)
@@ -2556,14 +2657,23 @@ impl AsyncIo {
     /// comes of others meanwhile stays for the cut. `none` where nothing came. Datagrams to a
     /// listener are the cut's alone.
     pub fn await_one(mut self, plugin: String, ns: u64) -> (u64, List<u8>, bool)? {
-        let began = unsafe { Instant.now() }
+        let limit = Limit { began: unsafe { Instant.now() }, ns: ns }
         loop {
-            self.early = self.gather()
+            let waits = self.to != none and self.awaits(plugin) and not self.has_early(plugin)
+            let left = if waits { limit.left() } else { 0 }
+            self.early = self.gather(some(Limit { began: limit.began, ns: if left > 0 { ns } else { 0 } }))
             if let i = self.early.position(|e| self.is_for(e.0, plugin)) { return some(self.early.remove(i)) }
-            let gone = unsafe { Instant.now() }.nanos_since(began)
-            if gone >= ns or not self.awaits(plugin) { return none }
-            unsafe { sleep(POLL_NS.min(ns - gone)) }
+            if left == 0 { return none }
         }
+    }
+
+    // Whether something of `plugin`'s is there without asking the driver.
+    fn has_early(self, plugin: String) -> bool {
+        if self.early.any(|e| self.is_for(e.0, plugin)) { return true }
+        for (h, op) in self.ops {
+            if op.start_failure != none and self.is_for(h, plugin) { return true }
+        }
+        return false
     }
 
     /// Takes in what a call of `plugin`'s waited for, live or from a recording, as the cut would,
@@ -2591,8 +2701,9 @@ impl AsyncIo {
     }
 
     // What completed outside since the last cut, in the order of the operations, then of arrival:
-    // each with its result and whether it ends the operation.
-    fn gather(mut self) -> List<(u64, List<u8>, bool)> {
+    // each with its result and whether it ends the operation. With a limit, for a call that waits, it
+    // waits that long for the next to come, and leaves datagrams to a listener to the cut.
+    fn gather(mut self, limit: Limit? = none) -> List<(u64, List<u8>, bool)> {
         var out = List<(u64, List<u8>, bool)>()
         while let had = self.early.pop() { out.push(had) }
         out.reverse()
@@ -2606,7 +2717,7 @@ impl AsyncIo {
         }
         if let t = mut self.to {
             var reply = Receiver<List<(u64, List<u8>, bool)>>()
-            t.send(Command.Collect(reply.sender()))
+            t.send(if let l = limit { Command.Await(reply.sender(), l) } else { Command.Collect(reply.sender()) })
             for got in reply.wait() ?? List<(u64, List<u8>, bool)>() {
                 out.push(got.copy())
             }
