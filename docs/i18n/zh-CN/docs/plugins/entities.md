@@ -179,7 +179,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 操作 | 作用 | 接受 |
 | --- | --- | --- |
-| `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，要移除的键的列表。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
+| `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
 | `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。 |
 | `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。 |
 | `kill` | 杀死它。 | `type`。 |
