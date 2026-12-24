@@ -12,9 +12,14 @@
 ///   they sync the rest first.
 /// - `chunks_lost` and `entities_lost`: a sync that fails has them answer no, then and after a later one
 ///   that works, with one line about the journal.
+/// - `grows`: the journal of a server that lets go of no chunk for hours holds each one's last record and
+///   its size limit's worth more, and no more than that.
 /// - `server`: a server's journal lets go of a chunk after the next full save.
 /// - `server_lost`: a server whose disk loses a chunk's save, saying so once, keeps the chunk in the
 ///   journal through the full saves after and the stop, and the next start puts it back.
+/// - `restart_lost`: a hot restart whose last save can't be synced doesn't settle. The old server goes on
+///   with the journal it had, a restart after that doesn't settle either though its syncs work, and the
+///   next start puts back what was placed before and after.
 module test.cal_2864
 
 import nbt.tag.{Tag}
@@ -22,13 +27,14 @@ import protocol.ids.{DATA_VERSION}
 import server.chunk_jobs.{Ask, Done, IoState, open_io_state, step_io}
 import server.entity_io.{Ask as EntityAsk, EntityDone, EntityIoState, open_entity_io_state, step_entity_io}
 import server.log.{Entry}
+import server.network.{RestartSettle}
 import std.c.{CLibrary}
 import std.env.{os}
-import std.fs.{is_dir, make_dir_all, real_path, remove_dir_all}
+import std.fs.{is_dir, make_dir_all, metadata, real_path, remove_dir_all}
 import std.net.{Net}
 import storage.region.{Compression}
 import storage.regions.{KEPT, RegionStorage, encode_tag}
-import storage.rescue.{Recovery, journal_files, recover}
+import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId, StoreOwners}
 import test.cal_1882.{kept_line, served, shown}
 import test.cal_1975.{journal_chunk_holds, saves_taken, tick_till_asked}
@@ -44,6 +50,7 @@ const BATCH: u64 = 5
 const STAYS: str = "may not be on the disk. The rescue journal keeps it"
 
 const LAST: str = "minecraft:diamond_block"
+const AFTER: str = "minecraft:emerald_block"
 
 fn check(holds: bool, what: String) {
     if not holds {
@@ -471,6 +478,123 @@ fn saved_and_answered(rig: mut Rig, what: str) {
     panic("cal_2864: {what}: the threads didn't answer about tick {asked}")
 }
 
+// Hours of a journal that lets go of nothing but each full save's files, with `changed` chunks changed again
+// and again, a record of 8 KiB each: the most its files hold at once.
+fn most_held(changed: usize, max_bytes: u64) -> u64 {
+    let dir = folder("grows")
+    var lines = List<Entry>()
+    var journal = Journal.open(JournalSetup { folder: dir.copy(), level: String("world"), max_bytes: max_bytes, id: String("2864"), started_ms: 1, prefix: String("journal"), merge_from: max_bytes / 4 }, String(), mut lines)
+    var data = List<u8>()
+    for i in 0..8192 { data.push(u8.wrap(i)) }
+    var most: u64 = 0
+    var next: usize = 0
+    // A full save every 5 minutes for 3 hours, each with 10 batches of 8 chunks before it.
+    for save in 1u64..37 {
+        for _ in 0..10 {
+            var entries = List<(String, u64, List<u8>)>()
+            for _ in 0..8 {
+                entries.push((spatial_key(String("region"), ChunkPos { x: i32.wrap(next % changed), z: 0 }), save, data.copy()))
+                next += 1
+            }
+            journal.add(save, entries, mut lines)
+            var held: u64 = 0
+            for (_, file) in journal_files(dir.copy(), String("journal")) { held += metadata(file.copy())!.size }
+            most = most.max(held)
+        }
+        journal.base(mut lines, save)
+    }
+    check(lines.is_empty(), "grows: it logged {shown(lines)}")
+    journal.close()
+    remove_dir_all(dir)!
+    return most
+}
+
+fn grows() {
+    let max_bytes: u64 = 1 << 20
+    for changed in [64usize, 256] {
+        // A record is its bytes and what names it.
+        let last = u64(changed) * 8300
+        let most = most_held(changed, max_bytes)
+        check(most <= last + max_bytes + 8 * 8300, "grows: with {changed} chunks, {last} bytes, and a limit of {max_bytes}, it held {most}")
+    }
+    println("ok grows")
+}
+
+// The block `block` placed at `x` in the chunk at 0 0, and in the journal in `rescue`.
+fn placed(rig: mut Rig, rescue: String, x: i32, block: str, what: str) {
+    rig.console("setblock {x} -55 0 {block}")
+    for _ in 0..200 {
+        if journal_chunk_holds(rescue.copy(), block) { return }
+        rig.tick()
+        saves_taken(mut rig)
+    }
+    panic("cal_2864: {what}: the journal didn't record {block}")
+}
+
+// The world in `case` once the next start has put its journal back.
+fn put_back(case: String, what: str) -> String {
+    var lines = List<Entry>()
+    match recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-24_08-00-00"), none, mut lines) {
+        Recovery.Done(_) => {},
+        _ => panic("cal_2864: {what}: the next start didn't recover the journal: {shown(lines)}"),
+    }
+    check(journal_files("{case}/rescue", String("journal")).is_empty(), "{what}: the next start left the journal")
+    return saved(case)
+}
+
+// Whether a hot restart's freeze has all it saved on the disk, and the Overworld's chunks among what isn't.
+fn settles(rig: mut Rig, what: str) -> bool {
+    rig.server.freeze_for_restart(rig.now)
+    for _ in 0..3000 {
+        match rig.server.restart_settle(none) {
+            RestartSettle.Waiting => rig.wait_step(),
+            RestartSettle.Settled => return true,
+            RestartSettle.Failed(stores) => {
+                check(stores.any(|s| s.0 == "region" and s.1 == "minecraft:overworld"), "{what}: the restart failed for {stores}")
+                return false
+            },
+            RestartSettle.Late(stores) => panic("cal_2864: {what}: late: {stores}"),
+        }
+    }
+    panic("cal_2864: {what}: the freeze's saves didn't settle")
+}
+
+fn restart_lost(v: Vanilla) {
+    let what = "restart_lost"
+    let case = folder(what)
+    let rescue = "{case}/rescue"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var rig = served(v, net, mut owners, case.copy(), false)
+    // One that's all on the disk settles, and then has its new process fail.
+    check(settles(mut rig, what), "{what}: a restart with nothing wrong didn't settle")
+    check(rig.server.seal_world().is_empty(), "{what}: a store didn't let go")
+    rig.server.unseal_world()
+    // The seal closed the region file, which this opens again.
+    placed(mut rig, rescue.copy(), 3, "minecraft:lapis_block", what)
+    rig.console(String("save-all flush"))
+    placed(mut rig, rescue.copy(), 1, LAST, what)
+    loses_writes("overworld/region/r.0.0.mca")
+    check(not settles(mut rig, what), "{what}: a restart whose last save isn't on the disk settled")
+    check(journal_chunk_holds(rescue.copy(), LAST), "{what}: the journal let go of the block")
+    rig.server.unseal_world()
+    syncs_again(case.copy())
+    placed(mut rig, rescue.copy(), 2, AFTER, what)
+    check(journal_chunk_holds(rescue.copy(), LAST), "{what}: the journal lost the first block as the server went on")
+    check(not settles(mut rig, what), "{what}: a restart after one that lost a save settled")
+    rig.server.unseal_world()
+    stop_server(mut rig)
+    let stopped = rig.server.take_logs()
+    rig.server.stop_listening_on(rig.port)
+    check(kept_line(stopped.copy()) != none, "{what}: the stop logged {shown(stopped)}")
+    check(not saved(case.copy()).contains(AFTER), "{what}: the world has the last block, so this shows nothing")
+    let world = put_back(case.copy(), what)
+    check(world.contains(LAST) and world.contains(AFTER), "{what}: the next start didn't put both blocks back")
+    _ = owners
+    remove_dir_all(case)!
+    println("ok {what}")
+}
+
 fn server(v: Vanilla, loses: bool) {
     let what = if loses { "server_lost" } else { "server" }
     let case = folder(what)
@@ -480,13 +604,7 @@ fn server(v: Vanilla, loses: bool) {
     var rig = served(v, net, mut owners, case.copy(), false)
     rig.console(String("save-all flush"))
     if loses { loses_writes("overworld/region/r.0.0.mca") }
-    rig.console("setblock 1 -55 0 {LAST}")
-    for _ in 0..200 {
-        if journal_chunk_holds(rescue.copy(), LAST) { break }
-        rig.tick()
-        saves_taken(mut rig)
-    }
-    check(journal_chunk_holds(rescue.copy(), LAST), "{what}: the journal didn't record the block")
+    placed(mut rig, rescue.copy(), 1, LAST, what)
     saved_and_answered(mut rig, what)
     if loses { syncs_again(case.copy()) }
     saved_and_answered(mut rig, what)
@@ -501,14 +619,7 @@ fn server(v: Vanilla, loses: bool) {
     rig.server.stop_listening_on(rig.port)
     check((kept_line(stopped.copy()) != none) == loses, "{what}: the stop logged {shown(stopped)}")
     check(saved(case.copy()).contains(LAST) != loses, "{what}: the world {if loses { "has" } else { "doesn't have" }} the block after the stop")
-    if loses {
-        var lines = List<Entry>()
-        match recover(rescue.copy(), "{case}/world", String("world"), String("2026-12-24_08-00-00"), none, mut lines) {
-            Recovery.Done(_) => {},
-            _ => panic("cal_2864: {what}: the next start didn't recover the journal: {shown(lines)}"),
-        }
-        check(saved(case.copy()).contains(LAST), "{what}: the next start didn't put the block back")
-    }
+    if loses { check(put_back(case.copy(), what).contains(LAST), "{what}: the next start didn't put the block back") }
     check(journal_files(rescue, String("journal")).is_empty(), "{what}: the journal is still there")
     _ = owners
     remove_dir_all(case)!
@@ -519,6 +630,7 @@ pub fn main() {
     make_dir_all(String(WORLDS))!
     chunks()
     entities()
+    grows()
     if os() == "linux" {
         evicted()
         given_up()
@@ -528,6 +640,9 @@ pub fn main() {
     var v = load_vanilla_data()
     v.world.settings.sync_chunk_writes = false
     server(v, false)
-    if os() == "linux" { server(v, true) }
+    if os() == "linux" {
+        server(v, true)
+        restart_lost(v)
+    }
     println("ok")
 }
