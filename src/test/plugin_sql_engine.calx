@@ -1,15 +1,18 @@
 /// SQLite's calls for plugins' databases (CAL-2839), `plugin.sql_engine`: values there and back, rows
-/// in parts, what a reply says, locks and timeouts, and what SQL may not do.
+/// in parts, what a reply says, locks and timeouts, what SQL may not do, and what ends while a call goes
+/// on off the tick.
 module test.plugin_sql_engine
 
 import plugin.sql_engine.{
     Engine, IN_TRANSACTION, OWN_LOCK, SET_BUSY_TIMEOUT, SET_INTERRUPT, SET_LIMIT, SQLITE_BUSY, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, SQLITE_ROW, SqlAsk,
-    Trouble, UNDER_WAY, VALUE_BLOB, VALUE_INTEGER, VALUE_NULL, VALUE_REAL, VALUE_TEXT, attached, sqlite_version,
+    Trouble, UNDER_WAY, VALUE_BLOB, VALUE_INTEGER, VALUE_NULL, VALUE_REAL, VALUE_TEXT, attached, left_open, sqlite_version,
 }
 import std.bytes.{f64_le, i32_le, i64_le, put_f64_le, put_i64_le, put_u32_le, u32_le}
-import std.fs.{exists, remove_dir_all, temp_dir, write_text}
+import std.env.{variable}
+import std.fs.{exists, remove_dir_all, remove_file, temp_dir, write_text}
 import std.path.{join}
-import std.thread.{sleep}
+import std.process.{Command, current_exe, exit}
+import std.thread.{Task, sleep}
 import std.time.{Instant}
 
 extern "C" fn cx_clock_ns() -> u64
@@ -71,7 +74,7 @@ fn rows(r: Reply) -> List<List<String>> {
 fn since(from: Instant) -> u64 { return unsafe { Instant.now() }.nanos_since(from) / 1000000 }
 
 fn open(e: mut Engine, file: String?) -> u32 {
-    let r = read(e.open(file, 6, true)!)
+    let r = read(e.answer(SqlAsk.Open("", 6), file, true, 0)!)
     assert(r.code == SQLITE_OK, r.words)
     return u32_le(r.body, 0)
 }
@@ -80,6 +83,8 @@ fn open(e: mut Engine, file: String?) -> u32 {
 fn asked(e: mut Engine, what: SqlAsk, holds: u64? = none) -> Reply { return read(e.answer(what, none, true, 0, holds)!) }
 
 fn run(e: mut Engine, db: u32, sql: str) -> Reply { return asked(mut e, SqlAsk.Run(db, sql.to_bytes(), false)) }
+
+fn step(e: mut Engine, s: u32, values: own List<u8>?, most: u32) -> Reply { return asked(mut e, SqlAsk.Step(s, values, most, false)) }
 
 fn prepare(e: mut Engine, db: u32, sql: str) -> u32 {
     let r = asked(mut e, SqlAsk.Prepare(db, sql.to_bytes()))
@@ -120,7 +125,7 @@ fn test_values(folder: String) {
     var six: List<u8> = []
     text(mut six, "")
     for (i, params) in [one, two.copy(), three, four, five, six, [VALUE_NULL]].enumerate() {
-        r = read(e.step(s, some(params.copy()), 1000, 0)!)
+        r = step(mut e, s, some(params.copy()), 1000)
         assert(r.code == SQLITE_DONE and r.changes == 1 and r.total == i64.wrap(i) + 1 and r.last == i64.wrap(i) + 1)
     }
     let got = all(mut e, db, "select id, v, typeof(v) from t")
@@ -129,14 +134,14 @@ fn test_values(folder: String) {
         ["i 5", "b []", "t blob"], ["i 6", "t ", "t text"], ["i 7", "null", "t null"],
     ], "{got}")
     // The statement keeps what it was given, and a value too many or a broken list is told apart.
-    assert(read(e.step(s, some([VALUE_NULL, VALUE_NULL]), 1000, 0)!).code == SQLITE_DONE)
+    assert(step(mut e, s, some([VALUE_NULL, VALUE_NULL]), 1000).code == SQLITE_DONE)
     var wide = two.copy()
     wide.extend(two)
-    r = read(e.step(s, some(wide), 1000, 0)!)
+    r = step(mut e, s, some(wide), 1000)
     assert(r.code == 25 and r.words == "column index out of range", "{r.code} {r.words}")
     let wrong: List<List<u8>> = [[VALUE_INTEGER, 1], [VALUE_TEXT, 9, 0, 0, 0, 65], [9u8]]
     for broken in wrong {
-        match e.step(s, some(broken.copy()), 1000, 0) {
+        match e.answer(SqlAsk.Step(s, some(broken.copy()), 1000, false), none, true, 0) {
             err(Trouble.Malformed) => {},
             _ => panic("took {broken}"),
         }
@@ -144,7 +149,7 @@ fn test_values(folder: String) {
     // Text in double quotes is text where it's no column's name.
     assert(run(mut e, db, "insert into u values (\"words\")").code == SQLITE_OK)
     assert(all(mut e, db, "select v from u where v = \"words\"") == [["t words"]])
-    assert(read(e.close(db)!).code == SQLITE_OK)
+    assert(asked(mut e, SqlAsk.Close(db)).code == SQLITE_OK)
     e.close_all()
     println("values: ok")
 }
@@ -153,7 +158,7 @@ fn test_rows(folder: String) {
     var e = Engine {}
     let db = open(mut e, some(join(folder, "b.db")))
     assert(run(mut e, db, "create table n as with recursive c(i) as (select 1 union all select i + 1 from c where i < 1000) select i from c").code == SQLITE_OK)
-    let r = read(e.prepare(db, "select i as Number, 'x' from n where i > ?1".to_bytes(), 0)!)
+    let r = asked(mut e, SqlAsk.Prepare(db, "select i as Number, 'x' from n where i > ?1".to_bytes()))
     let s = u32_le(r.body, 0)
     assert(u32_le(r.body, 4) == 1 and r.body[8] == 1 and u32_le(r.body, 9) == 2, "{r.body}")
     assert(r.body[13..].copy() == [6, 0, 0, 0, b'N', b'u', b'm', b'b', b'e', b'r', 3, 0, 0, 0, b'\'', b'x', b'\''])
@@ -161,7 +166,7 @@ fn test_rows(folder: String) {
     var seen = 0
     var calls = 0
     loop {
-        let part = read(e.step(s, params, 1000, 0)!)
+        let part = step(mut e, s, params, 1000)
         params = none
         calls += 1
         for row in rows(part) {
@@ -175,14 +180,14 @@ fn test_rows(folder: String) {
     }
     assert(seen == 990 and calls == 15, "{seen} {calls}")
     // One row for each call, and back to the start.
-    let first = read(e.step(s, some([VALUE_NULL]), 1000, 0)!)
+    let first = step(mut e, s, some([VALUE_NULL]), 1000)
     assert(first.code == SQLITE_DONE and rows(first).is_empty())
-    assert(rows(read(e.step(s, some([VALUE_INTEGER, 0, 0, 0, 0, 0, 0, 0, 0]), 0, 0)!)) == [["i 1", "t x"]])
-    assert(rows(read(e.step(s, none, 0, 0)!)) == [["i 2", "t x"]])
-    assert(read(e.reset(s, false)!).code == SQLITE_OK)
-    assert(rows(read(e.step(s, none, 0, 0)!)) == [["i 1", "t x"]])
-    assert(read(e.reset(s, true)!).code == SQLITE_OK)
-    match e.step(s, none, 0, 0) {
+    assert(rows(step(mut e, s, some([VALUE_INTEGER, 0, 0, 0, 0, 0, 0, 0, 0]), 0)) == [["i 1", "t x"]])
+    assert(rows(step(mut e, s, none, 0)) == [["i 2", "t x"]])
+    assert(asked(mut e, SqlAsk.Reset(s, false)).code == SQLITE_OK)
+    assert(rows(step(mut e, s, none, 0)) == [["i 1", "t x"]])
+    assert(asked(mut e, SqlAsk.Reset(s, true)).code == SQLITE_OK)
+    match e.answer(SqlAsk.Step(s, none, 0, false), none, true, 0) {
         err(Trouble.NoStatement) => {},
         _ => panic("stepped a statement that's gone"),
     }
@@ -198,30 +203,30 @@ fn test_errors(folder: String) {
     let db = open(mut e, some(join(folder, "c.db")))
     var r = run(mut e, db, "create table t (name text not null unique); insert into t values ('a')")
     assert(r.code == SQLITE_OK and r.changes == 1)
-    r = read(e.prepare(db, "select absent from t".to_bytes(), 0)!)
+    r = asked(mut e, SqlAsk.Prepare(db, "select absent from t".to_bytes()))
     assert(r.code == SQLITE_ERROR and r.words == "no such column: absent", r.words)
     r = run(mut e, db, "selekt")
     assert(r.code == SQLITE_ERROR and r.words == "near \"selekt\": syntax error", r.words)
     let s = prepare(mut e, db, "insert into t values (?)")
     var a: List<u8> = []
     text(mut a, "a")
-    r = read(e.step(s, some(a), 1000, 0)!)
+    r = step(mut e, s, some(a), 1000)
     assert(r.code == 2067 and r.words == "UNIQUE constraint failed: t.name", "{r.code} {r.words}")
-    r = read(e.reset(s, false)!)
+    r = asked(mut e, SqlAsk.Reset(s, false))
     assert(r.code == 2067 and r.words == "UNIQUE constraint failed: t.name", "{r.code} {r.words}")
-    r = read(e.step(s, some([VALUE_NULL]), 1000, 0)!)
+    r = step(mut e, s, some([VALUE_NULL]), 1000)
     assert(r.code == 1299 and r.words == "NOT NULL constraint failed: t.name", "{r.code} {r.words}")
     // A folder isn't a database, which on Windows SQLite says is why, nor is a file of something else.
-    r = read(e.open(some(folder.copy()), 6, true)!)
+    r = read(e.answer(SqlAsk.Open("", 6), some(folder.copy()), true, 0)!)
     assert(r.code & 0xFF == 14 and r.words == "unable to open database file", "{r.code} {r.words}")
     let other = join(folder, "words.txt")
     write_text(other, "not a database at all, and long enough for its first page to be looked at closely")!
     let bad = open(mut e, some(other))
     r = run(mut e, bad, "select * from sqlite_master")
     assert(r.code == 26 and r.words == "file is not a database", "{r.code} {r.words}")
-    r = read(e.open(some(join(folder, "none.db")), 2, true)!)
+    r = read(e.answer(SqlAsk.Open("", 2), some(join(folder, "none.db")), true, 0)!)
     assert(r.code == 14 and not exists(join(folder, "none.db")))
-    match e.run(99, [], 0) {
+    match e.answer(SqlAsk.Run(99, [], false), none, true, 0) {
         err(Trouble.NoDatabase) => {},
         _ => panic("ran SQL on no database"),
     }
@@ -234,7 +239,7 @@ fn test_transactions(folder: String) {
     var e = Engine {}
     let a = open(mut e, some(file.copy()))
     let b = open(mut e, some(file.copy()))
-    _ = read(e.set(b, SET_BUSY_TIMEOUT, 5000)!)
+    _ = asked(mut e, SqlAsk.Set(b, SET_BUSY_TIMEOUT, 5000))
     assert(run(mut e, a, "create table t (v)").flags == 0)
     var r = run(mut e, a, "begin; insert into t values (1)")
     assert(r.flags == IN_TRANSACTION and r.changes == 1)
@@ -247,7 +252,7 @@ fn test_transactions(folder: String) {
     let both = "pragma busy_timeout = 4000; insert into t values (2)"
     r = run(mut e, b, both)
     assert(r.code == SQLITE_BUSY and r.flags == OWN_LOCK and u32_le(r.body, 0) == 27 and since(from) < 1000, "{r.code} {r.flags} {r.body}")
-    assert(i64_le(read(e.set(b, SET_BUSY_TIMEOUT, -1)!).body, 0) == 4000)
+    assert(i64_le(asked(mut e, SqlAsk.Set(b, SET_BUSY_TIMEOUT, -1)).body, 0) == 4000)
     assert(run(mut e, a, "commit").flags == 0)
     r = run(mut e, b, both)
     assert(r.code == SQLITE_OK and u32_le(r.body, 0) == u32.wrap(both.len()))
@@ -261,7 +266,7 @@ fn test_transactions(folder: String) {
     assert(run(mut e, b, "rollback").code == SQLITE_OK and run(mut e, a, "rollback").code == SQLITE_OK)
     // Without a timeout there's nothing to wait for.
     _ = run(mut e, a, "begin immediate")
-    _ = read(e.set(b, SET_BUSY_TIMEOUT, 0)!)
+    _ = asked(mut e, SqlAsk.Set(b, SET_BUSY_TIMEOUT, 0))
     r = run(mut e, b, "delete from t where v = 9")
     assert(r.code == SQLITE_BUSY and r.flags == 0)
     assert(run(mut e, a, "commit").code == SQLITE_OK)
@@ -269,14 +274,14 @@ fn test_transactions(folder: String) {
     // Another process's lock is waited for, as long as it says.
     var f = Engine {}
     let c = open(mut f, some(file))
-    assert(read(f.set(c, SET_BUSY_TIMEOUT, 300)!).body == [0, 0, 0, 0, 0, 0, 0, 0])
+    assert(asked(mut f, SqlAsk.Set(c, SET_BUSY_TIMEOUT, 300)).body == [0, 0, 0, 0, 0, 0, 0, 0])
     let then = unsafe { Instant.now() }
     r = run(mut f, c, "insert into t values (4)")
     assert(r.code == SQLITE_BUSY and r.flags == 0 and since(then) >= 300)
     assert(run(mut f, c, "pragma busy_timeout = 0").code == SQLITE_OK)
     assert(run(mut f, c, "insert into t values (4)").code == SQLITE_BUSY)
     // What's left open is rolled back.
-    assert(read(e.close(a)!).code == SQLITE_OK)
+    assert(asked(mut e, SqlAsk.Close(a)).code == SQLITE_OK)
     assert(all(mut f, c, "select v from t") == [["i 1"], ["i 2"]])
     e.close_all()
     f.close_all()
@@ -306,14 +311,14 @@ fn test_attach(folder: String) {
     let from = unsafe { Instant.now() }
     r = run(mut e, db, "insert into more.t values (5)")
     assert(r.code == SQLITE_BUSY and r.flags & OWN_LOCK != 0 and since(from) < 5000, "{r.code} {r.words}")
-    assert(run(mut e, other, "commit").code == SQLITE_OK and read(e.close(other)!).code == SQLITE_OK)
+    assert(run(mut e, other, "commit").code == SQLITE_OK and asked(mut e, SqlAsk.Close(other)).code == SQLITE_OK)
     assert(all(mut e, db, "select v from more.t") == [["i 3"], ["i 4"]])
     assert(run(mut e, db, "detach more").code == SQLITE_OK and not e.has_open(place))
     // What the server knows a file by isn't said.
     r = read(e.answer(SqlAsk.Run(db, "attach 'none/x.db' as x".to_bytes(), false), some(join(folder, "none/x.db")), true, 0)!)
     assert(r.code == 14 and r.words == "unable to open database: none/x.db", "{r.code} {r.words}")
     // The leave to do it was for that once.
-    assert(read(e.run(db, "attach '{place.replace("'", "''")}' as x".to_bytes(), 0)!).code == 23)
+    assert(asked(mut e, SqlAsk.Run(db, "attach '{place.replace("'", "''")}' as x".to_bytes(), false)).code == 23)
     e.close_all()
     println("attach: ok")
 }
@@ -394,7 +399,7 @@ fn test_later(folder: String) {
     r = asked(mut e, SqlAsk.Result(call, true))
     assert(r.code == SQLITE_BUSY and r.flags & OWN_LOCK != 0 and since(then) < 20000, "{r.code} {r.flags}")
     assert(run(mut e, other, "commit").code == SQLITE_OK)
-    // Closing comes after it too, and closing all doesn't wait for one that never ends.
+    // Closing comes after it too, and closing all doesn't wait for a query that never ends.
     let third = open(mut e, some(file.copy()))
     call = goes_on(mut e, later(third, "insert into t values (8)"))
     assert(asked(mut e, SqlAsk.Close(third)).code == SQLITE_OK)
@@ -402,12 +407,192 @@ fn test_later(folder: String) {
     _ = goes_on(mut e, later(other, forever))
     let last = unsafe { Instant.now() }
     e.close_all()
-    assert(since(last) < 20000)
+    assert(since(last) < 5000)
     var again = Engine {}
     let now = open(mut again, some(file))
     assert(all(mut again, now, "select v from t where v > 6") == [["i 8"], ["i 9"]])
     again.close_all()
     println("later: ok")
+}
+
+const NEVER_ENDS: str = "with recursive c(i) as (select 1 union all select i + 1 from c) insert into t select i from c"
+const TAKES_LONG: str = "with recursive c(i) as (select 1 union all select i + 1 from c limit 200000) insert into t select i from c"
+
+// A database with a call under way, and a statement that has more rows.
+fn under_way(e: mut Engine, file: String, sql: str) -> u32 {
+    let db = open(mut e, some(file.copy()))
+    assert(run(mut e, db, "create table if not exists t (v); insert into t values (0), (0)").code == SQLITE_OK)
+    let s = prepare(mut e, db, "select 1 union all select 2")
+    assert(step(mut e, s, none, 0).code == SQLITE_ROW)
+    _ = goes_on(mut e, later(db, sql))
+    let left = left_open()
+    assert(left == (1, 1), "{left}")
+    return db
+}
+
+fn let_go(file: String) {
+    var e = Engine {}
+    _ = under_way(mut e, file, TAKES_LONG)
+}
+
+// Whatever ends while a call is under way, its connection, its engine or what has the engine, waits for it
+// first. SQLite takes a connection on one thread at a time, and Windows keeps a file that's open.
+fn test_ends(folder: String) {
+    let file = join(folder, "ends.db")
+    for way in ["closed", "all closed", "taken out", "replaced", "cleared", "let go"] {
+        var homes = Map<String, Engine>()
+        if way == "let go" {
+            let_go(file)
+        } else {
+            homes.insert("homes", Engine {})
+            let e = mut homes.find("homes") else panic("no engine")
+            let db = under_way(mut e, file, TAKES_LONG)
+            if way == "closed" { assert(asked(mut e, SqlAsk.Close(db)).code == SQLITE_OK) }
+            if way == "all closed" { e.close_all() }
+        }
+        if way == "taken out" { _ = homes.remove("homes") }
+        if way == "replaced" { homes.insert("homes", Engine {}) }
+        if way == "cleared" { homes.clear() }
+        assert(left_open() == (0, 0), "{way}: {left_open()}")
+        var after = Engine {}
+        let db = open(mut after, some(file.copy()))
+        assert(all(mut after, db, "select count(*) from t") == [["i 200002"]], "{way}: it was cut off")
+        after.close_all()
+        remove_file(file)!
+    }
+    // A query that never ends is stopped as its engine ends, since nobody can have its rows any more, and a
+    // change that waits for another connection's lock has it as that one closes.
+    var e = Engine {}
+    let never = under_way(mut e, file, "select 1")
+    _ = asked(mut e, SqlAsk.Close(never))
+    let one = open(mut e, some(file.copy()))
+    let two = open(mut e, some(file.copy()))
+    let three = open(mut e, some(file.copy()))
+    let s = prepare(mut e, one, "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c")
+    _ = goes_on(mut e, SqlAsk.Step(s, none, 0, true))
+    assert(run(mut e, two, "pragma busy_timeout = 60000").code == SQLITE_OK and run(mut e, three, "begin immediate; insert into t values (1)").code == SQLITE_OK)
+    _ = goes_on(mut e, later(two, "insert into t values (9)"))
+    let from = unsafe { Instant.now() }
+    e.close_all()
+    assert(since(from) < 5000 and left_open() == (0, 0), "{since(from)} ms, {left_open()}")
+    let held = open(mut e, some(file.copy()))
+    assert(all(mut e, held, "select v from t") == [["i 0"], ["i 0"], ["i 9"]])
+    e.close_all()
+    remove_file(file)!
+    // A copy has the same databases, which close with the last.
+    var copies = List<Engine>()
+    _ = under_way(mut e, file, TAKES_LONG)
+    for _ in 0..2 { copies.push(e.copy()) }
+    e = Engine {}
+    _ = copies.pop()
+    assert(left_open() == (1, 1), "{left_open()}")
+    _ = copies.pop()
+    assert(left_open() == (0, 0), "{left_open()}")
+    remove_file(file)!
+    // One that never ends is stopped at the deadline, and what it did is undone.
+    let db = under_way(mut e, file, NEVER_ENDS)
+    assert(read(e.answer(SqlAsk.Close(db), none, true, unsafe { cx_clock_ns() } + 20000000)!).code == SQLITE_OK)
+    assert(left_open() == (0, 0) and e.is_empty())
+    let again = open(mut e, some(file.copy()))
+    assert(all(mut e, again, "select count(*) from t") == [["i 2"]])
+    e.close_all()
+    remove_file(file)!
+    println("ends: ok")
+}
+
+struct Worker {
+    file: String
+    seed: u32
+    done: Sender<u32>
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var me = self
+        var kept: u32 = 0
+        for _ in 0..30 { kept += me.round() }
+        me.done.send(kept)
+    }
+}
+
+impl Worker {
+    fn pick(mut self, of: u32) -> u32 {
+        self.seed = self.seed.wrapping_mul(1103515245).wrapping_add(12345)
+        return (self.seed >> 16) % of
+    }
+
+    // Has three connections do one thing or another, most of it off the tick, and lets go of them at some
+    // point. Gives how many rows were put in for good.
+    fn round(mut self) -> u32 {
+        var e = Engine {}
+        var dbs = List<u32>()
+        for _ in 0..3 {
+            dbs.push(open(mut e, some(self.file.copy())))
+            assert(run(mut e, dbs[dbs.len() - 1], "pragma busy_timeout = 60000; create table if not exists t (v)").code == SQLITE_OK)
+        }
+        var kept: u32 = 0
+        for _ in 0..self.pick(12) {
+            let db = dbs[usize(self.pick(3))]
+            let what = self.pick(5)
+            if what == 0 { _ = asked(mut e, SqlAsk.Set(db, SET_INTERRUPT, 0)) }
+            if what == 1 { _ = asked(mut e, later(db, "select count(*) from t, t, t"), some(0)) }
+            if what == 2 { _ = asked(mut e, SqlAsk.Prepare(db, "select v from t".to_bytes())) }
+            if what == 3 { unsafe { sleep(u64(self.pick(300)) * 1000) } }
+            if what == 4 {
+                let r = asked(mut e, later(db, "insert into t values (1)"), some(0))
+                if self.pick(2) == 0 and asked(mut e, SqlAsk.Result(u32_le(r.body, 0), true)).code == SQLITE_OK { kept += 1 }
+            }
+        }
+        if self.pick(2) == 0 { _ = asked(mut e, SqlAsk.Close(dbs[usize(self.pick(3))])) }
+        return kept
+    }
+}
+
+// Four plugins at once, each with its own databases, none of which waits for what it has under way.
+fn test_many(folder: String) {
+    var done = Receiver<u32>()
+    var threads = List<Thread>()
+    for i in 0..4 { threads.push(unsafe { Thread.spawn(Worker { file: join(folder, "many {i}.db"), seed: u32.wrap(i) + 1, done: done.sender() }) }) }
+    var kept: i64 = 0
+    for _ in 0..4 { kept += i64(done.wait()!) }
+    while let thread = threads.pop() { thread.join() }
+    assert(left_open() == (0, 0), "{left_open()}")
+    var e = Engine {}
+    var found: i64 = 0
+    for i in 0..4 {
+        let db = open(mut e, some(join(folder, "many {i}.db")))
+        assert(all(mut e, db, "pragma integrity_check") == [["t ok"]])
+        let count = all(mut e, db, "select count(*) from t")[0][0].copy()
+        found += i64.parse(count[2..])!
+    }
+    assert(kept > 0 and found >= kept, "{found} rows of {kept}")
+    println("many: ok")
+}
+
+// The same as the process ends, by itself, by `exit` or by a panic: with its own status, and the file is
+// whole.
+fn test_process_ends(folder: String) {
+    for (way, code) in [("returns", 0), ("exits", 7), ("panics", 101)] {
+        for i in 0..5 {
+            let file = join(folder, "{way} {i}.db")
+            let out = Command.new(current_exe()).arg("plugin_sql_engine").env("CALCITE_SQL_ENGINE_ENDS", way).env("CALCITE_SQL_ENGINE_FILE", file).timeout(120000).output()!
+            assert(out.status.code == some(code), "{way}: {out.status}: {out.text()}{out.error_text()}")
+            var e = Engine {}
+            let db = open(mut e, some(file))
+            let rows_left = String(if way == "returns" { "i 200002" } else { "i 2" })
+            assert(all(mut e, db, "select count(*) from t") == [[rows_left]] and all(mut e, db, "pragma integrity_check") == [["t ok"]], way)
+        }
+    }
+    println("process: ok")
+}
+
+fn end(way: String, file: String) {
+    var e = Engine {}
+    _ = under_way(mut e, file, if way == "returns" { TAKES_LONG } else { NEVER_ENDS })
+    // It has done some of it by then.
+    unsafe { sleep(2000000) }
+    if way == "exits" { exit(7) }
+    if way == "panics" { panic("it ends here") }
 }
 
 fn test_limits(folder: String) {
@@ -416,7 +601,7 @@ fn test_limits(folder: String) {
     let elsewhere = join(folder, "elsewhere.db")
     assert(run(mut e, db, "create table t (v); insert into t values (1)").code == SQLITE_OK)
     for sql in ["attach '{elsewhere}' as x", "vacuum into '{elsewhere}'", "attach '/etc' || '/passwd' as x", "pragma hard_heap_limit = 1000", "pragma temp_store_directory = '/'"] {
-        let r = read(e.run(db, sql.to_bytes(), 0)!)
+        let r = asked(mut e, SqlAsk.Run(db, sql.to_bytes(), false))
         // `vacuum into` says it in other words, as it attaches the file by SQL of its own.
         assert(r.code == 23 and (r.words == "not authorized" or r.words == "authorization denied"), "{sql}: {r.code} {r.words}")
     }
@@ -429,32 +614,32 @@ fn test_limits(folder: String) {
     // A statement that would never end does.
     let forever = "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"
     let from = unsafe { Instant.now() }
-    var r = read(e.run(db, forever.to_bytes(), unsafe { cx_clock_ns() } + 50000000)!)
+    var r = read(e.answer(SqlAsk.Run(db, forever.to_bytes(), false), none, true, unsafe { cx_clock_ns() } + 50000000)!)
     assert(r.code == 9 and r.words == "interrupted", "{r.code} {r.words}")
     assert(since(from) < 5000)
     // Its database goes on.
     assert(all(mut e, db, "select v from t") == [["i 1"]])
     let s = prepare(mut e, db, "select v from t, (select 1 union all select 2)")
-    assert(read(e.step(s, none, 0, 0)!).code == SQLITE_ROW)
-    _ = read(e.set(db, SET_INTERRUPT, 0)!)
-    assert(read(e.step(s, none, 0, 0)!).code == 9)
-    _ = read(e.reset(s, true)!)
+    assert(step(mut e, s, none, 0).code == SQLITE_ROW)
+    _ = asked(mut e, SqlAsk.Set(db, SET_INTERRUPT, 0))
+    assert(step(mut e, s, none, 0).code == 9)
+    _ = asked(mut e, SqlAsk.Reset(s, true))
     // SQLite's own limits, by their numbers: how many columns there may be is 2.
-    assert(i64_le(read(e.set(db, SET_LIMIT + 2, 2)!).body, 0) == 2000)
+    assert(i64_le(asked(mut e, SqlAsk.Set(db, SET_LIMIT + 2, 2)).body, 0) == 2000)
     assert(run(mut e, db, "create table wide (a, b, c)").words == "too many columns on wide")
-    assert(i64_le(read(e.set(db, SET_LIMIT, i64.MAX)!).body, 0) == 67108864 and i64_le(read(e.set(db, SET_LIMIT, -1)!).body, 0) == 67108864)
-    match e.set(db, 99, 0) {
+    assert(i64_le(asked(mut e, SqlAsk.Set(db, SET_LIMIT, i64.MAX)).body, 0) == 67108864 and i64_le(asked(mut e, SqlAsk.Set(db, SET_LIMIT, -1)).body, 0) == 67108864)
+    match e.answer(SqlAsk.Set(db, 99, 0), none, true, 0) {
         err(Trouble.Malformed) => {},
         _ => panic("set what isn't there"),
     }
     // An expression so deep it would run over the stack.
-    r = read(e.run(db, "select 1{"+1".repeat(100000)}".to_bytes(), 0)!)
+    r = asked(mut e, SqlAsk.Run(db, "select 1{"+1".repeat(100000)}".to_bytes(), false))
     assert(r.code == SQLITE_ERROR and r.words == "Expression tree is too large (maximum depth 1000)", "{r.code} {r.words}")
     for sql in ["select 1{", 1+1".repeat(50000)}".replace("1, 1+1, 1+1", "1"), "insert into t values ('{"+".repeat(100000)}')", "select 1 /*{"+".repeat(100000)}*/", "insert into t values (1+1){", (1+1)".repeat(20000)}"] {
-        r = read(e.run(db, sql.to_bytes(), 0)!)
+        r = asked(mut e, SqlAsk.Run(db, sql.to_bytes(), false))
         assert(not r.words.starts_with("Expression"), "refused {sql[..40]}: {r.words}")
     }
-    assert(read(e.run(db, "select 1{"+1".repeat(3900)}".to_bytes(), 0)!).code == SQLITE_OK)
+    assert(asked(mut e, SqlAsk.Run(db, "select 1{"+1".repeat(3900)}".to_bytes(), false)).code == SQLITE_OK)
     // In memory it may only be so big.
     let m = open(mut e, none)
     assert(run(mut e, m, "create table t (v)").code == SQLITE_OK)
@@ -466,7 +651,7 @@ fn test_limits(folder: String) {
 // A statement's columns, each as its table, type and flags.
 fn origins(e: mut Engine, db: u32, sql: str) -> List<String> {
     let s = prepare(mut e, db, sql)
-    let r = read(e.columns(s)!)
+    let r = asked(mut e, SqlAsk.Columns(s))
     assert(r.code == SQLITE_OK)
     var at: usize = 4
     var out = List<String>()
@@ -482,7 +667,7 @@ fn origins(e: mut Engine, db: u32, sql: str) -> List<String> {
         out.push(if said[1].is_empty() { "-{said[0]}" } else { "{said[1]} {said[0]} {flags}" })
     }
     assert(at == r.body.len())
-    _ = read(e.reset(s, true)!)
+    _ = asked(mut e, SqlAsk.Reset(s, true))
     return out
 }
 
@@ -507,34 +692,33 @@ fn test_copies(folder: String) {
     let db = open(mut e, some(join(folder, "g.db")))
     assert(run(mut e, db, "create table t (v); insert into t values (1), (2)").code == SQLITE_OK)
     let to = join(folder, "copy.db")
-    var r = read(e.copy_file(db, "main", to, false, true, 0)!)
+    var r = read(e.answer(SqlAsk.Copy(db, "main", "", false), some(to.copy()), true, 0)!)
     assert(r.code == SQLITE_OK and u32_le(r.body, 0) == 2, "{r.code} {r.words}")
     assert(run(mut e, db, "delete from t").changes == 2)
     let copied = open(mut e, some(to.copy()))
     assert(all(mut e, copied, "select v from t") == [["i 1"], ["i 2"]])
-    assert(read(e.close(copied)!).code == SQLITE_OK)
-    assert(read(e.copy_file(db, "main", to, true, true, 0)!).code == SQLITE_OK)
+    assert(asked(mut e, SqlAsk.Close(copied)).code == SQLITE_OK)
+    assert(read(e.answer(SqlAsk.Copy(db, "main", "", true), some(to.copy()), true, 0)!).code == SQLITE_OK)
     assert(all(mut e, db, "select v from t") == [["i 1"], ["i 2"]])
-    r = read(e.copy_file(db, "main", join(folder, "none.db"), true, true, 0)!)
+    r = read(e.answer(SqlAsk.Copy(db, "main", "", true), some(join(folder, "none.db")), true, 0)!)
     assert(r.code == 14 and r.words == "unable to open database file", "{r.code} {r.words}")
-    r = read(e.copy_file(db, "other", to, false, true, 0)!)
+    r = read(e.answer(SqlAsk.Copy(db, "other", "", false), some(to.copy()), true, 0)!)
     assert(r.code == SQLITE_ERROR, "{r.code} {r.words}")
     e.close_all()
     println("copies: ok")
 }
 
 pub fn main() {
+    if let way = variable("CALCITE_SQL_ENGINE_ENDS") {
+        end(way, variable("CALCITE_SQL_ENGINE_FILE")!)
+        return
+    }
     let folder = temp_dir()!
     assert(sqlite_version().starts_with("3."))
-    test_values(folder)
-    test_rows(folder)
-    test_errors(folder)
-    test_transactions(folder)
-    test_attach(folder)
-    test_later(folder)
-    test_limits(folder)
-    test_columns(folder)
-    test_copies(folder)
+    for test in [test_values, test_rows, test_errors, test_transactions, test_attach, test_later, test_ends, test_many, test_process_ends, test_limits, test_columns, test_copies] {
+        test(folder)
+        assert(left_open() == (0, 0), "{left_open()}")
+    }
     remove_dir_all(folder)!
     println("ok")
 }
