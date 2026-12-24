@@ -283,6 +283,7 @@ Y de un mundo, con `world_act`:
 | `get_structure` | El ID de la estructura más cercana, `found`, y dónde está, `at`, o nada. | `pos`, `of`, una lista de ID de estructuras, `radius`, hasta cuántas de las casillas en que se coloca se busca, 100 si falta, y `unexplored`, 1 para una a la que aún no haya llevado ningún mapa de explorador. |
 | `get_biome` | El ID del bioma más cercano, `found`, y dónde está, `at`, o nada. | `pos`, `of`, una lista de ID de biomas, `radius` en bloques, y los pasos con que busca, `across` y `up`, 32 y 64 si faltan. |
 | `get_poi` | Los tipos de los puntos de interés de alrededor, `found`, y dónde está cada uno, `at`. | `pos`, `of`, una lista de ID de tipos, `radius` en bloques, 4096 como mucho, y `taken`, 0 para los que tienen sitio y 1 para los que alguien ocupa. |
+| `get_attributes` | `attributes`, los atributos con los que empiezan las entidades de un tipo, cada uno con su base. | `of`, el ID del tipo. |
 | `get_burn` | Cuántos `ticks` arde un objeto como combustible, 0 si no arde. Un alto horno o un ahumador lo gasta más rápido. | `item`, el objeto. |
 | `get_saved` | Los `data` guardados de un jugador, el `count` de una estadística, o cuándo llegó por primera vez, entró por última vez y se le vio por última vez. No hace falta que esté conectado. | `uuid`, y `kind` y `value`, o `times`. |
 
