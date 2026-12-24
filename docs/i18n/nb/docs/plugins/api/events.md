@@ -3006,7 +3006,7 @@ En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av g
 
 ## advancement_done
 
-En spiller har fullført en advancement og fått belønningene. Så får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
+En spiller har fullført en advancement. Så får spilleren belønningene, og deretter får alle beskjed. Advancements som bare gir oppskrifter, kommer også hit.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3016,7 +3016,7 @@ En spiller har fullført en advancement og fått belønningene. Så får alle be
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `advancement` | `str` | nei | ID-en til advancementen. |
-| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis ingen får beskjed. Valgfritt. |
+| `message` | `text` | ja | Det alle får beskjed om. Utelates hvis advancementen ikke kunngjøres. Feltet er her også når spillregelen `show_advancement_messages` er av, og da får ingen beskjed. Valgfritt. |
 
 ## advancement_criterion
 

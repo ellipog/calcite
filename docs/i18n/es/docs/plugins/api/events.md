@@ -3006,7 +3006,7 @@ Un jugador suelta un tridente con Propulsión acuática y está a punto de salir
 
 ## advancement_done
 
-Un jugador ha completado un progreso y ya tiene sus recompensas. A continuación se avisa a todos. Los progresos que solo dan recetas también llegan aquí.
+Un jugador ha completado un progreso. A continuación recibe sus recompensas y después se avisa a todos. Los progresos que solo dan recetas también llegan aquí.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3016,7 +3016,7 @@ Un jugador ha completado un progreso y ya tiene sus recompensas. A continuación
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `advancement` | `str` | no | El ID del progreso. |
-| `message` | `text` | sí | Lo que se dice a todos. Se omite si no se avisa a nadie. Opcional. |
+| `message` | `text` | sí | Lo que se dice a todos. Se omite si el progreso no se anuncia. También está cuando la regla del juego `show_advancement_messages` está desactivada, y entonces no se avisa a nadie. Opcional. |
 
 ## advancement_criterion
 

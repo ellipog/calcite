@@ -3006,7 +3006,7 @@ En spelare släpper en treudd med Strömdrag och är på väg att kastas iväg. 
 
 ## advancement_done
 
-En spelare har slutfört ett framsteg och fått belöningarna. Sedan får alla veta det. Framsteg som bara ger recept kommer också hit.
+En spelare har slutfört ett framsteg. Sedan får spelaren belöningarna, och därefter får alla veta det. Framsteg som bara ger recept kommer också hit.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3016,7 +3016,7 @@ En spelare har slutfört ett framsteg och fått belöningarna. Sedan får alla v
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `advancement` | `str` | nej | Framstegets id. |
-| `message` | `text` | ja | Det alla får veta. Utelämnas om ingen får veta något. Valfritt. |
+| `message` | `text` | ja | Det alla får veta. Utelämnas om framsteget inte tillkännages. Fältet finns även när spelregeln `show_advancement_messages` är av, och då får ingen veta något. Valfritt. |
 
 ## advancement_criterion
 
