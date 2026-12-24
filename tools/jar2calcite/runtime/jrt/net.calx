@@ -2,11 +2,12 @@ module jrt.net
 
 import jrt.base.{JAVA_VERSION, NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
-import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, RESPONSE_INFO_IMPL, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNKNOWN_HOST_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
+import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_CONNECTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, RESPONSE_INFO_IMPL, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNCHECKED_IOEXCEPTION, UNKNOWN_HOST_EXCEPTION, UNKNOWN_SERVICE_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
 import jrt.data.{Data}
 import jrt.lang.{library_enum}
 import jrt.chars.{give, str_at}
-import jrt.files.{files_write, place_of, resolve_text}
+import jrt.content_types.{type_named}
+import jrt.files.{disk_list_folder, files_write, host_path, info, place_of, read_path, resolve_text}
 import jrt.lists.{fixed_list}
 import jrt.optionals.{empty, of as optional_of}
 import jrt.streams.{stream_of_list}
@@ -16,9 +17,11 @@ import jrt.sources.{file_at, jar_path}
 import jrt.table.{Table}
 import jrt.futures.{supply_async, supply_async_on}
 import jrt.jobs.{exchange}
-import jrt.throwable.{init_cause}
-import jrt.vm.{Vm}
+import jrt.object.{text_of}
+import jrt.throwable.{caused_by, init_cause}
+import jrt.vm.{MESSAGE, Vm}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader}
+import jrt.zip_format.{content, directory}
 import std.url.{Url, decode as percent_decode}
 
 // `java.net` and `java.net.http`. `jrt.waits` says how a request can wait for its answer.
@@ -566,14 +569,88 @@ fn in_a_jar(vm: Vm, url: Ref) -> (i32, String)? ! Thrown {
     return file_at(vm, (try field(vm, url, TEXT)) ?? "")
 }
 
+// The path of a jar on the disk and the name in it, by an address such as `jar:file:/server/plugins/a.jar!/b.txt`.
+fn jar_file_in(address: String) -> (String, String)? {
+    let at = address.find("!/") else return none
+    if not address.starts_with("jar:file:") {
+        return none
+    }
+    return some((path_in(address["jar:file:".len()..at].copy()), path_in(address[at + 2..].copy())))
+}
+
+// The path an address has after its scheme: without the host's name, which is nobody's here, and with what's written as
+// `%20` and the like as it is.
+fn path_in(text: String) -> String {
+    var path = text[..text.find("#") ?? text.len()].copy()
+    if path.starts_with("//") {
+        let rest = path[2..].copy()
+        path = rest[rest.find("/") ?? rest.len()..].copy()
+    }
+    return percent_decode(path)
+}
+
+// What's in a file, or the names in a folder, one to a line, as Java has them.
+fn read_file_address(vm: mut Vm, this: Ref) ! Thrown {
+    let address = (try field(vm, vm.peek_r(this, C_URL), TEXT)) ?? ""
+    let path = path_in(address.trim_prefix("file:").copy())
+    var bytes: List<u8> = []
+    var is_folder = false
+    if let i = info(vm, path) {
+        is_folder = i.is_folder
+    }
+    if is_folder {
+        var names = disk_list_folder(vm, host_path(vm, path)) ?? List<String>()
+        names.sort()
+        bytes = names.map(|n| "{n}\n").join("").to_bytes()
+    } else {
+        bytes = try read_path(mut vm, path)
+    }
+    let got = vm.peek_r(this, GOT)
+    var headers: List<HttpHeader> = [header("content-type", if is_folder { "text/plain" } else { type_named(path) ?? "content/unknown" })]
+    if not is_folder {
+        headers.push(header("content-length", "{bytes.len()}"))
+    }
+    set_pairs(mut vm, got, headers)
+    let stream = new_input(mut vm, bytes)
+    vm.put_r(this, IN, stream)
+}
+
+/// When the file of a connection was changed last, in milliseconds, 0 for one that isn't there, or none for a connection
+/// that isn't to a file.
+pub fn file_changed(vm: Vm, this: Ref) -> i64? ! Thrown {
+    if vm.class_at(this) != FILE_CONNECTION {
+        return none
+    }
+    let address = (try field(vm, vm.peek_r(this, C_URL), TEXT)) ?? ""
+    let i = info(vm, path_in(address.trim_prefix("file:").copy())) else return some(0)
+    return some(i.modified)
+}
+
+// The bytes of a jar's entry, or none.
+fn entry_in(whole: List<u8>, name: String) -> List<u8>? {
+    let ok((all, _)) = directory(whole) else return none
+    let found = all.find(|e| e.name == name) else return none
+    let ok(bytes) = content(whole, found) else return none
+    return some(bytes)
+}
+
+// What's under a name in a jar on the disk.
+fn read_jar_address(vm: mut Vm, path: String, name: String) -> List<u8> ! Thrown {
+    let whole = try read_path(mut vm, path)
+    if let found = entry_in(whole, name) {
+        return found
+    }
+    fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "JAR entry {name} not found in {path}")
+}
+
 //@ java/net/URL.openConnection()Ljava/net/URLConnection;
 pub fn open_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let scheme = (try field(vm, this, SCHEME)) ?? ""
-    let is_in_jar = scheme == "jar" and (vm.loading != none or (try in_a_jar(vm, this)) != none)
-    if scheme != "http" and scheme != "https" and not is_in_jar {
+    let is_in_jar = scheme == "jar" and ((try in_a_jar(vm, this)) != none or jar_file_in((try field(vm, this, TEXT)) ?? "") != none)
+    if scheme != "http" and scheme != "https" and scheme != "file" and not is_in_jar {
         fail vm.raise(IOEXCEPTION, "Calcite can't open a {scheme}: URL")
     }
-    let c = vm.new_object(if is_in_jar { JAR_CONNECTION } else if scheme == "https" { HTTPS_URLCONNECTION } else { HTTP_URLCONNECTION })
+    let c = vm.new_object(if is_in_jar { JAR_CONNECTION } else if scheme == "file" { FILE_CONNECTION } else if scheme == "https" { HTTPS_URLCONNECTION } else { HTTP_URLCONNECTION })
     vm.put_r(c, C_URL, this)
     put_text(mut vm, c, METHOD, some("GET"))
     let sent = vm.new_list([])
@@ -794,7 +871,11 @@ pub fn disconnect(vm: Vm, this: Ref) ! Thrown {
 
 //@ java/net/URLConnection.getOutputStream()Ljava/io/OutputStream;
 pub fn get_output_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    if (try vm.get_i(this, DO_OUTPUT)) == 0 {
+    let class = try vm.class_of(this)
+    if class == FILE_CONNECTION or class == JAR_CONNECTION {
+        fail vm.raise(UNKNOWN_SERVICE_EXCEPTION, "protocol doesn't support output")
+    }
+    if vm.peek_i(this, DO_OUTPUT) == 0 {
         fail vm.raise(PROTOCOL_EXCEPTION, "cannot write to a URLConnection if doOutput=false - call setDoOutput(true)")
     }
     let had = vm.peek_r(this, OUT)
@@ -827,21 +908,26 @@ fn answered(vm: mut Vm, this: Ref) ! Thrown {
         let url = vm.peek_r(this, C_URL)
         var bytes: List<u8> = []
         if let (source, name) = try in_a_jar(vm, url) {
-            if let there = vm.file_in(source, name) {
-                bytes = there
-            } else {
+            let found = vm.file_in(source, name) else {
                 let message = "JAR entry {name} not found in {jar_path(vm, source)}"
                 fail vm.raise(FILE_NOT_FOUND_EXCEPTION, message)
             }
-        } else if let l = vm.loading {
-            // One that a plugin gave a loader.
-            let address = (try field(vm, url, TEXT)) ?? ""
-            bytes = try (l.read)(mut vm, address)
+            bytes = found
+        } else {
+            let (path, name) = jar_file_in((try field(vm, url, TEXT)) ?? "") ?? (String(), String())
+            bytes = try read_jar_address(mut vm, path, name)
         }
         let stream = new_input(mut vm, bytes)
         vm.put_r(this, IN, stream)
         vm.put_i(this, CONNECTED, 1)
         return
+    }
+    if (try vm.get_i(this, CONNECTED)) == 0 and vm.class_at(this) == FILE_CONNECTION {
+        if let err(e) = read_file_address(mut vm, this) {
+            let failed = try vm.landed(e)
+            vm.put_r(this, FAILED, failed)
+        }
+        vm.put_i(this, CONNECTED, 1)
     }
     if (try vm.get_i(this, CONNECTED)) == 0 {
         let url = vm.peek_r(this, C_URL)
@@ -1102,7 +1188,8 @@ pub fn connection_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let secure = (try vm.class_of(this)) == HTTPS_URLCONNECTION
     let url = (try field(vm, vm.peek_r(this, C_URL), TEXT)) ?? ""
     let is_in_jar = vm.class_at(this) == JAR_CONNECTION
-    return vm.new_text("sun.net.www.protocol.{if is_in_jar { "jar.JarURLConnection" } else if secure { "https.HttpsURLConnectionImpl" } else { "http.HttpURLConnection" }}:{url}")
+    let is_file = vm.class_at(this) == FILE_CONNECTION
+    return vm.new_text("sun.net.www.protocol.{if is_in_jar { "jar.JarURLConnection" } else if is_file { "file.FileURLConnection" } else if secure { "https.HttpsURLConnectionImpl" } else { "http.HttpURLConnection" }}:{url}")
 }
 
 // java.net.http
@@ -1516,22 +1603,39 @@ fn answer_text(vm: mut Vm, a: HttpAnswer, charset: Ref) -> String ! Thrown {
     return decode_as(a.body, Coding.Utf8)
 }
 
-// The name a file is to have by the answer's Content-Disposition, or none.
-fn download_name(headers: List<HttpHeader>) -> String? {
-    let given = last_value(headers, "Content-Disposition") else return none
+// The name a file is to have by the answer's Content-Disposition, or what Java says is wrong with that.
+fn download_name(headers: List<HttpHeader>) -> String ! str {
+    let given = last_value(headers, "Content-Disposition") else fail "No Content-Disposition header"
     let parts = given.split(";")
+    let unknown = "Unknown Content-Disposition type"
     if parts[0].trim().to_lower_root() != "attachment" {
-        return none
+        fail unknown
     }
     for part in parts[1..] {
         let (name, value) = part.split_once("=") ?? (String(), String())
         if name.trim().to_lower_root() == "filename" {
             let whole = value.trim().trim_prefix("\"").trim_suffix("\"").replace("\\", "/")
             let last = whole[(whole.find_last("/") ?? 0)..].trim_prefix("/").copy()
-            return if last.is_empty() or last == "." or last == ".." { none } else { some(last) }
+            if last.is_empty() or last == "." or last == ".." {
+                fail unknown
+            }
+            return last
         }
     }
-    return none
+    fail unknown
+}
+
+// A download with no name to it, as `HttpClient.send` throws that: three deep, all with the same message.
+fn nameless(vm: mut Vm, a: HttpAnswer, why: str) -> Ref ! Thrown {
+    let list = vm.new_list([])
+    set_pairs(mut vm, list, a.headers)
+    let headers = new_headers(mut vm, list)
+    let shown = try text_of(mut vm, headers)
+    let root = vm.new_throwable(IOEXCEPTION, "{why} in response [{a.status}, {shown}]")
+    let unchecked = try caused_by(mut vm, UNCHECKED_IOEXCEPTION, root)
+    let message = try vm.text(vm.peek_r(unchecked, MESSAGE))
+    let e = vm.new_throwable(IOEXCEPTION, message)
+    return try init_cause(mut vm, e, unchecked)
 }
 
 // What a subscriber makes of an answer's body.
@@ -1563,7 +1667,10 @@ fn made_by(vm: mut Vm, by: Ref, a: HttpAnswer) -> Ref ! Thrown {
             return try files_write(mut vm, first, bytes, second)
         },
         AS_DOWNLOAD => {
-            let name = download_name(a.headers) else fail vm.raise(IOEXCEPTION, "No filename in Content-Disposition")
+            let name = match download_name(a.headers) {
+                ok(n) => n,
+                err(why) => fail Thrown.Ex(try nameless(mut vm, a, why)),
+            }
             let text = vm.new_text(name)
             let path = try resolve_text(mut vm, first, text)
             let bytes = new_byte_array(mut vm, a.body)
@@ -1616,10 +1723,10 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
             // The plugin's own handler looks at the status and the headers, and says what's to be made of the body.
             var by = handler
             if not vm.is_a(handler, BODY_HANDLER_IMPL) {
-                let info = vm.new_object(RESPONSE_INFO_IMPL)
-                vm.put_i(info, 0, a.status)
-                vm.put_r(info, 0, shown)
-                by = try (vm.hooks.handle_body)(mut vm, handler, info)
+                let about = vm.new_object(RESPONSE_INFO_IMPL)
+                vm.put_i(about, 0, a.status)
+                vm.put_r(about, 0, shown)
+                by = try (vm.hooks.handle_body)(mut vm, handler, about)
             }
             let made = try made_by(mut vm, by, a)
             vm.put_r(r, A_BODY, made)

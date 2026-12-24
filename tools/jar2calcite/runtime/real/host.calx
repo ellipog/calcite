@@ -1,12 +1,12 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
 import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, RunsAs, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
 import jrt.bodies.{Unborn, Waiting, tag_uuid}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
@@ -543,6 +543,7 @@ impl Host {
         let kind = match level {
             "ERROR" => LOG_LEVEL_ERROR,
             "WARN" => LOG_LEVEL_WARN,
+            "DEBUG" => LOG_LEVEL_DEBUG,
             _ => LOG_LEVEL_INFO,
         }
         // The server writes a plugin's name first itself. Where there are several, it takes the one the
@@ -1612,12 +1613,96 @@ impl Host {
         return true
     }
 
-    pub fn run_as(mut self, who: Uuid, line: String) -> bool {
-        let p = self.here(who) else return false
-        let known = self.known_line(line) else return false
-        let code = abi.player_run_command(self.token, p.raw, known)
-        return self.did("a player's command", code)
+    /// Has the queue of the command that runs call the plugin back with `number` in its turn. False if none runs.
+    pub fn command_turn(self, number: i64) -> bool {
+        return if let ok(is_queued) = self.ctx().command_turn(number) { is_queued } else { false }
     }
+
+    // Who that is for the server: a player, or what `command_run_now` takes, and none where they're gone.
+    fn runner(self, by: RunsAs) -> (Player?, LinkedMap<String, Tag>)? {
+        var from = LinkedMap<String, Tag>()
+        match by {
+            RunsAs.Console => {},
+            RunsAs.Player(who) => {
+                let p = self.here(who) else return none
+                return some((some(p), from))
+            },
+            RunsAs.Entity(who) => {
+                let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else return none
+                from.insert("entity", Tag.Long(i64.wrap(e.raw)))
+            },
+            RunsAs.Block(id, at) => {
+                let w = self.world(id) else return none
+                from.insert("block", Tag.IntArray([at.0, at.1, at.2]))
+                from.insert("world", Tag.Long(i64.wrap(w.raw)))
+            },
+        }
+        return some((none, from))
+    }
+
+    /// Whether `by` has the command a line begins with, one that isn't the plugin's, and whether it can be read.
+    pub fn check(self, by: RunsAs, line: String) -> CommandRun {
+        let known = self.known_line(line) else return CommandRun()
+        let (player, from) = self.runner(by) else return CommandRun()
+        var runs_it = from.copy()
+        if let p = player {
+            runs_it.insert("player", Tag.Long(i64.wrap(p.raw)))
+        }
+        let ok(bytes) = self.ctx().command_check(if runs_it.is_empty() { [] } else { to_bytes(Tag.Compound(runs_it)) }, known) else return CommandRun()
+        let ok(Tag.Compound(said)) = from_bytes(bytes) else return CommandRun()
+        return came_to(said)
+    }
+
+    /// Runs a command that isn't the plugin's, without its `/`, before the plugin goes on. Where that
+    /// can't be it runs once the call is over, and the answer says why. With `hears` it tells the plugin what it
+    /// says, and nobody else. One that can't be read isn't run.
+    pub fn run_now(mut self, by: RunsAs, line: String, hears: bool) -> CommandRun {
+        let known = self.known_line(line) else return CommandRun()
+        let (player, runner) = self.runner(by) else return CommandRun()
+        var from = runner.copy()
+        if hears {
+            from.insert("hears", Tag.Byte(1))
+        }
+        let is_console = from.is_empty()
+        var bytes: List<u8> = []
+        let code = if let p = player { abi.player_run_command_now(self.token, p.raw, known, mut bytes) } else { abi.command_run_now(self.token, if is_console { [] } else { to_bytes(Tag.Compound(from)) }, known, mut bytes) }
+        if not self.did("a command", code) {
+            return CommandRun()
+        }
+        let ok(Tag.Compound(said)) = from_bytes(bytes) else return CommandRun()
+        if said.contains("fault") {
+            return came_to(said)
+        }
+        if let why = said.find("later") {
+            let reason = why.as_str() ?? "busy"
+            // One in a command's queue isn't told of as the console's.
+            if is_console and player == none and reason != "command" {
+                self.own_lines.push(known)
+            }
+            return CommandRun { known: true, waits: some(reason) }
+        }
+        // It may have changed anything the plugin has looked at.
+        self.bags.forget()
+        self.blocks.forget_parts()
+        self.lists.clear()
+        self.set_to.clear()
+        var heard: List<Tag> = []
+        if let what = said.find("said") {
+            if let Tag.List(all) = what {
+                heard = all.copy()
+            }
+        }
+        var ran = came_to(said)
+        ran.said = heard
+        return ran
+    }
+}
+
+// What the server says of a line: whether they have the command, and what's wrong if it can't be read.
+fn came_to(said: LinkedMap<String, Tag>) -> CommandRun {
+    let is_known = if let k = said.find("known") { k.as_int() == some(1) } else { false }
+    let fault = if let f = said.find("fault") { f.as_str() } else { none }
+    return CommandRun { known: is_known, fault: fault }
 }
 
 // Whether the server can have a permission of that name.

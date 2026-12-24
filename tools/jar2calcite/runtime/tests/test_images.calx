@@ -1,17 +1,103 @@
 // Pictures: what's read of a PNG, colors, and one drawn onto another in another size.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BUFFERED_IMAGE, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, FILE}
+import jrt.classes.{BUFFERED_IMAGE, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, FILE, MEMORY_CACHE_IMAGE_INPUT_STREAM, XML_ELEMENT}
 import jrt.charsets.{byte_array, new_byte_array}
 import jrt.files.{write_path}
+import jrt.drawing as pictures
+import jrt.image_readers
 import jrt.images
 import jrt.iterators.{array_items}
 import jrt.object.{text_of}
 import jrt.streams_io
 import jrt.vm.{Vm}
+import jrt.xml_dom
 import std.image.png
+import std.zlib
+
+// A chunk of a PNG, with its length before it and its sum after it.
+fn piece(kind: str, data: List<u8>) -> List<u8> {
+    var body = kind.to_bytes()
+    body.extend(data)
+    var out = big_end_first(u32.wrap(data.len()))
+    out.extend(body)
+    out.extend(big_end_first(zlib.crc32(body)))
+    return out
+}
+
+fn big_end_first(v: u32) -> List<u8> {
+    return [u8.wrap(v >> 24), u8.wrap(v >> 16), u8.wrap(v >> 8), u8.wrap(v)]
+}
+
+fn tree_text(vm: mut Vm, node: Ref) -> String {
+    let name = vm.text(xml_dom.node_name(vm, node)!)!
+    var said = name
+    for a in xml_dom.attributes_of(vm, node) {
+        said.push_str(" {vm.text(xml_dom.node_name(vm, a)!)!}={vm.text(xml_dom.node_value(vm, a)!)!}")
+    }
+    var below: List<String> = []
+    var child = xml_dom.first_child(vm, node)!
+    while child != NULL {
+        below.push(tree_text(mut vm, child))
+        child = xml_dom.next_sibling(vm, child)!
+    }
+    return if below.is_empty() { said } else { "{said} ({below.join("; ")})" }
+}
+
+// `ImageReader`: a picture's size and what else its file says.
+fn readers() {
+    var vm = start()
+    let plain = png.encode(2, 1, 1, [10, 200])
+    var whole = plain[..33].copy()
+    whole.extend(piece("gAMA", [0, 0, 177, 143]))
+    whole.extend(piece("tRNS", [0, 200]))
+    whole.extend(piece("tEXt", "Author\u{0}Ann".to_bytes()))
+    whole.extend(piece("tEXt", "Title\u{0}Two".to_bytes()))
+    whole.extend(piece("caLx", [1, 2, 3]))
+    whole.extend(plain[33..])
+    let source = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    let array = new_byte_array(mut vm, whole)
+    streams_io.bytes_init(mut vm, source, array)!
+    let stream = vm.new_object(MEMORY_CACHE_IMAGE_INPUT_STREAM)
+    image_readers.stream_init(mut vm, stream, source)!
+    let found = image_readers.readers_of(mut vm, stream)!
+    assert((vm.hooks.has_next)(mut vm, found)! != 0, "there's a reader for a PNG")
+    let reader = (vm.hooks.next)(mut vm, found)!
+    if let err(e) = image_readers.width(mut vm, reader, 0) { is_thrown(mut vm, e, "java.lang.IllegalStateException") } else { panic("without a picture") }
+    image_readers.set_input_whole(mut vm, reader, stream, false, false)!
+    assert(image_readers.width(mut vm, reader, 0)! == 2 and image_readers.height(mut vm, reader, 0)! == 1, "its size")
+    if let err(e) = image_readers.width(mut vm, reader, 1) { is_thrown(mut vm, e, "java.lang.IndexOutOfBoundsException") } else { panic("a second picture") }
+    let image = image_readers.read(mut vm, reader, 0)!
+    assert(images.width(vm, image)! == 2, "the picture")
+    let about = image_readers.metadata(mut vm, reader, 0)!
+    let format = image_readers.native_format(mut vm, about)!
+    let root = image_readers.as_tree(mut vm, about, format)!
+    let said = tree_text(mut vm, root)
+    let want = "javax_imageio_png_1.0 (IHDR bitDepth=8 colorType=Grayscale compressionMethod=deflate filterMethod=adaptive height=1 interlaceMethod=none width=2; gAMA value=45455; tEXt (tEXtEntry keyword=Author value=Ann; tEXtEntry keyword=Title value=Two); tRNS (tRNS_Grayscale gray=200); UnknownChunks (UnknownChunk type=caLx))"
+    assert(said == want, said)
+    let unknown = xml_dom.first_child(vm, xml_dom.last_child(vm, root)!)!
+    let held = image_readers.user_object(vm, unknown)!
+    assert(byte_array(vm, held)! == [1, 2, 3], "a chunk nobody knows")
+    assert(vm.is_a(root, XML_ELEMENT), "a node is an Element")
+    let standard = vm.new_text("javax_imageio_1.0")
+    if let err(e) = image_readers.as_tree(mut vm, about, standard) { is_thrown(mut vm, e, "java.lang.UnsupportedOperationException") } else { panic("the format for every kind") }
+
+    let text = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    let words = new_byte_array(mut vm, "no picture".to_bytes())
+    streams_io.bytes_init(mut vm, text, words)!
+    let other = image_readers.new_image_input(mut vm, text)!
+    let none_found = image_readers.readers_of(mut vm, other)!
+    assert((vm.hooks.has_next)(mut vm, none_found)! == 0, "no reader for a text")
+}
+
+fn is_thrown(vm: mut Vm, e: Thrown, class: str) {
+    let o = vm.caught(e)
+    let name = vm.class_name(vm.class_at(o))
+    assert(name == class, "{name} and not {class}")
+}
 
 fn main() {
+    readers()
     var vm = start()
     reading(mut vm)!
     colors(mut vm)!
@@ -141,7 +227,7 @@ fn parts(vm: mut Vm) ! Thrown {
     try images.set_colors(mut vm, whole, 0, 0, 2, 1, all, 1, 3)
     assert((try images.get_color(mut vm, whole, 1, 0)) == 0x11223344, "and put there")
     let g = try images.graphics(mut vm, part)
-    _ = try images.draw(mut vm, g, inner, 0, 1, NULL)
+    _ = try pictures.draw_image(mut vm, g, inner, 0, 1, NULL)
     assert((try images.get_color(mut vm, whole, 1, 2)) == 0x11223344 and (try images.get_color(mut vm, whole, 0, 2)) == 0, "drawing goes by the part")
     match images.part_of(mut vm, whole, 3, 0, 2, 1) {
         ok(_) => panic("past its width"),
@@ -168,9 +254,9 @@ fn drawing(vm: mut Vm) ! Thrown {
     let gray = try read(mut vm, png.encode(2, 1, 1, [7, 128]))
     let solid = try blank(mut vm, 2, 1, 1)
     let on = try images.graphics(mut vm, solid)
-    _ = try images.draw(mut vm, on, gray, 0, 0, NULL)
+    _ = try pictures.draw_image(mut vm, on, gray, 0, 0, NULL)
     assert(hex(try images.get_color(mut vm, solid, 1, 0)) == "ff808080", "a gray one onto colors")
     try images.dispose(mut vm, on)
-    _ = try images.draw(mut vm, on, from, 0, 0, NULL)
+    _ = try pictures.draw_image(mut vm, on, from, 0, 0, NULL)
     assert(hex(try images.get_color(mut vm, solid, 0, 0)) == "ff070707", "nothing after it's disposed of")
 }

@@ -205,3 +205,54 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 | `items` | `bytes` | Um composto NBT com as pilhas de itens por espaço, contadas a partir de 0, linha por linha. Omita os espaços vazios. |
 
 Resultado: `bytes`. Um composto NBT com `recipe`, o ID dela, `result`, a pilha que ela faz, e `remaining`, as pilhas que ficam na grade por espaço, como baldes vazios.
+
+## brew_mix_add
+
+Adiciona uma mistura para suportes de poções com o servidor em funcionamento. Ela usa uma unidade do ingrediente e transforma cada garrafa que aceita no resultado. As misturas vêm antes das receitas, na ordem em que foram adicionadas, e não ficam na lista de receitas. Permanece até uma reinicialização, `brew_mix_remove` ou o recarregamento dos plugins. `conflict` se já houver uma mistura com o ID, e `bad_argument` se não for uma mistura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID da mistura, em qualquer namespace. |
+| `mix` | `bytes` | Um composto NBT com `input`, o que vai nos espaços das garrafas, `ingredient` e `result`, uma pilha de itens completa com quaisquer componentes. Os dois primeiros são um ingrediente como `recipe_add` aceita, ou `calcite:asks` para que o evento `brew_mix` pergunte sobre cada pilha. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## brew_mix_remove
+
+Remove uma mistura. `not_found` se essa mistura não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O ID da mistura. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## brew_mix_reset
+
+Remove todas as misturas que os plugins adicionaram.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Retorna 0 se a operação for bem-sucedida.

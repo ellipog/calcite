@@ -1,0 +1,1109 @@
+/// Checks that a start after a crash keeps the rescue journal where one of the files can't be read or written
+/// just then, and that the next start puts it back (CAL-3141, D2659).
+///
+/// - `waits`: a file of the world or the journal that another program has open, or something in a file's
+///   place. The start puts back what it changed, says why and stops. The next one puts everything back.
+/// - `a_moment`: the same, over within the seconds a start tries it: that start does it all.
+/// - `another_program`: a start waits longer for a file that another program has, and says so at once, one line
+///   for each file. So it does for the journal itself, once the world has it all, and as it goes on letting go of
+///   one, with a wait of its own however long the work before that took. A signal to stop ends it.
+/// - `cut_off`: a start like that cut off before each change it makes. The next one may find the folder still
+///   there, or what the first one began kept by another program, or have its last step not synced.
+/// - `away`: the region folder can't be reached for the first part of a start, which then stops at something
+///   else. No region file goes as the world is put back.
+/// - `share_away`: the same with a folder that isn't there at first, as Windows says of a network share.
+/// - `cleared`: an entity chunk that the journal cleared goes, though its folder can't be reached at first.
+/// - `copy_unread`: nor is the journal set aside where the copy of a region file can't be read.
+/// - `own_file`: a chunk beside those the journal has, whose own file can't be read, is no reason to wait.
+/// - `untimed`: a file that can't have its time back is known by the copy.
+/// - `full_disk`: a disk with too little room, from none at all to enough, on Linux where a test may mount one.
+///   The start says about how much is missing, and with that much more the next one puts everything back. So
+///   does one that goes on with a start that was cut off, which copies each chunk uncompressed.
+/// - `names`: a file whose name is too long for the disk is left out, and everything else comes back, among it
+///   one whose folder has the longest name there may be.
+/// - `damaged`: a chunk that was damaged before the crash, beside one the journal has, costs nobody the journal.
+/// - `overlapping`: a good chunk that the recovery would write over isn't one that was damaged before.
+/// - `set_aside`: a journal that's damaged itself is still set aside.
+/// - `unreached`: a journal's file started while the world's folder can't be reached says nothing of
+///   `level.dat`, so one that does is started once it can be.
+/// - `unreached_save`: nor does a full save meanwhile let go of the files that do say it.
+/// - `unreached_prune`: and the journal doesn't say that it let go of what's from before a full save.
+module test.cal_3141
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_held, log_rescue_left_out, log_rescue_unfinished, log_rescue_waits}
+import server.log.{Entry}
+import std.env.{os, variable}
+import std.signal.{Signal, handle, raise, take}
+import std.fs.{FsError, Kind, copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir_all, remove_file, rename, rename_synced, set_mode, set_modified, temp_dir, walk, write, write_parts}
+import std.process.{Command, current_exe}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, read_journal, recover, recover_through, spatial_key, stop_came}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import test.support.kept_file.{Kept, Later, can_be_kept, keep, keep_in_place, let_go}
+import world.pos.{ChunkPos}
+
+const LEVEL: str = "level.dat"
+const UUID: str = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+const OTHER: str = "853c80ef-3c37-49fd-aa49-938b674adae6"
+const SCORES: str = "data/minecraft/scoreboard.dat"
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+const STAMP: str = "2026-12-24_10-00-00"
+// More than a region file holds of a chunk itself, so it has a file of its own.
+const LARGE: usize = 1100000
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn player_file(id: str) -> String { return "players/data/{id}.dat" }
+
+// The file `key` of the world with the number `n` in it.
+fn file_bytes(key: String, n: i32) -> List<u8> {
+    let version = Tag.Int(DATA_VERSION)
+    if key == LEVEL { return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", version), ("Time", Tag.Long(i64(n)))]))])) }
+    if key.starts_with("data/") { return gzipped(compound([("data", compound([("score", Tag.Int(n))])), ("DataVersion", version)])) }
+    let id = Uuid.parse(key["players/data/".len()..key.len() - 4].copy()) ?? panic("cal_3141: whose is {key}?")
+    return gzipped(compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", version), ("XpTotal", Tag.Int(n))]))
+}
+
+fn at(x: i32) -> ChunkPos { return ChunkPos { x: x, z: 0 } }
+
+// The chunk at `x` with the number `n` in it, those at 2 and 6 large ones.
+fn chunk_bytes(x: i32, n: i32) -> List<u8> { return chunk_with(x, n, if x == 2 or x == 6 { LARGE } else { 500 }, Compression.Stored) }
+
+fn chunk_with(x: i32, n: i32, size: usize, how: Compression) -> List<u8> {
+    let filler: List<i8> = [i8.wrap(n); size]
+    return encode_tag(compound([("xPos", Tag.Int(x)), ("zPos", Tag.Int(0)), ("LastUpdate", Tag.Long(i64(n))), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(filler))]), how)
+}
+
+fn entities_bytes(x: i32, n: i32) -> List<u8> {
+    let spot: List<i32> = [x, 0]
+    return encode_tag(compound([("Position", Tag.IntArray(spot)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([])), ("n", Tag.Int(n))]), Compression.Deflate)
+}
+
+fn save(folder: String, chunks: List<(ChunkPos, List<u8>?)>) {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    store.write(chunks, 100, mut lines)!
+    store.close()!
+}
+
+// The number in the chunk at `x` of the region files in `folder`, -1 where it doesn't read.
+fn number_at(folder: String, x: i32) -> i32 {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = match store.read(at(x), mut lines) {
+        ok(t) => t,
+        err(_) => none,
+    }
+    store.close()!
+    let t = found else return -1
+    let Tag.Compound(m) = t else return -1
+    let Tag.Int(n) = m["n"] else return -1
+    return n
+}
+
+// The world in `case` at 0, and the journal that has it at 1: files that were there and one that wasn't,
+// chunks in a region file with others and in a new one, a large chunk, and an entity chunk. With `timed` the
+// journal knows the world's `level.dat` only by its time.
+fn crashed(case: String, timed: bool = false) {
+    let w = "{case}/world"
+    for dir in ["players/data", "data/minecraft", REGION, ENTITIES] { make_dir_all("{w}/{dir}")! }
+    for key in [String(LEVEL), player_file(UUID), String(SCORES)] { write("{w}/{key}", file_bytes(key, 0))! }
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 0))), (at(1), some(chunk_bytes(1, 0))), (at(2), some(chunk_bytes(2, 0))), (at(5), some(chunk_bytes(5, 0)))])
+    save("{w}/{ENTITIES}", [(at(0), some(entities_bytes(0, 0)))])
+    var lines = List<Entry>()
+    let kept = if timed { some(keep("{w}/{LEVEL}")) } else { none }
+    var journal = Journal.open(setup(case), w, mut lines)
+    if let k = kept { let_go(k) }
+    var entries = List<(String, u64, List<u8>)>()
+    for key in [String(LEVEL), player_file(UUID), player_file(OTHER), String(SCORES)] { entries.push((key.copy(), 20, file_bytes(key, 1))) }
+    for x in [0i32, 1, 2, 33] { entries.push((spatial_key(String(REGION), at(x)), 20, chunk_bytes(x, 1))) }
+    entries.push((spatial_key(String(ENTITIES), at(0)), 20, entities_bytes(0, 1)))
+    journal.add(20, entries, mut lines)
+    assert(lines.is_empty(), "cal_3141: {case}: the journal logged {lines}")
+    journal.close()
+}
+
+fn setup(case: String) -> JournalSetup {
+    return JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 100000000, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: 0 }
+}
+
+// Every file in the world in `case`, its bytes, and when it was changed but where a region file says so itself.
+fn state(case: String) -> List<(String, List<u8>, i64)> {
+    var out = List<(String, List<u8>, i64)>()
+    for e in walk("{case}/world")! {
+        if e.kind != Kind.File { continue }
+        let path = e.path.replace("\\", "/")
+        let time = if path.contains("/region/") or path.contains("/entities/") { 0i64 } else { metadata(e.path)!.modified.unix_ms }
+        out.push((e.path.copy(), read(e.path)!, time))
+    }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    return out
+}
+
+// The first difference between two states, none where they're the same.
+fn differs(a: List<(String, List<u8>, i64)>, b: List<(String, List<u8>, i64)>) -> String? {
+    for i in 0..a.len().max(b.len()) {
+        if i >= a.len() { return some("{b[i].0} is new") }
+        if i >= b.len() or a[i].0 != b[i].0 { return some("{a[i].0} is gone, or something is new before it") }
+        if a[i].1 != b[i].1 { return some("{a[i].0} holds something else") }
+        if a[i].2 != b[i].2 { return some("{a[i].0} was changed at {b[i].2}, not {a[i].2}") }
+    }
+    return none
+}
+
+// What's in the rescue folder, but for the folders of recoveries that are done.
+fn left(case: String) -> String {
+    var out = List<String>()
+    for name in list("{case}/rescue")! {
+        if not name.starts_with("applied-") { out.push(name.copy()) }
+    }
+    out.sort()
+    return out.join(" ")
+}
+
+// Everything in the world is as the journal has it, what it hasn't is as it was, and the journal is let go of.
+fn all_back(case: String, what: String) {
+    let w = "{case}/world"
+    for key in [String(LEVEL), player_file(UUID), player_file(OTHER), String(SCORES)] {
+        assert(exists("{w}/{key}") and read("{w}/{key}")! == file_bytes(key, 1), "cal_3141: {what}: {key} isn't as the journal has it")
+    }
+    for x in [0i32, 1, 2, 33] { assert(number_at("{w}/{REGION}", x) == 1, "cal_3141: {what}: chunk {x} is at {number_at("{w}/{REGION}", x)}") }
+    assert(number_at("{w}/{ENTITIES}", 0) == 1, "cal_3141: {what}: the entity chunk isn't as the journal has it")
+    assert(left(case).is_empty(), "cal_3141: {what}: the rescue folder still has {left(case)}")
+}
+
+// A start's stores: the world's own region files. It gives up after `gives_up`, or `held_for` where another
+// program has a file. Before each change it makes, the folder `from` is copied into `to`, if there's one, by the
+// change's number.
+struct Start {
+    gives_up: u64 = 0
+    held_for: u64 = 0
+    // Whether what the system says of a file another program has is taken for that, as on Windows.
+    others: bool = false
+    // What it logged at once.
+    told: List<String> = List<String>()
+    // A file another program has till the start says that it waits for one, however long it takes to get there.
+    kept: Kept? = none
+    // How many times another program has what's moved to a name that ends like this.
+    busy: i32 = 0
+    busy_at: String = String()
+    // How long the first change takes after it had to wait for a file, as in a world with much to put back.
+    slow: u64 = 0
+    // Whether it's asked to stop as it waits.
+    stops: bool = false
+    from: String = String()
+    to: String? = none
+    steps: i32 = 0
+    // A folder that can be reached again from the change with this number on.
+    away: String = String()
+    back_at: i32 = 0
+    // Where that folder is meanwhile, if it isn't in its place.
+    share: String? = none
+    // A rescue folder whose copies of a region file are kept from the start.
+    keeps_copies: String? = none
+    // Whether no file can have its time back, and whether the last move can't be synced.
+    no_times: bool = false
+    unsynced: bool = false
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if self.slow > 0 and not self.told.is_empty() {
+            unsafe { sleep(self.slow) }
+            self.slow = 0
+        }
+        if let to = self.to { copy_dir_all(self.from.copy(), "{to}/{self.steps}")! }
+        if self.steps == self.back_at {
+            if let share = self.share { comes_back(share, self.away) } else { set_mode(self.away.copy(), 0o755u32)! }
+        }
+        if let rescue = self.keeps_copies {
+            for name in list(rescue.copy())! {
+                let copy = "{rescue}/{name}/replaced/{REGION}/r.0.0.mca"
+                if exists(copy.copy()) { set_mode(copy, 0o000u32)! }
+            }
+        }
+    }
+
+    fn put_time_back(mut self, file: String, time: Timestamp) ! FsError {
+        if self.no_times { fail FsError.Denied }
+        try set_modified(file, time)
+    }
+
+    fn rename_recovery(mut self, from: String, to: String) ! FsError {
+        if self.busy > 0 and to.ends_with(self.busy_at) {
+            self.busy -= 1
+            fail FsError.Os(32)
+        }
+        try rename_synced(from, to.copy())
+        if self.unsynced and to.contains("applied-") { fail FsError.Os(5) }
+    }
+
+    fn retry_recovery_renames(self) -> bool { return self.others or os() == "windows" }
+
+    fn patience(self, held: bool) -> u64 { return if held { self.held_for } else { self.gives_up } }
+
+    fn tell(mut self, line: Entry) {
+        self.told.push(line.message.copy())
+        if let k = self.kept.take() { let_go(k) }
+    }
+
+    fn stop_asked(self) -> bool { return self.stops and not self.told.is_empty() }
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+fn start(case: String, stores: mut Start, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(STAMP), none, Locale.En, mut stores, mut lines)
+}
+
+// The next start in `case` puts everything back.
+fn puts_back(case: String, what: String) {
+    var stores = Start {}
+    var lines = List<Entry>()
+    match start(case, mut stores, mut lines) {
+        Recovery.Done(_) => {},
+        Recovery.Matched => {},
+        Recovery.Refused(why) => panic("cal_3141: {what}: the next start refuses the journal: {why}"),
+        Recovery.Retry(why) => panic("cal_3141: {what}: the next start stops: {why}"),
+        Recovery.Nothing => panic("cal_3141: {what}: the next start finds no journal"),
+    }
+    all_back(case, what)
+}
+
+// A start in `case` that stops, and says so in one line: why.
+fn stops(case: String, stores: mut Start, what: String) -> String {
+    var lines = List<Entry>()
+    let r = start(case, mut stores, mut lines)
+    let Recovery.Retry(why) = r else panic("cal_3141: {what}: the start doesn't stop: {lines}")
+    assert(lines.len() == 1, "cal_3141: {what}: it logs {lines}")
+    return why
+}
+
+// The folder of a recovery that was begun in `case`, if there's one.
+fn begun(case: String) -> String? {
+    for name in list("{case}/rescue")! {
+        if name.starts_with("recovering-") and not name.ends_with(".part") { return some("{case}/rescue/{name}") }
+    }
+    return none
+}
+
+// What keeps a start from a file: another program that has it, or a folder in its place.
+struct Block {
+    path: String
+    kept: Kept? = none
+}
+
+impl Block {
+    fn new(path: String, folder: bool) -> Block {
+        if not folder { return Block { path: path.copy(), kept: some(keep(path)) } }
+        make_dir_all("{path}/in the way")!
+        return Block { path: path.copy() }
+    }
+
+    fn gone(mut self) {
+        if let k = self.kept.take() { let_go(k) } else { remove_dir_all(self.path.copy())! }
+    }
+}
+
+// What each case of `waits` has in the way, whether it's a folder, and what the server says of it.
+fn blocks() -> List<(String, bool, String)> {
+    return [
+        ("world/{player_file(UUID)}", false, "{player_file(UUID)} can't be read"),
+        ("world/{REGION}/r.0.0.mca", false, "{REGION}/r.0.0.mca can't be read"),
+        (String("rescue/journal-1.bin"), false, String("journal-1.bin can't be read")),
+        ("world/{SCORES}", true, "{SCORES} can't be written"),
+        ("world/{REGION}/r.1.0.mca", true, String("can't be written")),
+    ]
+}
+
+fn waits(dir: String, kept: bool) {
+    for (i, (path, folder, says)) in blocks().enumerate() {
+        if not folder and not kept { continue }
+        let what = "{path} in the way"
+        let case = "{dir}/{i}"
+        crashed(case)
+        if path.ends_with(SCORES) { remove_file("{case}/{path}")! }
+        let before = state(case)
+        var block = Block.new("{case}/{path}", folder)
+        for patience in [0u64, 400000000] {
+            // Only Windows says that of a file another program has. Elsewhere it's one this user may not read.
+            let others = patience > 0
+            var stores = Start { gives_up: patience, held_for: if others or os() == "windows" { patience } else { 60000000000 }, others: others }
+            var lines = List<Entry>()
+            let r = start(case, mut stores, mut lines)
+            if let Recovery.Refused(why) = r { panic("cal_3141: {what}: the journal is set aside: {why}") }
+            let Recovery.Retry(why) = r else panic("cal_3141: {what}: the start goes on: {lines}")
+            assert(why.contains(says), "cal_3141: {what}: it says {why}")
+            assert(lines.len() == 1 and lines[0].message == log_rescue_waits(Locale.En, "{case}/rescue", why), "cal_3141: {what}: it logs {lines}")
+            if not folder {
+                let told: List<String> = if others { [log_rescue_held(Locale.En, "{case}/rescue", why)] } else { [] }
+                assert(stores.told == told, "cal_3141: {what}: it logs at once {stores.told}")
+            }
+            assert(left(case) == "journal-1.bin" and list("{case}/rescue")!.len() == 1, "cal_3141: {what}: the rescue folder has {list("{case}/rescue")!}")
+        }
+        block.gone()
+        if let why = differs(before, state(case)) { panic("cal_3141: {what}: the world isn't as it was: {why}") }
+        puts_back(case, what)
+    }
+}
+
+fn a_moment(dir: String) {
+    for (i, (path, folder, _)) in blocks().enumerate() {
+        if folder { continue }
+        let case = "{dir}/{i}"
+        crashed(case)
+        let thread = unsafe { Thread.spawn(Later { kept: keep("{case}/{path}") }) }
+        var lines = List<Entry>()
+        let r = recover("{case}/rescue", "{case}/world", String("world"), String(STAMP), none, mut lines)
+        thread.join()
+        let Recovery.Done(_) = r else panic("cal_3141: {path} read by another program for a second: {lines}")
+        assert(lines.len() == 1, "cal_3141: {path} read by another program for a second: it logs {lines}")
+        all_back(case, "{path} read by another program for a second")
+    }
+}
+
+// Whether what `stores` logged at once is one line for each of `files`, that the start in `case` waits for it.
+fn says_it_waits(stores: Start, case: String, files: List<String>, what: String) {
+    let start_of = "The rescue journal in {case}/rescue waits for a file that another program seems to have open: "
+    assert(stores.told.len() == files.len(), "cal_3141: {what}: it logs at once {stores.told}")
+    for (i, name) in files.enumerate() {
+        assert(stores.told[i].starts_with(start_of) and stores.told[i].contains(name), "cal_3141: {what}: it logs at once {stores.told}")
+    }
+}
+
+fn another_program(dir: String, kept: bool) {
+    let minute = 60000000000u64
+    for (i, (path, folder, says)) in blocks().enumerate() {
+        if folder or not kept { continue }
+        let what = "another program has {path} for a moment"
+        let case = "{dir}/{i}"
+        crashed(case)
+        var stores = Start { others: true, held_for: minute, kept: some(keep("{case}/{path}")) }
+        var lines = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut lines) else panic("cal_3141: {what}: {lines}")
+        says_it_waits(stores, case, [says[..says.find(" ")!].copy()], what)
+        assert(lines.len() == 1, "cal_3141: {what}: it logs {lines}")
+        all_back(case, what)
+    }
+    // The marker of an attempt, whose folder has another name each time.
+    {
+        let what = "another program has the marker for three tries"
+        let case = "{dir}/marker"
+        crashed(case)
+        var stores = Start { others: true, held_for: minute, busy: 12, busy_at: String("attempt.bin") }
+        var lines = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut lines) else panic("cal_3141: {what}: {lines}")
+        assert(stores.busy == 0 and lines.len() == 1, "cal_3141: {what}: {stores.busy} more times, and it logs {lines}")
+        says_it_waits(stores, case, [String("attempt.bin")], what)
+        all_back(case, what)
+    }
+    // The last move begins a wait of its own, once the one for a file has long been over.
+    if kept {
+        let what = "a file kept for a moment, then the last move"
+        let case = "{dir}/both"
+        crashed(case)
+        let file = player_file(UUID)
+        var stores = Start { others: true, held_for: 3000000000, kept: some(keep("{case}/world/{file}")), slow: 4000000000, busy: 2, busy_at: "applied-{STAMP}" }
+        var lines = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut lines) else panic("cal_3141: {what}: {lines}")
+        assert(stores.slow == 0 and stores.busy == 0 and lines.len() == 1, "cal_3141: {what}: {stores.busy} more times, and it logs {lines}")
+        says_it_waits(stores, case, [file.copy(), String("system error 32")], what)
+        all_back(case, what)
+    }
+    // Asked to stop, it waits no longer: for a file, or for the journal, which isn't removed either.
+    for name in ["attempt.bin", "journal-1.bin"] {
+        let what = "asked to stop as another program has what's moved to {name}"
+        let case = "{dir}/stop-{name}"
+        crashed(case)
+        let before = state(case)
+        var stores = Start { others: true, held_for: minute, busy: 1000, busy_at: String(name), stops: true }
+        _ = stops(case, mut stores, what)
+        assert(stores.busy > 980, "cal_3141: {what}: it's tried {1000 - stores.busy} times")
+        assert(left(case).contains("journal-1.bin"), "cal_3141: {what}: the rescue folder has {left(case)}")
+        if name == "attempt.bin" {
+            if let why = differs(before, state(case)) { panic("cal_3141: {what}: the world isn't as it was: {why}") }
+            puts_back(case, what)
+        } else {
+            var next = Start {}
+            var lines = List<Entry>()
+            let Recovery.Nothing = start(case, mut next, mut lines) else panic("cal_3141: {what}: the next start: {lines}")
+            all_back(case, what)
+        }
+    }
+    // The last moves of a start, each refused for longer than any other move is tried.
+    for (i, name) in ["applied-{STAMP}", String("journal-1.bin"), String("retiring.bin"), String("retiring.bin.part")].enumerate() {
+        let what = "another program has what's moved to {name}"
+        let case = "{dir}/move-{i}"
+        crashed(case)
+        var stores = Start { others: true, held_for: minute, busy: 7, busy_at: name.copy() }
+        var lines = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut lines) else panic("cal_3141: {what}: {lines}")
+        assert(stores.busy == 0 and lines.len() == 1, "cal_3141: {what}: {stores.busy} more times, and it logs {lines}")
+        says_it_waits(stores, case, [String("system error 32")], what)
+        all_back(case, what)
+    }
+    // One that can be read meanwhile, but not moved or removed, as Windows has it for a program that copies it.
+    if os() == "windows" {
+        let what = "another program reads the journal"
+        let case = "{dir}/reads"
+        crashed(case)
+        var stores = Start { held_for: minute, kept: some(keep_in_place("{case}/rescue/journal-1.bin")) }
+        var lines = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut lines) else panic("cal_3141: {what}: {lines}")
+        says_it_waits(stores, case, [String("journal-1.bin")], what)
+        assert(lines.len() == 1, "cal_3141: {what}: it logs {lines}")
+        all_back(case, what)
+    }
+    if not kept { return }
+    // A start that was cut off as it let go of the journal, and the next one.
+    let first = "{dir}/first"
+    crashed(first)
+    var cut = Start { from: first.copy(), to: some("{dir}/cut") }
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(first, mut cut, mut lines) else panic("cal_3141: a start to be cut off: {lines}")
+    var tried = 0
+    for n in 1..=cut.steps {
+        let case = "{dir}/cut/{n}"
+        let journal = "{case}/rescue/journal-1.bin"
+        if not exists("{case}/rescue/retiring.bin") or not exists(journal) { continue }
+        tried += 1
+        let what = "another program has a journal that's being let go of"
+        // And then it has what it's moved to, which begins a wait of its own too.
+        var stores = Start { others: true, held_for: 3000000000, kept: some(keep(journal)), slow: 4000000000, busy: 2, busy_at: String("journal-1.bin") }
+        var said = List<Entry>()
+        let Recovery.Nothing = start(case, mut stores, mut said) else panic("cal_3141: {what}: {said}")
+        assert(stores.slow == 0 and stores.busy == 0, "cal_3141: {what}: {stores.busy} more times")
+        says_it_waits(stores, case, [String("journal-1.bin"), String("system error 32")], what)
+        all_back(case, what)
+    }
+    assert(tried > 0, "cal_3141: no start was cut off as it let go of the journal")
+}
+
+// A signal that came before the server's loop runs ends the wait, and is there for the loop. It's the last part,
+// as signals are taken from here on.
+fn signal(dir: String) {
+    handle()
+    handle([Signal.User1, Signal.User2])
+    crashed(dir)
+    let before = state(dir)
+    let way = "{dir}/world/{REGION}/r.1.0.mca"
+    make_dir_all("{way}/in the way")!
+    assert(raise(Signal.User2) and not stop_came() and take() == some(Signal.User2) and take() == none, "cal_3141: a signal for something else is taken for one to stop")
+    assert(raise(Signal.Terminate) and stop_came(), "cal_3141: a signal to stop isn't seen")
+    let began = unsafe { Instant.now() }
+    var lines = List<Entry>()
+    let Recovery.Retry(_) = recover("{dir}/rescue", "{dir}/world", String("world"), String(STAMP), none, mut lines) else panic("cal_3141: asked to stop: {lines}")
+    let took = unsafe { Instant.now() }.nanos_since(began)
+    assert(took < 4500000000, "cal_3141: asked to stop, it waits for {took / 1000000} ms")
+    assert(take() == some(Signal.Terminate) and take() == none, "cal_3141: the signal to stop is gone")
+    remove_dir_all(way)!
+    if let why = differs(before, state(dir)) { panic("cal_3141: asked to stop: the world isn't as it was: {why}") }
+    puts_back(dir, "asked to stop")
+}
+
+fn cut_off(dir: String, kept: bool) {
+    let first = "{dir}/first"
+    crashed(first)
+    // Two chunks the journal has in a compression there isn't, which a start that goes on with this says. The
+    // folder in the way comes between them, so each try finds the second as it was.
+    for (folder, x) in [(REGION, 1usize), (ENTITIES, 0)] {
+        let file = "{first}/world/{folder}/r.0.0.mca"
+        write_parts(file.copy(), [(u64(place(file, x)) * 4096 + 4, [99u8])], false)!
+    }
+    let way = "world/{REGION}/r.1.0.mca"
+    make_dir_all("{first}/{way}/in the way")!
+    var stores = Start { from: first.copy(), to: some("{dir}/cut") }
+    var lines = List<Entry>()
+    let Recovery.Retry(_) = start(first, mut stores, mut lines) else panic("cal_3141: a start with a folder in the way: {lines}")
+    assert(stores.steps > 20, "cal_3141: a start with a folder in the way made only {stores.steps} changes")
+    var most: usize = 0
+    var (unread, unsynced) = (0, 0)
+    for n in 1..=stores.steps {
+        let what = "cut off before change {n} of {stores.steps}"
+        let case = "{dir}/cut/{n}"
+        // Again with the folder there, and then without it. Every other time it's gone right away.
+        if n % 2 == 0 {
+            var again = Start { gives_up: if n % 10 == 0 { 600000000 } else { 0 } }
+            var said = List<Entry>()
+            let Recovery.Retry(_) = start(case, mut again, mut said) else panic("cal_3141: {what}: the next start with the folder still there: {said}")
+            for (i, line) in said.enumerate() { assert(not said[..i].any(|e| e.message == line.message), "cal_3141: {what}: it says again: {line.message}") }
+            if again.gives_up > 0 { most = most.max(said.len()) }
+        }
+        remove_dir_all("{case}/{way}")!
+        if let folder = begun(case) {
+            if kept and n % 4 == 1 and exists("{folder}/attempt.bin") {
+                let marker = keep("{folder}/attempt.bin")
+                var third = Start {}
+                var said = List<Entry>()
+                let r = start(case, mut third, mut said)
+                let_go(marker)
+                let Recovery.Retry(why) = r else panic("cal_3141: {what}: a start that can't read what was begun goes on: {said}")
+                assert(said.len() == 1 and said[0].message == log_rescue_unfinished(Locale.En, "{case}/rescue", why), "cal_3141: {what}: what was begun can't be read, and it says {said}")
+                unread += 1
+            }
+            if n % 4 == 3 and exists("{folder}/attempt.bin") {
+                var last = Start { unsynced: true, gives_up: 600000000 }
+                var said = List<Entry>()
+                let Recovery.Retry(_) = start(case, mut last, mut said) else panic("cal_3141: {what}: its last move isn't synced, and it goes on: {said}")
+                for (i, line) in said.enumerate() { assert(not said[..i].any(|e| e.message == line.message), "cal_3141: {what}: its last move isn't synced, and it says again: {line.message}") }
+                said.clear()
+                let Recovery.Nothing = start(case, mut last, mut said) else panic("cal_3141: {what}: something is left after the last move: {said}")
+                all_back(case, what)
+                unsynced += 1
+                remove_dir_all(case)!
+                continue
+            }
+        }
+        puts_back(case, what)
+        remove_dir_all(case)!
+    }
+    assert(most > 1, "cal_3141: no start that tried again said which chunk it couldn't read")
+    assert((unread > 2 or not kept) and unsynced > 2, "cal_3141: {unread} starts couldn't read what was begun, and {unsynced} couldn't sync the last move")
+}
+
+fn away(dir: String) {
+    var tried = 0
+    loop {
+        tried += 1
+        let what = "the region folder away till change {tried}"
+        let case = "{dir}/{tried}"
+        crashed(case)
+        let way = "{case}/world/{ENTITIES}/r.0.0.mca"
+        remove_file(way.copy())!
+        make_dir_all("{way}/in the way")!
+        let before = state(case)
+        let folder = "{case}/world/{REGION}"
+        set_mode(folder.copy(), 0o000u32)!
+        var stores = Start { away: folder.copy(), back_at: tried }
+        _ = stops(case, mut stores, what)
+        set_mode(folder, 0o755u32)!
+        if let why = differs(before, state(case)) { panic("cal_3141: {what}: the world isn't as it was: {why}") }
+        remove_dir_all(way)!
+        puts_back(case, what)
+        remove_dir_all(case)!
+        if stores.steps < tried { break }
+    }
+    assert(tried > 10, "cal_3141: the region folder away: only {tried} changes")
+}
+
+// The folder `share` is at `place_of` again, instead of anything made there meanwhile, if that's not in use.
+fn comes_back(share: String, place_of: String) {
+    if exists(place_of) {
+        let err(_) = remove_dir_all(place_of.copy()) else {
+            rename(share, place_of)!
+            return
+        }
+        return
+    }
+    rename(share, place_of)!
+}
+
+fn share_away(dir: String) {
+    var (tried, part) = (0, 0)
+    loop {
+        tried += 1
+        let what = "no region folder till change {tried}"
+        let case = "{dir}/{tried}"
+        crashed(case)
+        let way = "{case}/world/{ENTITIES}/r.0.0.mca"
+        remove_file(way.copy())!
+        make_dir_all("{way}/in the way")!
+        let before = state(case)
+        let (folder, share) = ("{case}/world/{REGION}", "{case}/share")
+        rename(folder.copy(), share.copy())!
+        var stores = Start { away: folder.copy(), share: some(share.copy()), back_at: tried }
+        _ = stops(case, mut stores, what)
+        if exists(share) { comes_back(share, folder.copy()) }
+        assert(number_at(folder, 5) == 0, "cal_3141: {what}: the chunk that the journal doesn't have is gone")
+        if left(case) == "journal-1.bin" {
+            if let why = differs(before, state(case)) { panic("cal_3141: {what}: the world isn't as it was: {why}") }
+        } else {
+            part += 1
+        }
+        remove_dir_all(way)!
+        puts_back(case, what)
+        assert(number_at(folder, 5) == 0, "cal_3141: {what}: the chunk that the journal doesn't have is gone in the end")
+        remove_dir_all(case)!
+        if stores.steps < tried { break }
+    }
+    assert(tried > 10 and part > 0, "cal_3141: no region folder: {tried} changes, {part} left part way")
+}
+
+// The first of the starts cut off, which are in `cuts` by the number of the change they didn't make, that the
+// next start goes on with.
+fn first_changing(cuts: String, steps: i32) -> String {
+    for n in 1..=steps {
+        if let folder = begun("{cuts}/{n}") {
+            if exists("{folder}/attempt.bin") { return "{cuts}/{n}" }
+        }
+    }
+    panic("cal_3141: no start was cut off that the next one goes on with")
+}
+
+fn cleared(dir: String) {
+    let first = "{dir}/first"
+    let w = "{first}/world"
+    make_dir_all("{w}/{ENTITIES}")!
+    write("{w}/{LEVEL}", file_bytes(LEVEL, 0))!
+    save("{w}/{ENTITIES}", [(at(0), some(entities_bytes(0, 0))), (at(1), some(entities_bytes(1, 0)))])
+    var lines = List<Entry>()
+    var journal = Journal.open(setup(first), w.copy(), mut lines)
+    let gone = List<u8>()
+    journal.add(20, [(String(LEVEL), 20, file_bytes(LEVEL, 1)), (spatial_key(String(ENTITIES), at(1)), 20, gone)], mut lines)
+    journal.close()
+    var cut = Start { from: first.copy(), to: some("{dir}/cut") }
+    let Recovery.Done(_) = start(first, mut cut, mut lines) else panic("cal_3141: a cleared chunk: {lines}")
+    var (tried, waited) = (0, 0)
+    for n in 1..=cut.steps {
+        let case = "{dir}/cut/{n}"
+        // What the next start goes on with.
+        let recovering = begun(case) else continue
+        if not exists("{recovering}/attempt.bin") { continue }
+        tried += 1
+        let what = "cut off before change {n}, then the entity folder away"
+        let folder = "{case}/world/{ENTITIES}"
+        set_mode(folder.copy(), 0o000u32)!
+        var stores = Start {}
+        var said = List<Entry>()
+        let r = start(case, mut stores, mut said)
+        set_mode(folder.copy(), 0o755u32)!
+        match r {
+            Recovery.Done(_) => {},
+            Recovery.Retry(_) => {
+                waited += 1
+                var next = Start {}
+                let after = start(case, mut next, mut said)
+                if let Recovery.Retry(_) = after { panic("cal_3141: {what}: the next start stops: {said}") }
+                if let Recovery.Refused(_) = after { panic("cal_3141: {what}: the next start refuses the journal: {said}") }
+            },
+            _ => panic("cal_3141: {what}: {said}"),
+        }
+        assert(number_at(folder, 1) == -1 and number_at(folder, 0) == 0, "cal_3141: {what}: the chunk that was cleared is still there")
+    }
+    assert(tried > 2 and waited > 0, "cal_3141: the entity folder away: {tried} starts cut off, {waited} that waited")
+}
+
+fn own_file(dir: String) {
+    crashed(dir)
+    let folder = "{dir}/world/{REGION}"
+    save(folder, [(at(6), some(chunk_bytes(6, 0)))])
+    let kept = keep("{folder}/c.6.0.mcc")
+    puts_back(dir, "a chunk's own file kept by another program")
+    let_go(kept)
+    assert(number_at(folder, 6) == 0, "cal_3141: a chunk's own file kept by another program: it's gone")
+}
+
+fn copy_unread(dir: String) {
+    crashed(dir)
+    let file = "{dir}/world/{REGION}/r.0.0.mca"
+    write_parts(file.copy(), [(u64(place(file, 5)) * 4096 + 5, [255u8; 300])], false)!
+    let before = state(dir)
+    var stores = Start { keeps_copies: some("{dir}/rescue") }
+    let why = stops(dir, mut stores, "the copy of a region file can't be read")
+    assert(why.contains("the copy of {REGION}/r.0.0.mca"), "cal_3141: the copy of a region file can't be read, and it says {why}")
+    if let other = differs(before, state(dir)) { panic("cal_3141: the copy of a region file can't be read: the world isn't as it was: {other}") }
+    puts_back(dir, "the copy of a region file can't be read")
+}
+
+fn untimed(dir: String) {
+    crashed(dir, true)
+    var block = Block.new("{dir}/world/{REGION}/r.1.0.mca", true)
+    for _ in 0..2 {
+        var stores = Start { no_times: true }
+        _ = stops(dir, mut stores, "no file can have its time back")
+    }
+    block.gone()
+    puts_back(dir, "no file can have its time back")
+}
+
+// The file `file` filled till the disk is full, but for `room` bytes.
+fn fill(file: String, room: u64) {
+    let piece: List<u8> = [1u8; 4096]
+    var size: u64 = 0
+    loop {
+        match write_parts(file.copy(), [(size, piece.copy())], false) {
+            ok => size += 4096,
+            err(_) => break,
+        }
+    }
+    remove_file(file.copy())!
+    if size > room { write(file, [1u8; usize.wrap(size - room)])! }
+}
+
+// The bytes that a start which stopped on a full disk says are missing.
+fn missing(lines: List<Entry>, what: String) -> u64 {
+    assert(lines.len() == 1 and lines[0].message.contains("disk is full"), "cal_3141: {what}: it logs {lines}")
+    let said = lines[0].message.copy()
+    let end = said.find(" MB more room") ?? said.find(" MB and start") ?? panic("cal_3141: {what}: it doesn't say how much is missing: {said}")
+    let space = said[..end].find_last(" ") ?? panic("cal_3141: {what}: no number: {said}")
+    return u64.parse(said[space + 1..end])! * 1000000
+}
+
+// In the process that has a small disk of its own at `disk`: what a start leaves on it with less and less in
+// the way, and the starts after that. Every other time what's in the way then only shrinks by what the last of
+// them said is missing.
+fn on_small_disk(disk: String) {
+    let full = "{disk}/full"
+    let case = "{disk}/case"
+    var (whole, part, rooms) = (0, 0, 0)
+    for step in 0u64..200 {
+        let room = step * 52000
+        crashed(case)
+        let before = state(case)
+        fill(full.copy(), room)
+        var enough = false
+        var more: u64 = 0
+        for again in [false, true] {
+            if again and step % 4 == 0 { break }
+            let what = "{room} bytes of room, {again}"
+            var stores = Start {}
+            var lines = List<Entry>()
+            match start(case, mut stores, mut lines) {
+                Recovery.Refused(why) => panic("cal_3141: {what}: the journal is set aside: {why}"),
+                Recovery.Retry(_) => {
+                    more = missing(lines, what)
+                    if left(case) == "journal-1.bin" {
+                        if let why = differs(before, state(case)) { panic("cal_3141: {what}: the world isn't as it was: {why}") }
+                        whole += 1
+                    } else {
+                        assert(left(case).contains("recovering-"), "cal_3141: {what}: the rescue folder has {left(case)}")
+                        part += 1
+                    }
+                },
+                _ => enough = true,
+            }
+            if enough { break }
+        }
+        let size = metadata(full.copy())!.size
+        remove_file(full.copy())!
+        if not enough and step % 2 == 0 and size > more { write(full.copy(), [1u8; usize.wrap(size - more)])! }
+        if enough { all_back(case, "{room} bytes of room") } else { puts_back(case, "{more} bytes more after {room}") }
+        if exists(full) { remove_file(full.copy())! }
+        remove_dir_all(case.copy())!
+        if enough { break }
+        rooms += 1
+    }
+    println("cal_3141: a full disk with {rooms} sizes of room: {whole} starts left the world as it was, {part} part way")
+    assert(whole > 10 and rooms < 200, "cal_3141: the disk was never full, or always")
+}
+
+// In the same process: starts that go on with one that was cut off, on a full disk.
+fn goes_on_small_disk(disk: String) {
+    let (full, out) = ("{disk}/full", temp_dir()!)
+    let first = "{out}/first"
+    let w = "{first}/world"
+    make_dir_all("{w}/{REGION}")!
+    write("{w}/{LEVEL}", file_bytes(LEVEL, 0))!
+    var (saved, entries) = (List<(ChunkPos, List<u8>?)>(), List<(String, u64, List<u8>)>())
+    entries.push((String(LEVEL), 20, file_bytes(LEVEL, 1)))
+    for x in 0i32..12 {
+        saved.push((at(x), some(chunk_with(x, 0, 300000, Compression.Deflate))))
+        entries.push((spatial_key(String(REGION), at(x)), 20, chunk_with(x, 1, 300000, Compression.Deflate)))
+    }
+    save("{w}/{REGION}", saved)
+    var lines = List<Entry>()
+    var journal = Journal.open(setup(first), w.copy(), mut lines)
+    journal.add(20, entries, mut lines)
+    journal.close()
+    var cut = Start { from: first.copy(), to: some("{out}/cut") }
+    let Recovery.Done(_) = start(first, mut cut, mut lines) else panic("cal_3141: a start to be cut off: {lines}")
+    let from = first_changing("{out}/cut", cut.steps)
+    let case = "{disk}/case"
+    for room in [0u64, 500000, 1500000] {
+        let what = "a start that goes on with {room} bytes of room"
+        copy_dir_all(from, case.copy())!
+        fill(full.copy(), room)
+        var stores = Start {}
+        var said = List<Entry>()
+        let Recovery.Retry(_) = start(case, mut stores, mut said) else panic("cal_3141: {what}: {said}")
+        let more = missing(said, what)
+        let size = metadata(full.copy())!.size
+        remove_file(full.copy())!
+        if size > more { write(full.copy(), [1u8; usize.wrap(size - more)])! }
+        said.clear()
+        let Recovery.Done(_) = start(case, mut stores, mut said) else panic("cal_3141: {what}, and {more} bytes more: {said}")
+        for x in 0i32..12 { assert(number_at("{case}/world/{REGION}", x) == 1, "cal_3141: {what}: chunk {x} isn't as the journal has it") }
+        if exists(full) { remove_file(full.copy())! }
+        remove_dir_all(case.copy())!
+    }
+    remove_dir_all(out)!
+}
+
+fn full_disk(dir: String) {
+    if os() != "linux" { return }
+    let disk = "{dir}/disk"
+    make_dir_all(disk.copy())!
+    // In a mount namespace of its own, so nothing is left when it ends. Some systems don't let a user make one.
+    let mount = "mount -t tmpfs -o size=9m tmpfs \"$0\""
+    let tried = match Command.new("unshare").args(["-Urm", "sh", "-c", String(mount), disk.copy()]).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+    if not tried {
+        println("cal_3141: no full disk, as this system lets no user mount one")
+        return
+    }
+    // Named, as a suite's binary holds other tests too.
+    let done = Command.new("unshare").args(["-Urm", "sh", "-c", "{mount} && exec \"$1\" cal_3141", disk.copy(), current_exe()]).env("CAL_3141_DISK", disk.copy()).output()!
+    print("{String.from_utf8(done.stdout) ?? String()}")
+    assert(done.status.success(), "cal_3141: on a full disk: {String.from_utf8(done.stderr) ?? String()}")
+}
+
+// The four bytes that say where the region file `file` has the chunk at `x`: its sector and how many.
+fn place(file: String, x: usize) -> usize {
+    let bytes = read(file)!
+    return (usize(bytes[x * 4]) << 16) | (usize(bytes[x * 4 + 1]) << 8) | usize(bytes[x * 4 + 2])
+}
+
+fn damaged(dir: String) {
+    let junk: List<u8> = [255u8; 300]
+    for (i, how) in ["one beside it", "one beside it, with its place past the file's end", "one it has", "no header"].enumerate() {
+        let what = "a damaged region file: {how}"
+        let case = "{dir}/{i}"
+        crashed(case)
+        save("{case}/world/{REGION}", [(at(6), some(chunk_bytes(6, 0)))])
+        let file = "{case}/world/{REGION}/r.0.0.mca"
+        let sector = place(file, 5)
+        match i {
+            0 => write_parts(file.copy(), [(u64(sector) * 4096 + 5, junk.copy())], false)!,
+            1 => write_parts(file.copy(), [(20u64, [0u8, 100, 0, 1])], false)!,
+            2 => write_parts(file.copy(), [(u64(place(file, 1)) * 4096 + 5, junk.copy())], false)!,
+            _ => write(file.copy(), junk.copy())!,
+        }
+        puts_back(case, what)
+        if i == 0 {
+            let bytes = read(file)!
+            assert(place(file, 5) == sector and bytes[sector * 4096 + 5..sector * 4096 + 305] == junk[..], "cal_3141: {what}: the damaged chunk was changed")
+        } else if i == 2 {
+            assert(number_at("{case}/world/{REGION}", 5) == 0, "cal_3141: {what}: the one beside it is gone")
+        }
+        if i < 3 { assert(number_at("{case}/world/{REGION}", 6) == 0, "cal_3141: {what}: the large one beside it is gone") }
+    }
+}
+
+// The header has the entity chunk at 1 where the one at 5 is. The journal has none at 1 any more, which frees
+// that place for one of those it writes. So the recovery writes over the one at 5, which read well before.
+fn overlapping(dir: String) {
+    let w = "{dir}/world"
+    make_dir_all("{w}/{ENTITIES}")!
+    write("{w}/{LEVEL}", file_bytes(LEVEL, 0))!
+    save("{w}/{ENTITIES}", [(at(0), some(entities_bytes(0, 0))), (at(1), some(entities_bytes(1, 0))), (at(5), some(entities_bytes(5, 0)))])
+    let file = "{w}/{ENTITIES}/r.0.0.mca"
+    let sector = place(file, 5)
+    write_parts(file, [(4u64, [u8.wrap(sector >> 16), u8.wrap(sector >> 8), u8.wrap(sector), 1])], false)!
+    var logged = List<Entry>()
+    var journal = Journal.open(setup(dir), w.copy(), mut logged)
+    let gone = List<u8>()
+    journal.add(20, [(spatial_key(String(ENTITIES), at(1)), 20, gone), (spatial_key(String(ENTITIES), at(0)), 20, entities_bytes(0, 1)), (spatial_key(String(ENTITIES), at(2)), 20, entities_bytes(2, 1))], mut logged)
+    journal.close()
+    let before = state(dir)
+    var stores = Start {}
+    var lines = List<Entry>()
+    let Recovery.Refused(_) = start(dir, mut stores, mut lines) else panic("cal_3141: a chunk written over: the start goes on, with that chunk at {number_at("{w}/{ENTITIES}", 5)}: {lines}")
+    if let why = differs(before, state(dir)) { panic("cal_3141: a chunk written over: the world isn't as it was: {why}") }
+    assert(number_at("{w}/{ENTITIES}", 5) == 0, "cal_3141: a chunk written over: it's gone")
+}
+
+fn names(dir: String) {
+    let long = |letter: str, n: usize| "data/{letter.repeat(n)}/command_storage.dat"
+    let (longest, longer) = (long("b", 255), long("a", 256))
+    // One the disk takes, but not with what's written beside it first.
+    let beside = "data/minecraft/{"d".repeat(231)}.dat"
+    let far = "dimensions/{"c".repeat(256)}/mine/region"
+    crashed(dir)
+    let w = "{dir}/world"
+    make_dir_all("{w}/{longest[..longest.len() - 20]}")!
+    write("{w}/{longest}", file_bytes(longest, 0))!
+    var lines = List<Entry>()
+    var journal = Journal.open(setup(dir), w.copy(), mut lines)
+    var entries = List<(String, u64, List<u8>)>()
+    for key in [longer.copy(), longest.copy(), beside.copy()] { entries.push((key.copy(), 40, file_bytes(key, 1))) }
+    entries.push((spatial_key(far.copy(), at(0)), 40, chunk_bytes(0, 1)))
+    journal.add(40, entries, mut lines)
+    journal.close()
+    assert(lines.is_empty(), "cal_3141: long names: the journal logs {lines}")
+    var stores = Start {}
+    let Recovery.Done(_) = start(dir, mut stores, mut lines) else panic("cal_3141: long names: {lines}")
+    assert(lines.len() == 4, "cal_3141: long names: it logs {lines}")
+    for name in [longer.copy(), far, beside] {
+        let said = ["system error 36", "system error 63", "system error 206", "not a valid path"].any(|why| lines.any(|l| l.message == log_rescue_left_out(Locale.En, name, String(why))))
+        assert(said, "cal_3141: long names: it doesn't say that {name} is left out: {lines}")
+    }
+    all_back(dir, "long names")
+    assert(read("{w}/{longest}")! == file_bytes(longest, 1), "cal_3141: long names: the longest that the disk takes isn't as the journal has it")
+    let kept = "{dir}/rescue/applied-{STAMP}/replaced/{longest}"
+    assert(exists(kept) and read(kept)! == file_bytes(longest, 0), "cal_3141: long names: no copy of what the longest replaced")
+    // What's left out is only in the journal, so that's kept, though the world has all the rest.
+    let other = "{dir}/other"
+    make_dir_all("{other}/world")!
+    write("{other}/world/{LEVEL}", file_bytes(LEVEL, 0))!
+    var again = Journal.open(setup(other), "{other}/world", mut lines)
+    again.add(20, [(String(LEVEL), 20, file_bytes(LEVEL, 0)), (longer.copy(), 20, file_bytes(longer, 1))], mut lines)
+    again.close()
+    let Recovery.Matched = start(other, mut stores, mut lines) else panic("cal_3141: long names: a world that has all the rest: {lines}")
+    assert(exists("{other}/rescue/applied-{STAMP}/journal-1.bin"), "cal_3141: long names: what was left out is gone")
+}
+
+fn set_aside(dir: String) {
+    crashed(dir)
+    let before = state(dir)
+    let file = "{dir}/rescue/journal-1.bin"
+    let bytes = read(file)!
+    var journal = bytes.copy()
+    // Another whole batch after it, so it isn't one a crash cut off.
+    journal.extend(bytes["calcite-rescue\n".len()..].copy())
+    let middle = journal.len() / 4
+    journal[middle] = journal[middle] ^ 0xFF
+    write(file, journal)!
+    var stores = Start { gives_up: 60000000000 }
+    var lines = List<Entry>()
+    let Recovery.Refused(_) = start(dir, mut stores, mut lines) else panic("cal_3141: a damaged journal isn't set aside: {lines}")
+    if let why = differs(before, state(dir)) { panic("cal_3141: a damaged journal: the world isn't as it was: {why}") }
+    assert(left(dir) == "refused-{STAMP}", "cal_3141: a damaged journal: the rescue folder has {left(dir)}")
+}
+
+// Whether the newest of the journal's files says which `level.dat` the world has.
+fn names_level(case: String) -> bool {
+    let files = journal_files("{case}/rescue", String("journal"))
+    let header = read_journal(read(files[files.len() - 1].1)!).header ?? panic("cal_3141: {case}: a file without its start")
+    return not header.level_hash.is_empty()
+}
+
+fn unreached(dir: String) {
+    crashed(dir)
+    remove_dir_all("{dir}/rescue")!
+    let w = "{dir}/world"
+    var lines = List<Entry>()
+    set_mode(w.copy(), 0o000u32)!
+    var journal = Journal.open(setup(dir), w.copy(), mut lines)
+    var tick: u64 = 0
+    var batches = 0
+    for n in 1..60 {
+        if n == 7 {
+            assert(not names_level(dir), "cal_3141: a folder that can't be reached was read")
+            set_mode(w.copy(), 0o755u32)!
+        }
+        if n > 7 and names_level(dir) { break }
+        tick += 20
+        batches = n
+        journal.add(tick, [(player_file(UUID), tick, file_bytes(player_file(UUID), n))], mut lines)
+    }
+    assert(lines.is_empty(), "cal_3141: a journal of a world that can't be reached logs {lines}")
+    assert(batches < 30, "cal_3141: {batches} batches, and no file of the journal says which level.dat the world has")
+    journal.close()
+    let Recovery.Done(_) = recover("{dir}/rescue", w.copy(), String("world"), String(STAMP), none, mut lines) else panic("cal_3141: a journal started while the world couldn't be reached: {lines}")
+    assert(read("{w}/{player_file(UUID)}")! == file_bytes(player_file(UUID), batches), "cal_3141: a journal started while the world couldn't be reached: the player isn't as it has them")
+}
+
+fn unreached_save(dir: String) {
+    for (i, (apart, beside)) in [(true, true), (true, false), (false, false)].enumerate() {
+        let what = "a full save with the world's folder away, {apart} and {beside}"
+        let case = "{dir}/{i}"
+        let w = "{case}/world"
+        make_dir_all("{w}/players/data")!
+        for key in [String(LEVEL), player_file(UUID)] { write("{w}/{key}", file_bytes(key, 0))! }
+        var how = setup(case)
+        if not apart { how.merge_from = 100000000 }
+        var lines = List<Entry>()
+        var journal = Journal.open(how, w.copy(), mut lines)
+        journal.add(20, [(String(LEVEL), 20, file_bytes(LEVEL, 1)), (player_file(UUID), 20, file_bytes(player_file(UUID), 1))], mut lines)
+        assert(lines.is_empty(), "cal_3141: {what}: the journal logs {lines}")
+        if beside { assert(journal.begin_base(1), "cal_3141: {what}: it doesn't go on meanwhile") }
+        for key in [String(LEVEL), player_file(UUID)] { write("{w}/{key}", file_bytes(key, 1))! }
+        set_mode(w.copy(), 0o000u32)!
+        if beside { journal.end_base(true, mut lines) } else { journal.base(mut lines, 1) }
+        journal.prune(1, mut lines)
+        journal.add(40, [(player_file(UUID), 40, file_bytes(player_file(UUID), 2))], mut lines)
+        set_mode(w.copy(), 0o755u32)!
+        journal.close()
+        var stores = Start {}
+        var said = List<Entry>()
+        let Recovery.Done(_) = start(case, mut stores, mut said) else panic("cal_3141: {what}: {said}")
+        for (key, n) in [(String(LEVEL), 1), (player_file(UUID), 2)] { assert(read("{w}/{key}")! == file_bytes(key, n), "cal_3141: {what}: {key} isn't at {n}") }
+    }
+}
+
+fn unreached_prune(dir: String) {
+    let w = "{dir}/world"
+    make_dir_all("{w}/players/data")!
+    for key in [String(LEVEL), player_file(UUID)] { write("{w}/{key}", file_bytes(key, 0))! }
+    var how = setup(dir)
+    how.max_bytes = 4000
+    var lines = List<Entry>()
+    var journal = Journal.open(how, w.copy(), mut lines)
+    journal.add(20, [(String(LEVEL), 20, file_bytes(LEVEL, 1)), (player_file(UUID), 20, file_bytes(player_file(UUID), 1))], mut lines)
+    for key in [String(LEVEL), player_file(UUID)] { write("{w}/{key}", file_bytes(key, 1))! }
+    journal.base(mut lines, 1)
+    assert(names_level(dir) and journal.may_prune(1), "cal_3141: a journal after a full save says nothing of level.dat")
+    set_mode(w.copy(), 0o000u32)!
+    var n: i32 = 1
+    while names_level(dir) {
+        n += 1
+        assert(n < 1000, "cal_3141: the journal starts no file while its world can't be reached")
+        journal.add(u64.wrap(n) * 20, [(player_file(UUID), u64.wrap(n) * 20, file_bytes(player_file(UUID), n))], mut lines)
+    }
+    assert(not journal.may_prune(1), "cal_3141: a journal that keeps what's from before a full save says that it doesn't")
+    journal.prune(1, mut lines)
+    set_mode(w.copy(), 0o755u32)!
+    let last = n + 400
+    while not journal.may_prune(1) {
+        n += 1
+        assert(n < last, "cal_3141: the journal can't be pruned any more")
+        journal.add(u64.wrap(n) * 20, [(player_file(UUID), u64.wrap(n) * 20, file_bytes(player_file(UUID), n))], mut lines)
+    }
+    journal.prune(1, mut lines)
+    assert(names_level(dir) and journal.left_behind()!.is_empty(), "cal_3141: a journal pruned once its world is back: {lines}")
+    journal.close()
+}
+
+pub fn main() {
+    // A small disk that `full_disk` made, or one made by hand, as on Windows.
+    if let disk = variable("CAL_3141_DISK") {
+        on_small_disk(disk.copy())
+        goes_on_small_disk(disk)
+        return
+    }
+    let dir = temp_dir()!
+    let kept = can_be_kept("{dir}/kept")
+    waits("{dir}/waits", kept)
+    // As root there's nothing to try.
+    if kept { a_moment("{dir}/moment") }
+    another_program("{dir}/other", kept)
+    cut_off("{dir}/cut", kept)
+    if kept {
+        untimed("{dir}/untimed")
+        own_file("{dir}/own-file")
+    }
+    share_away("{dir}/share")
+    full_disk("{dir}/full")
+    names("{dir}/names")
+    damaged("{dir}/damaged")
+    overlapping("{dir}/overlapping")
+    set_aside("{dir}/aside")
+    if kept and os() != "windows" {
+        away("{dir}/away")
+        cleared("{dir}/cleared")
+        copy_unread("{dir}/copy")
+        unreached("{dir}/unreached")
+        unreached_save("{dir}/unreached-save")
+        unreached_prune("{dir}/unreached-prune")
+    }
+    signal("{dir}/signal")
+    remove_dir_all(dir)!
+    println("ok")
+}

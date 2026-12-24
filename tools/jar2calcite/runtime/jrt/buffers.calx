@@ -2,7 +2,7 @@ module jrt.buffers
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.chars.{char_array, from_units, give as give_text, sequence, units_of as sequence_units}
-import jrt.charsets.{Coding, code_at, coding, decode_as, encode, encode_as, units_of}
+import jrt.charsets.{Coding, byte_array, code_at, coding, decode_as, encode, encode_as, new_byte_array, units_of}
 import jrt.classes.{BUFFER, BUFFER_OVERFLOW_EXCEPTION, BUFFER_UNDERFLOW_EXCEPTION, BYTE_ARRAY, BYTE_BUFFER, BYTE_ORDER, CHARSET_DECODER, CHARSET_ENCODER, CHAR_ARRAY, CHAR_BUFFER, CODER_RESULT, CODING_ERROR_ACTION, DIRECT_BYTE_BUFFER, DOUBLE_ARRAY, DOUBLE_BUFFER, FLOAT_ARRAY, FLOAT_BUFFER, HEAP_BYTE_BUFFER, HEAP_CHAR_BUFFER, HEAP_DOUBLE_BUFFER, HEAP_FLOAT_BUFFER, HEAP_INT_BUFFER, HEAP_LONG_BUFFER, HEAP_SHORT_BUFFER, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INT_ARRAY, INT_BUFFER, INVALID_MARK_EXCEPTION, ISO_8859_1, LONG_ARRAY, LONG_BUFFER, MALFORMED_INPUT_EXCEPTION, READ_ONLY_BUFFER_EXCEPTION, SHORT_ARRAY, SHORT_BUFFER, STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, UNMAPPABLE_CHARACTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, US_ASCII}
 import jrt.data.{Data}
 import jrt.vm.{Vm}
@@ -1680,8 +1680,9 @@ const OVERFLOW: i32 = 1
 const MALFORMED: i32 = 2
 const UNMAPPABLE: i32 = 3
 
-// Reads bytes from `from` on as a decoder does. With `ends`, a character that's cut off is wrong too.
-fn decoded(bytes: List<u8>, from: usize, how: Coding, action: i32, room: usize, ends: bool) -> Turned<u16> {
+// Reads bytes from `from` on as a decoder does, with `instead` for what's wrong if it's to be replaced. With `ends`, a
+// character that's cut off is wrong too.
+fn decoded(bytes: List<u8>, from: usize, how: Coding, action: i32, instead: List<u16>, room: usize, ends: bool) -> Turned<u16> {
     var out: List<u16> = []
     var at = from
     while at < bytes.len() {
@@ -1745,7 +1746,7 @@ fn decoded(bytes: List<u8>, from: usize, how: Coding, action: i32, room: usize, 
             if action == REPORT {
                 return Turned { out, used: at, kind: MALFORMED, wrong: used }
             }
-            made = if action == REPLACE { [0xFFFD] } else { [] }
+            made = if action == REPLACE { instead.copy() } else { [] }
         }
         if out.len() + made.len() > room {
             return Turned { out, used: at, kind: OVERFLOW, wrong: 0 }
@@ -1795,11 +1796,89 @@ fn coding_failure(vm: mut Vm, kind: i32, n: i32) -> Thrown {
 
 const ALL: usize = 2147483647
 
+/// What a decoder puts where it can't read something.
+pub fn instead_of(vm: Vm, decoder: Ref) -> List<u16> ! Thrown {
+    let given = try vm.get_r(decoder, 1)
+    return if given == NULL { [0xFFFD] } else { units_of(try vm.text(given)) }
+}
+
+//@ java/nio/charset/CharsetDecoder.replaceWith(Ljava/lang/String;)Ljava/nio/charset/CharsetDecoder;
+pub fn decoder_replace_with(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if given == NULL {
+        fail illegal(mut vm, "Null replacement")
+    }
+    let n = units_of(try vm.text(given)).len()
+    if n != 1 {
+        fail illegal(mut vm, if n == 0 { "Empty replacement" } else { "Replacement too long" })
+    }
+    vm.put_r(this, 1, given)
+    return this
+}
+
+// What an encoder puts for a character it can't write.
+fn bytes_instead(vm: Vm, encoder: Ref) -> List<u8> ! Thrown {
+    let given = try vm.get_r(encoder, 1)
+    if given != NULL {
+        return try byte_array(vm, given)
+    }
+    return match try coding(vm, vm.peek_r(encoder, 0)) {
+        Utf16 | Utf16Big => [0xFF, 0xFD],
+        Utf16Little => [0xFD, 0xFF],
+        _ => [b'?'],
+    }
+}
+
+//@ java/nio/charset/CharsetEncoder.replacement()[B
+pub fn encoder_replacement(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try bytes_instead(vm, this)
+    return new_byte_array(mut vm, bytes)
+}
+
+/// Whether the encoder's own charset can read it back.
+//@ java/nio/charset/CharsetEncoder.isLegalReplacement([B)Z
+pub fn is_legal_replacement(vm: Vm, this: Ref, given: Ref) -> bool ! Thrown {
+    let how = try coding(vm, try vm.get_r(this, 0))
+    let plain = if how == Coding.Utf16 { Coding.Utf16Big } else { how }
+    return decoded(try byte_array(vm, given), 0, plain, REPORT, [], ALL, true).kind == UNDERFLOW
+}
+
+//@ java/nio/charset/CharsetEncoder.replaceWith([B)Ljava/nio/charset/CharsetEncoder;
+pub fn encoder_replace_with(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if given == NULL {
+        fail illegal(mut vm, "Null replacement")
+    }
+    let bytes = try byte_array(vm, given)
+    let most = try most_bytes(vm, this)
+    if bytes.is_empty() or f32.nearest(bytes.len()) > most {
+        fail illegal(mut vm, if bytes.is_empty() { "Empty replacement" } else { "Replacement too long" })
+    }
+    if not try is_legal_replacement(vm, this, given) {
+        fail illegal(mut vm, "Illegal replacement")
+    }
+    let kept = new_byte_array(mut vm, bytes)
+    vm.put_r(this, 1, kept)
+    return this
+}
+
+/// All of some units by a `CharsetEncoder`, for a writer that has one. UTF-16's mark comes once.
+pub fn encode_whole(vm: mut Vm, encoder: Ref, units: List<u16>) -> List<u8> ! Thrown {
+    let made = try encoded(vm, encoder, units, ALL, true)
+    if made.kind != UNDERFLOW {
+        fail coding_failure(mut vm, made.kind, i32.wrap(made.wrong))
+    }
+    if not units.is_empty() {
+        vm.put_i(encoder, 2, 1)
+    }
+    return made.out
+}
+
 /// All of some bytes by a `CharsetDecoder`, for a reader that has one.
 pub fn decode_whole(vm: mut Vm, decoder: Ref, bytes: List<u8>) -> List<u16> ! Thrown {
     try vm.set_i(decoder, 2, 0)
     let (how, from) = try settled(mut vm, decoder, bytes)
-    let made = decoded(bytes, from, how, vm.peek_i(decoder, 0), ALL, true)
+    let made = decoded(bytes, from, how, vm.peek_i(decoder, 0), try instead_of(vm, decoder), ALL, true)
     if made.kind != UNDERFLOW {
         fail coding_failure(mut vm, made.kind, i32.wrap(made.wrong))
     }
@@ -1887,7 +1966,7 @@ pub fn decode_into(vm: mut Vm, this: Ref, from: Ref, to: Ref, ends: bool) -> Ref
     let bytes = (try rest_of(vm, from)).map(|b| u8.wrap(b))
     let (how, skipped) = try settled(mut vm, this, bytes)
     let room = usize.wrap(try remaining(vm, to))
-    let made = decoded(bytes, skipped, how, vm.peek_i(this, 0), room, ends)
+    let made = decoded(bytes, skipped, how, vm.peek_i(this, 0), try instead_of(vm, this), room, ends)
     try give_units(mut vm, to, made.out)
     vm.put_i(from, POSITION, start + i32.wrap(made.used))
     return new_result(mut vm, made.kind, i32.wrap(made.wrong))
@@ -1914,6 +1993,7 @@ fn encoded(vm: Vm, this: Ref, units: List<u16>, room: usize, ends: bool) -> Turn
     let how = try coding(vm, charset)
     let on_bad = vm.peek_i(this, 0)
     let on_missing = vm.peek_i(this, 1)
+    let instead = try bytes_instead(vm, this)
     var out: List<u8> = []
     var at: usize = 0
     if how == Coding.Utf16 and not units.is_empty() and vm.peek_i(this, 2) == 0 {
@@ -1943,16 +2023,7 @@ fn encoded(vm: Vm, this: Ref, units: List<u16>, room: usize, ends: bool) -> Turn
                 return Turned { out, used: at, kind: wrong, wrong: used }
             }
             if action == REPLACE {
-                made = [b'?']
-                if how == Coding.Utf16 or how == Coding.Utf16Big {
-                    made = [0xFF, 0xFD]
-                } else if how == Coding.Utf16Little {
-                    made = [0xFD, 0xFF]
-                } else if how == Coding.Utf32 or how == Coding.Utf32Big {
-                    made = [0, 0, 0xFF, 0xFD]
-                } else if how == Coding.Utf32Little {
-                    made = [0xFD, 0xFF, 0, 0]
-                }
+                made = instead.copy()
             }
         } else {
             let as_plain = if how == Coding.Utf16 { Coding.Utf16Big } else { how }
