@@ -3507,6 +3507,18 @@ Ett block ska just falla: sand, grus, ett städ, en byggnadsställning, en stala
 | `state` | `u32` | nej | Körtids-ID:t för blocktillståndet som faller. |
 | `left` | `u32` | nej | Körtids-ID:t för blocktillståndet det lämnar efter sig, luft eller vatten. |
 
+## player_respawned
+
+En spelare har återuppstått och är där spelaren ska vara.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 239 | 1.25 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.

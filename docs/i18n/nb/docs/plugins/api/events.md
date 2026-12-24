@@ -3507,6 +3507,18 @@ En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lig
 | `state` | `u32` | nei | ID-en til blokktilstanden som faller, under kjøring. |
 | `left` | `u32` | nei | ID-en til blokktilstanden den etterlater, under kjøring, luft eller vann. |
 
+## player_respawned
+
+En spiller har respawnet og er der spilleren skal være.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 239 | 1.25 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
