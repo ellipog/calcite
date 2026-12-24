@@ -2302,17 +2302,19 @@ impl Guard {
     /// Counts a service call that ran `ns` nanoseconds and stopped on the cap its caller's
     /// time set, below its own budget: no fault, no status (CAL-1760). A `mob_ai` layer's, on
     /// `budget` `Budget.Tick`, is charged to its tick all the same (CAL-1800), as `settle` charges a
-    /// call that `begin_call` began at `start`, but not what held it up, which would make its next call
-    /// the one at fault.
+    /// call that `begin_call` began at `start`.
     pub fn stopped_outer(mut self, budget: Budget, ns: u64, start: Stamp?, excluded_cpu: u64, clocked: Clocked = Clocked()) -> Outcome {
         self.last_clock = clocked
         self.calls += 1
         self.busy_ns += ns
         self.busy_micros += ns / 1000
         if budget == Budget.Tick {
-            let wall = self.tick.wall_ns
+            // One held up for all that its tick had left leaves the calls after it none, as a call past
+            // its backstop does, or each could be held up as long.
+            let limit = u64.wrap(self.budgets.tick_ms) * 1000000
+            let held = self.tick.spent_ns + ns >= limit
             _ = self.charged_ns(budget, 0, ns, start, excluded_cpu)
-            self.tick.wall_ns = wall
+            if held { self.tick.spend(limit) }
         }
         return Outcome { status: none, fault: none, micros: ns / 1000, nanos: ns, outer: true }
     }
@@ -3153,13 +3155,13 @@ fn a_stopped_layers_time_stays_in_its_tick() {
     g.defer_report = true
     unsafe { g.use_call_clock(CallClock.set_at(at).marked(mark)) }
     set_clock(mark, 0)
-    // 4 ms of work in a layer that's stopped, which the machine held up for longer than a call may be.
+    // 4 ms of work in a layer that's stopped after 6, then 5 ms in a call of its own, and 2 in one that's
+    // over.
     let layer = g.begin_call(Budget.Tick)
-    set_clock(at, clock_ns(at) + 62000000)
+    set_clock(at, clock_ns(at) + 6000000)
     set_clock(at + 8, clock_ns(at + 8) + 4000000)
-    assert(g.stopped_outer(Budget.Tick, 62000000, some(layer), 0).outer)
+    assert(g.stopped_outer(Budget.Tick, 6000000, some(layer), 0).outer)
     assert(g.left_ns(Budget.Tick) == 6000000, "{g.left_ns(Budget.Tick)} ns left after the stop")
-    // Then 5 ms in a call of its own, which isn't at fault for that, and 2 in one that's over.
     for (ms, left, over) in [(5u64, 1000000u64, false), (2u64, 0u64, true)] {
         let start = g.begin_call(Budget.Tick)
         set_clock(at, clock_ns(at) + ms * 1000000)
@@ -3167,6 +3169,13 @@ fn a_stopped_layers_time_stays_in_its_tick() {
         let fault = g.settle(String("task"), Budget.Tick, true, 6, some(0), none, ms * 1000000, some(start)).fault
         assert((fault != none) == over and g.left_ns(Budget.Tick) == left, "{ms} ms more: {g.left_ns(Budget.Tick)} ns left, {fault}")
     }
+    // One that hardly worked, but was held up for longer than the budget, has the tick's calls end there.
+    g.new_tick()
+    let slept = g.begin_call(Budget.Tick)
+    set_clock(at, clock_ns(at) + 62000000)
+    set_clock(at + 8, clock_ns(at + 8) + 100000)
+    let outcome = g.stopped_outer(Budget.Tick, 62000000, some(slept), 0)
+    assert(outcome.outer and outcome.fault == none and g.call_ms(Budget.Tick) == 0, "{g.left_ns(Budget.Tick)} ns left after a wait")
 }
 
 @test
