@@ -7,29 +7,31 @@
 /// calcite --render-generator PLUGIN|vanilla --view density --function ID [--y Y] ...
 /// calcite --render-generator PLUGIN|vanilla --slice X1,Z1,X2,Z2 [--y LOW,HIGH]
 ///         [--view blocks|biomes|density] ...
+/// calcite --render-generator PLUGIN|vanilla --look YAW,PITCH, with what `--render` takes with it
 /// calcite --check-generator PLUGIN|vanilla [--seed N] [--area X1,Z1,X2,Z2] [--dimension ID]
 ///         [--workers 1,4,8]
 /// ```
 ///
-/// The first draws what the generator makes, from above or in a slice (CAL-2497). The second makes
-/// the same chunks once for each number of threads, and once more in reverse order, and says whether
-/// they're the same each time. Neither starts a server or touches a world: the chunks go into a
-/// folder of their own, which is removed.
+/// The first draws what the generator makes, from above, in a slice (CAL-2497) or in 3D (CAL-2498). The
+/// second makes the same chunks once for each number of threads, and once more in reverse order, and
+/// says whether they're the same each time. Neither starts a server or touches a world: the chunks go
+/// into a folder of their own, which is removed.
 module render.generate
 
 import nbt.tag.{Tag}
 import plugin.escape.{escaped, escaped_path}
 import plugin.loader.{Settings}
-import render.command.{Job, Outcome, Words, check_heights, check_size, done, free_name, save, view_named, word_of}
+import render.command.{Job, Outcome, STRUCTURES, Words, check_area, check_heights, check_picture, check_size, done, free_name, placed, save, scene, view_named, word_of}
 import render.compare.{Difference, difference}
 import render.density.{draw as draw_density}
 import render.generator.{Fresh, Grown, Making, VANILLA, open}
-import render.map.{Area, MOST_PIXELS, View, chunks_read, draw}
+import render.map.{Area, Drawn, MOST_PIXELS, View, chunks_read, draw}
+import render.scene.{chunks_of}
 import render.slice.{Cut, Line, chunks_along, draw as draw_slice}
 import render.world.{World}
 import resources.identifier.{Identifier}
 import server.config.{MOST_CHUNK_WORKERS}
-import server.i18n.{Locale, check_biome, check_block, check_differs, check_failed, check_part, check_same, generate_bad_density, generate_bad_function, generate_bad_view, generate_bad_workers, generate_density_done, generate_density_slice_done, generate_faulted, generate_needs_function, generate_no_function, generate_not_made, generate_not_stored, generate_stopped, generate_too_many, render_bad_y, render_failed, render_none_drawn, render_only_with, render_too_large}
+import server.i18n.{Locale, check_biome, check_block, check_differs, check_failed, check_part, check_same, generate_bad_density, generate_bad_function, generate_bad_view, generate_bad_workers, generate_density_done, generate_density_slice_done, generate_faulted, generate_needs_function, generate_no_function, generate_not_made, generate_not_stored, generate_stopped, generate_too_many, render_bad_y, render_failed, render_none_drawn, render_not_together, render_only_with, render_too_large}
 import server.play.{parse_seed}
 import std.fs.{is_file, real_path, remove_dir_all, temp_dir}
 import std.path.{file_name, join}
@@ -72,7 +74,7 @@ pub struct Check {
 
 /// What `args` ask `--render-generator` for, as `Words.new` takes them. Fails with why it can't be.
 pub fn read_drawing(loc: Locale, args: List<String>, rest: List<String>) -> Drawing ! String {
-    var words = try Words.new(loc, "--render-generator", ["--view", "--area", "--slice", "--y", "--dimension", "--scale", "--out", "--seed", "--function"], args, rest)
+    var words = try Words.new(loc, "--render-generator", ["--view", "--area", "--slice", "--y", "--dimension", "--scale", "--out", "--only", "--without", "--look", "--fov", "--from", "--size", "--structure", STRUCTURES, "--seed", "--function"], args, rest)
     var job = Drawing { picture: Job.of(String()), seed: 0, density: false, function: none }
     // As it was given, for what's said of it.
     var y = String()
@@ -109,10 +111,18 @@ pub fn read_drawing(loc: Locale, args: List<String>, rest: List<String>) -> Draw
     if job.function != none and not job.density {
         fail render_only_with(loc, "--function", ["--view density"])
     }
+    if job.density {
+        if job.picture.sight.look != none {
+            fail render_not_together(loc, "--view density", "--look")
+        }
+        if job.picture.only != none or job.picture.without != none {
+            fail render_not_together(loc, "--view density", if job.picture.only != none { "--only" } else { "--without" })
+        }
+    }
     if let (low, high) = job.picture.heights {
-        if job.picture.slice == none {
+        if job.picture.slice == none and job.picture.sight.look == none {
             if not job.density {
-                fail render_only_with(loc, "--y", ["--view density", "--slice"])
+                fail render_only_with(loc, "--y", ["--view density", "--slice", "--look"])
             }
             if low != high {
                 fail render_bad_y(loc, escaped(y))
@@ -200,8 +210,16 @@ fn forget(folder: String) {
 
 fn drawn(loc: Locale, job: Drawing, settings: own Settings, game: Zip?, folder: String, lines: mut List<String>) ! String {
     let picture = job.picture.copy()
-    let area = picture.area ?? HERE
-    if let line = picture.slice {
+    var area = picture.area ?? HERE
+    let one = picture.sight.structure != none
+    if picture.sight.look != none {
+        try check_picture(loc, picture)
+        if one {
+            try check_chunks(loc, "--area", chunks_of(area))
+        } else {
+            try check_area(loc, area)
+        }
+    } else if let line = picture.slice {
         // Without `--y` how high it is shows only once the generator's there.
         if let (low, high) = picture.heights {
             try check_size(loc, Cut { line: line, low: low, high: high }, picture.scale)
@@ -242,14 +260,40 @@ fn drawn(loc: Locale, job: Drawing, settings: own Settings, game: Zip?, folder: 
         fresh.close()
         return
     }
+    let filter = match picture.filter(loc, fresh.blocks()) {
+        ok(f) => f,
+        err(why) => {
+            fresh.close()
+            fail why
+        },
+    }
     var ground = try Grown.new(fresh, picture.dimension, join(folder.copy(), "region"))
-    let map = if let c = cut {
+    ground.saved.palette.filter = filter
+    ground.saved.structures = one or picture.sight.boxes
+    var drawing: Drawn? = none
+    var failed: String? = none
+    if let look = picture.sight.look {
+        ground.making.total = usize.wrap(chunks_of(area))
+        match placed(loc, mut ground, none, picture, area, mut lines) {
+            ok(at) => {
+                area = at.area
+                if one {
+                    ground.making.total += usize.wrap(chunks_of(area))
+                }
+                match scene(loc, mut ground, none, picture, look, at, mut lines) {
+                    ok(d) => drawing = some(d),
+                    err(why) => failed = some(why),
+                }
+            },
+            err(why) => failed = some(why),
+        }
+    } else if let c = cut {
         ground.making.total = chunks_along(c.line, picture.scale)
-        draw_slice(mut ground, none, picture.view, c, picture.scale)
+        drawing = some(draw_slice(mut ground, none, picture.view, c, picture.scale))
     } else {
         let regions = regions_of(area)
         ground.making.total = chunks_read(regions, picture.view, area, picture.scale)
-        draw(mut ground, regions, picture.view, area, picture.scale)
+        drawing = some(draw(mut ground, regions, picture.view, area, picture.scale))
     }
     let turned_off = ground.close()
     if let why = cut_short(loc, ground.making, folder) {
@@ -264,6 +308,10 @@ fn drawn(loc: Locale, job: Drawing, settings: own Settings, game: Zip?, folder: 
         let pos = ground.making.failed[0]
         lines.push(generate_not_made(loc, missing, (pos.x, pos.z)))
     }
+    if let why = failed {
+        fail why
+    }
+    let map = drawing else fail render_none_drawn(loc)
     if map.chunks == 0 {
         fail render_none_drawn(loc)
     }
@@ -275,7 +323,7 @@ fn drawn(loc: Locale, job: Drawing, settings: own Settings, game: Zip?, folder: 
 // The block of the pixel `right` from the left and `up` from the bottom of a picture of `cut`.
 fn in_slice(cut: Cut, scale: i32, right: i32, up: i32) -> (i32, i32, i32) {
     let (x, z) = cut.line.at(i64(right) * i64(scale))
-    return (x, cut.low + up * scale, z)
+    return (x, i32.wrap(i64(cut.low) + i64(up) * i64(scale)), z)
 }
 
 // The regions a map of `area` is made from: its slopes are taken from the row north of it.
