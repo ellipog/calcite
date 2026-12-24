@@ -2450,6 +2450,11 @@ pub struct Entities {
     /// out knows; the mob that turned into another last; and how far down the world goes (CAL-2835).
     pub tells_ways: bool = false
     pub departed: List<Departed> = List<Departed>()
+    /// Whether what goes as it does something that plugins hear of is kept for them, what it saved, and
+    /// those that went so since the last tick began: a snowball that hit, a potion that broke, TNT
+    /// that went off (CAL-2835).
+    pub notes_passed: bool = false
+    pub passed: LinkedMap<i32, Tag> = LinkedMap<i32, Tag>()
     pub arrived: List<i32> = List<i32>()
     pub leaving: str = ""
     pub turned: i32 = -1
@@ -8075,6 +8080,30 @@ impl Entities {
         return out
     }
 
+    /// `Mob.follow_now` of the mob `id`, `to` being the one its order names.
+    pub fn mob_follows<B: CollisionBlocks + MobLight + NavLevel>(mut self, id: i32, order: MobOrder, to: Follower?, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
+        var cache = self.path_types.take() ?? PathTypeCache.new()
+        if let lent = self.lend_mob(id) {
+            var mob = lent
+            mob.follow_now(order, to, lf, f, m, blocks, mut cache, min_y)
+            self.give_back_mob(mob)
+        }
+        self.path_types = some(cache)
+    }
+
+    /// `Mob.path_seen` of the mob `id`.
+    pub fn mob_path<B: CollisionBlocks + MobLight + NavLevel>(mut self, id: i32, to: (i32, i32, i32)?, reach: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> (List<(i32, i32, i32)>, i32, bool)? {
+        var found: (List<(i32, i32, i32)>, i32, bool)? = none
+        var cache = self.path_types.take() ?? PathTypeCache.new()
+        if let lent = self.lend_mob(id) {
+            let mob = lent
+            found = mob.path_seen(to, reach, lf, f, m, blocks, mut cache, min_y)
+            self.give_back_mob(mob)
+        }
+        self.path_types = some(cache)
+        return found
+    }
+
     /// Gives the mob `id` the orders a plugin's `mob_ai` `act` gave it as its turn began, which it
     /// follows as it thinks (CAL-1568). Another owner's mob, while an owner's turn runs, gets none
     /// (CAL-2568).
@@ -10015,6 +10044,7 @@ impl Entities {
             return
         }
         if self.tells_ways { self.note_departed(i, id) }
+        if self.notes_passed and not self.unloading { self.note_passed(i, id) }
         if self.noting_placed and not self.unloading { self.note_placed(id, CHANGE_ENTITY_GONE) }
         var left: (f32, bool, (i64, i64))? = none
         var owned_by: (i64, i64)? = none
@@ -10321,6 +10351,33 @@ impl Entities {
         if why == "" { return }
         let saved = self.saved(id)
         self.departed.push(Departed { id: id, saved: saved, at: at, why: why })
+    }
+
+    // Keeps what the entity `id` at `i` saved, as it goes, where what it does then may be told: it's gone
+    // from the world before anybody's hurt by it (CAL-2835).
+    fn note_passed(mut self, i: usize, id: i32) {
+        var does = false
+        if let row = self.stores[self.source(i)].rows[self.offset[i]] {
+            does = match row.value! {
+                Entity.Thrown(p) => not p.bobber,
+                Entity.Tnt(_) | Entity.Fireball(_) | Entity.Arrow(_) | Entity.Cart(_) | Entity.Crystal(_) => true,
+                _ => false,
+            }
+        }
+        if not does { return }
+        let saved = self.saved(id)
+        self.passed.insert(id, saved)
+    }
+
+    /// Keeps what the entity `id` is, which goes as it turns into another, for plugins to find it in the
+    /// event about that. Whether it's still to be read (CAL-2835).
+    pub fn keep_passed(mut self, id: i32) -> bool {
+        if not self.at.contains(id) { return false }
+        let i = self.at[id]
+        if self.stores[self.source(i)].rows[self.offset[i]] == none { return false }
+        let saved = self.saved(id)
+        self.passed.insert(id, saved)
+        return true
     }
 
     /// `remove` of the entity `id`, for the reason `why`, as plugins hear it (CAL-2835).
@@ -11669,6 +11726,7 @@ impl Entities {
             Entity.Arrow(p) => trident_trait(p, word),
             Entity.Boat(b) => if word == "status" { some(Tag.Int(b.status)) } else { none },
             Entity.Item(p) => if word == "mob_pickup" { some(Tag.Byte(if p.no_mobs { 0i8 } else { 1i8 })) } else { none },
+            Entity.Falling(p) => if word == "expires" { some(Tag.Byte(if p.lasts { 0i8 } else { 1i8 })) } else { none },
             _ => none,
         }
         return if own_trait != none { own_trait } else { body_trait(body_of(held.value!), word) }
@@ -11697,6 +11755,10 @@ impl Entities {
             Entity.Item(p) => {
                 if word == "mob_pickup" { p.no_mobs = (to.number_int() ?? 1) == 0 }
                 word == "mob_pickup"
+            },
+            Entity.Falling(p) => {
+                if word == "expires" { p.lasts = (to.number_int() ?? 1) == 0 }
+                word == "expires"
             },
             _ => false,
         }
@@ -22675,7 +22737,7 @@ impl Entities {
                 if out {
                     let (x, y, z) = p.blast_at()
                     let snap = snapshot_looted(String("minecraft:tnt"), p.body, p.saved(), none)
-                    self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, source_uuid: some(p.body.uuid), loot: some(snap) }))
+                    self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, fire: p.body.blast_fire ?? false, source_uuid: some(p.body.uuid), loot: some(snap) }))
                     self.shown_by.push(id)
                     self.shown_after.push(sounds.len())
                 }
@@ -22716,7 +22778,7 @@ impl Entities {
         if out {
             let (x, y, z) = p.blast_at()
             let snap = snapshot_looted(String("minecraft:tnt"), p.body, p.saved(), none)
-            self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, source_uuid: some(p.body.uuid), loot: some(snap) }))
+            self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, fire: p.body.blast_fire ?? false, source_uuid: some(p.body.uuid), loot: some(snap) }))
             self.shown_by.push(id)
             self.shown_after.push(sounds.len())
         }
