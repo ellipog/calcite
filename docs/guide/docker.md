@@ -159,7 +159,7 @@ Import it in the panel's admin area (Pterodactyl: Nests, Import Egg; Pelican: Eg
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installs the newest nightly from `main`. A Minecraft version Calcite has builds for, such as `26.3`, installs that version's newest build. For a version with no builds, the install fails and lists the versions there are |
-| `CALCITE_BUILD` | `latest` | A tag, such as `v1.0.0`, `nightly-2026-12-13` or `nightly-26.3`, installs that build, whatever `MINECRAFT_VERSION` says. `release` installs the newest stable release. `latest` leaves the choice to `MINECRAFT_VERSION` |
+| `CALCITE_BUILD` | `latest` | A tag, such as `1.0.0`, `nightly-2026-12-13` or `nightly-26.3`, installs that build, whatever `MINECRAFT_VERSION` says. `release` installs the newest stable release. `latest` leaves the choice to `MINECRAFT_VERSION` |
 | `CALCITE_CPU` | `auto` | On x86-64, `auto` checks for x86-64-v3 support and selects Legacy if it is unavailable. `standard` forces x86-64-v3; `legacy` forces x86-64-v2. This does not affect ARM64 |
 
 Reinstall after changing `CALCITE_CPU`. If an older release such as 26.3 has no Legacy archive, choose a release that provides one, or use `standard` only on an x86-64-v3 host.

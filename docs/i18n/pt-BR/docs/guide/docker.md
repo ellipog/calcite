@@ -159,7 +159,7 @@ Importe o egg na área de administração do painel (Pterodactyl: Nests, Import 
 | Variável | Padrão | O que faz |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` instala a nightly mais recente da `main`. Uma versão do Minecraft para a qual o Calcite tem builds, como `26.3`, instala a build mais recente dessa versão. Com uma versão sem builds, a instalação falha e lista as versões que existem |
-| `CALCITE_BUILD` | `latest` | Uma tag, como `v1.0.0`, `nightly-2026-12-13` ou `nightly-26.3`, instala essa build, seja qual for o `MINECRAFT_VERSION`. `release` instala a última versão estável. `latest` deixa a escolha para o `MINECRAFT_VERSION` |
+| `CALCITE_BUILD` | `latest` | Uma tag, como `1.0.0`, `nightly-2026-12-13` ou `nightly-26.3`, instala essa build, seja qual for o `MINECRAFT_VERSION`. `release` instala a última versão estável. `latest` deixa a escolha para o `MINECRAFT_VERSION` |
 | `CALCITE_CPU` | `auto` | Em x86-64, `auto` verifica o suporte a x86-64-v3 e escolhe Legacy se não houver suporte. `standard` força x86-64-v3 e `legacy` força x86-64-v2. Em ARM64, essa opção não tem efeito |
 
 Reinstale o servidor após alterar `CALCITE_CPU`. Se a release escolhida não tiver um arquivo Legacy, como em builds antigas da 26.3, escolha uma release que o inclua ou use `standard` apenas em um host compatível com x86-64-v3.

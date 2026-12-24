@@ -159,7 +159,7 @@ docker compose down
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`26.3` のように Calcite のビルドがある Minecraft バージョンを指定すると、そのバージョンの最新ビルドをインストールします。ビルドのないバージョンではインストールが失敗し、あるバージョンの一覧を表示します |
-| `CALCITE_BUILD` | `latest` | `v1.0.0`、`nightly-2026-12-13`、`nightly-26.3` のようなタグを指定すると、`MINECRAFT_VERSION` にかかわらずそのビルドをインストールします。`release` は最新の安定版をインストールします。`latest` では `MINECRAFT_VERSION` で決まります |
+| `CALCITE_BUILD` | `latest` | `1.0.0`、`nightly-2026-12-13`、`nightly-26.3` のようなタグを指定すると、`MINECRAFT_VERSION` にかかわらずそのビルドをインストールします。`release` は最新の安定版をインストールします。`latest` では `MINECRAFT_VERSION` で決まります |
 | `CALCITE_CPU` | `auto` | x86-64 では、`auto` が x86-64-v3 への対応を確認し、非対応なら Legacy を選びます。`standard` は x86-64-v3、`legacy` は x86-64-v2 を指定します。ARM64 には影響しません |
 
 `CALCITE_CPU` を変更したら再インストールしてください。古い 26.3 ビルドなど、選んだリリースに Legacy アーカイブがない場合は、アーカイブのあるリリースを選ぶか、x86-64-v3 に対応するホストでのみ `standard` を使ってください。

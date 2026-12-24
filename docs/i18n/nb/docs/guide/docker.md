@@ -159,7 +159,7 @@ Importer egget i administrasjonsdelen av panelet. I Pterodactyl velger du Nests 
 | Variabel | Standardverdi | Hva den gjør |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installerer den nyeste nightly-versjonen fra `main`. Velger du en Minecraft-versjon som Calcite er bygd for, for eksempel `26.3`, får du den nyeste utgaven for den versjonen. Finnes det ingen, stopper installasjonen og viser hvilke versjoner du kan velge. |
-| `CALCITE_BUILD` | `latest` | En tagg som `v1.0.0`, `nightly-2026-12-13` eller `nightly-26.3` velger den versjonen uavhengig av `MINECRAFT_VERSION`. `release` installerer den nyeste stabile utgivelsen. Med `latest` bestemmer `MINECRAFT_VERSION`. |
+| `CALCITE_BUILD` | `latest` | En tagg som `1.0.0`, `nightly-2026-12-13` eller `nightly-26.3` velger den versjonen uavhengig av `MINECRAFT_VERSION`. `release` installerer den nyeste stabile utgivelsen. Med `latest` bestemmer `MINECRAFT_VERSION`. |
 | `CALCITE_CPU` | `auto` | På x86-64 sjekker `auto` om maskinen støtter x86-64-v3 og velger Legacy hvis den ikke gjør det. `standard` tvinger fram x86-64-v3 og `legacy` velger x86-64-v2. Innstillingen har ingen virkning på ARM64. |
 
 Installer på nytt etter at du har endret `CALCITE_CPU`. Hvis en eldre utgave som 26.3 mangler Legacy-arkiv, velger du en utgave som har det. Bruk bare `standard` på x86-64-maskiner med støtte for x86-64-v3.

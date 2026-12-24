@@ -159,7 +159,7 @@ Importera det i panelens administrationsdel (Pterodactyl: Nests, Import Egg; Pel
 | Variabel | Standard | Vad den gör |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installerar den senaste nightly-versionen från `main`. En Minecraft-version som Calcite har byggen för, som `26.3`, installerar den versionens senaste bygge. För en version utan byggen misslyckas installationen och listar de versioner som finns |
-| `CALCITE_BUILD` | `latest` | En tagg, som `v1.0.0`, `nightly-2026-12-13` eller `nightly-26.3`, installerar den versionen, oavsett vad `MINECRAFT_VERSION` säger. `release` installerar den senaste stabila versionen. `latest` lämnar valet till `MINECRAFT_VERSION` |
+| `CALCITE_BUILD` | `latest` | En tagg, som `1.0.0`, `nightly-2026-12-13` eller `nightly-26.3`, installerar den versionen, oavsett vad `MINECRAFT_VERSION` säger. `release` installerar den senaste stabila versionen. `latest` lämnar valet till `MINECRAFT_VERSION` |
 | `CALCITE_CPU` | `auto` | På x86-64 kontrollerar `auto` om x86-64-v3 stöds och väljer Legacy om det inte gör det. `standard` tvingar fram x86-64-v3; `legacy` tvingar fram x86-64-v2. Det påverkar inte ARM64 |
 
 Installera om efter att du ändrat `CALCITE_CPU`. Om en äldre version som 26.3 saknar Legacy-arkiv, välj en version som har ett, eller använd `standard` bara på en värd med x86-64-v3.

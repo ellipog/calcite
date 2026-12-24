@@ -159,7 +159,7 @@ docker compose down
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写 Calcite 有构建的 Minecraft 版本（如 `26.3`）则安装该版本最新的构建。填写没有构建的版本时，安装会失败并列出现有的版本 |
-| `CALCITE_BUILD` | `latest` | 填写标签（如 `v1.0.0`、`nightly-2026-12-13` 或 `nightly-26.3`）则安装该构建，不论 `MINECRAFT_VERSION` 是什么。`release` 安装最新的稳定版。`latest` 表示由 `MINECRAFT_VERSION` 决定 |
+| `CALCITE_BUILD` | `latest` | 填写标签（如 `1.0.0`、`nightly-2026-12-13` 或 `nightly-26.3`）则安装该构建，不论 `MINECRAFT_VERSION` 是什么。`release` 安装最新的稳定版。`latest` 表示由 `MINECRAFT_VERSION` 决定 |
 | `CALCITE_CPU` | `auto` | 在 x86-64 上，`auto` 检查是否支持 x86-64-v3，不支持时选择 Legacy。`standard` 强制使用 x86-64-v3，`legacy` 强制使用 x86-64-v2。此设置不影响 ARM64 |
 
 修改 `CALCITE_CPU` 后请重新安装。如果所选版本没有 Legacy 归档（如较旧的 26.3 构建），请选择提供该归档的版本，或仅在支持 x86-64-v3 的主机上使用 `standard`。
