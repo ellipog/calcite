@@ -1,20 +1,21 @@
 /// A call that waits for its answer (`AsyncIo.await_one`, CAL-2839) gets it as it comes, whatever it asked: a
-/// connection, by address or by name, datagrams, a request, a web socket, a file or a statement, or somebody who
+/// connection, by address or by name or under TLS, datagrams, a request, a web socket, a file or a statement, or somebody who
 /// comes to a port of its. The thread that asks for it sleeps till one of them wakes it, so one that forgot to
 /// would hold the call up till its limit, and a question after the other takes no part of a millisecond more than
 /// the answer does. That's so again once the plugin's port is closed: it looks for who comes there by itself.
 module test.plugin_io_wakes
 
-import plugin.abi_v1.{FILE_OP_READ, FILE_OP_WRITE, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_OK}
+import plugin.abi_v1.{FILE_OP_READ, FILE_OP_WRITE, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_OK}
 import plugin.async_io.{AsyncIo, IoQueue, MemoryTape}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir}
 import std.http.server.{Request, Response, Server, ServerEvent}
 import std.http.websocket.{Message}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Event, Net, resolve}
+import std.net.{Certificate, Event, Net, resolve}
 import std.path
 import std.thread.{Task, sleep}
 import std.time.{Instant}
+import test.support.self_signed.{self_signed}
 
 const MS: u64 = 1000000
 
@@ -24,9 +25,11 @@ const SOON: u64 = 20000 * MS
 
 // Says everything back, on a connection and in datagrams, until it's told to stop. Only `select` takes it a
 // third of a millisecond, as a database that looks something up, and it answers with the nanoseconds that
-// took. Its ports are for connections to 127.0.0.1, to what the system calls `localhost`, and for datagrams.
+// took. Its ports are for connections to 127.0.0.1, to what the system calls `localhost`, for datagrams, and for
+// connections under TLS, which `served` is for.
 struct Echo {
-    ports: Sender<(u16, u16, u16)>
+    ports: Sender<(u16, u16, u16, u16)>
+    served: Certificate
     stop: Receiver<bool>
 }
 
@@ -37,7 +40,8 @@ impl Task for Echo {
         let port = net.listen("127.0.0.1", 0)!
         let named = net.listen(resolve("localhost")![0].to_string(), 0)!
         let datagrams = net.bind_udp("127.0.0.1", 0)!
-        me.ports.send((port, named, datagrams.port()))
+        let secure = net.listen_tls("127.0.0.1", 0, me.served)!
+        me.ports.send((port, named, datagrams.port(), secure))
         var events = List<Event>()
         while me.stop.next() == none {
             net.poll(5, mut events)
@@ -167,12 +171,15 @@ impl Asker {
 }
 
 // One of each, one after the other.
-fn each_wakes(asker: mut Asker, url: String, port: u16, named: u16, datagrams: u16) {
+fn each_wakes(asker: mut Asker, url: String, port: u16, named: u16, datagrams: u16, secure: String) {
     for address in ["127.0.0.1:{port}", "localhost:{named}"] {
         let h = asker.open(SOCKET_KIND_TCP, address)
         assert(asker.next(h, "ok") == "1b", address)
         asker.says_back(h, "over a connection")
     }
+    let t = asker.open(SOCKET_KIND_TLS, secure)
+    assert(asker.next(t, "ok") == "1b", "TLS")
+    asker.says_back(t, "under TLS")
     let u = asker.open(SOCKET_KIND_UDP, "127.0.0.1:{datagrams}")
     asker.says_back(u, "in a datagram")
     let w = asker.open(SOCKET_KIND_WEBSOCKET, "ws{url[4..]}socket")
@@ -247,19 +254,20 @@ fn waits_out(asker: mut Asker, port: u16) {
 pub fn main() {
     let dir = temp_dir()!
     make_dir_all(path.join(dir.copy(), "asks"))!
-    var ports = Receiver<(u16, u16, u16)>()
+    let (trusted, served) = self_signed()
+    var ports = Receiver<(u16, u16, u16, u16)>()
     let stop_echo = Receiver<bool>()
     var end_echo = stop_echo.sender()
-    let echo = unsafe { Thread.spawn(Echo { ports: ports.sender(), stop: stop_echo }) }
+    let echo = unsafe { Thread.spawn(Echo { ports: ports.sender(), served: served, stop: stop_echo }) }
     var place = Receiver<String>()
     let stop_web = Receiver<bool>()
     var end_web = stop_web.sender()
     let web = unsafe { Thread.spawn(Web { port: place.sender(), stop: stop_web }) }
-    let (port, named, datagrams) = ports.wait()!
+    let (port, named, datagrams, secure) = ports.wait()!
     let url = place.wait()!
 
     var asker = Asker { io: AsyncIo.new(dir.copy(), false) }
-    each_wakes(mut asker, url, port, named, datagrams)
+    each_wakes(mut asker, url, port, named, datagrams, "127.0.0.1:{secure}\n{trusted}")
     comes_to_a_port(mut asker)
     many_in_a_row(mut asker, port)
     waits_out(mut asker, port)
