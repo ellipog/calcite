@@ -1,0 +1,404 @@
+module jrt.http_more
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{parse_long}
+import jrt.charsets.{byte_array}
+import jrt.classes.{BYTE_ARRAY_PUBLISHER, FILE_NOT_FOUND_EXCEPTION, HTTP_HEADERS, HTTP_REQUEST_BUILDER_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, NO_SUCH_FILE_EXCEPTION, NO_SUCH_METHOD_ERROR, OPEN_OPTION_ARRAY, TREE_MAP}
+import jrt.files.{files_is_directory, open_option, path_text, read_all_bytes}
+import jrt.iterators.{array_items, gathered}
+import jrt.maps.{unmodifiable_map}
+import jrt.net.{AS_DOWNLOAD, AS_FILE, AS_GIVEN, AS_LINES, AS_MAPPED, AS_VALUE, K_FOLLOW, K_SINCE, K_VERSION, R_BODY, R_HEADERS, R_SINCE, R_VERSION, all_values, copy_request, handle_bytes, handle_nothing, handle_stream, handle_text_in, http_version, new_handler, new_headers, new_publisher, pairs, publish_bytes, redirect, same_name, set_pairs}
+import jrt.optionals.{empty, empty_long, of_long, of_nullable}
+import jrt.streams_io.{drain}
+import jrt.strings.{case_insensitive_order}
+import jrt.trees.{init_order, put}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpHeader}
+
+// The less used of `java.net.http`: what a client, a request and headers say of themselves, bodies from files and
+// streams, and what a plugin's own `BodyHandler` is made with. `jrt.net` sends and answers.
+
+// `HttpHeaders`.
+
+//@ java/net/http/HttpHeaders.firstValue(Ljava/lang/String;)Ljava/util/Optional;
+pub fn first_value(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    for h in try pairs(vm, try vm.get_r(this, 0)) {
+        if same_name(h.name, wanted) {
+            let value = vm.new_text(h.value.copy())
+            return of_nullable(mut vm, value)
+        }
+    }
+    return empty(mut vm)
+}
+
+//@ java/net/http/HttpHeaders.firstValueAsLong(Ljava/lang/String;)Ljava/util/OptionalLong;
+pub fn first_number(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let found = try first_value(mut vm, this, name)
+    let value = vm.peek_r(found, 0)
+    if value == NULL {
+        return empty_long(mut vm)
+    }
+    let n = try parse_long(mut vm, value)
+    return of_long(mut vm, n)
+}
+
+//@ java/net/http/HttpHeaders.map()Ljava/util/Map;
+pub fn as_map(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try pairs(vm, try vm.get_r(this, 0))
+    let map = vm.new_object(TREE_MAP)
+    let order = case_insensitive_order(mut vm)
+    init_order(mut vm, map, order)
+    var done: List<String> = []
+    for h in all {
+        if done.any(|d| same_name(d, h.name)) {
+            continue
+        }
+        done.push(h.name.copy())
+        let name = vm.new_text(h.name.copy())
+        let values = try all_values(mut vm, this, name)
+        _ = try put(mut vm, map, name, values)
+    }
+    return try unmodifiable_map(mut vm, map)
+}
+
+//@ java/net/http/HttpHeaders.equals(Ljava/lang/Object;)Z
+pub fn headers_equal(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(other, HTTP_HEADERS) {
+        return false
+    }
+    let a = try as_map(mut vm, this)
+    let b = try as_map(mut vm, other)
+    return (try (vm.hooks.equals)(mut vm, a, b)) != 0
+}
+
+//@ java/net/http/HttpHeaders.hashCode()I
+pub fn headers_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    // Names that only differ in their case are the same one.
+    var out: i32 = 0
+    for h in try pairs(vm, try vm.get_r(this, 0)) {
+        out += h.name.to_lower_root().java_hash() ^ h.value.java_hash()
+    }
+    return out
+}
+
+// What a client says of itself.
+
+//@ java/net/http/HttpClient.connectTimeout()Ljava/util/Optional;
+pub fn client_timeout(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, K_SINCE)
+    return of_nullable(mut vm, given)
+}
+
+//@ java/net/http/HttpClient.executor()Ljava/util/Optional;
+pub fn client_executor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, 0)
+    return of_nullable(mut vm, given)
+}
+
+// Nothing here can set any of these, so there never is one.
+//@ java/net/http/HttpClient.proxy()Ljava/util/Optional;
+//@ java/net/http/HttpClient.cookieHandler()Ljava/util/Optional;
+//@ java/net/http/HttpClient.authenticator()Ljava/util/Optional;
+pub fn client_without(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return empty(mut vm)
+}
+
+//@ java/net/http/HttpClient.followRedirects()Ljava/net/http/HttpClient$Redirect;
+pub fn client_follows(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, K_FOLLOW)
+    return redirect(mut vm, match which {
+        0 => "NEVER",
+        1 => "ALWAYS",
+        _ => "NORMAL",
+    })
+}
+
+fn version_at(vm: mut Vm, at: i32) -> Ref {
+    return http_version(mut vm, if at == 1 { "HTTP_1_1" } else { "HTTP_2" })
+}
+
+//@ java/net/http/HttpClient.version()Ljava/net/http/HttpClient$Version;
+pub fn client_version(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, K_VERSION)
+    return version_at(mut vm, at)
+}
+
+// What a request says of itself.
+
+//@ java/net/http/HttpRequest.timeout()Ljava/util/Optional;
+pub fn request_timeout(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, R_SINCE)
+    return of_nullable(mut vm, given)
+}
+
+//@ java/net/http/HttpRequest.version()Ljava/util/Optional;
+pub fn request_version(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, R_VERSION)
+    if at == 0 {
+        return empty(mut vm)
+    }
+    let version = version_at(mut vm, at)
+    return of_nullable(mut vm, version)
+}
+
+//@ java/net/http/HttpRequest.expectContinue()Z
+pub fn request_expects(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/net/http/HttpRequest.bodyPublisher()Ljava/util/Optional;
+pub fn request_body(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try vm.get_r(this, R_BODY)
+    if bytes == NULL {
+        return empty(mut vm)
+    }
+    let all = try byte_array(vm, bytes)
+    let publisher = new_publisher(mut vm, all)
+    return of_nullable(mut vm, publisher)
+}
+
+//@ java/net/http/HttpRequest.newBuilder(Ljava/net/http/HttpRequest;Ljava/util/function/BiPredicate;)Ljava/net/http/HttpRequest$Builder;
+pub fn builder_from(vm: mut Vm, request: Ref, filter: Ref) -> Ref ! Thrown {
+    try vm.not_null(request)
+    try vm.not_null(filter)
+    let out = try copy_request(mut vm, request, HTTP_REQUEST_BUILDER_IMPL)
+    let list = vm.peek_r(out, R_HEADERS)
+    var kept: List<HttpHeader> = []
+    for h in try pairs(vm, list) {
+        let name = vm.new_text(h.name.copy())
+        let value = vm.new_text(h.value.copy())
+        if (try (vm.hooks.test_two)(mut vm, filter, name, value)) != 0 {
+            kept.push(h.copy())
+        }
+    }
+    set_pairs(mut vm, list, kept)
+    return out
+}
+
+//@ java/net/http/HttpHeaders.of(Ljava/util/Map;Ljava/util/function/BiPredicate;)Ljava/net/http/HttpHeaders;
+pub fn headers_of(vm: mut Vm, map: Ref, filter: Ref) -> Ref ! Thrown {
+    try vm.not_null(map)
+    try vm.not_null(filter)
+    var kept: List<HttpHeader> = []
+    let entries = try (vm.hooks.entry_set)(mut vm, map)
+    for e in try gathered(mut vm, entries) {
+        let key = try (vm.hooks.get_key)(mut vm, e)
+        let name = (try vm.text(key)).trim().copy()
+        if name.is_empty() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "empty key")
+        }
+        if kept.any(|k| same_name(k.name, name)) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "duplicate key: {name}")
+        }
+        let values = try (vm.hooks.get_value)(mut vm, e)
+        for v in try gathered(mut vm, values) {
+            let bare = (try vm.text(v)).trim().copy()
+            let value = vm.new_text(bare)
+            let shown = vm.new_text(name.copy())
+            if (try (vm.hooks.test_two)(mut vm, filter, shown, value)) != 0 {
+                kept.push(HttpHeader { name: name.copy(), value: try vm.text(value) })
+            }
+        }
+    }
+    let list = vm.new_list([])
+    set_pairs(mut vm, list, kept)
+    return new_headers(mut vm, list)
+}
+
+// `BodyPublishers`. Each has its bytes from the start, so a file or a stream is read as the publisher is made.
+
+//@ java/net/http/HttpRequest$BodyPublisher.contentLength()J
+pub fn content_length(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return i64.wrap((try byte_array(vm, try vm.get_r(this, 0))).len())
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofByteArray([BII)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_part(vm: mut Vm, bytes: Ref, from: i32, length: i32) -> Ref ! Thrown {
+    let all = try byte_array(vm, bytes)
+    let n = i32.wrap(all.len())
+    if from < 0 or length < 0 or from > n - length {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {from} + {length}) out of bounds for length {n}")
+    }
+    return new_publisher(mut vm, all[usize.wrap(from)..usize.wrap(from + length)].copy())
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofByteArrays(Ljava/lang/Iterable;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_parts(vm: mut Vm, parts: Ref) -> Ref ! Thrown {
+    var all: List<u8> = []
+    for part in try gathered(mut vm, parts) {
+        all.extend(try byte_array(vm, part))
+    }
+    return new_publisher(mut vm, all)
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofFile(Ljava/nio/file/Path;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_file(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    let name = try path_text(vm, path)
+    match read_all_bytes(mut vm, path) {
+        ok(bytes) => return try publish_bytes(mut vm, bytes),
+        err(e) => {
+            let why = try vm.landed(e)
+            if not vm.is_a(why, NO_SUCH_FILE_EXCEPTION) {
+                fail Thrown.Ex(why)
+            }
+        },
+    }
+    fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{name} not found")
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.ofInputStream(Ljava/util/function/Supplier;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_stream(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(from)
+    let stream = try (vm.hooks.supply)(mut vm, from)
+    let bytes = try drain(mut vm, stream)
+    return new_publisher(mut vm, bytes.map(|b| u8.wrap(b)))
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.concat([Ljava/net/http/HttpRequest$BodyPublisher;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn publish_all(vm: mut Vm, publishers: Ref) -> Ref ! Thrown {
+    let given = try array_items(vm, publishers)
+    if given.len() == 1 {
+        try vm.not_null(given[0])
+        return given[0]
+    }
+    var all: List<u8> = []
+    for p in given {
+        try vm.not_null(p)
+        if not vm.is_a(p, BYTE_ARRAY_PUBLISHER) {
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodyPublisher of the plugin's own")
+        }
+        all.extend(try byte_array(vm, vm.peek_r(p, 0)))
+    }
+    return new_publisher(mut vm, all)
+}
+
+// `BodyHandlers` and `BodySubscribers`.
+
+fn with_two(vm: mut Vm, kind: i32, first: Ref, second: Ref) -> Ref {
+    let h = new_handler(mut vm, kind, first)
+    vm.put_r(h, 1, second)
+    return h
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofLines()Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_lines(vm: mut Vm) -> Ref {
+    return new_handler(mut vm, AS_LINES, NULL)
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.ofLines(Ljava/nio/charset/Charset;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn subscribe_lines(vm: mut Vm, charset: Ref) -> Ref ! Thrown {
+    try vm.not_null(charset)
+    return new_handler(mut vm, AS_LINES, charset)
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.ofString(Ljava/nio/charset/Charset;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn subscribe_text(vm: mut Vm, charset: Ref) -> Ref ! Thrown {
+    return try handle_text_in(mut vm, charset)
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.ofByteArray()Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn subscribe_bytes(vm: mut Vm) -> Ref {
+    return handle_bytes(mut vm)
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.ofInputStream()Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn subscribe_stream(vm: mut Vm) -> Ref {
+    return handle_stream(mut vm)
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.discarding()Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn subscribe_nothing(vm: mut Vm) -> Ref {
+    return handle_nothing(mut vm)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofFile(Ljava/nio/file/Path;)Ljava/net/http/HttpResponse$BodyHandler;
+//@ java/net/http/HttpResponse$BodySubscribers.ofFile(Ljava/nio/file/Path;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn handle_file(vm: mut Vm, path: Ref) -> Ref ! Thrown {
+    // A longer file that's there already keeps its end, as Java says of these two.
+    let create = open_option(mut vm, "CREATE")
+    let write = open_option(mut vm, "WRITE")
+    let options = vm.new_array_of(OPEN_OPTION_ARRAY, [create, write])
+    return try handle_file_with(mut vm, path, options)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofFile(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/net/http/HttpResponse$BodyHandler;
+//@ java/net/http/HttpResponse$BodySubscribers.ofFile(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn handle_file_with(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
+    try check_options(mut vm, options)
+    _ = try path_text(vm, path)
+    return with_two(mut vm, AS_FILE, path, options)
+}
+
+// A body can neither be read from the file nor wait for it to be closed.
+fn check_options(vm: mut Vm, options: Ref) ! Thrown {
+    for o in try array_items(vm, options) {
+        try vm.not_null(o)
+        let name = try vm.text(try (vm.hooks.to_string)(mut vm, o))
+        if name == "DELETE_ON_CLOSE" or name == "READ" {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "invalid openOptions: {name}")
+        }
+    }
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofFileDownload(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/net/http/HttpResponse$BodyHandler;
+pub fn handle_download(vm: mut Vm, folder: Ref, options: Ref) -> Ref ! Thrown {
+    try check_options(mut vm, options)
+    let name = try path_text(vm, folder)
+    if not try files_is_directory(vm, folder, NULL) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not a directory: {name}")
+    }
+    return with_two(mut vm, AS_DOWNLOAD, folder, options)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.replacing(Ljava/lang/Object;)Ljava/net/http/HttpResponse$BodyHandler;
+//@ java/net/http/HttpResponse$BodySubscribers.replacing(Ljava/lang/Object;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn handle_value(vm: mut Vm, value: Ref) -> Ref {
+    return new_handler(mut vm, AS_VALUE, value)
+}
+
+//@ java/net/http/HttpResponse$BodyHandlers.ofByteArrayConsumer(Ljava/util/function/Consumer;)Ljava/net/http/HttpResponse$BodyHandler;
+//@ java/net/http/HttpResponse$BodySubscribers.ofByteArrayConsumer(Ljava/util/function/Consumer;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn handle_given(vm: mut Vm, to: Ref) -> Ref ! Thrown {
+    try vm.not_null(to)
+    return new_handler(mut vm, AS_GIVEN, to)
+}
+
+// All of a body comes at once here, which is as good as any buffer.
+//@ java/net/http/HttpResponse$BodyHandlers.buffering(Ljava/net/http/HttpResponse$BodyHandler;I)Ljava/net/http/HttpResponse$BodyHandler;
+//@ java/net/http/HttpResponse$BodySubscribers.buffering(Ljava/net/http/HttpResponse$BodySubscriber;I)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn buffering(vm: mut Vm, by: Ref, size: i32) -> Ref ! Thrown {
+    try vm.not_null(by)
+    if size <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "must be greater than 0")
+    }
+    return by
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.mapping(Ljava/net/http/HttpResponse$BodySubscriber;Ljava/util/function/Function;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn mapping(vm: mut Vm, by: Ref, f: Ref) -> Ref ! Thrown {
+    try vm.not_null(by)
+    try vm.not_null(f)
+    return with_two(mut vm, AS_MAPPED, by, f)
+}
+
+// One of the library's handlers is the subscriber it gives.
+//@ jdk/internal/net/http/BodyHandlerImpl.apply(Ljava/net/http/HttpResponse$ResponseInfo;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn handler_apply(vm: Vm, this: Ref, info: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(info)
+    return this
+}
+
+//@ java/net/http/HttpResponse$ResponseInfo.statusCode()I
+pub fn info_status(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ java/net/http/HttpResponse$ResponseInfo.headers()Ljava/net/http/HttpHeaders;
+pub fn info_headers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
