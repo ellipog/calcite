@@ -439,6 +439,9 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
+| `guards` | `nbt` | nei | Det som beskytter den, hver del en double som mangler når den ikke gjør noe. Det som fortsatt skal trekkes fra `amount`, i denne rekkefølgen: `shield`, delen et hevet skjold tar, `armor` og `toughness`, poengene, `resistance` og `enchantments`, delen hver av dem tar, og `absorption`, poengene. Det som allerede er med i `amount`: `last`, det forrige treff dekker, `cold`, hvor mye mer kulde skader den, og `hat`, delen hjelmen tar. Lagt til i Calcite 1.21. Valgfritt. |
+| `final` | `f32` | ja | Sendes aldri. Sett det for å få trukket fra akkurat så mye, uansett beskyttelse, men absorpsjon tar fortsatt sin del først. Et endelig tall på minst 0. Lagt til i Calcite 1.21. Valgfritt. |
+| `critical` | `bool` | nei | Om det er et kritisk treff fra en spiller. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## entity_death
 
@@ -511,6 +514,7 @@ Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et 
 | `projectile` | [`handle:entity`](README.md#handles) | nei | Prosjektilet. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eventuelt ble truffet. Valgfritt. |
 | `pos` | `block_pos` | nei | Blokken som eventuelt ble truffet. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## explosion
 
@@ -1252,7 +1256,7 @@ En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
-| `sweep` | `bool` | nei | Om et sveipeangrep treffer den, etter slaget mot en annen entitet. Sendes av verter fra 1.21. Valgfritt. |
+| `aimed` | `bool` | nei | Om det er selve slaget, og ikke et sveip som også når entiteten. Et støt med spyd er det for hver entitet det treffer, rett før den skades. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## player_boxes_changed
 
@@ -1431,7 +1435,7 @@ En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de e
 
 ## player_bed
 
-En spiller skal til å legge seg i en seng, eller går ut av en. Avbryter du det første, blir de stående. Det andre kan ikke avbrytes.
+En spiller skal til å legge seg i en seng, prøvde å legge seg i en som ikke kan brukes, eller går ut av en. Avbryter du, blir de stående, og for en seng som ikke kan brukes, uteblir også beskjeden og eksplosjonen. At de går ut, kan ikke avbrytes.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1443,7 +1447,10 @@ En spiller skal til å legge seg i en seng, eller går ut av en. Avbryter du det
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Sengen. |
 | `what` | `str` | nei | `enter` eller `leave`. |
-| `result` | `str` | nei | Om de får sove: `ok`, `not_possible_now`, `not_safe`, `too_far_away` eller `obstructed`. Bare `ok` spør: de andre er allerede avvist. |
+| `result` | `str` | nei | Om de får sove: `ok`, `not_possible_now`, `not_possible_here`, `not_safe`, `too_far_away`, `obstructed` eller `explosion`. |
+| `allows` | `bool` | ja | Om de får legge seg. True for `ok` og false for de andre, med mindre en håndterer endrer det. |
+| `explodes` | `bool` | ja | Om sengen eksploderer, eller en halmseng går i stykker. Mangler der den ikke ville gjort det. Valgfritt. |
+| `message` | `text` | ja | Det de får beskjed om når sengen ikke kan brukes. Valgfritt. |
 
 ## player_hide
 
@@ -3112,6 +3119,216 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `reason` | `str` | nei | Hvorfor den lukkes, som i `container_close`. |
 
+## entity_act
+
+En mob, en spiller eller en annen entitet skal til å gjøre noe eller har nettopp begynt. `act` sier hva, og guiden om hendelser har en liste med hva de andre feltene betyr for hver av dem. Avbryter du, skjer det ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 220 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `act` | `str` | nei | Hva den gjør, for eksempel `fall_in_love` eller `cast_spell`. |
+| `other` | [`handle:entity`](README.md#handles) | nei | Den andre entiteten i det, for eksempel spilleren som matet den. Valgfritt. |
+| `at` | `vec3` | nei | Hvor, når det har et sted. Valgfritt. |
+| `word` | `str` | ja | Et ord som hører til, for eksempel det nye yrket til en bygding. Tomt når det ikke er noe. |
+| `amount` | `f64` | ja | Et tall som hører til, for eksempel i hvor mange ticks. 0 når det ikke er noe. |
+| `was` | `f64` | nei | Hva tallet var før, når det endrer seg, for eksempel hvor sint en forvarer er. Valgfritt. |
+| `data` | `nbt` | ja | Gjenstanden, byttehandelen eller teksten det gjelder, slik den lagres. Valgfritt. |
+
+## entity_go
+
+En mob skal til å bevege seg. `act` sier hvordan: `find_path`, `jump`, eller `wander`, `swim`, `chase` eller `turn` for en slim. Avbryter du, lar den være. Mobber gjør dette hele tiden, så lytt bare der du trenger det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 221 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `act` | `str` | nei | Hva den gjør. |
+| `other` | [`handle:entity`](README.md#handles) | nei | Hvem den er ute etter, for en vei eller når en slim jager noen. Valgfritt. |
+| `at` | `vec3` | nei | Hvor en vei fører. Valgfritt. |
+| `amount` | `f64` | ja | Retningen en slim snur seg i, i grader. 0 for de andre. |
+
+## player_statistic
+
+En av statistikkene til en spiller gikk opp i den siste ticken. Tider og avstander, som går opp hele tiden, utløser den ikke. Avbryter du, blir det gjort om.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 222 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `kind` | `str` | nei | Hva slags statistikk, for eksempel `minecraft:mined` eller `minecraft:custom`. |
+| `value` | `str` | nei | Hva som telles, for eksempel `minecraft:stone` eller `minecraft:jump`. |
+| `was` | `i32` | nei | Hvor mange det var. |
+| `now` | `i32` | nei | Hvor mange det er. |
+
+## piglin_barter
+
+En piglin skal til å kaste det den gir i en byttehandel. Avbryter du, gir den ingenting, og gjenstanden den fikk, er borte.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 223 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Piglinen. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen dens. |
+| `item` | `item` | nei | Hva den fikk. |
+| `items` | `list:item` | ja | Hva den gir for det. |
+
+## player_trade
+
+En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et skiftklikk utløser den én gang for hver handel. Avbryter du, blir byttehandelen og det de betaler med, som de er.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 224 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `merchant` | [`handle:entity`](README.md#handles) | nei | Bygdingen eller vandrehandleren. Mangler for en handler som en plugin har laget. Valgfritt. |
+| `offer` | `nbt` | ja | Byttehandelen, slik en bygding lagrer den. Endrer du den, endres det som betales, ikke det som gis. |
+| `gives_xp` | `bool` | ja | Om den gir erfaring, også til handleren. |
+| `counts` | `bool` | ja | Om byttehandelen regnes som brukt. |
+
+## player_spawn_set
+
+Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsanker eller `/spawnpoint`. Avbryter du, blir det der det var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 225 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `why` | `str` | nei | Hva som setter det: `bed`, `anchor` eller `command`. |
+| `world` | [`handle:world`](README.md#handles) | ja | Verdenen det er i. |
+| `to` | `vec3` | ja | Blokken. |
+| `yaw` | `f32` | ja | Yaw-en de gjenoppstår med. |
+| `pitch` | `f32` | ja | Pitch-en de gjenoppstår med. |
+| `forced` | `bool` | ja | Om de gjenoppstår der uten seng eller livsanker. |
+| `tells` | `bool` | ja | Om de får beskjed. |
+| `message` | `text` | ja | Hva de får beskjed om. |
+
+## vehicle_meet
+
+En båt eller en gruvevogn kjørte på en entitet eller en blokk i den siste ticken, eller en entitet gikk på den. Den utløses hver tick de er borti hverandre. Avbryter du, dytter ikke de to hverandre i neste tick, og en mob kommer ikke opp i en gruvevogn. Et fartøy slipper ikke gjennom en blokk av det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 226 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Båten eller gruvevognen. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen dens. |
+| `other` | [`handle:entity`](README.md#handles) | nei | Den andre entiteten, som også kan være en spiller. Valgfritt. |
+| `pos` | `block_pos` | nei | Blokken, når det er en. Valgfritt. |
+| `motion` | `vec3` | nei | Hvordan den beveget seg da den kjørte på blokken. Valgfritt. |
+| `boards` | `bool` | nei | Om den andre entiteten ville gått om bord. |
+
+## mob_move
+
+En mob eller et rustningsstativ flyttet eller snudde seg i den siste ticken. Avbryter du, settes den tilbake der den var. Den utløses hver tick for hver mob som beveger seg, så lytt bare der du trenger det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 227 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben eller rustningsstativet. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen dens. |
+| `from` | `vec3` | nei | Hvor den var. |
+| `to` | `vec3` | ja | Hvor den er nå. |
+| `from_yaw` | `f32` | nei | Yaw-en den hadde. |
+| `from_pitch` | `f32` | nei | Pitch-en den hadde. |
+| `yaw` | `f32` | ja | Yaw-en den har nå. |
+| `pitch` | `f32` | ja | Pitch-en den har nå. |
+
+## vehicle_tick
+
+En båt eller en gruvevogn hadde ticken sin, enten den beveget seg eller ikke. Den utløses hver tick for hver eneste en, så lytt bare der du trenger det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 228 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Båten eller gruvevognen. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen dens. |
+
+## entity_track
+
+En entitet kom så nær at en spiller kan se den, eller forsvant ut av syne for dem. Avbryter du det første, skjules den for dem, og hendelsen utløses på nytt hver tick den er skjult. Det andre kan ikke avbrytes, og utløses ikke for en entitet som er borte fra verdenen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 229 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+| `on` | `bool` | nei | True når de skal til å se den, false når de ikke gjør det lenger. |
+
+## equipment_change
+
+Det en mob, et rustningsstativ eller en spiller holder eller har på seg, endret seg i den siste ticken, eller den kom inn i verdenen med noe. Slitasje på en gjenstand er også en endring.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 230 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Hvem det gjelder, som også kan være en spiller. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen dens. |
+| `changes` | `nbt` | nei | En liste over det som endret seg. Hver har `slot`, for eksempel `mainhand` eller `chest`, gjenstanden `from` og gjenstanden `to`. En gjenstand mangler der plassen var eller er tom. |
+
+## player_input
+
+En spiller trykket på eller slapp en bevegelsestast. `player_state` gir fortsatt det de trykket på før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 231 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `input` | `i32` | nei | Hva de trykker på nå, én bit for hver: 1 fram, 2 bak, 4 venstre, 8 høyre, 16 hopp, 32 snik, 64 sprint. |
+
+## player_use_unknown
+
+En spiller klikket på en entitet serveren ikke har, for eksempel en som en plugin bare har sendt i pakker. Virtuelle objekter utløser `virtual_interact` i stedet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 232 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity_id` | `i32` | nei | Nummeret klienten deres kjenner den under. |
+| `attack` | `bool` | nei | Om de slo den i stedet for å bruke den. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden de brukte. Mangler for et slag. Valgfritt. |
+| `at` | `vec3` | nei | Hvor de klikket, sett fra entiteten. Mangler for et slag. Valgfritt. |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
@@ -3197,35 +3414,6 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 | `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
 | `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
 | `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
-
-## player_input
-
-Klienten til en spiller sier hvilke bevegelsestaster de holder nede, og det gjør den hver gang det endrer seg. Hendelsen kommer før det tastene gjør, som å snike.
-
-| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
-| --- | --- | --- | --- | --- |
-| 245 | 1.21 | region | nei | `core` |
-
-| Felt | Type | Kan endres | Beskrivelse |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `input` | `i32` | nei | Tastene de holder nede nå, lagt sammen: 1 for forover, 2 for bakover, 4 for venstre, 8 for høyre, 16 for hopp, 32 for sniking og 64 for sprint. |
-
-## player_statistic
-
-En av statistikkene til en spiller gikk opp. Hendelsen kommer når deres del av ticken er over, én gang for hver gang. Avbryter du, tas det tilbake. De som teller tid og avstand, går opp hver tick og meldes ikke.
-
-| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
-| --- | --- | --- | --- | --- |
-| 246 | 1.21 | region | ja | `core` |
-
-| Felt | Type | Kan endres | Beskrivelse |
-| --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `kind` | `str` | nei | Hva slags statistikk det er, for eksempel `minecraft:custom`, `minecraft:mined` eller `minecraft:killed`. |
-| `value` | `str` | nei | Det den teller: en blokk, en gjenstand, en entitetstype eller, for `minecraft:custom`, dens eget navn, for eksempel `minecraft:jump`. |
-| `from` | `i32` | nei | Det den var. |
-| `to` | `i32` | nei | Det den er nå. |
 
 ## brew_mix
 
