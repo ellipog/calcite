@@ -118,6 +118,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | `motd`, `server-icon.png` | 更新服务器信息 |
 | `bug-report-link` | 更新服务器链接 |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | 移除旧资源包并推送新资源包。拒绝必选资源包会像登录时一样断开连接 |
+| 由插件的 `assets/` 目录生成的资源包, `plugin-resource-pack-assets` | 内容有变化时，移除旧资源包并推送新资源包。否则玩家继续使用已有的资源包 |
 | `max-world-size`, 世界边界 | 更新世界边界 |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | 由近到远重新发送视距内的区块，数据量与玩家加入时相当。启用 `hide-ores-decoys` 后每次热重启都会如此，因为每个进程的假矿石位置都不同 |
 | 数据包或新构建带来的标签、配方与进度变化 | 重新下发标签、配方、配方书与进度 |

@@ -462,6 +462,11 @@ pub interface JournalReplay {
     fn sync_mutation_batch(mut self, id: StoreId, kind: RecordKind, items: List<(ChunkPos, List<u8>?, ProviderRevision)>) -> List<JournalWrite> ! String {
         fail "the store requires a synced journal revision"
     }
+
+    // The provider made all it took durable. It refused the last saves of the records `held`, which
+    // the journal is to keep with all they build on. `false` where it can't let go of the rest and
+    // keeps everything (CAL-2829).
+    fn flushed(mut self, held: List<(RecordKind, ChunkPos)>) -> bool { return true }
 }
 
 // How many calls are answered between two steps of a retry, each of which is one call to the
@@ -498,6 +503,10 @@ struct Repair {
     told: bool = false
     told_aside: bool = false
     told_no_room: bool = false
+    // Whether the journal has saves the provider refused that couldn't be held, so it keeps all it has.
+    unheld: bool = false
+    // Whether the log has said that the journal can't let go of what a flush covers.
+    told_stays: bool = false
     // What the askers were shown last, and the lines they're to log.
     shown: HeldCount = HeldCount {}
     lines: List<StoreLine> = List<StoreLine>()
@@ -983,8 +992,9 @@ impl Repair {
             match write.section_entry() {
                 ok(some(entry)) => entries.push(entry),
                 ok(none) => {},
-                // The journal still has them all, for the next start.
+                // The journal keeps them all, for the next start.
                 err(e) => {
+                    self.unheld = true
                     self.tell_refused(id, kind, e)
                     return
                 },
@@ -1576,6 +1586,9 @@ impl Repair {
             self.tell_refused(id, RecordKind.Chunk, given)
         } else {
             self.saves.flushed()
+            let stays = not self.unheld and not self.journal.flushed(self.saves.kept().map(|key| place_of(key)))
+            if stays and not self.told_stays { self.tell(id, RecordKind.Chunk, StoreEvent.JournalStays) }
+            self.told_stays = stays
             self.tell_taken(id)
         }
         return why
@@ -2944,7 +2957,7 @@ fn is_late(e: Entry) -> bool {
             StoreEvent.Late(_, _) | StoreEvent.LiveLate(_, _) | StoreEvent.LoadUnavailable(_, _, _) => true,
             // About the store, and not the call the asker made of it.
             StoreEvent.SavesRefused(_) | StoreEvent.SavesTaken | StoreEvent.SavesInMemory | StoreEvent.NoRoom | StoreEvent.SavesLost(_) => true,
-            StoreEvent.SaveDropped(_, _) | StoreEvent.RecordForeign(_, _) => true,
+            StoreEvent.SaveDropped(_, _) | StoreEvent.RecordForeign(_, _) | StoreEvent.JournalStays => true,
             _ => false,
         }
     }
@@ -2958,9 +2971,10 @@ pub fn store_error(line: own StoreLine) -> Entry {
     return Entry.error(line.words(Locale.En)).calcite(Look.Store(line))
 }
 
-// As `store_error`, but what's no trouble any more is only told of.
+// As `store_error`, but what's no trouble any more is only told of, and what loses nothing is a warning.
 fn store_entry(line: own StoreLine) -> Entry {
     if line.event == StoreEvent.SavesTaken { return Entry.info(line.words(Locale.En)).calcite(Look.Store(line)) }
+    if line.event == StoreEvent.JournalStays { return Entry.warn(line.words(Locale.En)).calcite(Look.Store(line)) }
     return store_error(line)
 }
 
