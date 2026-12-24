@@ -1,0 +1,128 @@
+/// Commands a converted plugin runs with `dispatchCommand` and `performCommand`, on a live server (CAL-2835,
+/// D2905): each has run by the time the call returns, so the next line sees what it did and what's said comes in
+/// order, from a command and an event's handler. The answer for one there isn't, a sender that listens, a command
+/// block and an entity as senders, and one that has to wait, which is said once.
+module test.plugin_java_dispatch
+
+import protocol.play.{ServerboundPlayerInput}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command reward
+  Player p = sender as Player
+  p.sendMessage("one")
+  log "had", p.getInventory().contains(Material.STONE)
+  log "give", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "give Ann stone 3")
+  log "has", p.getInventory().contains(Material.STONE, 3)
+  log "tellraw", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tellraw Ann 'two'")
+  p.sendMessage("three")
+  log "herself", p.performCommand("clear @s stone 1"), p.getInventory().contains(Material.STONE, 3)
+  log "own", p.performCommand("own")
+  p.sendMessage("four")
+command own
+  sender.sendMessage("own")
+command nothing
+  Player p = sender as Player
+  log "as the console", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "nothere a b")
+  log "as her", p.performCommand("nothere a b")
+command hears
+  CommandSender s = Bukkit.createCommandSender((Component c) -> this.getLogger().info(PlainTextComponentSerializer.plainText().serialize(c) as String))
+  log "hears", s.isOp(), Bukkit.dispatchCommand(s, "scoreboard players add Ann seen 4")
+  s.sendMessage("itself")
+command asblock
+  log "as a block", Bukkit.dispatchCommand(sender, "scoreboard players add Ann seen 5")
+command aspig
+  Entity pig = Bukkit.getWorld("world").spawnEntity(new Location(Bukkit.getWorld("world"), 4.5, 100.0, 0.5), EntityType.PIG)
+  log "as a pig", Bukkit.dispatchCommand(pig, "give Ann diamond")
+  pig.remove()
+command away
+  Player p = sender as Player
+  log "tp", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tp Ann 3.5 100 0.5"), p.getLocation().getX()
+on PlayerToggleSneakEvent
+  if e.isSneaking()
+    log "in an event", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "give Ann dirt 2"), e.getPlayer().getInventory().contains(Material.DIRT, 2)
+  end
+on PlayerTeleportEvent
+  log "teleports", e.getTo().getX()
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    let fine_1 = s.faults.is_empty()
+    let said_1: String = "{what}: faults: {s.faults}"
+    s.want(fine_1, said_1)
+    let got = s.log.map(|l| l.trim_prefix("[runs] ").copy())
+    let fine_2 = got == want.map(|w| String(w))
+    let said_2: String = "{what}: {got}"
+    s.want(fine_2, said_2)
+    s.log.clear()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Runs.jar")
+    write(jar, plugin_jar("Runs", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "runs.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "op Ann", "scoreboard objectives add seen dummy", "fill -3 99 -3 6 99 3 stone", "fill -3 100 -3 6 104 3 air", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    let words: List<str> = ["one", "two", "three", "own", "four"]
+    var heard = List<String>()
+    for said in s.run(ann, "reward") {
+        for w in words { if said.contains("\"{w}\"") { heard.push(String(w)) } }
+    }
+    logged(mut s, ["had false", "give true", "has true", "tellraw true", "herself true false", "own true"], "one after the other")
+    let in_order = heard == words.map(|w| String(w))
+    let as_heard: String = "what she's told: {heard}"
+    s.want(in_order, as_heard)
+
+    _ = s.run(ann, "nothing")
+    logged(mut s, ["as the console false", "as her false"], "one there isn't")
+    _ = s.run(ann, "hears")
+    logged(mut s, ["Added 4 to [seen] for Ann (now 4)", "hears true true", "itself"], "a sender that listens")
+    _ = answer_fast(mut s.rig, "setblock 2 100 0 command_block\{Command:\"asblock\",auto:1b\}")
+    logged(mut s, ["as a block true"], "a command block")
+    let last = answer_fast(mut s.rig, "scoreboard players get Ann seen")
+    s.want(last.contains("9"), last)
+    _ = answer_fast(mut s.rig, "setblock 2 100 0 air")
+    _ = s.run(ann, "aspig")
+    logged(mut s, ["as a pig false"], "a pig, which may not give")
+
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    logged(mut s, ["in an event true true"], "from a handler")
+
+    // It listens to teleports, so this one waits, and that's said the first time.
+    let waits = "/tp runs once this call of the plugin is over, not before dispatchCommand returns, because a plugin listens to something it can set off"
+    _ = s.run(ann, "away")
+    s.rig.accept_pending(ann)
+    logged(mut s, [waits, "tp true 0.5", "teleports 3.5"], "one that waits")
+    _ = s.run(ann, "away")
+    s.rig.accept_pending(ann)
+    logged(mut s, ["tp true 3.5", "teleports 3.5"], "and once more")
+    s.all_well()
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

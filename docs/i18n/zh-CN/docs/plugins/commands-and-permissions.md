@@ -182,8 +182,8 @@ impl Part for KitCommand {
 | `command_remove(command)` | 撤回插件注册的命令。全局实例。 | 插件没有该命令时返回 `stale_handle`。 |
 | `command_names()` | 全部命令的名称，包括服务器自带的和插件的，为由字符串组成的 NBT 列表。插件的命令还会以 `<命名空间>:<名称>` 的形式出现。区域、全局实例和 net。 | 加载期间返回 `wrong_phase`。 |
 | `player_run_command(player, line)` | 将不带 `/` 的命令加入队列，在同步屏障处以玩家身份执行，如同玩家亲自输入，但不会触发 `"command_preprocess"`。玩家拥有请求时的权限，即使同一次调用随后将其收回。区域或全局实例。需要 `player_admin`。 | 空行或包含换行符时返回 `bad_argument`；玩家已离开时返回 `stale_handle`。 |
-| `command_run_now(from, line)` | 以控制台、实体或命令方块的身份运行命令，运行完才返回结果。不能这样做时（例如有插件监听该命令引发的事），会像上面那样排队，答复中的 `later` 给出原因。仅限服务器作用域。 |
-| `player_run_command_now(player, line)` | 以玩家身份做同样的事。 |
+| `command_run_now(from, line)` | 以控制台、实体或命令方块的身份运行命令，运行完才返回结果。不能这样做时（例如有插件监听该命令引发的事），会像上面那样排队，答复中的 `later` 给出原因。仅限服务器作用域。 | 与 `command_run_console` 相同；运行者已不在时为 `stale_handle`。 |
+| `player_run_command_now(player, line)` | 以玩家身份做同样的事。 | 与 `player_run_command` 相同。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
