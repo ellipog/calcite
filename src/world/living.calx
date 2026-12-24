@@ -7049,6 +7049,10 @@ pub struct StandBreak {
     /// `dropAllDeathLoot` gives its table them (CAL-674).
     pub damage: Damage? = none
     pub looted: LootEntity? = none
+    /// What falls of it instead, itself among that, where a plugin changed it, and the experience a plugin has
+    /// it leave (CAL-2835).
+    pub instead: List<Tag>? = none
+    pub xp: i32 = 0
 }
 
 /// A location-changed effect of an enchantment on what a mob or armor stand has in the equipment
@@ -7077,6 +7081,9 @@ pub struct ArmorStand {
     /// show what it wears (CAL-2835).
     pub no_moves: bool = false
     pub no_ticks: bool = false
+    /// Whether plugins are asked before it's hurt or broken, so its level does what hurts it in its own tick
+    /// (CAL-2835).
+    pub asks_hurt: bool = false
     /// The game time it was last hit, `lastHit`, which isn't saved (D441).
     pub last_hit: i64 = 0i64
     // Its swing, `swingState`: its ticks, and its length, -1 for none under way (CAL-165).
@@ -7349,6 +7356,13 @@ impl ArmorStand {
         return StandHurt { hurt: true, broken: some(self.broken(types, d, now, true, true, true)) }
     }
 
+    /// Whether plugins are asked before the damage `d` of `types` is done to it, though it may do nothing: not
+    /// where it's gone, invisible, a marker or invulnerable, nor for what kills it outright (CAL-2835).
+    pub fn takes_hurt(self, types: DamageTypes, d: Damage) -> bool {
+        if self.living.body.removed or self.invisible or self.marker() or types.is(d.kind, BYPASSES_INVULNERABILITY) { return false }
+        return not self.living.invulnerable_to(types, d, self.living.fire_immune, false)
+    }
+
     // `causeDamage` of `amount` (D441): its health less it, and broken where no more than half a
     // point would be left, `brokenByAnything`; else damaged, `ENTITY_DAMAGE` (CAL-953).
     fn worn_down(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, now: i64, amount: f32) -> StandHurt {
@@ -7438,9 +7452,16 @@ impl ArmorStand {
     // reads after it, such as `tryAddFrost`'s after a fire's hurt in `baseTick` (CAL-1012); the
     // level posts them after the tick without asking again. Broken or killed, `kill`'s
     // `remove(KILLED)` does what its effects do as it's taken out, `triggerOnDeathMobEffects`,
-    // after its drops and before its `ENTITY_DIE` (CAL-1144).
-    fn hurt_own<B: Warding + CollisionBlocks, W: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: B, items: W, name: str, heard: usize) {
+    // after its drops and before its `ENTITY_DIE` (CAL-1144). Where plugins are asked before, its level does
+    // all that, the hurt `amount` as a mob's would be (CAL-2835).
+    fn hurt_own<B: Warding + CollisionBlocks, W: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: B, items: W, name: str, amount: f32, heard: usize) {
         let d = Damage.of(lf.damage, name)
+        if self.asks_hurt {
+            if self.takes_hurt(lf.damage, d) or (lf.damage.is(d.kind, BYPASSES_INVULNERABILITY) and not self.living.body.removed) {
+                self.living.show(Shown.Hurts((d.kind, amount, false)), heard)
+            }
+            return
+        }
         var missing = List<String>()
         let ward = self.ward(blocks, items, lf.damage, d, none, mut missing)
         for m in missing {
@@ -7495,7 +7516,7 @@ impl ArmorStand {
     pub fn piston_effects<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, items: W, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
         if self.living.body.affected_by_blocks() {
             match self.living.step_on_block_fast(lf, f, t, blocks) {
-                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", sounds.len()),
+                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", 1.0f32, sounds.len()),
                 Stepped.Ore(at) => self.living.show(Shown.Lit(at), sounds.len()),
                 Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
                 Stepped.Sensor(at) => self.living.sensor_step(at, sounds.len()),
@@ -7531,8 +7552,8 @@ impl ArmorStand {
                     self.living.body.reset_fall()
                 }
                 match self.living.touch(f, t.inside, i, mut c) {
-                    Touched.Campfire(_) => self.hurt_own(lf, f, blocks, items, "campfire", sounds.len()),
-                    Touched.Cactus => self.hurt_own(lf, f, blocks, items, "cactus", sounds.len()),
+                    Touched.Campfire(amount) => self.hurt_own(lf, f, blocks, items, "campfire", amount, sounds.len()),
+                    Touched.Cactus => self.hurt_own(lf, f, blocks, items, "cactus", 1.0f32, sounds.len()),
                     Touched.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
                     Touched.Plate(at) => {
                         let by = self.event_source()
@@ -7572,7 +7593,7 @@ impl ArmorStand {
                     Touched.Berry(age) => {
                         self.living.berry_bush()
                         if age != 0 and self.living.body.moved_across() {
-                            self.hurt_own(lf, f, blocks, items, "sweet_berry_bush", sounds.len())
+                            self.hurt_own(lf, f, blocks, items, "sweet_berry_bush", 1.0f32, sounds.len())
                         }
                     },
                     // An armor stand takes no effects, `isAffectedByPotions` (D697).
@@ -7605,10 +7626,10 @@ impl ArmorStand {
             }
             match e {
                 BlockEffect.Apply(kind) => self.living.apply_effect(lf, kind, 0),
-                BlockEffect.InFire(_) => self.hurt_own(lf, f, blocks, items, "in_fire", sounds.len()),
+                BlockEffect.InFire(amount) => self.hurt_own(lf, f, blocks, items, "in_fire", amount, sounds.len()),
                 BlockEffect.LavaHurt => {
                     if not self.living.fire_immune {
-                        self.hurt_own(lf, f, blocks, items, "lava", sounds.len())
+                        self.hurt_own(lf, f, blocks, items, "lava", 4.0f32, sounds.len())
                     }
                 },
                 BlockEffect.Doused(at) => {
@@ -7672,12 +7693,12 @@ impl ArmorStand {
             }
         }
         if self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds) {
-            self.hurt_own(lf, f, blocks, items, "on_fire", sounds.len())
+            self.hurt_own(lf, f, blocks, items, "on_fire", 1.0f32, sounds.len())
         }
         // Below the level, hurt by 4 of `out_of_world`, `ArmorStand.onBelowWorld`, which bypasses
         // its invulnerability and so kills it, `kill`, its `ENTITY_DIE` posted (CAL-1136).
         if self.living.body.y < f64(min_y - 64) {
-            self.hurt_own(lf, f, blocks, items, "out_of_world", sounds.len())
+            self.hurt_own(lf, f, blocks, items, "out_of_world", 4.0f32, sounds.len())
         }
         return self.living.base_tick_end_alive(lf, f, t, blocks, sounds.len())
     }
@@ -7709,7 +7730,7 @@ impl ArmorStand {
         if not self.living.body.removed {
             let physics = self.has_physics()
             match self.living.ai_step(lf, f, m, t, blocks, fast_lava, physics, mut sounds) {
-                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", sounds.len()),
+                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", 1.0f32, sounds.len()),
                 Stepped.Ore(at) => self.living.show(Shown.Lit(at), sounds.len()),
                 Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
                 Stepped.Sensor(at) => self.living.sensor_step(at, sounds.len()),
@@ -7720,7 +7741,7 @@ impl ArmorStand {
             }
             self.inside(lf, f, m, t, blocks, items, mut sounds)
             if self.living.ai_end(lf, f, t, blocks) {
-                self.hurt_own(lf, f, blocks, items, "freeze", sounds.len())
+                self.hurt_own(lf, f, blocks, items, "freeze", 1.0f32, sounds.len())
             }
         }
         self.living.y_body_rot_o = self.living.y_rot_o

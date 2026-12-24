@@ -3357,7 +3357,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 ## object_damage
 
-En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall eller et shulkerprosjektil, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Skade på et rustningsstativ utløser ingen av dem. Avbryter du, blir den ikke skadet.
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall, et shulkerprosjektil eller et rustningsstativ, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Et rustningsstativ utløser den også for skade som ikke gjør det noe, men ikke for `/kill` eller tomrommet. Avbryter du, blir den ikke skadet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en end
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
-| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. |
+| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. For et rustningsstativ er det bare om den er 0 som betyr noe, og da skjer det ingenting med det. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## slime_pieces
@@ -3401,6 +3401,24 @@ En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren 
 | `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
 | `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `item_drop` har det. Valgfritt. |
 | `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne. Avbryting går foran. Valgfritt. |
+
+## armor_stand_death
+
+Et rustningsstativ er i ferd med å gå i stykker eller bli drept. Det har fortsatt på seg det det bærer. Avbryter du, blir det stående som det var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Rustningsstativet. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen. |
+| `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
+| `drops` | `list:item` | ja | Det som faller: selve stativet når en spiller eller en pil knuser det, så det det har på seg. Tomt når det blir drept, eller når en spiller i kreativ modus knuser det. Det loot-tabellen har, faller i tillegg. |
+| `xp` | `i32` | ja | Erfaringen det legger igjen, 0 hvis ingen handler setter den. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## player_join_place
 

@@ -3357,7 +3357,7 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 
 ## object_damage
 
-An entity that isn't alive, such as a dropped item, an experience orb, an end crystal or a shulker's bullet, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs and players fire `entity_damage`. An armor stand's damage fires none of them. Cancelling leaves it unhurt.
+An entity that isn't alive, such as a dropped item, an experience orb, an end crystal, a shulker's bullet or an armor stand, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs and players fire `entity_damage`. An armor stand fires it for damage that does nothing to it too, but not for `/kill` or the void. Cancelling leaves it unhurt.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ An entity that isn't alive, such as a dropped item, an experience orb, an end cr
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
-| `amount` | `f32` | yes | The damage. An end crystal or a shulker's bullet goes whatever it is. |
+| `amount` | `f32` | yes | The damage. An end crystal or a shulker's bullet goes whatever it is. For an armor stand it only matters whether it's 0, which does nothing to it. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## slime_pieces
@@ -3401,6 +3401,24 @@ An item is about to fall from a player who died, without them throwing it: what 
 | `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
 | `nbt` | `nbt` | yes | What that entity will save, as `item_drop` has it. Optional. |
 | `spawns` | `bool` | yes | Set false to make the stack vanish. Cancelling goes before it. Optional. |
+
+## armor_stand_death
+
+An armor stand is about to break or be killed. It still has what it wears. Cancelling leaves it as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The armor stand. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
+| `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
+| `drops` | `list:item` | yes | What falls: the armor stand itself where a player or an arrow breaks it, then what it wears. Empty where it's killed or a player in creative mode breaks it. What its loot table has falls besides. |
+| `xp` | `i32` | yes | The experience it leaves, 0 unless a handler sets it. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## player_join_place
 
