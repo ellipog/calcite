@@ -111,7 +111,7 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `args` | A list of its arguments, up to 16. |
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
-| `scope` | `"region"` for players only, in their region, or `"global"` for the global instance, the console and RCON too. |
+| `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
 | `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
 | `blocks` | A bool: command blocks and minecarts with one run the command too, with the scope `"global"`. `CommandInput.block` says which one it was, and `sender` is `Source.Console`. The game's own commands keep their names there. |
 | `namespace` | One of the plugin's [data folders](data-and-config.md) in small letters, such as `shop`: the command is then `/shop:<name>` in place of `/<plugin>:<name>`. Commands with the same path and different namespaces are different commands, and the first has the bare name. Needs the `data_folder` capability. |

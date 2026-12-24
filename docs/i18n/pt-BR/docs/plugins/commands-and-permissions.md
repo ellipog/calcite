@@ -111,7 +111,7 @@ Uma especificação dá aos comandos mais do que `@command` consegue, como um ca
 | `args` | Uma lista dos argumentos dele, até 16. |
 | `optional_from` | O índice do primeiro argumento que pode ser omitido, ou o número de argumentos se nenhum puder. |
 | `permission` | O nó de que ele precisa, ou uma string vazia. |
-| `scope` | `"region"` só para jogadores, na região deles, ou `"global"` para a instância global, também com o console e o RCON. |
+| `scope` | `"region"` só para jogadores, na região deles, `"global"` para a instância global, também com o console e o RCON, ou `"live"` para o mesmo na [instância live](live-instance.md#the-calls-it-gets) do plugin. |
 | `replace` | Um bool para um plugin com `whole_world`: toma `/<name>` mesmo que o vanilla o tenha, como faz o comando de um plugin Bukkit. O do vanilla passa a ser `/minecraft:<name>`, e as funções o mantêm como era. Os nomes do próprio Calcite não podem ser tomados. |
 | `blocks` | Um bool: blocos de comando e carrinhos com um também executam o comando, com o escopo `"global"`. `CommandInput.block` diz qual foi, e `sender` é `Source.Console`. Os comandos do próprio jogo mantêm seus nomes ali. |
 | `namespace` | Uma das [pastas de dados](data-and-config.md) do plugin em minúsculas, como `shop`: o comando é então `/shop:<name>` no lugar de `/<plugin>:<name>`. Comandos com o mesmo `path` e `namespace` diferentes são comandos diferentes, e o primeiro fica com o nome curto. Exige a capacidade `data_folder`. |

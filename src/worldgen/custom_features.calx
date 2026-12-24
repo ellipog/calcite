@@ -1,0 +1,186 @@
+/// Feature types a plugin adds, its `feature` claims (CAL-2676): `worldgen/feature` files of such a
+/// type read, and placing one calls the plugin, on the thread that places it, with the region it's
+/// placed in lent to the call as a `Site`. Nothing here runs for vanilla's types.
+module worldgen.custom_features
+
+import plugin.abi_v1.{PROVIDER_FEATURE_OP_PLACE}
+import random.source.{RandomSource}
+import std.bytes.{put_u32_le, u32_le}
+import world.chunk.{HEIGHTMAP_KINDS}
+import worldgen.facts.{Facts}
+import worldgen.region.{Region}
+
+/// The most blocks a side of a box `Site.states` reads may have.
+pub const SITE_SIDE: i64 = 33
+/// A row of `Site.put`: X, Y, Z and the state.
+const ROW: usize = 16
+/// What `Site.states` gives where a feature can't write.
+pub const NOT_THERE: u32 = u32.MAX
+
+/// What runs plugins' feature types.
+pub interface FeatureProvider {
+    /// Whether a plugin has the feature type `kind`.
+    fn has(self, kind: String) -> bool
+    /// Has the plugin whose type `kind` is place a feature, given `input`, in the site at `site`:
+    /// whether it placed anything.
+    fn place(self, kind: String, input: List<u8>, site: u64) -> bool
+}
+
+// The trait object erases Send. Only `new` makes one, before that.
+pub struct FeatureHook {
+    provider: dyn FeatureProvider
+}
+
+unsafe impl Send for FeatureHook {}
+
+impl FeatureHook {
+    pub fn new<T: FeatureProvider + Send>(provider: own T) -> Shared<FeatureHook> {
+        return Shared(FeatureHook { provider: provider })
+    }
+
+    pub fn has(self, kind: String) -> bool {
+        return self.provider.has(kind)
+    }
+
+    /// Places the feature `json`, as its pack has it, at `x`, `y`, `z` in `r`, drawing from `rand`.
+    pub fn place<T: RandomSource>(self, facts: Facts, r: mut Region, rand: mut T, kind: String, json: String, x: i32, y: i32, z: i32) -> bool {
+        var input = List<u8>()
+        // The op, `place`, first.
+        put_u32_le(mut input, PROVIDER_FEATURE_OP_PLACE)
+        for n in [x, y, z, r.min_y, r.height] {
+            put_u32_le(mut input, u32.wrap(n))
+        }
+        input.extend(json.to_bytes())
+        let site = unsafe { Site { region: addr_of(mut r).addr(), facts: addr_of(facts).addr(), random: addr_of(mut rand).addr(), draw: draw_at<T> } }
+        let at = unsafe { u64(addr_of(site).addr()) }
+        return self.provider.place(kind, input, at)
+    }
+}
+
+// 32 bits of the random at the address `at`.
+fn draw_at<T: RandomSource>(at: usize) -> i32 {
+    return unsafe {
+        var held = at.to_ptr<T>().to_box()
+        let bits = held.value.next_int()
+        _ = held.into_ptr()
+        bits
+    }
+}
+
+/// Where a feature is being placed, for the plugin's call that places it alone: the region, the
+/// random and the facts of blocks, by their addresses, which are the placer's own.
+pub struct Site {
+    region: usize
+    facts: usize
+    random: usize
+    draw: fn(usize) -> i32
+}
+
+/// The site at the address `at`, which a call has while it runs.
+pub unsafe fn site_at(at: u64) -> Site {
+    return unsafe { usize.wrap(at).to_ptr<Site>().read() }
+}
+
+impl Site {
+    // The region and the facts, as boxes over the placer's own, which `lent_back` gives back.
+    fn borrowed(self) -> (Box<Region>, Box<Facts>) {
+        return unsafe { (self.region.to_ptr<Region>().to_box(), self.facts.to_ptr<Facts>().to_box()) }
+    }
+
+    /// `BitRandomSource.next`: the next `bits` bits, 1 to 32. `next(32)`'s highest, as the sources
+    /// features draw from step once for any number of bits.
+    pub fn next(self, bits: u32) -> i32 {
+        let all = (self.draw)(self.random)
+        return i32.wrap(i64(all) >> (32 - bits)) & if bits == 32 { -1 } else { i32.wrap((1u32 << bits) - 1) }
+    }
+
+    /// Whether the block numbered `block` is in the tag `tag`, or none where there's no such block.
+    pub fn in_tag(self, block: u32, tag: String) -> bool? {
+        let (r, facts) = self.borrowed()
+        var got: bool? = none
+        if block < facts.value.codec.blocks.len() { got = some(facts.value.in_named_tag(facts.value.default_state(block), tag)) }
+        lent_back(r, facts)
+        return got
+    }
+
+    /// `getHeight` of the heightmap `kind`, by its number, or none past the chunks a feature
+    /// writes in.
+    pub fn height(self, kind: u32, x: i32, z: i32) -> i32? {
+        if kind >= u32.wrap(HEIGHTMAP_KINDS) { return none }
+        let (region, facts) = self.borrowed()
+        var r = region
+        var got: i32? = none
+        if r.value.chunk_at(x, z) != none {
+            if let ok(h) = r.value.get_height(facts.value, i32.wrap(kind), x, z) { got = some(h) }
+        }
+        lent_back(r, facts)
+        return got
+    }
+
+    /// The states of a box, both its corners in it, by Y, then Z, then X, each a little-endian
+    /// `u32`, as a `BulkSectionAccess` reads them; `NOT_THERE` where a feature can't write or
+    /// outside the world. None for a box that isn't one or has more than `SITE_SIDE` blocks a side.
+    pub fn states(self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> List<u8>? {
+        for (low, high) in [(x0, x1), (y0, y1), (z0, z1)] {
+            if high < low or i64(high) - i64(low) >= SITE_SIDE { return none }
+        }
+        let (r, facts) = self.borrowed()
+        var out = List<u8>()
+        out.reserve(usize.wrap((i64(x1) - i64(x0) + 1) * (i64(y1) - i64(y0) + 1) * (i64(z1) - i64(z0) + 1) * 4))
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    var state = NOT_THERE
+                    if not r.value.outside(y) and r.value.can_write(x, y, z) {
+                        if let ok(s) = r.value.section_state(facts.value, x, y, z) { state = s }
+                    }
+                    put_u32_le(mut out, state)
+                }
+            }
+        }
+        lent_back(r, facts)
+        return some(out)
+    }
+
+    /// Puts states in their sections, as a `BulkSectionAccess` does for ores: no heightmap, shape or
+    /// block entity goes with them. `rows` has X, Y, Z and the state of each, little-endian, 4
+    /// bytes a number. Puts none of them where one can't be put: 1 where a row isn't whole or its
+    /// state isn't one, 2 where a feature can't write there or it's outside the world.
+    pub fn put(self, rows: List<u8>) -> i32 {
+        if rows.len() % ROW != 0 { return 1 }
+        let (region, facts) = self.borrowed()
+        var r = region
+        var wrong = 0
+        for i in 0usize..rows.len() / ROW {
+            let (x, y, z, state) = row(rows, i * ROW)
+            if state >= facts.value.table.len() {
+                wrong = 1
+                break
+            }
+            if r.value.outside(y) or not r.value.can_write(x, y, z) {
+                wrong = 2
+                break
+            }
+        }
+        if wrong == 0 {
+            for i in 0usize..rows.len() / ROW {
+                let (x, y, z, state) = row(rows, i * ROW)
+                r.value.set_section(facts.value, x, y, z, state)
+            }
+        }
+        lent_back(r, facts)
+        return wrong
+    }
+}
+
+// Lets go of what `Site.borrowed` gave without freeing it, as it's the placer's.
+fn lent_back(region: own Box<Region>, facts: own Box<Facts>) {
+    unsafe {
+        _ = region.into_ptr()
+        _ = facts.into_ptr()
+    }
+}
+
+fn row(rows: List<u8>, at: usize) -> (i32, i32, i32, u32) {
+    return (i32.wrap(u32_le(rows, at)), i32.wrap(u32_le(rows, at + 4)), i32.wrap(u32_le(rows, at + 8)), u32_le(rows, at + 12))
+}

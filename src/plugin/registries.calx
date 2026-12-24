@@ -26,23 +26,25 @@ import chat.component.{Component}
 import command.reader.{is_unquoted_unit}
 import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
-import plugin.abi_v1.{BLOCK_CALLBACK_TICK, STATUS_BUDGET_EXCEEDED}
+import plugin.abi_v1.{BLOCK_CALLBACK_TICK, REGISTRY_MAP_DECORATION_TYPE, STATUS_BUDGET_EXCEEDED}
 import plugin.crafting.{DeclaredRecipes, RecipeReader}
 import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import plugin.block_tables.{OwnFacts}
 import plugin.block_views.{BlockView, ClientFacts, box_keys, matched_state}
-import plugin.value_codec.{Codec, ComponentDef, str_key}
+import plugin.value_codec.{Codec, ComponentDef, HeldWriter, NoServer, str_key}
 import protocol.wire.{MAX_STRING, Writer}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{bind_item_views}
 import registry.item_views.{CUSTOM_DATA, MARKER, has_marker}
+import registry.names.{Names}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import resources.identifier.{Identifier}
+import std.bytes.{put_u32_le}
 import world.attributes.{attribute_id, attribute_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_USE}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.effects.{SPEED, effect_id}
@@ -50,10 +52,10 @@ import world.entity_facts.{entity_template as vanilla_entity_template}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec, counts_past_i32}
-import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, extra_state_flags}
+import worldgen.facts.{DOOR_IRON, DOOR_TRAPDOOR, DOOR_WOODEN, ExtraBlockFacts, ExtraStateFacts, Facts, IGNORE_ENTITY, IMMOVEABLE, LAVA_FLUID, NoFlow, OwnFluid, POPPED, PUSH_ONLY, PUSH_PULL, extra_state_flags}
 
 /// How many registries `calcite_v1`'s `Registry` enum has.
-pub const REGISTRY_COUNT: u32 = 25
+pub const REGISTRY_COUNT: u32 = 26
 
 // The most states one custom block can have, as vanilla's state IDs fit in a `VarInt` and its
 // palettes in 31 bits.
@@ -63,9 +65,36 @@ const MAX_BLOCK_STATES: u32 = 65536
 /// block whose behavior the world's code gives it; `hardness` and `resistance`; `sound`, a
 /// `minecraft:block_sound_set`; `light` and `opacity`, from 0 to 15; `collision` and `outline`,
 /// lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths; `weak` and `strong`, its redstone
-/// signal toward every side, or `conductor`; `replaceable`, `random_ticks`; `shown`, the vanilla
-/// state a vanilla client is sent in its place; `callbacks`, a list of `neighbor`, `tick`,
-/// `random_tick`, `use`, `break` and `place`; `block_entity`, its block entity type; `item`, its
+/// signal toward every side, or `conductor`; `replaceable`, `random_ticks`; `fluid`, the fluid in
+/// it, and `fluid_level`; `occludes`, `occlusion`, the faces its occlusion shape covers as bits in
+/// `Direction` order, and `shape_occludes`, which are how it hides light and its neighbours;
+/// `skylight`, whether the sky's light falls through it whole; `solid`, which also says whether it
+/// stops rain and counts in the heightmaps, else its collision does; `suffocates`, `burns`,
+/// whether lava sets it alight, `air` and `map_color`; `door`, whether it's a `wooden` door, an
+/// `iron` one or a `trapdoor` to mobs, wind charges and ladders, by its `open`, `half` and
+/// `powered`; `counts_as`, the key in its block entity's
+/// data of the block state it counts as, `Facts.counted_as`; `own_shape`, whether the plugin gives
+/// one boxes of its own where it is; `support`, boxes as `collision`'s, the shape
+/// what stands on it or hangs from it goes by, where it's not its collision's; `ignite` and `burn`,
+/// from 0 to 255, how likely fire beside it catches it and burns it away; `push`, what a piston does to it,
+/// `push_pull`, `push`, `popped`, `immoveable` or `ignore_entity`; `bounce`, how much of a fall it
+/// gives back; `analog`, whether a comparator reads it; `loot_table`, where it's not the one of its
+/// own ID or, where no pack has that, its template's; `tool`, whether it only drops for the right
+/// tool, which its own block tags then say, not its template's; `shown`, the vanilla
+/// state a vanilla client is sent in its place; `collision_for`, a compound of its collision for a
+/// `player`, an `item` and a `minecart` where it's another for them; `scaffold`, whether its
+/// collision is only for what's above it and isn't going down; `fall_damage`, the share of a fall onto it that's
+/// left to hurt, from 0 to 1; `landing_particles`, whether what lands on it throws up its dust;
+/// `friction`, how slippery it is; `passes_power`, whether it passes on the power around it where it
+/// conducts; `wire`, the sides redstone wire connects to it from, a bit for each way from the wire to
+/// it in `Direction` order and 64 for wire above or below it; `pathfindable`, whether mobs path
+/// through it; `picked`, the item it's picked as; `has_block_entity`, false for a state without the
+/// block's block entity; `weathers`, the block it weathers into at random as copper does, `age`, how
+/// weathered it is, from 0 to 3, which other copper near it counts, and `waxed`, the block a honeycomb
+/// makes of it; `turned`, `left_right` and `front_back`, a number for each of its states, which of
+/// them that one is after `Rotation.CLOCKWISE_90`, `Mirror.LEFT_RIGHT` and `Mirror.FRONT_BACK`;
+/// `callbacks`, a list of `BLOCK_CALLBACK_NAMES`; `block_entity`,
+/// its block entity type; `item`, its
 /// block item; and its states, `properties`, `default` and `states`, as `block_states_register`
 /// reads them.
 ///
@@ -79,9 +108,29 @@ pub struct BlockDef {
     pub resistance: f32? = none
     pub sound: String? = none
     pub base: StateSettings = StateSettings()
+    pub push: u32? = none
+    pub bounce: f32? = none
+    pub analog: bool? = none
+    pub loot_table: String? = none
+    pub tool: bool? = none
     pub callbacks: u32 = 0
     pub block_entity: String? = none
     pub item: String? = none
+    pub weathers: String? = none
+    pub age: i32? = none
+    pub waxed: String? = none
+    pub counts_as: String? = none
+    pub own_shape: bool = false
+    pub door: u8 = 0
+    pub ignite: i32? = none
+    pub burn: i32? = none
+    /// Whether it's a rail that does only what every rail does.
+    pub plain_rail: bool = false
+    /// Which of its states each one is after a quarter turn clockwise, and mirrored left to right
+    /// and front to back, or none where none changes.
+    pub turned: List<i32>? = none
+    pub left_right: List<i32>? = none
+    pub front_back: List<i32>? = none
     /// Its properties in name order, each with its values, its default state's offset, and its
     /// states' settings, one for each, with the overrides `states` gives applied.
     pub properties: List<(String, List<String>)> = List<(String, List<String>)>()
@@ -106,18 +155,74 @@ pub struct StateSettings {
     pub conductor: bool? = none
     pub replaceable: bool? = none
     pub random_ticks: bool? = none
+    /// Its fluid's ID and `level`, as `LiquidBlock` has it: 0 for a source, 1 to 7 for a flow
+    /// that much lower, 8 for a falling one.
+    pub fluid: String? = none
+    pub fluid_level: i32? = none
+    /// The faces its occlusion shape covers, a bit each in `Direction` order.
+    pub occlusion: i32? = none
+    pub occludes: bool? = none
+    pub shape_occludes: bool? = none
+    pub skylight: bool? = none
+    pub solid: bool? = none
+    pub suffocates: bool? = none
+    pub burns: bool? = none
+    pub air: bool? = none
+    /// What few blocks have, apart and shared by the states it's the same for, so a block of
+    /// thousands of states stays within the bytes a plugin may register.
+    pub rare: Shared<RareSettings>? = none
+}
+
+/// What few of the custom blocks' states have of their own.
+pub struct RareSettings {
+    pub support: List<List<f64>>? = none
+    pub for_player: List<List<f64>>? = none
+    pub for_item: List<List<f64>>? = none
+    pub for_minecart: List<List<f64>>? = none
+    /// The item it's picked as.
+    pub picked: String? = none
+    /// The thrown items that are gone as they hit it, by their entity types.
+    pub absorbs: List<String>? = none
+    /// The axis a fluid over it doesn't flow along, or where the block is whose axis it takes.
+    pub no_flow: NoFlow? = none
+    pub map_color: i32? = none
+    pub scaffold: bool? = none
+    /// The share of a fall onto it that's left to hurt, from 0 to 1.
+    pub fall_damage: f32? = none
+    /// Whether what lands on it throws up its dust.
+    pub landing_particles: bool? = none
+    pub friction: f32? = none
+    /// Its explosion resistance, where it's not its block's.
+    pub resistance: f32? = none
+    /// Whether it passes on the power around it where it conducts.
+    pub passes_power: bool? = none
+    /// The sides redstone wire connects to it from, a bit each and 64 for wire above or below it.
+    pub wire: i32? = none
+    pub pathfindable: bool? = none
+    /// Whether it has its block's block entity.
+    pub has_block_entity: bool? = none
 }
 
 /// A custom item: `max_stack`, from 1 to 99 (default 64), `components`, the components every
 /// stack of it has unless it says otherwise, `block`, the block it places, `base`, the vanilla
 /// item a vanilla client is shown in its place, and `creative`, whether a creative client's stack
 /// can make it (default true).
+/// `use_duration`, how many ticks a use of it lasts, its `getUseDuration`; `crafting_remainder`, the
+/// item one of it leaves as it's used up, its `getCraftingRemainder`; `swings`, false where the
+/// arm that holds it doesn't swing, and `breaks_blocks`, false where nothing breaks with it in the
+/// main hand, its `canDestroyBlock`; and `callbacks`, a list of
+/// `ITEM_CALLBACK_NAMES` (CAL-2676).
 pub struct ItemDef {
     pub max_stack: i32 = 64
     pub components: Tag? = none
     pub block: String? = none
     pub base: String? = none
     pub creative: bool = true
+    pub use_duration: i32? = none
+    pub crafting_remainder: String? = none
+    pub swings: bool = true
+    pub breaks_blocks: bool = true
+    pub callbacks: u32 = 0
 }
 
 /// A custom block entity type: `blocks`, the blocks it can be at; `ticks`, whether it ticks; and
@@ -131,7 +236,17 @@ pub struct BlockEntityDef {
 /// A custom entity type: `template`, the type vanilla clients see; `width`, `height` and
 /// `eye_height`; `category`, the mob category it
 /// spawns in (default `misc`); `tracking_range` in chunks and `update_interval` in ticks, as
-/// `EntityType.Builder` has them; `fire_immune`; `summonable`; its own synced data, `data`, a
+/// `EntityType.Builder` has them; `sync_velocity`, whether its motion is sent as it changes,
+/// `trackDeltas`; `no_gravity`
+/// and `no_physics`, whether it has them from the start, `no_physics` going through blocks as its
+/// plugin moves it; `held`, how far above its feet, `[x, y, z]`, what it rides holds it, its
+/// `getVehicleAttachmentPoint`; `saved`, whether it's saved with its chunk; `solo_rider`, whether one
+/// player alone on it takes it along as they leave; `attached`, whether it hangs on a block, as a
+/// `BlockAttachedEntity`; `pickable`, whether projectiles and spears hit it; `ignore_rider_moves`,
+/// whether what a rider's client says of where it is does nothing but keep them from idling;
+/// `fire_immune`;
+/// `summonable`; its own synced
+/// data, `data`, a
 /// list of `{name, index, serializer, codec, default}` after its base's; and `callbacks`, a list
 /// of `tick`, `physics`, `collide`, `interact` and `hurt`.
 pub struct EntityDef {
@@ -145,6 +260,17 @@ pub struct EntityDef {
     pub update_interval: i32 = 3
     pub fire_immune: bool = false
     pub summonable: bool = true
+    pub sync_velocity: bool = true
+    pub no_gravity: bool = false
+    pub no_physics: bool = false
+    pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    pub saved: bool = true
+    pub solo_rider: bool = true
+    pub attached: bool = false
+    pub pickable: bool = false
+    pub ignore_rider_moves: bool = false
+    /// The item one that's picked with the middle mouse button gives, `getPickResult`.
+    pub pick_item: String? = none
     pub data: List<DataSlot> = List<DataSlot>()
     pub callbacks: u32 = 0
 }
@@ -159,16 +285,27 @@ pub struct DataSlot {
     pub default: Tag
 }
 
-/// A custom fluid: `block`, its fluid block; `bucket`, its bucket item; `tick_rate`; `spread`,
-/// how far it flows on flat ground; `source_conversion`, whether two sources make a third; and
-/// `falling`, whether it has falling states.
+/// A custom fluid: `block`, its fluid block, whose `level` is how much of it there is, 0 for a
+/// source, 1 to 7 less and less and 8 for falling; `bucket`, its bucket item; `tick_rate`;
+/// `spread`, how far it flows on flat ground, and `slope_distance`, how far it looks for a way
+/// down; `source_conversion`, whether two sources make a third; `turns_lava`, the block states a
+/// source of lava and flowing lava beside it become; `physics`, `none` where what's in it moves as
+/// in air, else `water` or `lava`; and `fall_distance`, the share of a fall that's left after each
+/// move in it, 0 in one like water and a half in one like lava where it's not given.
 pub struct FluidDef {
     pub block: String? = none
     pub bucket: String? = none
     pub tick_rate: i32 = 5
     pub spread: i32 = 4
+    pub slope_distance: i32 = 4
     pub source_conversion: bool = true
+    pub turns_lava: List<String> = List<String>()
+    pub physics: String? = none
+    pub fall_distance: f32? = none
 }
+
+/// The most custom fluids there can be: a set of fluids is 32 bits, with vanilla's 3.
+pub const MAX_FLUIDS: usize = 29
 
 /// A custom menu type, which `open_screen` opens: `slots`, how many it has, and `screen`, the
 /// vanilla menu type a client without the mod is shown, if any.
@@ -192,6 +329,9 @@ pub struct SoundDef {
 /// A custom recipe serializer: `codec`, its recipes' shape on the wire and in data packs.
 pub struct SerializerDef {
     pub codec: Codec
+    /// Whether its recipes are crafting recipes, `CustomRecipe`, which the plugin's live instance
+    /// matches and makes, asked by the live call `craft`.
+    pub crafting: bool = false
 }
 
 /// A custom command argument type: `codec`, its properties' shape in `commands`, and
@@ -210,6 +350,15 @@ pub struct EffectDef {
     pub instant: bool = false
 }
 
+/// A custom map decoration type, `MapDecorationType`: `asset_id`, its sprite on the client, its
+/// own ID by default; `show_on_item_frame`, whether it's drawn on a map in a frame; and
+/// `track_count`, whether it counts toward a map's tracked limit.
+pub struct DecorationDef {
+    pub asset_id: String? = none
+    pub show_on_item_frame: bool = false
+    pub track_count: bool = false
+}
+
 /// What a custom entry is, as its registry reads its definition.
 pub enum Def {
     Block(BlockDef)
@@ -224,6 +373,7 @@ pub enum Def {
     Serializer(SerializerDef)
     Argument(ArgumentDef)
     Effect(EffectDef)
+    Decoration(DecorationDef)
     /// An entry Calcite keeps as its definition says, such as a recipe type, an enchantment with
     /// its effects, a biome or a damage type, whose data pack contents are its definition.
     Data
@@ -476,6 +626,26 @@ impl RemapTable {
         return id
     }
 
+    /// The registries with a map that `set_for_client` takes, each with its pairs as that takes
+    /// them, in order: what a hot restart hands over of a connection's (CAL-2676).
+    pub fn pairs(self) -> List<(u32, List<u8>)> {
+        var out = List<(u32, List<u8>)>()
+        for registry in 0..REGISTRY_COUNT {
+            if not self.has(registry) or self.is_fallback(registry) { continue }
+            let map = self.maps[usize(registry)] else continue
+            var from = List<u32>()
+            for (id, _) in map { from.push(id) }
+            from.sort()
+            var pairs = List<u8>()
+            for id in from {
+                put_u32_le(mut pairs, id)
+                put_u32_le(mut pairs, map[id])
+            }
+            out.push((registry, pairs))
+        }
+        return out
+    }
+
     /// Whether the registry has a bijective/registry-wide map in `maps`.
     pub fn has(self, registry: u32) -> bool {
         return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
@@ -597,6 +767,8 @@ pub struct PluginRegistries {
     // Whether a custom item's defaults may widen a mob's reach mid-tick, `far_defaults`, set as
     // it's added, as no entry is changed or taken out but by a restart (CAL-2588).
     far_items: bool = false
+    // The callbacks any custom item has, a bit each, so nothing's looked up where none has one.
+    item_callbacks: u32 = 0
 }
 
 impl PluginRegistries {
@@ -612,8 +784,16 @@ impl PluginRegistries {
         reader.next_item = self.entries[kind].len()
     }
 
+    /// Whether what reads and writes stacks has to know the plugins' entries: their items and
+    /// components, and the blocks whose states a component or a file may name.
     pub fn has_items(self) -> bool {
-        return self.custom_count(REGISTRY_ITEM) != 0 or self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) != 0
+        if self.custom_count(REGISTRY_ITEM) != 0 or self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) != 0 or self.custom_count(REGISTRY_BLOCK) != 0 { return true }
+        for e in self.entries[usize(REGISTRY_RECIPE_SERIALIZER)] {
+            if let Def.Serializer(s) = e.def {
+                if s.crafting { return true }
+            }
+        }
+        return false
     }
 
     pub fn with_items(self, vanilla: Shared<Registries>) -> Shared<Registries> ! String {
@@ -622,6 +802,7 @@ impl PluginRegistries {
         }
         var r = vanilla.value.copy()
         try self.install_items(mut r)
+        self.bind_tags(mut r)
         if self.has_synced() {
             try self.install_synced(mut r)
         }
@@ -635,14 +816,26 @@ impl PluginRegistries {
         let synced = try self.append_synced(installed)
         let items = previous.custom_count(REGISTRY_ITEM)
         let components = previous.custom_count(REGISTRY_DATA_COMPONENT_TYPE)
-        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) {
-            return synced
-        }
         var r = synced.value.copy()
+        self.bind_tags(mut r)
+        if items == self.custom_count(REGISTRY_ITEM) and components == self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) and previous.custom_count(REGISTRY_BLOCK) == self.custom_count(REGISTRY_BLOCK) and previous.custom_count(REGISTRY_RECIPE_SERIALIZER) == self.custom_count(REGISTRY_RECIPE_SERIALIZER) {
+            return Shared(r)
+        }
         let extensions = if let previous_extensions = r.item_extensions { previous_extensions.value.copy() } else { ItemExtensions() }
         try self.extend_items(mut r, extensions, items, components)
         let bound = try bind_item_views(r)
         return Shared(bound)
+    }
+
+    /// Lets the tags of the built-in registries name the plugins' entries that aren't kept in
+    /// them, such as blocks and entity types, by their runtime IDs (CAL-2676).
+    pub fn bind_tags(self, r: mut Registries) {
+        for key in 0..REGISTRY_COUNT {
+            let (name, group) = registry_name(key)
+            if group != 0 or key == REGISTRY_ITEM or key == REGISTRY_DATA_COMPONENT_TYPE or self.custom_count(key) == 0 { continue }
+            let at = r.find_builtin(name) else continue
+            r.builtin[at].bind_plugin_entries(self.entries[usize(key)].map(|e| e.name.copy()))
+        }
     }
 
     pub fn has_synced(self) -> bool {
@@ -769,14 +962,45 @@ impl PluginRegistries {
                             if not item.creative {
                                 ext.uncreative.push(e.name.copy())
                             }
+                        } else {
+                            ext.bare = true
+                        }
+                        if let left = item.crafting_remainder {
+                            ext.remainders.insert(e.name.copy(), left.copy())
+                        }
+                        if item.callbacks & ITEM_DISPENSE != 0 { ext.dispensed.push(e.name.copy()) }
+                        if let block = item.block {
+                            ext.placed.insert(e.name.copy(), block.copy())
+                            if not ext.block_items.contains(block) { ext.block_items.insert(block.copy(), e.name.copy()) }
                         }
                     },
                     Def.Component(part) => {
+                        if let p = part.predicate {
+                            let tests = r.find_builtin(String("data_component_predicate_type")) else fail "no data_component_predicate_type registry"
+                            if r.builtin[tests].id_named(p.id) != none {
+                                fail "duplicate data_component_predicate_type entry {p.id}"
+                            }
+                            r.builtin[tests].add(Identifier.parse(p.id.copy())!, none)
+                        }
                         ext.components.insert(e.name.copy(), part.copy())
                     },
                     _ => {},
                 }
             }
+        }
+        for e in self.entries[usize(REGISTRY_RECIPE_SERIALIZER)] {
+            if let Def.Serializer(s) = e.def {
+                if s.crafting and not ext.crafting_types.contains(e.name) { ext.crafting_types.push(e.name.copy()) }
+            }
+        }
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            if let Def.Block(b) = e.def {
+                if let item = b.item { ext.block_items.insert(e.name.copy(), item.copy()) }
+            }
+        }
+        // What names a block state in a component or a file finds the plugins' too.
+        if let b = r.find_builtin(String("block")) {
+            ext.states = some(Shared(self.states_codec(StateCodec.new(r.builtin[b]))))
         }
         r.item_extensions = some(Shared(ext))
     }
@@ -830,6 +1054,37 @@ impl PluginRegistries {
             }
         }
         return true
+    }
+
+    /// What clients go by of the custom entries, for a hot restart's contract (CAL-2676): each
+    /// one's registry, ID, name and definition, which says what a client without the mod is shown
+    /// in its place; each block's states, and what such a client is shown for each; and the IDs
+    /// every client is sent. Nothing where there are no entries.
+    pub fn contract_facts(self) -> List<u8> {
+        var out = List<u8>()
+        for (registry, pairs) in self.server_remap.pairs() {
+            put_u32_le(mut out, registry)
+            put_u32_le(mut out, u32.wrap(pairs.len()))
+            out.extend(pairs)
+        }
+        for list in self.entries {
+            for i in 0..list.len() {
+                let e = list[i].copy()
+                put_u32_le(mut out, e.registry)
+                put_u32_le(mut out, e.id)
+                put_u32_le(mut out, u32.wrap(e.name.len()))
+                out.extend(e.name.to_bytes())
+                if let err(_) = e.definition.write_any(mut out) { out.push(0) }
+                let Def.Block(b) = e.def else continue
+                put_u32_le(mut out, b.first_state)
+                put_u32_le(mut out, u32.wrap(b.states.len()))
+                if let states = self.state_definitions.find(u32.wrap(i)) {
+                    if let err(_) = states.write_any(mut out) { out.push(0) }
+                }
+                for s in 0..b.states.len() { put_u32_le(mut out, self.block_view.state(b.first_state + u32.wrap(s))) }
+            }
+        }
+        return out
     }
 
     /// Whether loading is over, so nothing more can be added.
@@ -1121,6 +1376,9 @@ impl PluginRegistries {
                 return self.failed(STATUS_BAD_ARGUMENT, "{key} has no base, the vanilla item a vanilla client is shown in its place, which only a plugin with modded_clients can leave out")
             }
         }
+        if registry == REGISTRY_FLUID and self.entries[usize(registry)].len() >= MAX_FLUIDS {
+            return self.failed(STATUS_BAD_ARGUMENT, "there's room for {MAX_FLUIDS} custom fluids, all plugins' together, and {key} is one more")
+        }
         // Entry is 472 bytes on 64-bit Calx. Allow four slots (initial capacity,
         // then doubling), the name index and both copies of the qualified key.
         let retained = 2560 + 2 * text_bytes(key) + tag_bytes(tag) + typed_bytes(def)
@@ -1128,7 +1386,8 @@ impl PluginRegistries {
         var remaining = left - retained
         if let Def.Block(b) = mut def {
             // Validate and pay for the default state now, even if numbered later.
-            match read_states(mut b, tag, mut remaining) {
+            let known = if let Tag.Compound(m) = tag { m.contains("properties") } else { false }
+            match read_states(mut b, tag, mut remaining, known) {
                 ok(false) => return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }),
                 ok(true) => {},
                 err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s states: {e}"),
@@ -1137,12 +1396,10 @@ impl PluginRegistries {
                 return self.failed(STATUS_BAD_ARGUMENT, message)
             }
             self.number_last_block()
-            if let Tag.Compound(m) = tag {
-                if m.contains("properties") {
-                    b.first_state = self.states
-                    b.numbered = true
-                    self.states += u32.wrap(b.states.len())
-                }
+            if known {
+                b.first_state = self.states
+                b.numbered = true
+                self.states += u32.wrap(b.states.len())
             }
         }
         left = remaining
@@ -1150,6 +1407,7 @@ impl PluginRegistries {
             if far_defaults(i) {
                 self.far_items = true
             }
+            self.item_callbacks |= i.callbacks
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
@@ -1238,19 +1496,32 @@ impl PluginRegistries {
         return self.resolve(registry, name) != none
     }
 
-    /// The custom block whose state `state` is, with the state's settings, or none for a
-    /// vanilla state.
-    pub fn block_state(self, state: u32) -> (Entry, StateSettings)? {
-        if state < self.vanilla_states {
-            return none
-        }
-        for e in self.entries[usize(REGISTRY_BLOCK)] {
-            let Def.Block(b) = e.def else continue
-            if b.numbered and state >= b.first_state and state < b.first_state + u32.wrap(b.states.len()) {
-                return some((e.copy(), b.states[usize(state - b.first_state)].copy()))
+    // Where among the custom blocks the one of the state `state` is, or none: they're numbered in
+    // the order they were registered, those not numbered yet last.
+    fn block_of_state(self, state: u32) -> usize? {
+        if state < self.vanilla_states { return none }
+        var lo = 0usize
+        var hi = self.entries[usize(REGISTRY_BLOCK)].len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let Def.Block(b) = self.entries[usize(REGISTRY_BLOCK)][mid].def else return none
+            if not b.numbered or state < b.first_state {
+                hi = mid
+            } else if state >= b.first_state + u32.wrap(b.states.len()) {
+                lo = mid + 1
+            } else {
+                return some(mid)
             }
         }
         return none
+    }
+
+    /// The custom block whose state `state` is, with the state's settings, or none for a
+    /// vanilla state.
+    pub fn block_state(self, state: u32) -> (Entry, StateSettings)? {
+        let at = self.block_of_state(state) else return none
+        let Def.Block(b) = self.entries[usize(REGISTRY_BLOCK)][at].def else return none
+        return some((self.entries[usize(REGISTRY_BLOCK)][at].copy(), b.states[usize(state - b.first_state)].copy()))
     }
 
     /// Whom a custom block's or entity type's callbacks call (CAL-2160): the plugin that
@@ -1259,19 +1530,20 @@ impl PluginRegistries {
     /// the callbacks it handles; none for a vanilla one, or one that handles none.
     pub fn caller(self, registry: u32, id: u32) -> (u32, u64, u32)? {
         if registry == REGISTRY_BLOCK {
-            if id < self.vanilla_states { return none }
-            for e in self.entries[usize(REGISTRY_BLOCK)] {
-                let Def.Block(b) = e.def else continue
-                if b.numbered and id >= b.first_state and id < b.first_state + u32.wrap(b.states.len()) {
-                    return if b.callbacks == 0 { none } else { some((e.plugin, entry_handle(REGISTRY_BLOCK, e.id).raw, b.callbacks)) }
-                }
-            }
-            return none
+            let at = self.block_of_state(id) else return none
+            let (plugin, entry) = (self.entries[usize(REGISTRY_BLOCK)][at].plugin, self.entries[usize(REGISTRY_BLOCK)][at].id)
+            let Def.Block(b) = self.entries[usize(REGISTRY_BLOCK)][at].def else return none
+            return if b.callbacks == 0 { none } else { some((plugin, entry_handle(REGISTRY_BLOCK, entry).raw, b.callbacks)) }
         }
         if registry == REGISTRY_BLOCK_ENTITY_TYPE {
             let e = self.entry(registry, id) else return none
             let Def.BlockEntity(be) = e.def else return none
             return if be.ticks { some((e.plugin, entry_handle(registry, id).raw, BLOCK_CALLBACK_TICK)) } else { none }
+        }
+        if registry == REGISTRY_ITEM {
+            let e = self.entry(registry, id) else return none
+            let Def.Item(i) = e.def else return none
+            return if i.callbacks == 0 { none } else { some((e.plugin, entry_handle(registry, id).raw, i.callbacks)) }
         }
         if registry != REGISTRY_ENTITY_TYPE { return none }
         let base = self.bases[usize(registry)]
@@ -1283,10 +1555,34 @@ impl PluginRegistries {
         return if en.callbacks == 0 { none } else { some((plugin, entry_handle(REGISTRY_ENTITY_TYPE, entry).raw, en.callbacks)) }
     }
 
-    /// Whether a custom block or entity type has callbacks or a custom block entity type ticks,
-    /// which the server may call in an entity's or a player's turn, its plugin enabled or not
-    /// (CAL-2549).
+    /// The plugin that registered the custom block whose state `state` is, by the host's number for
+    /// it, or none for a vanilla state.
+    pub fn plugin_of_block(self, state: u32) -> u32? {
+        let at = self.block_of_state(state) else return none
+        return some(self.entries[usize(REGISTRY_BLOCK)][at].plugin)
+    }
+
+    /// Whether plugin `plugin` handles the callback `bit` for any of its blocks.
+    pub fn plugin_handles(self, plugin: u32, bit: u32) -> bool {
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            if e.plugin != plugin { continue }
+            if let Def.Block(b) = e.def {
+                if b.callbacks & bit != 0 { return true }
+            }
+        }
+        return false
+    }
+
+    /// The callbacks any custom item has, a bit each.
+    pub fn items_call_back(self) -> u32 {
+        return self.item_callbacks
+    }
+
+    /// Whether a custom block, item or entity type has callbacks or a custom block entity type
+    /// ticks, which the server may call in an entity's or a player's turn, its plugin enabled or
+    /// not (CAL-2549).
     pub fn calls_back(self) -> bool {
+        if self.item_callbacks != 0 { return true }
         for registry in [REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE] {
             for e in self.entries[usize(registry)] {
                 let calls = match e.def {
@@ -1301,12 +1597,13 @@ impl PluginRegistries {
         return false
     }
 
-    /// Whether any custom block handles neighbor, random tick, or place callbacks, which regional
-    /// weather ticks may trigger.
+    /// Whether any custom block handles callbacks of block changes and random ticks, which regional
+    /// weather ticks may trigger, or a custom item one a dispenser's tick does.
     pub fn has_weather_block_callbacks(self) -> bool {
+        if self.item_callbacks & ITEM_DISPENSE != 0 { return true }
         for e in self.entries[usize(REGISTRY_BLOCK)] {
             let Def.Block(b) = e.def else continue
-            if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE)) != 0 { return true }
+            if (b.callbacks & (BLOCK_NEIGHBOR | BLOCK_RANDOM_TICK | BLOCK_PLACE | BLOCK_REMOVE | BLOCK_SHAPE | BLOCK_CONTAINER | BLOCK_DROPS)) != 0 { return true }
         }
         return false
     }
@@ -1358,6 +1655,13 @@ impl PluginRegistries {
         return codec.with_blocks(self.extra_blocks())
     }
 
+    /// `names`, the fluids', with the custom ones after vanilla's, which every saved fluid tick is
+    /// read and written with.
+    pub fn fluid_names(self, names: Names) -> Names {
+        if self.custom_count(REGISTRY_FLUID) == 0 { return names.copy() }
+        return names.with_more(self.entries[usize(REGISTRY_FLUID)].map(|e| e.name.copy()))
+    }
+
     /// Vanilla rows for the natural spawning tables, in custom state order.
     pub fn spawn_templates(self, codec: StateCodec) -> List<u32> {
         var templates = List<u32>()
@@ -1384,11 +1688,16 @@ impl PluginRegistries {
             for i in 0..b.states.len() {
                 let s = b.states[i].copy()
                 let template = templates[i]
-                rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy() })
-                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none, b.callbacks)))
-                let blocks = match s.collision {
-                    some(boxes) => not boxes.is_empty() and not (s.replaceable ?? false),
-                    none => if s.replaceable ?? false { false } else { table.counts_in(OCEAN_FLOOR, template) },
+                rows.push(StateRow { template: template, collision: s.collision.copy(), outline: s.outline.copy(), map_color: if let c = rare_of(s).map_color { some(u32.wrap(c)) } else { none } })
+                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b, self.fluid_bits(s))))
+                // Vanilla's `blocks_motion` has the blocks that are solid, a few without a collision too.
+                let blocks = if let solid = s.solid {
+                    solid
+                } else {
+                    match s.collision {
+                        some(boxes) => not boxes.is_empty() and not (s.replaceable ?? false),
+                        none => if s.replaceable ?? false { false } else { table.counts_in(OCEAN_FLOOR, template) },
+                    }
                 }
                 motion.push(blocks)
             }
@@ -1405,12 +1714,64 @@ impl PluginRegistries {
             let templates = self.state_templates(codec, b)
             var states = List<ExtraStateFacts>()
             for i in 0..b.states.len() {
-                states.push(state_facts(templates[i], b.states[i], b.block_entity != none, b.callbacks))
+                states.push(state_facts(templates[i], b.states[i], b, self.fluid_bits(b.states[i])))
             }
             let block = codec.block_of(template_state(codec, b.template, self.vanilla_states))
-            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks })
+            var waterlogged = false
+            for (name, _) in b.properties {
+                if name == "waterlogged" { waterlogged = true }
+            }
+            extra.push(ExtraBlockFacts { template: block, block_entity: b.block_entity.copy(), states: states, hardness: b.hardness, resistance: b.resistance, sound: b.sound.copy(), callbacks: b.callbacks, push: b.push, analog: b.analog, loot_table: b.loot_table.copy(), waterlogged: waterlogged, bounce: b.bounce, tool: b.tool, weathers: b.weathers.copy(), age: b.age, waxed: b.waxed.copy(), plain_rail: b.plain_rail, counts_as: b.counts_as.copy(), own_shape: b.own_shape, door: b.door, ignite: b.ignite, burn: b.burn, turned: b.turned.copy(), left_right: b.left_right.copy(), front_back: b.front_back.copy() })
         }
-        return facts.with_blocks(codec.copy(), table.copy(), extra)
+        let all = facts.with_blocks(codec.copy(), table.copy(), extra)
+        return all.with_fluids(self.own_fluids(all))
+    }
+
+    // The custom fluids as `facts`, with the custom blocks, have them, in the order of their IDs.
+    fn own_fluids(self, facts: Facts) -> List<OwnFluid> {
+        var out = List<OwnFluid>()
+        for e in self.entries[usize(REGISTRY_FLUID)] {
+            let Def.Fluid(fl) = e.def else continue
+            // `getDropOff` 1 is 7 blocks on flat ground, 2 is 3, 3 is 2, and 4 or more 1.
+            var fluid = OwnFluid { drop_off: (8 + fl.spread) / (fl.spread + 1), slope: fl.slope_distance, delay: fl.tick_rate, converts: fl.source_conversion, bucket: fl.bucket.copy() }
+            if let name = fl.block {
+                if let state = named_state(facts, name) {
+                    for level in 0..=8 {
+                        let ok(at) = facts.with_int(state, String("level"), level) else break
+                        fluid.states.push(at)
+                    }
+                    if fluid.states.len() != 9 { fluid.states.clear() }
+                }
+            }
+            if fl.turns_lava.len() == 2 {
+                if let source = named_state(facts, fl.turns_lava[0]) {
+                    if let flowing = named_state(facts, fl.turns_lava[1]) { fluid.turns_lava = some((source, flowing)) }
+                }
+            }
+            if let physics = fl.physics {
+                fluid.liquid = physics != "none"
+                fluid.like_water = physics == "water"
+            }
+            fluid.fall_left = f64(fl.fall_distance ?? if fluid.like_water { 0.0f32 } else if fluid.liquid { 0.5f32 } else { 1.0f32 })
+            out.push(fluid)
+        }
+        return out
+    }
+
+    // A state's own fluid as `Facts` packs one, `state_fluids`' bits, or none for its template's.
+    // A fluid that isn't vanilla's or registered is empty.
+    fn fluid_bits(self, s: StateSettings) -> u32? {
+        let name = s.fluid else return none
+        let id = match name {
+            "minecraft:empty" => 0u32,
+            "minecraft:water" => 1,
+            "minecraft:lava" => 2,
+            _ => if let mine = self.by_name[usize(REGISTRY_FLUID)].get(name) { LAVA_FLUID + 1 + mine } else { 0 },
+        }
+        if id == 0 { return some(0) }
+        let level = s.fluid_level ?? 0
+        let (amount, source) = if level == 0 { (8, 128u32) } else if level < 8 { (8 - level, 0u32) } else { (8, 0u32) }
+        return some(source | (id << 8) | u32.wrap(amount))
     }
 
     /// What the custom states whose numbers `codec` has are like, in order, as `block_facts` gives them.
@@ -1465,6 +1826,11 @@ impl PluginRegistries {
     /// The vanilla view sends only slots in the template's layout, in index order. Or why
     /// not: the type isn't custom, or a value isn't its slot's shape.
     pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool = false) -> List<u8> ! String {
+        return try self.entity_data_with(kind, values, all, vanilla_view, NoServer(), NoServer())
+    }
+
+    /// `entity_data`, with `server` for the slots that need its registries, `regs`.
+    pub fn entity_data_with<R, S: HeldWriter<R>>(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool, vanilla_view: bool, server: S, regs: R) -> List<u8> ! String {
         let e = self.entry(REGISTRY_ENTITY_TYPE, kind) else fail "{kind} isn't a custom entity type"
         let Def.Entity(en) = e.def else fail "{e.name} isn't an entity type"
         for (key, _) in values {
@@ -1497,12 +1863,15 @@ impl PluginRegistries {
             w.u8(s.index)
             w.varint(s.serializer)
             if values.contains(s.name) {
-                try s.codec.write(values[s.name], mut w)
+                try s.codec.write_with(values[s.name], server, regs, mut w)
             } else {
-                try s.codec.write(s.default, mut w)
+                try s.codec.write_with(s.default, server, regs, mut w)
             }
         }
         w.u8(0xFF)
+        if let problem = w.problem() {
+            fail problem
+        }
         return w.into_bytes()
     }
 
@@ -1522,7 +1891,7 @@ impl PluginRegistries {
         let retained = tag_bytes(tag)
         if retained > left { return (STATUS_BUDGET_EXCEEDED, 0) }
         var remaining = left - retained
-        match read_states(mut def, tag, mut remaining) {
+        match read_states(mut def, tag, mut remaining, true) {
             ok(false) => return (STATUS_BUDGET_EXCEEDED, 0),
             ok(true) => {},
             err(message) => {
@@ -1554,6 +1923,10 @@ impl PluginRegistries {
         }
         if let Def.Block(b) = mut self.entries[usize(REGISTRY_BLOCK)][n - 1].def {
             if not b.numbered {
+                // Given for states it never got.
+                if b.turned != none and b.turned!.len() != b.states.len() { b.turned = none }
+                if b.left_right != none and b.left_right!.len() != b.states.len() { b.left_right = none }
+                if b.front_back != none and b.front_back!.len() != b.states.len() { b.front_back = none }
                 b.first_state = self.states
                 b.numbered = true
                 self.states += u32.wrap(b.states.len())
@@ -1668,6 +2041,8 @@ pub fn registry_name(r: u32) -> (String, i32) {
         return (String("worldgen/structure"), 2)
     } else if r == REGISTRY_VILLAGER_PROFESSION {
         return (String("villager_profession"), 0)
+    } else if r == REGISTRY_MAP_DECORATION_TYPE {
+        return (String("map_decoration_type"), 0)
     }
     // Loot tables and dimensions are loaded with the world, not numbered.
     return (String(), 3)
@@ -1746,10 +2121,22 @@ fn codec_bytes(codec: Codec) -> usize {
     match codec {
         Codec.List(of) => return 64 + codec_bytes(of.value),
         Codec.Optional(of) => return 64 + codec_bytes(of.value),
-        Codec.Record(fields) => {
-            var bytes = 56 * fields.capacity()
-            for (name, field) in fields {
-                bytes += text_bytes(name) + codec_bytes(field)
+        Codec.IntMap(of) => return 64 + codec_bytes(of.value),
+        Codec.Default(of, value) => return 128 + codec_bytes(of.value) + tag_bytes(value),
+        Codec.Record(fields) => return field_bytes(fields),
+        Codec.Names(values) => {
+            var bytes = 24 * values.capacity()
+            for value in values {
+                bytes += text_bytes(value)
+            }
+            return bytes
+        },
+        Codec.Entry(of) => return text_bytes(of),
+        Codec.TagOf(of) => return text_bytes(of),
+        Codec.Dispatch(key, kinds) => {
+            var bytes = text_bytes(key) + 48 * kinds.capacity()
+            for (name, fields) in kinds {
+                bytes += text_bytes(name) + field_bytes(fields)
             }
             return bytes
         },
@@ -1757,13 +2144,60 @@ fn codec_bytes(codec: Codec) -> usize {
     }
 }
 
+fn field_bytes(fields: List<(String, Codec)>) -> usize {
+    var bytes = 88 * fields.capacity()
+    for (name, field) in fields {
+        bytes += text_bytes(name) + codec_bytes(field)
+    }
+    return bytes
+}
+
+// How likely fire does something to a block, `FireBlock.setFlammable`'s number, or none.
+fn odds_of(m: JavaHashMap<String, Tag>, key: str) -> i32? ! String {
+    if not m.contains(key) { return none }
+    let odds = try int_or(m, key, 0)
+    if odds < 0 or odds > 255 { fail "{key} {odds} isn't from 0 to 255" }
+    return some(odds)
+}
+
+// The list of whole numbers under `key`, or none.
+fn numbers_of(m: JavaHashMap<String, Tag>, key: str) -> List<i32>? ! String {
+    if not m.contains(key) { return none }
+    let items = match m[key] {
+        Tag.IntArray(v) => return some(v.copy()),
+        Tag.List(items) => items.copy(),
+        _ => fail "{key} isn't a list of numbers",
+    }
+    var out = List<i32>()
+    for x in items {
+        let v = x.number_int() else fail "one of {key} isn't a number"
+        out.push(v)
+    }
+    return some(out)
+}
+
+// Refuses a list `key` that hasn't one of the block's `count` states for each of them.
+fn each_state(list: List<i32>?, key: str, count: u32) ! String {
+    let states = list else return
+    if states.len() != usize(count) {
+        fail "{key} has {states.len()} numbers, not one for each of the {count} states"
+    }
+    for s in states {
+        if s < 0 or i64(s) >= i64(count) { fail "{key} has {s}, which isn't from 0 to {count - 1}" }
+    }
+}
+
+fn list_bytes(list: List<i32>?) -> usize {
+    return if let l = list { 4 * l.capacity() } else { 0 }
+}
+
 // Entry keeps the entire compound, including ignored fields, alongside Def.
 // Count the actual typed copies, including any nested NBT they own.
 fn typed_bytes(def: Def) -> usize {
     match def {
-        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
+        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.display) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + optional_bytes(b.counts_as) + list_bytes(b.turned) + list_bytes(b.left_right) + list_bytes(b.front_back) + nested_bytes(b.base) + rare_bytes(b.base),
         Def.Item(i) => {
-            var bytes = optional_bytes(i.block) + optional_bytes(i.base)
+            var bytes = optional_bytes(i.block) + optional_bytes(i.base) + optional_bytes(i.crafting_remainder)
             if let components = i.components { bytes += tag_bytes(components) }
             return bytes
         },
@@ -1780,13 +2214,18 @@ fn typed_bytes(def: Def) -> usize {
             }
             return bytes
         },
-        Def.Fluid(f) => return optional_bytes(f.block) + optional_bytes(f.bucket),
+        Def.Fluid(f) => {
+            var bytes = optional_bytes(f.block) + optional_bytes(f.bucket) + optional_bytes(f.physics)
+            for state in f.turns_lava { bytes += 24 + text_bytes(state) }
+            return bytes
+        },
         Def.Menu(m) => return optional_bytes(m.screen),
         Def.Particle(p) => return codec_bytes(p.codec),
         Def.Sound(_) => return 0,
         Def.Serializer(s) => return codec_bytes(s.codec),
         Def.Argument(a) => return text_bytes(a.fallback) + codec_bytes(a.codec),
         Def.Effect(e) => return text_bytes(e.category),
+        Def.Decoration(d) => return optional_bytes(d.asset_id),
         Def.Data => return 0,
     }
 }
@@ -1794,11 +2233,11 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 5] = ["max_stack", "components", "block", "base", "creative"]
+pub const ITEM_KEYS: [str; 10] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "swings", "breaks_blocks", "callbacks"]
 
 /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
 /// fields, checked against both as `ITEM_KEYS` is.
-pub const ENTITY_KEYS: [str; 12] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "data", "callbacks", "display"]
+pub const ENTITY_KEYS: [str; 22] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
 
 /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
 /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
@@ -1820,9 +2259,59 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         b.sound = try opt_id(m, "sound")
         b.base = try read_settings(m)
-        b.callbacks = try flags_of(m, "callbacks", ["neighbor", "tick", "random_tick", "use", "break", "place"])
+        if m.contains("push") {
+            let name = try str_key(m, "push")
+            b.push = some(match name {
+                "push_pull" => PUSH_PULL,
+                "push" => PUSH_ONLY,
+                "popped" => POPPED,
+                "immoveable" => IMMOVEABLE,
+                "ignore_entity" => IGNORE_ENTITY,
+                _ => fail "push {name} isn't push_pull, push, popped, immoveable or ignore_entity",
+            })
+        }
+        if m.contains("bounce") {
+            let bounce = try float_or(m, "bounce", 0.0f32)
+            if not (bounce >= 0.0f32 and bounce <= 1.0f32) {
+                fail "bounce {bounce} isn't from 0 to 1"
+            }
+            b.bounce = some(bounce)
+        }
+        if m.contains("analog") {
+            b.analog = some(try bool_or(m, "analog", false))
+        }
+        b.loot_table = try opt_id(m, "loot_table")
+        b.tool = try opt_bool(m, "tool")
+        b.callbacks = try flags_of(m, "callbacks", BLOCK_CALLBACK_NAMES[..])
+        if try bool_or(m, "container", false) { b.callbacks |= BLOCK_HOLDS }
         b.block_entity = try opt_id(m, "block_entity")
         b.item = try opt_id(m, "item")
+        b.weathers = try opt_id(m, "weathers")
+        b.waxed = try opt_id(m, "waxed")
+        b.plain_rail = try bool_or(m, "plain_rail", false)
+        b.turned = try numbers_of(m, "turned")
+        b.left_right = try numbers_of(m, "left_right")
+        b.front_back = try numbers_of(m, "front_back")
+        if m.contains("door") {
+            b.door = match try str_key(m, "door") {
+                "wooden" => DOOR_WOODEN,
+                "iron" => DOOR_IRON,
+                "trapdoor" => DOOR_TRAPDOOR,
+                _ => fail "door isn't wooden, iron or trapdoor",
+            }
+        }
+        if m.contains("counts_as") {
+            let Tag.Str(key) = m["counts_as"] else fail "counts_as isn't a string"
+            b.counts_as = some(key.copy())
+        }
+        b.own_shape = try bool_or(m, "own_shape", false)
+        b.ignite = try odds_of(m, "ignite")
+        b.burn = try odds_of(m, "burn")
+        if m.contains("age") {
+            let age = try int_or(m, "age", 0)
+            if age < 0 or age > 3 { fail "age {age} isn't from 0 to 3" }
+            b.age = some(age)
+        }
         return Def.Block(b)
     } else if registry == REGISTRY_ITEM {
         var i = ItemDef()
@@ -1867,6 +2356,15 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
             }
         }
         i.creative = try bool_or(m, "creative", i.creative)
+        if m.contains("use_duration") {
+            let ticks = try int_or(m, "use_duration", 1)
+            if ticks < 1 { fail "use_duration {ticks} isn't at least 1" }
+            i.use_duration = some(ticks)
+        }
+        i.crafting_remainder = try opt_id(m, "crafting_remainder")
+        i.swings = try bool_or(m, "swings", true)
+        i.breaks_blocks = try bool_or(m, "breaks_blocks", true)
+        i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])
         if let Tag.Compound(components) = i.components {
             if let data = components.find(CUSTOM_DATA) {
                 if has_marker(data) {
@@ -1882,6 +2380,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         c.persistent = try bool_or(m, "persistent", c.persistent)
         c.synced = try bool_or(m, "synced", c.synced)
+        if m.contains("predicate") { try c.read_predicate(m) }
         return Def.Component(c)
     } else if registry == REGISTRY_BLOCK_ENTITY_TYPE {
         var be = BlockEntityDef()
@@ -1908,6 +2407,16 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         }
         en.fire_immune = try bool_or(m, "fire_immune", en.fire_immune)
         en.summonable = try bool_or(m, "summonable", en.summonable)
+        en.sync_velocity = try bool_or(m, "sync_velocity", en.sync_velocity)
+        en.no_gravity = try bool_or(m, "no_gravity", en.no_gravity)
+        en.no_physics = try bool_or(m, "no_physics", en.no_physics)
+        en.held = try read_held(m)
+        en.saved = try bool_or(m, "saved", en.saved)
+        en.solo_rider = try bool_or(m, "solo_rider", en.solo_rider)
+        en.attached = try bool_or(m, "attached", en.attached)
+        en.pickable = try bool_or(m, "pickable", en.pickable)
+        en.ignore_rider_moves = try bool_or(m, "ignore_rider_moves", en.ignore_rider_moves)
+        en.pick_item = try opt_id(m, "pick_item")
         en.data = try read_slots(m)
         if let template = (try opt_id(m, "template")) {
             en.template = some(try entity_template(en, template, modded))
@@ -1931,6 +2440,32 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         f.source_conversion = try bool_or(m, "source_conversion", f.source_conversion)
         if f.tick_rate < 1 or f.spread < 1 or f.spread > 8 {
             fail "tick_rate is at least 1 and spread from 1 to 8"
+        }
+        f.slope_distance = try int_or(m, "slope_distance", f.slope_distance)
+        if f.slope_distance < 1 or f.slope_distance > 8 {
+            fail "slope_distance is from 1 to 8"
+        }
+        if m.contains("turns_lava") {
+            let Tag.List(states) = m["turns_lava"] else fail "turns_lava isn't a list"
+            for state in states {
+                let Tag.Str(text) = state else fail "turns_lava lists something that isn't a block state"
+                f.turns_lava.push(text.copy())
+            }
+            if f.turns_lava.len() != 2 {
+                fail "turns_lava is two block states, what a source of lava becomes and what flowing lava does"
+            }
+        }
+        let physics = try str_or(m, "physics", String("none"))
+        if physics != "none" and physics != "water" and physics != "lava" {
+            fail "physics is `none`, `water` or `lava`"
+        }
+        f.physics = some(physics)
+        if m.contains("fall_distance") {
+            let left = try float_or(m, "fall_distance", 1.0f32)
+            if not (left >= 0.0f32 and left <= 1.0f32) {
+                fail "fall_distance is from 0 to 1"
+            }
+            f.fall_distance = some(left)
         }
         return Def.Fluid(f)
     } else if registry == REGISTRY_MENU {
@@ -1959,6 +2494,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         if m.contains("codec") {
             s.codec = try Codec.parse(m["codec"])
         }
+        s.crafting = try bool_or(m, "crafting", s.crafting)
         return Def.Serializer(s)
     } else if registry == REGISTRY_COMMAND_ARGUMENT_TYPE {
         var a = ArgumentDef { codec: Codec.Unit }
@@ -1976,6 +2512,12 @@ fn read_def(registry: u32, tag: Tag, modded: bool) -> Def ! String {
         ef.color = try int_or(m, "color", ef.color)
         ef.instant = try bool_or(m, "instant", ef.instant)
         return Def.Effect(ef)
+    } else if registry == REGISTRY_MAP_DECORATION_TYPE {
+        var d = DecorationDef()
+        d.asset_id = try opt_id(m, "asset_id")
+        d.show_on_item_frame = try bool_or(m, "show_on_item_frame", d.show_on_item_frame)
+        d.track_count = try bool_or(m, "track_count", d.track_count)
+        return Def.Decoration(d)
     }
     return Def.Data
 }
@@ -1995,7 +2537,7 @@ fn command_word(text: String) -> bool {
     return true
 }
 
-fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
+fn read_states(b: mut BlockDef, tag: Tag, left: mut usize, known: bool) -> bool ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     var props = List<(String, List<String>)>()
     if m.contains("properties") {
@@ -2055,12 +2597,17 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
         }
         count *= u32.wrap(values.len())
     }
+    if known {
+        try each_state(b.turned, "turned", count)
+        try each_state(b.left_right, "left_right", count)
+        try each_state(b.front_back, "front_back", count)
+    }
     var default_offset: u32 = 0
     if m.contains("default") {
         let Tag.Compound(dm) = m["default"] else fail "default isn't a compound"
         default_offset = try offset_of(props, dm)
     }
-    // StateSettings is under 256 bytes. reserve on an empty list takes at least four slots.
+    // StateSettings is at most 256 bytes. reserve on an empty list takes at least four slots.
     let slots = if count < 4 { 4usize } else { usize(count) }
     let stride = 256usize + nested_bytes(b.base)
     if slots > remaining / stride { return false }
@@ -2085,7 +2632,13 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
                 if try matches(props, s, when) {
                     if extra > remaining { return false }
                     remaining -= extra
-                    states[usize(s)] = merged(states[usize(s)], settings)
+                    let both = merged(states[usize(s)], settings)
+                    if settings.rare != none {
+                        let more = rare_bytes(both)
+                        if more > remaining { return false }
+                        remaining -= more
+                    }
+                    states[usize(s)] = both
                 }
             }
         }
@@ -2103,12 +2656,27 @@ fn box_bytes(boxes: List<List<f64>>) -> usize {
     return bytes
 }
 
+// What each copy of `settings` has of its own, apart from `rare`, which copies share.
 fn nested_bytes(settings: StateSettings) -> usize {
-    var bytes = optional_bytes(settings.shown)
+    var bytes = optional_bytes(settings.shown) + optional_bytes(settings.fluid)
     if let boxes = settings.collision { bytes += box_bytes(boxes) }
     if let boxes = settings.outline { bytes += box_bytes(boxes) }
     if let weak = settings.weak { bytes += weak.capacity() }
     if let strong = settings.strong { bytes += strong.capacity() }
+    return bytes
+}
+
+// The bytes of the `rare` of `settings`: at most 320 for itself, and what's in it.
+fn rare_bytes(settings: StateSettings) -> usize {
+    let held = settings.rare else return 0
+    let rare = held.value.copy()
+    var bytes = 320usize + optional_bytes(rare.picked)
+    if let kinds = rare.absorbs {
+        for kind in kinds { bytes += 24 + kind.len() }
+    }
+    for shape in [rare.support.copy(), rare.for_player.copy(), rare.for_item.copy(), rare.for_minecart.copy()] {
+        if let boxes = shape { bytes += box_bytes(boxes) }
+    }
     return bytes
 }
 
@@ -2215,7 +2783,7 @@ fn client_states(f: ClientFacts, key: String, b: BlockDef, modded: bool) -> Stri
 // replaceable, its hardness, its movement factors, or its use, a vanilla block's own or the plugin's.
 fn client_differs(f: ClientFacts, b: BlockDef, s: StateSettings, template: u32, matched: u32, shown: u32) -> String? {
     let block = f.block_of(shown)
-    if f.movement.friction(template) != f.movement.friction(block) {
+    if (rare_of(s).friction ?? f.movement.friction(template)) != f.movement.friction(block) {
         return some(String("friction"))
     }
     if f.movement.speed_factor(template) != f.movement.speed_factor(block) {
@@ -2313,12 +2881,70 @@ fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
     if over.random_ticks != none {
         out.random_ticks = over.random_ticks
     }
+    if over.fluid != none {
+        out.fluid = over.fluid.copy()
+        out.fluid_level = none
+    }
+    if over.fluid_level != none {
+        out.fluid_level = over.fluid_level
+    }
+    if over.occlusion != none {
+        out.occlusion = over.occlusion
+    }
+    if over.occludes != none {
+        out.occludes = over.occludes
+    }
+    if over.shape_occludes != none {
+        out.shape_occludes = over.shape_occludes
+    }
+    if over.skylight != none {
+        out.skylight = over.skylight
+    }
+    if over.solid != none {
+        out.solid = over.solid
+    }
+    if over.suffocates != none {
+        out.suffocates = over.suffocates
+    }
+    if over.burns != none {
+        out.burns = over.burns
+    }
+    if over.air != none {
+        out.air = over.air
+    }
+    if let held = over.rare {
+        let more = held.value.copy()
+        var rare = rare_of(base)
+        if more.support != none { rare.support = more.support.copy() }
+        if more.for_player != none { rare.for_player = more.for_player.copy() }
+        if more.for_item != none { rare.for_item = more.for_item.copy() }
+        if more.for_minecart != none { rare.for_minecart = more.for_minecart.copy() }
+        if more.picked != none { rare.picked = more.picked.copy() }
+        if more.absorbs != none { rare.absorbs = more.absorbs.copy() }
+        if more.no_flow != none { rare.no_flow = more.no_flow }
+        if more.map_color != none { rare.map_color = more.map_color }
+        if more.scaffold != none { rare.scaffold = more.scaffold }
+        if more.fall_damage != none { rare.fall_damage = more.fall_damage }
+        if more.landing_particles != none { rare.landing_particles = more.landing_particles }
+        if more.friction != none { rare.friction = more.friction }
+        if more.resistance != none { rare.resistance = more.resistance }
+        if more.passes_power != none { rare.passes_power = more.passes_power }
+        if more.wire != none { rare.wire = more.wire }
+        if more.pathfindable != none { rare.pathfindable = more.pathfindable }
+        if more.has_block_entity != none { rare.has_block_entity = more.has_block_entity }
+        out.rare = some(Shared(rare))
+    }
     return out
+}
+
+fn rare_of(s: StateSettings) -> RareSettings {
+    return if let held = s.rare { held.value.copy() } else { RareSettings() }
 }
 
 // The settings `m` gives a state.
 fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     var s = StateSettings()
+    var rare = RareSettings()
     if m.contains("shown") {
         s.shown = some(try str_key(m, "shown"))
     }
@@ -2333,6 +2959,9 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     }
     if m.contains("outline") {
         s.outline = some(try boxes_of(m["outline"], "outline"))
+    }
+    if m.contains("support") {
+        rare.support = some(try boxes_of(m["support"], "support"))
     }
     if m.contains("weak") {
         s.weak = some(try signal_of(m["weak"], "weak"))
@@ -2349,7 +2978,100 @@ fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
     if m.contains("random_ticks") {
         s.random_ticks = some(try bool_or(m, "random_ticks", false))
     }
+    if m.contains("fluid") {
+        s.fluid = some(try id_or(m, "fluid", String("minecraft:empty")))
+    }
+    if m.contains("fluid_level") {
+        s.fluid_level = some(try level_of(m, "fluid_level"))
+    }
+    if m.contains("occlusion") {
+        let faces = try int_or(m, "occlusion", 0)
+        if faces < 0 or faces > 63 {
+            fail "occlusion {faces} isn't from 0 to 63"
+        }
+        s.occlusion = some(faces)
+    }
+    s.occludes = try opt_bool(m, "occludes")
+    s.shape_occludes = try opt_bool(m, "shape_occludes")
+    s.skylight = try opt_bool(m, "skylight")
+    s.solid = try opt_bool(m, "solid")
+    s.suffocates = try opt_bool(m, "suffocates")
+    s.burns = try opt_bool(m, "burns")
+    s.air = try opt_bool(m, "air")
+    if m.contains("map_color") {
+        let color = try int_or(m, "map_color", 0)
+        if color < 0 or color > 63 {
+            fail "map_color {color} isn't from 0 to 63"
+        }
+        rare.map_color = some(color)
+    }
+    if m.contains("collision_for") {
+        let Tag.Compound(kinds) = m["collision_for"] else fail "collision_for isn't a compound"
+        for (kind, boxes) in kinds {
+            let read = try boxes_of(boxes, "collision_for")
+            match kind {
+                "player" => rare.for_player = some(read),
+                "item" => rare.for_item = some(read),
+                "minecart" => rare.for_minecart = some(read),
+                _ => fail "collision_for has {kind}, not player, item or minecart",
+            }
+        }
+    }
+    rare.scaffold = try opt_bool(m, "scaffold")
+    if m.contains("fall_damage") {
+        let share = try float_or(m, "fall_damage", 1.0f32)
+        if not (share >= 0.0f32 and share <= 1.0f32) {
+            fail "fall_damage {share} isn't from 0 to 1"
+        }
+        rare.fall_damage = some(share)
+    }
+    rare.landing_particles = try opt_bool(m, "landing_particles")
+    if m.contains("friction") {
+        let friction = try float_or(m, "friction", 0.6f32)
+        if not (friction >= 0.0f32 and friction <= 1.0f32) {
+            fail "friction {friction} isn't from 0 to 1"
+        }
+        rare.friction = some(friction)
+    }
+    if m.contains("resistance") {
+        rare.resistance = some(try float_or(m, "resistance", 0.0f32))
+    }
+    rare.passes_power = try opt_bool(m, "passes_power")
+    if m.contains("wire") {
+        let sides = try int_or(m, "wire", 0)
+        if sides < 0 or sides > 127 {
+            fail "wire {sides} isn't from 0 to 127"
+        }
+        rare.wire = some(sides)
+    }
+    rare.pathfindable = try opt_bool(m, "pathfindable")
+    rare.picked = try opt_id(m, "picked")
+    if m.contains("absorbs") { rare.absorbs = some(try ids_of(m, "absorbs")) }
+    if m.contains("no_flow") {
+        match m["no_flow"] {
+            Tag.Str(axis) => {
+                if axis != "x" and axis != "z" { fail "no_flow {axis} is neither `x` nor `z`" }
+                rare.no_flow = some(NoFlow.Axis(axis == "x"))
+            },
+            Tag.List(at) => {
+                var steps = List<i32>()
+                for step in at { steps.push(step.number_int() ?? 2) }
+                if steps.len() != 3 or steps.position(|n| n < -1 or n > 1) != none { fail "no_flow isn't three steps from -1 to 1" }
+                rare.no_flow = some(NoFlow.As(steps[0], steps[1], steps[2]))
+            },
+            _ => fail "no_flow is neither an axis nor three steps",
+        }
+    }
+    rare.has_block_entity = try opt_bool(m, "has_block_entity")
+    if rare != RareSettings() { s.rare = some(Shared(rare)) }
     return s
+}
+
+fn opt_bool(m: JavaHashMap<String, Tag>, key: str) -> bool? ! String {
+    if not m.contains(key) {
+        return none
+    }
+    return some(try bool_or(m, key, false))
 }
 
 fn level_of(m: JavaHashMap<String, Tag>, key: str) -> i32 ! String {
@@ -2431,6 +3153,18 @@ fn signal_of(tag: Tag, what: str) -> List<u8> ! String {
 }
 
 // An entity's synced data slots, `data`.
+// Where what an entity type rides holds it, `held`, from its feet.
+fn read_held(m: JavaHashMap<String, Tag>) -> (f64, f64, f64) ! String {
+    if not m.contains("held") {
+        return (0.0, 0.0, 0.0)
+    }
+    let v = m["held"].doubles() else fail "held isn't a list of 3 numbers"
+    if v.len() != 3 or not (v[0].is_finite() and v[1].is_finite() and v[2].is_finite()) {
+        fail "held isn't a list of 3 numbers"
+    }
+    return (v[0], v[1], v[2])
+}
+
 fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {
     var out = List<DataSlot>()
     if not m.contains("data") {
@@ -2567,6 +3301,26 @@ fn bool_or(m: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool ! Stri
     return v
 }
 
+// The state `text` names, as `minecraft:oak_slab[type=top]` writes it, the properties it leaves
+// out at their defaults, or none where there's no such block or state.
+fn named_state(facts: Facts, text: String) -> u32? {
+    let open = text.find("[")
+    let name = if let at = open { text[..at].copy() } else { text.copy() }
+    let block = facts.block_named(name) else return none
+    var state = facts.default_state(block)
+    let at = open else return some(state)
+    if not text.ends_with("]") { return none }
+    let inner = text[at + 1..text.len() - 1].copy()
+    if inner.is_empty() { return some(state) }
+    for pair in inner.split(",") {
+        let parts = pair.split("=")
+        if parts.len() != 2 { return none }
+        let ok(set) = facts.with_name(state, parts[0].trim().copy(), parts[1].trim().copy()) else return none
+        state = set
+    }
+    return some(state)
+}
+
 fn le_u32(b: List<u8>, at: usize) -> u32 {
     return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
 }
@@ -2585,21 +3339,46 @@ fn template_state(codec: StateCodec, name: String, vanilla: u32) -> u32 {
 }
 
 // The facts a custom state starts from: `template`'s, with its own settings, and a block entity
-// where its block has one. A block whose plugin handles its `random_tick` ticks randomly in each
-// state that doesn't say otherwise (CAL-2160).
-fn state_facts(template: u32, s: StateSettings, block_entity: bool, callbacks: u32) -> ExtraStateFacts {
+// where its block has one. A block whose plugin handles its `random_tick`, or that weathers, ticks
+// randomly in each state that doesn't say otherwise (CAL-2160).
+fn state_facts(template: u32, s: StateSettings, b: BlockDef, fluid: u32?) -> ExtraStateFacts {
+    let rare = rare_of(s)
     return ExtraStateFacts {
         template: template,
-        block_entity: some(block_entity),
+        block_entity: some(b.block_entity != none and (rare.has_block_entity ?? true)),
         light: s.light,
         opacity: s.opacity,
-        random_ticks: if s.random_ticks == none and callbacks & BLOCK_RANDOM_TICK != 0 { some(true) } else { s.random_ticks },
+        random_ticks: if s.random_ticks == none and (b.callbacks & BLOCK_RANDOM_TICK != 0 or b.weathers != none) { some(true) } else { s.random_ticks },
         replaceable: s.replaceable,
         conductor: s.conductor,
         collision: s.collision.copy(),
         outline: s.outline.copy(),
+        support: rare.support.copy(),
         weak: s.weak.copy(),
         strong: s.strong.copy(),
+        fluid: fluid,
+        occlusion: if let faces = s.occlusion { some(u8.wrap(faces)) } else { none },
+        occludes: s.occludes,
+        shape_occludes: s.shape_occludes,
+        skylight: s.skylight,
+        solid: s.solid,
+        suffocates: s.suffocates,
+        burns: s.burns,
+        air: s.air,
+        for_player: rare.for_player.copy(),
+        for_item: rare.for_item.copy(),
+        for_minecart: rare.for_minecart.copy(),
+        scaffold: rare.scaffold ?? false,
+        fall_damage: rare.fall_damage,
+        landing_particles: rare.landing_particles,
+        friction: rare.friction,
+        resistance: rare.resistance,
+        passes_power: rare.passes_power,
+        wire: if let sides = rare.wire { some(u32.wrap(sides)) } else { none },
+        pathfindable: rare.pathfindable,
+        picked: rare.picked.copy(),
+        absorbs: rare.absorbs.copy() ?? List<String>(),
+        no_flow: rare.no_flow,
     }
 }
 

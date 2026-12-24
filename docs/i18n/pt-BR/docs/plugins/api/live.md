@@ -1,0 +1,2387 @@
+---
+title: Instância live
+description: As funções de calcite_v1 do grupo live.
+---
+
+# Instância live
+
+Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
+
+O que a instância live de um plugin chama. Cada função age na hora e vê o que as anteriores fizeram. As posições podem estar em qualquer chunk carregado de qualquer mundo. Quando uma delas recebe ou dá uma pilha, é o ID em tempo de execução do seu item como `u32` little-endian, sua quantidade como `i32` little-endian e, se houver, seu patch de componentes como composto NBT binário sem nome, um removido como `!` e seu ID; nenhum byte é uma pilha vazia. Um componente que não pode ser codificado fica de fora de uma pilha dada, e um item que não está registrado a torna vazia. Uma posição além de 30.000.000 blocos em x ou z, ou 20.000.000 em y, e NBT com mais de 496 níveis são `bad_argument`. O que outro plugin protege contra plugins com `world_guards_set` dá `conflict`, ou false quando a função diz se algo mudou. As entidades e os blocos do próprio plugin que estão ali podem ser alterados, mas não se podem pôr novos.
+
+## live_event
+
+Obtém um callback pendente para os blocos do plugin, causado por suas próprias mudanças: o alvo como `u64` little-endian, seguido da entrada. Os mundos vêm na sua ordem e, dentro de um, o mais antigo primeiro. A essa altura o bloco pode ser outro. Dá 0 bytes quando nenhum espera. Os que não são obtidos são chamados quando a chamada termina, assim como um `fall_on` cuja resposta o servidor espera. `drops` vem antes do `remove` do bloco e não é respondido aqui: o próprio plugin solta as pilhas. Um passageiro que deixou uma das entidades do plugin vem primeiro, com 0 como alvo, seguido do `LiveCall` `entity_dismount` como `u32` little-endian e de sua entrada: `live_entity_place` o põe em outro lugar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 301 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_event(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. O callback, ou nada.
+
+## live_block_get
+
+O estado de bloco de uma posição. Dá `not_found` se seu chunk não está totalmente carregado, e o estado do ar acima ou abaixo do mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 302 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_get(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `u32`. O ID de estado de bloco em tempo de execução.
+
+## live_blocks_read
+
+Todos os estados de bloco de uma caixa de no máximo 4.096 blocos. Dá `not_found` se um chunk dela não está totalmente carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 303 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_blocks_read(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | A caixa. |
+
+Resultado: `bytes`. Um estado `u32` little-endian por bloco, na ordem Y, depois Z e depois X.
+
+## live_block_set
+
+Define o estado de bloco de uma posição como o `setBlock` do vanilla com `flags`. Os callbacks que isso causa para os blocos do próprio plugin esperam em `live_event`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 304 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Como é aplicado. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_block_break
+
+Quebra o bloco de uma posição como o `destroyBlock` do vanilla, com suas partículas e seu som.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 305 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_break(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t drop);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `drop` | `bool` | Se solta o que quebrá-lo sem ferramenta dá. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_block_update
+
+Avisa os blocos ao redor de uma posição, ou os clientes, de que ela mudou.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 306 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_update(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side, uint32_t source);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `what` | [`enum:LiveUpdate`](types.md#liveupdate) | Quem é avisado. |
+| `side` | `u32` | O lado a que `what` se refere: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+| `source` | `u32` | O estado de bloco cujo bloco mudou. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_signal
+
+Um sinal de redstone em uma posição, de 0 a 15.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 307 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_signal(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t what, uint32_t side);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `what` | [`enum:LiveSignal`](types.md#livesignal) | Que sinal. |
+| `side` | `u32` | O lado a que `what` se refere: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+
+Retorna a quantidade. O sinal.
+
+## live_signal_set
+
+Define os sinais de redstone que um bloco do plugin dá a partir de agora, no lugar dos do seu estado, até o bloco sumir. Dá `bad_argument` para qualquer outro bloco. Atualize os blocos ao redor depois.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 308 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_signal_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t weak, uint32_t strong, int32_t analog);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `weak` | `u32` | `getSignal` de cada lado, 4 bits cada, com o lado 0 nos mais baixos. |
+| `strong` | `u32` | `getDirectSignal` de cada lado, do mesmo modo. |
+| `analog` | `i32` | O que comparadores leem dele, de 0 a 15, ou -1 para nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_tick_schedule
+
+Agenda um tick para o bloco de uma posição, como `scheduleTick`. Um que já espera ali para esse bloco fica como está. `conflict` se outro plugin o protege, a não ser que o bloco seja do próprio plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 309 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_tick_schedule(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t delay, int32_t priority);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `delay` | `u32` | Em quantos ticks, no máximo 72.000. |
+| `priority` | `i32` | Sua prioridade, de -3 a 3, a mais baixa primeiro. 0 é a normal. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_block_entity_read
+
+Os dados salvos da entidade de bloco de uma posição. Dá `not_found` se não há nenhuma.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 310 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_entity_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome.
+
+## live_block_entity_write
+
+Define os dados da entidade de bloco de uma posição. Seu tipo e seu lugar ficam como estão. Para uma entidade de bloco do plugin, `client` é o que os clientes recebem, agora e com o chunk; para qualquer outra, o vanilla decide.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 311 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_entity_write(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* saved_ptr, size_t saved_len, const uint8_t* client_ptr, size_t client_len, uint32_t send);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `saved` | `bytes` | O que é salvo, um composto NBT binário sem nome, ou nada para deixar como está. |
+| `client` | `bytes` | O que os clientes recebem, um composto NBT binário sem nome, ou nada para deixar como está. |
+| `send` | `bool` | Se é enviado agora aos jogadores que veem o chunk. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_chunk_state
+
+Até que ponto um chunk está carregado. Bits: 1 totalmente carregado, 2 seus blocos executam ticks, 4 suas entidades executam ticks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 312 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_chunk_state(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk. |
+| `chunk_z` | `i32` | A coordenada Z do chunk. |
+
+Retorna a quantidade. Os bits.
+
+## live_worlds
+
+Todos os mundos abertos, o overworld primeiro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 313 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Seus identificadores, cada um um `u64` little-endian.
+
+## live_world
+
+A hora, o clima e a altura de um mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 314 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_world(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+
+Resultado: [`layout:LiveWorld`](types.md#liveworld). O mundo como está agora.
+
+## live_clip
+
+O primeiro bloco ou fluido que uma linha encontra, como faz `Level.clip`. A linha tem no máximo 4.096 blocos em cada eixo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 315 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_clip(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Onde começa. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Onde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Que forma de cada bloco conta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Que fluidos contam. |
+
+Resultado: [`layout:LiveHit`](types.md#livehit). O que encontrou.
+
+## live_collide
+
+Quanto uma caixa pode se mover, segundo `Entity.collideBoundingBox`: contra blocos, a borda do mundo e entidades sólidas, sem subir degraus. Ela se move no máximo 1.000 blocos em cada eixo, e a caixa e seu trajeto abrangem no máximo 33.554.432 blocos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 316 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_collide(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, const uint8_t* motion_ptr, size_t motion_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `box` | [`layout:Aabb`](types.md#aabb) | A caixa. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Quanto deve se mover. |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade que se move, que não para a caixa, ou 0. Pode ser um identificador nulo. |
+
+Resultado: [`layout:Vec3`](types.md#vec3). Quanto se move.
+
+## live_level_event
+
+Envia um evento de nível, `levelEvent`, aos jogadores perto de uma posição.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_level_event(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t event, int32_t data, uint64_t except);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `event` | `i32` | O número do evento. |
+| `data` | `i32` | Seus dados. |
+| `except` | [`handle:player`](README.md#handles) | Um jogador a quem não é enviado, ou 0. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_destroy_progress
+
+Mostra quanto um bloco já foi quebrado, `destroyBlockProgress`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_destroy_progress(uint64_t ctx, uint64_t world, int32_t breaker, int32_t x, int32_t y, int32_t z, int32_t progress);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `breaker` | `i32` | De quem é o progresso: o ID de rede de uma entidade, ou um número do próprio plugin abaixo de 0. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `progress` | `i32` | De 0 a 9, ou -1 para apagá-lo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_sound
+
+Toca um som em uma posição para os jogadores por perto, como `Level.playSound`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `sound` | [`handle:registry_entry`](README.md#handles) | O evento de som. |
+| `source` | [`enum:SoundSource`](types.md#soundsource) | Que ajuste de volume ele segue. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição do som. |
+| `volume` | `f32` | O volume, com 1 como valor normal. |
+| `pitch` | `f32` | O tom, com 1 como valor normal. |
+| `except` | [`handle:player`](README.md#handles) | Um jogador a quem não é enviado, ou 0. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_particles
+
+Mostra partículas, como `ServerLevel.sendParticles`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `particle` | `bytes` | A partícula como composto NBT binário sem nome: seu `type` e suas opções, como `/particle` as lê. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
+| `spread` | [`layout:Vec3`](types.md#vec3) | A dispersão ao longo de cada eixo. |
+| `speed` | `f32` | A velocidade das partículas. |
+| `count` | `i32` | Quantas, ou 0 para uma que se move segundo `spread`. |
+| `far` | `bool` | Se jogadores a até 512 blocos as veem, e não a 32. |
+| `only` | [`handle:player`](README.md#handles) | O único jogador a quem mostrá-las, ou 0 para todos por perto. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_game_event
+
+Avisa sensores de sculk e outros ouvintes de um evento de jogo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `event` | `str` | O ID do evento de jogo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição do som. |
+| `entity` | [`handle:entity`](README.md#handles) | Quem a causou, ou 0. Pode ser um identificador nulo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_explode
+
+Provoca uma explosão, como `Level.explode`. Chunks que não estão carregados contam como ar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_explode(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
+| `power` | `f32` | Sua potência, 4 para a dinamite. |
+| `fire` | `bool` | Se deixa fogo. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | O que ela faz com os blocos. |
+| `source` | [`handle:entity`](README.md#handles) | Quem a causou, ou 0. Pode ser um identificador nulo. |
+| `damage` | `str` | O ID do tipo de dano, ou nada para o próprio de uma explosão. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_drops
+
+O que um bloco solta, `Block.getDrops`, sem quebrá-lo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_drops(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `state` | `u32` | O ID em tempo de execução do estado de bloco a quebrar ali. |
+| `tool` | `bytes` | A pilha com que é quebrado, ou nada. |
+| `entity` | [`handle:entity`](README.md#handles) | Quem o quebra, ou 0. Pode ser um identificador nulo. |
+
+Resultado: `bytes`. As pilhas, cada uma precedida do seu tamanho como `u32` little-endian.
+
+## live_loot
+
+Sorteia uma tabela de saque.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 324 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_loot(uint64_t ctx, uint64_t world, const uint8_t* table_ptr, size_t table_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* tool_ptr, size_t tool_len, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `table` | `str` | O ID da tabela de saque. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição do som. |
+| `tool` | `bytes` | A ferramenta do sorteio, uma pilha, ou nada. |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade do sorteio, ou 0. Pode ser um identificador nulo. |
+
+Resultado: `bytes`. As pilhas, cada uma precedida do seu tamanho como `u32` little-endian.
+
+## live_light
+
+A luz de uma posição.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 325 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_light(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t kind);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `kind` | [`enum:LiveLight`](types.md#livelight) | Que luz. |
+
+Retorna a quantidade. A luz, de 0 a 15.
+
+## live_biome
+
+O bioma de uma posição.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 326 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_biome(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. O ID do bioma.
+
+## live_survives
+
+Se um estado de bloco poderia se manter em uma posição, `canSurvive`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 327 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_survives(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_entities
+
+As entidades cujas caixas tocam uma caixa, como `Level.getEntities` as encontra, sem espectadores. As partes de um dragão do End vêm depois das demais, com as `others`: `live_entity`, `live_entity_hurt`, `live_entity_attacked` e `live_explode` as aceitam, e para todas as outras funções elas já não existem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 328 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entities(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t what, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `box` | [`layout:Aabb`](types.md#aabb) | A caixa. |
+| `what` | [`enum:LiveEntities`](types.md#liveentities) | Que tipos, um ou mais bits. |
+
+Resultado: [`layouts:LiveEntity`](types.md#liveentity). As entidades.
+
+## live_entity
+
+Uma entidade como está agora. Dá `not_found` quando já não existe.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 329 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+
+Resultado: [`layout:LiveEntity`](types.md#liveentity). A entidade.
+
+## live_entity_by_uuid
+
+A entidade com um UUID, também a de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 330 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O valor UUID. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade.
+
+## live_entity_spawn
+
+Adiciona uma entidade a um mundo na hora, como `addFreshEntity`. Um tipo de entidade do plugin não precisa de NBT.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 331 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_spawn(uint64_t ctx, uint64_t world, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | O tipo de entidade. |
+| `at` | [`layout:Location`](types.md#location) | Para onde. Seu `world` não é lido. |
+| `nbt` | `bytes` | O que `/summon` aceitaria, um composto NBT binário sem nome, ou nada. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade.
+
+## live_item_spawn
+
+Solta uma pilha como entidade de item.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 332 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_item_spawn(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* motion_ptr, size_t motion_len, const uint8_t* stack_ptr, size_t stack_len, int32_t delay, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição do som. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Sua velocidade. |
+| `stack` | `bytes` | A pilha de itens. |
+| `delay` | `i32` | Por quantos ticks não pode ser recolhida, ou 32767 para sempre. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade de item.
+
+## live_entity_remove
+
+Retira uma entidade do mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 333 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_remove(uint64_t ctx, uint64_t entity, uint32_t how);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, que não pode ser a de um jogador. |
+| `how` | [`enum:LiveRemove`](types.md#liveremove) | Como some. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_place
+
+Move uma entidade para uma posição sem olhar o que há no caminho.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 334 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_place(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, uint32_t how);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `at` | [`layout:Location`](types.md#location) | Para onde, e para que lado ela olha. Seu `world` tem de ser aquele em que ela está, ou 0. |
+| `how` | [`enum:LivePlace`](types.md#liveplace) | Como chega lá. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_move
+
+Move uma entidade por uma distância, como faz `Entity.move`: parada pelo que encontra, com os efeitos de blocos e de queda. Ela se move no máximo 1.000 blocos em cada eixo, e sua caixa e seu trajeto abrangem no máximo 33.554.432 blocos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 335 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, que não pode ser a de um jogador. |
+| `mover` | [`enum:LiveMover`](types.md#livemover) | O que a move. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | Quanto. |
+
+Resultado: [`layout:Vec3`](types.md#vec3). Quanto se moveu.
+
+## live_entity_motion
+
+Define a velocidade de uma entidade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 336 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `motion` | [`layout:Vec3`](types.md#vec3) | A velocidade, em blocos por tick. |
+| `sync` | `bool` | Se é enviada agora aos clientes, `hurtMarked`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_set
+
+Define um número de uma entidade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 337 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `what` | [`enum:LiveField`](types.md#livefield) | Qual. |
+| `value` | `f64` | O novo valor, 0 ou 1 para um que é verdadeiro ou falso. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_read
+
+Os dados salvos de uma entidade, como `/data get entity` os mostra.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 338 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome.
+
+## live_entity_write
+
+Mescla dados aos de uma entidade, como `/data merge entity`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 339 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_write(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, que não pode ser a de um jogador. |
+| `nbt` | `bytes` | Um composto NBT binário sem nome. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_kept
+
+O que o plugin guarda em uma entidade. Para uma entidade de um tipo próprio, é o que está no nível superior do NBT da entidade, também vindo de `/summon`, de estruturas e de chunks salvos, exceto o que toda entidade salva e os valores dos seus dados sincronizados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 340 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_kept(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+
+Resultado: `bytes`. O composto NBT binário sem nome que `live_entity_keep` definiu, ou nada.
+
+## live_entity_keep
+
+Guarda dados do próprio plugin em uma entidade. São salvos com ela: no nível superior do seu NBT se é de um tipo do próprio plugin, e do contrário sob `calcite:` e o ID do plugin nos seus dados personalizados, `data`. Em uma entidade própria, as chaves que toda entidade salva também vão para `data`, e as que têm o nome dos seus dados sincronizados ficam de fora, pois `live_entity_slot` os define.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 341 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_keep(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `nbt` | `bytes` | Um composto NBT binário sem nome, ou nada para não guardar nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_client
+
+O que um cliente recebe de uma entidade do tipo do plugin quando começa a vê-la, depois dos pacotes da própria entidade, a partir de agora. Não é salvo. Os jogadores perto de uma entidade nova a veem assim que `live_entity_spawn` a adiciona: envie você mesmo o payload a esses, `live_watchers`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 342 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_client(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `channel` | `str` | O canal de payload personalizado em que é enviado. |
+| `payload` | `bytes` | O payload. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_slot
+
+Define um slot de dados sincronizados de uma entidade do tipo do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 343 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_slot(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `slot` | `u32` | A posição do slot no `data` do tipo de entidade, a partir de 0. |
+| `value` | `bytes` | O valor, escrito como o codec do slot o escreve na rede. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_hurt
+
+Fere uma entidade, como faz `hurtServer`. Os handlers de `entity_damage` de outros plugins podem alterá-lo ou cancelá-lo, quando as proteções deles não o recusam antes. Uma entidade de um tipo de um plugin recebe em vez disso o callback `hurt` dela.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 344 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_hurt(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, float amount, uint64_t source, uint64_t direct);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `damage` | `str` | O ID do tipo de dano. |
+| `amount` | `f32` | Quanto dano. |
+| `source` | [`handle:entity`](README.md#handles) | Quem está por trás, ou 0. Pode ser um identificador nulo. |
+| `direct` | [`handle:entity`](README.md#handles) | O que a atingiu, ou 0. Pode ser um identificador nulo. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_entity_ride
+
+Faz uma entidade montar em outra, como `startRiding`. False se não montou, também quando outro plugin protege uma das duas. Descer é possível mesmo ali.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 345 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_ride(uint64_t ctx, uint64_t entity, uint64_t vehicle, uint32_t force);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `vehicle` | [`handle:entity`](README.md#handles) | Em que monta, ou 0 para descer. Pode ser um identificador nulo. |
+| `force` | `bool` | Se pode mesmo quando por si só não poderia. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_entity_riders
+
+As entidades montadas em uma, na sua ordem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 346 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_riders(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+
+Resultado: `bytes`. Seus identificadores, cada um um `u64` little-endian.
+
+## live_entity_stack
+
+O que uma entidade segura ou veste, ou a pilha que ela é ou mostra.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 347 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_stack(uint64_t ctx, uint64_t entity, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Onde está. |
+
+Resultado: `bytes`. A pilha, ou nada.
+
+## live_entity_stack_set
+
+Define o que uma entidade segura ou veste, ou a pilha que ela é ou mostra. Quem a vê recebe isso na hora.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 348 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_stack_set(uint64_t ctx, uint64_t entity, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `slot` | [`enum:LiveSlot`](types.md#liveslot) | Onde está. |
+| `stack` | `bytes` | A pilha, ou nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_watchers
+
+Os jogadores que veem uma entidade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 349 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_watchers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. Um jogador vê a si mesmo. |
+
+Resultado: `bytes`. Seus identificadores, cada um um `u64` little-endian.
+
+## live_chunk_watchers
+
+Os jogadores que veem um chunk.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 350 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_chunk_watchers(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `chunk_x` | `i32` | A coordenada X do chunk. |
+| `chunk_z` | `i32` | A coordenada Z do chunk. |
+
+Resultado: `bytes`. Seus identificadores, cada um um `u64` little-endian.
+
+## live_player
+
+Um jogador como está agora.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 351 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+
+Resultado: [`layout:LivePlayer`](types.md#liveplayer). O jogador.
+
+## live_player_stack
+
+Uma pilha no inventário de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 352 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stack(uint64_t ctx, uint64_t player, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `slot` | `u32` | O slot: 0 a 35 o inventário, com a barra rápida primeiro, 36 a 39 pés, pernas, peito e cabeça, 40 a mão secundária. |
+
+Resultado: `bytes`. A pilha, ou nada.
+
+## live_player_stack_set
+
+Define uma pilha no inventário de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 353 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stack_set(uint64_t ctx, uint64_t player, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `slot` | `u32` | O slot, como em `live_player_stack`. |
+| `stack` | `bytes` | A pilha, ou nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_player_give
+
+Põe uma pilha no inventário de um jogador, `Inventory.add`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 354 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_give(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `stack` | `bytes` | A pilha de itens. |
+| `drop` | `bool` | Se o que não cabe é solto aos seus pés. |
+
+Resultado: `bytes`. O que não coube e não foi solto, uma pilha, ou nada.
+
+## live_player_cooldown
+
+Lê e define por quanto tempo um jogador não pode usar um item.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 355 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t item, int32_t ticks);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `item` | `u32` | O ID em tempo de execução do item. |
+| `ticks` | `i32` | Por quantos ticks a partir de agora, ou -1 para deixar como está. |
+
+Retorna a quantidade. Os ticks que restavam antes da chamada.
+
+## live_player_grant
+
+Dá a um jogador um critério de um progresso.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 356 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_grant(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `advancement` | `str` | O ID do progresso. |
+| `criterion` | `str` | O critério, ou nada para todos. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_player_stat_add
+
+Soma a uma estatística de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 357 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stat_add(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, int32_t amount);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `kind` | `str` | O tipo da estatística, como `minecraft:used`. |
+| `name` | `str` | O que ela conta, como `minecraft:stick`. |
+| `amount` | `i32` | Quanto somar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_player_using
+
+Faz um jogador começar ou parar de usar o que segura, pelo tempo de uso do item, ou até o plugin pará-lo se o item não tem um tempo próprio.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 358 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_using(uint64_t ctx, uint64_t player, uint32_t hand, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `hand` | `u32` | 0 a mão principal, 1 a secundária. |
+| `on` | `bool` | Se começa. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_menu_open
+
+Abre um menu do plugin para um jogador, fechando o que ele tem aberto. `unsupported` se um título é dado e o cliente dele não conhece o tipo de menu. O que o jogador faz nele chega como as chamadas live `menu_click`, `menu_button` e `menu_close`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 359 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_menu_open(uint64_t ctx, uint64_t player, uint64_t menu, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `menu` | [`handle:registry_entry`](README.md#handles) | O tipo de menu. |
+| `title` | `bytes` | O título, um componente de texto NBT binário sem nome. Nada para não enviar nenhum pacote, para um plugin que envia o seu. |
+
+Retorna a quantidade. O número da janela.
+
+## live_menu_slots
+
+Diz tudo o que há no menu do plugin que um jogador tem aberto. O cliente recebe o que ainda não tem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 360 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_menu_slots(uint64_t ctx, uint64_t player, const uint8_t* stacks_ptr, size_t stacks_len, const uint8_t* carried_ptr, size_t carried_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `stacks` | `bytes` | A pilha de cada slot, precedida do seu tamanho como `u32` little-endian. |
+| `carried` | `bytes` | A pilha no cursor, ou nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_menu_slot
+
+Envia uma pilha do menu do plugin que um jogador tem aberto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 361 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_menu_slot(uint64_t ctx, uint64_t player, int32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `slot` | `i32` | O slot, ou -1 para o cursor. |
+| `stack` | `bytes` | A pilha, ou nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_menu_number
+
+Envia um dos números do menu do plugin que um jogador tem aberto, `ContainerData`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 362 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_menu_number(uint64_t ctx, uint64_t player, uint32_t index, int32_t value);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `index` | `u32` | Qual. |
+| `value` | `i32` | O número, de -32768 a 32767. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_menu_close
+
+Fecha o menu do plugin que um jogador tem aberto, sem a chamada live `menu_close`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 363 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_container
+
+O contêiner do bloco de uma posição, como um baú, com as duas metades se for duplo. Dá `not_found` se não há nenhum.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 364 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Retorna a quantidade. O número de slots.
+
+## live_container_read
+
+O que há nos slots de um contêiner.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 365 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Para cada slot com uma pilha, seu número e o tamanho da pilha como `u32` little-endian, seguidos da pilha.
+
+## live_container_set
+
+Define um slot de um contêiner e avisa o que o observa. `conflict` se outro plugin o protege, ou protege qualquer uma das metades de um baú duplo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 366 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `slot` | `u32` | O slot. |
+| `stack` | `bytes` | A pilha, ou nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_container_side
+
+Os slots de um contêiner que podem ser alcançados por um lado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 367 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_container_side(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `side` | `u32` | O lado: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+
+Resultado: `bytes`. O número de cada slot, como `u32` little-endian.
+
+## live_container_may
+
+Se uma pilha pode ser colocada em um slot de um contêiner ou retirada dele.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 368 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_container_may(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len, uint32_t side, uint32_t take);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `slot` | `u32` | O slot. |
+| `stack` | `bytes` | A pilha de itens. |
+| `side` | `u32` | O lado por onde passa, ou 6 para nenhum. |
+| `take` | `bool` | Se é retirada. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_tag
+
+O que uma tag contém.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 369 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_tag(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `registry` | `str` | O registro, como `minecraft:item`. |
+| `tag` | `str` | O ID da tag, sem `#`. |
+
+Resultado: `bytes`. O ID em tempo de execução de cada entrada, como `u32` little-endian, na ordem da tag.
+
+## live_resources
+
+Os arquivos dos pacotes de dados em uma pasta e nas que estão abaixo dela.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 370 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_resources(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `folder` | `str` | A pasta em cada namespace, como `recipe` ou `recipe/crafting`. |
+
+Resultado: `bytes`. O ID de cada arquivo com sua pasta e sua extensão, como `create:recipe/crafting/shaft.json`, cada um terminado por um byte zero, em ordem.
+
+## live_resource
+
+Um arquivo dos pacotes de dados, como o dá o pacote de maior prioridade que o tem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 371 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_resource(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `id` | `str` | O arquivo, com o nome que `live_resources` lhe dá. |
+
+Resultado: `bytes`. O que há nele.
+
+## live_item
+
+Os componentes padrão de um item.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 372 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_item(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `item` | `u32` | O ID em tempo de execução do item. |
+
+Resultado: `bytes`. Um composto NBT binário sem nome com cada componente pelo seu ID, como os pacotes de dados os escrevem.
+
+## live_burn_time
+
+Quanto tempo um item queima como combustível de uma fornalha, 0 se não queima.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 373 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_burn_time(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha de itens. |
+
+Retorna a quantidade. Os ticks.
+
+## live_act
+
+Faz o que um jogador faria com uma pilha na mão, sem um jogador: usa-a, quebra um bloco ou golpeia uma entidade com ela. Dos outros plugins, só os handlers de `entity_damage` e `entity_heal` são consultados, e o que as proteções deles negam a plugins fica como está: nesse caso responde 0 e a pilha como estava. Não gera estatísticas nem progressos, o que mata não dá experiência, e não atrapalha um bloco que coloca. O bloco de um plugin que ela usa ou quebra não recebe `use`, `before_break` nem `break`. Um uso que leva tempo, como comer ou puxar um arco, só começa: responde 1 e a pilha como estava. O que um bloco quebrado ou uma criatura morta solta fica no mundo; `living_drops` vem depois da chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 374 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `act` | [`layout:LiveAct`](types.md#liveact) | O que é feito, onde e por quem. |
+| `stack` | `bytes` | A pilha na mão principal, ou nada. |
+
+Resultado: `bytes`. O que resultou: 1 como `u32` little-endian se fez algo, senão 0, a pilha que ficou na mão precedida do seu tamanho e, do mesmo modo, cada pilha que teria ido para o inventário do jogador.
+
+## live_stack_encode
+
+Uma pilha como os pacotes do jogo a escrevem, `ItemStack.OPTIONAL_STREAM_CODEC`, para um payload que contém uma.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 375 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_stack_encode(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha de itens. |
+
+Resultado: `bytes`. Os bytes da pilha em um pacote.
+
+## live_stack_decode
+
+Lê uma pilha como os pacotes do jogo a escrevem. `bad_argument` se os bytes não começam com uma.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 376 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_stack_decode(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `data` | `bytes` | Os bytes, que podem continuar depois da pilha. |
+
+Resultado: `bytes`. Quantos bytes a pilha ocupou como `u32` little-endian, seguidos da pilha.
+
+## live_stack_json
+
+Lê uma pilha de JSON como os pacotes de dados a escrevem, por exemplo o resultado de uma receita: `id`, `count` e `components`. `bad_argument` se não pode ser lida.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 377 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_stack_json(uint64_t ctx, const uint8_t* json_ptr, size_t json_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `json` | `str` | O JSON. |
+
+Resultado: `bytes`. A pilha de itens.
+
+## live_may_build
+
+Se um jogador pode alterar o bloco de uma posição do mundo em que está, `mayInteract`: ela está fora da proteção do ponto de nascimento, ou ele é operador, está dentro da borda do mundo, e nenhum `world_guards_set` de um plugin o impede de construir ou quebrar ali. Seu modo de jogo não conta: para isso há `live_may_use`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 378 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_may_build(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_craft
+
+Encontra o que uma grade de fabricação produz, também com as receitas especiais do jogo: fogos de artifício, corantes, reparos e similares. `not_found` se não produz nada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 379 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_craft(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo cujos mapas a receita de um mapa lê. |
+| `width` | `u32` | A largura da grade, de 1 a 16. |
+| `height` | `u32` | Sua altura, de 1 a 16. |
+| `grid` | `bytes` | Suas pilhas linha por linha, cada uma precedida do seu tamanho como `u32` little-endian. |
+
+Resultado: `bytes`. O ID da receita precedido do seu tamanho como `u32` little-endian; depois, do mesmo modo, o que ela produz e o que uma fabricação deixa em cada slot da grade no lugar do item que tomou, nada se ele simplesmente é gasto.
+
+## live_player_stacks
+
+Todas as pilhas do inventário de um jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 380 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stacks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+
+Resultado: `bytes`. As pilhas dos slots 0 a 40, na numeração de `live_player_stack`, cada uma precedida do seu tamanho como `u32` little-endian.
+
+## live_block_shape
+
+O que um estado de bloco se tornaria em uma posição quando o bloco de um dos seus lados muda de forma, `updateShape`. Nada é colocado, embora o estado possa agendar um tick ali como faria de verdade.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 381 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_shape(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint32_t side);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `state` | `u32` | O estado de bloco. |
+| `side` | `u32` | O lado em que está o bloco vizinho: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+
+Retorna a quantidade. O estado de bloco que se torna.
+
+## live_block_entity_client
+
+O que é enviado aos clientes de qualquer entidade de bloco, `getUpdateTag`, com seu `id`. `not_found` se não há nenhuma.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 382 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_entity_client(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Um composto NBT sem nome.
+
+## live_portal_exit
+
+Aonde o bloco de um portal do Nether leva algo que entra nele. O servidor carrega chunks para isso e cria o portal do outro lado se não há nenhum, o que não pode fazer durante uma chamada: a primeira chamada responde `conflict` e faz com que isso seja procurado quando o tick termina, antes de `tick_end`, e a mesma chamada responde por 100 ticks depois disso. `not_found` se não leva a lugar nenhum.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 383 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_portal_exit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo em que está o portal. |
+| `x` | `i32` | O X do bloco do portal. |
+| `y` | `i32` | Seu Y. |
+| `z` | `i32` | Seu Z. |
+| `side` | `u32` | Para que lado olha o que entra: 2 norte, 3 sul, 4 oeste, 5 leste. |
+
+Resultado: [`layout:LivePortalExit`](types.md#liveportalexit). Onde sai.
+
+## live_entity_effect
+
+Dá um efeito a uma entidade viva na hora, também a um jogador, `addEffect`, ou retira um ou todos, `removeEffect` e `removeAllEffects`: retorna se isso mudou seus efeitos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 384 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_effect(uint64_t ctx, uint64_t entity, const uint8_t* effect_ptr, size_t effect_len, int32_t ticks, int32_t amplifier, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `effect` | `str` | O ID do efeito, ou nada para todos quando `ticks` é 0. |
+| `ticks` | `i32` | Quanto dura, -1 para sempre, ou 0 para retirá-lo. |
+| `amplifier` | `i32` | Seu nível menos um, de 0 a 255. |
+| `flags` | `u32` | Bits: 1 ambiente, como o de um sinalizador, 2 partículas, 4 um ícone. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_fluid_tick
+
+Agenda um tick do fluido que está em uma posição, ou retira os ticks de fluido que esperam ali. Nada acontece se não há fluido que possa executar um tick. `conflict` se outro plugin o protege, a não ser que o bloco dali seja do próprio plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 385 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_fluid_tick(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, int32_t delay);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `delay` | `i32` | Em quantos ticks, ou -1 para retirar os que esperam. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_scores
+
+As pontuações de um objetivo do placar. `not_found` se esse objetivo não existe.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 386 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_scores(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+
+Resultado: `bytes`. Seu título como componente de texto NBT sem nome, precedido do seu tamanho como `u32` little-endian; depois, para cada pontuação, de quem é, o nome de um jogador ou o UUID de uma entidade, precedido do seu tamanho do mesmo modo, e a pontuação como `i32` little-endian.
+
+## live_objective_add
+
+Adiciona um objetivo ao placar: false se já há um com esse nome, que fica como está. `not_found` para um critério desconhecido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 387 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_objective_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* criterion_ptr, size_t criterion_len, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | Seu nome. |
+| `criterion` | `str` | O que ele conta, `dummy` para o que só é definido à mão. |
+| `title` | `bytes` | Seu título, um componente de texto NBT sem nome, ou nada para o nome. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_score_set
+
+Define uma pontuação. `not_found` se esse objetivo não existe, `conflict` para um cujo critério o próprio jogo conta, como `health`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 388 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_score_set(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, int32_t value);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `holder` | `str` | De quem é a pontuação: o nome de um jogador ou qualquer outro texto. |
+| `value` | `i32` | A pontuação. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_player_stat_value
+
+Lê uma estatística de um jogador, 0 para uma que nunca contou. `not_found` para uma desconhecida.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 389 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stat_value(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `kind` | `str` | O tipo da estatística, `minecraft:custom` ou `minecraft:used`, por exemplo. |
+| `name` | `str` | O que ela conta. |
+
+Retorna a quantidade. Quanto ela conta.
+
+## live_text_resolve
+
+Põe no lugar das pontuações, dos seletores e do NBT de um componente de texto aquilo que representam, `ComponentUtils.resolve`, como faria um bloco de comando em uma posição. `bad_argument` se um deles não pode ser lido.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 390 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_text_resolve(uint64_t ctx, uint64_t world, const uint8_t* text_ptr, size_t text_len, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `text` | `bytes` | O texto, um componente de texto NBT sem nome. |
+| `x` | `i32` | O X do bloco para o qual é. |
+| `y` | `i32` | Seu Y. |
+| `z` | `i32` | Seu Z. |
+
+Resultado: `bytes`. O texto, um componente de texto NBT sem nome.
+
+## live_entity_level
+
+Leva uma entidade a uma posição em outro mundo, `teleportTo`, também um jogador, tirando-a daquilo em que está montada e com tudo que está montado nela. Depois ela não pode usar um portal por um tempo, `setPortalCooldown`. `not_found` se o chunk de lá não está totalmente carregado, e `conflict` se um plugin recusa o teletransporte de um jogador ou se a entidade já está nesse mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 391 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_level(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* at_ptr, size_t at_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `world` | [`handle:world`](README.md#handles) | O outro mundo. |
+| `at` | [`layout:Location`](types.md#location) | Para onde. Seu `world` não é lido. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade lá. Não use mais o identificador que ela tinha: está obsoleto, a não ser que seja o de um jogador.
+
+## live_entity_box
+
+Define a caixa de uma entidade do tipo do plugin, `setBoundingBox`. Ela se move com a entidade, sem mudar em relação à posição dela, até ser definida de novo. O que procura entidades em uma caixa só a encontra se a posição dela está a até 2 blocos das seções de 16 blocos que a caixa toca, como no vanilla. Não é salvo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 392 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_box(uint64_t ctx, uint64_t entity, const uint8_t* box_ptr, size_t box_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `box` | [`layout:Aabb`](types.md#aabb) | A caixa, no mundo, de no máximo 33.554.432 blocos. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_seat
+
+Define onde ficam os pés de um passageiro em uma entidade do tipo do plugin, no lugar do seu assento. Um que já está montado nela fica ali na hora, e a cada tick a partir de então, até ser definido de novo ou o passageiro descer. Defina-o antes de `live_entity_ride` para um que está prestes a montar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_seat(uint64_t ctx, uint64_t vehicle, uint64_t rider, const uint8_t* offset_ptr, size_t offset_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `vehicle` | [`handle:entity`](README.md#handles) | Aquilo em que está ou está prestes a montar. |
+| `rider` | [`handle:entity`](README.md#handles) | O passageiro, também um jogador. |
+| `offset` | [`layout:Vec3`](types.md#vec3) | Da posição do veículo aos pés do passageiro, sem girar com o veículo e sem descontar nada pela forma como o passageiro é preso. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_held
+
+A que altura dos pés uma entidade é presa por aquilo em que está montada, `getVehicleAttachmentPoint`, girado como ela está: um assento menos isto é onde ficam seus pés.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_held(uint64_t ctx, uint64_t rider, uint64_t vehicle, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `rider` | [`handle:entity`](README.md#handles) | O passageiro, também um jogador. |
+| `vehicle` | [`handle:entity`](README.md#handles) | Aquilo em que está ou vai estar montado. |
+
+Resultado: [`layout:Vec3`](types.md#vec3). Quanto.
+
+## live_entity_spawn_data
+
+O que os clientes que conhecem o tipo recebem no lugar de `add_entity` quando começam a ver uma entidade do tipo do plugin: um payload personalizado cujo corpo é o de `add_entity`, com o ID da entidade primeiro, seguido do payload dado aqui. Não é salvo. Os jogadores perto de uma entidade que `live_entity_spawn` adiciona recebem os pacotes dela quando a chamada live termina, antes de qualquer payload que essa chamada envie, então defina-o logo depois disso. Nada é enviado a quem já a vê.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 395 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_spawn_data(uint64_t ctx, uint64_t entity, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len, uint32_t when_seen);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `channel` | `str` | O canal de payload personalizado, ou nada para voltar a `add_entity`. |
+| `payload` | `bytes` | O que vem depois do corpo de `add_entity`. |
+| `when_seen` | `bool` | Se o payload é pedido com a chamada live `entity_seen` cada vez que um jogador começa a vê-la. O que é dado aqui serve então só para quem começa antes de esta chamada live terminar, e pode ser nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_numbered
+
+A entidade com um ID de rede em um mundo, também a de um jogador, `Level.getEntity`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 396 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_numbered(uint64_t ctx, uint64_t world, int32_t id, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `id` | `i32` | O ID de rede. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade.
+
+## live_entity_extra
+
+Dá a uma entidade que não é do plugin um valor sincronizado além dos que sua classe tem no vanilla, como faz o `defineId` de um mod, ou o define de novo. Sai em um pacote próprio quando o tick termina, se o valor mudou, para quem vê a entidade, também o jogador de quem ela é, e para quem passar a vê-la depois. Só o recebem os clientes que têm os tipos de entidade, itens ou blocos do plugin. Não é salvo, e uma entidade que vai para outro mundo é outra.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 397 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_extra(uint64_t ctx, uint64_t entity, uint32_t place, uint32_t serializer, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `place` | `u32` | Qual: 0 é o primeiro depois do último que sua classe tem no vanilla. |
+| `serializer` | `u32` | O ID de rede do seu serializador, na numeração dos clientes. |
+| `value` | `bytes` | O valor como seu serializador o escreve, ou nada para não enviá-lo mais. Quem já recebeu um o mantém. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_watch
+
+Pede mais chamadas live sobre as entidades do vanilla de um tipo: de uma criatura, de um carrinho ou de um barco, ou de itens. Vale até a instância terminar. `entity_load` também vem para as que já estão lá, quando esta chamada termina.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 398 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_watch(uint64_t ctx, uint64_t kind, uint32_t what);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `kind` | [`handle:registry_entry`](README.md#handles) | O tipo de entidade, um dos do vanilla. |
+| `what` | `u32` | Bits de `LiveWatch`, ou 0 para nenhum. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_block_projectile
+
+Faz um bloco do vanilla reagir ao projétil que o atinge, `onProjectileHit`, como um sino que toca ou uma flor do coro que quebra: retorna se o bloco é dos que reagem a um projétil. Do projétil são lidos a velocidade, se está em chamas e o tipo. Nenhum plugin é avisado, nem com `projectile_hit` nem com um callback.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 399 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_projectile(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, const uint8_t* at_ptr, size_t at_len, uint64_t projectile, uint64_t owner);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | O X do bloco. |
+| `y` | `i32` | Seu Y. |
+| `z` | `i32` | Seu Z. |
+| `side` | `u32` | O lado que atingiu: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Onde atingiu. |
+| `projectile` | [`handle:entity`](README.md#handles) | O projétil, nesse mundo. |
+| `owner` | [`handle:entity`](README.md#handles) | De quem é, `getOwner`, ou 0. Pode ser um identificador nulo. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_entity_attacked
+
+Faz o que vem depois de uma entidade viva ferir outra, além do dano: o atacante passa a ser quem a feriu por último, `setLastHurtMob`, então seus lobos domesticados vão atrás dela, e o que a vítima veste e o que o atacante segura fazem o que seus encantamentos fazem nesse momento, `EnchantmentHelper.doPostAttackEffects`, como espinhos que devolvem o dano. Chame-a depois de `live_entity_hurt` se ela respondeu 1.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_attacked(uint64_t ctx, uint64_t victim, uint64_t attacker, uint64_t direct, const uint8_t* damage_ptr, size_t damage_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `victim` | [`handle:entity`](README.md#handles) | Quem sofreu o dano. |
+| `attacker` | [`handle:entity`](README.md#handles) | Quem está por trás, ou 0. Pode ser um identificador nulo. |
+| `direct` | [`handle:entity`](README.md#handles) | O que o causou, como um projétil, no mundo da vítima, ou 0 se é o próprio atacante. Pode ser um identificador nulo. |
+| `damage` | `str` | O ID do tipo de dano. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_entity_event
+
+Envia um evento de uma entidade a quem a vê, também ao jogador de quem ela é, `broadcastEntityEvent`: 46 para as partículas de um teletransporte, por exemplo. Só os clientes fazem algo com ele.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 401 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_event(uint64_t ctx, uint64_t entity, uint32_t event);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `event` | `u32` | O número do evento, de 0 a 127. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_tree
+
+O que uma muda se tornaria ali, sem fazê-la crescer: sua árvore cresce em um mundo próprio, com o bloco abaixo da muda (terra para qualquer um de `#minecraft:dirt`) em toda parte abaixo dela, com as do seu tipo entre as 8 ao redor ao lado dela e com ar no resto, a partir da aleatoriedade do mundo, que continua como se ela tivesse crescido. Podzol não é posto em lugar nenhum. A primeira chamada em um mundo demora mais, pois cria o que faz as árvores crescerem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 402 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_tree(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | O X da muda. |
+| `y` | `i32` | Seu Y. |
+| `z` | `i32` | Seu Z. |
+| `state` | `u32` | O ID em tempo de execução do seu estado de bloco. |
+
+Resultado: `bytes`. Cada bloco que a árvore pôs, como ficou: seu X, Y e Z a partir da muda, cada um um `i32` little-endian, e seu estado, um `u32` little-endian. Ar onde estavam as mudas de que cresceu. Nada se nenhuma cresceu.
+
+## live_entity_through
+
+Deixa uma entidade atravessar um bloco, com o qual ela então não colide. É um bloco de cada vez, e não é salvo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 403 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_through(uint64_t ctx, uint64_t entity, int32_t x, int32_t y, int32_t z, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, também a de um jogador. |
+| `x` | `i32` | O X do bloco. |
+| `y` | `i32` | Seu Y. |
+| `z` | `i32` | Seu Z. |
+| `on` | `bool` | False para nenhum bloco, onde quer que estivesse o anterior. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_dispense
+
+Ejeta uma unidade de uma pilha como um ejetor ali faria, segundo o `minecraft:dispense_behavior` do item, sem um ejetor: com seu som e sua fumaça. `not_found` se os chunks ao redor não estão carregados, e `conflict` se outro plugin protege o lugar à frente. Não se pergunta pelos itens do próprio plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 404 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_dispense(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t state, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | O X do ejetor. |
+| `y` | `i32` | Seu Y. |
+| `z` | `i32` | Seu Z. |
+| `state` | `u32` | O ID em tempo de execução do seu estado de bloco, cujo `facing` diz a direção. |
+| `stack` | `bytes` | A pilha de itens. |
+
+Resultado: `bytes`. A pilha como fica: uma unidade a menos, desgastada, aquilo em que se transformou, ou como estava se nada aconteceu. O que ela deixa além disso, como um balde vazio de vários, é lançado à frente.
+
+## live_entity_block_effects
+
+Faz os blocos agirem sobre uma entidade do próprio plugin, `applyEffectsFromBlocks`, de onde ela estava no início do seu último tick até onde está: portais, teias, colunas de bolhas, neve fofa, mel, placas de pressão, cordas de armadilha, fogo e água, e os `inside` e `step_on` dos plugins. Para uma que o plugin move, uma vez por tick depois do movimento. Um portal a leva no seu próximo tick. Uma sem física não é afetada por nenhum.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 405 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_block_effects(uint64_t ctx, uint64_t entity, uint32_t alive, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade. |
+| `alive` | `bool` | Se conta como entidade viva, sobre a qual agem placas de pressão de pedra, arbustos de frutas, fogueiras e blocos de magma. |
+
+Resultado: `bytes`. O que a feriria, em ordem: para cada um, o ID em tempo de execução de um tipo de dano, um `u32` little-endian, e quanto, um `f32` little-endian. Ela não sofre esse dano, e seus `fire_ticks` são definidos e apagados, mas não descontados: as duas coisas cabem ao plugin.
+
+## live_may_build_as
+
+`live_may_build` para alguém que não precisa estar no servidor, pelo seu UUID: se é operador, ou a posição está fora da proteção do ponto de nascimento, e dentro da borda e da altura do mundo, onde nenhum `world_guards_set` de um plugin o impede de construir ou quebrar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 406 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_may_build_as(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, int32_t x, int32_t y, int32_t z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Seu UUID. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_block_boxes
+
+Dá a um bloco do plugin caixas próprias onde ele está, no lugar do `collision` e do `outline` do seu estado: elas param o que se move, os projéteis as atingem e as linhas que seguem contornos, também as de `live_clip`, as encontram. Se o estado tem um `collision` vazio, são só o seu `outline`, e nada que se move é parado por elas, projéteis inclusive. Para um bloco cuja definição tem `own_shape`, senão `unsupported`. Somem com o bloco, sua entidade de bloco ou seu chunk, e não são salvas nem enviadas aos clientes: defina-as quando a entidade de bloco carregar e quando mudar aquilo de que dependem. O que fica em cima do bloco ou pende dele ainda segue seu `support`. `not_found` se o chunk não está carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 407 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_boxes(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* boxes_ptr, size_t boxes_len, uint32_t set);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `boxes` | `bytes` | Até 64 caixas, cada uma `x0`, `y0`, `z0`, `x1`, `y1`, `z1` como `f32` little-endian em dezesseis avos de bloco, de -16 a 32. Nenhuma para um bloco que nada encontra. |
+| `set` | `bool` | False para voltar à forma do seu estado, sem caixas. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_may_use
+
+Se o modo de jogo de um jogador o deixa usar uma pilha em um bloco ou quebrar o bloco com ela, `mayUseItemAt` e `blockActionRestricted`: sempre onde ele pode construir e, do contrário, no modo aventura, quando o `can_place_on` ou o `can_break` da pilha inclui o bloco. Um espectador não quebra nada. A proteção do ponto de nascimento e a borda do mundo cabem a `live_may_build`. `not_found` se o chunk não está carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 408 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_may_use(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len, uint32_t breaks);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `x` | `i32` | O X do próprio bloco, não do lugar ao lado. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `stack` | `bytes` | A pilha, ou nada para uma mão vazia. |
+| `breaks` | `bool` | Se é para quebrar o bloco; senão, para usar a pilha nele. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_entity_swing
+
+Balança o braço de um jogador, uma criatura ou um suporte de armaduras para quem os vê, `swing` com `SwingAnimation.DEFAULT`. Como no vanilla, nada é enviado enquanto um balanço anterior está na primeira metade, nem para um jogador cujo item nessa mão tem `swings` false. A força de ataque do jogador fica como está. `bad_argument` para o que não é vivo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 409 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_swing(uint64_t ctx, uint64_t entity, uint32_t hand, uint32_t to_self);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | De quem é o braço. |
+| `hand` | `u32` | A mão: 0 principal, 1 secundária. |
+| `to_self` | `bool` | Se o cliente do próprio jogador também é avisado, para um balanço que ele não começou por si mesmo. Não é lido para os demais. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_map
+
+O que um mapa tem. `not_found` para um sem dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_map(uint64_t ctx, int32_t map, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | Seu ID, o `minecraft:map_id` de uma pilha. |
+
+Resultado: [`layout:LiveMap`](types.md#livemap). O mapa.
+
+## live_map_mark
+
+Põe uma marca em um mapa, ou muda a do plugin com essa chave: retorna se ela é mostrada, o que acontece a até 63 pixels do centro do mapa. Uma mais distante também é guardada. É salva com o mapa, também enquanto o plugin está ausente, e mostrada enquanto o plugin está carregado. Uma cópia que uma bancada de cartografia bloqueia também a tem; uma que ela amplia, não. Um cliente sem uma entrada para o tipo do plugin não a recebe. `not_found` para um mapa sem dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_map_mark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint64_t kind, double x, double z, const uint8_t* label_ptr, size_t label_len, const uint8_t* data_ptr, size_t data_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O ID do mapa. |
+| `key` | `str` | A chave da marca, de 1 a 256 bytes. As chaves de outros plugins são separadas. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Sua aparência, uma entrada de `map_decoration_type`, do plugin ou do vanilla. |
+| `x` | `f64` | O X no mundo. |
+| `z` | `f64` | O Z no mundo. |
+| `label` | `bytes` | O nome embaixo dela, um componente de texto NBT sem nome, ou nada. |
+| `data` | `bytes` | Até 32.768 bytes do próprio plugin, que `map_mark_check` e `live_map_mark_data` devolvem. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_map_unmark
+
+Tira de um mapa uma das marcas do plugin: retorna se havia uma com essa chave. `not_found` para um mapa sem dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_map_unmark(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O ID do mapa. |
+| `key` | `str` | A chave da marca. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_map_mark_data
+
+Os bytes do próprio plugin de uma das suas marcas. `not_found` se o mapa não tem essa marca, ou não tem dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 413 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_map_mark_data(uint64_t ctx, int32_t map, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O ID do mapa. |
+| `key` | `str` | A chave da marca. |
+
+Resultado: `bytes`. O que `live_map_mark` recebeu por último.
+
+## live_data_fix
+
+Atualiza um valor de uma versão anterior do jogo para a desta, como o servidor faz com seus próprios salvamentos. `kind` é `structure` para um modelo de estrutura inteiro, `DataFixTypes.STRUCTURE`, `text_component` para um texto, `block_state` para um estado de bloco, `Name` e `Properties`, ou `item_stack` para uma pilha com o que há nela. Um valor tão novo quanto esta versão volta como estava, assim como o que só um mod conhece. `not_found` para outro tipo, `bad_layout` se os bytes não são NBT e `bad_argument` se o valor não pode ser lido como esse tipo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 418 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_data_fix(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* nbt_ptr, size_t nbt_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `kind` | `str` | `structure`, `text_component`, `block_state` ou `item_stack`. |
+| `nbt` | `bytes` | O valor, NBT sem nome. |
+| `version` | `i32` | A versão de dados com que foi salvo, `DataVersion`. |
+
+Resultado: `bytes`. O valor como esta versão o tem, NBT sem nome.
+
+## live_block_placed
+
+Faz o que o bloco de uma posição faz depois de ser colocado, `Block.setPlacedBy` sem ninguém que o colocou: a outra metade de uma cama e de uma porta, o wither de um padrão completo, a linha de uma corda de armadilha, a energia de um bloco de comando. Chame-a depois de `live_block_set`. Um bloco que não tem nada a fazer nesse caso não faz nada. `conflict` se outro plugin protege a posição.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 419 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_block_placed(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `stack` | `bytes` | A pilha com que é colocado, ou nada. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_guarded
+
+Se o que outros plugins protegem com `world_guards_set` impede este plugin de mudar uma posição: o bloco, o que ele contém e as entidades nele, o que ali é recusado a `live_block_set`, `live_container_set`, `live_entity_remove` e semelhantes. Um plugin que move algo em duas chamadas pergunta antes; senão, o que não conseguiu tirar ele entrega mesmo assim. A metade de um baú duplo conta como protegida se qualquer uma das duas estiver. As proteções do próprio plugin não contam. As próprias entidades, e o que os próprios blocos contêm, ele pode mudar mesmo onde isto dá 2. O chunk não precisa estar carregado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.22 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `u32`. 0 se nenhuma proteção impede o plugin de mudar algo no mundo, e então não é preciso perguntar por outras posições antes da próxima chamada; 1 se alguma impede, mas não aqui; 2 se alguma impede aqui.
