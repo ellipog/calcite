@@ -256,6 +256,8 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | A packet has the hashes of items' components, which a plugin can make and compare with `HashedStack`. | It throws. | Working out Minecraft's hash of a component in the library. |
 | Loot tables can be rolled with Minecraft's `LootParams`. | It throws. Bukkit's loot tables work. | Minecraft's own classes for them in the library, on top of Bukkit's. |
 | `AttributeSupplier.getBaseValue` says what an entity's type has for an attribute. | It throws. | A table of each type's attributes from the server. |
+| `yRotO`, `xRotO`, `yBodyRotO` and `yHeadRotO` say how any entity was turned a tick ago, and `xo`, `yo` and `zo` where a player was. | They do for one of a class of the plugin's own. Of any other they say how it's turned now, and of a player where they are now. | The server keeping both for plugins. |
+| A display, an interaction or an armor stand that a plugin makes with `new` and has shown in packets keeps its number when it's put into a world. | The server gives it another number then. | Putting an entity into a world under a number a plugin took. |
 
 ## Connections and their packets
 
