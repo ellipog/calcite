@@ -184,7 +184,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `whole_world` | 28 | nej | Nå alla spelare, block och entiteter på servern från alla anrop. Pluginens händelser, kommandon, uppgifter, meddelanden och asynkrona resultat körs i omfånget `server`, på en tråd medan ingen region tickar. |
 | `hold_tick` | 30 | nej | Ta upp till 5 sekunder på en tick, som kod skriven för Paper kan, där ett annat plugin skulle stoppas vid sin tickbudget. Servern väntar på det, och loggen säger när det hände. Med `require-trusted-plugins=true` krävs operatörens beviljande eller ett betrott plugin. |
 | `data_folder` | 29 | nej | Läsa och skriva mappen som `data_folder` anger i `plugin.toml`, `plugins/<data_folder>/`, med anrop som svarar direkt. Med `require-trusted-plugins=true` måste operatören ge behörigheten, eller så måste pluginen vara betrodd. |
-| `tcp_listen` | 31 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `tcp_listen` | 32 | nej | Öppna TCP-portar och ta emot anslutningarna som kommer, på det som `listen` i `plugins/capabilities.toml` tillåter. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 
 ### Importer efter behörighet {#imports-by-capability}
 

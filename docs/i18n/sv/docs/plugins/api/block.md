@@ -360,7 +360,7 @@ Ett blocks biom, ljus, redstonesignaler och klimat, och om ett tillstånd skulle
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.21 | region, server | ingen | `core` | versionstålig |
+| 582 | 1.21 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Gör något med ett block så som spelet gör det, när steget som gjorde anrope
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.21 | region, server | `world_write` | `core` | versionstålig |
+| 583 | 1.21 | region, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. De
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.21 | region, server | ingen | `core` | versionstålig |
+| 584 | 1.21 | region, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.21 | server | ingen | `core` | versionstålig |
+| 590 | 1.21 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);

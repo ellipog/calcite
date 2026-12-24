@@ -92,7 +92,7 @@ Gives a player permission nodes or takes them from them, whatever their level, t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 307 | 1.21 | region, global, server | `player_admin` | `core` | version-resilient |
+| 507 | 1.21 | region, global, server | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);

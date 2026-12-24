@@ -184,7 +184,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `whole_world` | 28 | いいえ | どの呼び出しからでも、サーバー上のすべてのプレイヤー、ブロック、エンティティに届きます。プラグインのイベント、コマンド、タスク、メッセージ、非同期結果は、どのリージョンもティックしていない間に 1 つのスレッドで `server` スコープとして実行されます。 |
 | `hold_tick` | 30 | いいえ | Paper 用に書かれたコードのように、1 ティックに最大 5 秒かけられます。ほかのプラグインならティックの予算で止められるところです。サーバーは待ち、待ったことをログに書きます。`require-trusted-plugins=true` では、管理者の許可か信頼済みのプラグインであることが必要です。 |
 | `data_folder` | 29 | いいえ | `plugin.toml` の `data_folder` で指定したフォルダー `plugins/<data_folder>/` を、その場で結果が返る呼び出しで読み書きします。`require-trusted-plugins=true` では、運営者の許可か、信頼済みのプラグインであることが必要です。 |
-| `tcp_listen` | 31 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
+| `tcp_listen` | 32 | いいえ | TCP ポートを開き、届いた接続を受け付けます。対象は `plugins/capabilities.toml` の `listen` が許可するものです。`require-trusted-plugins=true` の場合は、信頼済みプラグインにも明示的な許可が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 

@@ -169,7 +169,7 @@ Detiene el servidor hasta que una de las operaciones del plugin tiene un resulta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 410 | 1.21 | global, server | `hold_tick` | `async_io` | independiente de la versión del protocolo |
+| 610 | 1.21 | global, server | `hold_tick` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Escucha conexiones TCP. El primer resultado dice que el puerto está abierto, co
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | independiente de la versión del protocolo |
+| 614 | 1.21 | global, server | `tcp_listen` | `async_io` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

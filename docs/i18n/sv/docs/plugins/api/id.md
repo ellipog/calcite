@@ -107,7 +107,7 @@ ID:na i ett register, även de från datapaket och plugins, eller ID:na för des
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 524 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Posterna i en tagg, så som datapaketen definierar den nu. `not_found` om regist
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 539 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ En post i ett register som datapaket definierar, till exempel en förtrollning, 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 549 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Alla block med sina tillstånd och egenskaper, att läsa en gång: med dem kan e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 580 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ Hur varje blocktillstånd är, var det än står, att läsa en gång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 581 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

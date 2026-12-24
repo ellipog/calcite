@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 400 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 600 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 401 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 601 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 602 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 403 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 603 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 604 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 405 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 605 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t dro
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 406 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 606 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t settin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 407 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 607 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ SQLite のバックアップと同じように、データベースをデータ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 408 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 608 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 609 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);

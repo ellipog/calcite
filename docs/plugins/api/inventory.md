@@ -264,7 +264,7 @@ Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 316 | 1.21 | region, global, server | none | `core` | version-resilient |
+| 516 | 1.21 | region, global, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -282,7 +282,7 @@ The menu a player has open, with what this call changed of it. Their own invento
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 325 | 1.21 | server | none | `core` | version-resilient |
+| 525 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -300,7 +300,7 @@ The inventory of anything that has one. What's put in it applies when the call r
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 326 | 1.21 | server | none | `core` | version-resilient |
+| 526 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -318,7 +318,7 @@ Every slot of an inventory at once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 327 | 1.21 | server | none | `core` | version-resilient |
+| 527 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -336,7 +336,7 @@ Opens a menu for a player when the call returns, unless a `container_open` handl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 328 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 528 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -358,7 +358,7 @@ Closes the menu a player has open when the call returns.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 329 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 529 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -376,7 +376,7 @@ Changes the title of the menu a player has open, which is sent to them again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 330 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 530 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -395,7 +395,7 @@ Sends a player everything in their inventory and the menu they have open again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 331 | 1.21 | server | none | `core` | version-resilient |
+| 531 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -413,7 +413,7 @@ One of the numbers a menu shows besides its items, such as how far a furnace's a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 332 | 1.21 | server | none | `core` | version-resilient |
+| 532 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -432,7 +432,7 @@ Changes one of those numbers. In a menu that keeps it, such as an anvil's cost, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 333 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 533 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -452,7 +452,7 @@ Tells whether one of this plugin's containers changed, without reading it. `not_
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 337 | 1.21 | server | none | `core` | version-resilient |
+| 537 | 1.21 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -470,7 +470,7 @@ An item stack an older version of Minecraft saved, as this one saves it. `bad_ar
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 338 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 538 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -489,7 +489,7 @@ Changes what a merchant's menu sells, where the plugin opened it with `offers`. 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 348 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 548 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -509,7 +509,7 @@ An item stack as a packet to a client has it, for one that a plugin writes: how 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 420 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 620 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -527,7 +527,7 @@ The item stack that a packet to a client has at a place. `bad_argument` where th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 421 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+| 621 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -545,7 +545,7 @@ Closes the menu a player has open when the call returns, without telling their c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.21 | server | `world_write` | `core` | version-resilient |
+| 622 | 1.21 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

@@ -184,7 +184,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `whole_world` | 28 | 否 | 从任何调用中访问服务器上的所有玩家、方块和实体。插件的事件、命令、任务、消息和异步结果在 `server` 作用域中运行，于没有区域执行刻处理时在单个线程上执行。 |
 | `hold_tick` | 30 | 否 | 像为 Paper 编写的代码那样，在一刻内最多耗时 5 秒，而其他插件会在用完刻预算时被终止。服务器会等待它，并在日志中说明。`require-trusted-plugins=true` 时，需要管理员授予，或该插件受信任。 |
 | `data_folder` | 29 | 否 | 通过即时返回结果的调用，读写 `plugin.toml` 中 `data_folder` 指定的文件夹 `plugins/<data_folder>/`。启用 `require-trusted-plugins=true` 时，需要服主授权，或插件受信任。 |
-| `tcp_listen` | 31 | 否 | 打开 TCP 端口并接受到来的连接，范围以 `plugins/capabilities.toml` 中的 `listen` 所允许的为准。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
+| `tcp_listen` | 32 | 否 | 打开 TCP 端口并接受到来的连接，范围以 `plugins/capabilities.toml` 中的 `listen` 所允许的为准。设为 `require-trusted-plugins=true` 时，即使是受信任的插件也需要显式授权。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 

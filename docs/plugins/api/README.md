@@ -184,7 +184,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `whole_world` | 28 | no | Reach every player, block and entity on the server from any call. The plugin's events, commands, tasks, messages and async results run in the `server` scope, on one thread while no region ticks. |
 | `hold_tick` | 30 | no | Take up to 5 seconds over a tick, as code written for Paper may, where another plugin would be stopped at its tick budget. The server waits for it, and the log says when it did. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
 | `data_folder` | 29 | no | Read and write the folder `data_folder` names in `plugin.toml`, `plugins/<data_folder>/`, with calls that answer at once. With `require-trusted-plugins=true`, needs the operator's grant or a trusted plugin. |
-| `tcp_listen` | 31 | no | Open TCP ports and take the connections that come, on what `listen` in `plugins/capabilities.toml` allows. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
+| `tcp_listen` | 32 | no | Open TCP ports and take the connections that come, on what `listen` in `plugins/capabilities.toml` allows. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 
 ### Imports by capability
 

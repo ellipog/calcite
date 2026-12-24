@@ -192,7 +192,7 @@ O placar do mundo como está agora, sem o que esta chamada pediu para mudar: o c
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 508 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Muda o placar do mundo quando a chamada termina, na ordem dada, como fazem `/sco
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.21 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 509 | 1.21 | global, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ Uma das listas que dizem quem pode entrar e o que pode fazer, sem o que esta cha
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.21 | region, global, net, server | `moderation` | `core` | independente da versão do protocolo |
+| 510 | 1.21 | region, global, net, server | `moderation` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Muda uma dessas listas quando a chamada termina e a salva. Ninguém é avisado, 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.21 | global, server | `moderation` | `core` | independente da versão do protocolo |
+| 511 | 1.21 | global, server | `moderation` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ As configurações com que o servidor roda agora, pelos nomes em `server.propert
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.21 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
+| 512 | 1.21 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Muda uma configuração e o que ela faz quando a chamada termina, e a grava em `
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.21 | global, server | `console` | `core` | independente da versão do protocolo |
+| 513 | 1.21 | global, server | `console` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ O número que o jogo dá ao formato de seus dados salvos, que aumenta a cada ver
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
+| 515 | 1.21 | region, global, worldgen, net, storage, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ Os pacotes de dados que o servidor encontrou e quais deles estão ativados, como
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.21 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
+| 641 | 1.21 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);

@@ -162,7 +162,7 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 611 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 612 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);

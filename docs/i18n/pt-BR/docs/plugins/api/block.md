@@ -360,7 +360,7 @@ O bioma, a luz, os sinais de redstone e o clima de um bloco, e se um estado pode
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 382 | 1.21 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 582 | 1.21 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -380,7 +380,7 @@ Faz algo com um bloco como o jogo faz, quando termina o passo que fez a chamada,
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 383 | 1.21 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 583 | 1.21 | region, server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ O que um bloco soltaria se fosse quebrado, sem quebrá-lo. O que depende do acas
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 384 | 1.21 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 584 | 1.21 | region, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ O contorno de um estado de bloco, como o vê um jogador que olha para ele. `bloc
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 390 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 590 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);

@@ -162,7 +162,7 @@ Says how big the disk is that a file or folder is on, and how much of it is free
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 611 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Sets when a file or folder was last changed, without changing what it holds. The
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
+| 612 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | version-resilient |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);

@@ -592,7 +592,7 @@ Opens a custom payload channel in play, at any time, once the call is over. Unli
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.21 | global, server | `modded_clients` | `core` | version-resilient |
+| 504 | 1.21 | global, server | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +610,7 @@ Lets go of a channel the plugin opened with `channel_open`. Clients are told onc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.21 | global, server | `modded_clients` | `core` | version-resilient |
+| 505 | 1.21 | global, server | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +628,7 @@ Sends a player a custom payload on a channel the plugin opened with `channel_ope
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.21 | region, global, server | `modded_clients` | `core` | version-resilient |
+| 506 | 1.21 | region, global, server | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);

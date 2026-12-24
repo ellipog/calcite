@@ -15,7 +15,7 @@ Abre una base de datos o la crea. La carpeta que la contiene debe existir. Un pl
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 400 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 600 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ Cierra una base de datos y elimina sus sentencias. Una transacción que quede ab
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 401 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 601 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Ejecuta todas las sentencias de un texto, sin dar sus filas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 402 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 602 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ Compila la primera sentencia de un texto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 403 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 603 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Ejecuta una sentencia hasta que termina o ha dado filas suficientes. El código 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 404 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 604 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ Hace que una sentencia vuelva a su inicio y suelte sus bloqueos, o la elimina. E
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 405 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 605 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Cambia un ajuste de la conexión de una base de datos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 406 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 606 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ Dice de dónde vienen las columnas de las filas de una sentencia.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 407 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 607 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ Copia una base de datos en un archivo de la carpeta de datos, o un archivo así 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 408 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 608 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Devuelve la respuesta de una llamada que siguió fuera del tick, una sola vez.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 409 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+| 609 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
