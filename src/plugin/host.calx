@@ -25,7 +25,7 @@ import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
-import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK}
+import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_id as gear_effect_id}
@@ -970,6 +970,21 @@ pub struct LiveAct {
     pub earlier: List<PlayerChange> = []
 }
 
+// Whether a line begins with a command whoever runs it has.
+fn known_line(is_known: bool) -> Tag {
+    var said = JavaHashMap<String, Tag>()
+    said.insert(String("known"), Tag.Byte(if is_known { 1 } else { 0 }))
+    return Tag.Compound(said)
+}
+
+// One that does and can't be read, and why.
+fn faulty_line(fault: String) -> Tag {
+    var said = JavaHashMap<String, Tag>()
+    said.insert(String("known"), Tag.Byte(1))
+    said.insert(String("fault"), Tag.Str(fault.copy()))
+    return Tag.Compound(said)
+}
+
 /// What a call in the server scope did that the server does as it ends, for a command it runs before that,
 /// which goes after it (D2905): each change to a player with the slot of the plugin whose it is.
 pub struct Staged {
@@ -1004,6 +1019,10 @@ pub enum LiveRun {
     Ran(Tag)
     /// Nothing's done, and it has to wait: why, as `command_run_now` says it.
     Waits(String)
+    /// A command runs, whose queue has it now, or it's none whoever runs it has.
+    Queued(bool)
+    /// It can't be read, with what's wrong. Nothing's done and nobody's told.
+    Faulty(String)
     Refused(i32)
 }
 
@@ -1022,6 +1041,23 @@ pub interface LentLive {
         _ = ask
         _ = draws
         return LiveRun.Waits("busy")
+    }
+    /// Gives a command to the queue of the one that runs, or none where none does.
+    fn queued(self, ask: LiveCommand) -> LiveRun? {
+        _ = ask
+        return none
+    }
+    /// Has that queue call the plugin `plugin` back with `number`, and says whether there's one.
+    fn turn(self, plugin: String, number: i64) -> bool {
+        _ = plugin
+        _ = number
+        return false
+    }
+    /// What keeps a line from being run however long it waits: whoever runs it is gone or hasn't the command, or
+    /// it can't be read. None where nothing does.
+    fn check(self, ask: LiveCommand) -> LiveRun? {
+        _ = ask
+        return none
     }
 }
 
@@ -4795,11 +4831,12 @@ impl CoreHost {
     }
 
     // The world as it is, for a call in the server scope (CAL-2835). A native plugin's calls run on
-    // its own heap, which what the server makes for one can't go on, as for `chunk_load`.
-    fn live(self) -> dyn LentLive? {
+    // its own heap, which what the server makes for one can't go on, as for `chunk_load`. `natives`
+    // is for what the server only looks up, without a queue, which a native plugin may ask for too.
+    fn live(self, natives: bool = false) -> dyn LentLive? {
         let s = unsafe { state_at(self.state) }
         var found: dyn LentLive? = none
-        if not s.value.native {
+        if natives or not s.value.native {
             if let b = s.value.bindings {
                 if b.whole and b.subject == none and not b.serving and b.mob == none { found = b.live.copy() }
             }
@@ -4837,7 +4874,7 @@ impl CoreHost {
         if let b = s.value.bindings {
             draws = b.draws
             // Those run in the plugins' own turn, as commands and tasks do.
-            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_RESTART_HANDOFF or e.event == EVENT_PLAYER_JOIN, none => true }
+            is_free = match b.event { some(e) => [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_RESTART_HANDOFF, EVENT_PLAYER_JOIN, EVENT_TICK_START, EVENT_TICK_END].contains(e.event), none => true }
         }
         var orders = List<EntityOrder>()
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
@@ -4914,6 +4951,28 @@ impl CoreHost {
         return self.queue_entity(entity, EntityAction.Act(act.copy(), with.copy()), true, size, waits)
     }
 
+    // Keeps what's passed since `wall` and `cpu` off the plugin's budgets.
+    fn kept_off(self, wall: u64, cpu: u64) {
+        let s = unsafe { state_at(self.state) }
+        var clocks = List<u64>()
+        if let b = s.value.bindings {
+            // On a set clock no time passes in the host, so there's none to give back.
+            if b.folder_clock != 0 { clocks.push(b.folder_clock) }
+            if b.folder_clock != 0 and b.service_clock != 0 { clocks.push(b.service_clock) }
+        }
+        unsafe { _ = s.into_ptr() }
+        if not clocks.is_empty() { off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu)) }
+    }
+
+    // Has `ask` run as a player, with what the plugin says of their permissions by now.
+    fn runs_as(self, ask: mut LiveCommand, at: u64, token: CtxToken, p: AbiHandle) {
+        ask.player = p.raw
+        let h = unsafe { services_at(at) }
+        ask.given = h.value.given_now(token, p)
+        unsafe { _ = h.into_ptr() }
+        if let seen = self.lookup(p) { ask.as_operator = made_operator(ask.staged.players.map(|c| c.1.copy()), Uuid { most: seen.info.uuid_most, least: seen.info.uuid_least }) }
+    }
+
     // Runs `line` before the call goes on, as the player `player` or as `from` says (D2905), after what the
     // call did so far. Where it can't, it's queued as the two above queue one, and the answer says why.
     fn run_now(mut self, ctx: CtxToken, player: AbiHandle?, from: JavaHashMap<String, Tag>, line: String, out: mut List<u8>) -> i32 {
@@ -4941,15 +5000,28 @@ impl CoreHost {
                 unsafe { _ = e.into_ptr() }
             }
             unsafe { _ = s.into_ptr() }
-            if let p = player {
-                ask.player = p.raw
-                let h = unsafe { services_at(at) }
-                ask.given = h.value.given_now(token, p)
-                unsafe { _ = h.into_ptr() }
-                if let seen = self.lookup(p) { ask.as_operator = made_operator(ask.staged.players.map(|c| c.1.copy()), Uuid { most: seen.info.uuid_most, least: seen.info.uuid_least }) }
+            if let p = player { self.runs_as(mut ask, at, token, p) }
+            // While a command runs this one is its queue's, whatever the call did and whoever listens.
+            // What the command takes isn't the plugin's time, as a chunk's load isn't.
+            let wall = call_begins_ns()
+            let cpu = unsafe { cx_clock_thread_cpu_ns() }
+            let h = unsafe { services_at(at) }
+            let is_after = h.value.lines_wait()
+            unsafe { _ = h.into_ptr() }
+            var answer = live.queued(ask) ?? if is_after { LiveRun.Waits("before") } else if goes { live.command(ask, mut draws) } else { LiveRun.Waits("busy") }
+            // One that can't be read never waits.
+            if let LiveRun.Waits(_) = answer {
+                if let kept = live.check(ask) { answer = kept }
             }
-            let answer = if goes { live.command(ask, mut draws) } else { LiveRun.Waits("busy") }
+            self.kept_off(wall, cpu)
             match answer {
+                LiveRun.Queued(known) => {
+                    var said = JavaHashMap<String, Tag>()
+                    if known { said.insert(String("later"), Tag.Str("command")) }
+                    said.insert(String("known"), Tag.Byte(if known { 1 } else { 0 }))
+                    return live_answer(LiveAnswer.Done(Tag.Compound(said)), mut out)
+                },
+                LiveRun.Faulty(fault) => return live_answer(LiveAnswer.Done(faulty_line(fault)), mut out),
                 LiveRun.Ran(said) => {
                     // The call goes on with everything as it is now, and none of it waits any more.
                     let now = live.players()
@@ -5825,6 +5897,14 @@ pub fn generation_nbt(nbt: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
     return fields.copy()
 }
 
+// Whether `argument_look` is asked to find a profile.
+fn finds_profile(ask: JavaHashMap<String, Tag>) -> bool {
+    if not ask.contains("do") or not ask.contains("type") { return false }
+    let Tag.Str(what) = ask["do"] else return false
+    let Tag.Str(name) = ask["type"] else return false
+    return what == "find" and name.trim_prefix("minecraft:") == "game_profile"
+}
+
 // Whether `v` is a point in the world's bounds, as `player_teleport` takes them.
 fn in_world(v: Vec3) -> bool {
     if not (v.x.is_finite() and v.y.is_finite() and v.z.is_finite()) { return false }
@@ -6410,12 +6490,7 @@ impl HostV1 for CoreHost {
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = drawn.into_ptr() }
-        // On a set clock no time passes in the host, so there's none to give back.
-        if frame.folder_clock != 0 {
-            var clocks: List<u64> = [frame.folder_clock]
-            if frame.service_clock != 0 { clocks.push(frame.service_clock) }
-            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
-        }
+        self.kept_off(wall, cpu)
         return if full { 1 } else { 0 }
     }
 
@@ -8399,6 +8474,30 @@ impl HostV1 for CoreHost {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
         return self.live_act(AbiHandle { raw: 0 }, dim, act, Tag.Compound(given), with.len(), mut out)
+    }
+
+    // One argument of a command by itself (CAL-2839). A profile may have to be asked of Mojang, which
+    // takes a queue, so a native plugin can't, and the time that takes isn't the plugin's.
+    fn argument_look(mut self, ctx: CtxToken, ask: List<u8>, out: mut List<u8>) -> i32 {
+        if ask.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let given = match generation_nbt(ask) { ok(v) => v, err(e) => return e }
+        let live = self.live(natives: true) else return STATUS_WRONG_PHASE
+        let is_profile = finds_profile(given)
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let clocks = if let b = s.value.bindings { (b.folder_clock, b.service_clock) } else { (0u64, 0u64) }
+        unsafe { _ = s.into_ptr() }
+        if is_profile and native { return STATUS_UNSUPPORTED }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let status = live_answer(live.read(0, "argument", Tag.Compound(given)), mut out)
+        // On a set clock no time passes in the host, so there's none to give back.
+        if is_profile and clocks.0 != 0 {
+            var cells: List<u64> = [clocks.0]
+            if clocks.1 != 0 { cells.push(clocks.1) }
+            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
+        return status
     }
 
     fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
@@ -11298,6 +11397,48 @@ impl HostV1 for CoreHost {
         if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
         if self.lookup(player) == none { return STATUS_STALE_HANDLE }
         return self.run_now(ctx, some(player), JavaHashMap<String, Tag>(), line, mut out)
+    }
+
+    fn command_turn(mut self, ctx: CtxToken, number: i64, out: mut bool) -> i32 {
+        _ = ctx
+        out = false
+        let live = self.live() else return STATUS_OK
+        let s = unsafe { state_at(self.state) }
+        let id = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        out = live.turn(id, number)
+        return STATUS_OK
+    }
+
+    fn command_check(mut self, ctx: CtxToken, from: List<u8>, line: String, out: mut List<u8>) -> i32 {
+        _ = ctx
+        out.clear()
+        if from.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        let given = if from.is_empty() { JavaHashMap<String, Tag>() } else { match generation_nbt(from) { ok(v) => v, err(e) => return e } }
+        let live = self.live() else return STATUS_WRONG_PHASE
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var s = unsafe { state_at(self.state) }
+        var ask = LiveCommand { plugin: s.value.id.copy(), owner: 0, line: line.copy(), from: given.copy() }
+        if let b = s.value.bindings { ask.owner = usize(b.plugin) }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            if let staged = e.value.before_command(ask.owner) { ask.staged = staged }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        if let Tag.Long(raw) = given.find("player") {
+            let p = AbiHandle { raw: u64.wrap(raw) }
+            if not p.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+            self.runs_as(mut ask, at, token, p)
+        }
+        let answer = match live.check(ask) {
+            some(LiveRun.Refused(status)) => return status,
+            some(LiveRun.Faulty(fault)) => faulty_line(fault),
+            some(LiveRun.Queued(_)) => known_line(false),
+            _ => known_line(true),
+        }
+        return live_answer(LiveAnswer.Done(answer), mut out)
     }
 
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {

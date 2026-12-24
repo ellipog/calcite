@@ -96,7 +96,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `arg_parsed<T>(cmd, name)` | 一个插件参数，由 `T.parse_arg` 读取。 |
 | `need(value, name)` | 该值；必需参数缺失时，失败并给出“missing argument”。 |
 | `reply(ctx, text, failure)` | 向发送者发送 `text`，`failure` 为 true 时显示为红色。 |
-| `suggest(ctx, options)` | 答复补全请求。只发送前 1000 个选项，它们会替换整个参数。要补全 `greedy` 参数中靠后的单词，请把输出设为包含 `options` 和 `from` 的复合标签，`from` 是该单词之前的 UTF-16 单元数。 |
+| `suggest(ctx, options)` | 答复补全请求。只发送前 1000 个选项，它们会替换整个参数。要补全 `greedy` 参数中靠后的单词，请把输出设为包含 `options` 和 `from` 的复合标签，`from` 是该单词之前的 UTF-16 单元数。其中的选项本身也可以是复合标签，包含它的 `text`、作为文本组件的 `tooltip`，以及用于排序的 `number`。 |
 | `command_spec(path, args, optional_from, permission, scope)` | 构建 `command_register` 接受的规格。每个参数由 `arg_spec` 构建。 |
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。
@@ -153,6 +153,83 @@ impl Part for KitCommand {
 
 用路径 `["/set"]` 或 `@command("/set")` 注册的命令，在聊天栏中是 `//set`，带上插件 ID 则是 `/<plugin>:/set`。控制台和 RCON 会去掉行首的一个 `/`，所以在那里也输入 `//set`。函数文件中的行不能以 `/` 开头，请写成 `<plugin>:/set`。`command_run_console` 会原样使用传入的行，所以在那里写 `/set`。旧版服务器会以 `bad_layout` 拒绝这样的名称。
 
+### 单独查看一个参数 {#one-argument-by-itself}
+
+拥有 `whole_world` 并用自己的代码读取命令的插件，可以让服务器查看单个参数。它用 `greedy_string` 注册命令，再就这一行的每个部分询问 `argument_look`。服务器用自身命令的读取和补全来回答，因此选择器、方块或物品的读法与原版相同，错误也相同。下面的代码查找选择器所指的玩家：
+
+```calx
+import calcite.{AbiError, Entity, ServerCtx}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag, decode_any}
+
+pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<Entity> ! AbiError {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("players"), Tag.Byte(1))
+    var by = LinkedMap<String, Tag>()
+    by.insert(String("entity"), Tag.Long(i64.wrap(who.raw)))
+    by.insert(String("selectors"), Tag.Byte(1))
+    var ask = LinkedMap<String, Tag>()
+    ask.insert(String("do"), Tag.String(String("find")))
+    ask.insert(String("type"), Tag.String(String("entity")))
+    ask.insert(String("props"), Tag.Compound(props))
+    ask.insert(String("text"), Tag.String(line.copy()))
+    ask.insert(String("at"), Tag.Int(at))
+    ask.insert(String("by"), Tag.Compound(by))
+    let bytes = try ctx.argument_look(to_bytes(Tag.Compound(ask)))
+    var start: usize = 0
+    let ok(said) = decode_any(bytes, mut start) else return []
+    let Tag.LongArray(found) = said.get("found") ?? Tag.End else return []
+    return found.map(|raw| Entity { raw: u64.wrap(raw) })
+}
+```
+
+所问的是一个 NBT 复合标签：
+
+| 键 | 内容 |
+| --- | --- |
+| `do` | `read`、`suggest`、`find` 或 `test`。 |
+| `type` | 参数的类型：除 `score_holder` 以外的所有原版类型，例如 `entity` 或 `block_predicate`。Brigadier 的文本类型是 `word`、`quoted_string` 和 `greedy_string`。 |
+| `props` | 该类型接受的设置，与规格中相同。`vec3` 和 `vec2` 还接受 byte `center`，为 0 时整数保持不变，不移到方块中央。`time` 接受 `min`。 |
+| `text` | 这一行文本，最多 32,767 个 UTF-16 单元。 |
+| `at` | 参数在 `text` 中开始的位置，省略时为 0。 |
+| `by` | 说明由谁询问的复合标签：`entity` 是实体的句柄；`world`、`pos` 和 `turn`（偏航角和俯仰角）用于不在该实体所在处的情况；byte `selectors` 为 1 表示可以使用 `@a` 之类的选择器。服务器不会为此检查权限，请先自行检查。没有 `by` 时为控制台，且不能使用选择器。 |
+| `world`、`pos` | 用 `block_predicate` 检验的方块。 |
+| `item` | 用 `item_predicate` 检验的物品堆。 |
+
+回答也是一个复合标签：
+
+| `do` | 回答 |
+| --- | --- |
+| `read` | `end` 是参数在 `text` 中结束的位置，`value` 是它的内容。指向某个需要查找的对象的参数没有 `value`。 |
+| `suggest` | `options` 中每一项都有 `text`，有提示时带 `tooltip`，是数字时带 `number`；`start` 和 `end` 是它们所替换的 `text` 部分。只给出前 16,384 项，更多时 `total` 说明总数。 |
+| `find` | `found`：选择器选中的实体的句柄、`game_profile` 中每名玩家的 `uuid` 和 `name`、坐标所指的位置、`rotation` 的偏航角和俯仰角、`angle` 的数值，或填入选择器所选名称后的 `message` 文本。 |
+| `test` | `passed`：1 或 0；方块所在区块未加载时为 -1。 |
+
+如果参数无法读取，或它应指向的那一个实体不存在，回答中只有 `error`（原版的消息，为文本组件）和 `cursor`（它在 `text` 中的位置，没有时为 -1）。位置按 UTF-16 单元计算，与 Brigadier 相同。
+
+### 玩家看到的内容 {#what-a-player-is-shown}
+
+客户端根据服务器发来的命令树补全和检查命令。接收 `greedy_string` 并自行读取整行的插件，仍然可以向客户端显示其命令真正的参数。每当玩家的客户端即将收到命令时，`"commands_sent"` 会带着 `trees` 触发，它起初是空列表。为每个要以其他方式显示的命令添加一个复合标签，并保留其他插件添加的内容：
+
+| 键 | 内容 |
+| --- | --- |
+| `commands` | `command_register` 为这些命令返回的句柄列表。 |
+| `nodes` | 命令树的节点列表，第一个是命令本身。列表为空时，不向玩家显示该命令。 |
+
+节点是一个复合标签：
+
+| 键 | 内容 |
+| --- | --- |
+| `name` | 单词，或参数的名称。 |
+| `parser`、`props` | 参数的类型及其设置，与 `argument_look` 中相同。`pattern`、`score_holder` 以及战利品、槽位来源和数值提供器的类型无法显示。没有 `parser` 的节点是单词。 |
+| `suggest` | 设为 `ask_server` 时由插件补全该参数，与规格中相同。 |
+| `runs` | 命令可以在此结束时为 byte 1。 |
+| `restricted` | 有些玩家不能使用时为 byte 1。此时在聊天中点击运行之前，客户端会先询问。 |
+| `children` | 可以跟在后面的节点在 `nodes` 中的索引。 |
+| `redirect` | 某个节点的索引，由它的子节点跟在本节点之后；-1 表示所有命令，如 `execute run` 之后。 |
+
+服务器仍按注册时的方式读取命令，因此这并不决定谁能运行它。客户端无法使用的树，例如成环的树或含有不存在的解析器的树，会被略去，并在日志中给出警告。这时玩家看到的是命令注册时的参数。同一玩家的所有树合计最多 8,192 个节点。
+
 ## 权限节点 {#permission-nodes}
 
 `@permission("node")` 用于空结构体，在加载时注册该节点。该结构体会获得 `node()` 和 `check(ctx, player)`，后者调用 `permission_check`。节点长 1 到 128 字节，由小写字母、数字、`_` 和 `-` 组成，各部分以点分隔，如 `homes.use` 或 `homes.admin.reload`。
@@ -180,10 +257,13 @@ impl Part for KitCommand {
 | `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。在 `"player_quit"` 中请求的命令会在玩家仍在场时执行，它对玩家的改动会被保存。全局实例。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
 | `command_add(spec)` | 在插件加载完成后注册命令，规格与 `command_register` 接受的相同。玩家最迟在下一个 tick 即可使用。失败的回调不会注册任何命令。全局实例。 | 与 `command_register` 相同；超过 4096 条命令时返回 `budget_exceeded`。 |
 | `command_remove(command)` | 撤回插件注册的命令。全局实例。 | 插件没有该命令时返回 `stale_handle`。 |
+| `argument_look(ask)` | 像服务器自身的命令那样，读取、补全、查找或检验[单个参数](#one-argument-by-itself)。它不改变任何东西。仅限服务器作用域。 | 没有这种询问或类型，或 `at` 不在文本中时返回 `bad_argument`。实体或世界已不存在时返回 `stale_handle`。文本超过 32,767 个 UTF-16 单元，或选择器选中超过 65,536 个实体时返回 `budget_exceeded`。服务器正处于某项操作中途、无法查看周围时返回 `wrong_phase`。原生插件请求 `find` 一个 `game_profile` 时返回 `unsupported`，因为可能需要询问 Mojang。 |
 | `command_names()` | 全部命令的名称，包括服务器自带的和插件的，为由字符串组成的 NBT 列表。插件的命令还会以 `<命名空间>:<名称>` 的形式出现。区域、全局实例和 net。 | 加载期间返回 `wrong_phase`。 |
 | `player_run_command(player, line)` | 将不带 `/` 的命令加入队列，在同步屏障处以玩家身份执行，如同玩家亲自输入，但不会触发 `"command_preprocess"`。玩家拥有请求时的权限，即使同一次调用随后将其收回。区域或全局实例。需要 `player_admin`。 | 空行或包含换行符时返回 `bad_argument`；玩家已离开时返回 `stale_handle`。 |
-| `command_run_now(from, line)` | 以控制台、实体或命令方块的身份运行命令，运行完才返回结果。不能这样做时（例如有插件监听该命令引发的事），会像上面那样排队，答复中的 `later` 给出原因。仅限服务器作用域。 | 与 `command_run_console` 相同；运行者已不在时为 `stale_handle`。 |
+| `command_run_now(from, line)` | 以控制台、实体或命令方块的身份运行命令，运行完才返回结果。当有命令正在运行时（例如在 `@command` 的处理函数中，或在命令引发的事件的处理函数中），与游戏一样，它会进入该命令的队列，在调用结束后运行：此时答复中的 `later` 为 `command`。不能这样做时（例如有插件监听该命令引发的事），会像上面那样排队，答复中的 `later` 给出原因。无法读取的行不会运行，答复中的 `fault` 说明问题所在。仅限服务器作用域。 | 与 `command_run_console` 相同；运行者已不在时为 `stale_handle`。 |
 | `player_run_command_now(player, line)` | 以玩家身份做同样的事。 | 与 `player_run_command` 相同。 |
+| `command_turn(number)` | 当有命令正在运行时，让其队列在轮到时回调插件：这是一次命令调用，其 `CommandInput.turn` 为该编号。没有命令在运行时返回 false。仅限服务器作用域。 | |
+| `command_check(from, line)` | 以 `known` 说明 `from` 所指的一方是否有该行开头的命令；该行无法读取时，以 `fault` 说明问题所在。`from` 与 `command_run_now` 相同，或带有 `player`。仅限服务器作用域。 | 对方已不在时为 `stale_handle`。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |

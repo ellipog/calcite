@@ -403,6 +403,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。1.21 以降のホストが送ります。 省略できます。 |
 | `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。1.21 以降のホストが送ります。 省略できます。 |
 | `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。1.21 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
@@ -437,6 +438,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.21 以降のホストが送ります。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_death
 
@@ -530,6 +532,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。1.11 以降のホストが送ります。 省略できます。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。着火した TNT とエンドクリスタルは、この時点ではもうありません。1.21 以降のホストが送ります。 省略できます。 |
 | `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。1.21 以降のホストが送ります。 省略できます。 |
+| `fire` | `bool` | はい | ブロックを壊した場所に火を残すかどうか。1.21 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_target
 
@@ -1312,6 +1316,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。 省略できます。 |
 | `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。 省略できます。 |
 | `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## entity_change_block
 
@@ -1390,6 +1395,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `seconds` | `f32` | はい | 燃える秒数。防具で短くなる前の値です。 |
 | `by` | [`handle:entity`](README.md#handles) | いいえ | 火をつけたエンティティ。燃えているゾンビ、矢、雷など。 省略できます。 |
 | `why` | `str` | いいえ | `entity`、`fire`、`lava`、`sun` のいずれか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## player_fish
 
@@ -1499,6 +1505,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
 | `amount` | `f32` | はい | ダメージ。`breaks` が真のときは、変えても効果はありません。 |
 | `breaks` | `bool` | いいえ | 壊れる直前かどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## hanging_break
 
@@ -1516,6 +1523,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `by` でない場合の、当たったもの。矢など。 省略できます。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージを受ける場合の、ダメージタイプ。 省略できます。 |
 | `item` | `bool` | いいえ | 額縁のアイテムだけが落とされ、額縁は残るかどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## entity_air
 
@@ -1590,6 +1598,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `why` | `str` | いいえ | どの攻撃でも起こる `hurt`、ダッシュやエンチャントで加わる `attack`、`sweep`、`shield`、矢そのものによる `projectile`、`explosion` のいずれか。 |
 | `strength` | `f64` | いいえ | 強さ。耐性で弱まる前の値です。 |
 | `push` | `vec3` | はい | 動きに加わる速度。1 tick あたりのブロック数です。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## client_payload
 
@@ -1650,6 +1659,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `commands` | `list:str` | はい | `/` を除いたコマンド名。 |
+| `trees` | `list:nbt` | はい | プラグイン自身のコマンドについて、登録時の引数の代わりにクライアントが表示する引数です。最初は空のリストで、ハンドルの `commands` と `nodes` を持つコンパウンドを追加します。ノードがなければ、クライアントにはそのコマンドが表示されません。サーバーは引き続き登録されたとおりにコマンドを読み取ります。 |
 
 ## client_options
 
@@ -1782,11 +1792,12 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
 | `lingering` | `bool` | いいえ | 残留ポーションかどうか。 |
 | `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果があれば、それを受けるもの。近くのモブとプレイヤーです。同じワールドのほかのものをハンドラーで加えられます。残留ポーションでは空です。 |
-| `strengths` | `nbt` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
+| `strengths` | `list:f64` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
 | `hurt` | [`list:handle:entity`](README.md#handles) | はい | 水でダメージを受けるもの。ハンドラーで外したり、ほかのモブを加えたりできます。 省略できます。 |
 | `put_out` | [`list:handle:entity`](README.md#handles) | はい | 燃えていて、水で火が消えるもの。 省略できます。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | はい | 水で空気が回復するウーパールーパー。 省略できます。 |
 | `cloud` | [`handle:entity`](README.md#handles) | いいえ | 残留ポーションが残す雲。まだワールドにはありません。ハンドラーで変更できます。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## entity_breed
 
@@ -2192,6 +2203,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
 | `xp` | `i32` | はい | 経験値。なければ 0。 |
 | `shows` | `bool` | はい | 飛び散る様子が見え、音が聞こえるかどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## item_merge
 
@@ -2916,7 +2928,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `pos` | `block_pos` | いいえ | 看板。 |
 | `front` | `bool` | いいえ | 書き込むのが表側かどうか。 |
-| `cause` | `str` | いいえ | 理由。置いたばかりの看板は `place`、クリックした看板は `use`。 |
+| `cause` | `str` | いいえ | 理由。置いたばかりの看板は `place`、クリックした看板は `use`、プラグインが開いた看板は `plugin`。 |
 
 ## deep_sleep
 
@@ -3134,6 +3146,22 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `uuid` | `str` | はい | テキスト形式の UUID。変更できるのは `auth` を持つプラグインだけです。 |
 | `properties` | `list:nbt` | はい | セッションサーバーが示すプレイヤーの情報。`name`、`value`、署名されていれば `signature` を持つコンパウンドのリストです。スキンは `textures` という名前のものに入っています。 |
 | `reason` | `text` | はい | キャンセルした場合に拒否する理由。 |
+
+## sign_written
+
+プレイヤーが看板の編集画面に書いた内容を、クライアントが送ってきました。何も確認されていない時点で発火するため、クライアントに見せただけの看板のように、そこに看板がないこともあります。キャンセルすると、書いた内容はそれ以上扱われず、`sign_change` も発火しません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | プレイヤーがいるワールド。 |
+| `pos` | `block_pos` | いいえ | クライアントが伝えた看板の位置。 |
+| `front` | `bool` | いいえ | 看板の表面かどうか。 |
+| `lines` | `nbt` | いいえ | `lines`。上からの4行で、それぞれ NBT のテキストコンポーネントです。 |
 
 ## player_entering
 
