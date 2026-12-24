@@ -305,7 +305,7 @@ Y de un mundo, con `world_act`:
 
 ### Estados {#states}
 
-La acción `state` cambia estas palabras y la consulta `get_state` las lee. No se guardan, salvo `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: una vez cambiada una de ellas, la entidad se guarda con ella, con el nombre que le da Paper, como `Bukkit.Aware`. Una palabra que la entidad no tiene se pasa por alto, y la consulta la omite.
+La acción `state` cambia estas palabras y la consulta `get_state` las lee. No se guardan, salvo `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: una vez cambiada una de ellas, la entidad se guarda con ella, con el nombre que le da Paper, como `Bukkit.Aware`. Una palabra que la entidad no tiene se pasa por alto, y la consulta la omite. Un jugador que reaparece conserva `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`.
 
 Sí o no es 1 o 0. Otra entidad es su handle en la acción, o 0 si no hay ninguna, y su UUID en la consulta, que omite la palabra cuando no hay ninguna.
 

@@ -305,7 +305,7 @@ Och för en värld, med `world_act`:
 
 ### Tillstånd {#states}
 
-Handlingen `state` ändrar de här orden och uppslaget `get_state` läser dem. De sparas inte, utom `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: när ett av dem har ändrats sparas entiteten med det, under namnet Paper har för det, som `Bukkit.Aware`. Ett ord som entiteten inte har förbises, och uppslaget utelämnar det.
+Handlingen `state` ändrar de här orden och uppslaget `get_state` läser dem. De sparas inte, utom `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: när ett av dem har ändrats sparas entiteten med det, under namnet Paper har för det, som `Bukkit.Aware`. Ett ord som entiteten inte har förbises, och uppslaget utelämnar det. En spelare som återuppstår behåller `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`.
 
 Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, eller 0 för ingen, och sitt UUID i uppslaget, som utelämnar ordet när det inte finns någon.
 

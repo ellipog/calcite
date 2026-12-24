@@ -305,7 +305,7 @@ And of a world, with `world_act`:
 
 ### States
 
-The act `state` changes these words and the look `get_state` reads them. They aren't saved, but for `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: once one of them was changed, the entity is saved with it, under the name Paper has for it, such as `Bukkit.Aware`. A word the entity doesn't have is ignored, and the look leaves it out.
+The act `state` changes these words and the look `get_state` reads them. They aren't saved, but for `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: once one of them was changed, the entity is saved with it, under the name Paper has for it, such as `Bukkit.Aware`. A word the entity doesn't have is ignored, and the look leaves it out. A player who respawns keeps `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`.
 
 Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and its UUID in the look, which leaves the word out where there's none.
 
