@@ -2575,7 +2575,9 @@ typedef struct CalciteHostV1 {
     void* reserved_626[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_642[18];
+    void* reserved_642[9];
+    int32_t (*console_send)(void* host, uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+    void* reserved_652[8];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -4995,6 +4997,13 @@ CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx
  * `command_run_console`. (ID 641)
  */
 CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+/* Sends the console a message: a line in the server's log without the plugin's name in front, as
+ * the server writes its own. A console that shows colors has the message's, and the log file its
+ * text alone, with translatable parts in the server's words. One call makes one line, with the
+ * line breaks the message has. It counts toward what a call may log just as `log` does. What
+ * answers a command goes with `command_reply`, which RCON is told of too. (ID 651)
+ */
+CALCITE_V1_IMPORT("console_send") int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

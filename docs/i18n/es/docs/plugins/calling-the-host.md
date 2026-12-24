@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | Cuánta memoria puede tener el plugin y cuánta pila puede usar una llamada, ambas en bytes. La pila es 0 para un plugin nativo. | |
 | `last_error` | Por qué falló la última llamada fallida de este manejador, en palabras, o una cadena vacía. | |
 | `log` | Escribe una línea en el registro del servidor con el ID del plugin, a un nivel `LOG_LEVEL_*`. | `budget_exceeded` al pasar de 128 líneas o 64 KiB en un manejador. |
+| `console_send` | Escribe un mensaje en la consola tal cual, con sus colores y sin el ID del plugin. El archivo de registro tiene su texto. Para responder a un comando, usa `command_reply`. | Como `log`, y `bad_argument` si no es un componente de texto. |
 | `plugin_id` | El ID del plugin según `plugin.toml`. | |
 | `invocation_input` | Los bytes que el host pasó a esta llamada. Los atributos los leen por ti. | |
 | `invocation_output` | Fija el resultado de esta llamada, como la respuesta a una operación de proveedor. Los atributos lo fijan por ti. | |

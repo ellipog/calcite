@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | Hur mycket minne pluginen får ha och hur mycket av stacken ett anrop får använda, båda i byte. Stacken är 0 för en native plugin. | |
 | `last_error` | Varför det senaste misslyckade anropet i den här hanteraren misslyckades, i ord, eller en tom sträng. | |
 | `log` | Skriver en rad till serverloggen under pluginens id, på en `LOG_LEVEL_*`. | `budget_exceeded` efter 128 rader eller 64 KiB i en hanterare. |
+| `console_send` | Skriver ett meddelande till konsolen som det är, med färger och utan pluginens id. Loggfilen får texten. Använd `command_reply` för att svara på ett kommando. | Som `log`, och `bad_argument` om det inte är en textkomponent. |
 | `plugin_id` | Pluginens id från `plugin.toml`. | |
 | `invocation_input` | Bytena som värden skickade till det här anropet. Attributen läser dem åt dig. | |
 | `invocation_output` | Sätter det här anropets resultat, som en leverantörsåtgärds svar. Attributen sätter det åt dig. | |

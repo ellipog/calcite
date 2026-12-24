@@ -203,3 +203,21 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Result: [`layout:PluginLimits`](types.md#pluginlimits). The limits.
+
+## console_send
+
+Sends the console a message: a line in the server's log without the plugin's name in front, as the server writes its own. A console that shows colors has the message's, and the log file its text alone, with translatable parts in the server's words. One call makes one line, with the line breaks the message has. It counts toward what a call may log just as `log` does. What answers a command goes with `command_reply`, which RCON is told of too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.23 | region, global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `message` | `bytes` | The message, as an NBT text component. |
+
+Returns 0 on success.
