@@ -65,7 +65,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
-| `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. |
+| `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 
