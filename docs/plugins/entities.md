@@ -104,6 +104,163 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
 
+## For the whole server
+
+A plugin granted [`whole_world`](calling-the-host.md#the-whole-world) can ask for more in its server calls: more of what an entity is, and most of what the game does to one. These calls take an entity in any world, a player too, and read the server as it is right now. Anywhere else they return `wrong_phase`.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `entity_body(entity)` | What the entity is that its saved data doesn't say, as an NBT compound, below. | `stale_handle`. |
+| `entity_attribute(entity, attribute)` | An attribute as an NBT compound: `base`, `value`, with every modifier, and `modifiers`, each with its `id`, `amount` and `operation`. | `not_found` for one it doesn't have. |
+| `world_entities(world)` | An `EntitySnapshot` of every entity loaded in the world: players in join order, then the others in entity ID order. | `stale_handle` for a world that isn't loaded. |
+| `entity_act(entity, act, with)` | Does one of the [acts](#acts) below to the entity. | `bad_argument` for an act there isn't. `denied` for an entity that `set_guards` protects. |
+| `world_act(world, act, with)` | Does one that's about a world. | `bad_argument`. |
+
+`entity_act` and `world_act` need `world_write`. This command takes two hearts from a player whatever they wear, and the one who runs it is the attacker:
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### What an entity is
+
+`entity_body` has these keys, and leaves out those that aren't about the entity:
+
+| Key | Holds |
+| --- | --- |
+| `number` | The ID it has in packets. |
+| `box` | Its bounding box: the lowest corner's `x`, `y` and `z`, then the highest one's. |
+| `eyes` | How high its eyes are above its feet. |
+| `pose` | Its pose, such as `standing`. |
+| `ticks` | How long it has lived, in ticks. |
+| `vehicle`, `passengers` | What it rides and what rides it, by UUID. |
+| `target` | Whom a mob is after, by UUID. |
+| `killer` | The player who hurt it last and would be credited with its death, by UUID. |
+| `camera` | What a spectator looks out of, by UUID. |
+| `item`, `hand`, `using`, `used` | The item it's using, the hand, 0 main and 1 off, and the ticks left and, for a player, gone by. |
+| `last_damage`, `no_damage_ticks` | How hard it was last hurt, and for how many ticks a blow that's no harder does nothing. |
+| `attack_ticks` | The ticks since a player last hit. Their next hit is weaker if they're few. |
+| `arrows`, `stingers` | How many stick in it. |
+| `flags` | A list of those that are so: `water`, `lava`, `rain`, `snow`, `bubbles`, `climbing`, `gliding`, `swimming`, `sneaking`, `sprinting`, `jumping`, `blocking`, `glowing` and `invisible`. |
+
+### Acts
+
+An act is a word and an NBT compound of what it needs, whose keys can be left out where nothing else is said. An entity in it is its handle as a long, `at` and `to` are lists of three doubles, `pos` is an int array of three, and a text is a component's NBT.
+
+An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it. With `after` in the compound it's done when the call has ended, and plugins do.
+
+In an event's handler the server is in the middle of a step, so there an act is done as the step ends, and the answer is `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` and `"player_join"` are different: acts are done at once there. A native plugin's acts always wait for its call to end.
+
+These are for any entity:
+
+| Act | Does | Takes |
+| --- | --- | --- |
+| `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. |
+| `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. |
+| `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. |
+| `kill` | Kills it. | `type`. |
+| `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. |
+| `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
+| `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, and `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`. |
+| `swing` | Swings a hand. | `hand`. |
+| `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
+| `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
+| `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
+| `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. |
+| `look` | Has a mob look somewhere. | `at`. |
+
+These are for players:
+
+| Act | Does | Takes |
+| --- | --- | --- |
+| `kick` | Disconnects them. | `reason`. |
+| `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
+| `respawn` | Has them respawn if they're dead. | |
+| `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
+| `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
+| `sleep_ignored` | Lets the night pass without them. | `on`. |
+| `camera` | Has a spectator look out of something. | `to`, or nothing for their own eyes. |
+| `stat` | Sets a statistic. | `kind`, `value` and `count`. |
+| `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
+| `mend` | Mends what they have on with experience. Answers how much is `left`. | `amount`. |
+| `active` | Counts as something they did, against `player-idle-timeout`. | |
+| `save` | Saves them now. | |
+| `commands` | Sends them their commands again. | |
+| `hide` | Hides a player or an entity from them, or shows it. | `uuid` and `on`. |
+| `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
+| `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |
+| `tab_text` | Sets the text above and below their tab list. | `header` and `footer`. |
+| `transfer` | Sends them to another server. | `host` and `port`. |
+| `store_cookie` | Leaves bytes with their client. | `key` and `value`, up to 5120 bytes. |
+| `completions` | Changes what chat completes for them. | `action`, 0 add, 1 remove and 2 set, and `words`. |
+| `add_pack`, `remove_pack` | Offers a resource pack, or takes one away. | `id`, `url`, `hash`, `required` and `prompt`. Without an `id` all go. |
+
+And these only change what a player's client shows, until the server next sends the real thing:
+
+| Act | Shows | Takes |
+| --- | --- | --- |
+| `show_block`, `show_blocks` | Other blocks. | `pos` and `state`, or `blocks`, an int array of `x`, `y`, `z` and state for each. |
+| `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
+| `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
+| `show_level_event` | A level event. | `pos`, `event` and `data`. |
+| `show_experience` | Another experience bar. | `progress`, `level` and `total`. |
+| `show_health` | Other hearts and food, or their own again. | `health`, `food` and `saturation`. |
+| `health_scale` | Full health as this many points, two for a heart, until they leave. | `scale` and `on`. |
+| `compass` | Another place for compasses to point to. | `pos`, `dimension` and `yaw`. |
+| `show_effect` | An effect, or with `gone` none. | `entity`, `id`, `amplifier`, `duration` and `flags`. |
+| `show_event`, `show_hurt` | An entity event, or the tilt of being hurt. | `entity`, and `event` or `yaw`. |
+| `show_equipment` | What an entity holds and wears. | `entity` and `slots`, a compound of items. |
+| `stop_sound` | Stops sounds. | `sound` and `category`. |
+| `game_event` | A game event, such as rain. | `event` and `param`. |
+
+`world_act` has one that does something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`.
+
+### Looks
+
+An act whose name starts with `get_` only looks and answers with what it found, in an event's handler too. To a native plugin they return `wrong_phase`.
+
+| Look | Answers | Takes |
+| --- | --- | --- |
+| `get_data` | The entity's saved data. | `keys`, a list, for only those. |
+| `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
+| `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
+| `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
+| `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. | |
+| `get_respawn` | Where the player's bed or anchor would have them respawn: `dimension`, `at`, `yaw` and `pitch`. | |
+| `get_stat`, `get_cooldown` | `count` or `ticks`. | `kind` and `value`, or `group`. |
+
+And of a world, with `world_act`:
+
+| Look | Answers | Takes |
+| --- | --- | --- |
+| `get_ray` | The block a line meets first: `at`, `block` and `face`. | `from`, `to`, `solid`, 1 for only what's in the way of moving, and `fluids`, 1 for sources and 2 for any. |
+| `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
+| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+
 ## Custom entity types
 
 An entity type a plugin [registers](registries.md) is spawned by `entity_spawn`, and by `/summon` where it's `summonable`. Its entity has a position, a rotation, tags and the rest every entity has, at the type's size, which can be 0 by 0. It stays where it is unless the type has a [`physics` callback](registries.md#callbacks), which moves it each tick. Saved, it keeps every key the server doesn't read, such as the plugin's own. A saved one whose plugin isn't loaded is dropped as its chunk loads, as vanilla drops an entity of a type it doesn't know.

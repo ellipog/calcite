@@ -374,7 +374,7 @@ Resultado: [`handle:entity`](README.md#handles). La entidad.
 
 ## entity_body
 
-Lo que una entidad es ahora mismo y sus datos guardados no dicen, también un jugador, como un compound NBT: `number`, el ID que llevan sus paquetes; `box`, su caja de colisión en seis números decimales; `eyes`, a qué altura tiene los ojos; `pose`; `vehicle` y `passengers`, por UUID; `flags`, una lista de lo que se cumple de `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` y `blocking`; `ticks`, cuánto lleva viva; y, si los tiene, `target`, `killer`, `hand` y `using` del objeto que usa, `ready`, cuánto se ha cargado su próximo golpe, y `last_damage`.
+Lo que una entidad es ahora mismo y sus datos guardados no dicen, también un jugador, como un compound NBT: `number`, el ID que llevan sus paquetes; `box`, su caja de colisión en seis números decimales; `eyes`, a qué altura tiene los ojos; `pose`; `vehicle` y `passengers`, por UUID; `flags`, una lista de lo que se cumple de `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` y `blocking`; `ticks`, cuánto lleva viva; y, si los tiene, `target`, `killer`, `hand` y `using` del objeto que usa, y `last_damage`. La guía de entidades enumera todas las claves.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -429,7 +429,7 @@ Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Una instantánea
 
 ## entity_act
 
-Hace algo a una entidad, también a un jugador, en el acto, de modo que la siguiente llamada lee lo que ha resultado. Antes se hace lo que la llamada había dejado en cola para entidades. Se mantiene aunque la llamada falle después y no provoca eventos en los plugins: quien llama sabe lo que ha hecho. Mientras se atiende un evento, el servidor está a mitad de un paso, así que ahí se hace cuando el paso termina y la respuesta es `{later: 1b}`. Lo que pide un plugin nativo siempre espera así. Una acción cuyo nombre empieza por `get_` solo mira, así que también responde ahí. La guía de entidades enumera lo que se puede hacer.
+Hace algo a una entidad, también a un jugador, en el acto, de modo que la siguiente llamada lee lo que ha resultado. Antes se hace lo que la llamada había dejado en cola para entidades. Se mantiene aunque la llamada falle después y no provoca eventos en los plugins: quien llama sabe lo que ha hecho. Mientras se atiende un evento, el servidor está a mitad de un paso, así que ahí se hace cuando el paso termina y la respuesta es `{later: 1b}`. Lo que pide un plugin nativo siempre espera así. Una acción cuyo nombre empieza por `get_` solo mira, así que también responde en un manejador, pero a un plugin nativo le devuelve `wrong_phase`. La guía de entidades enumera lo que se puede hacer.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -449,7 +449,7 @@ Resultado: `bytes`. Lo que ha resultado, como un compound NBT, o nada.
 
 ## world_act
 
-Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode`, y `get_ray`, que solo mira. La guía de entidades dice qué necesita cada una.
+Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode`, y `get_ray`, `get_near` y `get_saved`, que solo miran. La guía de entidades dice qué necesita cada una.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

@@ -104,6 +104,163 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
 
+## Para o servidor inteiro {#for-the-whole-server}
+
+Um plugin com [`whole_world`](calling-the-host.md#the-whole-world) pode pedir mais nas suas chamadas de servidor: mais sobre o que uma entidade é e quase tudo o que o jogo faz com uma. Essas chamadas aceitam uma entidade de qualquer mundo, também um jogador, e leem o servidor como ele está naquele momento. Em qualquer outro lugar elas retornam `wrong_phase`.
+
+| Chamada | O que faz | Falha com |
+| --- | --- | --- |
+| `entity_body(entity)` | O que a entidade é e os dados salvos não dizem, como um composto NBT descrito abaixo. | `stale_handle`. |
+| `entity_attribute(entity, attribute)` | Um atributo como composto NBT: `base`, `value`, com todos os modificadores, e `modifiers`, cada um com `id`, `amount` e `operation`. | `not_found` para um que a entidade não tem. |
+| `world_entities(world)` | Um `EntitySnapshot` de cada entidade carregada no mundo: os jogadores na ordem de entrada e depois as outras por ID de entidade. | `stale_handle` para um mundo que não está carregado. |
+| `entity_act(entity, act, with)` | Faz com a entidade uma das [ações](#acts) abaixo. | `bad_argument` para uma ação que não existe. `denied` para uma entidade que `set_guards` protege. |
+| `world_act(world, act, with)` | Faz uma que trata de um mundo. | `bad_argument`. |
+
+`entity_act` e `world_act` precisam de `world_write`. Este comando tira dois corações de um jogador não importa o que ele vista, e quem o executa é o atacante:
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### O que uma entidade é {#what-an-entity-is}
+
+`entity_body` tem estas chaves e deixa de fora as que não tratam da entidade:
+
+| Chave | Contém |
+| --- | --- |
+| `number` | O ID que ela tem nos pacotes. |
+| `box` | A caixa de colisão: `x`, `y` e `z` do canto mais baixo e depois os do mais alto. |
+| `eyes` | A que altura dos pés ficam os olhos. |
+| `pose` | A pose, como `standing`. |
+| `ticks` | Há quanto tempo ela vive, em ticks. |
+| `vehicle`, `passengers` | Em que ela está montada e o que está montado nela, por UUID. |
+| `target` | Quem um mob persegue, por UUID. |
+| `killer` | O jogador que a feriu por último e receberia o crédito pela morte, por UUID. |
+| `camera` | De onde um espectador olha, por UUID. |
+| `item`, `hand`, `using`, `used` | O item que ela está usando, a mão, 0 principal e 1 secundária, os ticks que faltam e, para um jogador, os que passaram. |
+| `last_damage`, `no_damage_ticks` | Quanto dano ela levou da última vez e por quantos ticks um golpe que não seja mais forte não faz nada. |
+| `attack_ticks` | Os ticks desde o último golpe de um jogador. O próximo é mais fraco se forem poucos. |
+| `arrows`, `stingers` | Quantas flechas ou ferrões estão presos nela. |
+| `flags` | Uma lista do que vale entre `water`, `lava`, `rain`, `snow`, `bubbles`, `climbing`, `gliding`, `swimming`, `sneaking`, `sprinting`, `jumping`, `blocking`, `glowing` e `invisible`. |
+
+### Ações {#acts}
+
+Uma ação é uma palavra e um composto NBT com o que ela precisa, cujas chaves podem ser omitidas onde nada mais for dito. Nele, uma entidade é o handle como long, `at` e `to` são listas de três double, `pos` é um array de três int e um texto é o NBT de um componente.
+
+Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
+
+No handler de um evento, o servidor está no meio de um passo, então ali uma ação é feita quando o passo termina, e a resposta é `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` e `"player_join"` são diferentes: ali as ações são feitas na hora. As ações de um plugin nativo sempre esperam o fim da chamada.
+
+Estas são para qualquer entidade:
+
+| Ação | O que faz | O que aceita |
+| --- | --- | --- |
+| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
+| `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. |
+| `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. |
+| `kill` | Mata a entidade. | `type`. |
+| `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
+| `ride` | Monta a entidade em algo ou a desmonta. Retorna `conflict` onde não dá. | `on`, ou nada para desmontar. |
+| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, e `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`. |
+| `swing` | Balança uma mão. | `hand`. |
+| `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
+| `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu. | `on`, 0 ou 1. |
+| `target`, `attack` | Faz um mob ir atrás de algo ou bater nele uma vez. | `to`. Sem ele, com `target` o mob larga o alvo. |
+| `walk` | Faz um mob andar até algum lugar. | `to` e `speed`. Sem `to` ele para. |
+| `look` | Faz um mob olhar para algum lugar. | `at`. |
+
+Estas são para jogadores:
+
+| Ação | O que faz | O que aceita |
+| --- | --- | --- |
+| `kick` | Desconecta o jogador. | `reason`. |
+| `say` | Diz algo no chat como se ele tivesse digitado, então os plugins ficam sabendo. | `text`, até 256 caracteres. |
+| `respawn` | Faz um jogador morto renascer. | |
+| `respawn_point` | Define onde ele renasce, ou esquece isso. | `pos`, `dimension`, `yaw`, `pitch` e `forced`. |
+| `sleep`, `wake` | Põe o jogador na cama ou o acorda. `sleep` responde `slept`. | `pos`, e `forced` para dormir a qualquer hora. |
+| `sleep_ignored` | Deixa a noite passar sem contar com o jogador. | `on`. |
+| `camera` | Faz um espectador olhar a partir de algo. | `to`, ou nada para os próprios olhos. |
+| `stat` | Define uma estatística. | `kind`, `value` e `count`. |
+| `cooldown` | Define por quanto tempo um item não pode ser usado. | `group` e `ticks`. |
+| `mend` | Conserta com experiência o que ele está vestindo. Responde quanto sobra, `left`. | `amount`. |
+| `active` | Conta como algo que ele fez, para `player-idle-timeout`. | |
+| `save` | Salva o jogador agora. | |
+| `commands` | Envia os comandos a ele de novo. | |
+| `hide` | Esconde dele um jogador ou uma entidade, ou mostra de novo. | `uuid` e `on`. |
+| `list` | Deixa um jogador fora da lista de jogadores dele, ou o põe nela. | `uuid` e `on`. |
+| `tab_name`, `tab_order` | Define o nome dele na lista de jogadores, ou o lugar. | `name` ou `order`. |
+| `tab_text` | Define o texto acima e abaixo da lista de jogadores dele. | `header` e `footer`. |
+| `transfer` | Envia o jogador a outro servidor. | `host` e `port`. |
+| `store_cookie` | Deixa bytes no cliente dele. | `key` e `value`, até 5120 bytes. |
+| `completions` | Muda o que o chat completa para ele. | `action`, 0 adicionar, 1 remover e 2 definir, e `words`. |
+| `add_pack`, `remove_pack` | Oferece um pacote de recursos ou remove um. | `id`, `url`, `hash`, `required` e `prompt`. Sem `id`, todos saem. |
+
+E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar de novo o que é real:
+
+| Ação | O que mostra | O que aceita |
+| --- | --- | --- |
+| `show_block`, `show_blocks` | Outros blocos. | `pos` e `state`, ou `blocks`, um array de int com `x`, `y`, `z` e estado de cada um. |
+| `show_tile` | Outros dados em uma entidade de bloco. | `pos`, `type` e `data`. |
+| `show_crack` | Um bloco sendo quebrado. | `pos`, `id`, um número para cada bloco mostrado, e `stage`, de 0 a 9. |
+| `show_level_event` | Um evento de nível. | `pos`, `event` e `data`. |
+| `show_experience` | Outra barra de experiência. | `progress`, `level` e `total`. |
+| `show_health` | Outros corações e outra comida, ou os dele de novo. | `health`, `food` e `saturation`. |
+| `health_scale` | A vida cheia como tantos pontos, dois por coração, até ele sair. | `scale` e `on`. |
+| `compass` | Outro lugar para onde as bússolas apontam. | `pos`, `dimension` e `yaw`. |
+| `show_effect` | Um efeito, ou nenhum com `gone`. | `entity`, `id`, `amplifier`, `duration` e `flags`. |
+| `show_event`, `show_hurt` | Um evento de entidade ou o tranco do dano. | `entity`, e `event` ou `yaw`. |
+| `show_equipment` | O que uma entidade segura e veste. | `entity` e `slots`, um composto de itens. |
+| `stop_sound` | Para sons. | `sound` e `category`. |
+| `game_event` | Um evento de jogo, como a chuva. | `event` e `param`. |
+
+`world_act` tem uma que faz algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`.
+
+### Consultas {#looks}
+
+Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou, também no handler de um evento. Para um plugin nativo elas retornam `wrong_phase`.
+
+| Consulta | O que responde | O que aceita |
+| --- | --- | --- |
+| `get_data` | Os dados salvos da entidade. | `keys`, uma lista, para receber só essas. |
+| `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
+| `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
+| `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
+| `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. | |
+| `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |
+| `get_stat`, `get_cooldown` | `count` ou `ticks`. | `kind` e `value`, ou `group`. |
+
+E de um mundo, com `world_act`:
+
+| Consulta | O que responde | O que aceita |
+| --- | --- | --- |
+| `get_ray` | O primeiro bloco que uma linha encontra: `at`, `block` e `face`. | `from`, `to`, `solid`, 1 para só o que impede a passagem, e `fluids`, 1 para fontes e 2 para qualquer um. |
+| `get_near` | `entities`, os handles do que está em uma caixa, e `boxes`, seis double para cada um. | `box`, seis double. |
+| `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
+
 ## Tipos de entidade personalizados {#custom-entity-types}
 
 Um tipo de entidade que um plugin [registra](registries.md) é criado por `entity_spawn`, e por `/summon` quando é `summonable`. A entidade dele tem uma posição, uma rotação, tags e o resto que toda entidade tem, no tamanho do tipo, que pode ser 0 por 0. Ela fica onde está, a menos que o tipo tenha um [callback `physics`](registries.md#callbacks), que a move a cada tick. Ao ser salva, ela mantém cada chave que o servidor não lê, como as do próprio plugin. Uma salva cujo plugin não está carregado é descartada quando o chunk dela carrega, como o vanilla descarta uma entidade de um tipo que não conhece.
