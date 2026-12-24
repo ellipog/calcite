@@ -1,0 +1,148 @@
+module jrt.serial_filter
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{FILTER_STATUS, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_CLASS_EXCEPTION, NULL_POINTER_EXCEPTION, PATTERN_FILTER, STREAM_FILTER_INFO}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.throwable.{init_cause}
+import jrt.vm.{Vm}
+
+// `java.io.ObjectInputFilter`, by its documentation: what a plugin lets an object stream read. The stream asks it of
+// each class it names, each array and each object it has read before, and not of strings.
+
+/// The place of a stream's filter, and of its two counts: the objects it has read and its bytes.
+pub const FILTER: usize = 4
+pub const COUNT: usize = 5
+pub const BYTES: usize = 6
+
+//@ java/io/ObjectInputStream.setObjectInputFilter(Ljava/io/ObjectInputFilter;)V
+pub fn set_filter(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    if (try vm.get_i(this, COUNT)) > 0 { fail vm.raise(ILLEGAL_STATE_EXCEPTION, "filter can not be set after an object has been read") }
+    if vm.peek_r(this, FILTER) != NULL { fail vm.raise(ILLEGAL_STATE_EXCEPTION, "filter can not be set more than once") }
+    vm.put_r(this, FILTER, to)
+}
+
+//@ java/io/ObjectInputStream.getObjectInputFilter()Ljava/io/ObjectInputFilter;
+pub fn get_filter(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, FILTER)
+}
+
+/// Asks the stream's filter, if it has one, of a class or null, and of an array's length or -1.
+pub fn check(vm: mut Vm, stream: Ref, class: Ref, length: i64, depth: i32) ! Thrown {
+    let filter = vm.peek_r(stream, FILTER)
+    if filter == NULL { return }
+    let info = vm.new_object(STREAM_FILTER_INFO)
+    vm.put_r(info, 0, class)
+    let (count, bytes) = (vm.peek_l(stream, COUNT), vm.peek_l(stream, BYTES))
+    for (at, n) in [length, i64(depth), count, bytes].enumerate() { vm.put_l(info, at, n) }
+    var status = NULL
+    var cause = NULL
+    match (vm.hooks.check_input)(mut vm, filter, info) {
+        ok(s) => status = s,
+        err(e) => {
+            if e.passes() { fail e }
+            cause = vm.caught(e)
+        },
+    }
+    let name = if status == NULL { String("null") } else { try constant_name(vm, status) }
+    if cause == NULL and status != NULL and name != "REJECTED" { return }
+    let why = vm.new_throwable(INVALID_CLASS_EXCEPTION, "filter status: {if cause == NULL { name } else { "REJECTED" }}")
+    fail Thrown.Ex(if cause == NULL { why } else { try init_cause(mut vm, why, cause) })
+}
+
+/// The same of a class by its name as the machine has it. One that nothing knows is null, as in Java.
+pub fn check_named(vm: mut Vm, stream: Ref, name: String, is_there: bool, length: i64, depth: i32) ! Thrown {
+    if vm.peek_r(stream, FILTER) == NULL { return }
+    var class = NULL
+    if is_there {
+        let id = vm.class_named(name)
+        class = vm.class_object(id)
+    }
+    try check(mut vm, stream, class, length, depth)
+}
+
+//@ java/io/ObjectInputFilter$FilterInfo.serialClass()Ljava/lang/Class;
+pub fn serial_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/io/ObjectInputFilter$FilterInfo.arrayLength()J = 0
+//@ java/io/ObjectInputFilter$FilterInfo.depth()J = 1
+//@ java/io/ObjectInputFilter$FilterInfo.references()J = 2
+//@ java/io/ObjectInputFilter$FilterInfo.streamBytes()J = 3
+pub fn info_number(vm: Vm, at: str, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, usize(at.byte_at(0)) - 48)
+}
+
+// A filter out of a text: limits and patterns with `;` between them.
+
+//@ java/io/ObjectInputFilter$Config.createFilter(Ljava/lang/String;)Ljava/io/ObjectInputFilter;
+pub fn create_filter(vm: mut Vm, pattern: Ref) -> Ref ! Thrown {
+    if pattern == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "pattern") }
+    let text = try vm.text(pattern)
+    var has_any = false
+    for part in text.split(";") {
+        if part.is_empty() { continue }
+        has_any = true
+        if let (name, value) = part.split_once("=") {
+            let n = i64.parse(value) ?? -1
+            if not ["maxdepth", "maxrefs", "maxbytes", "maxarray"].any(|w| name == w) or n < 0 {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid limit: {part}")
+            }
+        } else if part == "!" or part.trim_prefix("!").starts_with(".") {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid pattern: {part}")
+        }
+    }
+    if not has_any { return NULL }
+    let o = vm.new_object(PATTERN_FILTER)
+    vm.put_r(o, 0, pattern)
+    return o
+}
+
+//@ calcite/PatternFilter.toString()Ljava/lang/String;
+pub fn pattern_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn fits(pattern: String, name: String) -> bool {
+    if pattern.ends_with(".**") { return name.starts_with(pattern[..pattern.len() - 2]) }
+    if pattern.ends_with(".*") {
+        let start = pattern[..pattern.len() - 1]
+        return name.starts_with(start) and not name[start.len()..].contains(".")
+    }
+    return if pattern.ends_with("*") { name.starts_with(pattern[..pattern.len() - 1]) } else { name == pattern }
+}
+
+//@ calcite/PatternFilter.checkInput(Ljava/io/ObjectInputFilter$FilterInfo;)Ljava/io/ObjectInputFilter$Status;
+pub fn check_pattern(vm: mut Vm, this: Ref, info: Ref) -> Ref ! Thrown {
+    let text = try vm.text(try vm.get_r(this, 0))
+    try vm.not_null(info)
+    let class = try (vm.hooks.info_class)(mut vm, info)
+    let length = try (vm.hooks.info_length)(mut vm, info)
+    let now = [try (vm.hooks.info_depth)(mut vm, info), try (vm.hooks.info_references)(mut vm, info), try (vm.hooks.info_bytes)(mut vm, info), length]
+    var its_name = String()
+    var is_named = false
+    if class != NULL {
+        let id = vm.peek_i(class, 0)
+        its_name = vm.classes[usize.wrap(id)].name.copy()
+        while its_name.starts_with("[") { its_name = its_name[1..].copy() }
+        // An array of numbers has no class to go by.
+        is_named = its_name.len() == vm.classes[usize.wrap(id)].name.len() or its_name.ends_with(";")
+        if its_name.ends_with(";") { its_name = its_name[1..its_name.len() - 1].copy() }
+        its_name = its_name.replace("/", ".")
+    }
+    var verdict = "UNDECIDED"
+    for part in text.split(";") {
+        if part.is_empty() { continue }
+        if let (name, value) = part.split_once("=") {
+            let at = ["maxdepth", "maxrefs", "maxbytes", "maxarray"].position(|w| name == w) ?? 0
+            if now[at] > (i64.parse(value) ?? 0) { return known(mut vm, FILTER_STATUS, "REJECTED") }
+            continue
+        }
+        // A name before a `/` is a module's, of which there are none here.
+        let named = part.split_once("/").map(|p| p.1.copy()) ?? part.trim_prefix("!").copy()
+        if verdict == "UNDECIDED" and is_named and fits(named, its_name) {
+            verdict = if part.starts_with("!") { "REJECTED" } else { "ALLOWED" }
+        }
+    }
+    return known(mut vm, FILTER_STATUS, verdict)
+}
