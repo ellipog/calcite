@@ -557,7 +557,12 @@ A player or another entity is about to go through a portal, before the way out i
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
-| `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
+| `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. |
+| `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Only for a player, since 1.21. Optional. |
+| `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal. Only for a player, since 1.21. Optional. |
+| `search_radius` | `i32` | yes | How far it looks for a portal there, in blocks, 256 at most. Only for a Nether portal, since 1.21. Optional. |
+| `creates` | `bool` | yes | Whether a portal is built where there's none. Without one they go nowhere. Only for a Nether portal, since 1.21. Optional. |
+| `creation_radius` | `i32` | yes | How far it looks for room to build one, 64 at most. Only for a Nether portal, since 1.21. Optional. |
 
 ## chunk_load
 
@@ -2708,3 +2713,250 @@ A player has written in a book or signed it, and the server is about to keep tha
 | `before` | `item` | no | The book as it is. |
 | `after` | `item` | yes | The book as it will be. |
 | `signing` | `bool` | no | Whether they signed it, which makes it a written book. |
+
+## player_game_mode
+
+A player's game mode is about to change. Cancelling leaves them in the one they're in.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | no | The game mode they're in. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | no | The one they're about to be in. |
+| `cause` | `str` | no | Why: `command`, `switcher` for the client's own menu for it, `default` for a game mode the server puts everyone in, `hardcore` for a death in hardcore, or `plugin`. |
+
+## player_jump
+
+A player jumped, before `player_move` for the same move. Cancelling sends them back, facing the way they did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | `vec3` | no | Where they were. |
+| `to` | `vec3` | no | Where they're going. |
+| `from_yaw` | `f32` | no | Their yaw before. |
+| `from_pitch` | `f32` | no | Their pitch before. |
+| `to_yaw` | `f32` | no | Their yaw after. |
+| `to_pitch` | `f32` | no | Their pitch after. |
+
+## elytra_boost
+
+A gliding player is about to use a firework rocket to go faster. Cancelling leaves them as they are, with the rocket still in their hand.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The stack the rocket is from. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds it. |
+| `uuid` | `str` | no | The UUID the rocket will have as an entity. It isn't in the world yet. |
+| `nbt` | `nbt` | no | What the rocket will save. |
+| `spends` | `bool` | yes | Whether the rocket is taken from the stack. |
+
+## egg_throw
+
+An egg a player threw hit something, whether it hatches or not.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Whoever threw it. |
+| `uuid` | `str` | no | The egg's UUID as an entity. |
+| `nbt` | `nbt` | no | What the egg saves. |
+| `hatches` | `bool` | yes | Whether something hatches. |
+| `count` | `i32` | yes | How many hatch, 127 at most. |
+
+## sign_open
+
+A player is about to edit a sign, and their client to open its editor. Cancelling keeps it shut.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The sign. |
+| `front` | `bool` | no | Whether it's the front they'll write on. |
+| `cause` | `str` | no | Why: `place` for a sign they just placed, or `use` for one they clicked. |
+
+## deep_sleep
+
+A player has slept long enough to help the night pass. Cancelling means they don't, until they get up and go to bed again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+
+## flower_pot
+
+A player is about to put a plant in a flower pot or take one out. Cancelling leaves the pot and what they hold as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The pot. |
+| `item` | `item` | no | The plant. |
+| `places` | `bool` | no | Whether it goes in, and not out. |
+
+## move_failed
+
+The server is about to refuse a player's move and send them back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `from` | `vec3` | no | Where they were. |
+| `to` | `vec3` | no | Where they're going. |
+| `from_yaw` | `f32` | no | Their yaw before. |
+| `from_pitch` | `f32` | no | Their pitch before. |
+| `to_yaw` | `f32` | no | Their yaw after. |
+| `to_pitch` | `f32` | no | Their pitch after. |
+| `reason` | `str` | no | Why: `too_quickly`, `wrongly` where the server ends up somewhere else than the client, or `into_block`. |
+| `allowed` | `bool` | yes | Set true to take the move after all. |
+| `logged` | `bool` | yes | Whether the server logs its warning. It has none for `into_block`. |
+
+## player_velocity
+
+The server is about to tell a player's client how they're moving, as after a hit, a blast or a plugin's push. Cancelling keeps it from their client, which goes on as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `velocity` | `vec3` | yes | Their motion, in blocks a tick. |
+
+## player_riptide
+
+A player lets go of a trident with Riptide and is about to be thrown along. Their client has begun it by itself, so cancelling only keeps the server from it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The trident. |
+| `velocity` | `vec3` | no | What's added to their motion, in blocks a tick. |
+
+## advancement_done
+
+A player completed an advancement and has its rewards. Next, everyone is told. Advancements that only give recipes come here too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `advancement` | `str` | no | The advancement's ID. |
+| `message` | `text` | yes | What everyone is told. Left out if nobody is. Optional. |
+
+## advancement_criterion
+
+A player got one of the criteria of an advancement, or had it taken back. Cancelling undoes that, before the advancement it would complete is completed.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `advancement` | `str` | no | The advancement's ID. |
+| `criterion` | `str` | no | The criterion's name. |
+| `granted` | `bool` | no | Whether they got it. False when it's taken back. |
+
+## block_harvest
+
+A player is about to pick the berries of a sweet berry bush or cave vines, which stay. Cancelling leaves them on.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The bush or the vine. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they use. |
+| `items` | `list:item` | yes | What comes off it. |
+
+## bucket_entity
+
+A player is about to take a fish, an axolotl, a tadpole or a sulfur cube into a bucket. Cancelling leaves it where it is and the bucket as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `item` | `item` | no | The bucket they hold. |
+| `result` | `item` | no | The bucket with the mob in it. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the bucket. |
+
+## recipe_discover
+
+A player is about to get a recipe in their recipe book that they didn't have. Cancelling keeps it out.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `recipe` | `str` | no | The recipe's ID. |
+| `notify` | `bool` | yes | Whether their client shows them. |
+
+## inventory_slot_change
+
+What a slot of a player's own inventory holds changed, whatever changed it. The server notices as it brings the player's client up to date, so a slot that changes twice before that comes once.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot, as the inventory calls count them. |
+| `raw_slot` | `i32` | no | The slot in the menu they have open, or in their own inventory's menu. |
+| `old` | `item` | no | What it held. Left out if it was empty. Optional. |
+| `item` | `item` | no | What it holds now. Left out if it's empty. Optional. |
+| `triggers` | `bool` | yes | Whether advancements that look at the inventory hear of it. |

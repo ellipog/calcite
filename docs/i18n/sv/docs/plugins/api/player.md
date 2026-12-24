@@ -1230,6 +1230,46 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 Resultat: `bytes`. En NBT-lista med samlingar som har `uuid` och `seen`, när de senast sparades, i millisekunder sedan 1970.
 
+## player_advancement_read
+
+Hur långt en spelare har kommit med ett framsteg, efter det som detta anrop har gett och tagit tillbaka. `not_found` om inget har detta id.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 320 | 1.21 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bytes`. En NBT-sammansättning med `done` och `criteria`, en sammansättning av kriterierna spelaren har, efter namn, vart och ett med när det uppnåddes, i millisekunder sedan 1970.
+
+## player_advancement_change
+
+Ger en spelare ett kriterium i ett framsteg, eller tar tillbaka det. Det sista ett framsteg behöver slutför det, med belöningar och meddelande. `not_found` om inget framsteg har detta id.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 321 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+| `criterion` | `str` | Kriteriets namn. |
+| `grant` | `bool` | Om det ska ges. |
+
+Resultat: `bool`. Om det ändrar något: falskt för ett kriterium framsteget inte har, ett spelaren redan har, eller ett spelaren inte har när det ska tas tillbaka.
+
 ## player_select_slot
 
 Får en spelare att hålla en annan plats i snabbfältet.

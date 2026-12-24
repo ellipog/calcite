@@ -112,6 +112,20 @@ struct Local {
     name: String
     kind: String
     at: usize
+    /// Whether the block it's of has ended, after which Java doesn't know it any more.
+    is_over: bool = false
+}
+
+/// A block of lines that hasn't ended.
+struct Open {
+    is_loop: bool = false
+    /// Where it goes on after it, or after its first half.
+    after: String
+    top: String = ""
+    /// What the variables are there.
+    frame: String
+    /// How many there were before it.
+    count: usize
 }
 
 struct Block {
@@ -221,7 +235,7 @@ pub fn class_text(name: String, code: String, extra: String = "") -> String {
             _ => panic("a block of an unknown kind: {b.head}"),
         }
         m.lines(b.lines)
-        text.push_str("stack 60 60\n{m.out}return\nend\n")
+        text.push_str("stack 60 60\n{m.out}{if m.out.ends_with("\nreturn\n") { "" } else { "return\n" }}end\n")
     }
     if not is_enabled {
         m.out = ""
@@ -231,7 +245,7 @@ pub fn class_text(name: String, code: String, extra: String = "") -> String {
     if not commands.is_empty() {
         text.push_str("method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public\n")
         for (i, c) in commands.enumerate() {
-            text.push_str("aload_2\ninvokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;\nldc_w text \"{c}\ninvokevirtual java/lang/String.equals (Ljava/lang/Object;)Z\nifeq not{i}\naload_0\naload_1\naload 4\ninvokevirtual {MAIN}.run_{c} (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V\niconst_1\nireturn\nlabel not{i}\n")
+            text.push_str("aload_2\ninvokevirtual org/bukkit/command/Command.getName ()Ljava/lang/String;\nldc_w text \"{c}\ninvokevirtual java/lang/String.equals (Ljava/lang/Object;)Z\nifeq not{i}\naload_0\naload_1\naload 4\ninvokevirtual {MAIN}.run_{c} (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V\niconst_1\nireturn\nlabel not{i}\nframe L{MAIN}; Lorg/bukkit/command/CommandSender; Lorg/bukkit/command/Command; Ljava/lang/String; [Ljava/lang/String;\n")
         }
         text.push_str("iconst_0\nireturn\nend\n")
     }
@@ -453,38 +467,43 @@ impl Maker {
     // Lines, until the end.
 
     fn lines(mut self, all: List<String>) {
-        var open: List<(String, String, String)> = []
+        var open: List<Open> = []
         for line in all {
             self.line = line.copy()
             if line.starts_with("if ") {
                 let other = self.label()
+                let (frame, count) = (self.frame(), self.locals.len())
                 let is_not = line[3..].trim().starts_with("!")
                 let x = self.whole(line[3..].trim().trim_prefix("!").copy())
                 self.put("{x.code}{if is_not { "ifne" } else { "ifeq" }} {other}")
-                open.push(("if", other, String()))
+                open.push(Open { after: other, frame: frame, count: count })
             } else if line == "else" {
-                let (_, other, _) = open.pop()!
+                let was = open.pop()!
                 let after = self.label()
-                self.put("goto {after}\nlabel {other}")
-                open.push(("if", after, String()))
+                if not self.has_returned() { self.put("goto {after}") }
+                self.put("label {was.after}\n{was.frame}")
+                self.over(was.count)
+                open.push(Open { after: after, frame: was.frame, count: was.count })
             } else if line.starts_with("for ") {
                 let (left, right) = line[4..].split_once(" : ")!
                 let words = left.split_whitespace()
                 let kind = self.descriptor(words[0])
                 let x = self.whole(right.copy())
-                let steps = self.next
-                self.next += 1
+                let count = self.locals.len()
+                let steps = self.local(" steps", "Ljava/util/Iterator;")
+                let frame = self.frame()
                 let at = self.local(words[1], kind)
                 let top = self.label()
                 let after = self.label()
-                self.put("{x.code}invokeinterface java/lang/Iterable.iterator ()Ljava/util/Iterator;\nastore {steps}\nlabel {top}\naload {steps}\ninvokeinterface java/util/Iterator.hasNext ()Z\nifeq {after}\naload {steps}\ninvokeinterface java/util/Iterator.next ()Ljava/lang/Object;\ncheckcast {name_of(kind)}\nastore {at}")
-                open.push(("for", after, top))
+                self.put("{x.code}invokeinterface java/lang/Iterable.iterator ()Ljava/util/Iterator;\nastore {steps}\nlabel {top}\n{frame}\naload {steps}\ninvokeinterface java/util/Iterator.hasNext ()Z\nifeq {after}\naload {steps}\ninvokeinterface java/util/Iterator.next ()Ljava/lang/Object;\ncheckcast {name_of(kind)}\nastore {at}")
+                open.push(Open { is_loop: true, after: after, top: top, frame: frame, count: count })
             } else if line == "end" {
-                let (kind, after, top) = open.pop()!
-                if kind == "for" {
-                    self.put("goto {top}")
+                let was = open.pop()!
+                if was.is_loop and not self.has_returned() {
+                    self.put("goto {was.top}")
                 }
-                self.put("label {after}")
+                self.put("label {was.after}\n{was.frame}")
+                self.over(was.count)
             } else if line == "return" {
                 self.put("return")
             } else {
@@ -494,13 +513,42 @@ impl Maker {
         assert(open.is_empty(), "a block without its `end`: {all}")
     }
 
+    // Whether the last line was `return`, after which nothing can come but a label.
+    fn has_returned(self) -> bool {
+        return self.out.ends_with("\nreturn\n")
+    }
+
+    // The variables after the first `count` are of a block that ended.
+    fn over(mut self, count: usize) {
+        for i in count..self.locals.len() {
+            self.locals[i].is_over = true
+        }
+    }
+
+    // What every variable is now, for a real Java machine.
+    fn frame(self) -> String {
+        var out = "frame L{MAIN};"
+        var at: usize = 1
+        for l in self.locals {
+            if l.is_over { continue }
+            while at < l.at {
+                out.push_str(" -")
+                at += 1
+            }
+            out.push_str(" {l.kind}")
+            at += if l.kind == "J" or l.kind == "D" { 2 } else { 1 }
+        }
+        return out
+    }
+
     // One line, which logs what it throws.
     fn guarded(mut self, line: String) {
         let (from, to, handler, after) = (self.label(), self.label(), self.label(), self.label())
         let code = self.statement(line)
         // Nothing needs it after the line, so the next one may use the same.
         let held = self.next
-        self.put("label {from}\n{code}label {to}\ngoto {after}\nlabel {handler}\nastore {held}\naload_0\ninvokevirtual {MAIN}.getLogger ()Ljava/util/logging/Logger;\naload {held}\nconcat (Ljava/lang/Throwable;)Ljava/lang/String; \"threw @\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\nlabel {after}\ncatch {from} {to} {handler} java/lang/Throwable")
+        let frame = self.frame()
+        self.put("label {from}\n{code}label {to}\ngoto {after}\nlabel {handler}\n{frame} stack Ljava/lang/Throwable;\nastore {held}\naload_0\ninvokevirtual {MAIN}.getLogger ()Ljava/util/logging/Logger;\naload {held}\nconcat (Ljava/lang/Throwable;)Ljava/lang/String; \"threw @\ninvokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V\nlabel {after}\n{frame}\ncatch {from} {to} {handler} java/lang/Throwable")
     }
 
     fn statement(mut self, line: String) -> String {

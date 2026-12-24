@@ -557,7 +557,12 @@ En spelare eller en annan entitet ska just gå genom en portal, innan utgången 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
-| `to` | [`handle:world`](README.md#handles) | nej | Världen den går till. |
+| `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. |
+| `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Bara för en spelare, sedan 1.21. Valfritt. |
+| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal. Bara för en spelare, sedan 1.21. Valfritt. |
+| `search_radius` | `i32` | ja | Hur långt bort den letar efter en portal där, i block, högst 256. Bara för en Netherportal, sedan 1.21. Valfritt. |
+| `creates` | `bool` | ja | Om en portal byggs när ingen finns. Utan en går de ingenstans. Bara för en Netherportal, sedan 1.21. Valfritt. |
+| `creation_radius` | `i32` | ja | Hur långt bort den letar efter plats att bygga en, högst 64. Bara för en Netherportal, sedan 1.21. Valfritt. |
 
 ## chunk_load
 
@@ -2708,3 +2713,250 @@ En spelare har skrivit i en bok eller signerat den, och servern är på väg att
 | `before` | `item` | nej | Boken som den är. |
 | `after` | `item` | ja | Boken som den blir. |
 | `signing` | `bool` | nej | Om spelaren signerade den, vilket gör den till en skriven bok. |
+
+## player_game_mode
+
+En spelares spelläge är på väg att ändras. Avbryts händelsen stannar spelaren i det nuvarande.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 182 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `from` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är i. |
+| `to` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är på väg att få. |
+| `cause` | `str` | nej | Varför: `command`, `switcher` för klientens egen meny, `default` för ett spelläge som servern sätter alla i, `hardcore` för en död i hardcore, eller `plugin`. |
+
+## player_jump
+
+En spelare hoppade, före `player_move` för samma rörelse. Avbryts händelsen skickas spelaren tillbaka och tittar åt samma håll som förut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 183 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `from` | `vec3` | nej | Var spelaren var. |
+| `to` | `vec3` | nej | Vart spelaren är på väg. |
+| `from_yaw` | `f32` | nej | Spelarens yaw före. |
+| `from_pitch` | `f32` | nej | Spelarens pitch före. |
+| `to_yaw` | `f32` | nej | Spelarens yaw efter. |
+| `to_pitch` | `f32` | nej | Spelarens pitch efter. |
+
+## elytra_boost
+
+En spelare som glidflyger är på väg att använda en fyrverkeriraket för att få mer fart. Avbryts händelsen fortsätter spelaren som förut med raketen kvar i handen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 184 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Stapeln som raketen kommer från. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller den. |
+| `uuid` | `str` | nej | Det UUID som raketen får som entitet. Den finns inte i världen än. |
+| `nbt` | `nbt` | nej | Det som raketen kommer att spara. |
+| `spends` | `bool` | ja | Om raketen tas från stapeln. |
+
+## egg_throw
+
+Ett ägg som en spelare kastade träffade något, vare sig det kläcks eller inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 185 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Den som kastade det. |
+| `uuid` | `str` | nej | Det UUID som ägget har som entitet. |
+| `nbt` | `nbt` | nej | Det som ägget sparar. |
+| `hatches` | `bool` | ja | Om något kläcks. |
+| `count` | `i32` | ja | Hur många som kläcks, högst 127. |
+
+## sign_open
+
+En spelare är på väg att redigera en skylt, och klienten att öppna redigeraren för den. Avbryts händelsen öppnas den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 186 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Skylten. |
+| `front` | `bool` | nej | Om det är framsidan som det skrivs på. |
+| `cause` | `str` | nej | Varför: `place` för en skylt som spelaren just satte upp, eller `use` för en som klickades på. |
+
+## deep_sleep
+
+En spelare har sovit länge nog för att hjälpa natten att gå. Avbryts händelsen räknas inte spelaren förrän hen har gått upp och lagt sig igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 187 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
+## flower_pot
+
+En spelare är på väg att sätta en växt i en blomkruka eller ta ut en. Avbryts händelsen förblir krukan och det som spelaren håller som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 188 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Krukan. |
+| `item` | `item` | nej | Växten. |
+| `places` | `bool` | nej | Om den sätts i, och inte tas ut. |
+
+## move_failed
+
+Servern är på väg att neka en spelares rörelse och skicka tillbaka spelaren.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 189 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `from` | `vec3` | nej | Var spelaren var. |
+| `to` | `vec3` | nej | Vart spelaren är på väg. |
+| `from_yaw` | `f32` | nej | Spelarens yaw före. |
+| `from_pitch` | `f32` | nej | Spelarens pitch före. |
+| `to_yaw` | `f32` | nej | Spelarens yaw efter. |
+| `to_pitch` | `f32` | nej | Spelarens pitch efter. |
+| `reason` | `str` | nej | Varför: `too_quickly`, `wrongly` när servern hamnar någon annanstans än klienten, eller `into_block`. |
+| `allowed` | `bool` | ja | Sätt den till true för att godta rörelsen ändå. |
+| `logged` | `bool` | ja | Om servern loggar sin varning. Den har ingen för `into_block`. |
+
+## player_velocity
+
+Servern är på väg att tala om för spelarens klient hur spelaren rör sig, till exempel efter ett slag, en explosion eller en knuff från en plugin. Avbryts händelsen får klienten inte veta det och fortsätter som förut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `velocity` | `vec3` | ja | Rörelsen, i block per tick. |
+
+## player_riptide
+
+En spelare släpper en treudd med Strömdrag och är på väg att kastas iväg. Klienten har redan börjat på egen hand, så avbryts händelsen är det bara servern som låter bli.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Treudden. |
+| `velocity` | `vec3` | nej | Det som läggs till rörelsen, i block per tick. |
+
+## advancement_done
+
+En spelare har slutfört ett framsteg och fått belöningarna. Sedan får alla veta det. Framsteg som bara ger recept kommer också hit.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 192 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `advancement` | `str` | nej | Framstegets id. |
+| `message` | `text` | ja | Det alla får veta. Utelämnas om ingen får veta något. Valfritt. |
+
+## advancement_criterion
+
+En spelare fick ett av kriterierna i ett framsteg, eller blev av med det. Avbryts händelsen görs det ogjort, innan framsteget som kriteriet skulle ha slutfört slutförs.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 193 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `advancement` | `str` | nej | Framstegets id. |
+| `criterion` | `str` | nej | Kriteriets namn. |
+| `granted` | `bool` | nej | Om spelaren fick det. Falskt när det tas tillbaka. |
+
+## block_harvest
+
+En spelare är på väg att plocka bären av en sötbärsbuske eller grottrankor, som står kvar. Avbryts händelsen sitter bären kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 194 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Busken eller rankan. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen spelaren använder. |
+| `items` | `list:item` | ja | Det som plockas av. |
+
+## bucket_entity
+
+En spelare är på väg att ta upp en fisk, en axolotl, ett grodyngel eller en svavelkub i en hink. Avbryts händelsen stannar den där den är, och hinken är som förut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 195 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Moben. |
+| `item` | `item` | nej | Hinken spelaren håller. |
+| `result` | `item` | nej | Hinken med moben i. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller hinken. |
+
+## recipe_discover
+
+En spelare är på väg att få ett recept i receptboken som de inte hade. Avbryts händelsen kommer det inte in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 196 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `recipe` | `str` | nej | Receptets id. |
+| `notify` | `bool` | ja | Om klienten visar det för spelaren. |
+
+## inventory_slot_change
+
+Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad som ändrade det. Servern märker det när den uppdaterar spelarens klient, så en plats som ändras två gånger innan dess kommer en gång.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen, så som inventarieanropen räknar dem. |
+| `raw_slot` | `i32` | nej | Platsen i menyn som spelaren har öppen, eller i menyn för det egna inventariet. |
+| `old` | `item` | nej | Det platsen innehöll. Utelämnas om den var tom. Valfritt. |
+| `item` | `item` | nej | Det platsen innehåller nu. Utelämnas om den är tom. Valfritt. |
+| `triggers` | `bool` | ja | Om framsteg som tittar på inventariet får veta det. |

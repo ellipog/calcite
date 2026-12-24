@@ -1,0 +1,139 @@
+/// What a converted plugin sees of the server's data packs (CAL-2835): an enchantment, a kind of damage,
+/// a song and a painting that only a pack of this test has, one of Minecraft's enchantments as the pack
+/// changes it, and tags before and after `/reload`, which a plugin can wait for with Paper's event. The
+/// library in the plugin has none of it and asks the server.
+module test.plugin_java_registries
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join, parent_dir}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command keen
+  Enchantment keen = Enchantment.getByKey(NamespacedKey.fromString("pack:keen"))
+  Enchantment dull = Registry.ENCHANTMENT.get(NamespacedKey.fromString("pack:dull")) as Enchantment
+  log keen
+  log keen.getKey(), keen.getMaxLevel(), keen.getWeight(), keen.getAnvilCost(), keen.getMinModifiedCost(2), keen.getMaxModifiedCost(2)
+  log keen.canEnchantItem(new ItemStack(Material.STICK)), keen.canEnchantItem(new ItemStack(Material.BOW)), dull.canEnchantItem(new ItemStack(Material.BOW))
+  log keen.conflictsWith(dull), dull.conflictsWith(keen), keen.conflictsWith(Enchantment.MENDING), dull.conflictsWith(Enchantment.MENDING)
+  log Enchantment.getByKey(NamespacedKey.fromString("pack:gone"))
+command given
+  Enchantment keen = Enchantment.getByKey(NamespacedKey.fromString("pack:keen"))
+  ItemStack stick = new ItemStack(Material.STICK)
+  stick.addEnchantment(keen, 2)
+  log stick, stick.getEnchantmentLevel(keen)
+  stick.addEnchantment(keen, 5)
+  Player p = sender as Player
+  p.getInventory().setItem(0, stick)
+  log p.getInventory().getItem(0)
+command changed
+  log Enchantment.MENDING.getMaxLevel(), Enchantment.MENDING.getWeight(), Enchantment.MENDING.canEnchantItem(new ItemStack(Material.STICK)), Enchantment.MENDING.canEnchantItem(new ItemStack(Material.DIAMOND_SWORD))
+command things
+  JukeboxSong hum = Registry.JUKEBOX_SONG.get(NamespacedKey.fromString("pack:hum")) as JukeboxSong
+  log hum.getLengthInSeconds(), hum.getComparatorOutput(), hum.getSound().getKey()
+  Art wall = Registry.ART.get(NamespacedKey.fromString("pack:wall")) as Art
+  log wall.getBlockWidth(), wall.getBlockHeight(), wall.assetId()
+  DamageType scorn = Registry.DAMAGE_TYPE.get(NamespacedKey.fromString("pack:scorn")) as DamageType
+  log scorn.getTranslationKey(), scorn.getExhaustion(), scorn.getDamageScaling(), scorn.getDeathMessageType()
+command tags
+  Enchantment keen = Enchantment.getByKey(NamespacedKey.fromString("pack:keen"))
+  log keen.isCursed(), keen.canEnchantItem(new ItemStack(Material.STONE))
+  log Registry.ENCHANTMENT.getTag(TagKey.create(RegistryKey.ENCHANTMENT, "pack:rivals")).values()
+on EntityDamageEvent
+  DamageType kind = e.getDamageSource().getDamageType()
+  log "hurt by", kind.getKey(), kind.getTranslationKey()
+on ServerResourcesReloadedEvent
+  log "read again:", e.getCause()
+"#
+
+/// The files of the pack. None of the numbers are Minecraft's.
+const FILES: [(str, str); 9] = [
+    ("pack.mcmeta", #"{"pack":{"description":"x","min_format":129,"max_format":129}}"#),
+    ("data/pack/enchantment/keen.json", ##"{"description":"Keen","supported_items":"#pack:thin","weight":7,"max_level":3,"min_cost":{"base":5,"per_level_above_first":6},"max_cost":{"base":50,"per_level_above_first":7},"anvil_cost":3,"slots":["mainhand"],"exclusive_set":"#pack:rivals"}"##),
+    ("data/pack/enchantment/dull.json", #"{"description":{"text":"Dull"},"supported_items":["minecraft:bow"],"weight":1,"max_level":1,"min_cost":{"base":1,"per_level_above_first":0},"max_cost":{"base":2,"per_level_above_first":0},"anvil_cost":1,"slots":["any"],"exclusive_set":"minecraft:mending"}"#),
+    ("data/minecraft/enchantment/mending.json", #"{"description":{"translate":"enchantment.minecraft.mending"},"supported_items":"minecraft:stick","weight":9,"max_level":6,"min_cost":{"base":1,"per_level_above_first":0},"max_cost":{"base":2,"per_level_above_first":0},"anvil_cost":1,"slots":["any"]}"#),
+    ("data/pack/tags/enchantment/rivals.json", #"{"values":["pack:dull"]}"#),
+    ("data/pack/tags/item/thin.json", #"{"values":["minecraft:stick"]}"#),
+    ("data/pack/jukebox_song/hum.json", #"{"sound_event":{"sound_id":"pack:hum.loud"},"description":"A hum","length_in_seconds":12.5,"comparator_output":6}"#),
+    ("data/pack/painting_variant/wall.json", #"{"asset_id":"pack:brick","width":5,"height":2}"#),
+    ("data/pack/damage_type/scorn.json", #"{"message_id":"scorn","exhaustion":2.0,"scaling":"always","death_message_type":"fall_variants"}"#),
+]
+
+/// Puts a file into the pack of the world in `dir`.
+fn put(dir: String, name: str, text: str) {
+    let path = join(dir, "datapacks/mine/{name}")
+    make_dir_all(parent_dir(path.copy())!)!
+    write_text(path, text)!
+}
+
+/// The plugin logged exactly these lines since the log was cleared.
+fn logged(s: mut Server, what: String, want: List<String>) {
+    s.listen()
+    let got = s.log.map(|l| l.trim_prefix("[registries] ").copy())
+    s.want(got == want, "{what}:\n{got.join("\n")}")
+    s.log.clear()
+}
+
+/// The plugin logged exactly these lines as the player `at` ran a command.
+fn said(s: mut Server, at: usize, line: String, want: List<String>) {
+    s.listen()
+    s.log.clear()
+    _ = s.run(at, line)
+    logged(mut s, "/{line}", want)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, text) in FILES { put(dir.copy(), name, text) }
+    let jar = join(dir.copy(), "Registries.jar")
+    write(jar, plugin_jar("Registries", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "registries.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy(), packs: true)
+    let ann = s.join("Ann")
+    said(mut s, ann, "keen", [
+        "CraftEnchantment\{holder=Reference\{ResourceKey[minecraft:enchantment / pack:keen]=Enchantment Keen\}\}",
+        "pack:keen 3 7 3 11 57",
+        "true false true",
+        "true true false true",
+        "null",
+    ])
+    let stick = "ItemStack\{STICK x 1, UNSPECIFIC_META:\{meta-type=UNSPECIFIC, enchants=\{pack:keen=2\}\}\}"
+    said(mut s, ann, "given", [
+        "{stick} 2",
+        "threw java.lang.IllegalArgumentException: Enchantment level is either too low or too high (given 5, bounds are 1 to 3)",
+        String(stick),
+    ])
+    said(mut s, ann, "changed", ["6 9 true false"])
+    said(mut s, ann, "things", ["12.5 6 pack:hum.loud", "5 2 pack:brick", "scorn 2.0 ALWAYS FALL_VARIANTS"])
+    said(mut s, ann, "tags", ["false false", "[TypedKeyImpl[key=pack:dull, registryKey=RegistryKeyImpl[key=minecraft:enchantment]]]"])
+
+    s.log.clear()
+    s.rig.console("damage Ann 1 pack:scorn")
+    logged(mut s, "damage of the pack's", ["hurt by pack:scorn scorn"])
+
+    // Tags are read again for /reload, and with them what the plugin knows.
+    put(dir.copy(), "data/minecraft/tags/enchantment/curse.json", #"{"values":["pack:keen"]}"#)
+    put(dir.copy(), "data/pack/tags/enchantment/rivals.json", #"{"values":["minecraft:mending","pack:dull"]}"#)
+    put(dir.copy(), "data/pack/tags/item/thin.json", #"{"values":["minecraft:stone"]}"#)
+    s.log.clear()
+    s.rig.console("reload")
+    s.rig.tick_n(3)
+    logged(mut s, "/reload", ["read again: COMMAND"])
+    said(mut s, ann, "tags", ["true true", "[TypedKeyImpl[key=minecraft:mending, registryKey=RegistryKeyImpl[key=minecraft:enchantment]], TypedKeyImpl[key=pack:dull, registryKey=RegistryKeyImpl[key=minecraft:enchantment]]]"])
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
