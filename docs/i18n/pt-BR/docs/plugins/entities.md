@@ -180,7 +180,7 @@ Estas são para qualquer entidade:
 | Ação | O que faz | O que aceita |
 | --- | --- | --- |
 | `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
-| `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. `register` dá à entidade um que o tipo dela não tem, com o valor padrão do próprio atributo. |
+| `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. `register` dá à entidade um que o tipo dela não tem, com o valor padrão do próprio atributo. Um que ela já tem recomeça do zero. |
 | `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. Com `told`, os manipuladores de `"entity_damage"` do próprio plugin não são executados. |
 | `kill` | Mata a entidade. | `type`. |
 | `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
