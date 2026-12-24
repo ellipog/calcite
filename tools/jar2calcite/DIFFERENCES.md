@@ -12,6 +12,12 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | The components a meta says an item hasn't any more are after the others, in an order that isn't the one they were taken away in. | They're after the others too, in the order they were taken away in. | A recording of more than one start, to find what decides it. It could be a number the JVM gives each object, which nothing can repeat. |
 | In an item's bytes, the keys of a `block_entity_data` with one more key than its `id` have the `id` last. | The `id` is first there. The NBT is the same. | The steps Minecraft takes between the compound it keeps and the one it writes. |
 
+## The server itself
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `Runtime.halt` ends the server at once, and nothing since the last save is kept. | The server saves and stops, as `System.exit` and `Bukkit.shutdown()` have it do. | Nothing: nobody is helped by a world that isn't saved. |
+
 ## Databases
 
 | On Paper | In a converted plugin | What the same would take |
