@@ -3007,7 +3007,7 @@ Um jogador solta um tridente com Correnteza e está prestes a ser lançado. O cl
 
 ## advancement_done
 
-Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos são avisados. Progressos que só dão receitas também chegam aqui.
+Um jogador concluiu um progresso. Em seguida recebe as recompensas, e depois todos são avisados. Progressos que só dão receitas também chegam aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3017,7 +3017,7 @@ Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `advancement` | `str` | não | O ID do progresso. |
-| `message` | `text` | sim | O que é dito a todos. Omitido se ninguém for avisado. Opcional. |
+| `message` | `text` | sim | O que é dito a todos. Omitido se o progresso não for anunciado. Também está aqui quando a regra do jogo `show_advancement_messages` está desativada, e então ninguém é avisado. Opcional. |
 
 ## advancement_criterion
 

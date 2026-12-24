@@ -3007,7 +3007,7 @@ A player lets go of a trident with Riptide and is about to be thrown along. Thei
 
 ## advancement_done
 
-A player completed an advancement and has its rewards. Next, everyone is told. Advancements that only give recipes come here too.
+A player completed an advancement. Next they get its rewards, and then everyone is told. Advancements that only give recipes come here too.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3017,7 +3017,7 @@ A player completed an advancement and has its rewards. Next, everyone is told. A
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `advancement` | `str` | no | The advancement's ID. |
-| `message` | `text` | yes | What everyone is told. Left out if nobody is. Optional. |
+| `message` | `text` | yes | What everyone is told. Left out if the advancement isn't announced. It's here also when the game rule `show_advancement_messages` is off, and nobody is told then. Optional. |
 
 ## advancement_criterion
 
