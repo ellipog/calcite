@@ -1,0 +1,551 @@
+module jrt.xml_dom
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{Coding, decode_as, find_charset, text_of_units}
+import jrt.classes.{DOCUMENT_BUILDER_FACTORY_IMPL, DOCUMENT_BUILDER_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, ISO_8859_1, PARSER_CONFIGURATION_EXCEPTION, SAX_PARSE_EXCEPTION, US_ASCII, UTF_16, UTF_16BE, UTF_16LE, XML_ATTRIBUTE, XML_ATTRIBUTES, XML_DOCUMENT, XML_ELEMENT, XML_NODES, XML_TEXT}
+import jrt.data.{Data, Items}
+import jrt.files.{file_path, read_path}
+import jrt.streams_io.{drain_chars_slowly, drain_slowly}
+import jrt.vm.{MESSAGE, Vm}
+import std.xml.{Element, parse}
+
+// XML as the `DocumentBuilder` that comes with Java reads it: a tree of nodes for a plugin to look at. Plugins that
+// download their libraries read POMs with it. `std.xml` reads the text. It asks for no other file, whatever the text
+// names, and an entity in it can't come to more than a hundred times its size.
+//
+// Some things differ from Java's. Comments, processing instructions and the DOCTYPE aren't in the tree, a CDATA section
+// is part of the text around it, as with a factory that's told so, and what's wrong with a text that isn't XML is told
+// in `std.xml`'s words.
+
+// A node's places.
+const OWNER: usize = 0
+const PARENT: usize = 1
+const NAME: usize = 2
+const VALUE: usize = 3
+const ATTRIBUTES: usize = 4
+
+const ELEMENT_NODE: i16 = 1
+const ATTRIBUTE_NODE: i16 = 2
+const TEXT_NODE: i16 = 3
+const DOCUMENT_NODE: i16 = 9
+
+// The factory's flag, and the builder's.
+const NO_DOCTYPE: usize = 0
+const DISALLOW_DOCTYPE: str = "http://apache.org/xml/features/disallow-doctype-decl"
+
+// An `InputSource`'s places.
+const BYTES: usize = 0
+const CHARS: usize = 1
+const ENCODING: usize = 2
+
+// A `SAXParseException`'s numbers.
+const LINE: usize = 0
+const COLUMN: usize = 1
+
+// How deep elements can be in each other.
+const MOST_DEEP: i32 = 500
+
+// The factory.
+
+//@ javax/xml/parsers/DocumentBuilderFactory.newInstance()Ljavax/xml/parsers/DocumentBuilderFactory;
+//@ javax/xml/parsers/DocumentBuilderFactory.newDefaultInstance()Ljavax/xml/parsers/DocumentBuilderFactory;
+pub fn new_factory(vm: mut Vm) -> Ref {
+    return vm.new_object(DOCUMENT_BUILDER_FACTORY_IMPL)
+}
+
+//@ javax/xml/parsers/DocumentBuilderFactory.newDocumentBuilder()Ljavax/xml/parsers/DocumentBuilder;
+pub fn new_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let flag = try vm.get_i(this, NO_DOCTYPE)
+    let o = vm.new_object(DOCUMENT_BUILDER_IMPL)
+    vm.put_i(o, NO_DOCTYPE, flag)
+    return o
+}
+
+/// Nothing of what these say would be done anyway: no other file is read, and there are no comments in the tree.
+//@ javax/xml/parsers/DocumentBuilderFactory.setExpandEntityReferences(Z)V
+//@ javax/xml/parsers/DocumentBuilderFactory.setXIncludeAware(Z)V
+//@ javax/xml/parsers/DocumentBuilderFactory.setCoalescing(Z)V
+//@ javax/xml/parsers/DocumentBuilderFactory.setIgnoringComments(Z)V
+pub fn set_nothing(vm: Vm, this: Ref, _to: bool) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// The settings that say how much of other files is read, which here is nothing, and the one that refuses a DOCTYPE.
+//@ javax/xml/parsers/DocumentBuilderFactory.setFeature(Ljava/lang/String;Z)V
+pub fn set_feature(vm: mut Vm, this: Ref, name: Ref, to: bool) ! Thrown {
+    try vm.not_null(this)
+    let feature = try vm.text(name)
+    if feature == DISALLOW_DOCTYPE {
+        vm.put_i(this, NO_DOCTYPE, if to { 1 } else { 0 })
+        return
+    }
+    let known = [
+        "http://javax.xml.XMLConstants/feature/secure-processing",
+        "http://xml.org/sax/features/external-general-entities",
+        "http://xml.org/sax/features/external-parameter-entities",
+        "http://apache.org/xml/features/nonvalidating/load-external-dtd",
+        "http://apache.org/xml/features/nonvalidating/load-dtd-grammar",
+        "http://apache.org/xml/features/dom/create-entity-ref-nodes",
+        "http://apache.org/xml/features/xinclude",
+    ]
+    if not known.any(|k| k == feature) {
+        fail vm.raise(PARSER_CONFIGURATION_EXCEPTION, "Feature '{feature}' is not recognized.")
+    }
+}
+
+/// Which files a DTD or a schema may be in: none is read.
+//@ javax/xml/parsers/DocumentBuilderFactory.setAttribute(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn set_attribute(vm: mut Vm, this: Ref, name: Ref, _value: Ref) ! Thrown {
+    try vm.not_null(this)
+    let its_name = try vm.text(name)
+    if its_name != "http://javax.xml.XMLConstants/property/accessExternalDTD" and its_name != "http://javax.xml.XMLConstants/property/accessExternalSchema" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Property '{its_name}' is not recognized.")
+    }
+}
+
+// The builder.
+
+//@ javax/xml/parsers/DocumentBuilder.parse(Ljava/io/InputStream;)Lorg/w3c/dom/Document;
+//~ pausable
+pub fn parse_stream(vm: mut Vm, this: Ref, stream: Ref) -> Ref ! Thrown {
+    if stream == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "InputStream cannot be null")
+    }
+    let flag = try vm.get_i(this, NO_DOCTYPE)
+    let bytes = try drain_slowly(mut vm, stream)
+    return try document(mut vm, text_in(bytes.map(|b| u8.wrap(b)), ""), flag != 0)
+}
+
+//@ javax/xml/parsers/DocumentBuilder.parse(Ljava/io/InputStream;Ljava/lang/String;)Lorg/w3c/dom/Document;
+//~ pausable
+pub fn parse_stream_from(vm: mut Vm, this: Ref, stream: Ref, _place: Ref) -> Ref ! Thrown {
+    return try parse_stream(mut vm, this, stream)
+}
+
+//@ javax/xml/parsers/DocumentBuilder.parse(Ljava/io/File;)Lorg/w3c/dom/Document;
+pub fn parse_file(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    if file == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "File cannot be null")
+    }
+    let flag = try vm.get_i(this, NO_DOCTYPE)
+    let path = try file_path(vm, file)
+    let bytes = try read_path(mut vm, path)
+    return try document(mut vm, text_in(bytes, ""), flag != 0)
+}
+
+//@ javax/xml/parsers/DocumentBuilder.parse(Lorg/xml/sax/InputSource;)Lorg/w3c/dom/Document;
+//~ pausable
+pub fn parse_source(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    if source == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "InputSource cannot be null")
+    }
+    let flag = try vm.get_i(this, NO_DOCTYPE)
+    let chars = vm.peek_r(source, CHARS)
+    if chars != NULL {
+        let units = try drain_chars_slowly(mut vm, chars)
+        return try document(mut vm, text_of_units(units), flag != 0)
+    }
+    let stream = vm.peek_r(source, BYTES)
+    if stream == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "an InputSource with neither a stream nor a reader can't be read here")
+    }
+    let bytes = try drain_slowly(mut vm, stream)
+    let given = vm.peek_r(source, ENCODING)
+    let encoding = if given == NULL { String() } else { try vm.text(given) }
+    return try document(mut vm, text_in(bytes.map(|b| u8.wrap(b)), encoding), flag != 0)
+}
+
+// The text in `bytes`: in the encoding that's given, or by its byte order mark, or as its first line says.
+fn text_in(bytes: List<u8>, encoding: String) -> String {
+    var name = encoding.copy()
+    if name.is_empty() and bytes.len() > 1 and ((bytes[0] == 0xFE and bytes[1] == 0xFF) or (bytes[0] == 0xFF and bytes[1] == 0xFE)) {
+        name = "UTF-16"
+    }
+    if name.is_empty() {
+        let first = decode_as(bytes[..bytes.len().min(200)].copy(), Coding.Latin1)
+        if first.trim_start().starts_with("<?xml") {
+            let line = first[..first.find("?>") ?? first.len()]
+            for quote in ["\"", "'"] {
+                if let (_, after) = line.split_once("encoding={quote}") {
+                    name = after[..after.find(quote) ?? after.len()].copy()
+                }
+            }
+        }
+    }
+    let how = match find_charset(name) {
+        some(ISO_8859_1) => Coding.Latin1,
+        some(US_ASCII) => Coding.Ascii,
+        some(UTF_16) => Coding.Utf16,
+        some(UTF_16BE) => Coding.Utf16Big,
+        some(UTF_16LE) => Coding.Utf16Little,
+        _ => Coding.Utf8,
+    }
+    return decode_as(bytes, how)
+}
+
+// The tree.
+
+fn document(vm: mut Vm, text: String, no_doctype: bool) -> Ref ! Thrown {
+    if no_doctype and text.contains("<!DOCTYPE") {
+        fail parse_error(mut vm, "DOCTYPE is disallowed when the feature \"{DISALLOW_DOCTYPE}\" set to true.", 1, 1)
+    }
+    let root = match parse(text) {
+        ok(e) => e,
+        err(e) => fail parse_error(mut vm, e.message, i32.wrap(e.line), i32.wrap(e.column)),
+    }
+    let doc = vm.new_with(XML_DOCUMENT, Data.Items(Items { list: [] }))
+    let name = vm.new_text("#document")
+    vm.put_r(doc, NAME, name)
+    let top = new_node(mut vm, XML_ELEMENT, doc, doc, root.tag)
+    try build(mut vm, doc, top, root, 1)
+    vm.set_data(doc, Data.Items(Items { list: [top] }))
+    return doc
+}
+
+fn parse_error(vm: mut Vm, message: String, line: i32, column: i32) -> Thrown {
+    let e = vm.new_throwable(SAX_PARSE_EXCEPTION, message)
+    vm.put_i(e, LINE, line)
+    vm.put_i(e, COLUMN, column)
+    return Thrown.Ex(e)
+}
+
+// Puts what's in an element under it, whose attributes Java has by their names.
+fn build(vm: mut Vm, doc: Ref, o: Ref, e: Element, deep: i32) ! Thrown {
+    if deep > MOST_DEEP {
+        fail parse_error(mut vm, "the elements are more than {MOST_DEEP} deep", 1, 1)
+    }
+    if not e.attributes.is_empty() {
+        var by_name: SortedMap<String, String> = SortedMap()
+        for (n, v) in e.attributes {
+            by_name.insert(n.copy(), v.copy())
+        }
+        var all: List<Ref> = []
+        for (n, v) in by_name {
+            let a = new_node(mut vm, XML_ATTRIBUTE, doc, o, n)
+            let value = vm.new_text(v.copy())
+            vm.put_r(a, VALUE, value)
+            all.push(a)
+        }
+        let attributes = vm.new_with(XML_ATTRIBUTES, Data.Items(Items { list: all }))
+        vm.put_r(o, ATTRIBUTES, attributes)
+    }
+    var inside: List<Ref> = []
+    add_text(mut vm, doc, o, e.text, mut inside)
+    for c in e.children {
+        let child = new_node(mut vm, XML_ELEMENT, doc, o, c.tag)
+        try build(mut vm, doc, child, c, deep + 1)
+        inside.push(child)
+        add_text(mut vm, doc, o, c.tail, mut inside)
+    }
+    vm.set_data(o, Data.Items(Items { list: inside }))
+}
+
+fn new_node(vm: mut Vm, class: i32, doc: Ref, parent: Ref, name: String) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, OWNER, doc)
+    vm.put_r(o, PARENT, parent)
+    let its_name = vm.new_text(name.copy())
+    vm.put_r(o, NAME, its_name)
+    return o
+}
+
+fn add_text(vm: mut Vm, doc: Ref, parent: Ref, text: String, to: mut List<Ref>) {
+    if text.is_empty() {
+        return
+    }
+    let o = new_node(mut vm, XML_TEXT, doc, parent, "#text")
+    let value = vm.new_text(text.copy())
+    vm.put_r(o, VALUE, value)
+    to.push(o)
+}
+
+fn within(vm: Vm, o: Ref) -> List<Ref> {
+    return if let Items(xs) = vm.objects[o.page()].value[o.slot()].data { xs.list.copy() } else { [] }
+}
+
+// Every node.
+
+//@ org/w3c/dom/Node.getNodeName()Ljava/lang/String;
+//@ org/w3c/dom/Element.getTagName()Ljava/lang/String;
+//@ org/w3c/dom/Attr.getName()Ljava/lang/String;
+pub fn node_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+//@ org/w3c/dom/Node.getNodeValue()Ljava/lang/String;
+//@ org/w3c/dom/Attr.getValue()Ljava/lang/String;
+//@ org/w3c/dom/CharacterData.getData()Ljava/lang/String;
+pub fn node_value(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VALUE)
+}
+
+//@ org/w3c/dom/Node.getNodeType()S
+pub fn node_type(vm: Vm, this: Ref) -> i16 ! Thrown {
+    return match try vm.class_of(this) {
+        XML_ELEMENT => ELEMENT_NODE,
+        XML_ATTRIBUTE => ATTRIBUTE_NODE,
+        XML_TEXT => TEXT_NODE,
+        _ => DOCUMENT_NODE,
+    }
+}
+
+/// Null for an attribute, which isn't in its element as a child is.
+//@ org/w3c/dom/Node.getParentNode()Lorg/w3c/dom/Node;
+pub fn node_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return if (try vm.class_of(this)) == XML_ATTRIBUTE { NULL } else { vm.peek_r(this, PARENT) }
+}
+
+//@ org/w3c/dom/Attr.getOwnerElement()Lorg/w3c/dom/Element;
+pub fn attribute_owner(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PARENT)
+}
+
+//@ org/w3c/dom/Node.getOwnerDocument()Lorg/w3c/dom/Document;
+pub fn node_document(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+//@ org/w3c/dom/Node.getChildNodes()Lorg/w3c/dom/NodeList;
+pub fn node_children(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = within(vm, this)
+    return vm.new_with(XML_NODES, Data.Items(Items { list: all }))
+}
+
+//@ org/w3c/dom/Node.hasChildNodes()Z
+pub fn has_children(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return not within(vm, this).is_empty()
+}
+
+//@ org/w3c/dom/Node.getFirstChild()Lorg/w3c/dom/Node;
+pub fn first_child(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = within(vm, this)
+    return if all.is_empty() { NULL } else { all[0] }
+}
+
+//@ org/w3c/dom/Node.getLastChild()Lorg/w3c/dom/Node;
+pub fn last_child(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = within(vm, this)
+    return if all.is_empty() { NULL } else { all[all.len() - 1] }
+}
+
+// The node so many places after this one.
+fn beside(vm: Vm, this: Ref, by: i64) -> Ref ! Thrown {
+    let parent = try node_parent(vm, this)
+    if parent == NULL {
+        return NULL
+    }
+    let all = within(vm, parent)
+    let at = all.position(|x| x == this) else return NULL
+    let to = i64.wrap(at) + by
+    return if to >= 0 and to < i64.wrap(all.len()) { all[usize.wrap(to)] } else { NULL }
+}
+
+//@ org/w3c/dom/Node.getNextSibling()Lorg/w3c/dom/Node;
+pub fn next_sibling(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try beside(vm, this, 1)
+}
+
+//@ org/w3c/dom/Node.getPreviousSibling()Lorg/w3c/dom/Node;
+pub fn previous_sibling(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try beside(vm, this, -1)
+}
+
+/// There are never two texts beside each other, nor one with nothing in it.
+//@ org/w3c/dom/Node.normalize()V
+pub fn normalize(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+fn gather(vm: Vm, o: Ref, out: mut String) ! Thrown {
+    for x in within(vm, o) {
+        if vm.class_at(x) == XML_TEXT {
+            out.push_str(try vm.text(vm.peek_r(x, VALUE)))
+        } else {
+            try gather(vm, x, mut out)
+        }
+    }
+}
+
+//@ org/w3c/dom/Node.getTextContent()Ljava/lang/String;
+pub fn text_content(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    match try vm.class_of(this) {
+        XML_DOCUMENT => return NULL,
+        XML_ELEMENT => {},
+        _ => return vm.peek_r(this, VALUE),
+    }
+    var out = String()
+    try gather(vm, this, mut out)
+    return vm.new_text(out)
+}
+
+//@ com/sun/org/apache/xerces/internal/dom/NodeImpl.toString()Ljava/lang/String;
+pub fn node_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let value = vm.peek_r(this, VALUE)
+    let shown = if value == NULL { String("null") } else { try vm.text(value) }
+    if vm.class_at(this) == XML_ATTRIBUTE {
+        let name = try vm.text(vm.peek_r(this, NAME))
+        return vm.new_text("{name}=\"{shown}\"")
+    }
+    let name = try vm.text(vm.peek_r(this, NAME))
+    return vm.new_text("[{name}: {shown}]")
+}
+
+// Elements and documents.
+
+//@ org/w3c/dom/Document.getDocumentElement()Lorg/w3c/dom/Element;
+pub fn document_element(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try first_child(vm, this)
+}
+
+fn named(vm: Vm, o: Ref, name: String, out: mut List<Ref>) ! Thrown {
+    for x in within(vm, o) {
+        if vm.class_at(x) == XML_ELEMENT {
+            if name == "*" or (try vm.text(vm.peek_r(x, NAME))) == name {
+                out.push(x)
+            }
+            try named(vm, x, name, mut out)
+        }
+    }
+}
+
+//@ org/w3c/dom/Element.getElementsByTagName(Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+//@ org/w3c/dom/Document.getElementsByTagName(Ljava/lang/String;)Lorg/w3c/dom/NodeList;
+pub fn by_tag(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    if name != NULL {
+        let wanted = try vm.text(name)
+        try named(vm, this, wanted, mut out)
+    }
+    return vm.new_with(XML_NODES, Data.Items(Items { list: out }))
+}
+
+// An element's attribute, or NULL.
+fn attribute(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, ATTRIBUTES)
+    if all == NULL or name == NULL {
+        return NULL
+    }
+    let wanted = try vm.text(name)
+    for a in within(vm, all) {
+        if (try vm.text(vm.peek_r(a, NAME))) == wanted {
+            return a
+        }
+    }
+    return NULL
+}
+
+/// The attribute's value, or an empty text if there's none.
+//@ org/w3c/dom/Element.getAttribute(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_attribute(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let a = try attribute(vm, this, name)
+    return if a == NULL { vm.new_text("") } else { vm.peek_r(a, VALUE) }
+}
+
+//@ org/w3c/dom/Element.hasAttribute(Ljava/lang/String;)Z
+pub fn has_attribute(vm: Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    return (try attribute(vm, this, name)) != NULL
+}
+
+//@ org/w3c/dom/Element.getAttributeNode(Ljava/lang/String;)Lorg/w3c/dom/Attr;
+pub fn attribute_node(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    return try attribute(vm, this, name)
+}
+
+//@ org/w3c/dom/Node.hasAttributes()Z
+pub fn has_attributes(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, ATTRIBUTES)) != NULL
+}
+
+/// Null for all but elements.
+//@ org/w3c/dom/Node.getAttributes()Lorg/w3c/dom/NamedNodeMap;
+pub fn attributes_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.class_of(this)) != XML_ELEMENT {
+        return NULL
+    }
+    let all = vm.peek_r(this, ATTRIBUTES)
+    return if all == NULL { vm.new_with(XML_ATTRIBUTES, Data.Items(Items { list: [] })) } else { all }
+}
+
+// Lists of nodes.
+
+//@ org/w3c/dom/NodeList.getLength()I
+//@ org/w3c/dom/NamedNodeMap.getLength()I
+pub fn length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(within(vm, this).len())
+}
+
+/// The node at a place, or null where there's none.
+//@ org/w3c/dom/NodeList.item(I)Lorg/w3c/dom/Node;
+//@ org/w3c/dom/NamedNodeMap.item(I)Lorg/w3c/dom/Node;
+pub fn item(vm: Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = within(vm, this)
+    return if at >= 0 and usize.wrap(at) < all.len() { all[usize.wrap(at)] } else { NULL }
+}
+
+//@ org/w3c/dom/NamedNodeMap.getNamedItem(Ljava/lang/String;)Lorg/w3c/dom/Node;
+pub fn named_item(vm: Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let wanted = try vm.text(name)
+    for a in within(vm, this) {
+        if (try vm.text(vm.peek_r(a, NAME))) == wanted {
+            return a
+        }
+    }
+    return NULL
+}
+
+// What a document is read from.
+
+//@ org/xml/sax/InputSource.<init>()V
+pub fn init_source(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/xml/sax/InputSource.<init>(Ljava/io/InputStream;)V
+//@ org/xml/sax/InputSource.setByteStream(Ljava/io/InputStream;)V
+pub fn set_bytes(vm: mut Vm, this: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, BYTES, stream)
+}
+
+//@ org/xml/sax/InputSource.<init>(Ljava/io/Reader;)V
+//@ org/xml/sax/InputSource.setCharacterStream(Ljava/io/Reader;)V
+pub fn set_chars(vm: mut Vm, this: Ref, reader: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, CHARS, reader)
+}
+
+//@ org/xml/sax/InputSource.setEncoding(Ljava/lang/String;)V
+pub fn set_encoding(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, ENCODING, name)
+}
+
+// Where what's wrong with one is.
+
+//@ org/xml/sax/SAXParseException.getLineNumber()I
+pub fn error_line(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LINE)
+}
+
+//@ org/xml/sax/SAXParseException.getColumnNumber()I
+pub fn error_column(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, COLUMN)
+}
+
+//@ org/xml/sax/SAXParseException.toString()Ljava/lang/String;
+pub fn error_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let message = vm.peek_r(this, MESSAGE)
+    let said = if message == NULL { String() } else { "; {try vm.text(message)}" }
+    let class = vm.class_name(vm.class_at(this))
+    let line = vm.peek_i(this, LINE)
+    let column = vm.peek_i(this, COLUMN)
+    return vm.new_text("{class}; lineNumber: {line}; columnNumber: {column}{said}")
+}
