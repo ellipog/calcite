@@ -273,6 +273,9 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | --- | --- | --- |
 | What the others are told when a player is kicked | The name can be clicked | The name is plain text |
 | When a player first joined and last logged in | Not saved | Saved in the player's file, in `bukkit` and `Paper` |
+| The hotbar slot a player holds after they die and respawn | The first | The one they held |
+| The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |
+| What a player's client gets with the inventory after a respawn or a change of world | No attributes | The player's attributes too |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 
