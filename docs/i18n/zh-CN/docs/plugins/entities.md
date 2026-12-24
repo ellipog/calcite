@@ -198,7 +198,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shear` | 给生物剪毛等，它会掉落应有的物品。 | |
 | `zombify` | 把村民变成僵尸村民。返回它的 `uuid`。 | |
 | `trades` | 改变村民出售的东西。返回 `added`，它多了几项交易。 | `do` 为 `restock`、只重新计算价格的 `demand`、`add` 或 `levels`；`amount` 是该等级的交易数，或要升的等级数。 |
-| `memory` | 让有大脑的生物永久记住某事，或忘掉它。 | `name`，例如 `minecraft:home`，以及与存档形式相同的 `value`；省略则为忘掉。 |
+| `memory` | 让有大脑的生物记住某事，或忘掉它。 | `name`，例如 `minecraft:home`，以及与存档形式相同的 `value`；省略则为忘掉。`ticks` 是记住多久，省略则为永久。 |
+| `combat` | 更改玩家或生物在当前战斗中记下的伤害，死亡消息由这些伤害得出。 | `reset`，为 1 时全部忘掉；`entries`，改为保留的伤害；`add`，再加一条。每条的形式与 `get_combat` 相同。 |
 | `goals_out` | 在生物加载期间去掉它的目标：某个 `name` 的、占用某项 `controls` 的，或全部。 | `name`，与 `get_goals` 中相同，以及 `controls`：1 移动、2 看向、4 跳跃、8 攻击对象，相加。 |
 | `goal` | 在生物的目标中为插件自己运行的目标保留一个位置。当它想运行（`wants`）并占有其控制时，`priority` 数值更大的目标得不到这些控制。 | 插件自选的编号 `id`、`priority`、`controls` 和 `wants`。`gone` 放弃该位置。 |
 
@@ -265,6 +266,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_path` | 生物正在走的路径，或它会找到的路径：`nodes`，每个点的 `x`、`y`、`z` 组成的整数数组；`next`，它正走向的点；`reached`，能否到达终点。没有时为空。 | `to`，以及距离多少方块即算到达的 `reach`。 |
 | `get_goals` | `goals`，生物的每个目标各一个 compound：`name`，插件自己的则为 `id`，以及 `priority`、`controls` 和 `running`。 | |
 | `get_memory` | `value`，生物的大脑以该名称记住的内容，没有时不出现。 | `name`。 |
+| `get_combat` | 玩家或生物当前的战斗。`entries` 是它受到的伤害，最早的在先：`type`，伤害类型，`cause` 和 `direct`，造成者和直接击中它的东西的 UUID，`amount`，`distance`，当时已下落的距离，以及 `fall`，从什么上落下：`generic`、`ladder`、`vines`、`weeping_vines`、`twisting_vines`、`scaffolding`、`other_climbable` 或 `water`。`significant` 是其中最严重的一次摔落的位置，`hurting` 和 `fighting` 是战斗是否仍在继续以及是否有对手，`duration` 是持续的游戏刻数，`last` 是最后一次受伤时它存在的时间，`falling` 是现在会从什么上落下。 | `message`，加上它时还会返回现在死亡时的 `message`。 |
 | `get_reward` | `experience`，生物此刻会掉落的经验。其中一部分每次随机决定。 | |
 | `get_hangs` | 1；若这样更改后画或物品展示框会掉落则为 0。 | 展示框用 `Facing`，画用 `facing` 或 `variant`，与各自保存的写法相同。 |
 | `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
@@ -295,7 +297,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 适用于 | 词 |
 | --- | --- |
 | 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值。 |
-| 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
+| 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
 | 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw`，身体的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
 | 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 |
@@ -328,12 +330,13 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 末影人 | `screaming` 和 `stared_at`。 |
 | 恶魂、恼鬼 | `charging`。 |
 | 守卫者 | `moving`；以及 `beam_target`，光束的目标。 |
-| 猪灵 | `charging_crossbow` 和 `dancing`。 |
+| 猪灵 | `charging_crossbow` 和 `dancing`。`barter_items` 和 `loved_items`，除游戏自带的以外它愿意以物易物和想要的物品的 ID 列表，随它一起保存。只写：`dance_ticks`，从现在起跳舞的时间。 |
 | 僵尸 | `drowning`，它是否在变成溺尸时颤抖。 |
 | 袭击者 | `celebrating`。 |
 | 唤魔者、幻术师 | `spell`：0 无，1 恼鬼，2 尖牙，3 wololo，4 消失，5 失明。唤魔者还有 `wololo`，它想染红的绵羊。 |
 | 女巫 | `drinking`；以及 `using_ticks`，喝完药水前的时间。 |
-| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。 |
+| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。`boss_bar`，它的 Boss 栏的复合标签，形式与世界的 `raids` 中的相同，也可用 `add` 和 `remove`。 |
+| 末影龙 | `podium`，它盘旋并降落的方块，三个数的 int array，没有插件更改时为 0, 0, 0。只读：`parts`，身体各部分的列表，每个有 `id`、`uuid`、`pos`、`width`、`height` 和 `gone`。 |
 | 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
 | 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
 | 下落的方块 | `expires`，为 0 时可以一直下落。 |
