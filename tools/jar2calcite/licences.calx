@@ -3,7 +3,7 @@ module tools.jar2calcite.licences
 import std.fs.{is_file, read_text}
 import std.path
 import std.zip.{Zip}
-import tools.jar2calcite.maven.{Artifact, Named, Resolved}
+import tools.jar2calcite.maven.{Artifact, Named, Resolved, about_by_own_pom}
 import tools.repo.{root}
 
 // What a library's licence lets a converted plugin do with it. A plugin has a library's code in it once
@@ -23,6 +23,8 @@ pub enum Verdict {
     Fine(String)
     /// It may be, if the plugin says where its source is.
     WithSource(String)
+    /// It may be, but then the plugin can only be passed on by this licence's own terms, as the GPL's.
+    Alike(String)
     /// It may not, or nobody can tell: what the licence is called.
     No(String)
 }
@@ -38,9 +40,70 @@ pub fn judge(all: List<Named>) -> Verdict {
         }
         if let id = with_source(text) {
             best = Verdict.WithSource(id)
+        } else if let id = alike(text) {
+            if let No(_) = best {
+                best = Verdict.Alike(id)
+            }
         }
     }
     return best
+}
+
+/// What a library under the licence called `id` means for the plugin it's in, or nothing if it only wants its notice.
+pub fn terms(id: String) -> String? {
+    let mine = "The converted plugin can be used by whoever made it."
+    if id.starts_with("AGPL") {
+        return some("{mine} It can only be passed on as a whole under {id}, with its source, and players on a server with it have to be offered that too")
+    }
+    if id.starts_with("GPL") {
+        return some("{mine} It can only be passed on as a whole under {id}, with its source")
+    }
+    if id.starts_with("LGPL") {
+        return some("{mine} It can only be passed on with this library under {id}, the library's source, and a way to put a changed library in")
+    }
+    if ["CDDL", "EPL-1", "MPL-1"].any(|w| id.starts_with(w)) {
+        return some("{mine} It can only be passed on with this library under {id} and the library's source")
+    }
+    return none
+}
+
+/// The libraries that somebody has packed into a jar with these files, by the POMs they have in it, and the licence of
+/// each that says how what it's in can be passed on.
+pub fn packed_in(poms: List<(String, List<u8>)>) -> List<(String, String)> {
+    var out: List<(String, String)> = []
+    for (name, bytes) in poms {
+        let parts = name.split("/")
+        let text = String.from_utf8(bytes.copy()) else continue
+        let a = Artifact { group: parts[2].copy(), name: parts[3].copy(), version: "", classifier: "" }
+        if let Alike(id) = judge(about_by_own_pom(a, text).licences) {
+            out.push(("{a.group}:{a.name}", id))
+        }
+    }
+    return out
+}
+
+/// Whether a file in a jar is the POM of what's in it.
+pub fn is_pom(name: String) -> bool {
+    return name.starts_with("META-INF/maven/") and name.ends_with("/pom.xml") and name.split("/").len() == 5
+}
+
+@test
+fn licences_say_how_a_plugin_can_be_passed_on() {
+    for (name, url, wanted) in [
+        ("GNU General Public License, Version 3", "", "GPL-3.0"), ("GPL-3.0-or-later", "", "GPL-3.0"), ("", "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "GPL-2.0"),
+        ("GNU General Public License", "", "GPL-3.0"), ("LGPL-2.1-or-later", "", "LGPL-2.1"), ("GNU Lesser General Public License", "https://www.gnu.org/licenses/lgpl-3.0.html", "LGPL-3.0"),
+        ("GNU Affero General Public License v3", "", "AGPL-3.0"), ("CDDL/GPLv2+CE", "", "CDDL-1.1"), ("Eclipse Public License 1.0", "", "EPL-1.0"), ("Mozilla Public License 1.1", "", "MPL-1.1"),
+        ("Eclipse Public License 2.0", "", ""), ("The Unlicense", "", ""), ("Proprietary", "", ""), ("GPL v3 with Commons Clause", "", ""),
+    ] {
+        let id = if let Alike(is) = judge([Named { name: String(name), url: String(url) }]) { is } else { "" }
+        assert(id == wanted, "{name} {url}: {id}")
+        assert(id.is_empty() or (terms(id) != none and is_file(path.join(path.join(root(), TEXTS), "{id}.txt"))), "{id} has no text or no terms")
+    }
+    // Whoever uses a library with several picks one.
+    if let Fine(id) = judge([Named { name: "GPL", url: "" }, Named { name: "MIT", url: "" }]) { assert(id == "MIT", id) } else { panic("GPL and MIT") }
+    assert(terms("MIT") == none and terms("MPL-2.0") == none, "those that only want their notice, or a word on their source")
+    let pom = "<project><licenses><license><name>GPL-3.0</name></license></licenses></project>"
+    assert(packed_in([("META-INF/maven/org.gnu/tool/pom.xml", pom.to_bytes())]) == [("org.gnu:tool", "GPL-3.0")], "one packed in a jar")
 }
 
 /// A library whose POM names no licence, with the one its author gives elsewhere, if somebody looked that up.
@@ -66,9 +129,14 @@ pub fn licensed_elsewhere(a: Artifact) -> Resolved? ! Error {
 
 @test
 fn licences_that_authors_give_elsewhere_are_known() {
-    for (group, name, wanted) in [("com.artillexstudios.axapi.nms.v26_4", "axapi", "MIT"), ("com.grack", "nanojson", "Apache-2.0"), ("com.grack", "other", ""), ("com.artillexstudios.axapi", "axapi", "")] {
+    for (group, name, wanted) in [("com.artillexstudios.axapi.nms.v26_4", "axapi", "MIT"), ("com.github.kyngs", "LegacyMessage", "MPL-2.0"), ("com.grack", "nanojson", "Apache-2.0"), ("com.grack", "other", ""), ("com.artillexstudios.axapi", "axapi", "")] {
         let found = licensed_elsewhere(Artifact { group: String(group), name: String(name), version: "1", classifier: "" })!
-        let id = if let r = found { if let Fine(is) = judge(r.licences) { is } else { "not one that lets it be in a plugin" } } else { "" }
+        let id = match if let r = found { judge(r.licences) } else { Verdict.No("") } {
+            Verdict.Fine(is) => is.copy(),
+            Verdict.WithSource(is) => is.copy(),
+            Verdict.Alike(_) => String("one with terms of its own"),
+            Verdict.No(why) => why.copy(),
+        }
         assert(id == wanted, "{group}:{name}: {id}")
     }
 }
@@ -93,6 +161,8 @@ fn free(text: String) -> String? {
     } else if text.contains("public domain") or has(words, "cc0") or has(words, "unlicense") {
         // Whoever made it gave up their rights in it, as org.json's did, which Jedis brings.
         PUBLIC_DOMAIN
+    } else if has(words, "0bsd") {
+        "0BSD"
     } else {
         return none
     }
@@ -109,6 +179,34 @@ fn with_source(text: String) -> String? {
     }
     if (text.contains("eclipse public") or text.contains("epl")) and text.contains("2") {
         return some("EPL-2.0")
+    }
+    return none
+}
+
+// The free licence that says how the whole of what it's in can be passed on, or that its own part stays under it. Where
+// the GPL is named without its version, any is meant.
+fn alike(text: String) -> String? {
+    if text.contains("commons clause") or text.contains("non-commercial") or text.contains("noncommercial") {
+        return none
+    }
+    let words = text.replace("-", " ").replace("/", " ").replace("(", " ").replace(")", " ").replace(",", " ").split_whitespace()
+    if text.contains("cddl") or text.contains("common development and distribution") {
+        return some("CDDL-1.1")
+    }
+    if text.contains("agpl") or text.contains("affero") {
+        return some("AGPL-3.0")
+    }
+    if text.contains("lgpl") or text.contains("lesser general public") or text.contains("library general public") {
+        return some(if text.contains("2.1") or (text.contains("2") and not text.contains("3")) { "LGPL-2.1" } else { "LGPL-3.0" })
+    }
+    if text.contains("gpl") or text.contains("general public") {
+        return some(if text.contains("2") and not text.contains("3") { "GPL-2.0" } else { "GPL-3.0" })
+    }
+    if (text.contains("mozilla") or has(words, "mpl")) and text.contains("1.1") {
+        return some("MPL-1.1")
+    }
+    if (text.contains("eclipse public") or has(words, "epl")) and text.contains("1") {
+        return some("EPL-1.0")
     }
     return none
 }
@@ -153,6 +251,9 @@ pub fn notices(name: String, licence: String, about: String, source: String, jar
     var said = "{name}, {standing}.\n{about}\nIts Java bytecode was translated for this plugin by tools/jar2calcite.calx.\n"
     if not source.is_empty() {
         said.push_str("Its source, as it was before that: {source}\n")
+    }
+    if let how = terms(id) {
+        said.push_str("\n{how}.\n")
     }
     out.push(("{folder}/ABOUT.txt", said))
     return out
