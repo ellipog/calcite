@@ -15,7 +15,7 @@ En inläst värld efter dess dimensions id.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 1.0 | region, global, server | ingen | `core` | versionstålig |
+| 51 | 1.0 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -33,7 +33,7 @@ En världs dimensions-id.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 52 | 1.0 | region, global, worldgen, server | ingen | `core` | versionstålig |
+| 52 | 1.0 | region, global, worldgen, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -51,7 +51,7 @@ Skapar eller läser in en värld under körning. Det returnerade handtaget börj
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 53 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 53 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -70,7 +70,7 @@ Ställer urladdning av en värld som pluginen skapat i kö till tickbarriären o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 54 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 54 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
@@ -89,7 +89,7 @@ Toppen av en kolumn enligt en av vanillas höjdkartor, från världen som den ä
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 55 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 55 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -110,7 +110,7 @@ Spelar ett ljud i den anropande regionens värld för spelare inom vanillas räc
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 56 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 56 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -132,7 +132,7 @@ Visar partiklar inom vanillas vanliga räckvidd på 32 block. Positionen måste 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 57 | 1.0 | region, server | ingen | `core` | versionstålig |
+| 57 | 1.0 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -155,7 +155,7 @@ Rapporterar om den begärda världen är väntande, publicerad eller misslyckad.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 170 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 170 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
@@ -173,7 +173,7 @@ Läser den verkliga gränsen för en inläst värld, inklusive godtagna ändring
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 190 | 1.1 | global, server | ingen | `core` | versionstålig |
+| 190 | 1.1 | global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Ställer en ändring av den verkliga gränsens diameter i kö, som tillämpas vi
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 191 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 191 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
@@ -211,7 +211,7 @@ Ställer en ändring av den verkliga gränsens mittpunkt i kö, som tillämpas v
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 192 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 192 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
@@ -231,7 +231,7 @@ Ställer den valda världens växel för strid mellan spelare i kö till tickbar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 193 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 193 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -250,7 +250,7 @@ Ställer den valda världens åsidosättning av regeln spawn_mobs i kö till tic
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 194 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 194 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -269,7 +269,7 @@ Sätter den valda världens svårighetsgrad. Tillämpas vid tickbarriären.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 195 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 195 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
@@ -288,7 +288,7 @@ Sätter den valda världens standardklocka. Tillämpas vid tickbarriären.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 196 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 196 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
@@ -307,7 +307,7 @@ Sätter den valda världens väder. Tillämpas vid tickbarriären.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 197 | 1.1 | global, server | `world_write` | `core` | versionstålig |
+| 197 | 1.1 | global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
@@ -327,7 +327,7 @@ Laddar ur en tom dynamisk Anvil-värld med en varaktig sparning och ersätter de
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 199 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ Laddar ur en tom dynamisk Anvil-värld och återställer dess ögonblicksbild ut
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 200 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ Laddar ur och raderar en tom dynamisk Anvil-värld och dess ögonblicksbild utan
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 201 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 201 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
@@ -381,7 +381,7 @@ Läser en kolumn i en aktiv höjdkarta i en publicerad världs färdiga chunk, �
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 225 | 1.5 | region, global, server | ingen | `core` | versionstålig |
+| 225 | 1.5 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Ställer en tillfällig inläsningsbiljett för en målchunk i kö efter ett lyc
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 226 | 1.5 | region, global, server | `world_write` | `core` | versionstålig |
+| 226 | 1.5 | region, global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -422,7 +422,7 @@ Ställer en villkorlig återställning av relaterade block, släppta föremål o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.5 | region, server | `world_write` | `core` | versionstålig |
+| 230 | 1.5 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
@@ -441,7 +441,7 @@ Anger vad denna plugin bevakar av en världs ändringar. Så länge någon plugi
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.11 | region, global, server | `action_audit` | `core` | versionstålig |
+| 258 | 1.11 | region, global, server, live | `action_audit` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Läser en sida av de sparade ändringarna i en bevakad värld, äldst först, ut
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | region, global, server | `action_audit` | `core` | versionstålig |
+| 259 | 1.11 | region, global, server, live | `action_audit` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Ersätter boxarna i en värld som denna plugin skyddar. Servern nekar själv det
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.11 | region, global, server | `world_write` | `core` | versionstålig |
+| 260 | 1.11 | region, global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Köar en redigering av hur många block, biom och entiteter som helst var som he
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 261 | 1.11 | region, global, server | `world_write` | `core` | versionstålig |
+| 261 | 1.11 | region, global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ Hur långt en av pluginens redigeringar har kommit och, när den är klar, rader
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 262 | 1.11 | region, global, server | `world_write` | `core` | versionstålig |
+| 262 | 1.11 | region, global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Stoppar en av pluginens redigeringar där den är när nästa tick börjar och b
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 263 | 1.11 | region, global, server | `world_write` | `core` | versionstålig |
+| 263 | 1.11 | region, global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Köar en kopia av en box var som helst i en värld till rader som `world_edit` t
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 264 | 1.11 | region, global, server | `world_write` | `core` | versionstålig |
+| 264 | 1.11 | region, global, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
@@ -583,7 +583,7 @@ Visar partiklar av alla vanillas typer, med de alternativ som `/particle` tar, t
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.18 | region, server | ingen | `core` | versionstålig |
+| 276 | 1.18 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. Från 1.21 även `speeds`, tre flyttal för axlarna i stället för `speed`, och `randomization`, som är `default`, `alternative` eller `alternative_with_speed`. |
+| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. Från 1.23 även `speeds`, tre flyttal för axlarna i stället för `speed`, och `randomization`, som är `default`, `alternative` eller `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `count` | `i32` | Hur många. Med 0 visas en partikel som rör sig längs `spread` med hastigheten `speed`. |
@@ -608,7 +608,7 @@ Om en chunk i en inläst värld är inläst, så att dess block kan läsas. Läs
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | region, global, server | ingen | `core` | versionstålig |
+| 279 | 1.20 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ En världs eget UUID, detsamma efter en omstart: det Bukkit lämnade i `uid.dat`
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.20 | region, global, server | ingen | `core` | versionstålig |
+| 295 | 1.20 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Spelar ett ljud för alla spelare som är nära nog att höra det, med samma sla
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.20 | region, server | ingen | `core` | versionstålig |
+| 298 | 1.20 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -689,7 +689,7 @@ Läser en del av en inläst värld, med det som det här anropet och de före de
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.21 | server | ingen | `core` | versionstålig |
+| 585 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -708,7 +708,7 @@ Resultat: `bytes`. Delen som en NBT-compound.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.21 | server | `world_write` | `core` | versionstålig |
+| 586 | 1.23 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -727,7 +727,7 @@ Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.21 | server | ingen | `core` | versionstålig |
+| 587 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
@@ -747,7 +747,7 @@ Läser en del av hur en chunk är just nu, utan att läsa in den. `state` har `l
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.21 | server | ingen | `core` | versionstålig |
+| 588 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -768,7 +768,7 @@ Blocken, biomen eller ljuset i en hel inläst chunk i ett anrop. Returnerar `not
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.21 | server | ingen | `core` | versionstålig |
+| 589 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -789,7 +789,7 @@ Resultat: `bytes`. Chunkens sektioner från den lägsta. Varje börjar med en by
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 591 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -808,7 +808,7 @@ Stänger en värld som en plugin har öppnat, medan anropet väntar. Efter det f
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 592 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -827,7 +827,7 @@ Nästa chunk som väntar på det här pluginet, i en värld det öppnade med `ma
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 593 | 1.23 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -841,7 +841,7 @@ Ger en chunk från `terrain_next` dess block och biom, och låter genereringen a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 594 | 1.23 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -862,7 +862,7 @@ Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någo
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.21 | server | ingen | `core` | versionstålig |
+| 595 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -881,7 +881,7 @@ Läser en strukturmall så som filen har den: en från datapaketen eller från v
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 396 | 1.21 | server | ingen | `core` | versionstålig |
+| 596 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -899,7 +899,7 @@ Vad en strukturmall skulle sätta på en plats, utan att sätta det. Chunkar som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 397 | 1.21 | server | ingen | `core` | versionstålig |
+| 597 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -918,7 +918,7 @@ Läser en del av en karta. `view` har mitten, `x` och `z`, `scale`, 0 till 4, `d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 398 | 1.21 | server | ingen | `core` | versionstålig |
+| 598 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +937,7 @@ Gör en karta eller ändrar en, på en gång. Returnerar `not_found` för en kar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 399 | 1.21 | server | `world_write` | `core` | versionstålig |
+| 599 | 1.23 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);

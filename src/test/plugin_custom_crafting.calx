@@ -1,0 +1,303 @@
+/// Checks that a recipe of a plugin's own type whose serializer has `crafting` is a crafting
+/// recipe, `CustomRecipe` (CAL-2676): the plugin says what a grid makes in a player's own grid, a
+/// crafting table and a crafter; each grid is asked about once, till the recipes are read again;
+/// the recipes beside it go on; what's left in the grid is each item's remainder; and a type
+/// without `crafting` is asked about nothing.
+module test.plugin_custom_crafting
+
+import plugin.isolation.{Fault}
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, click_slot, stopped, use_on}
+import test.support.live_probe.{probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "carbon"
+
+// `ItemCopyingRecipe`: one written sheet and blank ones make as many copies and one more. An ink
+// and a blank sheet make one that says so.
+const CARBON: str = #"
+import calcite.{AbiError, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_CRAFT, LOG_LEVEL_INFO, LiveCtx, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_RECIPE_SERIALIZER}
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_DATA_COMPONENT_TYPE, "text", nbt("\{codec:'string'\}"))
+    _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "copying", nbt("\{crafting:1b\}"))
+    _ = try ctx.registry_register(REGISTRY_RECIPE_SERIALIZER, "reading", nbt("\{\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "sheet", nbt("\{base:'minecraft:paper'\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "ink", nbt("\{base:'minecraft:ink_sac',crafting_remainder:'minecraft:glass_bottle'\}"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Carbon {}
+}
+
+struct Carbon {}
+
+impl abi.LiveInstance for Carbon {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        if kind != CALL_KIND_LIVE or target != u64(LIVE_CALL_CRAFT) { return 0 }
+        var input = List<u8>()
+        let n = abi.invocation_input(ctx, mut input)
+        if n < 0 { return n }
+        assert(input.len() == usize(input_len))
+        return match craft(LiveCtx { token: ctx }, input) {
+            ok(answer) => {
+                if not answer.is_empty() { _ = abi.invocation_output(ctx, answer) }
+                0
+            },
+            err(e) => e.code,
+        }
+    }
+}
+
+fn craft(ctx: LiveCtx, input: List<u8>) -> List<u8> ! AbiError {
+    let (width, height) = (u32_le(input, 0), u32_le(input, 4))
+    let named = usize(u32_le(input, 8))
+    let recipe = String.from_utf8(input[12..12 + named].copy())!
+    let sheet = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "carbon:sheet")).raw)
+    let ink = u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "carbon:ink")).raw)
+    var at = 12 + named
+    var written = List<u8>()
+    var (blanks, inks, others, slots) = (0u32, 0u32, 0u32, 0u32)
+    var shown = String()
+    while at < input.len() {
+        let size = usize(u32_le(input, at))
+        let stack = input[at + 4..at + 4 + size].copy()
+        at += 4 + size
+        slots += 1
+        if stack.is_empty() {
+            shown = "{shown}-"
+            continue
+        }
+        assert(u32_le(stack, 4) == 1)
+        let item = u32_le(stack, 0)
+        if item == ink {
+            inks += 1
+            shown = "{shown}i"
+        } else if item != sheet {
+            others += 1
+            shown = "{shown}?"
+        } else if size > 8 {
+            shown = "{shown}w"
+            if written.is_empty() { written = stack } else { others += 1 }
+        } else {
+            blanks += 1
+            shown = "{shown}b"
+        }
+    }
+    assert(slots == width * height)
+    try ctx.log(LOG_LEVEL_INFO, "{recipe} {width}x{height} {shown}")
+    var out = List<u8>()
+    if others > 0 or blanks == 0 { return out }
+    if inks == 1 and blanks == 1 and written.is_empty() {
+        put_u32_le(mut out, sheet)
+        put_u32_le(mut out, 1)
+        out.extend(nbt("\{'carbon:text':'ink'\}"))
+        return out
+    }
+    if inks > 0 or written.is_empty() { return out }
+    put_u32_le(mut out, sheet)
+    put_u32_le(mut out, blanks + 1)
+    out.extend(written[8..].copy())
+    return out
+}
+"#
+
+const FILES: [(str, str); 2] = [
+    ("carbon/recipe/copying.json", ##"{"type":"carbon:copying"}"##),
+    ("carbon/recipe/reading.json", ##"{"type":"carbon:reading"}"##),
+]
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn lines(rig: mut Rig, what: str, want: List<str>) {
+    var out = List<String>()
+    var faults = List<Fault>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            if id == ID { out.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n { faults.push(f.copy()) }
+    }
+    check(faults.is_empty(), "{what}: faults: {faults.map(|f| "{f.handler} {f.message}").join("; ")}, said {out.join("; ")}")
+    check(out.join("; ") == want.join("; "), "{what}: said [{out.join("; ")}], not [{want.join("; ")}]")
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let told = answer(mut rig, "execute if {test}")
+    check(told.contains("passed"), "{test}: {told}")
+}
+
+fn has_none(rig: mut Rig, test: String) {
+    let told = answer(mut rig, "execute if {test}")
+    check(told.contains("failed"), "not {test}: {told}")
+}
+
+fn put(rig: mut Rig, slot: str, stack: str) {
+    rig.console("item replace entity Steve {slot} with {stack}")
+}
+
+fn click(rig: mut Rig, steve: usize, menu: i32, slot: i16, button: i8, mode: i32) {
+    rig.send(steve, click_slot(menu, 0, slot, button, mode))
+    rig.tick_n(1)
+}
+
+fn a_plugin_crafts() {
+    if variable("CALCITE_CUSTOM_CRAFTING") == none {
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, CARBON, "\"live\", \"registries\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_custom_crafting", "CALCITE_CUSTOM_CRAFTING", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_CUSTOM_CRAFTING")!
+    let data = join(join(join(dir.copy(), "plugins"), ID), "data")
+    for (path, text) in FILES {
+        let slash = String(path).find_last("/")!
+        make_dir_all(join(data.copy(), path[..slash]))!
+        write_text(join(data.copy(), path), String(text))!
+    }
+    var rig = probe_server(dir, ID)
+    // The rig starts with vanilla's own recipes; the plugin's data pack is read with the others.
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    let steve = rig.join(String("Steve"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    lines(mut rig, "at the start", [])
+
+    // The player's own grid, by clicks: asked as each stack is put there, of what's in it, trimmed.
+    put(mut rig, "hotbar.0", "carbon:sheet[carbon:text=\"abc\"] 2")
+    put(mut rig, "hotbar.1", "carbon:sheet 5")
+    click(mut rig, steve, 0, 36i16, 0i8, 0)
+    click(mut rig, steve, 0, 2i16, 1i8, 0)
+    lines(mut rig, "a written sheet", ["carbon:copying 1x1 w"])
+    click(mut rig, steve, 0, 36i16, 0i8, 0)
+    click(mut rig, steve, 0, 37i16, 0i8, 0)
+    click(mut rig, steve, 0, 3i16, 1i8, 0)
+    lines(mut rig, "a blank one across from it", ["carbon:copying 2x2 -wb-"])
+    click(mut rig, steve, 0, 4i16, 1i8, 0)
+    lines(mut rig, "two blank ones", ["carbon:copying 2x2 -wbb"])
+    click(mut rig, steve, 0, 37i16, 0i8, 0)
+    click(mut rig, steve, 0, 0i16, 0i8, 0)
+    passes(mut rig, String("items entity Steve player.cursor carbon:sheet[carbon:text=\"abc\",minecraft:count=3]"))
+    for slot in ["player.crafting.0", "player.crafting.1", "player.crafting.2", "player.crafting.3"] {
+        has_none(mut rig, "items entity Steve {slot} *")
+    }
+    lines(mut rig, "three copies taken", [])
+    rig.console(String("clear Steve"))
+
+    // A grid it said something of isn't asked about again, and the other recipes go on after its
+    // no.
+    put(mut rig, "player.crafting.1", "carbon:sheet[carbon:text=\"abc\"]")
+    put(mut rig, "player.crafting.2", "carbon:sheet 4")
+    lines(mut rig, "the same grid", [])
+    click(mut rig, steve, 0, 0i16, 0i8, 0)
+    passes(mut rig, String("items entity Steve player.cursor carbon:sheet[carbon:text=\"abc\",minecraft:count=2]"))
+    passes(mut rig, String("items entity Steve player.crafting.2 carbon:sheet[minecraft:count=3]"))
+    lines(mut rig, "blank ones left", ["carbon:copying 1x1 b"])
+    rig.console(String("clear Steve"))
+    put(mut rig, "player.crafting.0", "minecraft:oak_log")
+    lines(mut rig, "a log", ["carbon:copying 1x1 ?"])
+    click(mut rig, steve, 0, 0i16, 0i8, 0)
+    passes(mut rig, String("items entity Steve player.cursor minecraft:oak_planks[minecraft:count=4]"))
+    rig.console(String("clear Steve"))
+
+    // What each item leaves, `getRemainingItems`.
+    put(mut rig, "player.crafting.0", "carbon:ink")
+    put(mut rig, "player.crafting.1", "carbon:sheet")
+    lines(mut rig, "ink and a sheet", ["carbon:copying 1x1 i", "carbon:copying 2x1 ib"])
+    click(mut rig, steve, 0, 0i16, 0i8, 0)
+    passes(mut rig, String("items entity Steve player.cursor carbon:sheet[carbon:text=\"ink\",minecraft:count=1]"))
+    passes(mut rig, String("items entity Steve player.crafting.0 minecraft:glass_bottle"))
+    has_none(mut rig, String("items entity Steve player.crafting.1 *"))
+    lines(mut rig, "the bottle left", ["carbon:copying 1x1 ?"])
+    rig.console(String("clear Steve"))
+
+    // A crafting table, its result shift-clicked.
+    rig.console(String("setblock 1 -60 1 minecraft:crafting_table"))
+    put(mut rig, "hotbar.0", "carbon:sheet[carbon:text=\"table\"]")
+    put(mut rig, "hotbar.1", "carbon:sheet 2")
+    rig.tick_n(1)
+    put(mut rig, "weapon.offhand", "minecraft:air")
+    rig.send(steve, use_on(BlockPos { x: 1, y: -60, z: 1 }, 1))
+    rig.tick_n(2)
+    click(mut rig, steve, 1, 37i16, 0i8, 0)
+    click(mut rig, steve, 1, 1i16, 0i8, 0)
+    click(mut rig, steve, 1, 38i16, 0i8, 0)
+    click(mut rig, steve, 1, 5i16, 1i8, 0)
+    click(mut rig, steve, 1, 9i16, 1i8, 0)
+    lines(mut rig, "a crafting table", ["carbon:copying 1x1 w", "carbon:copying 2x2 w--b", "carbon:copying 3x3 w---b---b"])
+    click(mut rig, steve, 1, 0i16, 0i8, 1)
+    passes(mut rig, String("items entity Steve hotbar.* carbon:sheet[carbon:text=\"table\",minecraft:count=3]"))
+    lines(mut rig, "taken from the table", [])
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+
+    // A crafter asks as it crafts, and drops what's made; the next time its grid makes nothing.
+    rig.console(String("setblock 5 -60 5 minecraft:crafter[orientation=west_up]\{Items:[\{Slot:0b,id:\"carbon:sheet\",count:1,components:\{\"carbon:text\":\"auto\"\}\},\{Slot:1b,id:\"carbon:sheet\",count:2\}]\}"))
+    rig.tick_n(2)
+    rig.console(String("setblock 5 -59 5 minecraft:redstone_block"))
+    rig.tick_n(8)
+    lines(mut rig, "a crafter", ["carbon:copying 2x1 wb"])
+    passes(mut rig, String("items entity @e[type=minecraft:item] contents carbon:sheet[carbon:text=\"auto\",minecraft:count=2]"))
+    has_none(mut rig, String("items block 5 -60 5 container.0 *"))
+    passes(mut rig, String("items block 5 -60 5 container.1 carbon:sheet[minecraft:count=1]"))
+    rig.console(String("kill @e[type=minecraft:item]"))
+    rig.console(String("setblock 5 -59 5 minecraft:air"))
+    rig.tick_n(2)
+    rig.console(String("setblock 5 -59 5 minecraft:redstone_block"))
+    rig.tick_n(8)
+    lines(mut rig, "a crafter again", [])
+    passes(mut rig, String("items block 5 -60 5 container.1 carbon:sheet[minecraft:count=1]"))
+    has_none(mut rig, String("entity @e[type=minecraft:item]"))
+
+    // The recipes read again are asked about again.
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    put(mut rig, "player.crafting.1", "carbon:sheet[carbon:text=\"abc\"]")
+    put(mut rig, "player.crafting.2", "carbon:sheet")
+    lines(mut rig, "after /reload", ["carbon:copying 1x1 w", "carbon:copying 2x2 -wb-"])
+    click(mut rig, steve, 0, 0i16, 0i8, 0)
+    passes(mut rig, String("items entity Steve player.cursor carbon:sheet[carbon:text=\"abc\",minecraft:count=2]"))
+    stopped(mut rig)
+    println("ok")
+}
+
+pub fn main() {
+    a_plugin_crafts()
+}

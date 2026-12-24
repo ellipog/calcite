@@ -15,7 +15,7 @@ Antall tick siden verdenen ble opprettet, altså vanillas spilltid.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 10 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+| 10 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_tick(uint64_t ctx, int64_t* out);
@@ -29,7 +29,7 @@ Klokkeslettet leses én gang ved starten av ticken og registreres i inndatalogge
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 11 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 11 | 1.0 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_now_millis(uint64_t ctx, int64_t* out);
@@ -43,7 +43,7 @@ Spilleroversikten ved starten av denne ticken, i fast rekkefølge.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 12 | 1.0 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 12 | 1.0 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -57,7 +57,7 @@ Sender en systemmelding til alle påloggede spillere eller alle med en bestemt t
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 13 | 1.0 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 13 | 1.0 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_broadcast(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, const uint8_t* permission_ptr, size_t permission_len);
@@ -76,7 +76,7 @@ Protokollversjonen serveren bruker.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 14 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+| 14 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_protocol(uint64_t ctx, uint32_t* out);
@@ -90,7 +90,7 @@ Minecraft-versjonen serveren kjører, for eksempel `26.4`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 15 | 1.0 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+| 15 | 1.0 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_game_version(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -104,7 +104,7 @@ Neste verdi fra pluginens egen strøm av tilfeldige tall i denne regionen, den g
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 16 | 1.0 | region, global, worldgen, server | ingen | `core` | versjonsuavhengig |
+| 16 | 1.0 | region, global, worldgen, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_random_u64(uint64_t ctx, uint64_t* out);
@@ -118,7 +118,7 @@ Byte fra samme strøm som `random_u64`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 17 | 1.0 | region, global, worldgen, server | ingen | `core` | versjonsuavhengig |
+| 17 | 1.0 | region, global, worldgen, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_random_bytes(uint64_t ctx, uint32_t len, uint8_t* out_ptr, size_t out_cap);
@@ -136,7 +136,7 @@ Alle innlastede verdener med byggehøyde, Overworld først. `world_name` gir nav
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 278 | 1.20 | region, global, server | ingen | `core` | versjonsuavhengig |
+| 278 | 1.20 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_worlds(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -150,7 +150,7 @@ Om serveren sjekker spillernes kontoer hos Mojang, `online-mode`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 292 | 1.20 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Hvor mange spillere serveren tar imot, `max-players`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 293 | 1.20 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ Navnet på mappen til verdenen, `level-name`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 294 | 1.20 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +192,7 @@ Verdenens resultattavle slik den er nå, uten det dette kallet har bedt om å en
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 308 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+| 508 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Endrer verdenens resultattavle når kallet er over, i den oppgitte rekkefølgen,
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 309 | 1.21 | global, server | `world_write` | `core` | versjonsuavhengig |
+| 509 | 1.23 | global, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ En av listene som sier hvem som får bli med, og hva de får gjøre, uten det de
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 310 | 1.21 | region, global, net, server | `moderation` | `core` | versjonsuavhengig |
+| 510 | 1.23 | region, global, net, server, live | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Endrer en av disse listene når kallet er over, og lagrer den. Ingen får beskje
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 311 | 1.21 | global, server | `moderation` | `core` | versjonsuavhengig |
+| 511 | 1.23 | global, server, live | `moderation` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 312 | 1.21 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 512 | 1.23 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Endrer en innstilling og det den gjør når kallet er over, og skriver den til `
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 313 | 1.21 | global, server | `console` | `core` | versjonsuavhengig |
+| 513 | 1.23 | global, server, live | `console` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ Nummeret spillet gir formatet på de lagrede dataene sine, som øker med hver ve
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 315 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versjonsuavhengig |
+| 515 | 1.23 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ Datapakkene serveren har funnet, og hvilke av dem som er på, slik `/datapack li
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 441 | 1.21 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+| 641 | 1.23 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);

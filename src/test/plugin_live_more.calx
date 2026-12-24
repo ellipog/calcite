@@ -1,0 +1,197 @@
+/// Checks the live functions around stacks as packets and data packs have them, crafting, spawn
+/// protection, shapes, block entities as clients see them, effects, fluid ticks and where a nether
+/// portal leads (CAL-2676).
+module test.plugin_live_more
+
+import std.env.{variable}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_LIVING, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_SHAPES, Location, REGISTRY_ITEM"
+
+const CODE: str = #"
+struct Probe {
+    calls: i32 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn sized(one: List<u8>, out: mut List<u8>) {
+    put_u32_le(mut out, u32.wrap(one.len()))
+    out.extend(one)
+}
+
+// The stacks in `bytes` from `at` on, each with its length before it.
+fn stacks(bytes: List<u8>, at: usize) -> List<String> {
+    var out = List<String>()
+    var i = at
+    while i < bytes.len() {
+        let n = usize(u32_le(bytes, i))
+        out.push(shown(bytes[i + 4..i + 4 + n].copy()))
+        i += 4 + n
+    }
+    return out
+}
+
+fn item(ctx: LiveCtx, name: str) -> u32 ! AbiError {
+    return u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, String(name))).raw)
+}
+
+fn state(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> u32 ! AbiError {
+    return u32_le(try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z }), 0)
+}
+
+fn crafts(ctx: LiveCtx, world: World, width: u32, height: u32, grid: List<str>) ! AbiError {
+    var bytes = List<u8>()
+    for name in grid { sized(if name == "" { [] } else { stack(try item(ctx, name), 4, "") }, mut bytes) }
+    let got = try ctx.live_craft(world, width, height, bytes)
+    let n = usize(u32_le(got, 0))
+    say(ctx, "{String.from_utf8(got[4..4 + n].copy())!}: {stacks(got, 4 + n)}")
+}
+
+impl Probe {
+    fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
+        self.calls += 1
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.calls += 1
+        let stick = try item(ctx, "stick")
+        if n == 0 {
+            let given = stack(stick, 5, "\{'minecraft:damage':3,'!minecraft:lore':\{\}\}")
+            let sent = try ctx.live_stack_encode(given)
+            say(ctx, "sent {sent.len()} {sent[0]} empty {try ctx.live_stack_encode([])}")
+            var more = sent.copy()
+            more.extend([7u8, 7u8])
+            let back = try ctx.live_stack_decode(more)
+            say(ctx, "read {u32_le(back, 0) == u32.wrap(sent.len())} {shown(back[4..].copy())} nothing {try ctx.live_stack_decode([0])}")
+            if let err(e) = ctx.live_stack_decode([5]) { say(ctx, "cut: {e.name()}") }
+            say(ctx, shown(try ctx.live_stack_json("\{\"id\":\"minecraft:stick\",\"count\":2,\"components\":\{\"minecraft:max_stack_size\":8\}\}")))
+            if let err(e) = ctx.live_stack_json("\{\"id\":\"minecraft:nothing\"\}") { say(ctx, "no item: {e.name()}") }
+            if let err(e) = ctx.live_stack_json("\{") { say(ctx, "no JSON: {e.name()}") }
+        } else if n == 1 {
+            say(ctx, "build {try ctx.live_may_build(player, 3, -60, 3)} below {try ctx.live_may_build(player, 3, -90, 3)} outside {try ctx.live_may_build(player, 200, -60, 3)}")
+        } else if n == 2 {
+            try crafts(ctx, world, 3, 3, ["", "", "", "", "oak_planks", "", "", "oak_planks", ""])
+            try crafts(ctx, world, 2, 2, ["paper", "gunpowder", "gunpowder", ""])
+            try crafts(ctx, world, 4, 4, ["", "", "", "", "milk_bucket", "milk_bucket", "milk_bucket", "", "sugar", "egg", "sugar", "", "wheat", "wheat", "wheat", ""])
+            if let err(e) = crafts(ctx, world, 1, 1, ["stick"]) { say(ctx, "nothing: {e.name()}") }
+            if let err(e) = crafts(ctx, world, 2, 1, ["stick"]) { say(ctx, "short: {e.name()}") }
+        } else if n == 3 {
+            try ctx.live_player_stack_set(player, 9, stack(stick, 3, ""))
+            try ctx.live_player_stack_set(player, 40, stack(stick, 1, ""))
+            let all = stacks(try ctx.live_player_stacks(player), 0)
+            say(ctx, "{all.len()} stacks, 9 {all[9]}, 40 {all[40]}, 10 {all[10]}")
+        } else if n == 4 {
+            // A fence beside stone, and one beside nothing.
+            let fence = try state(ctx, world, 12, -60, 0)
+            let joined = u32.wrap(try ctx.live_block_shape(world, 10, -60, 0, fence, 5))
+            say(ctx, "fence joins {joined != fence} there {try state(ctx, world, 10, -60, 0)} other side {u32.wrap(try ctx.live_block_shape(world, 10, -60, 0, fence, 4)) == fence}")
+            if let err(e) = ctx.live_block_shape(world, 10, -60, 0, fence, 6) { say(ctx, "side 6: {e.name()}") }
+            // Stone put beside a fence without telling it.
+            _ = try ctx.live_block_set(world, 13, -60, 0, try state(ctx, world, 11, -60, 0), 16 + 2)
+            let before = try state(ctx, world, 12, -60, 0)
+            try ctx.live_block_update(world, 13, -60, 0, LIVE_UPDATE_SHAPES, 0, try state(ctx, world, 13, -60, 0))
+            say(ctx, "told {before == fence} {try state(ctx, world, 12, -60, 0) == joined}")
+            try ctx.live_block_update(world, 13, -60, 0, LIVE_UPDATE_INDIRECT, 0, try state(ctx, world, 13, -60, 0))
+        } else if n == 5 {
+            say(ctx, text(try ctx.live_block_entity_client(world, 14, -60, 0)))
+            if let err(e) = ctx.live_block_entity_client(world, 15, -60, 0) { say(ctx, "none: {e.name()}") }
+        } else if n == 6 {
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            say(ctx, "effect {try ctx.live_entity_effect(me, "slowness", 100, 1, 0)} again {try ctx.live_entity_effect(me, "slowness", 10, 0, 0)}")
+            for e in try ctx.live_entities(world, Aabb { min_x: 19.0, min_y: -61.0, min_z: -1.0, max_x: 22.0, max_y: -55.0, max_z: 2.0 }, LIVE_ENTITIES_LIVING) {
+                let pig = Entity { raw: e.entity }
+                say(ctx, "pig {try ctx.live_entity_effect(pig, "minecraft:glowing", -1, 0, 7)} {text(try ctx.live_entity_read(pig)).contains("minecraft:glowing")}")
+            }
+            if let err(e) = ctx.live_entity_effect(me, "nothing", 10, 0, 0) { say(ctx, "no effect: {e.name()}") }
+
+        } else if n == 7 {
+            // Water put down without the tick it would have.
+            try ctx.live_fluid_tick(world, 24, -58, 0, -1)
+            try ctx.live_fluid_tick(world, 26, -58, 9, 1)
+            try ctx.live_fluid_tick(world, 28, -58, 0, 1)
+        } else if n == 8 {
+            say(ctx, "flows {try state(ctx, world, 24, -59, 0) != 0} {try state(ctx, world, 26, -59, 9) != 0}")
+        } else if n == 9 {
+            match ctx.live_portal_exit(world, 32, -59, 0, 3) {
+                ok(e) => say(ctx, "leads to another world {e.world != world.raw} {e.x} {e.z} yaw {e.yaw}"),
+                err(e) => say(ctx, "portal: {e.name()}"),
+            }
+            match ctx.live_portal_exit(world, 3, -60, 3, 3) {
+                ok(e) => say(ctx, "air leads to {e.x}"),
+                err(e) => say(ctx, "air: {e.name()}"),
+            }
+        } else if n == 10 {
+            // A pig and a player through where the portal leads.
+            let exit = try ctx.live_portal_exit(world, 32, -59, 0, 3)
+            let there = World { raw: exit.world }
+            let spot = Location { world: 0, x: exit.x, y: exit.y, z: exit.z, yaw: exit.yaw, pitch: 0.0f32 }
+            for e in try ctx.live_entities(world, Aabb { min_x: 19.0, min_y: -61.0, min_z: -1.0, max_x: 22.0, max_y: -55.0, max_z: 2.0 }, LIVE_ENTITIES_LIVING) {
+                let gone = Entity { raw: e.entity }
+                let pig = try ctx.live_entity_level(gone, there, spot)
+                if let err(f) = ctx.live_entity(gone) { say(ctx, "pig before: {f.name()}") }
+                let now = try ctx.live_entity(pig)
+                say(ctx, "pig there {now.x == exit.x} {now.z == exit.z}")
+                if let err(f) = ctx.live_entity_level(pig, there, spot) { say(ctx, "again: {f.name()}") }
+            }
+            let me = try ctx.live_entity_level(Entity { raw: (try ctx.live_player(player)).entity }, there, spot)
+            let mine = try ctx.live_entity(me)
+            say(ctx, "me there {(try ctx.live_player(player)).entity == me.raw} {mine.x == exit.x} {mine.z == exit.z}")
+            if let err(e) = ctx.live_entity_level(me, world, Location { world: 0, x: 90000.5, y: 0.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }) { say(ctx, "far: {e.name()}") }
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_MORE") == none {
+        let built = live_fixture("more", ID, probe(IMPORTS, CODE), "\"live\"") else return
+        run_child("plugin_live_more", "CALCITE_LIVE_MORE", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_MORE")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    for command in ["worldborder set 300", "setblock 11 -60 0 stone", "setblock 12 -60 0 oak_fence", "setblock 14 -60 0 oak_sign\{front_text:\{messages:['a','b','c','d']\}\}", "summon pig 20.5 -60 0.5 \{NoAI:1b\}", "fill 31 -60 0 34 -56 0 obsidian", "fill 32 -59 0 33 -57 0 nether_portal", "setblock 11 -60 0 stone"] {
+        rig.console(String(command))
+    }
+    rig.tick_n(2)
+    for n in 0..7 {
+        rig.clients[steve].listening = true
+        got.push("{n}: {step(mut rig, steve, n)} {hears(mut rig, steve)}")
+    }
+    // Neither water's due yet as step 7 comes in the tick after.
+    rig.console(String("setblock 24 -58 0 water"))
+    rig.console(String("setblock 26 -58 9 water"))
+    got.push("7: {step(mut rig, steve, 7)}")
+    rig.tick_n(20)
+    got.push("8: {step(mut rig, steve, 8)}")
+    got.push("9: {step(mut rig, steve, 9)}")
+    got.push("then {step(mut rig, steve, 9)}")
+    got.push("10: {step(mut rig, steve, 10)}")
+    rig.tick_n(5)
+    got.push("after {lines(mut rig)}")
+    stopped(mut rig)
+    went(got, [
+        "0: [sent 8 5 empty [0], read true 1083 x5 \{\"!minecraft:lore\":\{\},\"minecraft:damage\":3\} nothing [1, 0, 0, 0], cut: bad_argument, 1083 x2 \{\"minecraft:max_stack_size\":8\}, no item: bad_argument, no JSON: bad_argument] [block_update, block_update]",
+        "1: [build true below false outside false] [block_update, block_update]",
+        "2: [minecraft:stick: [1083 x4, empty, empty, empty, empty, empty, empty, empty, empty, empty], minecraft:firework_rocket: [1418 x3 \{\"minecraft:fireworks\":\{flight_duration:2b\}\}, empty, empty, empty, empty], minecraft:cake: [1242 x1, empty, empty, empty, empty, 1151 x1, 1151 x1, 1151 x1, empty, empty, empty, empty, empty, empty, empty, empty, empty], nothing: not_found, short: bad_argument] [block_update, block_update]",
+        "3: [41 stacks, 9 1083 x3, 40 1083 x1, 10 empty] [block_update, block_update, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, recipe_book_add, container_set_slot, container_set_slot, update_advancements]",
+        "4: [fence joins true there 0 other side false, side 6: bad_argument, told true true] [block_update, block_update, section_blocks_update]",
+        "5: [\{back_text:\{color:\"black\",has_glowing_text:0b,messages:[\"\",\"\",\"\",\"\"]\},front_text:\{color:\"black\",has_glowing_text:0b,messages:[\"a\",\"b\",\"c\",\"d\"]\},id:\"minecraft:sign\",is_waxed:0b\}, none: not_found] [block_update, block_update]",
+        "6: [effect true again false, pig true true, no effect: not_found] [update_mob_effect, block_update, block_update, set_entity_data, set_entity_data, update_attributes]",
+        "7: []",
+        "8: [flows false true]",
+        "9: [portal: conflict, air: conflict]",
+        "then [leads to another world true 3.5 0.5 yaw 0.0, air: not_found]",
+        "10: [pig before: not_found, pig there true true, again: conflict, me there true true true, far: not_found]",
+        "after []",
+    ])
+}

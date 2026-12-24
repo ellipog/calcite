@@ -43,6 +43,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
+| A plugin gets to every folder in `plugins/`, other plugins' too. | It gets to its own, and to those of the plugins in the same bundle. Any other it asks for is one it has for itself, kept in `.plugins` in its own folder and left out of that folder's list (D2925). The log says once when the real one has something in it that the plugin looked for. | The server's owner allowing a plugin another one's folder. |
 | `File.getUsableSpace` and the like tell of the disk of any path. | Of the plugin's own folders for a path in them, and of the disk those are on for any other, as the server's folder is nearly always on the same. | Letting a plugin look at a path outside its folders, which it can't. |
 | `Files.getOwner` and `setOwner` tell and change who owns a file, and `createSymbolicLink` and `createLink` make links. | Each throws an `UnsupportedOperationException` that says so. | Nothing: a link could lead out of the plugin's folder, and who owns the server's files isn't a plugin's to decide. |
 | A file has a time it was made and one it was last read. | Both are the time it was last changed. `setTimes` sets that one and leaves out the others, and `setAttribute` refuses them. | The server keeping the two, which not every disk does. |
@@ -103,6 +104,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. This is from Paper's documentation, not recorded. | It's always a message without one, as Paper gives for the console. The client is shown a text up to the end of the line. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
 | The server stops when a plugin's `requires` throws as the commands are sent or as the console types one. A player's client gets no commands, and a line with that word is answered with nothing. | The exception is logged, once for each `requires` until the next reload, and it counts as false: the client gets the commands without that word, and typing it says so, as for any word that isn't known. | Nothing: no plugin can rely on a server that stops. |
+| The nodes of `AsyncPlayerSendCommandsEvent` are the whole of every command the player is shown. | Those of the plugin's own Brigadier commands are. The others are words with nothing after them, as the server only tells their names. What a listener puts there, changes or takes away is shown all the same, and what it adds to a word comes beside what the command has. | The server telling a plugin the trees of vanilla's and other plugins' commands each time they're sent. |
 
 ## Data packs
 
