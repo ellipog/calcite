@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 Resultat: `bytes`. En NBT-sammansättning med `recipe`, receptets ID, `result`, stapeln det ger, och `remaining`, staplarna som blir kvar i rutnätet efter plats, till exempel tomma hinkar.
 
+## advancement_load
+
+Lägger till ett framsteg medan servern körs. Resten av anropet kan läsa det och ge det, och klienterna får veta det när ticken är slut, med aviseringen om det har getts innan dess. `keep` säger om världen ska behålla det, i datapaketet `bukkit`, som Paper gör. Ett som inte behålls finns till `/reload` eller en omstart. `conflict` om det finns ett med samma id, och `bad_argument` om det inte är ett framsteg eller, med `keep`, om id:t inte kan vara ett filnamn.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Dess id. Namnrymden är som standard `minecraft`. |
+| `json` | `str` | Framsteget, som filen i ett datapaket har det. |
+| `keep` | `bool` | Om världen ska behålla det. |
+
+Returnerar 0 vid framgång.
+
+## advancement_remove
+
+Tar bort ett framsteg ur det som världen behåller för `advancement_load`. Som i Paper finns det kvar till `/reload` eller en omstart, så en spelare kan fortfarande få det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Dess id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bool`. Om världen behöll det.
+
 ## brew_mix_add
 
 Lägger till en blandning för bryggställ medan servern körs. Den använder en av ingrediensen och gör varje flaska den tar till resultatet. Blandningar kommer före recept, den senast tillagda först. De finns inte i listan över recept, men `recipe_read` och `recipe_remove` tar deras ID:n. Den finns kvar till en omstart, `brew_mix_remove` eller en omladdning av pluginerna. `conflict` om det finns en blandning eller ett recept med samma ID, och `bad_argument` om det inte är en blandning.

@@ -211,6 +211,8 @@ The blocks are set as the step that made the call ends. A step is a command, a p
 
 The `tick_end` handlers form a separate step after the worlds and connections have ticked. Their queued writes apply together after the global handler finishes.
 
+What handlers of an event about a block did to blocks is there before the server goes on with the event. These are `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` and `block_harvest`. A block that a `block_break` handler sets in place of the one being broken is the one that breaks and drops. If the handler sets air, nothing drops.
+
 So neither the call nor the handlers after it in the same step read its writes: `block_get` right after `block_set` gives the old state. The host can't show a write before it's set, because what `setBlock` leaves can differ from the state asked for. Sand set in the air falls, a torch with nothing under it pops, and a block's `onPlace` can change it. Setting blocks only after the call succeeds also means a call that fails partway leaves the world as it was.
 
 ## Restoring changes

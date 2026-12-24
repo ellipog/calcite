@@ -41,7 +41,7 @@ import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
 import datafix.pieces.{upgrade_piece}
-import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
+import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, kept_well, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, PluginLimits, Uuid}
@@ -121,7 +121,7 @@ import std.crypto.{random_bytes}
 import std.random.{Random}
 import std.text.mutf8.{encoded_len}
 import std.thread.{sleep}
-import world.advancements.{Advancements, Progress}
+import world.advancements.{Advancement, Advancements, Progress}
 import world.attributes.{broken}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, same_held_components}
@@ -2835,6 +2835,26 @@ fn region_at(worlds: Shared<List<(u64, String)>>?, owners: Shared<Owners>?, worl
 // type is for the caller to fill in from its name, which comes with it; it has no health until
 // it's in its world.
 // What a live answer is to the plugin: its NBT and how long that is, or a status.
+// An advancement's whole ID.
+fn advancement_id(id: String) -> String ! i32 {
+    if id.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    let ok(key) = Identifier.parse(id) else fail STATUS_BAD_ARGUMENT
+    if key.path.is_empty() { fail STATUS_BAD_ARGUMENT }
+    return key.to_string()
+}
+
+// The advancements that what calls did to menus and advancements loads, in their order.
+fn loaded_by(before: List<MenuOp>, now: List<MenuOp>) -> List<Shared<Advancement>> {
+    var out = List<Shared<Advancement>>()
+    for op in before {
+        if let MenuOp.Load(a, _) = op { out.push(a.copy()) }
+    }
+    for op in now {
+        if let MenuOp.Load(a, _) = op { out.push(a.copy()) }
+    }
+    return out
+}
+
 fn live_answer(answer: LiveAnswer, out: mut List<u8>) -> i32 {
     out.clear()
     match answer {
@@ -5052,32 +5072,42 @@ impl CoreHost {
         return known
     }
 
-    // The advancements there are, and the place of the one with this ID among them.
-    fn lent_advancement(self, id: String) -> (dyn LentMenus, Shared<Advancements>, usize) ! i32 {
-        if id.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
-        let ok(key) = Identifier.parse(id) else fail STATUS_BAD_ARGUMENT
-        if key.path.is_empty() { fail STATUS_BAD_ARGUMENT }
-        let (lent, _) = try self.lent_menus()
+    // The advancements there are, the place of the one with the ID `name` among them, and those that calls
+    // have loaded since, which come once they're over (CAL-2839). It's one of either.
+    fn lent_advancement(self, id: String) -> (dyn LentMenus, Shared<Advancements>, usize?, List<Shared<Advancement>>, String) ! i32 {
+        let name = try advancement_id(id)
+        let (lent, before) = try self.lent_menus()
         let all = lent.advancements() else fail STATUS_WRONG_PHASE
-        let at = all.value.find(key.to_string()) else fail STATUS_NOT_FOUND
-        return (lent, all, at)
+        let at = all.value.find(name)
+        let loaded = loaded_by(before, self.menu_ops())
+        if at == none and not loaded.any(|a| a.value.id == name) { fail STATUS_NOT_FOUND }
+        return (lent, all, at, loaded, name)
     }
 
     // An advancement by its ID and how far a player is with it, as this call left it.
-    fn progress_of(self, player: AbiHandle, id: String) -> (Shared<Advancements>, usize, Progress) ! i32 {
+    fn progress_of(self, player: AbiHandle, id: String) -> (Shared<Advancement>, Progress) ! i32 {
         let p = try self.local_player(player, true)
         if p.departing { fail STATUS_STALE_HANDLE }
-        let (lent, all, at) = try self.lent_advancement(id)
-        var progress = lent.progress(player.raw, at) else fail STATUS_STALE_HANDLE
+        let (lent, all, there, loaded, name) = try self.lent_advancement(id)
+        var progress = Progress()
+        var one = Shared(Advancement { id: name.copy() })
+        if let at = there {
+            let theirs = lent.progress(player.raw, at) else fail STATUS_STALE_HANDLE
+            progress = theirs
+            one = Shared(all.value.all[at].copy())
+        } else if let at = loaded.position(|a| a.value.id == name) {
+            one = loaded[at].copy()
+            progress.update(one.value)
+        }
         let (_, before) = try self.lent_menus()
         var ops = before
         ops.extend(self.menu_ops())
         for op in ops {
             let MenuOp.Advancement(who, which, criterion, grant, when) = op else continue
-            if who != player.raw or which != all.value.all[at].id { continue }
+            if who != player.raw or which != name { continue }
             _ = if grant { progress.grant(criterion, when) } else { progress.revoke(criterion) }
         }
-        return (all, at, progress)
+        return (one, progress)
     }
 
     fn queue_recipe(self, op: own RecipeOp, bytes: usize) -> i32 {
@@ -11328,35 +11358,68 @@ impl HostV1 for CoreHost {
     }
 
     fn advancement_list(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
-        let (lent, _) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
         let all = lent.advancements() else return STATUS_WRONG_PHASE
+        var names = all.value.all.map(|a| Tag.Str(a.id.copy()))
+        for a in loaded_by(before, self.menu_ops()) { names.push(Tag.Str(a.value.id.copy())) }
         out.clear()
-        return if let err(_) = Tag.List(all.value.all.map(|a| Tag.Str(a.id.copy()))).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+        return if let err(_) = Tag.List(names).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
     }
 
     fn advancement_read(mut self, ctx: CtxToken, id: String, out: mut List<u8>) -> i32 {
-        let (lent, _, at) = match self.lent_advancement(id) { ok(v) => v, err(e) => return e }
-        let said = lent.advancement(at) else return STATUS_NOT_FOUND
+        let (lent, now, _, loaded, name) = match self.lent_advancement(id) { ok(v) => v, err(e) => return e }
+        let all = if loaded.is_empty() { now } else { Shared(now.value.with(loaded)) }
+        let at = all.value.find(name) else return STATUS_NOT_FOUND
+        let said = lent.advancement(all, at)
         out.clear()
         return if let err(_) = said.write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
     }
 
+    fn advancement_load(mut self, ctx: CtxToken, id: String, json: String, keep: bool) -> i32 {
+        let name = match advancement_id(id) { ok(v) => v, err(e) => return e }
+        if json.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        if keep and not kept_well(name) { return STATUS_BAD_ARGUMENT }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        let all = lent.advancements() else return STATUS_WRONG_PHASE
+        if all.value.find(name) != none or loaded_by(before, self.menu_ops()).any(|a| a.value.id == name) { return STATUS_CONFLICT }
+        let read = lent.read_advancement(name, json) else return STATUS_BAD_ARGUMENT
+        let kept = if keep { some(json.copy()) } else { none }
+        return self.queue_menu(MenuOp.Load(Shared(read), kept), name.len() + json.len())
+    }
+
+    fn advancement_remove(mut self, ctx: CtxToken, id: String, out: mut bool) -> i32 {
+        let name = match advancement_id(id) { ok(v) => v, err(e) => return e }
+        let (lent, before) = match self.lent_menus() { ok(v) => v, err(e) => return e }
+        var is_kept = kept_well(name) and lent.keeps_advancement(name)
+        var ops = before
+        ops.extend(self.menu_ops())
+        for op in ops {
+            match op {
+                MenuOp.Load(a, text) => if a.value.id == name and text != none { is_kept = true },
+                MenuOp.Unkeep(which) => if which == name { is_kept = false },
+                _ => {},
+            }
+        }
+        out = is_kept
+        return if is_kept { self.queue_menu(MenuOp.Unkeep(name.copy()), name.len()) } else { STATUS_OK }
+    }
+
     fn player_advancement_read(mut self, ctx: CtxToken, player: AbiHandle, id: String, out: mut List<u8>) -> i32 {
-        let (all, at, progress) = match self.progress_of(player, id) { ok(v) => v, err(e) => return e }
+        let (one, progress) = match self.progress_of(player, id) { ok(v) => v, err(e) => return e }
         var had = JavaHashMap<String, Tag>()
         for (name, when) in progress.criteria {
             if let t = when { had.insert(name.copy(), Tag.Long(t)) }
         }
         var said = JavaHashMap<String, Tag>()
-        said.insert(String("done"), Tag.Byte(if progress.is_done(all.value.all[at]) { 1 } else { 0 }))
+        said.insert(String("done"), Tag.Byte(if progress.is_done(one.value) { 1 } else { 0 }))
         said.insert(String("criteria"), Tag.Compound(had))
         out.clear()
         return if let err(_) = Tag.Compound(said).write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
     }
 
     fn player_advancement_change(mut self, ctx: CtxToken, player: AbiHandle, id: String, criterion: String, grant: bool, out: mut bool) -> i32 {
-        let (all, at, progress) = match self.progress_of(player, id) { ok(v) => v, err(e) => return e }
-        if progress.has(criterion) == grant or not all.value.has_criterion(at, criterion) {
+        let (one, progress) = match self.progress_of(player, id) { ok(v) => v, err(e) => return e }
+        if progress.has(criterion) == grant or not one.value.requirements.any(|set| set.contains(criterion)) {
             out = false
             return STATUS_OK
         }
@@ -11364,7 +11427,7 @@ impl HostV1 for CoreHost {
         let status = self.server_now_millis(ctx, mut when)
         if status != STATUS_OK { return status }
         out = true
-        let name = all.value.all[at].id.copy()
+        let name = one.value.id.copy()
         let bytes = name.len() + criterion.len()
         return self.queue_menu(MenuOp.Advancement(player.raw, name, criterion.copy(), grant, when), bytes)
     }

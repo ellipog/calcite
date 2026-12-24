@@ -211,6 +211,8 @@ Los bloques se fijan cuando termina el paso que hizo la llamada. Un paso es un c
 
 Los manejadores de `tick_end` forman un paso aparte después de procesar los mundos y las conexiones. Las escrituras en cola se aplican juntas al terminar el manejador global.
 
+Lo que los manejadores de un evento sobre un bloque hacen con los bloques ya está hecho cuando el servidor continúa con el evento. Son `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` y `block_harvest`. Si un manejador de `block_break` coloca otro bloque en lugar del que se rompe, es ese el que se rompe y suelta sus objetos. Si coloca aire, no cae nada.
+
 Así que ni la llamada ni los manejadores que vienen después en el mismo paso leen sus escrituras: `block_get` justo después de `block_set` da el estado anterior. El host no puede mostrar una escritura antes de fijarla, porque lo que deja `setBlock` puede diferir del estado pedido. La arena fijada en el aire cae, una antorcha sin nada debajo salta, y el `onPlace` de un bloque puede cambiarlo. Fijar los bloques solo después de que la llamada tenga éxito también significa que una llamada que falla a medias deja el mundo como estaba.
 
 ## Restaurar cambios {#restoring-changes}

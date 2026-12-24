@@ -211,6 +211,8 @@ Blocken sätts när steget som gjorde anropet slutar. Ett steg är ett kommando,
 
 `tick_end`-hanterarna utgör ett separat steg efter att världarna och anslutningarna har tickat. Deras köade skrivningar tillämpas tillsammans efter att den globala hanteraren är klar.
 
+Det som hanterarna av en händelse om ett block gör med block är på plats innan servern går vidare med händelsen. Det gäller `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` och `block_harvest`. Sätter en hanterare av `block_break` ett annat block där det som bryts står, är det det nya som bryts och släpper föremål. Sätter den luft släpps ingenting.
+
 Så varken anropet eller hanterarna efter det i samma steg läser dess skrivningar: `block_get` direkt efter `block_set` ger det gamla tillståndet. Värden kan inte visa en skrivning innan den har satts, eftersom det som `setBlock` lämnar kan skilja sig från tillståndet som begärdes. Sand som sätts i luften faller, en fackla utan något under sig lossnar, och ett blocks `onPlace` kan ändra det. Att sätta block först efter att anropet lyckats betyder också att ett anrop som misslyckas halvvägs lämnar världen som den var.
 
 ## Återställa ändringar {#restoring-changes}

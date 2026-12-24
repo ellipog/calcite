@@ -2,10 +2,10 @@ module jrt.commands
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{red_component}
-import jrt.classes.{BLOCK_PARSE_EXCEPTION, BRIGADIER_COMMAND, COMMAND_EXCEPTION, CRAFT_BLOCK_COMMAND_SENDER, CRAFT_PLAYER, ENTITY, LISTENING_SENDER, PLUGIN_COMMAND, SERVER_COMMAND_EXCEPTION, TAB_COMPLETER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{BLOCK_PARSE_EXCEPTION, BRIGADIER_COMMAND, COMMAND_EXCEPTION, CRAFT_BLOCK_COMMAND_SENDER, CRAFT_PLAYER, ENTITY, LISTENING_SENDER, PLUGIN_COMMAND, SERVER_COMMAND_EXCEPTION, TAB_COMPLETER, UNSUPPORTED_OPERATION_EXCEPTION, SERVER_TAB_COMPLETE_EXCEPTION}
 import jrt.command_map.{ABOUT, ALIASES, GIVEN_ALIASES, LABEL, NAME, NEXT_LABEL, PERMISSION, PERMISSION_MESSAGE, REGISTERED, USAGE, commands_changed, known_commands, register, server_map}
 import jrt.event_parts.{from_codes}
-import jrt.events.{full_name, report}
+import jrt.events.{full_name, tell_of}
 import jrt.game.{json_of, log_thrown, named_in, need, text_array, text_list, texts_in}
 import jrt.legacy.{section_text}
 import jrt.permissions.{allowed}
@@ -226,7 +226,7 @@ pub fn run_line(vm: mut Vm, who: Ref, line: String, outer: String) -> LineRan ! 
                 fail e
             }
             let why = vm.caught(e)
-            report(mut vm, "ERROR", "Command exception: /{outer}", Thrown.Ex(why), SERVER_COMMAND_EXCEPTION, [command, who, args])
+            log_thrown(mut vm, "ERROR", "Command exception: /{outer}", Thrown.Ex(why))
             return LineRan.Threw(try vm.text(vm.peek_r(why, MESSAGE)))
         },
     }
@@ -239,10 +239,28 @@ fn run_asked(vm: mut Vm, asked: AskedLine) -> bool ! Thrown {
     return true
 }
 
+// Tells whoever listens to Paper's event of what a command threw, as recorded on Paper 26.4.1: with every word of
+// the line, and in the exception's own words.
+fn tell_command(vm: mut Vm, why: Ref, command: Ref, who: Ref, line: String) ! Thrown {
+    let words = try text_of(mut vm, why)
+    let typed = text_array(mut vm, line.split(" ").filter(|w| not w.is_empty()))
+    tell_of(mut vm, words, why, SERVER_COMMAND_EXCEPTION, [command, who, typed])
+}
+
 // Runs a command, one of the plugin's own class too, whose exceptions Bukkit wraps itself.
 fn run_any(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref, line: String) -> bool ! Thrown {
     if (try vm.class_of(command)) == PLUGIN_COMMAND {
-        return try execute(mut vm, command, who, label, args)
+        match execute(mut vm, command, who, label, args) {
+            ok(done) => return done,
+            err(e) => {
+                if e.passes() {
+                    fail e
+                }
+                let why = vm.caught(e)
+                try tell_command(mut vm, why, command, who, line)
+                fail Thrown.Ex(why)
+            },
+        }
     }
     let given = vm.new_text(label.copy())
     match (vm.hooks.run_command)(mut vm, command, who, given, args) {
@@ -252,6 +270,7 @@ fn run_any(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref, line: S
                 fail e
             }
             let why = vm.caught(e)
+            try tell_command(mut vm, why, command, who, line)
             if vm.is_a(why, COMMAND_EXCEPTION) {
                 fail Thrown.Ex(why)
             }
@@ -289,14 +308,40 @@ fn completions(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref) -> 
     return try player_names(mut vm, args)
 }
 
-// What a command of any class completes with.
-fn complete_any(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref) -> List<String> ! Thrown {
+// What a command of any class completes with. What one of the plugin's own class throws is wrapped, and Paper's
+// event tells of either.
+fn complete_any(vm: mut Vm, command: Ref, who: Ref, label: String, args: Ref, line: String) -> List<String> ! Thrown {
     if (try vm.class_of(command)) == PLUGIN_COMMAND {
-        return try completions(mut vm, command, who, label, args)
+        match completions(mut vm, command, who, label, args) {
+            ok(all) => return all,
+            err(e) => {
+                if e.passes() {
+                    fail e
+                }
+                let why = vm.caught(e)
+                let words = try text_of(mut vm, why)
+                tell_of(mut vm, words, why, SERVER_TAB_COMPLETE_EXCEPTION, [command, who, args])
+                fail Thrown.Ex(why)
+            },
+        }
     }
     let given = vm.new_text(label.copy())
-    let found = try (vm.hooks.complete_command_at)(mut vm, command, who, given, args, NULL)
-    return if found == NULL { [] } else { try texts_in(mut vm, found) }
+    match (vm.hooks.complete_command_at)(mut vm, command, who, given, args, NULL) {
+        ok(found) => return if found == NULL { [] } else { try texts_in(mut vm, found) },
+        err(e) => {
+            if e.passes() {
+                fail e
+            }
+            let why = vm.caught(e)
+            if vm.is_a(why, COMMAND_EXCEPTION) {
+                fail Thrown.Ex(why)
+            }
+            let what = try text_of(mut vm, command)
+            let words = "Unhandled exception executing tab-completer for '{line}' in {what}"
+            tell_of(mut vm, words, why, SERVER_TAB_COMPLETE_EXCEPTION, [command, who, args])
+            fail command_failure(mut vm, words, Thrown.Ex(why))
+        },
+    }
 }
 
 // The players whose names start with the last word, in any case and in order.
@@ -318,8 +363,21 @@ fn player_names(vm: mut Vm, args: Ref) -> List<String> ! Thrown {
 }
 
 /// What completes a line without its `/`, or nothing if it isn't one of the plugin's commands, or they
-/// may not run it.
+/// may not run it. What a command throws is logged, and they're told that it failed.
 pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Thrown {
+    match complete_known(mut vm, who, line) {
+        ok(all) => return all,
+        err(e) => {
+            let name = try name_text(mut vm, who)
+            log_thrown(mut vm, "ERROR", "Exception when {name} attempted to tab complete /{line}", e)
+            try send_json(mut vm, who, red_component(FAILED_COMPLETING))
+            return []
+        },
+    }
+}
+
+// The same, which lets out what a command throws.
+fn complete_known(vm: mut Vm, who: Ref, line: String) -> List<String> ! Thrown {
     vm.completed = none
     let words = line.split(" ")
     let label = words[0].to_lower_root()
@@ -328,7 +386,7 @@ pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Throw
         return []
     }
     let args = text_array(mut vm, words[1..])
-    match complete_any(mut vm, command, who, label, args) {
+    match complete_any(mut vm, command, who, label, args, line) {
         ok(all) => {
             // One that completed another inside its own answer said only that one's words.
             if vm.class_at(command) != BRIGADIER_COMMAND {
@@ -338,10 +396,7 @@ pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Throw
         },
         err(e) => {
             vm.completed = none
-            let name = try name_text(mut vm, who)
-            log_thrown(mut vm, "ERROR", "Exception when {name} attempted to tab complete /{line}", e)
-            try send_json(mut vm, who, red_component(FAILED_COMPLETING))
-            return []
+            fail e
         },
     }
 }
@@ -579,7 +634,7 @@ pub fn dispatch_in(vm: mut Vm, this: Ref, who: Ref, line: Ref) -> bool ! Thrown 
 pub fn complete_in(vm: mut Vm, this: Ref, who: Ref, line: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let text = try vm.text(line)
-    let all = try complete_line(mut vm, who, text)
+    let all = try complete_known(mut vm, who, text)
     return text_list(mut vm, all)
 }
 

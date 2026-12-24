@@ -211,6 +211,8 @@ Blokkene endres når trinnet som gjorde kallet, avsluttes. Et trinn kan være en
 
 Håndtererne for `tick_end` utgjør et eget trinn etter at verdener og tilkoblinger er behandlet. Skrivinger i kø utføres samlet når den globale håndtereren er ferdig.
 
+Det håndtererne av en hendelse om en blokk gjør med blokker, er på plass før serveren går videre med hendelsen. Det gjelder `block_break`, `explosion_blocks`, `sign_change`, `player_interact_block`, `player_hit_block`, `bucket_use` og `block_harvest`. Setter en håndterer av `block_break` en annen blokk der den som brytes står, er det den nye som brytes og slipper gjenstander. Setter den luft, slippes ingenting.
+
 Verken kallet selv eller senere håndterere i samme trinn kan dermed lese endringene. `block_get` rett etter `block_set` gir den gamle tilstanden. Hosten kan ikke vise endringen på forhånd fordi resultatet av `setBlock` kan avvike fra den forespurte tilstanden. Sand i løse luften faller, en fakkel uten støtte løsner, og blokkens `onPlace` kan endre den. Siden blokkene først endres når kallet lykkes, forblir verdenen uendret hvis kallet feiler underveis.
 
 ## Gjenopprette endringer {#restoring-changes}
