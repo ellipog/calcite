@@ -6,14 +6,20 @@ import jrt.base64
 import jrt.base64_streams
 import jrt.buffers
 import jrt.checked_views as checked
-import jrt.classes.{ARRAY_DEQUE, ARRAY_LIST, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, HASH_SET, INTEGER, LINKED_HASH_MAP, STRING}
+import jrt.classes.{ARRAY_DEQUE, ARRAY_LIST, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, HASH_SET, INTEGER, LINKED_HASH_MAP, PROPERTIES, REENTRANT_LOCK, STAMPED_LOCK, STRING, TIME_UNIT}
 import jrt.data.{Data}
+import jrt.jobs
 import jrt.lists as plain_lists
+import jrt.locks
+import jrt.locks_more
 import jrt.maps as plain_maps
 import jrt.object.{box_int, text_of}
+import jrt.properties
+import jrt.properties_xml
 import jrt.queues as plain_queues
 import jrt.sets as plain_sets
 import jrt.streams_io
+import jrt.times
 import jrt.vm.{Vm}
 
 fn main() {
@@ -25,6 +31,9 @@ fn main() {
     sequenced(mut vm)!
     coded_buffers(mut vm)!
     coded_streams(mut vm)!
+    as_xml(mut vm)!
+    held_locks(mut vm)!
+    atomic_places(mut vm)!
     println("checked: all passed")
 }
 
@@ -178,6 +187,71 @@ fn sequenced(vm: mut Vm) ! Thrown {
     try is(mut vm, taken, "3", "removeLast")
     try is(mut vm, map, "\{1=true, 2=true\}", "the map behind it")
     if let err(e) = checked.sequenced_set(mut vm, map) { threw(mut vm, e, "java.lang.IllegalArgumentException: Map is non-empty") } else { panic("a map with something in it") }
+}
+
+fn as_xml(vm: mut Vm) ! Thrown {
+    let all = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, all)
+    for (key, value) in [("a", "1 < 2 & \"so\""), ("b\"", "")] {
+        let k = t(mut vm, key)
+        let v = t(mut vm, value)
+        _ = try properties.set_property(mut vm, all, k, v)
+    }
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    streams_io.bytes_out_init(mut vm, out)
+    let comment = t(mut vm, "mine")
+    try properties_xml.store(mut vm, all, out, comment)
+    try is(mut vm, out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<!DOCTYPE properties SYSTEM \"http://java.sun.com/dtd/properties.dtd\">\n<properties>\n<comment>mine</comment>\n<entry key=\"a\">1 &lt; 2 &amp; \"so\"</entry>\n<entry key=\"b&quot;\"></entry>\n</properties>\n", "Properties.storeToXML")
+
+    let back = try from_xml(mut vm, "<?xml version=\"1.0\"?>\n<!DOCTYPE properties SYSTEM \"http://java.sun.com/dtd/properties.dtd\">\n<properties><comment>c</comment>\n <entry key=\"a\">1 &lt; <![CDATA[<2>]]></entry><entry key=\"b\"/></properties>")
+    try is(mut vm, back, "\{a=1 < <2>, b=\}", "Properties.loadFromXML")
+    if let err(e) = from_xml(mut vm, "<properties><entry>1</entry></properties>") { threw(mut vm, e, "java.util.InvalidPropertiesFormatException: Attribute \"key\" is required and must be specified for element type \"entry\".") } else { panic("an entry with no key") }
+    if let err(e) = from_xml(mut vm, "key=value") { threw(mut vm, e, "java.util.InvalidPropertiesFormatException: Content is not allowed in prolog.") } else { panic("no XML at all") }
+}
+
+fn from_xml(vm: mut Vm, text: str) -> Ref ! Thrown {
+    let all = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, all)
+    let array = bytes_of(mut vm, text)
+    let inner = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    try streams_io.bytes_init(mut vm, inner, array)
+    try properties_xml.load(mut vm, all, inner)
+    return all
+}
+
+fn held_locks(vm: mut Vm) ! Thrown {
+    let lock = vm.new_object(REENTRANT_LOCK)
+    let condition = try locks.new_condition(mut vm, lock)
+    let me = jobs.current(mut vm)
+    assert((try locks_more.owner(vm, lock)) == NULL, "nobody has it")
+    if let err(e) = locks_more.waiters(mut vm, lock, condition) { threw(mut vm, e, "java.lang.IllegalMonitorStateException") } else { panic("a lock that isn't held") }
+    try locks.lock_take(mut vm, lock)
+    assert((try locks_more.owner(vm, lock)) == me and not try locks_more.has_queued(vm, lock, me), "ReentrantLock.getOwner")
+    assert((try locks_more.waiters(mut vm, lock, condition)) == 0 and not try locks_more.has_waiters(mut vm, lock, condition), "nobody waits")
+    let other = vm.new_object(REENTRANT_LOCK)
+    if let err(e) = locks_more.waiters(mut vm, other, condition) { threw(mut vm, e, "java.lang.IllegalArgumentException: not owner") } else { panic("another lock's condition") }
+
+    let stamped = vm.new_object(STAMPED_LOCK)
+    locks.stamped_init(mut vm, stamped)
+    assert(not try locks_more.try_unlock_write(mut vm, stamped), "nobody writes")
+    let along = try locks.stamped_look(vm, stamped)
+    let writing = try locks.stamped_write(mut vm, stamped)
+    assert(locks_more.is_along_stamp(along) and locks_more.is_write_stamp(writing) and locks_more.is_lock_stamp(writing) and not locks_more.is_read_stamp(writing), "what stamps are for")
+    assert((try locks_more.try_unlock_write(mut vm, stamped)) and not try locks_more.try_unlock_read(mut vm, stamped), "StampedLock.tryUnlockWrite")
+
+    let hours = vm.new_object(TIME_UNIT)
+    vm.put_i(hours, 0, 5)
+    let long = times.duration_millis(mut vm, -5400001)
+    assert((try locks_more.unit_of_duration(vm, hours, long)) == -1, "TimeUnit.convert of a Duration leaves out what's over")
+    let millis = vm.new_object(TIME_UNIT)
+    vm.put_i(millis, 0, 2)
+    assert((try locks_more.unit_of_duration(vm, millis, long)) == -5400001, "and gives all of one that fits")
+}
+
+fn atomic_places(vm: mut Vm) ! Thrown {
+    let class = vm.class_named("[I")
+    let all = vm.new_with(class, Data.Ints([1, 2]))
+    assert((try locks_more.ints_exchange(mut vm, all, 0, 1, 5)) == 1 and (try locks_more.ints_exchange(mut vm, all, 0, 1, 6)) == 5 and (try vm.load_i(all, 0)) == 5, "AtomicIntegerArray.compareAndExchange")
 }
 
 fn bytes_of(vm: mut Vm, text: str) -> Ref {
