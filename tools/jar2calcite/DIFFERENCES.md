@@ -222,6 +222,10 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
+| A text that several players see at once, such as a join message, is in the language of each, with the words a plugin gave `GlobalTranslator`. | It's in the one they all have. If they have different ones it's in English. | The server making such a text anew for each player. |
+| The names of entities, the texts of text displays and the server's own scoreboard are also shown with a plugin's translations. | They're shown with the keys, or with their fallback. A plugin's own scoreboard is translated. | The server making them anew for each player. Putting the words into the world itself would lose the keys. |
+| A click's callback that throws a `java.lang.Error` stops the server. | The player is kicked, as for any other exception. | Nothing: nobody is helped by a server that stops. |
+| A line of chat that a plugin has decorated still counts as signed by its player, with the new words beside the old. | It's sent as a message from the server, so a client doesn't show who signed it. | The server taking new words beside those that were signed. |
 
 ## Minecraft's own classes
 
