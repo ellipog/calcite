@@ -87,8 +87,12 @@ fn number_in(f: mut DataFolders, path: String, sql: str) -> i32 {
     return number(mut f, db, sql)
 }
 
+// How long a tick may wait where that isn't what's tested: a slow disk can take a while over a table.
+const NO_HURRY_NS: u64 = 600000000000
+
 fn folders_in(plugins: String) -> DataFolders {
     var f = DataFolders.new(plugins, false)
+    f.wait_limit_ns = NO_HURRY_NS
     f.open("homes", ["Homes"])
     return f
 }
@@ -166,11 +170,13 @@ fn files(dir: String) {
 
 // --- time -------------------------------------------------------------------------------------------
 
+// A limit that's soon over, for a query that never ends.
+const SHORT_NS: u64 = 300000000
+
 fn time(dir: String) {
     let plugins = join(dir, "time")
     make_dir_all(join(plugins, "Homes"))!
     var f = folders_in(plugins)
-    f.wait_limit_ns = 300000000
     f.begin_tick()
     let db = opened(mut f, "homes.db")
     runs(mut f, db, "create table t (v)")
@@ -183,13 +189,32 @@ fn time(dir: String) {
     check(f.run("homes", Ask.Stat("homes.db")).status == STATUS_OK, "the tick's other calls")
     f.counted_ns = 0
     // One that never ends is stopped once the tick has waited so long, and the next isn't begun.
+    f.begin_tick()
+    f.wait_limit_ns = SHORT_NS
     let began = unsafe { Instant.now() }
     let forever = "with recursive n (i) as (select 1 union all select i + 1 from n) select count(*) from n".to_bytes()
     var r = asks(mut f, SqlAsk.Run(db, forever.copy(), false))
     let took = unsafe { Instant.now() }.secs_since(began)
     check(r.code == 9 and r.words == "interrupted" and took < 60.0, "{r.code} {r.words} after {took} s")
     refused(mut f, SqlAsk.Run(db, "select 1".to_bytes(), false), STATUS_BUDGET_EXCEEDED, "the tick its time to wait")
+    refused(mut f, SqlAsk.Open("other.db", 0), STATUS_BUDGET_EXCEEDED, "the tick its time to wait")
+    // What holds nobody up is let through, so a plugin can put away what it has open, and one that goes on
+    // off the tick goes on.
+    let one = u32_le(asks(mut f, SqlAsk.Prepare(db, "select 1".to_bytes())).body, 0)
+    check(asks(mut f, SqlAsk.Reset(one, true)).code == 0, "a statement dropped once the time is gone")
+    r = asks(mut f, SqlAsk.Run(db, "insert into t values (2)".to_bytes(), true))
+    check(r.is_under_way, "one that's off the tick at once: {r.code} {r.words}")
+    let late = u32_le(r.body, 0)
+    refused(mut f, SqlAsk.Prepare(db, "select 1".to_bytes()), STATUS_BUDGET_EXCEEDED, "the tick its time to wait")
+    refused(mut f, SqlAsk.Result(late, true), STATUS_BUDGET_EXCEEDED, "the tick its time to wait")
+    while r.is_under_way {
+        r = asks(mut f, SqlAsk.Result(late, false))
+        unsafe { sleep(1000000) }
+    }
+    check(r.code == 0, "what came of it: {r.code} {r.words}")
+    f.wait_limit_ns = NO_HURRY_NS
     f.begin_tick()
+    runs(mut f, db, "delete from t where v = 2")
     check(number(mut f, db, "select count(*) from t") == i32.wrap(TICK_CALLS) + 1, "the next tick")
     // Where it may go on off the tick, it only holds it up for a moment, and then as long as it's waited for.
     f.begin_tick()
@@ -200,19 +225,23 @@ fn time(dir: String) {
     let other = opened(mut f, "other.db")
     runs(mut f, other, "create table t (v)")
     f.begin_tick()
+    f.wait_limit_ns = SHORT_NS
     r = asks(mut f, SqlAsk.Result(call, true))
     check(r.code == 9 and r.words == "interrupted" and not r.is_under_way, "{r.code} {r.words}")
     f.begin_tick()
     refused(mut f, SqlAsk.Result(call, true), STATUS_BAD_HANDLE, "no such call")
     // Nobody waits for a tick as the server starts and stops, but one that never ends is stopped there too.
-    f.untimed_ns = 300000000
+    f.untimed_ns = SHORT_NS
     f.begin_load("homes", true)
     ended(mut f, db, forever)
     f.begin_tick()
+    // What a tick may wait is nothing to it before the first one, on however slow a disk.
     var early = folders_in(plugins)
-    early.untimed_ns = 300000000
+    early.wait_limit_ns = 1
     early.begin_load("homes")
     let first = opened(mut early, "homes.db")
+    runs(mut early, first, "create table early (v)")
+    early.untimed_ns = SHORT_NS
     ended(mut early, first, forever)
     println("ok time")
 }
