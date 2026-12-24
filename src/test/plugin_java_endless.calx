@@ -1,0 +1,212 @@
+/// A converted plugin that never comes to an end, in a command, an event, a task, a thread and as it loads and is enabled,
+/// on a live server (CAL-2835). Such a plugin may hold the tick, so it counts no fuel, and only its time stops it (D2992):
+/// each is stopped at its budget, in the words it always was, and the server goes on.
+module test.plugin_java_endless
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.fs.{make_dir_all, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// Its loop does nothing at all, so nothing but the jump back can stop it.
+const JAR: str = #"
+file plugin.yml
+name: Endless
+version: 1.0
+main: probe.Main
+api-version: '1.21'
+commands:
+  loop:
+    description: Goes on for ever
+endfile
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin implements org/bukkit/event/Listener java/lang/Runnable
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method loops (Ljava/lang/String;)V public
+new java/io/File
+dup
+aload_0
+invokevirtual probe/Main.getDataFolder ()Ljava/io/File;
+aload_1
+invokespecial java/io/File.<init> (Ljava/io/File;Ljava/lang/String;)V
+invokevirtual java/io/File.exists ()Z
+ifeq fine
+aload_0
+invokevirtual probe/Main.run ()V
+label fine
+return
+end
+method onLoad ()V public
+aload_0
+ldc text "in-load
+invokevirtual probe/Main.loops (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+aload_0
+ldc text "in-enable
+invokevirtual probe/Main.loops (Ljava/lang/String;)V
+aload_0
+invokevirtual probe/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+aload_0
+aload_0
+invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+return
+end
+method run ()V public
+label top
+goto top
+end
+method heard (Lorg/bukkit/event/player/PlayerCommandPreprocessEvent;)V public
+annotation Lorg/bukkit/event/EventHandler;
+aload_1
+invokevirtual org/bukkit/event/player/PlayerCommandPreprocessEvent.getMessage ()Ljava/lang/String;
+ldc text "/loop event
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq over
+aload_0
+invokevirtual probe/Main.run ()V
+label over
+return
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+aload 4
+iconst_0
+aaload
+astore 5
+ldc text "command
+aload 5
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq not_here
+aload_0
+invokevirtual probe/Main.run ()V
+label not_here
+ldc text "task
+aload 5
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq no_task
+aload_0
+invokevirtual probe/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getScheduler ()Lorg/bukkit/scheduler/BukkitScheduler;
+aload_0
+aload_0
+invokeinterface org/bukkit/scheduler/BukkitScheduler.runTask (Lorg/bukkit/plugin/Plugin;Ljava/lang/Runnable;)Lorg/bukkit/scheduler/BukkitTask;
+pop
+label no_task
+ldc text "thread
+aload 5
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq no_thread
+new java/lang/Thread
+dup
+aload_0
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+label no_thread
+aload_1
+ldc text "done
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+iconst_1
+ireturn
+end
+endclass
+"#
+
+// What its operator lets each call take, so the test waits for less than the five seconds it has without.
+const BUDGET_MS: u64 = 1000
+
+// What the log says of a call its time stopped: on the processor, or half as long again on a busy machine's wall
+// clock.
+fn out_of_time(fault: String) -> bool {
+    return fault.contains("ran past its {BUDGET_MS} ms budget") or fault.contains(" ms on the wall clock / {BUDGET_MS * 3 / 2} ms, ")
+}
+
+// Runs `/loop HOW` in a server of its own, since a plugin that was stopped isn't given an empty memory.
+fn endless(dir: String, how: str) {
+    var s = Server.start(dir)
+    let ann = s.join("Ann")
+    assert(s.run(ann, "loop nothing").any(|l| l.contains("done")), "it answers before that")
+    let start = unsafe { Instant.now() }
+    _ = s.run(ann, "loop {how}")
+    s.rig.tick_n(5)
+    s.listen()
+    let took = unsafe { Instant.now() }.nanos_since(start) / 1000000
+    // The calls after it find its memory half changed.
+    assert(s.faults.len() > 0 and out_of_time(s.faults[0]), "{how}: {s.faults}")
+    assert(s.faults[1..].all(|f| f.contains("an earlier fault left its instance unusable")), "{how}: {s.faults}")
+    assert(took >= BUDGET_MS and took < 20 * BUDGET_MS, "{how}: it was stopped after {took} ms")
+    let fuel = s.rig.server.driver.value!.host.wasm_fuel(0)
+    assert(fuel == 0, "{how}: it counts fuel")
+    let before = s.rig.game_time()
+    s.rig.tick_n(5)
+    assert(s.rig.game_time() > before, "{how}: the server goes on")
+    s.stop()
+    println("{how}: {s.faults[0]}, after {took} ms")
+}
+
+// What its operator lets it take to load, for the same reason: it has a minute without (D2993).
+const LOAD_MS: u64 = 2000
+
+fn is_stopped_load(fault: String) -> bool {
+    return fault.contains("ran past its {LOAD_MS} ms budget") or fault.contains(" ms on the wall clock / ")
+}
+
+// One that never ends its `onLoad` is refused, and one that never ends its `onEnable`, which comes once the server has
+// started, is stopped there.
+fn loads(dir: String) {
+    let folder = join(dir, "plugins/Endless")
+    make_dir_all(folder)!
+    write_text(join(folder, "in-load"), "")!
+    let settings = Settings { dir: join(dir, "plugins"), cache: join(dir, "cache"), reports: join(dir, "reports"), universe: dir.copy(), wasm: some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    var said = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Refused(id, problem) => said.push("{id} refused: {why(problem, Locale.En)}"),
+            Notice.Faulted(f) => said.push("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    assert(said.len() == 2 and said[0].starts_with("on_load: ") and is_stopped_load(said[0]) and said[1].starts_with("endless refused: "), "in onLoad: {said}")
+    host.shutdown()
+    println("in onLoad: {said}")
+
+    remove_file(join(folder, "in-load"))!
+    write_text(join(folder, "in-enable"), "")!
+    var s = Server.start(dir)
+    assert(s.faults.len() > 0 and s.faults[0].starts_with("server_started: ") and is_stopped_load(s.faults[0]), "in onEnable: {s.faults}")
+    let before = s.rig.game_time()
+    s.rig.tick_n(5)
+    assert(s.rig.game_time() > before, "in onEnable: the server goes on")
+    s.stop()
+    println("in onEnable: {s.faults[0]}")
+}
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Endless.jar")
+    write(jar, jar_of(JAR))!
+    let told = convert(calx, [jar], join(plugins.copy(), "endless.calcite"))
+    assert(not told.contains("aren't there"), told)
+    write_text(join(plugins, "capabilities.toml"), "[plugins.endless]\ntick-budget-ms = {BUDGET_MS}\nload-budget-ms = {LOAD_MS}\n")!
+    for how in ["command", "event", "task", "thread"] { endless(dir.copy(), how) }
+    loads(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

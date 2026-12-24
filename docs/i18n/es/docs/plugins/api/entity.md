@@ -378,7 +378,7 @@ Lo que una entidad es ahora mismo y sus datos guardados no dicen, también un ju
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.25 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 550 | 1.26 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Uno de los atributos de una entidad, también de un jugador, como un compound NB
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.25 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 551 | 1.26 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Instantáneas de todas las entidades cargadas en un mundo: primero los jugadores
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.25 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 552 | 1.26 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Hace algo a una entidad, también a un jugador, en el acto, de modo que la sigui
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.25 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 553 | 1.26 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -453,7 +453,7 @@ Hace algo en un mundo en el acto, como `entity_act` con una entidad: `explode` y
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.25 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 554 | 1.26 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

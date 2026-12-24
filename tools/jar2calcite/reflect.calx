@@ -334,6 +334,26 @@ fn plugin_file(p: Program, class: i32) -> usize? {
     return none
 }
 
+// What the fields and methods of these classes are called, and of the plugin's above them.
+fn own_names(p: Program, classes: List<i32>) -> Set<String> {
+    var out: Set<String> = Set()
+    var seen: Set<i32> = Set()
+    for c in classes {
+        for up in above(p, c) {
+            if seen.contains(up) { continue }
+            seen.insert(up)
+            let k = plugin_file(p, up) else continue
+            for m in p.files[k].methods {
+                out.insert(m.name.copy())
+            }
+            for x in p.files[k].fields {
+                out.insert(x.name.copy())
+            }
+        }
+    }
+    return out
+}
+
 fn name_of(p: Program, class: i32) -> String {
     return p.classes[usize.wrap(class)].name.copy()
 }
@@ -1262,6 +1282,7 @@ impl Keeper {
         var missing: List<String> = []
         var left: usize = 0
         var constants: List<String> = []
+        var theirs: Set<String>? = none
         // Then those that fit a name of which only a part is known, such as `parse` and a type. On many classes
         // that would be a large part of the library.
         var names = wanted.names.copy()
@@ -1324,11 +1345,14 @@ impl Keeper {
             if kind == ":" and not is_there and who.others.len() <= FEW {
                 is_there = keep_value(mut p, who.others, name)
             }
-            // One of the plugin's own classes can have it instead.
-            for c in who.plugins {
-                for up in above(p, c) {
-                    let k = plugin_file(p, up) else continue
-                    is_there = is_there or p.files[k].methods.any(|m| m.name == name) or p.files[k].fields.any(|x| x.name == name)
+            // One of the plugin's own classes can have it instead. Their names are gathered once, as ProtocolLib
+            // looks for many names on any of its classes.
+            if not is_there {
+                if theirs == none {
+                    theirs = some(own_names(p, who.plugins))
+                }
+                if let all = theirs {
+                    is_there = all.contains(name)
                 }
             }
             // What Java or Paper hasn't got either isn't missing.
@@ -1488,10 +1512,8 @@ impl Keeper {
     }
 
     fn keep_named(self, p: mut Program, who: Who, wanted: Called, counts: List<i32>?, where_at: String) {
-        for c in who.plugins {
-            for up in above(p, c) {
-                self.keep_called(mut p, up, wanted, counts)
-            }
+        for up in with_above(p, who.plugins) {
+            self.keep_called(mut p, up, wanted, counts)
         }
         self.keep_library(mut p, who, wanted, counts, "(", METHODS, where_at)
         // An object of the plugin's can have what the library's classes above it do.
@@ -1690,6 +1712,7 @@ impl Keeper {
             keep_bits(mut p, c, EXTENDED)
             p.reflected.proxied.insert(c, true)
             p.reflected.extended.insert(c, true)
+            self.keep_handed(mut p, c)
             if p.classes[usize.wrap(c)].is_interface {
                 let object = p.object_class()
                 self.keep_makers(mut p, object)
@@ -1719,7 +1742,7 @@ impl Keeper {
     fn keep_makers(self, p: mut Program, class: i32) {
         let named = name_of(p, class)
         let all = self.library.value.find("<init>") else return
-        for (owner, desc) in all.copy() {
+        for (owner, desc) in all {
             if owner == named {
                 keep_bits(mut p, class, CONSTRUCTORS)
                 _ = p.need_callable(class, "<init>", desc, false)
@@ -1746,24 +1769,37 @@ impl Keeper {
                     _ = p.need_callable(object, String(name), String(desc), false)
                 }
             }
-            for up in above(p, c) {
-                let k = plugin_file(p, up) else {
-                    // The library's don't say what they have, so it's only those that are called.
-                    if self.can_run {
-                        for (name, desc) in p.calls_as(name_of(p, up)) {
-                            keep_bits(mut p, up, METHODS)
-                            _ = p.need_callable(up, name, desc, false)
-                        }
+            self.keep_handed(mut p, c)
+        }
+    }
+
+    // The methods that a class made as the plugin runs hands to who answers for it, each as a `Method` that can
+    // be called on another object. Of the plugins' own classes those with code count too, which may be reached in
+    // no other way.
+    fn keep_handed(self, p: mut Program, class: i32) {
+        for up in above(p, class) {
+            let k = plugin_file(p, up) else {
+                // The library's don't say what they have, so it's only those that are called.
+                if self.can_run {
+                    for (name, desc) in p.calls_as(name_of(p, up)) {
+                        keep_bits(mut p, up, METHODS)
+                        _ = p.need_callable(up, name, desc, false)
                     }
+                }
+                continue
+            }
+            keep_bits(mut p, up, METHODS)
+            if not self.can_run {
+                continue
+            }
+            let owner = p.files[k].name.copy()
+            for m in 0..p.files[k].methods.len() {
+                let method = head_of(p, k, m)
+                if method.flags & (ACC_STATIC | ACC_PRIVATE) != 0 or method.name.starts_with("<") {
                     continue
                 }
-                keep_bits(mut p, up, METHODS)
-                let owner = p.files[k].name.copy()
-                for m in 0..p.files[k].methods.len() {
-                    let method = p.files[k].methods[m].copy()
-                    if self.can_run and method.flags & ACC_STATIC == 0 and p.virtual_number(owner, method.name, method.desc) != none {
-                        _ = p.need_callable(up, method.name, method.desc, false)
-                    }
+                if method.flags & ACC_ABSTRACT == 0 or p.virtual_number(owner, method.name, method.desc) != none {
+                    _ = p.need_callable(up, method.name, method.desc, false)
                 }
             }
         }

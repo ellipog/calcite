@@ -1,7 +1,8 @@
 /// A plugin granted `hold_tick` (CAL-2839), natively and on Wasmtime: a call many times slower than
 /// the tick budget finishes and does what it asked, and the log says how long the server waited; one
 /// that never ends is still stopped, in time for the hang restart; what it holds up between two ticks
-/// counts in the next; and a plugin beside it keeps the budget it had. In strict mode it takes a grant
+/// counts in the next; and a plugin beside it keeps the budget it had. In WebAssembly it counts no fuel,
+/// unless a log is to replay its calls (D2992). In strict mode it takes a grant
 /// or trust, and the operator is told what it means to leave it out. It may have 512 MiB of memory where
 /// another has 256, and each is told what it has.
 module test.plugin_hold_tick
@@ -12,6 +13,7 @@ import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, why}
+import plugin.service_host.{LiveInputs}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
@@ -94,12 +96,21 @@ const HOLD_MS: i32 = 1500
 // How long it may have held the tick up and still start another call: under what a line in the log takes.
 const HOLD_START: u64 = 40000000
 
-fn started(dir: String, runtime: String) -> Rig {
-    var vanilla = load_vanilla_data()
-    vanilla.world.settings.command_spam_threshold_seconds = 0
+fn settings_in(dir: String, runtime: String) -> Settings {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("slow"), String("plain")], hold_ms: HOLD_MS, hold_start_ns: HOLD_START }
     settings.wasm = if runtime == "wasm" { some(WasmConfig { allow_download: true }) } else { none }
-    var host = PluginHost.start(settings, [])
+    return settings
+}
+
+fn started(dir: String, runtime: String) -> Rig {
+    let host = PluginHost.start(settings_in(dir, runtime), [])
+    return serving(dir, runtime, host)
+}
+
+fn serving(dir: String, runtime: String, loaded: own PluginHost) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var host = loaded
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
@@ -161,6 +172,46 @@ fn memory(dir: String) {
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     println("a wasm plugin has 256 MiB, and one that may be slow 512")
+}
+
+// The fuel the last call of the plugin `id` burned.
+fn burned_by(rig: Rig, id: str) -> u64 {
+    let driver = rig.server.driver.value else panic("no plugins")
+    return driver.host.wasm_fuel(driver.host.find(id)!)
+}
+
+// Counting fuel takes much of a plugin's time, so one that may be slow counts none, and its time alone stops
+// it. Where a log is to replay its calls it does, as a call the clock stopped has to stop at the same
+// instruction again, and there a loop as tight as this one can burn all its fuel first on a fast machine. A
+// module compiled before that was known, as for a hot restart, is compiled again if it doesn't fit (D2992).
+fn fuel(dir: String) {
+    for records in [false, true] {
+        var settings = settings_in(dir, "wasm")
+        let (warm, prepared) = PluginHost.prewarm(settings)
+        assert(prepared.len() == 2, "both are compiled ahead")
+        settings.terrain_inputs = records
+        var tape = LiveInputs()
+        var rig = serving(dir, "wasm", PluginHost.after_prewarm(settings, mut tape, warm))
+        rig.tick_n(2)
+        _ = heard(mut rig)
+        for (id, counts) in [("slow", records), ("plain", true)] {
+            let said = typed(mut rig, "{id}:quick")
+            assert(said.contains("quick at true"), "{id}: {said}")
+            let burned = burned_by(rig, id)
+            assert((burned > 0) == counts, "{id} burned {burned} with a log kept {records}")
+            rig.tick()
+        }
+        _ = typed(mut rig, "slow:forever")
+        let endless = heard(mut rig)
+        let burned = records and endless.faults.len() == 1 and endless.faults[0].contains("ran out of fuel, the instructions its {HOLD_MS} ms budget allows")
+        assert(burned or (endless.faults.len() == 1 and (endless.faults[0].starts_with("slow ran past its {HOLD_MS} ms budget") or endless.faults[0].contains(" ms on the wall clock / "))), "with a log kept {records}: {endless.faults}")
+        let before = rig.game_time()
+        rig.tick_n(5)
+        assert(rig.game_time() > before, "the server goes on")
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+    }
+    println("a wasm plugin that may be slow counts fuel only for a log")
 }
 
 // What the server answers `line` from RCON, which it runs at once.
@@ -357,6 +408,7 @@ pub fn main() {
         } else {
             exercise(dir.copy(), String(runtime))
             memory(dir.copy())
+            fuel(dir.copy())
             remove_dir_all(dir)!
         }
     }
