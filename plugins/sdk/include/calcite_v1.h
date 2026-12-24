@@ -154,6 +154,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WHOLE_WORLD 28u
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
+#define CALCITE_V1_CAP_TCP_LISTEN 31u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -1840,7 +1841,9 @@ typedef struct CalciteHostV1 {
     int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_folder_space)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_folder_set_modified)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
-    void* reserved_413[7];
+    void* reserved_413[1];
+    int32_t (*async_tcp_listen)(void* host, uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+    void* reserved_415[5];
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
@@ -3716,6 +3719,14 @@ CALCITE_V1_IMPORT("data_folder_space") int32_t calcite_v1_data_folder_space(uint
  * read-only file. (ID 412)
  */
 CALCITE_V1_IMPORT("data_folder_set_modified") int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+/* Listens for TCP connections. The first result says that the port is open, with its `address` and
+ * `port`, or why it isn't. Each connection that comes is a result with `connection`, an operation
+ * of its own with the same callback, and the `address` and `port` it's from. What it sends and its
+ * end are that operation's results, as a TCP socket's are. Cancelling the listener closes the
+ * port, and its connections stay open. `denied` for an address the operator's `listen` doesn't
+ * allow, and while recording or replaying. The server logs each port a plugin opens. (ID 414)
+ */
+CALCITE_V1_IMPORT("async_tcp_listen") int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
 /* An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless
  * that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
  * (ID 420)
