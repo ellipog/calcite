@@ -36,7 +36,7 @@ import nbt.path.{NbtPath, PathFailure, compare_nbt, parse as parse_path, too_dee
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
-import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
+import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDeleteChat, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, SIGNATURE_BYTES, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder, Encoder, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.frame.{MAX_FRAME}
@@ -45796,6 +45796,28 @@ impl Network {
                 }
             },
             "remove_pack" => self.send(mut con, ClientboundResourcePackPop { pack: uuid_field(m, "id") }, State.Play),
+            // A message as a player's own, which says who it's from, and to whom, as its type has it.
+            "show_chat" => {
+                let kind = text_field(m, "type") ?? String("chat")
+                if let id = self.chat_type_id(kind.trim_prefix("minecraft:")) {
+                    let to = if m.contains("target") { some(component_field(m, "target")) } else { none }
+                    let bound = ChatTypeBound { chat_type: id, name: component_field(m, "name"), target_name: to }
+                    self.send(mut con, ClientboundDisguisedChat { message: component_field(m, "text"), chat_type: bound }, State.Play)
+                } else { answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no chat type {kind}") }
+            },
+            "delete_chat" => {
+                let bytes = if m.contains("signature") { if let Tag.ByteArray(b) = m["signature"] { b.map(|v| u8.wrap(v)) } else { List<u8>() } } else { List<u8>() }
+                if bytes.len() != SIGNATURE_BYTES { answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "a signature is of {SIGNATURE_BYTES} bytes") }
+                else { self.send(mut con, ClientboundDeleteChat { signature: PackedSignature { id: -1, full: some(MessageSignature { bytes: bytes }) } }, State.Play) }
+            },
+            // A dialog by its ID or whole, or with neither, the one they have open is closed.
+            "show_dialog" => {
+                con.virtual_dialog = none
+                if m.contains("dialog") {
+                    let holder = dialog_holder(m["dialog"], self.world.registries)
+                    self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
+                } else { self.send(mut con, ClientboundClearDialog {}, State.Play) }
+            },
             _ => answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no act {what}"),
         }
         self.put_conn(slot, con)
@@ -128697,6 +128719,7 @@ impl Network {
     // waited 100 ticks, as for chunks a narrower view doesn't load here, reads anyway, which is
     // logged, well before the 15 seconds a client's keep-alive has.
     fn release_carried(mut self, now: u64) {
+        var is_released = false
         for slot in 0..self.connections.len() {
             // Most connections carry nothing: look before taking one out, which copies it.
             var waiting = false
@@ -128729,6 +128752,7 @@ impl Network {
                     }
                     con.carried.loading = false
                     con.held = false
+                    is_released = true
                     if not self.decode(mut con, now) {
                         self.close(mut con)
                     }
@@ -128739,6 +128763,9 @@ impl Network {
             }
             self.put_conn(slot, con)
         }
+        // Their commands and what they said run before the tick, as they do wherever a player's
+        // packets are read, not once somebody's next packet comes (CAL-2835).
+        if is_released { self.run_queued() }
     }
 
     // `processQueuedPackets`, as `processPacketsAndTick` starts each tick with it: the
@@ -132320,9 +132347,9 @@ impl Network {
     }
 
     // The ID of the chat type `name` in the `chat_type` registry, where the world has it.
-    fn chat_type_id(self, name: str) -> i32? {
+    fn chat_type_id(self, name: String) -> i32? {
         if let shared = self.world.registries {
-            match synced_id(shared.value, String("chat_type"), String(name)) {
+            match synced_id(shared.value, String("chat_type"), name) {
                 ok(id) => return some(id),
                 err(_) => return none,
             }
@@ -132509,7 +132536,7 @@ impl Network {
     // source's, to every player, as `broadcastChatMessage` sends it with the chat type `kind`, and
     // logged, giving 1 (CAL-165).
     fn broadcast_command(mut self, source: Source, kind: str, argument: str, m: Message, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
-        let chat_type = self.chat_type_id(kind) else return 1
+        let chat_type = self.chat_type_id(String(kind)) else return 1
         let out = try self.resolved(source, argument, m, signed)
         let bound = ChatTypeBound { chat_type: chat_type, name: self.chat_sender(source), target_name: none }
         let said = Said.All(bound)
