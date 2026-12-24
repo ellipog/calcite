@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 Uma ação é uma palavra e um composto NBT com o que ela precisa, cujas chaves podem ser omitidas onde nada mais for dito. Nele, uma entidade é o handle como long, `at` e `to` são listas de três double, `pos` é um array de três int e um texto é o NBT de um componente.
 
-Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
+Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela, exceto que o que ela gerou dispara `"entity_spawn"` quando a chamada termina. Se outro plugin trata `"entity_damage"`, `hurt` também espera até lá, para que ele possa impedir. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
 
 No handler de um evento, o servidor está no meio de um passo, então ali uma ação é feita quando o passo termina, e a resposta é `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` e `"player_join"` são diferentes: ali as ações são feitas na hora. As ações de um plugin nativo sempre esperam o fim da chamada.
 
@@ -181,7 +181,7 @@ Estas são para qualquer entidade:
 | --- | --- | --- |
 | `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
 | `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. |
-| `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. |
+| `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. Com `told`, os manipuladores de `"entity_damage"` do próprio plugin não são executados. |
 | `kill` | Mata a entidade. | `type`. |
 | `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
 | `ride` | Monta a entidade em algo ou a desmonta. Retorna `conflict` onde não dá. | `on`, ou nada para desmontar. |
@@ -212,6 +212,7 @@ Estas são para jogadores:
 | `respawn_point` | Define onde ele renasce, ou esquece isso. | `pos`, `dimension`, `yaw`, `pitch` e `forced`. |
 | `sleep`, `wake` | Põe o jogador na cama ou o acorda. `sleep` responde `slept`. | `pos`, e `forced` para dormir a qualquer hora. |
 | `sleep_ignored` | Deixa a noite passar sem contar com o jogador. | `on`. |
+| `open_sign` | Abre o editor de uma placa do mundo dele, quando a chamada termina. | `pos`, e `front`, 0 para o verso. |
 | `camera` | Faz um espectador olhar a partir de algo. | `to`, ou nada para os próprios olhos. |
 | `stat` | Define uma estatística. | `kind`, `value` e `count`. |
 | `cooldown` | Define por quanto tempo um item não pode ser usado. | `group` e `ticks`. |
@@ -236,6 +237,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Outros blocos. | `pos` e `state`, ou `blocks`, um array de int com `x`, `y`, `z` e estado de cada um. |
 | `show_tile` | Outros dados em uma entidade de bloco. | `pos`, `type` e `data`. |
+| `show_sign` | O editor de uma placa que não precisa existir. O que ele escreve volta como `"sign_written"`. | `pos`, e `front`, 0 para o verso. |
 | `show_crack` | Um bloco sendo quebrado. | `pos`, `id`, um número para cada bloco mostrado, e `stage`, de 0 a 9. |
 | `show_level_event` | Um evento de nível. | `pos`, `event` e `data`, ou `record`, o item do disco cuja música um evento usa. |
 | `show_map` | O que está em um mapa. | `map`, `scale`, `locked`, `icons`, cada um com `type`, `x`, `y`, `rotation` e talvez `name`, e `x`, `y`, `width`, `height` e `colors`, a parte da imagem que muda. |

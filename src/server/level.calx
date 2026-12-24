@@ -64,7 +64,7 @@ import random.taped.{TapedRandom}
 import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, TakesChunks, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightProbe, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
@@ -109,7 +109,7 @@ import world.change_log.{CHANGE_BLOCK, CHANGE_ENTITY_PUT, CHANGE_ITEM_GONE, Chan
 import world.edits.{Edits}
 import world.guards.{Doer, GuardBox, GuardSet, Guards}
 import world.world_causes.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DECAY, CAUSE_DISPENSER, CAUSE_FALLING, CAUSE_FLUID_FORM, CAUSE_FREEZE, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LAVA_FLOW, CAUSE_LIGHTNING, CAUSE_MELT, CAUSE_MOB, CAUSE_OTHER, CAUSE_PISTON, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_SOIL, CAUSE_SPREAD, CAUSE_WATER_FLOW, CAUSE_WEATHERING, cause_bit, refused_on_write}
-import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, WORLD_SURFACE, WORLD_SURFACE_WG}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR_WG, TickBits, WORLD_SURFACE, WORLD_SURFACE_WG}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, PathCalls, ReadStamp, Rings, TravelCalls, facing_steps, lid_grown}
 import world.living_view.{LivingView}
 import world.distance.{DistanceManager, MAX_CHUNK_COORDINATE, Nearby, Ticking}
@@ -158,7 +158,7 @@ import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
-import world.living.{COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_KNOCKBACK, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
+import world.living.{COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_KNOCKBACK, HitLeft, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
 import math.mth.{floor as mth_floor}
 import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
 import world.movement.{MovementStates, Mover}
@@ -296,6 +296,10 @@ const RTICK_SAVED: u8 = 1
 const RTICK_FLAT: u8 = 2
 const RTICK_LIVE: u8 = 3
 
+// The most chunks a level works out the `TickBits` of in a tick, so the tick many chunks start to tick
+// in isn't held up by them. The rest are scanned without until their turn comes.
+const TICK_BITS_A_TICK: usize = 64
+
 // Each holder's chunk, by its packed position, once it's there, and the flat chunk each flat one
 // is. A chunk held whole has its rest kept with the others' in `rests`, not in its body, from
 // when it's put in until it's taken out (D289). A chunk whose blocks have been set since it came
@@ -319,12 +323,17 @@ struct Columns {
     live_chunks: List<Chunk> = List<Chunk>()
     live_keys: List<i64> = List<i64>()
     live_idx: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+    // The chunks that have their `TickBits`, a live one its own and a saved one in its body, and how many
+    // more may have theirs worked out this tick.
+    bits_held: OpenHashSet<i64> = OpenHashSet<i64>()
+    bits_left: usize = 0
     // 1-entry center-chunk cache for `ticking_chunk_mask`, `random_tick`, and `state_here`:
     // populated on first lookup of a full chunk and invalidated on any chunk/block/level mutation.
     rtick_key: i64 = 0
     rtick_kind: u8 = RTICK_NONE
     rtick_live_idx: usize = 0
     rtick_saved: Shared<Chunk>? = none
+    rtick_saved_bits: Shared<TickBits>? = none
     rtick_min_y: i32 = 0
     rtick_sec_count: usize = 0
     rtick_mask: u64 = 0u64
@@ -417,6 +426,14 @@ struct Columns {
     // made of a `DUMMY`, which have a new one, `Data::new`, whose particle isn't sent again
     // (CAL-1017).
     unread: OpenHashSet<i64> = OpenHashSet<i64>()
+}
+
+// `Chunk.scan_random_ticks` of a saved chunk, by its `bits` where it has them.
+fn scan_saved(chunk: Chunk, bits: Shared<TickBits>?, table: BlockStates, sec: usize, roll: i32, speed: i32, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
+    if let held = bits {
+        return chunk.scan_random_ticks_by(held.value, table, sec, roll, speed, rv)
+    }
+    return chunk.scan_random_ticks(table, sec, roll, speed, rv)
 }
 
 const TERRAIN_BUCKETS: usize = 256
@@ -1294,11 +1311,60 @@ impl Columns {
         return some(gone)
     }
 
+    // Has the live chunk at `k`, the one at `idx`, work out its `TickBits` if it has none, where there's a
+    // turn left this tick.
+    fn give_live_bits(mut self, table: BlockStates, k: i64, idx: usize) {
+        if self.bits_left == 0usize or not self.live_chunks[idx].wants_tick_bits() {
+            return
+        }
+        self.bits_left -= 1
+        if let bits = self.live_chunks[idx].tick_bits_now(table) {
+            self.live_chunks[idx].hold_tick_bits(some(bits))
+            self.bits_held.insert(k)
+        }
+    }
+
+    // `give_live_bits` for the saved chunk at `k`, which nothing changes: its body has them. Those it
+    // has then.
+    fn give_saved_bits(mut self, table: BlockStates, k: i64) -> Shared<TickBits>? {
+        if not self.slots.contains(k) {
+            return none
+        }
+        if let Body.Saved(s) = mut self.slots[k] {
+            if s.tick_bits == none and self.bits_left > 0usize {
+                self.bits_left -= 1
+                if let bits = s.chunk.value.tick_bits_now(table) {
+                    s.tick_bits = some(Shared(bits))
+                    self.bits_held.insert(k)
+                }
+            }
+            return s.tick_bits.copy()
+        }
+        return none
+    }
+
+    // Lets go of the `TickBits` of the chunk at `k`, if it has them.
+    fn let_go_bits(mut self, k: i64) {
+        if not self.bits_held.contains(k) {
+            return
+        }
+        self.bits_held.remove(k)
+        if let idx = self.live_idx.get(k) {
+            self.live_chunks[idx].hold_tick_bits(none)
+        }
+        if self.slots.contains(k) {
+            if let Body.Saved(s) = mut self.slots[k] {
+                s.tick_bits = none
+            }
+        }
+    }
+
     fn invalidate_rtick(mut self) {
         self.read_ok = false
         if self.rtick_kind != RTICK_NONE {
             self.rtick_kind = RTICK_NONE
             self.rtick_saved = none
+            self.rtick_saved_bits = none
             self.rtick_flat_around = false
             self.rtick_flat_light = false
             self.rtick_no_refs = false
@@ -1319,6 +1385,7 @@ impl Columns {
             if self.rtick_key == k {
                 self.rtick_kind = RTICK_NONE
                 self.rtick_saved = none
+                self.rtick_saved_bits = none
                 self.rtick_flat_around = false
                 self.rtick_flat_light = false
                 self.rtick_no_refs = false
@@ -1589,6 +1656,7 @@ impl Columns {
             Body.Saved(s) => {
                 var saved = s
                 saved.chunk = stand_in
+                saved.tick_bits = none
                 self.slots.insert(k, Body.Saved(saved))
             },
             Body.Loading => self.slots.insert(k, Body.Loading),
@@ -1630,6 +1698,7 @@ impl Columns {
     fn put(mut self, k: i64, given: own Body) {
         _ = self.flush_hoppers()
         self.invalidate_rtick()
+        self.let_go_bits(k)
         _ = self.remove_live(k)
         _ = self.shared_rests.remove(k)
         _ = self.shared_block_entities.remove(k)
@@ -1658,6 +1727,7 @@ impl Columns {
             Body.Saved(s) => {
                 self.has_saved_or_loading = true
                 var saved = s
+                saved.tick_bits = none
                 var is_flat = false
                 var exact_flat = false
                 if self.flat_uniform_blocks {
@@ -1754,6 +1824,7 @@ impl Columns {
     // block entities it has now where a block set changed them, and those still waiting as they
     // were saved (CAL-913).
     fn take(mut self, k: i64) -> Body? {
+        self.let_go_bits(k)
         let gone = self.slots.remove(k) else return none
         cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
         self.update_flat_around(k)
@@ -3403,6 +3474,8 @@ pub struct Level {
     left_unsaved: bool = false
     // Each holder's chunk, and those of them still being read.
     columns: Columns = Columns()
+    // Whether the chunks that tick are given their `TickBits`, which only a test turns off.
+    by_tick_bits: bool = true
     reading: Reading = Reading()
     // The chunks of holders at 34 read for light, which the generator takes to their decoration
     // and no further, as vanilla's level-34 holder takes its chunk to `INITIALIZE_LIGHT`
@@ -3410,9 +3483,7 @@ pub struct Level {
     // their holders came to be full, each to take the place of what's held as it comes.
     init_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     init_bodies: OpenHashSet<i64> = OpenHashSet<i64>()
-    // Those held as `close_decorated` handed them to be saved, each with its last hand-over, which
-    // `drained` tells the generator.
-    held_decorated: Map<i64, u64> = Map<i64, u64>()
+
     finish_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     // In a replay, the chunks whose next read the recording's generator handed back decorated and
     // no further (CAL-901).
@@ -4864,7 +4935,9 @@ impl Level {
             v.inhabited_set_k(k, self.inhabited_get_k(k))
             v.columns.put(k, column.copy())
             if let idx = self.columns.live_idx.get(k) {
-                v.columns.put_live(k, self.columns.live_chunks[idx].copy())
+                var live = self.columns.live_chunks[idx].copy()
+                live.hold_tick_bits(none)
+                v.columns.put_live(k, live)
             }
             var tags = self.columns.rest_map(k)
             if let current = self.columns.block_entities.find(k) {
@@ -5145,6 +5218,8 @@ impl Level {
             worker.full_chunks.insert(k)
             cf_set(mut worker.columns.chunk_flags, mut worker.columns.grid_flags, worker.columns.cf_origin_x, worker.columns.cf_origin_z, k, CF_FULL)
             worker.columns.slots.insert(k, slot_body.copy())
+            // It scans its chunks without, as they're copied again each time they change.
+            if let Body.Saved(s) = mut worker.columns.slots[k] { s.tick_bits = none }
         } else {
             worker.remove_weather_loan_column(k)
             return
@@ -5160,7 +5235,7 @@ impl Level {
         }
         if let idx = self.columns.live_idx.get(k) {
             self.columns.live_chunks[idx].share_own()
-            worker.columns.put_live(k, self.columns.live_chunks[idx].copy())
+            worker.columns.put_live(k, self.columns.live_chunks[idx].copy_to_read())
         } else {
             _ = worker.columns.remove_live(k)
         }
@@ -5980,7 +6055,7 @@ impl Level {
             if changed or not self.columns.shared_live.contains(k) {
                 if self.spawn_audit_laps { self.spawn_audit_n[4] += 1 }
                 self.columns.live_chunks[i].share_own()
-                let shared = Shared(self.columns.live_chunks[i].copy())
+                let shared = Shared(self.columns.live_chunks[i].copy_to_read())
                 self.columns.shared_live.insert(k, shared.copy())
                 live = some(shared)
             } else {
@@ -7365,7 +7440,7 @@ impl Level {
         let k = pos.pack()
         if let idx = self.columns.live_idx.get(k) {
             self.columns.live_chunks[idx].share()
-            return some(Shared(self.columns.live_chunks[idx].copy()))
+            return some(Shared(self.columns.live_chunks[idx].copy_to_read()))
         }
         if self.columns.slots.contains(k) {
             match self.columns.slots[k] {
@@ -11477,6 +11552,16 @@ impl Level {
         self.block_ticking_dm_gen = dm_gen
         self.block_ticking_dirty = false
         self.block_ticking_gen += 1
+        // One that has stopped ticking lets go of its `TickBits`.
+        var idle = List<i64>()
+        for k in self.columns.bits_held {
+            if not self.dm.in_entity_ticking_range(k) or not self.ticking.contains(k) {
+                idle.push(k)
+            }
+        }
+        for k in idle {
+            self.columns.let_go_bits(k)
+        }
     }
 
     /// The chunks whose blocks tick, as `forEachBlockTickingChunk` goes over them (D318): those
@@ -11490,7 +11575,44 @@ impl Level {
     /// Zero-copy shared snapshot of `block_ticking_chunks` for the current tick (CAL-898).
     pub fn block_ticking_chunks_shared(mut self) -> Shared<List<ChunkPos>> {
         self.refresh_block_ticking()
+        self.columns.bits_left = if self.by_tick_bits { TICK_BITS_A_TICK } else { 0usize }
         return self.block_ticking_cache.copy()
+    }
+
+    /// Has the chunks that tick given their `TickBits`, `on`, or lets go of them all, for a test to tick
+    /// the same world both ways (CAL-3062).
+    pub fn use_tick_bits_for_test(mut self, on: bool) {
+        self.by_tick_bits = on
+        if not on {
+            for k in self.columns.bits_held.copy() {
+                self.columns.let_go_bits(k)
+            }
+        }
+    }
+
+    /// How many chunks have their `TickBits`, and how many bytes those take (CAL-3062).
+    pub fn tick_bits_held(self) -> (usize, usize) {
+        var bytes: usize = 0
+        for k in self.columns.bits_held {
+            if let idx = self.columns.live_idx.get(k) {
+                bytes += self.columns.live_chunks[idx].tick_bits_bytes()
+            } else if let Body.Saved(s) = self.columns.slots[k] {
+                bytes += if let bits = s.tick_bits { bits.value.bytes() } else { 0usize }
+            }
+        }
+        return (self.columns.bits_held.len(), bytes)
+    }
+
+    /// The `TickBits` of the chunk at `pos` as they're held, none where it has none (CAL-3062).
+    pub fn tick_bits_of(self, pos: ChunkPos) -> TickBits? {
+        let k = pos.pack()
+        if let idx = self.columns.live_idx.get(k) {
+            return self.columns.live_chunks[idx].tick_bits_held()
+        }
+        if let Body.Saved(s) = self.columns.slots.find(k) {
+            return if let bits = s.tick_bits { some(bits.value.copy()) } else { none }
+        }
+        return none
     }
 
     /// The chunks whose blocks ticked last, as `block_ticking_chunks` last gave them, without
@@ -11538,6 +11660,7 @@ impl Level {
                     self.columns.rtick_kind = RTICK_LIVE
                     self.columns.rtick_live_idx = idx
                     self.columns.rtick_saved = none
+                    self.columns.rtick_saved_bits = none
                     self.columns.rtick_min_y = min_y
                     self.columns.rtick_sec_count = n
                     self.columns.rtick_mask = mask
@@ -11547,6 +11670,7 @@ impl Level {
         }
         var found_kind = RTICK_NONE
         var found_saved: Shared<Chunk>? = none
+        var found_bits: Shared<TickBits>? = none
         var min_y = 0
         var n: usize = 0
         var mask = 0u64
@@ -11561,6 +11685,7 @@ impl Level {
                             return some((min_y, n, 0u64))
                         }
                         found_saved = some(s.chunk.copy())
+                        found_bits = s.tick_bits.copy()
                         found_kind = RTICK_SAVED
                     } else {
                         return none
@@ -11590,6 +11715,7 @@ impl Level {
         self.columns.rtick_key = k
         self.columns.rtick_kind = found_kind
         self.columns.rtick_saved = found_saved
+        self.columns.rtick_saved_bits = found_bits
         self.columns.rtick_min_y = min_y
         self.columns.rtick_sec_count = n
         self.columns.rtick_mask = mask
@@ -12206,6 +12332,7 @@ impl Level {
                 self.columns.rtick_kind = RTICK_LIVE
                 self.columns.rtick_live_idx = idx
                 self.columns.rtick_saved = none
+                self.columns.rtick_saved_bits = none
                 self.columns.rtick_min_y = min_y
                 self.columns.rtick_sec_count = n
                 self.columns.rtick_mask = mask
@@ -12220,6 +12347,7 @@ impl Level {
         }
         var found_kind = RTICK_NONE
         var found_saved: Shared<Chunk>? = none
+        var found_bits: Shared<TickBits>? = none
         var min_y = 0
         var n: usize = 0
         var mask = 0u64
@@ -12247,6 +12375,7 @@ impl Level {
                         }
                         sbiome = if s.single_biome_cached != -2 { s.single_biome_cached } else { s.chunk.value.single_biome() }
                         found_saved = some(s.chunk.copy())
+                        found_bits = s.tick_bits.copy()
                         found_kind = RTICK_SAVED
                     }
                 },
@@ -12276,6 +12405,7 @@ impl Level {
         self.columns.rtick_key = k
         self.columns.rtick_kind = found_kind
         self.columns.rtick_saved = found_saved
+        self.columns.rtick_saved_bits = found_bits
         self.columns.rtick_min_y = min_y
         self.columns.rtick_sec_count = n
         self.columns.rtick_mask = mask
@@ -12774,6 +12904,8 @@ impl Level {
             var hit_kind = RTICK_NONE
             var hit_live_idx: usize = 0
             var hit_saved: Shared<Chunk>? = none
+            var hit_bits: Shared<TickBits>? = none
+            var gives_bits = false
             var hit_mask = 0u64
             var hit_sbiome = -1
             var min_y = 0
@@ -12813,6 +12945,7 @@ impl Level {
                     found = true
                     if let shared = env {
                         if ticks != none {
+                            self.columns.give_live_bits(shared.value.facts.table, k, idx)
                             let res = self.columns.live_chunks[idx].scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
                             next_rv = res.0
                             hit_sec = res.1
@@ -12838,7 +12971,8 @@ impl Level {
                         found = true
                         if let shared = env {
                             if ticks != none {
-                                let res = saved.value.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                gives_bits = self.columns.rtick_saved_bits == none and self.columns.rtick_mask != 0u64 and self.columns.bits_left > 0usize
+                                let res = scan_saved(saved.value, self.columns.rtick_saved_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
                                 next_rv = res.0
                                 hit_sec = res.1
                                 hit_roll = res.2
@@ -12868,6 +13002,7 @@ impl Level {
                     hit_live_idx = idx
                     if let shared = env {
                         if ticks != none {
+                            self.columns.give_live_bits(shared.value.facts.table, k, idx)
                             let res = self.columns.live_chunks[idx].scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
                             next_rv = res.0
                             hit_sec = res.1
@@ -12949,7 +13084,8 @@ impl Level {
                                 hit_kind = RTICK_SAVED
                                 if let shared = env {
                                     if ticks != none {
-                                        let res = s.chunk.value.scan_random_ticks(shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
+                                        gives_bits = s.tick_bits == none and s.ticking_mask_cached != 0u64 and self.columns.bits_left > 0usize
+                                        let res = scan_saved(s.chunk.value, s.tick_bits, shared.value.facts.table, cur_sec, cur_roll, speed, block_random.value)
                                         next_rv = res.0
                                         hit_sec = res.1
                                         hit_roll = res.2
@@ -12968,6 +13104,7 @@ impl Level {
                                     hit_mask = s.ticking_mask_cached
                                     hit_sbiome = if s.single_biome_cached != -2 { s.single_biome_cached } else { s.chunk.value.single_biome() }
                                     hit_saved = some(s.chunk.copy())
+                                    hit_bits = s.tick_bits.copy()
                                 }
                             }
                         },
@@ -13027,6 +13164,14 @@ impl Level {
             if not found {
                 return (cur_sec, cur_roll, false, false)
             }
+            if gives_bits {
+                if let shared = env {
+                    hit_bits = self.columns.give_saved_bits(shared.value.facts.table, k)
+                    if self.columns.rtick_kind == RTICK_SAVED and self.columns.rtick_key == k {
+                        self.columns.rtick_saved_bits = hit_bits.copy()
+                    }
+                }
+            }
             block_random.value = next_rv
             if hit_roll < 0 {
                 return (sec_count, 0, false, false)
@@ -13052,6 +13197,7 @@ impl Level {
                     self.columns.rtick_key = k
                     self.columns.rtick_kind = RTICK_FLAT
                     self.columns.rtick_saved = none
+                    self.columns.rtick_saved_bits = none
                     self.columns.rtick_min_y = min_y
                     self.columns.rtick_sec_count = sec_count
                     self.columns.rtick_mask = if sec_count <= 64usize { hit_mask } else { 0u64 }
@@ -13068,6 +13214,7 @@ impl Level {
                     self.columns.rtick_kind = RTICK_LIVE
                     self.columns.rtick_live_idx = hit_live_idx
                     self.columns.rtick_saved = none
+                    self.columns.rtick_saved_bits = none
                     self.columns.rtick_min_y = min_y
                     self.columns.rtick_sec_count = sec_count
                     self.columns.rtick_mask = mask
@@ -13083,6 +13230,7 @@ impl Level {
                         self.columns.rtick_key = k
                         self.columns.rtick_kind = RTICK_SAVED
                         self.columns.rtick_saved = some(sc)
+                        self.columns.rtick_saved_bits = hit_bits
                         self.columns.rtick_min_y = min_y
                         self.columns.rtick_sec_count = sec_count
                         self.columns.rtick_mask = hit_mask
@@ -16222,6 +16370,7 @@ impl Level {
         }
         self.release_spawn_terrain()
         self.columns.slots = OpenHashMap<i64, Body>()
+        self.columns.bits_held = OpenHashSet<i64>()
         if self.columns.live_chunks.is_empty() {
             self.columns.live_chunks = List<Chunk>()
             self.columns.live_keys = List<i64>()
@@ -21270,7 +21419,7 @@ impl Level {
                     self.packet_hidden(hiding != none)
                     if defer_encode {
                         self.columns.live_chunks[idx].share()
-                        let snap = Shared(self.columns.live_chunks[idx].copy())
+                        let snap = Shared(self.columns.live_chunks[idx].copy_to_read())
                         pending_made = some(PendingChunk { pos: pos, chunk: snap, light: light, block_entities: infos, hiding: hiding })
                     } else {
                         made = some(chunk_packet(pos, self.columns.live_chunks[idx], light, infos, hiding))
@@ -23483,8 +23632,12 @@ impl Level {
         self.left_unsaved = true
     }
 
-    /// Each unsaved chunk held decorated and no further handed to be saved, `drained`'s first step.
-    pub fn close_decorated(mut self) {
+    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
+    /// every decoration that changed what's held decorated and no further, `Done.Drained`
+    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
+    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
+    /// then the IO thread writes what it's been handed and closes the region files.
+    pub fn drained(mut self) {
         var keys = List<i64>()
         for k in self.unsaved {
             if self.init_bodies.contains(k) {
@@ -23498,26 +23651,13 @@ impl Level {
                 if s.init_only { held.push((k, s.handed)) }
             }
         }
-        for (k, handed) in held { self.held_decorated.insert(k, handed) }
+        held.sort()
         for k in keys {
             self.close_chunk(k)
         }
-    }
-
-    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
-    /// every decoration that changed what's held decorated and no further, `Done.Drained`
-    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
-    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
-    /// then the IO thread writes what it's been handed and closes the region files.
-    pub fn drained(mut self) {
-        self.close_decorated()
         self.columns.invalidate_rtick()
         self.post_lit.clear()
         self.finish_light()
-        var held = List<(i64, u64)>()
-        for (k, handed) in self.held_decorated { held.push((k, handed)) }
-        held.sort()
-        self.held_decorated.clear()
         var jobs = self.jobs.take() else return
         // The generator writes what it kept of any other it handed over, which never came to be
         // held (CAL-2884).
@@ -26249,7 +26389,7 @@ impl Level {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
-                if queued { again = some(item.1.copy()) }
+                if queued and not item.1.half_made() { again = some(item.1.copy()) }
             }
         }
         for shard in mut self.saving_per_shard {
@@ -26257,7 +26397,7 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
-                    if queued { again = some(item.1.copy()) }
+                    if queued and not item.1.half_made() { again = some(item.1.copy()) }
                 }
             }
         }
@@ -27295,7 +27435,7 @@ impl Level {
     // Saves the chunk at `k` with the light light has for it, if it's lit, once light gives it,
     // as it `went` or as the server stops. A read of it waits for the save.
     fn save_lit(mut self, k: i64, whole: own Whole, went: bool) {
-        if self.chunks_checkpointed { self.queue_checkpoint(k, whole) }
+        if self.chunks_checkpointed and not whole.half_made() { self.queue_checkpoint(k, whole) }
         if not self.lighting {
             self.save_now(k, whole, none, false)
             return
@@ -27311,10 +27451,11 @@ impl Level {
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
-    // The chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to the
-    // storage provider that keeps the level. As it's handed over, not once light has given it its
+    // The finished chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to
+    // the storage provider that keeps the level. As it's handed over, not once light has given it its
     // light, which a provider isn't given: the last batch may be taken before that, and a save that
-    // waited longer would go over a newer one (CAL-2917).
+    // waited longer would go over a newer one (CAL-2917). One held decorated and no further goes by
+    // the IO thread, which hands it to the journal in turn with the generator's saves of it (CAL-2890).
     fn queue_checkpoint(mut self, k: i64, whole: Whole) {
         if not self.journal_dirty.contains(k) {
             self.journal_dirty.insert(k)
@@ -27324,8 +27465,10 @@ impl Level {
     }
 
     // Keeps `whole`, the unloaded chunk at `k`, for the rescue journal's next batch. Where only the
-    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017).
+    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017); one
+    // held decorated and no further goes by the IO thread there, `queue_checkpoint`.
     fn journal_gone(mut self, k: i64, whole: Whole) {
+        if self.chunks_checkpointed and whole.half_made() { return }
         self.journal_unloaded.insert(k, whole.copy())
         self.hold_unstored(k, whole, true, false)
     }
@@ -27359,9 +27502,9 @@ impl Level {
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901), once the last of its saves
             // is (CAL-2884).
-            let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k) and left <= 1
+            let gone = w.half_made() and not self.init_bodies.contains(k) and left <= 1
             let handed = w.handed
-            if not self.chunks_checkpointed and not self.left_unsaved { jobs.save_chunk(unpacked(k), w, light) }
+            if not self.left_unsaved and (not self.chunks_checkpointed or w.half_made()) { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE, handed)
             }
@@ -27409,7 +27552,11 @@ impl Level {
         var copy: Chunk? = none
         var was_flat_body = false
         match self.columns.slots[k] {
-            Body.Saved(s) => copy = some(s.chunk.value.copy()),
+            Body.Saved(s) => {
+                var own_copy = s.chunk.value.copy()
+                own_copy.hold_tick_bits(if let bits = s.tick_bits { some(bits.value.copy()) } else { none })
+                copy = some(own_copy)
+            },
             Body.Flat => {
                 was_flat_body = true
                 if let f = self.columns.flat {
@@ -28239,6 +28386,17 @@ impl Level {
         if let jobs = mut self.jobs { jobs.leave_late() }
     }
 
+    /// What the saver tells this level's chunk IO thread what came of the chunks it handed over with.
+    pub fn saver_answers(self) -> ChunkGate? {
+        let jobs = self.jobs else return none
+        return some(jobs.saver_answers())
+    }
+
+    /// Has its chunk IO thread hand what it's to write to `taker`, the saver (CAL-2890).
+    pub fn hand_to_saver<T: TakesChunks + Send>(mut self, taker: own T) {
+        if let jobs = mut self.jobs { jobs.hand_to_saver(taker) }
+    }
+
     pub fn chunk_save_point(mut self) {
         if let jobs = mut self.jobs { jobs.save_point() }
     }
@@ -28454,7 +28612,9 @@ impl Level {
         }
         var chunk: Shared<Chunk>? = none
         if let idx = self.columns.live_idx.get(k) {
-            chunk = some(Shared(self.columns.live_chunks[idx].copy()))
+            var now = self.columns.live_chunks[idx].copy()
+            now.hold_tick_bits(none)
+            chunk = some(Shared(now))
         }
         var rest = self.columns.rests.copied(k)
         var upgrade_left: Upgrade? = none
@@ -30367,7 +30527,8 @@ impl Level {
         }
         let flat = self.columns.flat else return none
         if let idx = self.columns.live_idx.get(k) {
-            let chunk = self.columns.live_chunks[idx].copy()
+            var chunk = self.columns.live_chunks[idx].copy()
+            chunk.hold_tick_bits(none)
             var sources = SkySources.new(self.min_section * 16)
             sources.fill_from(chunk, flat.states)
             return some(LightBody.Changed(chunk, sources))
@@ -34090,9 +34251,9 @@ impl Warding for Level {
     }
 
     // What plugins' `entity_damage` leaves of a hit, as `combat_damage` (CAL-2822).
-    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
-        let calls = self.plugin_combat else return some((amount, push))
-        return calls.hurt(unsafe { u64(addr_of(self).addr()) }, mob, victim, d, amount, push)
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft? {
+        let calls = self.plugin_combat else return some(HitLeft { deals: amount, push: push })
+        return calls.hurt(unsafe { u64(addr_of(self).addr()) }, mob, victim, d, amount, push, guards)
     }
 
     // What plugins' `entity_heal` leaves of a heal, as `ask_hurt` (CAL-2822).
@@ -38756,6 +38917,7 @@ impl Level {
                 self.columns.rtick_kind = RTICK_LIVE
                 self.columns.rtick_live_idx = li
                 self.columns.rtick_saved = none
+                self.columns.rtick_saved_bits = none
                 self.columns.rtick_min_y = min_y
                 self.columns.rtick_sec_count = n
                 self.columns.rtick_mask = mask
