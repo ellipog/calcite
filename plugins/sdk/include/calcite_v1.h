@@ -2579,7 +2579,8 @@ typedef struct CalciteHostV1 {
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
     int32_t (*structure_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_626[14];
+    int32_t (*chunks_load)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+    void* reserved_627[13];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
     int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
@@ -4788,27 +4789,27 @@ CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, ui
  * `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has
  * `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`,
  * `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`,
- * `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made, and
- * `weather`, which is 1 where it can rain. `spawning` has `monsters` and `animals`, 1 where they
- * spawn by themselves, and `limits` and `every`, how many there can be for each player and every
- * how many ticks more come, for `monster`, `creature`, `ambient`, `axolotls`,
- * `underground_water_creature`, `water_creature` and `water_ambient` in turn. `ticks` has the
- * server's tick `rate`, whether it's `frozen` or `sprinting`, how many `steps` and how much of a
- * `sprint` it still has to go, how long the last ticks took, `times`, and their `average`, in
- * nanoseconds. `raids` has `raids`, each with its number `raid`, `started`, its `status`, which is
- * `ongoing`, `victory`, `loss` or `stopped`, `ticks`, `omen`, how many of its `waves` have
- * `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health`
- * together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID
- * of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many
- * `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. Both have a
- * `bar`, the boss bar on players' screens: its `title`, its `color` and `style`, each a number,
- * `flags`, 1 to darken the sky, 2 for music and 4 for fog, added up, `visible`, `progress` and the
- * UUIDs of the `players` who see it. `border` has `damage` for each block past `buffer`,
- * `warning_distance` and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only
- * `height`, the Y its generator would have it at, where the world was given none. `spawn` also
- * says with `first` whether players come to this world first. `chunks` has the chunks that are
- * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
- * `bad_argument` for another part. (ID 585)
+ * `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made,
+ * `weather`, which is 1 where it can rain, and `made` and `without` as `world_open` was given
+ * them, or 0. `spawning` has `monsters` and `animals`, 1 where they spawn by themselves, and
+ * `limits` and `every`, how many there can be for each player and every how many ticks more come,
+ * for `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature`
+ * and `water_ambient` in turn. `ticks` has the server's tick `rate`, whether it's `frozen` or
+ * `sprinting`, how many `steps` and how much of a `sprint` it still has to go, how long the last
+ * ticks took, `times`, and their `average`, in nanoseconds. `raids` has `raids`, each with its
+ * number `raid`, `started`, its `status`, which is `ongoing`, `victory`, `loss` or `stopped`,
+ * `ticks`, `omen`, how many of its `waves` have `spawned`, `pos`, the UUIDs of its `heroes`, the
+ * handles of its `raiders` and their `health` together. `battle` has, in a world with a dragon
+ * fight, `killed`, `previously_killed`, the UUID of the `dragon`, where its exit `portal` is, the
+ * `stage` of its return, 0 to 4, how many `gateways` are still to come, and the UUIDs of the
+ * `crystals` that bring it back. Both have a `bar`, the boss bar on players' screens: its `title`,
+ * its `color` and `style`, each a number, `flags`, 1 to darken the sky, 2 for music and 4 for fog,
+ * added up, `visible`, `progress` and the UUIDs of the `players` who see it. `border` has `damage`
+ * for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`,
+ * `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was
+ * given none. `spawn` also says with `first` whether players come to this world first. `chunks`
+ * has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z <<
+ * 32`. Returns `bad_argument` for another part. (ID 585)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
@@ -4994,6 +4995,10 @@ CALCITE_V1_IMPORT("structure_look") int32_t calcite_v1_structure_look(uint64_t c
  * stack. (ID 625)
  */
 CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+/* Loads several chunks before it returns, as `chunk_load` loads one, and makes those that are new
+ * side by side. Returns `budget_exceeded` for more than 4096. (ID 626)
+ */
+CALCITE_V1_IMPORT("chunks_load") int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
  * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
  * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place

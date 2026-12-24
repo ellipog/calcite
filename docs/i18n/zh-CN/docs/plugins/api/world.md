@@ -685,7 +685,7 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 ## world_look
 
-读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、时钟是否停住 `paused`、运行速度 `rate`、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、`autosave`、`view_distance`、`simulation_distance`、`structures`（会生成结构时为 1）和 `weather`（可以下雨时为 1）。`spawning` 包含 `monsters` 和 `animals`（会自然生成时为 1），以及 `limits` 和 `every`，即每名玩家对应的数量上限和每隔多少刻再生成，依次对应 `monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature` 和 `water_ambient`。`ticks` 包含服务器的刻速率 `rate`、是否冻结 `frozen` 或冲刺 `sprinting`、剩余的 `steps` 和 `sprint`、最近各刻的用时 `times` 及其平均值 `average`（纳秒）。`raids` 包含 `raids`，每项有编号 `raid`、`started`、`status`（`ongoing`、`victory`、`loss` 或 `stopped`）、`ticks`、`omen`、`waves` 中已出现的波数 `spawned`、`pos`、`heroes` 的 UUID、`raiders` 的句柄及其生命值总和 `health`。在有末影龙战斗的世界中，`battle` 包含 `killed`、`previously_killed`、`dragon` 的 UUID、返回传送门的位置 `portal`、复活阶段 `stage`（0 到 4）、尚未出现的 `gateways` 数量，以及用来复活它的 `crystals` 的 UUID。两者都有 `bar`，即玩家屏幕上的 Boss 栏：`title`，数字 `color` 和 `style`，`flags`，为 1 天空变暗、2 音乐、4 迷雾之和，`visible`，`progress`，以及能看到它的 `players` 的 UUID。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`spawn` 还用 `first` 表示玩家是否最先来到该世界。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
+读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、时钟是否停住 `paused`、运行速度 `rate`、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、`autosave`、`view_distance`、`simulation_distance`、`structures`（会生成结构时为 1）、`weather`（可以下雨时为 1），以及传给 `world_open` 的 `made` 和 `without`（没有时为 0）。`spawning` 包含 `monsters` 和 `animals`（会自然生成时为 1），以及 `limits` 和 `every`，即每名玩家对应的数量上限和每隔多少刻再生成，依次对应 `monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature` 和 `water_ambient`。`ticks` 包含服务器的刻速率 `rate`、是否冻结 `frozen` 或冲刺 `sprinting`、剩余的 `steps` 和 `sprint`、最近各刻的用时 `times` 及其平均值 `average`（纳秒）。`raids` 包含 `raids`，每项有编号 `raid`、`started`、`status`（`ongoing`、`victory`、`loss` 或 `stopped`）、`ticks`、`omen`、`waves` 中已出现的波数 `spawned`、`pos`、`heroes` 的 UUID、`raiders` 的句柄及其生命值总和 `health`。在有末影龙战斗的世界中，`battle` 包含 `killed`、`previously_killed`、`dragon` 的 UUID、返回传送门的位置 `portal`、复活阶段 `stage`（0 到 4）、尚未出现的 `gateways` 数量，以及用来复活它的 `crystals` 的 UUID。两者都有 `bar`，即玩家屏幕上的 Boss 栏：`title`，数字 `color` 和 `style`，`flags`，为 1 天空变暗、2 音乐、4 迷雾之和，`visible`，`progress`，以及能看到它的 `players` 的 UUID。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`spawn` 还用 `first` 表示玩家是否最先来到该世界。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -799,7 +799,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 世界的 ID，可以在任何命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID、`minecraft:flat`，或包含所有方块状态的世界 `minecraft:debug`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同）、可选的字符串 `biome`（使用噪声设置的世界中唯一的生物群系），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID、`minecraft:flat`，或包含所有方块状态的世界 `minecraft:debug`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同）、可选的字符串 `biome`（使用噪声设置的世界中唯一的生物群系），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。字节 `temporary` 为 1 时，世界会在关闭时删除，若服务器崩溃则在下次启动时删除；此时若已有保存过的同名世界，则返回 `io_error`，并且 `world_load` 和 `world_unload` 都不会通知这个世界。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
 
 结果： [`handle:world`](README.md#handles). 该世界。
 
@@ -991,3 +991,22 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 | `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
 
 结果： `bytes`. 该部分的数据，为 NBT 复合标签。
+
+## chunks_load
+
+像 `chunk_load` 加载一个区块那样，在返回之前加载多个区块，并同时生成其中的新区块。超过 4096 个时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunks` | `bytes` | 每个区块的 X 和 Z，均为小端 `i32`。 |
+
+结果： `u32`. 其中现在已加载的数量。服务器无法等待，或在本刻中已等满允许的时间时，会少于请求的数量。

@@ -4168,6 +4168,14 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
     return t->data_upgrade(t->host, ctx, kind_ptr, kind_len, data_ptr, data_len, version, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 626u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunks_load) + sizeof(t->chunks_load) || t->chunks_load == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunks_load(t->host, ctx, world, chunks_ptr, chunks_len, out);
+}
+
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 640u || (size_t)t->struct_size < offsetof(CalciteHostV1, argument_look) + sizeof(t->argument_look) || t->argument_look == NULL) {

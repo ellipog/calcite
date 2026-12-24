@@ -1,0 +1,342 @@
+module jrt.minecraft_regen
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit.{get_worlds}
+import jrt.classes.{CHUNK_MAIN_THREAD, CHUNK_RESULT, CHUNK_FUTURE_WAIT, ILLEGAL_STATE_EXCEPTION, LEVEL_STORAGE_ACCESS, LEVEL_STORAGE_SOURCE, LINKED_HASH_MAP, MINECRAFT_LEVELS, PAPER_LEVEL_OVERRIDES, TRACING_EXECUTOR, UNSUPPORTED_OPERATION_EXCEPTION, WORLD_GEN_SETTINGS}
+import jrt.files.{new_path, path_text, resolved}
+import jrt.futures.{complete, new_future}
+import jrt.game.{add_to, listed, log_thrown}
+import jrt.jobs.{see_out}
+import jrt.minecraft_chunk_places.{new_chunk_pos}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_levels.{OF, chunk_if_loaded}
+import jrt.minecraft_registries.{DIMENSION_TYPES, holder_of, thing_in}
+import jrt.minecraft_upgrades.{data_fixer}
+import jrt.object.{new_table, table_put}
+import jrt.pools.{common_pool, execute}
+import jrt.vm.{Vm, absent}
+import jrt.world_making.{path_of}
+import jrt.world_state.{seed as seed_of}
+import jrt.worlds.{CHUNK_X, CHUNK_Z, NAME as WORLD_NAME, id_of, name_world, world_ref}
+import std.nbt.{Tag}
+
+// A world like another one, made beside it for as long as a plugin reads its chunks, as WorldEdit makes one
+// to put an area back as it was. Minecraft has no call for that, so a plugin puts a level together by hand.
+// The server makes one like the other here, and deletes it when its chunks' source is closed. Most of what
+// goes into the hand-made one only says how the first one is, which the server knows by itself.
+
+// A chunk source's places: its level, and a list of the chunks that wait for `managedBlock`.
+const LEVEL: usize = 0
+const WAITING: usize = 1
+// A waiting chunk's: its future, and its X and Z.
+const FUTURE: usize = 0
+// Of the levels there are, those that were made here.
+const MADE: usize = 1
+// How many other names are tried where a world of that name is open.
+const NAMES: i32 = 8
+// What vanilla doesn't make in it: the mobs a chunk comes with. Its chunks are read, not played in.
+const NO_MOBS: i32 = 16
+// How long other threads are waited for at a time, in the plugin's time.
+const WAIT: i64 = 60_000_000_000
+
+fn text_in(vm: Vm, o: Ref, i: usize) -> String ! Thrown {
+    return try vm.text(try vm.get_r(o, i))
+}
+
+// Where it would be saved, which only says what it's called here.
+
+//@ net/minecraft/world/level/storage/LevelStorageSource.createDefault(Ljava/nio/file/Path;)Lnet/minecraft/world/level/storage/LevelStorageSource;
+pub fn storage_source(vm: mut Vm, folder: Ref) -> Ref ! Thrown {
+    try vm.not_null(folder)
+    let made = vm.new_object(LEVEL_STORAGE_SOURCE)
+    vm.put_r(made, 0, folder)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/LevelStorageSource.createAccess(Ljava/lang/String;)Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;
+pub fn storage_access(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let folder = try path_text(vm, try vm.get_r(this, 0))
+    let at = resolved(folder, try vm.text(name))
+    let made = vm.new_object(LEVEL_STORAGE_ACCESS)
+    let path = new_path(mut vm, at)
+    vm.put_r(made, 0, path)
+    return made
+}
+
+/// The folder of one of its dimensions.
+//@ net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess.getDimensionPath(Lnet/minecraft/resources/ResourceKey;)Ljava/nio/file/Path;
+pub fn dimension_path(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let folder = try path_text(vm, try vm.get_r(this, 0))
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    return new_path(mut vm, resolved(folder, "dimensions/{id.replace(":", "/")}"))
+}
+
+//@ net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess.close()V
+pub fn close_access(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// Keeps what it's given in its first places.
+//@ net/minecraft/world/level/dimension/LevelStem.<init>(Lnet/minecraft/core/Holder;Lnet/minecraft/world/level/chunk/ChunkGenerator;)V
+pub fn init_stem(vm: mut Vm, this: Ref, kind: Ref, generator: Ref) {
+    vm.put_r(this, 0, kind)
+    vm.put_r(this, 1, generator)
+}
+
+//@ net/minecraft/world/level/storage/SavedDataStorage.<init>(Ljava/nio/file/Path;Lcom/mojang/datafixers/DataFixer;Lnet/minecraft/core/HolderLookup$Provider;)V
+pub fn init_saved_data(vm: mut Vm, this: Ref, folder: Ref, _fixer: Ref, _registries: Ref) {
+    vm.put_r(this, 0, folder)
+}
+
+//@ io/papermc/paper/world/saveddata/PaperWorldPDC.<init>(Lorg/bukkit/craftbukkit/persistence/CraftPersistentDataContainer;)V
+pub fn init_world_values(vm: mut Vm, this: Ref, values: Ref) {
+    vm.put_r(this, 0, values)
+}
+
+//@ io/papermc/paper/world/PaperWorldLoader$LoadedWorldData.<init>(Ljava/lang/String;Ljava/util/UUID;Lio/papermc/paper/world/saveddata/PaperWorldPDC;Lio/papermc/paper/world/saveddata/PaperLevelOverrides;)V
+pub fn init_world_data(vm: mut Vm, this: Ref, name: Ref, id: Ref, values: Ref, overrides: Ref) {
+    for (i, one) in [name, id, values, overrides].enumerate() { vm.put_r(this, i, one) }
+}
+
+// How a level is.
+
+fn about(vm: mut Vm, class: i32, level: Ref) -> Ref ! Thrown {
+    try vm.not_null(level)
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, level)
+    return made
+}
+
+//@ net/minecraft/server/level/ServerLevel.serverLevelData:Lio/papermc/paper/world/saveddata/PaperLevelOverrides;
+pub fn level_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try about(mut vm, PAPER_LEVEL_OVERRIDES, this)
+}
+
+//@ net/minecraft/server/level/ServerLevel.worldGenSettings:Lnet/minecraft/world/level/levelgen/WorldGenSettings;
+pub fn gen_settings(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try about(mut vm, WORLD_GEN_SETTINGS, this)
+}
+
+//@ net/minecraft/server/level/ServerLevel.isDebug()Z
+pub fn is_debug(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ net/minecraft/server/level/ServerLevel.dimensionTypeRegistration()Lnet/minecraft/core/Holder;
+pub fn dimension_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try id_of(vm, try vm.get_r(this, OF))
+    let kind = vm.host.world_says(id, "settings", String("dimension_type")).as_str() ?? "minecraft:overworld"
+    let entry = thing_in(mut vm, DIMENSION_TYPES, kind)
+    return holder_of(mut vm, entry)
+}
+
+//@ net/minecraft/server/MinecraftServer.getFixerUpper()Lcom/mojang/datafixers/DataFixer;
+pub fn server_fixer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return data_fixer(mut vm)
+}
+
+//@ net/minecraft/util/Util.backgroundExecutor()Lnet/minecraft/TracingExecutor;
+pub fn background(vm: mut Vm) -> Ref {
+    return vm.single(TRACING_EXECUTOR)
+}
+
+//@ net/minecraft/TracingExecutor.execute(Ljava/lang/Runnable;)V
+pub fn run_in_background(vm: mut Vm, this: Ref, work: Ref) ! Thrown {
+    try vm.not_null(this)
+    let pool = common_pool(mut vm)
+    try execute(mut vm, pool, work)
+}
+
+// Making it, and closing it.
+
+/// Makes a level like the one whose dimension it's given, for as long as its chunk source is open.
+//@ net/minecraft/server/level/ServerLevel.<init>(Lnet/minecraft/server/MinecraftServer;Ljava/util/concurrent/Executor;Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/world/level/levelgen/WorldGenSettings;Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/world/level/dimension/LevelStem;ZJLjava/util/List;ZLnet/minecraft/resources/ResourceKey;Lorg/bukkit/World$Environment;Lorg/bukkit/generator/ChunkGenerator;Lorg/bukkit/generator/BiomeProvider;Lnet/minecraft/world/level/storage/SavedDataStorage;Lio/papermc/paper/world/PaperWorldLoader$LoadedWorldData;)V
+pub fn init_level(vm: mut Vm, this: Ref, _server: Ref, _executor: Ref, _access: Ref, _settings: Ref, key: Ref, _stem: Ref, _debug: bool, seed: i64, _spawners: Ref, _ticks: bool, _stem_key: Ref, _kind: Ref, generator: Ref, biomes: Ref, _saved: Ref, data: Ref) ! Thrown {
+    let like = try id_in(vm, try vm.get_r(key, 1))
+    let name = try text_in(vm, data, 0)
+    let first = world_ref(mut vm, like)
+    let made_by_plugin = if let Tag.Int(stages) = vm.host.world_says(like, "settings", String("made")) { stages != 0 } else { false }
+    if made_by_plugin or generator != NULL or biomes != NULL {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't make a world beside {like}, whose terrain a plugin makes")
+    }
+    if seed != (try seed_of(mut vm, first)) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't make a world beside {like} with another seed")
+    }
+    let id = try open_beside(mut vm, like, name)
+    let world = world_ref(mut vm, id)
+    name_world(mut vm, world, name)
+    vm.put_r(this, OF, world)
+    let all = vm.single(MINECRAFT_LEVELS)
+    for i in [0usize, MADE] {
+        if vm.peek_r(all, i) == NULL {
+            let list = vm.new_list([])
+            vm.put_r(all, i, list)
+        }
+        let list = vm.peek_r(all, i)
+        add_to(mut vm, list, this)
+    }
+}
+
+// Has the server make a world like `like`, and returns its ID.
+fn open_beside(vm: mut Vm, like: String, name: String) -> String ! Thrown {
+    let path = try path_of(mut vm, name)
+    let without = NO_MOBS | (if let Tag.Int(parts) = vm.host.world_says(like, "settings", String("without")) { parts } else { 0 })
+    for n in 0..NAMES {
+        let id = if n == 0 { "minecraft:{path}" } else { "minecraft:{path}_{n + 1}" }
+        if vm.host.loaded_worlds().any(|w| w.id == id) { continue }
+        var settings: LinkedMap<String, Tag> = LinkedMap()
+        settings.insert("like", Tag.String(like.copy()))
+        settings.insert("without", Tag.Int(without))
+        settings.insert("temporary", Tag.Byte(1))
+        match vm.host.open_world(id, Tag.Compound(settings)) {
+            Done => {
+                if let there = mut vm.worlds_there { there.push(id.copy()) }
+                return id
+            },
+            NotNow => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot create a world while worlds are being ticked"),
+            Refused => break,
+        }
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The server couldn't make a world like {like}, and its log says why")
+}
+
+/// Closes a level that was made here, and deletes it.
+//@ net/minecraft/server/level/ServerChunkCache.close(Z)V
+pub fn close_source(vm: mut Vm, this: Ref, _save: bool) ! Thrown {
+    let level = try vm.get_r(this, LEVEL)
+    let all = vm.single(MINECRAFT_LEVELS)
+    let made = vm.peek_r(all, MADE)
+    if made == NULL or not listed(vm, made).contains(level) {
+        _ = try absent<i32>(mut vm, "net.minecraft.server.level.ServerChunkCache.close: Calcite keeps its worlds' chunks itself, and Bukkit.unloadWorld closes a world")
+    }
+    let id = try id_of(vm, vm.peek_r(level, OF))
+    for i in [0usize, MADE] {
+        let left = listed(vm, vm.peek_r(all, i)).filter(|one| one != level)
+        let list = vm.new_list(left)
+        vm.put_r(all, i, list)
+    }
+    _ = vm.host.close_world(id, false)
+    if let there = mut vm.worlds_there { there.retain(|one| one != id) }
+}
+
+// Its chunks. A plugin asks for one after the other and then waits for all of them, which is when they're
+// made, side by side. One that comes is done, not at the step that was asked for.
+
+//@ net/minecraft/server/level/ServerChunkCache.getChunkFutureMainThread(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Ljava/util/concurrent/CompletableFuture;
+pub fn chunk_future(vm: mut Vm, this: Ref, x: i32, z: i32, status: Ref, makes: bool) -> Ref ! Thrown {
+    let level = try vm.get_r(this, LEVEL)
+    try vm.not_null(status)
+    let future = new_future(mut vm)
+    let there = try chunk_if_loaded(mut vm, level, x, z)
+    if there != NULL or not makes {
+        give(mut vm, future, there)
+        return future
+    }
+    if vm.peek_r(this, WAITING) == NULL {
+        let list = vm.new_list([])
+        vm.put_r(this, WAITING, list)
+    }
+    let wait = vm.new_object(CHUNK_FUTURE_WAIT)
+    vm.put_r(wait, FUTURE, future)
+    vm.put_i(wait, 0, x)
+    vm.put_i(wait, 1, z)
+    let list = vm.peek_r(this, WAITING)
+    add_to(mut vm, list, wait)
+    return future
+}
+
+//@ net/minecraft/world/level/chunk/ChunkAccess.getPos()Lnet/minecraft/world/level/ChunkPos;
+pub fn place_of_chunk(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    let (x, z) = (vm.peek_i(craft, CHUNK_X), vm.peek_i(craft, CHUNK_Z))
+    return new_chunk_pos(mut vm, x, z)
+}
+
+// Completes a chunk's future with it, or without where it didn't come.
+//~ boundary
+fn give(vm: mut Vm, future: Ref, chunk: Ref) {
+    let result = vm.new_object(CHUNK_RESULT)
+    vm.put_r(result, 0, chunk)
+    let hidden = vm.pin()
+    if let err(e) = complete(mut vm, future, result) {
+        log_thrown(mut vm, "ERROR", "Exception in what waited for a chunk", e)
+    }
+    vm.unpin(hidden)
+}
+
+//@ net/minecraft/server/level/ChunkResult.isSuccess()Z
+pub fn is_there(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_r(this, 0)) != NULL
+}
+
+//@ net/minecraft/server/level/ChunkResult.orElse(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn chunk_or(vm: Vm, this: Ref, other: Ref) -> Ref ! Thrown {
+    let chunk = try vm.get_r(this, 0)
+    return if chunk == NULL { other } else { chunk }
+}
+
+//@ net/minecraft/server/level/ServerChunkCache.mainThreadProcessor:Lnet/minecraft/server/level/ServerChunkCache$MainThreadExecutor;
+pub fn chunk_executor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try about(mut vm, CHUNK_MAIN_THREAD, this)
+}
+
+// Makes the chunks that wait. Whether any did.
+fn bring_waiting(vm: mut Vm, source: Ref) -> bool ! Thrown {
+    let list = vm.peek_r(source, WAITING)
+    if list == NULL { return false }
+    let all = listed(vm, list)
+    vm.put_r(source, WAITING, NULL)
+    let level = vm.peek_r(source, LEVEL)
+    let id = try id_of(vm, vm.peek_r(level, OF))
+    let places: List<(i32, i32)> = all.map(|one| (vm.peek_i(one, 0), vm.peek_i(one, 1)))
+    vm.host.load_chunks(id, places)
+    for one in all {
+        let (x, z) = (vm.peek_i(one, 0), vm.peek_i(one, 1))
+        let chunk = try chunk_if_loaded(mut vm, level, x, z)
+        let future = vm.peek_r(one, FUTURE)
+        give(mut vm, future, chunk)
+    }
+    return true
+}
+
+fn is_awaited(vm: mut Vm) -> bool {
+    vm.waits.hurries = false
+    return true
+}
+
+/// Does what the chunks' own thread has to do till `done` says it's enough.
+//@ net/minecraft/util/thread/BlockableEventLoop.managedBlock(Ljava/util/function/BooleanSupplier;)V
+pub fn managed_block(vm: mut Vm, this: Ref, done: Ref) ! Thrown {
+    let source = try vm.get_r(this, 0)
+    try vm.not_null(done)
+    var has_waited = false
+    loop {
+        if (try (vm.hooks.supply_bool)(mut vm, done)) != 0 { return }
+        if try bring_waiting(mut vm, source) {
+            has_waited = false
+            continue
+        }
+        // What's awaited is another thread's to do.
+        if has_waited {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Nothing is left that could end this wait")
+        }
+        see_out(mut vm, WAIT, is_awaited)
+        has_waited = true
+    }
+}
+
+/// The open worlds by their names in lower case. It's a copy: a world stays open when it's taken out.
+//@ org/bukkit/craftbukkit/CraftServer.worlds:Ljava/util/Map;
+pub fn worlds_by_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = new_table(mut vm, LINKED_HASH_MAP, true)
+    let all = get_worlds(mut vm)
+    for world in listed(vm, all) {
+        let called = (try text_in(vm, world, WORLD_NAME)).to_lower_root()
+        let name = vm.new_text(called)
+        _ = try table_put(mut vm, made, name, world)
+    }
+    return made
+}

@@ -303,7 +303,7 @@ import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, d
 import server.player_save.{DEATH_KEPT, PlayerSaveSnap, PlayerTimes, last_times}
 import server.saving.{Kept, SETTLE_NANOS, Save, Saving, StoreReaders, WRITERS as SAVE_WRITERS, SaverFlush}
 import storage.pin.{pin_read}
-import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template}
+import storage.world_templates.{ROLLBACK as WORLD_ROLLBACK, SNAPSHOT as WORLD_SNAPSHOT, is_managed as managed_anvil, lifecycle as world_folder_lifecycle, mark_managed, publish as publish_template, ready as world_folder_ready, recover_world, stage_template, delete_temporary, is_temporary, mark_temporary}
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
@@ -3995,7 +3995,15 @@ impl LentChunks for ChunkLoads {
     fn load(self, dim: usize, cx: i32, cz: i32, by: String, draws: mut EntityDraws?) -> bool {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, by, mut draws)
+        let there = network.value.plugin_chunks_load(dim, [ChunkPos { x: cx, z: cz }], by, mut draws)
+        unsafe { _ = network.into_ptr() }
+        return there == 1
+    }
+
+    fn load_all(self, dim: usize, chunks: List<(i32, i32)>, by: String, draws: mut EntityDraws?) -> usize {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let there = network.value.plugin_chunks_load(dim, chunks.map(|c| ChunkPos { x: c.0, z: c.1 }), by, mut draws)
         unsafe { _ = network.into_ptr() }
         return there
     }
@@ -12627,6 +12635,11 @@ pub struct Network {
     provider_dimensions: Set<usize> = Set<usize>()
     shared_provider_dimensions: Set<usize> = Set<usize>()
     journaled_dynamic_anvil: Map<usize, bool> = Map<usize, bool>()
+    // The worlds that are deleted when they close (CAL-2839).
+    temporary_worlds: Set<usize> = Set<usize>()
+    // What plugins make of the worlds they opened, and what those go without, where that's anything
+    // (CAL-2839).
+    worlds_made: Map<usize, (u32, u32)> = Map<usize, (u32, u32)>()
     // Which dimensions' kinds' stores a thread has taken, by `store_taken`, so none is taken twice.
     stores_taken: Set<String> = Set<String>()
     saving: Saving? = none
@@ -40237,12 +40250,13 @@ impl Network {
         }
     }
 
-    // Loads the chunk at `pos` of world `dim` for a plugin's call in the server scope, which waits
-    // for it (CAL-2839), as a block a command names is loaded, `read_now`. The plugin host is in the
-    // middle of that call, so nothing here may touch it: what the pass would tell plugins waits in
-    // `late_loads`. Whether the chunk's full.
+    // Loads `chunks` of world `dim` for a plugin's call in the server scope, which waits for them
+    // (CAL-2839), as a block a command names is loaded, `read_now`. They're all asked for before it
+    // waits, so the workers make them side by side. The plugin host is in the middle of that call, so
+    // nothing here may touch it: what the pass would tell plugins waits in `late_loads`. Returns how
+    // many of them are full.
     //
-    // It waits no longer than the tick has left for plugins' files and chunks. Past that the chunk's
+    // It waits no longer than the tick has left for plugins' files and chunks. Past that a chunk's
     // still asked for, and may be there in a later tick. Which it was is in the recording, as for any
     // pass.
     //
@@ -40251,10 +40265,14 @@ impl Network {
     // call and the host, which gives back what it has if the call then faults, are lent them anew.
     //
     // A chunk that waits for the plugin itself doesn't come while this waits, `terrain_stuck`.
-    fn plugin_chunk_load(mut self, dim: usize, pos: ChunkPos, by: String, draws: mut EntityDraws?) -> bool {
-        if dim >= self.levels.len() or self.loading_for_plugin { return false }
-        if self.levels[dim].full(pos) { return true }
-        if not self.pass_allowed() { return false }
+    fn plugin_chunks_load(mut self, dim: usize, chunks: List<ChunkPos>, by: String, draws: mut EntityDraws?) -> usize {
+        if dim >= self.levels.len() or self.loading_for_plugin { return 0 }
+        var wanted = List<ChunkPos>()
+        for pos in chunks {
+            if not self.levels[dim].full(pos) { wanted.push(pos) }
+        }
+        if wanted.is_empty() { return chunks.len() }
+        if not self.pass_allowed() { return chunks.len() - wanted.len() }
         let began = unsafe { Instant.now() }
         self.plugin_waits = some(if let d = self.driver.value { d.host.wait_left_ns() } else { 0 })
         self.waits_by = by.copy()
@@ -40263,7 +40281,11 @@ impl Network {
         // The pass lends the random sequences to the level it reads, and what the call came from may
         // still draw from them, as a broken block's drops do.
         let previous = self.sequences_at
-        let there = self.read_now(dim, pos)
+        self.finish_move_reads(dim, wanted)
+        var there: usize = 0
+        for pos in chunks {
+            if self.levels[dim].full(pos) { there += 1 }
+        }
         self.restore_sequences(previous)
         self.loading_for_plugin = false
         self.plugin_waits = none
@@ -40318,8 +40340,11 @@ impl Network {
         let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
         let plan = plan_of(try generation_nbt(settings), by)
         if plan != none and self.terrain_desk == none { self.terrain_desk = some(TerrainDesk.new()) }
-        // A chunk that waits for the plugin itself can't come while the call waits.
-        let finds_spawn = self.kept_settings(name) == none and if let p = plan { p.made == 0 } else { true }
+        // Nobody comes to a world that's deleted when it closes, and a chunk that waits for the plugin itself
+        // can't come while the call waits.
+        let temporary = Network.asks_temporary(settings)
+        let finds_spawn = not temporary and self.kept_settings(name) == none and if let p = plan { p.made == 0 } else { true }
+        let asked = if let given = plan { some((given.made, given.without)) } else { none }
         let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
             ok(made) => made,
             err(problem) => {
@@ -40331,6 +40356,8 @@ impl Network {
         let rules = self.rule_window
         self.close_rules()
         let d = self.publish_world(sequence, dim, some(stores), true, plan)
+        if temporary { self.temporary_worlds.insert(d) }
+        if let parts = asked { self.worlds_made.insert(d, parts) }
         var state = current.value.copy()
         state.opened(name, d, id)
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
@@ -40338,7 +40365,7 @@ impl Network {
         self.frame_block_rules(false)
         if rules { self.open_rules() }
         let handle = WorldOpens.handle(sequence)
-        self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() })
+        if not temporary { self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() }) }
         self.lend_worlds_again(mut b)
         return handle
     }
@@ -40407,9 +40434,16 @@ impl Network {
         var asked = settings.copy()
         if let kept = self.kept_settings(name) {
             var limit = Accounter.new(65536, 16)
-            let given = try read_compressed(kept, mut limit)
-            asked = List<u8>()
-            Tag.Compound(given).write_any(mut asked)!
+            let given = Tag.Compound(try read_compressed(kept, mut limit))
+            if is_temporary(given) {
+                // One that couldn't be deleted when it closed.
+                try delete_temporary(root.copy(), name.to_string())
+            } else if Network.asks_temporary(settings) {
+                fail String("there's a world of that name that stays")
+            } else {
+                asked = List<u8>()
+                given.write_any(mut asked)!
+            }
         }
         let open = OpenRequest { sequence: sequence, handle: WorldOpens.handle(sequence), name: name.copy(), settings: asked }
         let source = try self.world.dynamic_dimensions()
@@ -40471,7 +40505,7 @@ impl Network {
         if status == STATUS_OK {
             self.levels[d].hold_terrain(true)
             self.wait_for_level(d)
-            if save { status = self.flush_dynamic_world(d) } else { self.leave_unsaved(d) }
+            if save and not self.temporary_worlds.contains(d) { status = self.flush_dynamic_world(d) } else { self.leave_unsaved(d) }
             if status != STATUS_OK { self.levels[d].hold_terrain(false) }
         }
         if status == STATUS_OK {
@@ -40479,7 +40513,9 @@ impl Network {
             var state = current.value.copy()
             assert(state.retire(world))
             if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
-            self.worlds_told.push(WorldTold { opened: false, world: world.raw, name: self.world.dims[d].id.to_string(), by: by.copy() })
+            if not self.temporary_worlds.contains(d) {
+                self.worlds_told.push(WorldTold { opened: false, world: world.raw, name: self.world.dims[d].id.to_string(), by: by.copy() })
+            }
         }
         if previous != some(d) { self.restore_sequences(previous) }
         self.loading_for_plugin = false
@@ -47802,7 +47838,13 @@ impl Network {
             out.insert(String("raids"), Tag.List(all))
             return some(out)
         }
-        return world_part(self.world, self.respawn, d, self.levels[d], part)
+        var found = world_part(self.world, self.respawn, d, self.levels[d], part) else return none
+        if part == "settings" {
+            let (made, without) = self.worlds_made.get(d) ?? (0u32, 0u32)
+            found.insert(String("made"), Tag.Int(i32.wrap(made)))
+            found.insert(String("without"), Tag.Int(i32.wrap(without)))
+        }
+        return some(found)
     }
 
     // The raid at `k` among those of the world `d`, as a plugin reads it (CAL-2839).
@@ -48279,6 +48321,14 @@ impl Network {
         return some(like.copy())
     }
 
+    // Whether `world_open` was asked for a world that's deleted when it closes.
+    fn asks_temporary(settings: List<u8>) -> bool {
+        var at: usize = 0
+        var limit = Accounter.new(2097152, 510)
+        let ok(given) = read_any(settings, mut at, mut limit) else return false
+        return is_temporary(given)
+    }
+
     fn anvil_template(open: OpenRequest, source: DynamicDimensions) -> Dimension ! String {
         var at: usize = 0
         var limit = Accounter.new(2097152, 510)
@@ -48343,6 +48393,8 @@ impl Network {
             }
         }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
+        let temporary = Network.asks_temporary(open.settings)
+        if temporary { settings.insert("temporary", Tag.Byte(1)) }
         let expected = Tag.Compound(settings)
         var template: (String, String)? = none
         if let given = fields.find(String("source")) {
@@ -48357,6 +48409,10 @@ impl Network {
             ok(none) => true,
             ok(some(FsKind.Dir)) => false,
             _ => fail "{folder} is not a directory",
+        }
+        if temporary {
+            if not fresh { fail "{folder} is there already" }
+            try mark_temporary(root.copy(), world.to_string())
         }
         let place = if not fresh {
             folder.copy()
@@ -48499,8 +48555,10 @@ impl Network {
         if rules { self.open_rules() }
     }
 
-    // Notes that the world `d`, whose handle was `raw`, closed as the plugin it's named after asked.
+    // Notes that the world `d`, whose handle was `raw`, closed as the plugin it's named after asked. Of
+    // a temporary one nobody was told.
     fn told_closed(mut self, raw: u64, d: usize) {
+        if self.temporary_worlds.contains(d) { return }
         let id = self.world.dims[d].id.copy()
         self.worlds_told.push(WorldTold { opened: false, world: raw, name: id.to_string(), by: id.namespace.copy() })
     }
@@ -48689,6 +48747,16 @@ impl Network {
         if d < self.spawn_regions.len() { self.spawn_regions[d] = none }
         self.release_spawn_terrain(d)
         self.entities[d] = some(Box(some(LevelEntities())))
+        if self.temporary_worlds.contains(d) {
+            // The saver may still have some of what it was given for the world to write.
+            if self.saving != none { _ = self.saver_durable() }
+            if let root = self.dynamic_root.copy() {
+                let name = self.world.dims[d].id.to_string()
+                if let err(why) = delete_temporary(root, name.copy()) {
+                    self.logs.push(Entry.warn("Could not delete the temporary world {name}, which the next start tries again: {why}"))
+                }
+            }
+        }
     }
 
     fn dynamic_entities_closing(self, d: usize) -> bool {
