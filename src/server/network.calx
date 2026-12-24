@@ -43812,11 +43812,11 @@ impl Network {
             self.link.diverged("unknown dynamic world lifecycle handle {handle.index()}")
             return
         }
-        let live = if self.link.replaying() { STATUS_OK }
+        let live = if self.link.replaying() { self.replay_flush(d) }
         else if self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
         else if self.dynamic_root == none { STATUS_IO_ERROR }
         else if not managed_anvil(join_path(self.dynamic_root.copy()!, self.dim_folder(d))) { STATUS_CONFLICT }
-        // Before the flush, whose work on the world a replay doesn't do where it stays open.
+        // Before the flush, as a replay takes a conflict for one that did nothing, `replay_flush`.
         else if op != WORLD_SNAPSHOT and not self.journal_alone() { STATUS_CONFLICT }
         else { self.flush_dynamic_world(d) }
         let outcome = if live == STATUS_OK { 0u8 }
@@ -43899,7 +43899,18 @@ impl Network {
     // in a replay too, which has no batch but has read the same (CAL-3074).
     fn save_before_unload(mut self, d: usize) -> i32 {
         self.read_before_pause()
-        return if self.link.replaying() { STATUS_OK } else { self.flush_dynamic_world(d) }
+        return if self.link.replaying() { self.replay_flush(d) } else { self.flush_dynamic_world(d) }
+    }
+
+    // What the recording's flush of the world `d` did to it, before what the flush came to is read: it waits for
+    // the entities it has to read, which the log then has before that (CAL-3194). Where it came to a conflict, or
+    // the world can't have what was asked, nothing had been done to the world. What this gives isn't used, as the
+    // log has the status that the plugin got.
+    fn replay_flush(mut self, d: usize) -> i32 {
+        if let outcome = self.link.next_flush_outcome() {
+            if outcome == 0 or outcome == 2 { self.flush_dynamic_level(d) }
+        }
+        return STATUS_OK
     }
 
     /// For a test: what an unload of the world `d` saves, and the status the plugin gets (CAL-3074).
@@ -43914,18 +43925,28 @@ impl Network {
         }
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
-        self.save_dimension(d)
-        self.levels[d].pump()
-        self.entity_drops(d)
-        self.levels[d].save_all_flush()
-        self.save_all_entity_chunks(d)
-        self.save_level()
-        self.journal_now()
+        self.flush_dynamic_level(d)
         let began = self.tick_waits.start()
         let written = self.saver_durable()
         self.tick_waits.end(WAIT_SAVES, began)
         if not written or not self.sync_level(d) { return STATUS_IO_ERROR }
         return STATUS_OK
+    }
+
+    // Hands all of the world `d` over to be saved, as a flush of every level does with each, `save`. A replay does
+    // the same, with nothing to write it.
+    fn flush_dynamic_level(mut self, d: usize) {
+        self.save_dimension(d)
+        self.levels[d].pump()
+        self.entity_drops(d)
+        let who = FLUSH_WAITS - i32.wrap(d)
+        self.light_waits_from_log(d, who)
+        self.levels[d].save_all_flush()
+        self.light_waits_back(d)
+        self.light_waits_taken(d, who, "as a plugin's world was saved")
+        self.save_all_entity_chunks(d)
+        self.save_level()
+        self.journal_now()
     }
 
     fn close_dynamic_world(mut self, d: usize) {
@@ -116394,8 +116415,8 @@ impl Network {
         let who = CLOSING_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
         self.levels[d].close_chunks(drains)
-        // One world unloaded by itself was saved first, which waited for light where a replay, that
-        // saves nothing, doesn't. Nobody sees its light again, so those waits aren't kept.
+        // One world unloaded by itself was saved just before, `flush_dynamic_level`, whose waits for light
+        // are recorded. Nobody sees its light again, so what it waits for here isn't kept.
         if self.unloading_world == some(d) and self.levels[d].light_to_wait.is_empty() and self.levels[d].forget_light_waited() { return }
         self.light_waits_taken(d, who, "as the server stopped")
     }
