@@ -3631,6 +3631,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
 | `state` | `u32` | 是 | 将变成的运行时方块状态 ID。 |
 
+## block_break_block
+
+流入的水或活塞破坏了一个方块，它的掉落物即将出现。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 294 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 被破坏的方块。 |
+| `state` | `u32` | 否 | 它的运行时方块状态 ID。 |
+| `from` | `block_pos` | 否 | 破坏它的水或活塞。 |
+| `items` | `list:item` | 是 | 它的掉落物。 |
+
 ## brew_mix
 
 针对 `brew_mix_add` 以 `calcite:asks` 接收的混合方式，询问酿造台中的一个物品堆叠。对于该酿造台中的同类堆叠，回答在一秒内有效。

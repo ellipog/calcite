@@ -3631,6 +3631,22 @@ The dragon egg is about to appear, as the first dragon dies.
 | `was` | `u32` | no | The runtime block-state ID it has now. |
 | `state` | `u32` | yes | The runtime block-state ID it becomes. |
 
+## block_break_block
+
+Water that flows in or a piston breaks a block, and what it drops is about to come out.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 294 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block that breaks. |
+| `state` | `u32` | no | Its runtime block-state ID. |
+| `from` | `block_pos` | no | The water or the piston that breaks it. |
+| `items` | `list:item` | yes | What it drops. |
+
 ## brew_mix
 
 Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.

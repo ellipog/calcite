@@ -3631,6 +3631,22 @@ Drageegget er i ferd med å dukke opp, idet den første dragen dør.
 | `was` | `u32` | nei | Blokktilstands-ID-en under kjøring den har nå. |
 | `state` | `u32` | ja | Blokktilstands-ID-en under kjøring den får. |
 
+## block_break_block
+
+Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper er i ferd med å komme ut.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 294 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken som ryker. |
+| `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
+| `from` | `block_pos` | nei | Vannet eller stempelet som ødelegger den. |
+| `items` | `list:item` | ja | Det den slipper. |
+
 ## brew_mix
 
 Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.

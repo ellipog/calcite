@@ -3631,6 +3631,22 @@ El huevo de dragón está a punto de aparecer, al morir el primer dragón.
 | `was` | `u32` | no | El ID de estado de bloque en tiempo de ejecución que tiene ahora. |
 | `state` | `u32` | sí | El ID de estado de bloque en tiempo de ejecución que tendrá. |
 
+## block_break_block
+
+El agua que entra o un pistón rompe un bloque, y lo que suelta está a punto de salir.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 294 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque que se rompe. |
+| `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
+| `from` | `block_pos` | no | El agua o el pistón que lo rompe. |
+| `items` | `list:item` | sí | Lo que suelta. |
+
 ## brew_mix
 
 Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix_add` recibió con `calcite:asks`. Una respuesta vale un segundo para ese tipo de pila en ese soporte.
