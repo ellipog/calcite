@@ -1,16 +1,22 @@
 // Minecraft's block states, sections and the packet a chunk comes in, as plugins that hide ores change
 // them, against the stand-in host.
 import code.{start}
-import jrt.base.{Ref, Thrown}
+import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
-import jrt.classes.{BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, LEVEL_CHUNK_SECTION}
+import jrt.classes.{BLOCK_STATE_NUMBERS, BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, LEVEL_CHUNK_SECTION, PALETTED_CONTAINER}
 import jrt.data.{Data}
 import jrt.minecraft_blocks as blocks
 import jrt.minecraft_chunks as chunks
+import jrt.minecraft_containers as containers
+import jrt.minecraft_id_maps as id_maps
 import jrt.minecraft_levels as levels
+import jrt.maps.{size}
 import jrt.minecraft_packets.{Body, bytes_of, packet_from, world_in}
+import jrt.minecraft_places.{new_block_pos}
 import jrt.minecraft_sections as sections
+import jrt.minecraft_upkeep as upkeep
 import jrt.netty.{buffer_with, next_bytes, readable}
+import jrt.optionals.{is_present}
 import jrt.packet_ids as packets
 import jrt.vm.{MESSAGE, Vm}
 import jrt.worlds.{world_ref}
@@ -25,8 +31,10 @@ fn main() {
         ("one_object_for_each_state", one_object_for_each_state),
         ("a_section_and_back", a_section_and_back),
         ("a_section_changed", a_section_changed),
+        ("a_box_of_blocks", a_box_of_blocks),
         ("a_packet_taken_apart", a_packet_taken_apart),
         ("a_chunk_as_it_is_now", a_chunk_as_it_is_now),
+        ("what_a_level_keeps", what_a_level_keeps),
         ("the_world_they_are_in", the_world_they_are_in),
     ]
     for (name, part) in parts {
@@ -174,6 +182,77 @@ fn a_section_changed(faults: mut List<String>) {
     want(mut faults, not sections.has_only_air(vm, section)!, "check 6 of it")
 }
 
+/// A box of blocks that a plugin makes for itself, as Axiom does, with the server's numbers and with its own.
+fn a_box_of_blocks(faults: mut List<String>) {
+    var vm = start()
+    let stone = state(mut vm, "minecraft:stone")
+    let ore = state(mut vm, "minecraft:redstone_ore[lit=false]")
+    let air = state(mut vm, "minecraft:air")
+    let all = id_maps.state_numbers(mut vm)
+    let strategy = containers.for_block_states(mut vm, all)!
+    let box = vm.new_object(PALETTED_CONTAINER)
+    containers.init(mut vm, box, air, strategy)!
+    want(mut faults, bits(mut vm, box) == 0, "one state takes no bits")
+    want(mut faults, containers.get_and_set(mut vm, box, 3, 2, 1, stone)! == air and containers.get(mut vm, box, 3, 2, 1)! == stone and containers.get(mut vm, box, 1, 2, 3)! == air, "it's set where it's said")
+    want(mut faults, bits(mut vm, box) == 4, "two take four bits")
+
+    // More of them than fit in a palette, some in one, and only one.
+    for kinds in [300, 20, 1] {
+        let from = vm.new_object(PALETTED_CONTAINER)
+        containers.init(mut vm, from, stone, strategy)!
+        for n in 0..4096 {
+            let one = blocks.state_ref(mut vm, n % kinds)
+            containers.set(mut vm, from, n & 15, n >> 8, n >> 4 & 15, one)!
+        }
+        let buffer = buffer_with(mut vm, [])!
+        containers.write(mut vm, from, buffer)!
+        let to = vm.new_object(PALETTED_CONTAINER)
+        containers.init(mut vm, to, ore, strategy)!
+        containers.read(mut vm, to, buffer)!
+        want(mut faults, readable(vm, buffer)! == 0, "{kinds} states are read to the end")
+        var wrong = 0
+        for n in 0..4096 {
+            if containers.get(mut vm, to, n & 15, n >> 8, n >> 4 & 15)! != blocks.state_ref(mut vm, n % kinds) { wrong += 1 }
+        }
+        want(mut faults, wrong == 0, "{wrong} of {kinds} states come out otherwise")
+    }
+
+    // With numbers of its own, the first of which is what's written for a state that has none.
+    let few = vm.new_object(BLOCK_STATE_NUMBERS)
+    id_maps.init(mut vm, few)!
+    id_maps.add(mut vm, few, air)!
+    id_maps.add_with(mut vm, few, stone, 5)!
+    id_maps.add(mut vm, few, ore)!
+    want(mut faults, id_maps.number_of(mut vm, few, ore)! == 6 and id_maps.by_number(mut vm, few, 5)! == stone and id_maps.by_number(mut vm, few, 3)! == NULL, "its own numbers")
+    want(mut faults, id_maps.size(mut vm, few)! == 3 and id_maps.size(mut vm, all)! == block_table(mut vm).value.total, "how many there are")
+    let buffer = buffer_with(mut vm, [])!
+    let own_strategy = containers.for_block_states(mut vm, few)!
+    let full = vm.new_object(PALETTED_CONTAINER)
+    containers.init(mut vm, full, ore, own_strategy)!
+    containers.write(mut vm, full, buffer)!
+    want(mut faults, next_bytes(mut vm, buffer, 2)! == [0, 6], "one of the plugin's own numbers")
+    let dirt = state(mut vm, "minecraft:dirt")
+    if let err(e) = id_maps.number_or_throw(mut vm, few, dirt) { want(mut faults, why(mut vm, e).contains("Can't find id for"), "a state without a number") } else { faults.push("a number for dirt") }
+    if let err(e) = id_maps.by_number_or_throw(mut vm, few, 3) { want(mut faults, why(mut vm, e).ends_with("No value with id 3"), "a number without a state") } else { faults.push("a state for 3") }
+
+    // A section's own states are the section's.
+    let only = vm.peek_i(stone, blocks.NUMBER)
+    let bytes = section_bytes(mut vm, 4096, 0, [only])
+    let section = read_section(mut vm, bytes)
+    let its = containers.section_states(mut vm, section)!
+    containers.put_in_section(mut vm, its, 1, 2, 3, ore)!
+    want(mut faults, sections.get_state(mut vm, section, 1, 2, 3)! == ore and containers.get_in_section(mut vm, its, 1, 2, 3)! == ore, "what's set there is in the section")
+    containers.write_section(mut vm, its, buffer)!
+    containers.read(mut vm, box, buffer)!
+    want(mut faults, containers.get(mut vm, box, 1, 2, 3)! == ore and containers.get(mut vm, box, 3, 2, 1)! == stone, "and in what's written of it")
+}
+
+fn bits(vm: mut Vm, box: Ref) -> i32 {
+    let data = containers.data(mut vm, box)!
+    let how = containers.configuration(mut vm, data)!
+    return containers.bits_in_memory(vm, how)!
+}
+
 // A chunk's packet with two sections, a height map, a block entity and something for its light.
 fn whole_chunk(vm: mut Vm) -> (List<u8>, List<u8>) {
     let stone = block_table(mut vm).value.parse("minecraft:stone")!
@@ -250,6 +329,49 @@ fn a_chunk_as_it_is_now(faults: mut List<String>) {
     want(mut faults, sections.has_only_air(vm, lower)! and not sections.has_only_air(vm, upper)!, "check 3 of it")
     let ore = state(mut vm, "minecraft:redstone_ore[lit=false]")
     want(mut faults, sections.get_state(mut vm, upper, 1, 1, 2)! == ore, "check 4 of it")
+}
+
+fn what_a_level_keeps(faults: mut List<String>) {
+    var vm = start()
+    vm.host.add_world(WORLD, 0, 32)
+    _ = vm.host.set_block(WORLD, 1, 17, 2, "minecraft:chest[facing=north,type=single,waterlogged=false]", false)
+    let world = world_ref(mut vm, String(WORLD))
+    let level = levels.level_of(mut vm, world)!
+    let chunk = levels.chunk_at(mut vm, level, 0, 0)!
+    want(mut faults, upkeep.chunk_x(vm, chunk)! == 0 and upkeep.chunk_z(vm, chunk)! == 0, "a chunk's place")
+    let at = new_block_pos(mut vm, 1, 17, 2)
+    let above = new_block_pos(mut vm, 1, 32, 2)
+    want(mut faults, upkeep.is_loaded(vm, level, at)!, "a loaded place")
+    want(mut faults, not upkeep.is_outside_height(mut vm, level, at)! and upkeep.is_outside_height(mut vm, level, above)!, "a place above the world")
+    let far = new_block_pos(mut vm, 30000000, 0, 0)
+    let near = new_block_pos(mut vm, -30000000, 500, 0)
+    want(mut faults, not upkeep.is_spawnable(vm, far)! and upkeep.is_spawnable(vm, near)!, "where something can be spawned")
+
+    upkeep.remove_from_chunk(mut vm, chunk, at)!
+    let all = upkeep.all_in_chunk(mut vm, chunk)!
+    want(mut faults, size(mut vm, all)! == 1, "a chest among the block entities")
+    let tile = upkeep.in_chunk_if(mut vm, chunk, at, NULL)!
+    let chest = state(mut vm, "minecraft:chest[facing=east,type=left,waterlogged=true]")
+    let barrel = state(mut vm, "minecraft:barrel[facing=north,open=false]")
+    want(mut faults, upkeep.is_valid_for(mut vm, tile, chest)! and not upkeep.is_valid_for(mut vm, tile, barrel)!, "what a chest's fits")
+
+    let copper = state(mut vm, "minecraft:copper_chest[facing=north,type=single,waterlogged=false]")
+    let waxed = state(mut vm, "minecraft:waxed_oxidized_copper_chest[facing=north,type=single,waterlogged=false]")
+    want(mut faults, upkeep.keeps_block_entity(mut vm, waxed, copper)! and not upkeep.keeps_block_entity(mut vm, chest, copper)!, "what copper keeps")
+
+    want(mut faults, upkeep.has_poi(mut vm, barrel)! and not upkeep.has_poi(mut vm, chest)!, "a fisherman's block")
+    let kind = upkeep.poi_for_state(mut vm, barrel)!
+    let without = upkeep.poi_for_state(mut vm, chest)!
+    want(mut faults, is_present(vm, kind)! and not is_present(vm, without)!, "its kind")
+
+    let stone = state(mut vm, "minecraft:stone")
+    let granite = state(mut vm, "minecraft:granite")
+    let glowstone = state(mut vm, "minecraft:glowstone")
+    want(mut faults, not upkeep.lights_otherwise(mut vm, stone, granite)! and upkeep.lights_otherwise(mut vm, stone, glowstone)!, "what changes light")
+    let water = state(mut vm, "minecraft:water[level=0]")
+    let wet = upkeep.fluid_state(mut vm, water)!
+    let dry = upkeep.fluid_state(mut vm, stone)!
+    want(mut faults, not upkeep.has_no_fluid(mut vm, wet)! and upkeep.has_no_fluid(mut vm, dry)!, "the water in a block")
 }
 
 // The packets that bring a client into a world say which it is.

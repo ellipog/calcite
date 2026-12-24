@@ -1,0 +1,236 @@
+module jrt.minecraft_upkeep
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_table.{HAS_BLOCK_ENTITY, HAS_FLUID, OCCLUDES}
+import jrt.chunk_host.{chunk_field}
+import jrt.classes.{MINECRAFT_FLUID_STATE, MINECRAFT_POI_TYPE, PAPER_POI_TYPE, POI_MANAGER}
+import jrt.entries.{entry_constant}
+import jrt.maps.{new_hash_map, put}
+import jrt.minecraft_blocks.{NUMBER}
+import jrt.minecraft_levels.{OF, chunk_of, level_of}
+import jrt.minecraft_places.{new_block_pos, pos_of}
+import jrt.minecraft_registries.{holder_of}
+import jrt.minecraft_resends.{height_maps}
+import jrt.minecraft_tiles.{in_chunk, place_new, put_fields}
+import jrt.optionals
+import jrt.poi_types.{POI_TYPES, is_state_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, get_max_height, get_min_height, id_of, is_chunk_loaded, loaded}
+
+// What Minecraft's level and chunks keep beside their blocks, and plugins that change blocks by hand see to: block
+// entities, points of interest and light. The server sees to the last two itself with each block.
+
+//@ net/minecraft/world/level/chunk/LevelChunk.locX:I
+pub fn chunk_x(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.peek_i(try vm.get_r(this, OF), CHUNK_X)
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.locZ:I
+pub fn chunk_z(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return vm.peek_i(try vm.get_r(this, OF), CHUNK_Z)
+}
+
+/// A loaded chunk is at the last of its steps, so it's the same for each.
+//@ org/bukkit/craftbukkit/CraftChunk.getHandle(Lnet/minecraft/world/level/chunk/status/ChunkStatus;)Lnet/minecraft/world/level/chunk/ChunkAccess;
+pub fn chunk_of_bukkit(vm: mut Vm, this: Ref, status: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(status)
+    let world = vm.peek_r(this, AT)
+    let (x, z) = (vm.peek_i(this, CHUNK_X), vm.peek_i(this, CHUNK_Z))
+    let id = try id_of(vm, world)
+    try loaded(mut vm, id, x, z)
+    return chunk_of(mut vm, world, x, z)
+}
+
+//@ net/minecraft/server/level/ServerLevel.isLoaded(Lnet/minecraft/core/BlockPos;)Z
+pub fn is_loaded(vm: Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    let world = try vm.get_r(this, OF)
+    try vm.not_null(at)
+    let (x, _, z) = pos_of(vm, at)
+    return try is_chunk_loaded(vm, world, x >> 4, z >> 4)
+}
+
+//@ net/minecraft/server/level/ServerLevel.isOutsideBuildHeight(Lnet/minecraft/core/BlockPos;)Z
+pub fn is_outside_height(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    let world = try vm.get_r(this, OF)
+    try vm.not_null(at)
+    let (_, y, _) = pos_of(vm, at)
+    return y < try get_min_height(mut vm, world) or y >= try get_max_height(mut vm, world)
+}
+
+const FARTHEST: i32 = 30000000
+const HIGHEST: i32 = 20000000
+
+/// Whether something can be spawned there, whatever the world's height is.
+//@ net/minecraft/world/level/Level.isInSpawnableBounds(Lnet/minecraft/core/BlockPos;)Z
+pub fn is_spawnable(vm: Vm, at: Ref) -> bool ! Thrown {
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    return x >= -FARTHEST and x < FARTHEST and z >= -FARTHEST and z < FARTHEST and y >= -HIGHEST and y < HIGHEST
+}
+
+/// The height maps with what each is of.
+//@ net/minecraft/world/level/chunk/LevelChunk.getHeightmaps()Ljava/util/Collection;
+pub fn height_map_entries(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try height_maps(mut vm, this)
+    return try (vm.hooks.entry_set)(mut vm, all)
+}
+
+// Block entities.
+
+/// All of a chunk's by their places, as they are now.
+//@ net/minecraft/world/level/chunk/LevelChunk.blockEntities:Ljava/util/Map;
+pub fn all_in_chunk(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    let id = try id_of(vm, vm.peek_r(craft, AT))
+    let (x, z) = (vm.peek_i(craft, CHUNK_X), vm.peek_i(craft, CHUNK_Z))
+    try loaded(mut vm, id, x, z)
+    let made = try new_hash_map(mut vm, 16)
+    let IntArray(places) = chunk_field(vm.host, id, x, z, "contents", "block_entities") else return made
+    for i in 0..places.len() / 3 {
+        let at = new_block_pos(mut vm, places[i * 3], places[i * 3 + 1], places[i * 3 + 2])
+        let tile = try in_chunk(mut vm, this, at)
+        if tile != NULL {
+            _ = try put(mut vm, made, at, tile)
+        }
+    }
+    return made
+}
+
+/// The server makes one as soon as a block needs it, so there's nothing for `how` to say.
+//@ net/minecraft/world/level/chunk/LevelChunk.getBlockEntity(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/chunk/LevelChunk$EntityCreationType;)Lnet/minecraft/world/level/block/entity/BlockEntity;
+pub fn in_chunk_if(vm: mut Vm, this: Ref, at: Ref, _how: Ref) -> Ref ! Thrown {
+    return try in_chunk(mut vm, this, at)
+}
+
+/// One whose block still needs it is new from then on, with nothing in it.
+//@ net/minecraft/world/level/chunk/LevelChunk.removeBlockEntity(Lnet/minecraft/core/BlockPos;)V
+pub fn remove_from_chunk(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    let tile = try in_chunk(mut vm, this, at)
+    if tile != NULL {
+        try put_fields(mut vm, tile, LinkedMap())
+    }
+}
+
+/// Gives the block at its place all that a new one has.
+//@ net/minecraft/world/level/chunk/LevelChunk.addAndRegisterBlockEntity(Lnet/minecraft/world/level/block/entity/BlockEntity;)V
+pub fn add_to_chunk(vm: mut Vm, this: Ref, tile: Ref) ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    try vm.not_null(tile)
+    let world = vm.peek_r(craft, AT)
+    let level = try level_of(mut vm, world)
+    try place_new(mut vm, level, tile)
+}
+
+/// Whether a state's block has the block entity that this one is.
+//@ net/minecraft/world/level/block/entity/BlockEntity.isValidBlockState(Lnet/minecraft/world/level/block/state/BlockState;)Z
+pub fn is_valid_for(vm: mut Vm, this: Ref, state: Ref) -> bool ! Thrown {
+    let had = try vm.get_r(this, 2)
+    let (one, other) = (try vm.get_i(had, NUMBER), try vm.get_i(state, NUMBER))
+    let facts = state_facts(mut vm)
+    if not facts.value.is(other, HAS_BLOCK_ENTITY) {
+        return false
+    }
+    let blocks = block_table(mut vm)
+    return blocks.value.class_of(blocks.value.block_of(one)) == blocks.value.class_of(blocks.value.block_of(other))
+}
+
+/// Whether another block takes over the block entity of the one before it, as copper does when it weathers or is waxed.
+//@ net/minecraft/world/level/block/state/BlockState.shouldChangedStateKeepBlockEntity(Lnet/minecraft/world/level/block/state/BlockState;)Z
+pub fn keeps_block_entity(vm: mut Vm, this: Ref, before: Ref) -> bool ! Thrown {
+    let (now, was) = (try vm.get_i(this, NUMBER), try vm.get_i(before, NUMBER))
+    let blocks = block_table(mut vm)
+    let (one, other) = (blocks.value.name_of(now), blocks.value.name_of(was))
+    return ["copper_chest", "copper_golem_statue"].any(|end| one.ends_with(end) and other.ends_with(end))
+}
+
+// Points of interest: beds, work stations, portals.
+
+//@ net/minecraft/server/level/ServerLevel.getPoiManager()Lnet/minecraft/world/entity/ai/village/poi/PoiManager;
+pub fn poi_manager(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(POI_MANAGER)
+}
+
+/// The server had it there with its block. Null, as for one that was known before.
+//@ net/minecraft/world/entity/ai/village/poi/PoiManager.add(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Holder;)Lnet/minecraft/world/entity/ai/village/poi/PoiRecord;
+pub fn add_poi(vm: Vm, _this: Ref, at: Ref, _kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(at)
+    return NULL
+}
+
+/// The server took it away with its block.
+//@ net/minecraft/world/entity/ai/village/poi/PoiManager.remove(Lnet/minecraft/core/BlockPos;)V
+pub fn remove_poi(vm: Vm, _this: Ref, at: Ref) ! Thrown {
+    try vm.not_null(at)
+}
+
+// The kind a state's block is, or null. refs of Minecraft's: Paper's.
+fn poi_of_state(vm: mut Vm, state: i32) -> Ref ! Thrown {
+    for word in POI_TYPES.split_whitespace() {
+        let (name, _) = word.split_once(":") ?? (word.copy(), String())
+        let kind = try entry_constant(mut vm, PAPER_POI_TYPE, POI_TYPES, name.to_upper_root())
+        if try is_state_of(mut vm, kind, state) {
+            return kind
+        }
+    }
+    return NULL
+}
+
+//@ net/minecraft/world/entity/ai/village/poi/PoiTypes.hasPoi(Lnet/minecraft/world/level/block/state/BlockState;)Z
+pub fn has_poi(vm: mut Vm, state: Ref) -> bool ! Thrown {
+    let number = try vm.get_i(state, NUMBER)
+    return (try poi_of_state(mut vm, number)) != NULL
+}
+
+//@ net/minecraft/world/entity/ai/village/poi/PoiTypes.forState(Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/Optional;
+pub fn poi_for_state(vm: mut Vm, state: Ref) -> Ref ! Thrown {
+    let number = try vm.get_i(state, NUMBER)
+    let kind = try poi_of_state(mut vm, number)
+    if kind == NULL {
+        return optionals.empty(mut vm)
+    }
+    let made = vm.new_object(MINECRAFT_POI_TYPE)
+    vm.put_r(made, 0, kind)
+    let holder = holder_of(mut vm, made)
+    return try optionals.of(mut vm, holder)
+}
+
+// Light.
+
+//@ net/minecraft/server/level/ServerChunkCache.onSectionEmptinessChanged(IIIZ)V
+pub fn emptiness_changed(vm: Vm, this: Ref, _x: i32, _y: i32, _z: i32, _is_empty: bool) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ net/minecraft/server/level/ThreadedLevelLightEngine.updateSectionStatus(Lnet/minecraft/core/SectionPos;Z)V
+pub fn section_status(vm: Vm, this: Ref, at: Ref, _is_empty: bool) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(at)
+}
+
+/// Whether the light around has to be looked at again when one state takes the other's place.
+//@ net/minecraft/world/level/lighting/LightEngine.hasDifferentLightProperties(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)Z
+pub fn lights_otherwise(vm: mut Vm, before: Ref, after: Ref) -> bool ! Thrown {
+    let (one, other) = (try vm.get_i(before, NUMBER), try vm.get_i(after, NUMBER))
+    let facts = state_facts(mut vm)
+    let (a, b) = (usize.wrap(one), usize.wrap(other))
+    return one != other and (facts.value.light[a] != facts.value.light[b] or facts.value.shape[a] != facts.value.shape[b] or facts.value.is(one, OCCLUDES) != facts.value.is(other, OCCLUDES) or facts.value.is(one, HAS_FLUID) != facts.value.is(other, HAS_FLUID))
+}
+
+// The fluid in a block. prims: the block's state.
+
+//@ net/minecraft/world/level/block/state/BlockState.getFluidState()Lnet/minecraft/world/level/material/FluidState;
+pub fn fluid_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, NUMBER)
+    let made = vm.new_object(MINECRAFT_FLUID_STATE)
+    vm.put_i(made, 0, state)
+    return made
+}
+
+//@ net/minecraft/world/level/material/FluidState.isEmpty()Z
+pub fn has_no_fluid(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, 0)
+    return not state_facts(mut vm).value.is(state, HAS_FLUID)
+}
