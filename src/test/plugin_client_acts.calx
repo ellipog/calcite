@@ -1,14 +1,19 @@
 /// Checks the acts of `entity_act` that only show in the player's client (CAL-2839), on a live server,
 /// natively and on Wasmtime: a message said as somebody's own, a message taken away again, a dialog
 /// opened and closed, and the links of the pause menu. It reads what the client got, and what's refused.
+/// And that a plugin hears `custom_click` with what the client sent, whatever that is.
 module test.plugin_client_acts
 
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Tag}
+import plugin.loader.{Notice}
 import protocol.chat.{ClientboundDeleteChat, ClientboundDisguisedChat, ServerboundChatCommand}
-import protocol.common.{ClientboundServerLinks, ClientboundShowDialog, LinkKind}
+import protocol.common.{ClickPayload, ClientboundServerLinks, ClientboundShowDialog, LinkKind, ServerboundCustomClickAction}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
 import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
 import std.path.{join}
@@ -17,14 +22,23 @@ import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
 
 const ACTS: str = #"
-import calcite.{ServerCtx}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Greedy, Source, Text, to_bytes}
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Source, Text, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "acts", api: "1.21")
 pub struct Acts {
     act: Act
+    clicked: Clicked
+}
+
+@on("custom_click")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    let Tag.String(id) = e.fields["id"] else fail AbiError { code: -1 }
+    let payload = if let p = e.fields.find(String("payload")) { p.to_snbt() } else { String("nothing") }
+    try ctx.log(LOG_LEVEL_INFO, "click of {try ctx.player_name(player)}: {id} {payload}")
 }
 
 // `given`, with `signature:N` as the bytes 0, 1, 2 and so on, N of them.
@@ -108,6 +122,22 @@ fn refused(rig: mut Rig, at: usize, what: str, runtime: String) {
     assert(got.len() == 1 and answer(got).contains(told), "{what}: {got.map(|p| p.0.copy())} {answer(got)}")
 }
 
+/// What the plugin logs of a click the client sends.
+fn clicked(rig: mut Rig, at: usize, id: str, payload: Tag?) -> List<String> {
+    rig.send(at, packet(ServerboundCustomClickAction { action: Identifier.parse(id)!, payload: ClickPayload { tag: payload.copy() } }, State.Play))
+    rig.tick_n(3)
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => if text.starts_with("click of") { out.push(text.copy()) },
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
 fn exercise(dir: String, runtime: String) {
     var rig = recorded_server(dir.copy(), [String("acts")], load_vanilla_data(), join(dir, "world"), runtime == "wasm")
     let steve = rig.join(String("Steve"))
@@ -157,6 +187,20 @@ fn exercise(dir: String, runtime: String) {
     refused(mut rig, steve, "show_links \{links:[\{type:10,url:'https://example.com'\}]\}", runtime)
     refused(mut rig, steve, "show_links \{links:[\{name:'Wiki'\}]\}", runtime)
     refused(mut rig, steve, "show_links \{\}", runtime)
+
+    // A click with an ID of a plugin's, with whatever the client says it carries.
+    for (id, payload, heard) in [
+        ("acts:buy", "\{item:\"axe\",count:3\}", "acts:buy \{item:\"axe\",count:3\}"),
+        ("made:up", "\"only words\"", "made:up \"only words\""),
+        ("acts:list", "[1,2,3]", "acts:list [1,2,3]"),
+    ] {
+        let told_of = clicked(mut rig, steve, id, some(parse_snbt(payload)!))
+        assert(told_of.len() == 1 and told_of[0] == "click of Steve: {heard}", "{id}: {told_of}")
+    }
+    let bare = clicked(mut rig, steve, "acts:bare", none)
+    assert(bare.len() == 1 and bare[0] == "click of Steve: acts:bare nothing", "without anything: {bare}")
+    // Those of virtual dialogs are the server's.
+    assert(clicked(mut rig, steve, "calcite:dialog/1/2/3", some(parse_snbt("\{\}")!)).is_empty(), "the server's own")
     stopped(mut rig)
     println(runtime)
 }

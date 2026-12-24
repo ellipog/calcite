@@ -1,7 +1,7 @@
 module jrt.borders
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CRAFT_WORLD_BORDER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{ARITHMETIC_EXCEPTION, CRAFT_WORLD_BORDER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.game.{listed, need, set_listed}
 import jrt.locations.{WORLD, block_spot, new_location, spot}
 import jrt.outside.{Border}
@@ -87,8 +87,12 @@ fn border_of(vm: mut Vm, this: Ref) -> Border ! Thrown {
     fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The world {id} isn't loaded")
 }
 
+/// One that a plugin made says the size it goes from until it's set again, since only the clients move it.
 //@ org/bukkit/WorldBorder.getSize()D
 pub fn border_size(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    if try is_made(vm, this) {
+        return vm.peek_d(this, if vm.peek_l(this, TAKES) > 0 { FROM } else { TO })
+    }
     return (try border_of(mut vm, this)).size
 }
 
@@ -110,7 +114,7 @@ pub fn is_inside(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
     }
     // The corner of the block it's in, as vanilla looks at a block's position.
     let (x, _, z) = try block_spot(vm, at)
-    let half = b.size / 2.0
+    let half = (try border_size(mut vm, this)) / 2.0
     return is_between(f64(x), b.x - half, b.x + half) and is_between(f64(z), b.z - half, b.z + half)
 }
 
@@ -120,37 +124,40 @@ fn is_between(at: f64, low: f64, high: f64) -> bool {
 
 //@ org/bukkit/WorldBorder.setSize(D)V
 pub fn set_border_size(vm: mut Vm, this: Ref, size: f64) ! Thrown {
-    try resize(mut vm, this, size, 0)
+    try change_border_size(mut vm, this, size, 0)
 }
 
 //@ org/bukkit/WorldBorder.setSize(DJ)V
 pub fn set_border_size_over(vm: mut Vm, this: Ref, size: f64, seconds: i64) ! Thrown {
-    try change_border_size(mut vm, this, size, seconds.max(-1).min(i64.MAX / 20) * 20)
+    if seconds > i64(i32.MAX) / 20 {
+        fail vm.raise(ARITHMETIC_EXCEPTION, "integer overflow")
+    }
+    try change_border_size(mut vm, this, size, seconds.max(-1) * 20)
 }
 
 //@ org/bukkit/WorldBorder.setSize(DLjava/util/concurrent/TimeUnit;J)V
 pub fn set_border_size_in(vm: mut Vm, this: Ref, size: f64, unit: Ref, time: i64) ! Thrown {
-    let ticks = (try unit_nanos(vm, unit, time)) / 50000000
+    try need(mut vm, unit, "TimeUnit cannot be null.")
+    let ticks = if time < 0 { -1i64 } else { (try unit_nanos(vm, unit, time)) / 50000000 }
     try change_border_size(mut vm, this, size, ticks)
 }
 
 //@ org/bukkit/WorldBorder.changeSize(DJ)V
 pub fn change_border_size(vm: mut Vm, this: Ref, size: f64, ticks: i64) ! Thrown {
+    if not (size >= 1.0 and size <= LARGEST) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "newSize must be between 1.0 and 5.9999968E7")
+    }
     if ticks < 0 or ticks > i64(i32.MAX) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ticks must be between 0-{i32.MAX}")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ticks must be between 0-2147483647")
     }
     try resize(mut vm, this, size, ticks)
 }
 
-fn resize(vm: mut Vm, this: Ref, size: f64, ticks: i64) ! Thrown {
-    let is_made_one = try is_made(vm, this)
-    if not (size >= 1.0 and size <= LARGEST) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "newSize must be between 1.0 and {LARGEST}")
-    }
-    if is_made_one {
-        let now = try border_size(mut vm, this)
+fn resize(vm: mut Vm, this: Ref, to: f64, ticks: i64) ! Thrown {
+    if try is_made(vm, this) {
+        let now = (try border_of(mut vm, this)).size
         vm.put_d(this, FROM, now)
-        vm.put_d(this, TO, size)
+        vm.put_d(this, TO, to)
         let began = vm.host.current_tick()
         vm.put_l(this, SINCE, began)
         vm.put_l(this, TAKES, ticks)
@@ -158,15 +165,15 @@ fn resize(vm: mut Vm, this: Ref, size: f64, ticks: i64) ! Thrown {
         return
     }
     let id = try id_of(vm, vm.peek_r(this, AT))
-    vm.host.set_border_size(id, size, ticks)
+    vm.host.set_border_size(id, to, ticks)
 }
 
 //@ org/bukkit/WorldBorder.setCenter(DD)V
 pub fn set_border_center(vm: mut Vm, this: Ref, x: f64, z: f64) ! Thrown {
     let is_made_one = try is_made(vm, this)
-    for (name, at) in [("x", x), ("z", z)] {
-        if not (at.abs() <= FARTHEST) {
-            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} coordinate cannot be outside +- {FARTHEST}")
+    for (name, one) in [("x", x), ("z", z)] {
+        if one.abs() > FARTHEST {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} coordinate cannot be outside +- 2.9999984E7")
         }
     }
     if is_made_one {
@@ -181,7 +188,9 @@ pub fn set_border_center(vm: mut Vm, this: Ref, x: f64, z: f64) ! Thrown {
 
 //@ org/bukkit/WorldBorder.setCenter(Lorg/bukkit/Location;)V
 pub fn set_border_center_at(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
-    try need(mut vm, at, "location cannot be null")
+    if at == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Location.getX()\" because \"location\" is null")
+    }
     let (x, _, z) = try spot(vm, at)
     try set_border_center(mut vm, this, x, z)
 }
@@ -250,6 +259,9 @@ pub fn border_warning(vm: mut Vm, what: str, this: Ref) -> i32 ! Thrown {
 //@ org/bukkit/WorldBorder.setWarningDistance(I)V = warning_distance
 //@ org/bukkit/WorldBorder.setWarningTimeTicks(I)V = warning_time
 pub fn set_border_warning(vm: mut Vm, what: str, this: Ref, to: i32) ! Thrown {
+    if to < 0 and what == "warning_time" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ticks cannot be lower than 0")
+    }
     if try is_made(vm, this) {
         vm.put_i(this, place_of(what), to)
         try draw(mut vm, this)
@@ -269,7 +281,7 @@ pub fn set_border_warning_seconds(vm: mut Vm, this: Ref, seconds: i32) ! Thrown 
     if seconds < 0 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "seconds cannot be lower than 0")
     }
-    try set_border_warning(mut vm, "warning_time", this, seconds.wrapping_mul(20))
+    try set_border_warning(mut vm, "warning_time", this, seconds * 20)
 }
 
 // What players see of one that a plugin made.

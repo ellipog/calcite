@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 アクションは、1 つの語と、必要なものを入れた NBT のコンパウンドです。とくに断りがなければ、キーは省略できます。コンパウンドの中では、エンティティはハンドルを long で、`at` と `to` は 3 つの double のリストで、`pos` は 3 つの int の配列で、テキストはコンポーネントの NBT で表します。
 
-アクションは、その呼び出しが先にエンティティについてキューに入れたものの後、すぐに行われます。そのため、呼び出しが次に読む内容には結果が含まれます。あとで呼び出しが失敗しても取り消されず、プラグインにイベントは届きません。コンパウンドに `after` を入れると、呼び出しが終わってから行われ、プラグインにイベントが届きます。
+アクションは、その呼び出しが先にエンティティについてキューに入れたものの後、すぐに行われます。そのため、呼び出しが次に読む内容には結果が含まれます。あとで呼び出しが失敗しても取り消されず、プラグインにイベントは届きません。ただし、スポーンさせたものについては、呼び出しが終わったあとに `"entity_spawn"` が発火します。別のプラグインが `"entity_damage"` を扱っている場合は、それを止められるように、`hurt` も呼び出しが終わるまで待ちます。コンパウンドに `after` を入れると、呼び出しが終わってから行われ、プラグインにイベントが届きます。
 
 イベントのハンドラーの中では、サーバーはステップの途中です。そこではアクションはステップの終わりに行われ、答えは `{later:1b}` になります。`"server_started"`、`"server_stopping"`、`"restart_handoff"`、`"player_join"` は例外で、アクションはすぐに行われます。ネイティブプラグインのアクションは、いつも呼び出しが終わるまで待ちます。
 
@@ -181,7 +181,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
 | `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。 |
-| `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。 |
+| `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。`told` を付けると、そのプラグイン自身の `"entity_damage"` ハンドラーは実行されません。 |
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
@@ -212,6 +212,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `respawn_point` | リスポーンする場所を設定するか、忘れさせます。 | `pos`、`dimension`、`yaw`、`pitch`、`forced`。 |
 | `sleep`、`wake` | ベッドに寝かせるか、起こします。`sleep` の答えは `slept`。 | `pos`。時刻に関係なく眠らせるなら `forced`。 |
 | `sleep_ignored` | 本人が眠らなくても夜が明けるようにします。 | `on`。 |
+| `open_sign` | 呼び出しが終わったあとに、プレイヤーのワールドにある看板の編集画面を開きます。 | `pos`。裏面なら `front` を 0 に。 |
 | `camera` | スペクテイターの視点を何かに移します。 | `to`。自分の視点に戻すときは何も入れません。 |
 | `stat` | 統計を設定します。 | `kind`、`value`、`count`。 |
 | `cooldown` | アイテムを使えない時間を設定します。 | `group` と `ticks`。 |
@@ -236,6 +237,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `show_block`、`show_blocks` | 別のブロック。 | `pos` と `state`、または、それぞれの `x`、`y`、`z`、状態を並べた int の配列 `blocks`。 |
 | `show_tile` | ブロックエンティティの別のデータ。 | `pos`、`type`、`data`。 |
+| `show_sign` | 実際にはなくてもよい看板の編集画面。書いた内容は `"sign_written"` として届きます。 | `pos`。裏面なら `front` を 0 に。 |
 | `show_crack` | 壊れかけのブロック。 | `pos`、見せるブロックごとの番号 `id`、0 から 9 の `stage`。 |
 | `show_level_event` | レベルイベント。 | `pos`、`event`、`data`。曲を取るイベントでは、`data` の代わりにそのレコードのアイテム `record`。 |
 | `show_map` | 地図の内容。 | `map`、`scale`、`locked`、それぞれ `type`、`x`、`y`、`rotation` と任意の `name` を持つ `icons`、画像の変わる部分を示す `x`、`y`、`width`、`height`、`colors`。 |
@@ -278,6 +280,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_ray` | 線が最初に当たるブロック。`at`、`block`、`face`。 | `from`、`to`、1 なら移動を妨げるものだけの `solid`、1 なら水源など源だけ、2 ならすべての液体の `fluids`。 |
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
+| `get_structure` | 最も近い構造物の ID `found` とその場所 `at`、またはなし。 | `pos`、構造物の ID のリスト `of`、配置の区画をいくつ先まで探すかの `radius`（省略時は 100）、まだ探検家の地図が示していないものだけなら 1 の `unexplored`。 |
+| `get_biome` | 最も近いバイオームの ID `found` とその場所 `at`、またはなし。 | `pos`、バイオームの ID のリスト `of`、ブロック単位の `radius`、探す間隔の `across` と `up`（省略時は 32 と 64）。 |
+| `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
 
@@ -290,7 +295,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 対象 | 語 |
 | --- | --- |
 | プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。読み取り専用は、`view_distance` で設定した値の `view_chunks`。 |
-| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。 |
+| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
 | モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` は体の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
 | モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 |

@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 An act is a word and an NBT compound of what it needs, whose keys can be left out where nothing else is said. An entity in it is its handle as a long, `at` and `to` are lists of three doubles, `pos` is an int array of three, and a text is a component's NBT.
 
-An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it. With `after` in the compound it's done when the call has ended, and plugins do.
+An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it, except that what it spawned fires `"entity_spawn"` once the call has ended. Where another plugin handles `"entity_damage"`, `hurt` waits for that too, so they can stop it. With `after` in the compound it's done when the call has ended, and plugins do.
 
 In an event's handler the server is in the middle of a step, so there an act is done as the step ends, and the answer is `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` and `"player_join"` are different: acts are done at once there. A native plugin's acts always wait for its call to end.
 
@@ -181,7 +181,7 @@ These are for any entity:
 | --- | --- | --- |
 | `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go first, so a key in both is replaced. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. |
 | `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. |
-| `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. |
+| `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. With `told`, the plugin's own `"entity_damage"` handlers don't run for it. |
 | `kill` | Kills it. | `type`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. |
 | `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
@@ -212,6 +212,7 @@ These are for players:
 | `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |
+| `open_sign` | Opens the editor of a sign in their world, once the call is done. | `pos`, and `front`, 0 for the back. |
 | `camera` | Has a spectator look out of something. | `to`, or nothing for their own eyes. |
 | `stat` | Sets a statistic. | `kind`, `value` and `count`. |
 | `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
@@ -236,6 +237,7 @@ And these only change what a player's client shows, until the server next sends 
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Other blocks. | `pos` and `state`, or `blocks`, an int array of `x`, `y`, `z` and state for each. |
 | `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
+| `show_sign` | The editor of a sign that doesn't have to be there. What they write comes back as `"sign_written"`. | `pos`, and `front`, 0 for the back. |
 | `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
 | `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
 | `show_map` | What's on a map. | `map`, `scale`, `locked`, `icons`, each with `type`, `x`, `y`, `rotation` and maybe `name`, and `x`, `y`, `width`, `height` and `colors`, the part of the picture that changes. |
@@ -278,6 +280,9 @@ And of a world, with `world_act`:
 | --- | --- | --- |
 | `get_ray` | The block a line meets first: `at`, `block` and `face`. | `from`, `to`, `solid`, 1 for only what's in the way of moving, and `fluids`, 1 for sources and 2 for any. |
 | `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
+| `get_structure` | The nearest structure's ID, `found`, and where it is, `at`, or nothing. | `pos`, `of`, a list of structure IDs, `radius`, how many of the squares it's placed in to look out to, 100 if left out, and `unexplored`, 1 for one no explorer map has led to yet. |
+| `get_biome` | The nearest biome's ID, `found`, and where it is, `at`, or nothing. | `pos`, `of`, a list of biome IDs, `radius` in blocks, and the steps it looks in, `across` and `up`, 32 and 64 if left out. |
+| `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
 | `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
 
@@ -290,7 +295,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | For | Words |
 | --- | --- |
 | Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set. |
-| Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. |
+| Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
 | All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
 | Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
 | Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. |

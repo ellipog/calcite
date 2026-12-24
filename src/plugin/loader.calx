@@ -28,7 +28,7 @@ module plugin.loader
 
 import chat.component.{Component}
 import chat.language.{Language}
-import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER}
+import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH, SCOPE_SERVER}
 import plugin.abi_v1.{CAP_DATA_FOLDER, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
@@ -48,6 +48,7 @@ import plugin.service_host.{Broadcast, Departures, GivenLine, LiveInputs, Server
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
+import plugin.tcp_listen.{ListenOn, PortNote}
 import plugin.text.{component_bytes}
 import plugin.storage.{DiskFiles, Owner, SessionRecord, Store}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
@@ -426,6 +427,8 @@ pub enum Notice {
     /// ticks since the last such line, the milliseconds they took in all, and the handler that took
     /// longest with its milliseconds. At most once in ten seconds per plugin.
     HeldTick(String, u64, u64, String, u64)
+    /// A plugin's TCP port is open, or it may not listen there (D2950).
+    Port(PortNote)
     /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
     /// stops it.
     MayStop(String, i32)
@@ -3901,6 +3904,9 @@ pub struct PluginHost {
     plugin_subs: Shared<Map<u32, List<(usize, u32)>>> = Shared(Map<u32, List<(usize, u32)>>())
     /// The built-in events an enabled plugin subscribes to (D2315).
     pub hooks: ActiveHooks = ActiveHooks()
+    /// The event whose next dispatch leaves out this plugin, by its place, as it has told its own
+    /// listeners of it already: of a hurt it deals (CAL-2835).
+    pub left_out: (u32, usize)? = none
     /// Whether a call waits for a command it runs, and the events that would have been told meanwhile, which
     /// is a mistake of the server's: a command that sets off one a plugin listens to waits (D2905).
     pub runs_command: bool = false
@@ -4590,6 +4596,7 @@ impl PluginHost {
                 }
                 if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
                 if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.tick_ms) }
+                s.value.io.set_listen(id, policy.listen(id.copy()))
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -6629,6 +6636,12 @@ impl PluginHost {
         return self.hooks.has(event)
     }
 
+    /// Whether an enabled plugin besides the one named `owner` subscribes to the built-in event `event`.
+    pub fn others_listen(self, event: u32, owner: String) -> bool {
+        if not self.hooks.has(event) { return false }
+        return self.events[usize(event)].any(|s| self.plugins[s.0].enabled and self.plugins[s.0].manifest.id != owner)
+    }
+
     /// Whether a plugin may read or move an entity row while a level's split entity tick runs,
     /// so none of its owners may be sealed (CAL-2305, CAL-2549). Each call in a region's scope
     /// reads every row, and what it orders is done in that tick. A plugin reaches rows only
@@ -6745,6 +6758,13 @@ impl PluginHost {
         let info = event_info(event) else return outcome
         if info.scopes & scope_bit(scope) == 0 { return outcome }
         if event == EVENT_VIRTUAL_MENU and only == none { return EventOutcome { skipped: true } }
+        var knows: usize? = none
+        if let (of, who) = self.left_out {
+            if of == event {
+                knows = some(who)
+                self.left_out = none
+            }
+        }
         let at = usize(event)
         var current = input.copy()
         var frame = original
@@ -6771,7 +6791,7 @@ impl PluginHost {
                 let i = if leaves { hearing - 1 - heard } else { heard }
                 let (plugin, mask) = self.events[at][i]
                 if let wanted = only { if wanted != plugin { continue } }
-                if mask & bit == 0 { continue }
+                if mask & bit == 0 or knows == some(plugin) { continue }
                 // A tick ends once for the whole server, not once for each region (CAL-2839).
                 if event == EVENT_TICK_END and scope == SCOPE_REGION and self.plugins[plugin].whole() { continue }
                 if let n = notice {
@@ -6823,7 +6843,8 @@ impl PluginHost {
                     outcome.skipped = true
                     outcome.skipped_priorities = outcome.skipped_priorities | bit
                     // A ping asks for nothing a handler could be guarding, so it's answered as if nobody had listened.
-                    if budget == Budget.Client and info.cancellable and cancellable and not observe and event != EVENT_STATUS_PING { unjudged = true }
+                    // And nothing's kept from dying by it.
+                    if budget == Budget.Client and info.cancellable and cancellable and not observe and not [EVENT_STATUS_PING, EVENT_PLAYER_DEATH, EVENT_ENTITY_DEATH].contains(event) { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
@@ -7504,15 +7525,25 @@ impl PluginHost {
     }
 
     /// Has a plugin's database copied for a backup, by whoever may have it open. `ask.back` hears
-    /// how that went.
+    /// how that went, or which are open where that's what's asked.
     pub fn copy_database(mut self, ask: own CopyAsk) {
         if let s = mut self.services {
-            s.value.io.copy_database(ask)
+            if let other = s.value.folders.copy_database(ask) { s.value.io.copy_database(other) }
         } else {
             var to = ask.back
             to.send(CopyEnd.NotOpen)
         }
     }
+
+    /// Goes on with the copies of databases that plugins have open in their data folders. The server's loop
+    /// calls it each time round.
+    pub fn copy_databases(mut self) {
+        let s = mut self.services else return
+        if let other = s.value.folders.copy_on() { s.value.io.copy_database(other) }
+    }
+
+    /// Whether one of those goes on.
+    pub fn copies_databases(self) -> bool { return if let s = self.services { s.value.folders.is_copying() } else { false } }
 
     pub fn shutdown(mut self) {
         self.run_unloads(true)
@@ -7959,16 +7990,20 @@ impl PluginHost {
     fn drain_service_logs(mut self) {
         var lines = List<(String, u32, String)>()
         var over = List<String>()
+        var ports = List<PortNote>()
         if let s = mut self.services {
             lines = s.value.logs.copy()
             s.value.logs.clear()
             over = s.value.over_total.copy()
             s.value.over_total.clear()
+            ports = s.value.io.port_notes.copy()
+            s.value.io.port_notes.clear()
         }
         for (id, level, text) in lines {
             self.notices.push(Notice.Log(id.copy(), level, text.copy()))
         }
         for id in over { self.notices.push(Notice.OverTotal(id.copy())) }
+        for note in ports { self.notices.push(Notice.Port(note.copy())) }
     }
 
     // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
@@ -9526,6 +9561,7 @@ struct Readied {
     faults: i32 = 0
     mining_radius: i32 = 0
     bad_mining_radius: bool = false
+    listen: List<ListenOn>? = none
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
     // A loose library without a manifest, which says its version itself once it's mapped, at the
@@ -9694,6 +9730,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
     r.granted = d.granted
     r.mining_radius = policy.mining_radius(id.copy())
     r.bad_mining_radius = policy.bad_mining_radius(id.copy())
+    r.listen = policy.listen(id.copy())
     r.trusted = c.trusted
     r.budgets = policy.budgets_with(id.copy(), d.granted, s.hold_ms)
     r.budgets.keeps_state = c.manifest.capabilities.contains("hold_tick")
@@ -10012,6 +10049,8 @@ impl PluginHost {
             cache_entry: r.cache_entry.copy(),
         })
         self.bindings.plugin = u32.wrap(i)
+        // What the operator's file says now counts for the old version too, should that run on.
+        if let s = mut self.services { s.value.io.set_listen(id, r.listen) }
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
         var checking = self.bindings.copy()
         checking.check_reload = true

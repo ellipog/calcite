@@ -1,6 +1,7 @@
 /// The recipes plugins add and take away while the server runs (CAL-2835), on top of the data
 /// packs' and of those plugins declared as they loaded. A `/reload` gives the packs' back and
-/// forgets the rest, as Paper's documentation of `ServerResourcesReloadedEvent` says of it.
+/// forgets the rest, as Paper's documentation of `ServerResourcesReloadedEvent` says of it. A mix for
+/// brewing stands goes with it too, and has an ID among the recipes', as Paper has it.
 module plugin.live_recipes
 
 import json.tree.{Json, Member}
@@ -11,7 +12,7 @@ import registry.components.{ItemCodecs}
 import registry.codecs.{field}
 import registry.registries.{Registries, builtin_registries}
 import resources.identifier.{Identifier}
-import world.recipes.{EXACT, GivenMix, Recipes}
+import world.recipes.{COPIES, EXACT, GivenMix, Recipes}
 import world.strict_stack.{strict_error}
 
 /// What a call did to the recipes, for the server to do after it.
@@ -58,7 +59,7 @@ impl LiveRecipes {
     pub fn apply(mut self, op: RecipeOp, now: Recipes) -> bool {
         match op {
             RecipeOp.Add(id, data) => {
-                if self.has(now, id.to_string()) { return false }
+                if self.has(now, id.to_string()) or self.mix_place(id.to_string()) != none { return false }
                 self.added.push((id.copy(), data.copy()))
             },
             RecipeOp.Remove(name) => {
@@ -77,7 +78,7 @@ impl LiveRecipes {
                 self.gone.clear()
             },
             RecipeOp.AddMix(mix) => {
-                if self.mix_place(mix.id.to_string()) != none { return false }
+                if self.mix_place(mix.id.to_string()) != none or self.has(now, mix.id.to_string()) { return false }
                 self.mixes.push(mix.copy())
             },
             RecipeOp.RemoveMix(name) => {
@@ -129,6 +130,35 @@ pub fn has_mix(now: Recipes, ops: List<RecipeOp>, name: String) -> bool {
     return there
 }
 
+/// The mix `name` as a recipe, as the calls `ops` left those of `now`, with `ASKS` for what its plugin
+/// says itself.
+pub fn mix_read(now: Recipes, ops: List<RecipeOp>, name: String) -> List<u8>? {
+    if not has_mix(now, ops, name) { return none }
+    for i in 0..ops.len() {
+        if let RecipeOp.AddMix(mix) = ops[ops.len() - 1 - i] {
+            if mix.id.to_string() == name { return as_recipe(mix.data, mix.asks_input, mix.asks_reagent) }
+        }
+    }
+    let at = now.mixes.position(|m| m.recipe.id == name) else return none
+    return as_recipe(now.mixes[at].data, now.mixes[at].asks_input, now.mixes[at].asks_reagent)
+}
+
+fn as_recipe(data: List<u8>, asks_input: bool, asks_reagent: bool) -> List<u8>? {
+    if not asks_input and not asks_reagent { return some(data.copy()) }
+    var at = 0usize
+    var quota = Accounter.unlimited()
+    let ok(Tag.Compound(given)) = read_any(data, mut at, mut quota) else return none
+    var recipe = given.copy()
+    for (name, asks) in [("input", asks_input), ("reagent", asks_reagent)] {
+        if not asks { continue }
+        var place = JavaHashMap<String, Tag>()
+        place.insert(String("item"), Tag.Str(String(ASKS)))
+        recipe.insert(String(name), Tag.Compound(place))
+    }
+    var bytes = List<u8>()
+    return if let err(_) = Tag.Compound(recipe).write_any(mut bytes) { none } else { some(bytes) }
+}
+
 /// What `ops` changed of the table `now`.
 pub fn changed_by(now: Recipes, ops: List<RecipeOp>) -> LiveRecipes {
     var changed = LiveRecipes()
@@ -138,7 +168,8 @@ pub fn changed_by(now: Recipes, ops: List<RecipeOp>) -> LiveRecipes {
 
 /// A recipe as a plugin gives it while the server runs: what a data pack's reads as in NBT, but its
 /// result is a whole stack, with any component, and an ingredient can be a compound with whole
-/// stacks in `calcite:exact`. As the server keeps it, or none where it's no recipe.
+/// stacks in `calcite:exact`. A smithing recipe can say with `calcite:copies` that its result doesn't
+/// get what the base has. As the server keeps it, or none where it's no recipe.
 pub fn read_live(reader: RecipeReader, recipe: Tag, items: ItemCodecs) -> List<u8>? {
     let Tag.Str(kind) = field(recipe, "type") else return none
     let ok(named) = Identifier.parse(kind) else return none
@@ -155,6 +186,13 @@ pub fn read_live(reader: RecipeReader, recipe: Tag, items: ItemCodecs) -> List<u
     for (path, part) in kept {
         let whole_again = put_back(read, path, 0, part) else return none
         read = whole_again
+    }
+    // The codec leaves this one out.
+    if whole.starts_with("minecraft:smithing_") and field(recipe, COPIES) == Tag.Byte(0) {
+        let Tag.Compound(fields) = read.copy() else return none
+        var out = fields.copy()
+        out.insert(String(COPIES), Tag.Byte(0))
+        read = Tag.Compound(out)
     }
     var bytes = List<u8>()
     if let err(_) = read.write_any(mut bytes) { return none }
@@ -277,6 +315,29 @@ fn whole_stack(given: Tag, items: ItemCodecs) -> Tag? {
 }
 
 @test
+fn a_mix_is_read_as_a_recipe() {
+    let reader = RecipeReader.new()
+    let items = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
+    let id = Identifier.parse("mine:mix")!
+    let mix = read_mix(reader, id, parse_compound(#"{input:"calcite:asks",ingredient:"stick",result:{id:"minecraft:diamond",count:2}}"#)!, items)!
+    let now = Recipes()
+    let added: List<RecipeOp> = [RecipeOp.AddMix(mix)]
+    let bytes = mix_read(now, added, "mine:mix")!
+    var at = 0usize
+    var quota = Accounter.unlimited()
+    let read = read_any(bytes, mut at, mut quota)!
+    assert(field(field(read, "input"), "item") == Tag.Str(String(ASKS)))
+    assert(field(field(read, "reagent"), "item") == Tag.Str(String("minecraft:stick")))
+    assert(field(field(read, "output"), "count") == Tag.Int(2))
+    assert(mix_read(now, added, "mine:other") == none)
+    assert(names_after(now, added).is_empty())
+    // Its ID is taken, for a recipe too.
+    var changed = changed_by(now, added)
+    assert(not changed.apply(RecipeOp.Add(id.copy(), bytes.copy()), now))
+    assert(changed.apply(RecipeOp.RemoveMix(id.to_string()), now) and changed.apply(RecipeOp.Add(id, bytes), now))
+}
+
+@test
 fn a_live_recipe_keeps_its_stacks_as_they_are() {
     let reader = RecipeReader.new()
     let items = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
@@ -293,6 +354,14 @@ fn a_live_recipe_keeps_its_stacks_as_they_are() {
     assert(field(key, "A") == Tag.Str(String("minecraft:stone")))
     let exact = field(key, "B").to_snbt()
     assert(exact == #"{"calcite:exact":[{components:{"minecraft:custom_data":{level:5b}},count:3,id:"minecraft:stick"}]}"#, exact)
+    // Whether a smithing table's result gets what the base has.
+    for (copies, want) in [("", Tag.End), (#","calcite:copies":1b"#, Tag.End), (#","calcite:copies":0b"#, Tag.Byte(0))] {
+        let smith = parse_compound(#"{type:"smithing_transform",base:"stick",addition:"stone",result:{id:"minecraft:diamond"}#{copies}}"#)!
+        let its = read_live(reader, smith, items)!
+        at = 0
+        let kept = read_any(its, mut at, mut quota)!
+        assert(field(kept, COPIES) == want, kept.to_snbt())
+    }
     // What's no recipe isn't read.
     for wrong in [#"{type:"crafting_shaped",pattern:["AB"],key:{A:"stone"},result:{id:"stone"}}"#, #"{type:"nothing"}"#, #"{type:"stonecutting",ingredient:{"calcite:exact":[]},result:{id:"stone"}}"#, #"{type:"stonecutting",ingredient:"stone",result:{id:"minecraft:stone",count:100}}"#] {
         assert(read_live(reader, parse_compound(wrong)!, items) == none, wrong)

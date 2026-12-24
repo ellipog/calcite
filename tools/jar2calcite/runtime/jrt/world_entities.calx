@@ -1,13 +1,13 @@
 module jrt.world_entities
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bodies.{Seen, tag_of}
+import jrt.bodies.{Made, Seen, merged, tag_of}
 import jrt.bounds.{corners}
 import jrt.classes.{CREATURE_SPAWN_EVENT, CREATURE_SPAWN_EVENT_SPAWN_REASON, ENTITY, ENTITY_SPAWN_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_SPAWN_EVENT, LIGHTNING_STRIKE_EVENT, LIGHTNING_STRIKE_EVENT_CAUSE, LIVING_ENTITY, PROJECTILE, PROJECTILE_LAUNCH_EVENT, VEHICLE, VEHICLE_CREATE_EVENT}
 import jrt.entities.{ref_with, uuid_of}
 import jrt.entity_host.{act, body, entities_in, explode as blow_up, remove as take_away, spawn as make}
 import jrt.entity_kinds.{kind_of_class}
-import jrt.enums_bukkit.{known, key_text}
+import jrt.enums_bukkit.{constant_name, key_text, known}
 import jrt.events.{new_event}
 import jrt.game.{need}
 import jrt.iterators.{array_items}
@@ -18,7 +18,7 @@ import jrt.player_events.{tell}
 import jrt.players.{entity_ref, player_ref}
 import jrt.vm.{Vm}
 import jrt.worlds.{id_of, loaded, world_ref}
-import std.java.math.{atan2}
+import std.java.math.{atan2, cos, sin}
 import std.nbt.{Tag}
 
 // What of `World` makes entities and finds them.
@@ -81,14 +81,46 @@ pub fn spawn_one(vm: mut Vm, kind: String, at: Place, tag: Tag, reason: Ref, set
     if entity == NULL {
         return NULL
     }
+    let why = if reason == NULL { String("custom") } else { (try constant_name(vm, reason)).to_lower_root() }
+    keep_made(mut vm, Made { id: who, why: why, at: at.copy() })
     if setup != NULL {
-        try (vm.hooks.accept)(mut vm, setup, entity)
+        let outer = vm.host.coming
+        vm.host.coming = some(who)
+        let went_wrong: Thrown? = if let err(e) = (vm.hooks.accept)(mut vm, setup, entity) { some(e) } else { none }
+        vm.host.coming = outer
+        if let e = went_wrong { fail e }
     }
     let event = spawn_event(mut vm, kind, entity, reason)
-    if tell(mut vm, event) {
+    if tell_coming(mut vm, who, event) {
         _ = take_away(mut vm.host, who)
     }
     return entity
+}
+
+fn keep_made(vm: mut Vm, one: own Made) {
+    // One the server had no use for, or that nobody asks about, stays here, so the oldest go.
+    if vm.host.told.len() >= 1000 {
+        _ = vm.host.told.remove(0)
+    }
+    vm.host.told.push(one)
+}
+
+/// Whether the plugin has told of an entity itself, which it's asked of once, as the server tells of it
+/// again.
+pub fn told_already(vm: mut Vm, who: Uuid) -> bool {
+    let at = vm.host.told.position(|m| m.id == who) else return false
+    _ = vm.host.told.swap_remove(at)
+    return true
+}
+
+/// Tells of an entity that's about to come into its world, and isn't there yet for its listeners.
+/// Whether one stops it.
+pub fn tell_coming(vm: mut Vm, who: Uuid, event: Ref) -> bool {
+    let outer = vm.host.coming
+    vm.host.coming = some(who)
+    let is_stopped = tell(mut vm, event)
+    vm.host.coming = outer
+    return is_stopped
 }
 
 // The type a plugin means by a class of Bukkit's.
@@ -112,15 +144,44 @@ pub fn kind_in(vm: mut Vm, kind: Ref) -> String ! Thrown {
 pub fn spawn_entity(vm: mut Vm, this: Ref, at: Ref, kind: Ref) -> Ref ! Thrown {
     let place = try place_at(mut vm, this, at)
     let name = try kind_in(mut vm, kind)
-    return try spawn_one(mut vm, name, place, empty(), NULL, NULL)
+    let tag = fresh(mut vm, name, place, true)
+    return try spawn_one(mut vm, name, place, tag, NULL, NULL)
 }
 
 //@ org/bukkit/RegionAccessor.spawnEntity(Lorg/bukkit/Location;Lorg/bukkit/entity/EntityType;Z)Lorg/bukkit/entity/Entity;
 pub fn spawn_entity_plain(vm: mut Vm, this: Ref, at: Ref, kind: Ref, random: bool) -> Ref ! Thrown {
     let place = try place_at(mut vm, this, at)
     let name = try kind_in(mut vm, kind)
-    let tag = if random { empty() } else { turned(place) }
+    let tag = fresh(mut vm, name, place, random)
     return try spawn_one(mut vm, name, place, tag, NULL, NULL)
+}
+
+/// What one that's spawned by its kind begins with: chance sees to a mob's gear and the like where
+/// `random`, which is so for a tag with nothing in it. What flies is given its way, as Minecraft gives it
+/// what it makes itself.
+fn fresh(vm: mut Vm, kind: String, at: Place, random: bool) -> Tag {
+    let way = match kind {
+        "minecraft:firework_rocket" => ((chance(mut vm) - chance(mut vm)) * 0.002297, 0.05, (chance(mut vm) - chance(mut vm)) * 0.002297),
+        "minecraft:tnt" => {
+            let turn = chance(mut vm) * 6.2831854820251465
+            (-sin(turn) * 0.02, 0.20000000298023224, -cos(turn) * 0.02)
+        },
+        "minecraft:fireball" | "minecraft:small_fireball" | "minecraft:dragon_fireball" | "minecraft:wither_skull" | "minecraft:wind_charge" | "minecraft:breeze_wind_charge" => looking(at),
+        _ => return if random { empty() } else { turned(at) },
+    }
+    let moves = merged(turned(at), tag_of("Motion", Tag.List([Tag.Double(way.0), Tag.Double(way.1), Tag.Double(way.2)])))
+    if kind != "minecraft:firework_rocket" {
+        return moves
+    }
+    let bits = vm.host.random_bits()
+    return merged(moves, tag_of("LifeTime", Tag.Int(20 + i32.wrap(bits % 6) + i32.wrap((bits >> 32) % 7))))
+}
+
+// The way one looks at that place, one long.
+fn looking(at: Place) -> (f64, f64, f64) {
+    let (yaw, pitch) = (f64(at.yaw) * 0.017453292519943295, f64(at.pitch) * 0.017453292519943295)
+    let flat = cos(pitch)
+    return (-flat * sin(yaw), -sin(pitch), flat * cos(yaw))
 }
 
 // A tag that says only where an entity looks, so that nothing else about it's left to chance.
@@ -137,7 +198,8 @@ pub fn spawn_entity_for(vm: mut Vm, this: Ref, at: Ref, kind: Ref, reason: Ref) 
 pub fn spawn_entity_set(vm: mut Vm, this: Ref, at: Ref, kind: Ref, reason: Ref, setup: Ref) -> Ref ! Thrown {
     let place = try place_at(mut vm, this, at)
     let name = try kind_in(mut vm, kind)
-    return try spawn_one(mut vm, name, place, empty(), reason, setup)
+    let tag = fresh(mut vm, name, place, true)
+    return try spawn_one(mut vm, name, place, tag, reason, setup)
 }
 
 //@ org/bukkit/RegionAccessor.spawn(Lorg/bukkit/Location;Ljava/lang/Class;)Lorg/bukkit/entity/Entity;
@@ -178,7 +240,7 @@ pub fn spawn_living(vm: mut Vm, this: Ref, at: Ref, class: Ref, reason: Ref, ran
 fn spawn_all(vm: mut Vm, this: Ref, at: Ref, class: Ref, reason: Ref, random: bool, setup: Ref) -> Ref ! Thrown {
     let place = try place_at(mut vm, this, at)
     let kind = try kind_for(mut vm, class)
-    let tag = if random { empty() } else { turned(place) }
+    let tag = fresh(mut vm, kind, place, random)
     return try spawn_one(mut vm, kind, place, tag, reason, setup)
 }
 
@@ -282,8 +344,9 @@ pub fn strike(vm: mut Vm, what: str, this: Ref, at: Ref) -> Ref ! Thrown {
         _ = act(mut vm.host, who, "state", [("visual_only", Tag.Byte(1))])
     }
     let bolt = entity_ref(mut vm, who)
+    keep_made(mut vm, Made { id: who, why: String("custom"), at: place.copy() })
     let event = strike_event(mut vm, bolt, place.world, "CUSTOM")
-    if tell(mut vm, event) {
+    if tell_coming(mut vm, who, event) {
         _ = take_away(mut vm.host, who)
     }
     return bolt
@@ -349,6 +412,12 @@ pub fn explode_there_by(vm: mut Vm, this: Ref, at: Ref, power: f32, fire: bool, 
 
 //@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;Lorg/bukkit/Location;FZZ)Z
 pub fn explode_from(vm: mut Vm, this: Ref, by: Ref, at: Ref, power: f32, fire: bool, breaks: bool) -> bool ! Thrown {
+    return try explode_there_by(mut vm, this, at, power, fire, breaks, by)
+}
+
+/// The one that makes it is never hurt by it here.
+//@ org/bukkit/World.createExplosion(Lorg/bukkit/entity/Entity;Lorg/bukkit/Location;FZZZ)Z
+pub fn explode_from_sparing(vm: mut Vm, this: Ref, by: Ref, at: Ref, power: f32, fire: bool, breaks: bool, _spares: bool) -> bool ! Thrown {
     return try explode_there_by(mut vm, this, at, power, fire, breaks, by)
 }
 

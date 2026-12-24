@@ -7,6 +7,7 @@ import jrt.big_integer.{held, low_bits, new_big}
 import jrt.classes.{BIG_INTEGER, BOOLEAN, BYTE, BYTE_ARRAY, CHARACTER, CLASS_CAST_EXCEPTION, COLOR, CONFIGURATION_SERIALIZABLE, DOUBLE, ENUM, FILE_CONFIGURATION, FILE_CONFIGURATION_OPTIONS, FILE_NOT_FOUND_EXCEPTION, FIRST_PLUGIN_CLASS, FLOAT, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, INVALID_CONFIGURATION_EXCEPTION, IOEXCEPTION, ITEM_STACK, ITERATOR, LINKED_HASH_MAP, LINKED_HASH_SET, LIST, LOCATION, LONG, MAP, MEMORY_CONFIGURATION, MEMORY_CONFIGURATION_OPTIONS, MEMORY_SECTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, NUMBER, NUMBER_FORMAT_EXCEPTION, OBJECT_ARRAY, OFFLINE_PLAYER, SECTION_PATH_DATA, SET, SHORT, STRING, UUID, VECTOR, YAML_CONFIGURATION, YAML_CONFIGURATION_OPTIONS, YAML_EXCEPTION}
 import jrt.bukkit_saved.{made_from, written_as}
 import jrt.data.{Data}
+import jrt.files.{disk_write_file, host_path, make_folders, plain_file_info, plain_read_file}
 import jrt.game.{log_thrown}
 import jrt.outside.{FileError}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, hash_of, new_table, same, table_entries, text_of}
@@ -23,15 +24,17 @@ import jrt.yaml_write.{Layout, date_text, string_scalar, write}
 // and objects its nodes.
 
 // Where a section keeps its references. A configuration has the last two as well.
-const ROOT: usize = 0
+pub const ROOT: usize = 0
 const PARENT: usize = 1
 const NAME: usize = 2
 const PATH: usize = 3
-const DEFAULTS: usize = 4
-const OPTIONS: usize = 5
+// The map a plugin's own kind of section got hold of, which has the section's table from then on, or null.
+pub const OWN_MAP: usize = 4
+pub const DEFAULTS: usize = 5
+pub const OPTIONS: usize = 6
 
 // Where what's under a key is.
-const VALUE: usize = 0
+pub const VALUE: usize = 0
 const ABOVE: usize = 1
 const BESIDE: usize = 2
 
@@ -76,27 +79,41 @@ fn set_up(vm: mut Vm, this: Ref, root: Ref, parent: Ref, name: String, path: Str
 //@ org/bukkit/configuration/file/YamlConfiguration.<init>()V
 pub fn init(vm: mut Vm, this: Ref) {
     set_up(mut vm, this, this, NULL, "", "")
-    if not vm.is_a(this, MEMORY_CONFIGURATION) {
-        return
+}
+
+// A configuration's options, made when they're first asked for.
+fn settings_of(vm: mut Vm, config: Ref) -> Ref {
+    let had = vm.peek_r(config, OPTIONS)
+    if had != NULL {
+        return had
     }
     var class = MEMORY_CONFIGURATION_OPTIONS
-    if vm.is_a(this, YAML_CONFIGURATION) {
+    if vm.is_a(config, YAML_CONFIGURATION) {
         class = YAML_CONFIGURATION_OPTIONS
-    } else if vm.is_a(this, FILE_CONFIGURATION) {
+    } else if vm.is_a(config, FILE_CONFIGURATION) {
         class = FILE_CONFIGURATION_OPTIONS
     }
     let settings = vm.new_object(class)
-    vm.put_r(settings, OWNER, this)
-    vm.put_i(settings, SEPARATOR, 46)
-    if class != MEMORY_CONFIGURATION_OPTIONS {
-        vm.put_i(settings, KEEPS_COMMENTS, 1)
+    init_options(mut vm, settings, config)
+    vm.put_r(config, OPTIONS, settings)
+    return settings
+}
+
+//@ org/bukkit/configuration/ConfigurationOptions.<init>(Lorg/bukkit/configuration/Configuration;)V
+//@ org/bukkit/configuration/MemoryConfigurationOptions.<init>(Lorg/bukkit/configuration/MemoryConfiguration;)V
+//@ org/bukkit/configuration/file/FileConfigurationOptions.<init>(Lorg/bukkit/configuration/MemoryConfiguration;)V
+//@ org/bukkit/configuration/file/YamlConfigurationOptions.<init>(Lorg/bukkit/configuration/file/YamlConfiguration;)V
+pub fn init_options(vm: mut Vm, this: Ref, config: Ref) {
+    vm.put_r(this, OWNER, config)
+    vm.put_i(this, SEPARATOR, 46)
+    if vm.is_a(this, FILE_CONFIGURATION_OPTIONS) {
+        vm.put_i(this, KEEPS_COMMENTS, 1)
     }
-    if class == YAML_CONFIGURATION_OPTIONS {
-        vm.put_i(settings, INDENT, 2)
-        vm.put_i(settings, WIDTH, 80)
-        vm.put_i(settings, LIMIT, i32.MAX)
+    if vm.is_a(this, YAML_CONFIGURATION_OPTIONS) {
+        vm.put_i(this, INDENT, 2)
+        vm.put_i(this, WIDTH, 80)
+        vm.put_i(this, LIMIT, i32.MAX)
     }
-    vm.put_r(this, OPTIONS, settings)
 }
 
 //@ org/bukkit/configuration/MemoryConfiguration.<init>(Lorg/bukkit/configuration/Configuration;)V
@@ -137,7 +154,7 @@ fn path_text(vm: mut Vm, path: Ref) -> String ! Thrown {
     return try vm.text(path)
 }
 
-fn is_section(vm: Vm, o: Ref) -> bool {
+pub fn is_section(vm: Vm, o: Ref) -> bool {
     return vm.is_a(o, MEMORY_SECTION)
 }
 
@@ -146,11 +163,19 @@ fn options_of(vm: Vm, section: Ref) -> Ref {
 }
 
 fn separator(vm: Vm, section: Ref) -> String {
-    return char_text(vm.peek_i(options_of(vm, section), SEPARATOR))
+    let settings = options_of(vm, section)
+    return if settings == NULL { "." } else { char_text(vm.peek_i(settings, SEPARATOR)) }
 }
 
 fn copies_defaults(vm: Vm, section: Ref) -> bool {
-    return vm.peek_i(options_of(vm, section), COPIES_DEFAULTS) != 0
+    let settings = options_of(vm, section)
+    return settings != NULL and vm.peek_i(settings, COPIES_DEFAULTS) != 0
+}
+
+/// What has a section's table.
+pub fn keeper(vm: Vm, section: Ref) -> Ref {
+    let map = vm.peek_r(section, OWN_MAP)
+    return if map == NULL { section } else { map }
 }
 
 // The text of a string the library made.
@@ -301,7 +326,7 @@ fn follow(vm: Vm, section: Ref, path: String) -> Place {
         if parts[i].is_empty() {
             continue
         }
-        let entry = find_named(vm, at, parts[i])
+        let entry = find_named(vm, keeper(vm, at), parts[i])
         if entry == NULL or not is_section(vm, vm.peek_r(entry, VALUE)) {
             return Place.Nothing
         }
@@ -311,7 +336,7 @@ fn follow(vm: Vm, section: Ref, path: String) -> Place {
     if last.is_empty() and at != section {
         return Place.Whole(at)
     }
-    let entry = find_named(vm, at, last)
+    let entry = find_named(vm, keeper(vm, at), last)
     return if entry == NULL { Place.Nothing } else { Place.Entry(entry) }
 }
 
@@ -365,7 +390,7 @@ fn holder(vm: mut Vm, section: Ref, path: String, makes: bool) -> (Ref, String) 
             continue
         }
         // One that's there needs no second look at its name.
-        let there = find_named(vm, at, parts[i])
+        let there = find_named(vm, keeper(vm, at), parts[i])
         if there != NULL and is_section(vm, vm.peek_r(there, VALUE)) {
             at = vm.peek_r(there, VALUE)
             continue
@@ -392,7 +417,8 @@ fn make_section(vm: mut Vm, section: Ref, path: String) -> Ref ! Thrown {
     let place = child_path(vm, at, key, root)
     set_up(mut vm, made, root, at, key, place)
     let entry = new_entry(mut vm, made)
-    put_named(mut vm, at, key, entry)
+    let to = keeper(vm, at)
+    put_named(mut vm, to, key, entry)
     return made
 }
 
@@ -407,22 +433,23 @@ fn put_value(vm: mut Vm, section: Ref, path: String, value: Ref) ! Thrown {
     if key.is_empty() and at != section {
         fail refused(mut vm, "Cannot set to an empty path")
     }
+    let table = keeper(vm, at)
     if value == NULL {
-        let node = find_node(vm, at, key)
+        let node = find_node(vm, table, key)
         if node >= 0 {
-            if let Table(t) = mut vm.objects[at.page()].value[at.slot()].data {
+            if let Table(t) = mut vm.objects[table.page()].value[table.slot()].data {
                 t.remove(node)
             }
         }
         return
     }
-    let had = find_named(vm, at, key)
+    let had = find_named(vm, table, key)
     if had != NULL {
         vm.put_r(had, VALUE, value)
         return
     }
     let entry = new_entry(mut vm, value)
-    put_named(mut vm, at, key, entry)
+    put_named(mut vm, table, key, entry)
 }
 
 // What's under a path for its comments, or null. It makes the sections on the way that only the
@@ -430,7 +457,7 @@ fn put_value(vm: mut Vm, section: Ref, path: String, value: Ref) ! Thrown {
 fn entry_at(vm: mut Vm, section: Ref, path: Ref) -> Ref ! Thrown {
     let text = try path_text(mut vm, path)
     let (at, key) = try holder(mut vm, section, text, false)
-    return if at == NULL { NULL } else { find_named(vm, at, key) }
+    return if at == NULL { NULL } else { find_named(vm, keeper(vm, at), key) }
 }
 
 // Reading a section.
@@ -1081,7 +1108,7 @@ fn items_of(vm: mut Vm, section: Ref, deep: bool, stays: bool) -> List<Item> ! T
     var out: List<Item> = []
     // Its own keys and no others are each there once.
     if not deep and not copies_defaults(vm, section) {
-        for (k, entry) in try table_entries(vm, section) {
+        for (k, entry) in try table_entries(vm, keeper(vm, section)) {
             out.push(Item { path: own_text(vm, k), key: k, value: vm.peek_r(entry, VALUE) })
         }
         return out
@@ -1105,7 +1132,7 @@ fn add_items(vm: mut Vm, section: Ref, from: Ref, deep: bool, stays: bool, out: 
     if depth > DEEPEST {
         fail vm.raise(YAML_EXCEPTION, "A section holds itself")
     }
-    for (k, entry) in try table_entries(vm, section) {
+    for (k, entry) in try table_entries(vm, keeper(vm, section)) {
         let value = vm.peek_r(entry, VALUE)
         let path = child_path(vm, section, own_text(vm, k), from)
         let key = if section == from { k } else { vm.new_text(path.copy()) }
@@ -1255,8 +1282,9 @@ pub fn set_inline_comments(vm: mut Vm, this: Ref, path: Ref, lines: Ref) ! Throw
 //@ org/bukkit/configuration/MemoryConfiguration.options()Lorg/bukkit/configuration/MemoryConfigurationOptions;
 //@ org/bukkit/configuration/file/FileConfiguration.options()Lorg/bukkit/configuration/file/FileConfigurationOptions;
 //@ org/bukkit/configuration/file/YamlConfiguration.options()Lorg/bukkit/configuration/file/YamlConfigurationOptions;
-pub fn get_options(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, OPTIONS)
+pub fn get_options(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try vm.get_r(this, OPTIONS)
+    return settings_of(mut vm, this)
 }
 
 //@ org/bukkit/configuration/ConfigurationOptions.configuration()Lorg/bukkit/configuration/Configuration;
@@ -1884,7 +1912,7 @@ fn must_be_yaml(vm: mut Vm, config: Ref) ! Thrown {
 /// Replaces what a configuration has with what's in `text`.
 pub fn load_text(vm: mut Vm, config: Ref, text: String) ! Thrown {
     try must_be_yaml(mut vm, config)
-    let settings = vm.peek_r(config, OPTIONS)
+    let settings = settings_of(mut vm, config)
     let limit = vm.peek_i(settings, LIMIT)
     if limit < i32.MAX and code_points(text) > limit {
         fail invalid(mut vm, plain_error("The incoming YAML document exceeds the limit: {limit} code points."))
@@ -1899,7 +1927,8 @@ pub fn load_text(vm: mut Vm, config: Ref, text: String) ! Thrown {
             fail vm.raise(INVALID_CONFIGURATION_EXCEPTION, "Top level is not a Map.")
         }
     }
-    vm.set_data(config, Data.Table(Table.new(true, -1)))
+    let table = keeper(vm, config)
+    vm.set_data(table, Data.Table(Table.new(true, -1)))
     let root = builder.tree.root else return
     split_header(mut builder.tree, root)
     // The empty line under the header isn't part of it, nor are any above it.
@@ -1975,12 +2004,13 @@ fn file_path(vm: mut Vm, file: Ref) -> String ! Thrown {
 }
 
 fn load_path(vm: mut Vm, config: Ref, path: String) ! Thrown {
-    if let info = vm.host.file_info(path) {
+    let at = host_path(vm, path)
+    if let info = plain_file_info(vm, at) {
         if info.is_folder {
             fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} (Is a directory)")
         }
     }
-    match vm.host.read_file(path) {
+    match plain_read_file(vm, at) {
         ok(found) => try load_text(mut vm, config, text_of_file(found)),
         err(e) => fail no_file(mut vm, path, e),
     }
@@ -2121,7 +2151,7 @@ impl Writer {
                 self.seen.clear()
                 value = try self.node(mut vm, x.value, depth + 1)
             }
-            let entry = find_named(vm, section, x.path)
+            let entry = find_named(vm, keeper(vm, section), x.path)
             if entry != NULL {
                 let kept_above = vm.peek_r(entry, ABOVE)
                 let above = try comment_lines(mut vm, kept_above, CommentKind.Block)
@@ -2303,7 +2333,7 @@ impl Writer {
 /// What a configuration's file holds.
 pub fn save_text(vm: mut Vm, config: Ref) -> String ! Thrown {
     try must_be_yaml(mut vm, config)
-    let settings = vm.peek_r(config, OPTIONS)
+    let settings = settings_of(mut vm, config)
     var w = Writer { tree: Tree.new(), seen: Map() }
     let root = try w.section(mut vm, config, 0)
     let head = vm.peek_r(settings, HEADER)
@@ -2334,33 +2364,27 @@ pub fn save_to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_text(text)
 }
 
-/// Makes the folders a file is to be in, as Java's `mkdirs` does.
-pub fn make_folders(vm: mut Vm, folder: String) -> bool {
-    if folder.is_empty() or (vm.host.file_info(folder)?.is_folder ?? false) {
-        return true
-    }
-    if let slash = folder.find_last("/") {
-        _ = make_folders(mut vm, folder[..slash].copy())
-    }
-    return vm.host.make_folder(folder)
-}
-
 /// Writes a file, with Java's exceptions.
 pub fn write_bytes(vm: mut Vm, path: String, contents: List<u8>) ! Thrown {
-    if let info = vm.host.file_info(path) {
+    let at = host_path(vm, path)
+    if let info = plain_file_info(vm, at) {
         if info.is_folder {
             fail vm.raise(FILE_NOT_FOUND_EXCEPTION, "{path} (Is a directory)")
         }
     }
-    if let err(e) = vm.host.write_file(path, contents, false) {
+    if let err(e) = disk_write_file(mut vm, at, contents, false) {
         fail no_file(mut vm, path, e)
     }
 }
 
 /// Saves a configuration in the file at `path`.
 pub fn save_path(vm: mut Vm, config: Ref, path: String) ! Thrown {
-    if not make_folders(mut vm, path[..path.find_last("/") ?? 0].copy()) {
-        fail vm.raise(IOEXCEPTION, "Unable to create parent directories of {path}")
+    if let slash = path.find_last("/") {
+        let folder = path[..slash].copy()
+        _ = make_folders(mut vm, folder)
+        if not (plain_file_info(vm, host_path(vm, folder))?.is_folder ?? false) {
+            fail vm.raise(IOEXCEPTION, "Unable to create parent directories of {path}")
+        }
     }
     let text = try save_text(mut vm, config)
     try write_bytes(mut vm, path, text.to_bytes())

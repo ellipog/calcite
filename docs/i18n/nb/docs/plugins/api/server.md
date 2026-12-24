@@ -258,7 +258,7 @@ Returnerer 0 når kallet lykkes.
 
 ## server_settings
 
-Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En kommando eller administrasjonsgrensesnittet kan ha endret en siden serveren startet.
+Innstillingene serveren kjører med nå, etter navnene i `server.properties`. En kommando eller administrasjonsgrensesnittet kan ha endret en siden serveren startet. Alle innstillingene vanilla kjenner er med, bortsett fra passord, nøkler og lignende.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -302,3 +302,21 @@ int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 ```
 
 Resultat: `i32`. Nummeret.
+
+## server_data_packs
+
+Datapakkene serveren har funnet, og hvilke av dem som er på, slik `/datapack list` har dem. Et NBT-compound med to lister. `packs` har et compound for hver pakke i rekkefølgen til ID-ene: `id`, `title` og `description` som tekstkomponenter, `shown`, teksten den kommandoen viser av den, `source` (`built_in`, `feature`, `world` eller `plugin`), `compatibility` (`compatible`, `too_old`, `too_new` eller `unknown`) og `features`, funksjonsflaggene den trenger. `enabled` har ID-ene til dem som er på, i rekkefølgen de lastes. Kjør `datapack` med `command_run_console` for å slå en på eller av.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.21 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `refresh` | `bool` | Om den skal lete etter pakker på nytt først, som `/datapack list` gjør. Det går bare i server-scopet, ellers blir det `wrong_scope`. En pakke som er borte, er av etterpå, og ellers endres ingenting før neste omlasting. |
+
+Resultat: `bytes`. Pakkene, et NBT-compound.

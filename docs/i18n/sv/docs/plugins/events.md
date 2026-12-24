@@ -222,14 +222,14 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | nej | `player`, `from`, `to` |
 | `"player_respawn"` | nej | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
-| `"player_death"` | nej | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
+| `"player_death"` | ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
 | `"unknown_command"` | nej | `player`?, `command`, `message`*?, `rcon`? |
 | `"commands_sent"` | nej | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `at` |
-| `"player_attack_entity"` | ja | `player`, `entity` |
+| `"player_attack_entity"` | ja | `player`, `entity`, `aimed`? |
 | `"player_boxes_changed"` | nej | `player`, `world`, `change` |
 | `"player_experience_gain"` | ja | `player`, `amount`*, `reason` |
 | `"player_level_change"` | nej | `player`, `old_level`, `new_level` |
@@ -247,6 +247,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | nej | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | ja | `player`, `pos`, `front`, `cause` |
+| `"sign_written"` | ja | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | ja | `player` |
 | `"flower_pot"` | ja | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | nej | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
@@ -259,14 +260,20 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"recipe_discover"` | ja | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | nej | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | nej | `player`, `uuid`, `hidden` |
-| `"player_bed"` | ja | `player`, `world`, `pos`, `what`, `result` |
+| `"player_bed"` | ja | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*? |
 | `"player_fish"` | ja | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | ja | `player`, `food`*, `item`?, `why` |
 | `"player_exhaustion"` | ja | `player`, `why`, `amount`* |
+| `"player_statistic"` | ja | `player`, `kind`, `value`, `was`, `now` |
+| `"player_trade"` | ja | `player`, `merchant`?, `offer`*, `gives_xp`*, `counts`* |
+| `"player_spawn_set"` | ja | `player`, `why`, `world`*, `to`*, `yaw`*, `pitch`*, `forced`*, `tells`*, `message`* |
+| `"player_input"` | nej | `player`, `input` |
+| `"player_use_unknown"` | nej | `player`, `entity_id`, `attack`, `hand`?, `at`? |
 | `"player_toggle"` | ja | `player`, `what`, `on` |
 | `"client_payload"` | nej | `player`, `channel`, `payload` |
 | `"client_channels"` | nej | `player`, `channels`, `added` |
 | `"client_options"` | nej | `player`, `options`, `before` |
+| `"custom_click"` | nej | `player`, `id`, `payload`? |
 | `"player_slot_change"` | ja | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | nej | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
 
@@ -300,7 +307,11 @@ En klient kan skicka `"player_use_item"` för endera handen, även efter att en 
 
 `"player_respawn"` utlöses innan servern skickar återuppståndelsepaketet, även efter End-eftertexterna. En hanterare kan ändra `world` och `at` för den här återuppståndelsen utan att ändra den sparade spawnpunkten. `"player_change_world"` utlöses efter att spelaren gått in i en annan värld, även vid återuppståndelse.
 
-`"player_death"` utlöses när en spelare dör, i regionen där hen dog. `source` är skadetypen. `attacker` är den anslutna spelaren som orsakade den dödliga skadan, och `killer` den som servern tillskriver dödandet, vilket kan vara någon annan: en spelare som knuffas ned i lava har en dödare men ingen anfallare. `weapon` är en ögonblicksbild av dödarens vapen i det ögonblicket. `direct` anger om den som orsakade skadan också utdelade den, så det är false för en pil. Alla fem kan saknas.
+`"player_bed"` utlöses när en spelare går ur en säng och innan de lägger sig i en, även när sängen inte går att använda. `result` säger då varför. Sätt `allows` till true för att släppa ner dem i den ändå, eller till false för att hålla dem uppe. En säng exploderar i Nether om inte en hanterare sätter `explodes` till false. `message` är vad de får veta. Avbryter du förblir de uppe, utan meddelande och utan explosion.
+
+`"player_death"` utlöses när en spelare håller på att dö, innan någon får veta det och innan något släpps, i regionen där hen är. `source` är skadetypen. `attacker` är den anslutna spelaren som orsakade den dödliga skadan, och `killer` den som servern tillskriver dödandet, vilket kan vara någon annan: en spelare som knuffas ned i lava har en dödare men ingen anfallare. `weapon` är en ögonblicksbild av dödarens vapen i det ögonblicket. `direct` anger om den som orsakade skadan också utdelade den, så det är false för en pil. Alla fem kan saknas.
+
+Avbryter du händelsen lever spelaren vidare med `revive` i hälsa, eller full hälsa om fältet saknas, och inget annat av döden sker. Annars är `message` det alla får veta och det dödsskärmen visar, om inte `screen_message` är satt. `keep_inventory` och `keep_level` börjar som spelregeln `keepInventory` har dem, och de ändrar inte `drops` och `xp`. Ska en spelare behålla allt slår du på båda, tömmer `drops` och sätter `xp` till 0. Ska hen behålla vissa föremål flyttar du dem från `drops` till `keep_items`.
 
 Den utlöses efter att föremål med Curse of Vanishing är borta och innan något släpps. `drops` är inventariets och utrustningens stackar som är på väg att falla, i platsordning, och `xp` är erfarenheten som är på väg att släppas; med `keepInventory` påslaget (eller för en åskådare) är `drops` tom och `xp` 0. Att ersätta `drops` ändrar vad som hamnar på marken: en tom lista släpper ingenting, vilket en gravplugin kan använda efter att ha lagrat föremålen. Föremål från separata loot-tabeller finns inte i `drops`. Dödsfallet kan inte avbrytas.
 
@@ -467,8 +478,8 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | ja | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | nej | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
-| `"entity_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`? |
-| `"entity_death"` | nej | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
+| `"entity_damage"` | ja | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`?, `guards`?, `final`*?, `critical`? |
+| `"entity_death"` | ja | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `revive`*? |
 | `"entity_heal"` | ja | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | nej | `player`, `effect`, `active_again` |
@@ -477,7 +488,7 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"piston_committed"` | nej | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | nej | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nej | `entity`, `world`, `pos`, `state`, `dropped` |
-| `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
+| `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`?, `face`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
 | `"explosion_blocks"` | ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | ja | `entity`, `target`*?, `was`?, `why`? |
@@ -504,7 +515,16 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"cloud_apply"` | ja | `entity`, `targets`* |
 | `"entity_moved"` | ja | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | ja | `entity`, `world`, `pos`, `kind` |
+| `"mob_totem"` | nej | `entity`, `hand`?, `saves`* |
 | `"portal_use"` | ja | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
+| `"entity_act"` | ja | `entity`, `world`, `act`, `other`?, `at`?, `word`*, `amount`*, `was`?, `data`*? |
+| `"entity_go"` | ja | `entity`, `world`, `act`, `other`?, `at`?, `amount`* |
+| `"piglin_barter"` | ja | `entity`, `world`, `item`, `items`* |
+| `"vehicle_meet"` | ja | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
+| `"mob_move"` | ja | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
+| `"vehicle_tick"` | nej | `entity`, `world` |
+| `"entity_track"` | ja | `player`, `entity`, `on` |
+| `"equipment_change"` | nej | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` och `"portal_touch"` utlöses när ticken slutar, för det som hände i den. Entiteten i `"entity_remove"` är borta då, så läs `body`. Till skillnad från `"entity_spawn"` utlöses `"entity_add"` även för det som laddas med sin chunk eller kommer från en annan dimension.
 
@@ -512,7 +532,62 @@ Det som gjorde skadan kan vara borta när en händelse nämner det: en snöboll 
 
 `"entity_air"`, `"vehicle_move"`, `"portal_touch"` och `"player_exhaustion"` kan utlösas varje tick för varje entitet de gäller. Håll de här hanterarna snabba.
 
-`"entity_spawn"` utlöses när en entitet kommer in i en värld, innan någon spelare ser den och i tid för att ändra den genom dess handtag. Avbryter du kommer den inte in. En mob som skulle bli en annan förblir då som den är, och föremålet som användes för att placera eller kasta entiteten förbrukas inte. Sätt `spends` till false för att låta spelaren behålla det de kastar. Det som sparats eller genererats med sin chunk eller kommer från en annan dimension utlöser den inte.
+`"entity_go"`, `"mob_move"`, `"vehicle_meet"` och `"vehicle_tick"` kan utlösas varje tick för varenda mobb eller farkost, så prenumerera bara där du behöver dem. Alla utom den första utlöses när ticken slutar, och det gör också `"entity_track"`, `"equipment_change"` och `"player_statistic"`. Avbryter du en av dem görs det som hände ogjort, eller så gäller svaret från nästa tick.
+
+`"entity_act"` täcker det som mobbar, spelare och andra entiteter gör och som inte har en egen händelse. `act` säger vad de gör, och vad de andra fälten betyder beror på det. Fält märkta med `*` i den här tabellen kan ändras.
+
+| `act` | Vad som händer | Fält |
+| --- | --- | --- |
+| `fall_in_love` | En spelare matar ett djur, och det är redo att para sig. | `other`: spelaren. `amount`*: i hur många ticks. |
+| `fertilize_egg` | En sköldpadda, en groda eller en sniffare parar sig och ska lägga ägg. | `other`: partnern. `amount`*: erfarenheten det ger. `data`: `breeder`, UUID för spelaren som matade den. |
+| `go_home` | En sköldpadda ger sig av till stranden där den lägger ägg. | |
+| `dig` | En sköldpadda börjar gräva ett bo. | `at`: var. |
+| `lay_eggs` | En sköldpadda lägger sina ägg. | `at`: var. `amount`*: hur många. |
+| `regrow_wool` | Ett får som ätit gräs får tillbaka sin ull. | |
+| `dye` | En spelare färgar ett får eller ett husdjurs halsband. | `other`: spelaren. `word`*: färgen. |
+| `sit_down`, `stand_up` | Ett husdjur, en räv eller en panda sätter sig eller reser sig. | |
+| `tell_death` | Ett husdjur dog, och ägaren ska just få veta det. | `other`: ägaren. `data`*: `message`, vad de får veta. |
+| `enter_block` | Ett bi går in i sin bikupa. | `at`: bikupan. |
+| `change_career` | En bybo får ett yrke eller förlorar det. | `word`*: yrket, `minecraft:none` när det går förlorat. |
+| `restock_trade` | En bybo fyller på ett byte. | `data`: bytet. |
+| `get_angry` | En zombifierad piglin blir arg. | `other`: på vem. `amount`*: i hur många ticks. |
+| `fall_asleep`, `wake_up` | En fladdermus somnar eller vaknar. | |
+| `shiver`, `warm_up` | En vandrare blir kall eller varm. | |
+| `ready_potion`, `drink_potion` | En häxa tar fram en brygd eller har druckit den. | `data`*: brygden. |
+| `throw_potion` | En häxa kastar en brygd. | `other`: på vem. `data`*: brygden. |
+| `notice_stare` | En enderman kollar om en spelare stirrar på den. | `other`: spelaren. `amount`*: 1 om den bryr sig, annars 0. |
+| `escape` | En enderman har teleporterat sig på egen hand. | `at`: var den var. `word`: varför, en av `runaway`, `stare`, `indirect` och `critical_hit`. |
+| `cast_spell` | En frammanare eller en illusionist kastar en besvärjelse. | `word`: besvärjelsen. |
+| `ignite` | En spelare tänder en creeper. | `other`: spelaren. `amount`*: hur många ticks tills den exploderar. |
+| `puff` | En blåsfisk blåser upp sig eller krymper. | `amount`: hur mycket, från 0 till 2. `was`: hur mycket innan. |
+| `choose_container` | En koppargolem väljer en behållare att gå till. | `at`: behållaren. |
+| `judge_item` | En koppargolem kollar om föremålet den bär ska ner i en behållare. | `at`: behållaren. `data`: föremålet. `word`*: `yes` eller `no`. |
+| `suspect` | En vakts ilska mot någon ändras. | `other`: mot vem. `amount`*: hur arg den är. `was`: hur arg den var. |
+| `appear` | En urväktare visar sig på en spelares skärm. | `other`: spelaren. |
+| `spring_trap` | En skeletthästs fälla löser ut. | |
+| `phase` | Enderdraken går in i en annan fas. | `amount`*: fasens nummer. `was`: den förra. |
+| `load_crossbow` | En mobb eller en spelare har laddat ett armborst. | `word`: `mainhand` eller `offhand`. `amount`*: 0 låter dem behålla ammunitionen. `data`: armborstet. |
+| `pose` | En mobb eller en spelare har bytt ställning. Det kan inte avbrytas. | `word`: ställningen. `amount`: dess nummer. `was`: den förra. |
+| `stick_arrows` | Antalet pilar som sitter fast i en mobb eller en spelare ändras. | `amount`*: hur många. `was`: hur många innan. |
+| `damage_item` | Något en mobb har på sig slits. | `word`: platsen. `amount`*: hur mycket. `data`: föremålet. |
+| `ride_jump` | En häst eller en kamel hoppar med sin ryttare. | `other`: ryttaren. `amount`: hur kraftigt. |
+| `merge_orb` | En erfarenhetsklot tar upp en annan. | `other`: den andra. |
+| `explode` | En fyrverkeriraket exploderar. | `at`: var. |
+| `name` | En spelare ger en entitet ett namn med en namnskylt. | `other`: entiteten. `data`*: `name`. `amount`*: 0 låter den försvinna av sig själv ändå. |
+| `lock_age` | En spelare hindrar ett ungt djur från att växa upp, eller låter det växa igen. | `other`: djuret. `amount`: 1 eller 0. `word`: handen. `data`: föremålet. |
+| `change_frame` | En spelare sätter något i en föremålsram, vrider det eller tar ut det. | `other`: ramen. `word`: `place`, `rotate` eller `remove`. `data`*: föremålet. |
+| `smash` | En spelare träffar en entitet med en stridsklubba efter ett fall. | `other`: entiteten. `amount`*: 1 om det är en krossattack, annars 0. `data`: stridsklubban. |
+| `lower_shield` | Ett slag sätter en spelares sköld ur spel. | `other`: vem som slog. `amount`*: i hur många ticks. |
+| `ready_arrow` | En båge eller ett armborst väljer en pil som spelaren bär på. | `data`: pilen. Avbryter du blir det nästa pil. |
+| `reset_cooldown` | En spelares attack börjar laddas om efter ett slag. | `other`: vem de slog. `amount`: hur långt den var laddad, från 0 till 1. |
+| `wait_for_xp` | En spelare väntar innan de plockar upp nästa klot. | `amount`*: hur många ticks. |
+| `spectate`, `stop_spectating` | En åskådare börjar eller slutar se genom en entitets ögon. | `other`: entiteten. |
+
+`"entity_go"` är detsamma för hur mobbar tar sig fram. `act` är `find_path` (`at` är vart vägen leder, `other` vem den är ute efter), `jump`, eller det som ett slem gör: `wander`, `swim`, `chase` (`other` är vem) och `turn` (`amount`* är riktningen i grader).
+
+En del av detta frågar mobbar om gång på gång, som en blick, en besvärjelse eller ett slems väg. Då gäller svaret från deras nästa tick.
+
+`"entity_spawn"` utlöses när en entitet kommer in i en värld, innan någon spelare ser den och i tid för att ändra den genom dess handtag. Avbryter du kommer den inte in. En mob som skulle bli en annan förblir då som den är, och föremålet som användes för att placera eller kasta entiteten förbrukas inte. Sätt `spends` till false för att låta spelaren behålla det de kastar. Det som sparats eller genererats med sin chunk eller kommer från en annan dimension utlöser den inte. Det som en plugins anrop skapar direkt utlöser den när anropet är slut. Då finns det redan i världen, och avbryter du tas det bort igen.
 
 `"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` och `"hanging_break"` utlöses innan det sker, så allt förblir som det är när du avbryter. Samma sak kan komma igen direkt: en mob som står i eld brinner längre för varje tick, och en som inte får ha ett mål letar efter ett igen. Se till att de här hanterarna är snabba.
 
@@ -520,9 +595,9 @@ Det som gjorde skadan kan vara borta när en händelse nämner det: en snöboll 
 
 `"entity_knockback"` utlöses innan ett slag eller en explosion knuffar en mob eller en spelare. Ett slag kan knuffa två gånger, en gång för själva slaget och en gång för språng eller en förtrollning, och utlöser den varje gång. Sätt `push` för att ändra det som läggs till rörelsen.
 
-`"entity_damage"` utlöses när en spelare eller en mobb just ska skadas. Den är inte immun mot träffen, och dess sköld, rustning och skadenedkylning har inte gjort något ännu. Om du avbryter är det som om träffen aldrig kom: ingen skada, knuff, inget ljud och ingen nedkylning. `amount` är skadan före sköld och rustning. `knockback` är knuffen som följer med skadan, 0.4 eller 0, utan den extra knuffen från en sprint, en förtrollning eller en explosion. Sätt dem till ett ändligt tal, minst 0. En träff som nedkylningen ignorerar utlöser den inte, så att stå i lava utlöser den inte varje tick. För en starkare träff under nedkylningen är `amount` bara det som går utöver den förra träffen. Senare träffar mäts mot träffen som den kom, vad en hanterare än gjorde av den. Skada som en plugin ger med `entity_damage` utlöser den också. `/kill` och att falla ur världen utlöser den också, så en hanterare som avbryter alla träffar stoppar även dem. `attacker` är entiteten som orsakade träffen, till exempel skytten för en pil, och hanterare kan läsa den. En pil som ingen har skjutit är sin egen `attacker`. Fältet saknas när ingen orsakade träffen eller när den som gjorde det är borta. Om en plugin gör anspråk på `invulnerability` utlöser en träff på en spelare den även under nedkylningen, eftersom anspråket avgör senare. Rustningsställ, båtar, gruvvagnar, hängande entiteter, endkristaller, föremål och egna entitetstyper utlöser den inte. En egen entitetstyp har ett eget [återanrop `hurt`](registries.md). För att ändra rustning, sköldar eller nedkylningen gör du anspråk på [leverantören `"combat"`](providers.md#combat).
+`"entity_damage"` utlöses när en spelare eller en mobb just ska skadas. Den är inte immun mot träffen, och dess sköld, rustning och skadenedkylning har inte gjort något ännu. Om du avbryter är det som om träffen aldrig kom: ingen skada, knuff, inget ljud och ingen nedkylning. `amount` är skadan före sköld och rustning. `knockback` är knuffen som följer med skadan, 0.4 eller 0, utan den extra knuffen från en sprint, en förtrollning eller en explosion. Sätt dem till ett ändligt tal, minst 0. `guards` är det som skölden, rustningen, effekterna och förtrollningarna ska ta av `amount`. Sätt `final` för att få exakt så mycket avdraget i stället. En träff som nedkylningen ignorerar utlöser den inte, så att stå i lava utlöser den inte varje tick. För en starkare träff under nedkylningen är `amount` bara det som går utöver den förra träffen. Senare träffar mäts mot träffen som den kom, vad en hanterare än gjorde av den. Skada som en plugin ger med `entity_damage` utlöser den också. `/kill` och att falla ur världen utlöser den också, så en hanterare som avbryter alla träffar stoppar även dem. `attacker` är entiteten som orsakade träffen, till exempel skytten för en pil, och hanterare kan läsa den. En pil som ingen har skjutit är sin egen `attacker`. Fältet saknas när ingen orsakade träffen eller när den som gjorde det är borta. Om en plugin gör anspråk på `invulnerability` utlöser en träff på en spelare den även under nedkylningen, eftersom anspråket avgör senare. Rustningsställ, båtar, gruvvagnar, hängande entiteter, endkristaller, föremål och egna entitetstyper utlöser den inte. En egen entitetstyp har ett eget [återanrop `hurt`](registries.md). För att ändra rustning, sköldar eller nedkylningen gör du anspråk på [leverantören `"combat"`](providers.md#combat).
 
-`"entity_death"` utlöses när en mobb dör. `killer` är spelaren som skadade den under de senaste 100 tickarna, och `weapon` det som hen höll när den dog. `source`, `attacker` och `direct` läses som i `"player_death"`. Att ändra `drops` och `xp` ändrar vad som faller. En spelares död utlöser `"player_death"` i stället.
+`"entity_death"` utlöses när en mobb håller på att dö. `killer` är spelaren som skadade den under de senaste 100 tickarna, och `weapon` det som hen höll när den dog. `source`, `attacker` och `direct` läses som i `"player_death"`. Att ändra `drops` och `xp` ändrar vad som faller. En spelares död utlöser `"player_death"` i stället. Avbryter du händelsen lever mobben vidare med `revive` i hälsa, och inget släpps, men den som dödade den har redan fått dödandet tillgodoräknat, dödsljudet har hörts och en plundrare har lämnat sin räd. Före en död frågar `"player_totem"` eller `"mob_totem"` om en Totem of Undying räddar dem. Sätt `saves` till true för att rädda dem utan en.
 
 `"explosion"` utlöses innan en explosion bryter block och skadar entiteter. Ta bort block ur `blocks` för att skona dem; de du lägger till ignoreras. Ändrar du `power` räknas blocken ut på nytt, och `blocks` ignoreras. Avbryter du den stoppas allt, även ljudet. `cause` följer numren i [`world_guards_set`](api/world.md#world_guards_set), som håller explosioner borta från en plats utan ett anrop.
 
@@ -609,6 +684,10 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"game_event"` | ja | `world`, `pos`, `at`, `event`, `radius`*, `actor`? |
 | `"rule_change"` | ja | `world`, `rule`, `was`, `value`*, `reason`, `actor`? |
 | `"time_skip"` | ja | `world`, `clock`, `reason`, `time`, `amount`* |
+| `"raid_change"` | ja | `world`, `what`, `raid`, `reason`, `actor`?, `raiders`?, `leader`?, `winners`? |
+| `"border_change"` | ja | `world`, `what`, `was`, `size`*, `ticks`*, `from`, `to`* |
+| `"structure_locate"` | ja | `world`, `from`, `structures`*, `radius`*, `found`*? |
+| `"difficulty_change"` | nej | `world`, `difficulty`, `reason`, `actor`? |
 | `"world_load"` | nej | `world`, `name`, `plugin` |
 | `"world_unload"` | nej | `world`, `name`, `plugin` |
 | `"terrain_wanted"` | nej | `plugin` |
@@ -621,6 +700,16 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"block_cook"` | ja | `world`, `pos`, `what`, `item`, `result`*?, `recipe`, `slot`, `ticks`*, `total`*, `source`, `actor`? |
 | `"block_destroy"` | ja | `world`, `pos`, `was`, `state`, `effect`*, `drops`*, `source`, `actor`? |
 | `"block_ring"` | ja | `world`, `pos`, `what`, `instrument`*?, `note`*?, `side`?, `entities`?, `source`, `actor`? |
+| `"beacon_effect"` | ja | `world`, `pos`, `player`, `effect`*, `primary` |
+| `"anvil_damage"` | ja | `world`, `pos`, `player`, `was`, `state`* |
+| `"target_hit"` | ja | `world`, `pos`, `entity`, `side`, `signal`* |
+| `"vault_change"` | ja | `world`, `pos`, `what`, `was`, `state`, `item`*?, `actor`? |
+| `"block_loot"` | ja | `world`, `pos`, `table`, `items`*, `actor`? |
+| `"block_hears"` | nej | `world`, `pos`, `event`, `hears`*, `actor`? |
+| `"lock_check"` | nej | `world`, `pos`, `player`, `item`*?, `result`*, `message`*?, `sound`* |
+| `"egg_form"` | ja | `world`, `pos`, `was`, `state`* |
+| `"block_shear"` | ja | `player`, `pos`, `item`, `hand`, `items`* |
+| `"beacon_change"` | ja | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 
 `"brew_start"` utlöses en gång när ett bryggställ använder en bränsleladdning för en ny omgång. Det initiala `ticks` återspeglar bränslehastigheten. Sätt det till ett heltal från 1 till 32767 för att uppdatera bryggningen och förloppsindikatorn tillsammans. En sparad bryggning fortsätter utan en ny start. Bryggstället kontrollerar de faktiska recepten igen före `"brew"`.
 
@@ -658,7 +747,11 @@ Ett plugin med `whole_world` når blocken och entiteterna i alla världar, och s
 
 `"rule_change"` och `"time_skip"` körs i den globala instansen på serverns tickbudget, innan regeln eller klockan ändras. Det som ett plugin ändrar självt utlöses när ticken är slut. `"game_event"` och `"fluid_change"` körs på tickbudgeten i blockets region. `"game_event"` utlöses för nästan varje steg och varje block som ändras, så titta på `event` först. `"chunk_view"` utlöses i slutet av en tick för varje spelare vars chunkar ändrades i den. `"chunk_entities"` utlöses när en chunks sparade entiteter är i världen, och igen innan de sparas och lämnar den.
 
+`"raid_change"`, `"border_change"`, `"structure_locate"` och `"difficulty_change"` körs i den globala instansen på serverns tickbudget. En räd kan bara stoppas vid sin `trigger`, och en gräns vid `size` och `center`. Det en plugin själv ändrar av en gräns eller svårighetsgraden utlöses när anropet är över, så gränsen den läser direkt efteråt är fortfarande den som den satte. `"structure_locate"` är för kommandon, delfiner och enderögon, inte för det en plugin själv letar efter. Sökningen håller upp servern, och `found` svarar utan en.
+
 `"loot_generate"`, `"crafter_craft"`, `"block_cook"`, `"block_destroy"` och `"block_ring"` körs på tickbudgeten i blockets region, innan något av det händer. `"block_destroy"` är för block som går sönder av sig själva eller av ett kommando; en spelare som bryter ett utlöser `"block_break"`. `"map_ready"` och `"map_wanted"` körs i den globala instansen i slutet av en tick. `"map_wanted"` utlöses bara för kartor som ett plugin har sagt att det ritar, med `map_change`.
+
+`"beacon_effect"`, `"beacon_change"`, `"anvil_damage"`, `"target_hit"`, `"vault_change"`, `"block_loot"`, `"block_hears"`, `"lock_check"`, `"egg_form"` och `"block_shear"` körs på tickbudgeten i blockets region, innan något av det händer. `"block_hears"` kan komma många gånger per tick nära en sensor, så gör lite i den. Den börjar med om blocket skulle höra händelsen, och `hears` ändrar det åt båda hållen, men en vägg av ull stänger den ändå ute. `"beacon_effect"` utlöses för varje spelare inom räckhåll och varje effekt. `"lock_check"` utlöses inte för det en plugin öppnar.
 
 `"world_load"` och `"world_unload"` körs i den globala instansen på serverns tickbudget, när anropet som öppnade eller stängde världen är över, även för pluginen som gjorde det. De utlöses för världar som plugins öppnar och stänger medan servern kör, inte för serverns egna när den startar och stannar. I `"world_unload"` är världen borta, så gå efter `name`: `world` säger bara vilket handtag den hade.
 
@@ -697,4 +790,4 @@ En plugin hör `"plugin_enabled"` för andra pluginer som laddats klart efter de
 
 En bekräftad omladdning skickar `"plugin_disabled"` med `reason` satt till `reload`, sedan `"plugin_enabled"`. En nekad laddning eller ersättning ger ingen notifiering om aktivering eller omladdning. När ett fel inaktiverar en plugin hör observatörer `budget` för en gräns för tid eller bränsle och `faults` för en panik eller misslyckad status. Värden levererar dessa utanför det misslyckade anropet, vid nästa tick eller före en omladdning eller avstängning. Ett lyssnarfel väntar tills den aktuella notifieringen är klar. Den slutliga avstängningen körs i omvänd ordning och rapporterar `unload` bara till lyssnare som fortfarande körs. En reversibel överlämning skickar inga urladdningsnotifieringar.
 
-Utlöses i dag: `"advancement_criterion"`, `"advancement_done"`, `"arrow_pickup"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_cook"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"datapack_reload"`, `"deep_sleep"`, `"effect_apply"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"login_profile"`, `"loot_generate"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"move_failed"`, `"orb_pickup"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_transfer"`, `"player_use_item"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"recipe_discover"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"structure_grow"`, `"swap_hands"`, `"tab_complete"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"vehicle_damage"`, `"vehicle_move"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"xp_bottle"`. Servern utlöser inte de andra händelserna ännu.
+Utlöses i dag: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_cook"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loot_generate"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_totem"`, `"move_failed"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"raid_change"`, `"recipe_discover"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"world_unload"`, `"world_unload"`, `"world_unload"`, `"xp_bottle"`, `"xp_bottle"`. Servern utlöser inte de andra händelserna ännu.

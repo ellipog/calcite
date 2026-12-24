@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling är ett ord och ett NBT-compound med det den behöver, vars nycklar kan utelämnas där inget annat sägs. En entitet i det är dess handtag som en long, `at` och `to` är listor med tre double-värden, `pos` är en int-array med tre tal och en text är en komponents NBT.
 
-En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
+En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_spawn"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
 
 I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. En native-plugins handlingar väntar alltid tills dess anrop är slut.
 
@@ -181,7 +181,7 @@ De här är för alla entiteter:
 | --- | --- | --- |
 | `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. |
 | `attribute` | Ändrar ett attribut. | `attribute` och en av `base`, ett double-värde, `reset`, `add`, en modifierares id med `amount` och `operation`, eller `remove`, en modifierares id. En modifierare som läggs till med `keep` 0 sparas inte. |
-| `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. |
+| `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. Med `told` körs inte pluginens egna hanterare av `"entity_damage"`. |
 | `kill` | Dödar den. | `type`. |
 | `effect`, `remove_effect` | Ger en mobbeffekt eller tar bort en. Svarar med `changed`. | `id`, `duration` i tickar, `amplifier` och `flags`, som i `entity_add_effect`. `remove_effect` utan `id` tar bort alla. |
 | `ride` | Sätter den på något eller får av den. Returnerar `conflict` där det inte går. | `on`, eller inget för att kliva av. |
@@ -212,6 +212,7 @@ De här är för spelare:
 | `respawn_point` | Sätter var spelaren återuppstår, eller glömmer det. | `pos`, `dimension`, `yaw`, `pitch` och `forced`. |
 | `sleep`, `wake` | Lägger spelaren i en säng eller väcker spelaren. `sleep` svarar med `slept`. | `pos`, och `forced` för att sova vad klockan än är. |
 | `sleep_ignored` | Låter natten gå utan spelaren. | `on`. |
+| `open_sign` | Öppnar redigeraren för en skylt i spelarens värld, när anropet är klart. | `pos`, och `front`, 0 för baksidan. |
 | `camera` | Får en åskådare att se ut från något. | `to`, eller inget för de egna ögonen. |
 | `stat` | Sätter en statistik. | `kind`, `value` och `count`. |
 | `cooldown` | Sätter hur länge ett föremål inte kan användas. | `group` och `ticks`. |
@@ -236,6 +237,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Andra block. | `pos` och `state`, eller `blocks`, en int-array med `x`, `y`, `z` och tillstånd för vart och ett. |
 | `show_tile` | Andra data i en blockentitet. | `pos`, `type` och `data`. |
+| `show_sign` | Redigeraren för en skylt som inte behöver finnas. Det spelaren skriver kommer tillbaka som `"sign_written"`. | `pos`, och `front`, 0 för baksidan. |
 | `show_crack` | Ett block som bryts. | `pos`, `id`, ett tal för varje block som visas, och `stage`, 0 till 9. |
 | `show_level_event` | En nivåhändelse. | `pos`, `event` och `data`, eller `record`, skivan som föremål där en händelse tar dess låt. |
 | `show_map` | Det som är på en karta. | `map`, `scale`, `locked`, `icons`, var och en med `type`, `x`, `y`, `rotation` och kanske `name`, och `x`, `y`, `width`, `height` och `colors`, den del av bilden som ändras. |
@@ -278,6 +280,9 @@ Och för en värld, med `world_act`:
 | --- | --- | --- |
 | `get_ray` | Det första blocket en linje träffar: `at`, `block` och `face`. | `from`, `to`, `solid`, 1 för bara det som är i vägen för rörelse, och `fluids`, 1 för källor och 2 för alla. |
 | `get_near` | `entities`, handtagen för det som är i en låda, och `boxes`, sex double-värden för vart och ett. | `box`, sex double-värden. |
+| `get_structure` | ID:t för den närmaste strukturen, `found`, och var den är, `at`, eller inget. | `pos`, `of`, en lista med struktur-ID:n, `radius`, hur många av rutorna den placeras i det ska letas utåt, 100 om den utelämnas, och `unexplored`, 1 för en som ingen utforskarkarta har lett till än. |
+| `get_biome` | ID:t för det närmaste biomet, `found`, och var det är, `at`, eller inget. | `pos`, `of`, en lista med biom-ID:n, `radius` i block, och stegen det letas i, `across` och `up`, 32 och 64 om de utelämnas. |
+| `get_poi` | Typerna för intressepunkterna runt omkring, `found`, och var var och en är, `at`. | `pos`, `of`, en lista med typ-ID:n, `radius` i block, högst 4096, och `taken`, 0 för dem med plats kvar och 1 för dem någon håller. |
 | `get_burn` | Hur många `ticks` ett föremål brinner som bränsle, 0 för ett som inte brinner. En masugn eller en rökugn förbrukar det snabbare. | `item`, föremålet. |
 | `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |
 
@@ -290,7 +295,7 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | För | Ord |
 | --- | --- |
 | Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte. |
-| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. |
+| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
 | Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. `shot_from`, dispensern den kom ut ur, en int array på tre. |
 | Mobbar, rustningsställ | `most_air`, hur många tickar den kan hålla andan. `arrow_ticks` och `stinger_ticks`, hur länge tills nästa faller ut. `body_yaw`, vart kroppen är vänd. `uses_portals`, 0 för att hålla den borta från portaler. `riptiding`, om den snurrar som med vattenström, även en spelares. Bara för läsning: `forwards`, `sideways` och `upwards`, hur den styr. |
 | Mobbar | `aware`, 0 för att den inte ska göra något av sig själv, även om den fortfarande faller och kan knuffas. `aggressive`, om den ser redo ut att anfalla. `idle_ticks`, hur länge den inte har haft någon spelare i närheten, vilket till slut låter den försvinna. `burns_in_day`, om dagsljus bränner den. `raid_ticks_outside`, hur länge den har varit borta från sin räd. Bara för läsning: `stays_in_peaceful`. `floats`, `opens_doors` och `passes_doors`, om dess vägar går genom vatten, stängda dörrar och öppna dörrar. |

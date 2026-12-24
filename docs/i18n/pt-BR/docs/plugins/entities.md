@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 Uma ação é uma palavra e um composto NBT com o que ela precisa, cujas chaves podem ser omitidas onde nada mais for dito. Nele, uma entidade é o handle como long, `at` e `to` são listas de três double, `pos` é um array de três int e um texto é o NBT de um componente.
 
-Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
+Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela, exceto que o que ela gerou dispara `"entity_spawn"` quando a chamada termina. Se outro plugin trata `"entity_damage"`, `hurt` também espera até lá, para que ele possa impedir. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
 
 No handler de um evento, o servidor está no meio de um passo, então ali uma ação é feita quando o passo termina, e a resposta é `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` e `"player_join"` são diferentes: ali as ações são feitas na hora. As ações de um plugin nativo sempre esperam o fim da chamada.
 
@@ -181,7 +181,7 @@ Estas são para qualquer entidade:
 | --- | --- | --- |
 | `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
 | `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. |
-| `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. |
+| `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. Com `told`, os manipuladores de `"entity_damage"` do próprio plugin não são executados. |
 | `kill` | Mata a entidade. | `type`. |
 | `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
 | `ride` | Monta a entidade em algo ou a desmonta. Retorna `conflict` onde não dá. | `on`, ou nada para desmontar. |
@@ -212,6 +212,7 @@ Estas são para jogadores:
 | `respawn_point` | Define onde ele renasce, ou esquece isso. | `pos`, `dimension`, `yaw`, `pitch` e `forced`. |
 | `sleep`, `wake` | Põe o jogador na cama ou o acorda. `sleep` responde `slept`. | `pos`, e `forced` para dormir a qualquer hora. |
 | `sleep_ignored` | Deixa a noite passar sem contar com o jogador. | `on`. |
+| `open_sign` | Abre o editor de uma placa do mundo dele, quando a chamada termina. | `pos`, e `front`, 0 para o verso. |
 | `camera` | Faz um espectador olhar a partir de algo. | `to`, ou nada para os próprios olhos. |
 | `stat` | Define uma estatística. | `kind`, `value` e `count`. |
 | `cooldown` | Define por quanto tempo um item não pode ser usado. | `group` e `ticks`. |
@@ -236,6 +237,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Outros blocos. | `pos` e `state`, ou `blocks`, um array de int com `x`, `y`, `z` e estado de cada um. |
 | `show_tile` | Outros dados em uma entidade de bloco. | `pos`, `type` e `data`. |
+| `show_sign` | O editor de uma placa que não precisa existir. O que ele escreve volta como `"sign_written"`. | `pos`, e `front`, 0 para o verso. |
 | `show_crack` | Um bloco sendo quebrado. | `pos`, `id`, um número para cada bloco mostrado, e `stage`, de 0 a 9. |
 | `show_level_event` | Um evento de nível. | `pos`, `event` e `data`, ou `record`, o item do disco cuja música um evento usa. |
 | `show_map` | O que está em um mapa. | `map`, `scale`, `locked`, `icons`, cada um com `type`, `x`, `y`, `rotation` e talvez `name`, e `x`, `y`, `width`, `height` e `colors`, a parte da imagem que muda. |
@@ -278,6 +280,9 @@ E de um mundo, com `world_act`:
 | --- | --- | --- |
 | `get_ray` | O primeiro bloco que uma linha encontra: `at`, `block` e `face`. | `from`, `to`, `solid`, 1 para só o que impede a passagem, e `fluids`, 1 para fontes e 2 para qualquer um. |
 | `get_near` | `entities`, os handles do que está em uma caixa, e `boxes`, seis double para cada um. | `box`, seis double. |
+| `get_structure` | O ID da estrutura mais próxima, `found`, e onde ela está, `at`, ou nada. | `pos`, `of`, uma lista de IDs de estruturas, `radius`, até quantas das casas em que ela é colocada procurar, 100 se faltar, e `unexplored`, 1 para uma a que nenhum mapa de explorador levou ainda. |
+| `get_biome` | O ID do bioma mais próximo, `found`, e onde ele está, `at`, ou nada. | `pos`, `of`, uma lista de IDs de biomas, `radius` em blocos, e os passos da busca, `across` e `up`, 32 e 64 se faltarem. |
+| `get_poi` | Os tipos dos pontos de interesse em volta, `found`, e onde está cada um, `at`. | `pos`, `of`, uma lista de IDs de tipos, `radius` em blocos, no máximo 4096, e `taken`, 0 para os que têm lugar e 1 para os que alguém ocupa. |
 | `get_burn` | Quantos `ticks` um item queima como combustível, 0 se não queima. Um alto-forno ou um defumador o gasta mais rápido. | `item`, o item. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
 
@@ -290,7 +295,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Para | Palavras |
 | --- | --- |
 | Jogadores | `ticks`, há quanto tempo estão aqui. `exp_ticks`, quanto falta para poderem pegar experiência de novo. `affects_spawning`, 0 para que nada surja por causa deles. `flying_fall_damage`, 1 para que quedas os machuquem mesmo que possam voar, -1 até um plugin definir. `floating_ticks`, há quanto tempo estão suspensos no ar, o que os desconecta. Só para ler: `view_chunks`, o que `view_distance` definiu. |
-| Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. `pose_locked` e `freeze_locked`, 1 para manter a pose, ou o quanto está congelada, como está. Só para mudar: `stance`, o número da pose. |
+| Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. `pose_locked` e `freeze_locked`, 1 para manter a pose, ou o quanto está congelada, como está. Só para mudar: `stance`, o número da pose. Só para ler: `slots`, quais espaços de equipamento pode usar agora mesmo, somados: mão principal 1, mão secundária 2, pés 4, pernas 8, peito 16, cabeça 32, corpo 64, sela 128. |
 | Todas menos jogadores | `ticks`, há quanto tempo ela vive. `saved`, 0 para deixá-la fora do salvamento do mundo. `no_physics`, 1 para que atravesse blocos. `incendiary`, se a explosão deixa fogo, ausente até um plugin definir. `shot_from`, o ejetor de onde ela saiu, um int array de três. |
 | Mobs, suportes de armaduras | `most_air`, por quantos ticks prende a respiração. `arrow_ticks` e `stinger_ticks`, quanto falta para a próxima cair. `body_yaw`, para onde o corpo está virado. `uses_portals`, 0 para mantê-la fora de portais. `riptiding`, se ela gira como a Correnteza faz, a de um jogador também. Só para ler: `forwards`, `sideways` e `upwards`, como ela se dirige. |
 | Mobs | `aware`, 0 para que não faça nada por conta própria, embora ainda caia e possa ser empurrado. `aggressive`, se parece pronto para atacar. `idle_ticks`, há quanto tempo está sem um jogador por perto, depois do que pode desaparecer. `burns_in_day`, se a luz do dia o queima. `raid_ticks_outside`, há quanto tempo está longe da sua invasão. Só para ler: `stays_in_peaceful`. `floats`, `opens_doors` e `passes_doors`, se os caminhos passam por água, portas fechadas e portas abertas. |
