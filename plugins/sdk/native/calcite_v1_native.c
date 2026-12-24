@@ -3160,4 +3160,12 @@ int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t as
     return t->argument_look(t->host, ctx, ask_ptr, ask_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 441u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_data_packs) + sizeof(t->server_data_packs) || t->server_data_packs == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_data_packs(t->host, ctx, refresh, out_ptr, out_cap);
+}
+
 #endif

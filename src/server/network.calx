@@ -56,6 +56,7 @@ import protocol.wire.{DecodeError, Reader, Writer, Wire, WireText, Packet, write
 import random.any.{AnyPositional, AnyRandom}
 import random.legacy.{LegacyRandom}
 import random.worldgen.{WorldgenRandom}
+import pack.meta.{Compatibility}
 import pack.repository.{Found, Repository, Setup as PackSetup, Source as PackSource, default_place, discover, missing_flags, new_packs, pack_list, rebuild_selected, reopen, selected_found}
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
@@ -295,7 +296,7 @@ import std.time.{Instant, ThreadClock, Timestamp}
 import std.panic.{pop_context, push_context_values}
 import storage.entities.{logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
-import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn, VANILLA_FEATURES}
+import storage.level.{DataPacks, LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn, VANILLA_FEATURES, feature_ids}
 import storage.symlinks.{AllowList}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest, piece_box}
 import storage.region.{Compression}
@@ -12144,6 +12145,8 @@ pub struct Network {
     // The players' lists as plugins read them, and the lists' revision they were written at.
     lists_told: List<Shared<List<u8>>> = List<Shared<List<u8>>>()
     lists_revision: u64 = 0
+    // The data packs as plugins read them, none since they last changed (CAL-2839).
+    packs_told: Shared<List<u8>>? = none
     deferred_effect_writes: DeferredEffectWrites = DeferredEffectWrites()
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
@@ -39436,9 +39439,11 @@ impl Network {
         for d in self.world.dims { if d.inactive { gone += 1 } }
         let now = (self.plugin_hosts, self.access.op_revision, self.settings.online_mode, self.world.settings.max_players, (self.world.dims.len(), gone))
         let settings = self.settings_now()
-        if self.facts_told == some(now) and self.settings_told == some(settings) { return }
+        if self.facts_told == some(now) and self.settings_told == some(settings) and self.packs_told != none { return }
         self.facts_told = some(now)
         self.settings_told = some(settings)
+        let packs = self.packs_told.copy() ?? self.packs_shown()
+        self.packs_told = some(packs.copy())
         if self.lists_told.is_empty() or self.lists_revision != self.access.revision {
             self.lists_revision = self.access.revision
             self.lists_told = []
@@ -39456,7 +39461,7 @@ impl Network {
         }
         let names = self.names_told.copy() ?? Shared(root_names(full_tree_for(self.world_features())))
         self.names_told = some(names.copy())
-        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), commands: names, ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy() }
+        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), commands: names, ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy(), packs: packs }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 
@@ -48562,6 +48567,7 @@ impl Network {
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
         if what == "argument" { return self.plugin_argument(with) }
+        if what == "data_packs" { return self.plugin_packs(with) }
         if what == "get_heard" {
             // Whether plugins listen to what an explosion does, so one of a plugin's waits.
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
@@ -135958,6 +135964,7 @@ impl Network {
             setup.disable_plugin(plugin)
         }
         let id = "plugin/{plugin}"
+        self.packs_told = none
         if let known = mut self.packs_known {
             known.retain(|p| p.id != id)
         }
@@ -135968,6 +135975,7 @@ impl Network {
 
     /// Sets the packs known at startup from the boot cache without re-reading vanilla data.
     pub fn set_known_packs(mut self, packs: own List<Found>) {
+        self.packs_told = none
         self.packs_known = some(packs)
     }
 
@@ -135976,6 +135984,7 @@ impl Network {
     /// `datapack list` finds them again (CAL-1178).
     pub fn find_packs_at_start(mut self) {
         if let repository = self.found_packs(false) {
+            self.packs_told = none
             self.packs_known = some(repository.packs.copy())
         }
     }
@@ -135987,6 +135996,7 @@ impl Network {
     fn refind_packs(mut self) -> Repository? {
         let current = self.selected_ids()
         let repository = self.found_packs(true) else return none
+        self.packs_told = none
         self.packs_known = some(repository.packs.copy())
         self.packs_selected = some(rebuild_selected(current, repository.packs))
         return some(repository)
@@ -136042,6 +136052,51 @@ impl Network {
             return d.features
         }
         return 0
+    }
+
+    // `server_data_packs` (CAL-2839) in the server scope: found again first if `refresh` says so.
+    fn plugin_packs(mut self, with: Tag) -> LiveAnswer {
+        let Tag.Compound(asked) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+        if let Tag.Byte(1) = asked.find("refresh") { _ = self.refind_packs() }
+        return LiveAnswer.Done(self.packs_tag())
+    }
+
+    // The same for where a call only has what plugins were told.
+    fn packs_shown(mut self) -> Shared<List<u8>> {
+        var bytes = List<u8>()
+        self.packs_tag().write_any(mut bytes)!
+        return Shared(bytes)
+    }
+
+    // The packs the repository has, and the IDs of those on, in the order they load.
+    fn packs_tag(mut self) -> Tag {
+        let on = self.selected_packs().map(|p| p.id.copy())
+        var packs = List<Tag>()
+        for p in self.known_packs() {
+            var one = JavaHashMap<String, Tag>()
+            one.insert(String("id"), Tag.Str(p.id.copy()))
+            one.insert(String("title"), pack_title(p).to_nbt())
+            one.insert(String("description"), p.meta.description.to_nbt())
+            one.insert(String("shown"), pack_link(p, on.contains(p.id), self.locale).to_nbt())
+            one.insert(String("source"), Tag.Str(String(match p.source {
+                PackSource.BuiltIn => "built_in",
+                PackSource.Feature => "feature",
+                PackSource.World => "world",
+                PackSource.Plugin => "plugin",
+            })))
+            one.insert(String("compatibility"), Tag.Str(String(match p.meta.compatibility {
+                Compatibility.Compatible => "compatible",
+                Compatibility.TooOld => "too_old",
+                Compatibility.TooNew => "too_new",
+                Compatibility.Unknown => "unknown",
+            })))
+            one.insert(String("features"), Tag.List(feature_ids(p.meta.features).map(|id| Tag.Str("{id}"))))
+            packs.push(Tag.Compound(one))
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("packs"), Tag.List(packs))
+        out.insert(String("enabled"), Tag.List(on.map(|id| Tag.Str(id.copy()))))
+        return Tag.Compound(out)
     }
 
     // `datapack list enabled`, `listEnabledPacks` (D573): the packs found again, as
@@ -136312,6 +136367,7 @@ impl Network {
             self.level_data = some(data)
         }
         // The repository's on are the world's again, `setSelected` (CAL-1178).
+        self.packs_told = none
         self.packs_selected = none
         self.save_players()
         let was_advancements = self.world.advancements.copy()
@@ -180234,6 +180290,15 @@ fn player_has_slot(id: i32) -> bool {
     return (id >= 0 and id < 36) or (id >= 98 and id <= 106 and id != 104) or (id >= 200 and id < 227) or id == 499 or (id >= 500 and id < 504)
 }
 
+// `ServerPacksSource`'s titles, and `FolderRepositorySource`'s, the folder's or file's name.
+fn pack_title(p: Found) -> Component {
+    return match p.source {
+        PackSource.BuiltIn => Component.translatable("dataPack.vanilla.name", []),
+        PackSource.Feature | PackSource.Plugin => Component.literal(p.id.copy()),
+        PackSource.World => Component.literal(if p.id.starts_with("file/") { p.id["file/".len()..] } else { p.id.copy() }),
+    }
+}
+
 // `PackLocationInfo.createChatLink` (D573): the pack's ID as its source decorates it,
 // `pack.nameAndSource` in gray, in brackets, green where it's on and red where it isn't; a
 // shift-click puts its ID in the chat box as an argument writes it, and pointing at it shows its
@@ -180245,15 +180310,9 @@ fn pack_link(p: Found, enabled: bool, loc: Locale) -> Component {
         PackSource.World => Component.translatable("pack.source.world", []),
         PackSource.Plugin => Component.literal(plugin_pack_source(loc)),
     }
-    // `ServerPacksSource`'s titles, and `FolderRepositorySource`'s, the folder's or file's name.
-    let title = match p.source {
-        PackSource.BuiltIn => Component.translatable("dataPack.vanilla.name", []),
-        PackSource.Feature | PackSource.Plugin => Component.literal(p.id.copy()),
-        PackSource.World => Component.literal(if p.id.starts_with("file/") { p.id["file/".len()..] } else { p.id.copy() }),
-    }
     let decorated = Component.translatable("pack.nameAndSource", [Component.literal(p.id.copy()), from]).colored("gray")
     var hover = Component.empty()
-    hover.extra.push(title)
+    hover.extra.push(pack_title(p))
     hover.extra.push(Component.literal("\n"))
     hover.extra.push(p.meta.description.copy())
     var link = Component.translatable("chat.square_brackets", [decorated]).colored(String(if enabled { "green" } else { "red" }))

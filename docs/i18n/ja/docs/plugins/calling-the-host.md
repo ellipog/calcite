@@ -67,6 +67,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
 | `server_data_version` | ゲームが保存データの形式に付けている番号。バージョンごとに増え、26.4.1 では 5141 です。 | |
+| `server_data_packs` | サーバーが見つけたデータパックと、そのうち有効なもの。NBTです。`refresh`を指定すると先に探し直します。それができるのはサーバースコープだけです。 | ほかのスコープで`refresh`を指定すると`wrong_scope`、サーバーの準備ができていない間は`wrong_phase`。 |
 | `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
 | `random_bytes` | 同じストリームからの `len` バイト。net スコープでは使えません。 | 65,536 バイトを超えると `bad_argument`。 |
 

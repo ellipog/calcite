@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 441u
+#define CALCITE_V1_FN_COUNT 442u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1812,6 +1812,7 @@ typedef struct CalciteHostV1 {
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     void* reserved_423[17];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3666,6 +3667,15 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
  */
 CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+/* The data packs the server has found and which of them are on, as `/datapack list` has them. An
+ * NBT compound with two lists. `packs` has a compound for each pack in the order of their IDs:
+ * `id`, `title` and `description` as text components, `shown`, the text that command shows of it,
+ * `source` (`built_in`, `feature`, `world` or `plugin`), `compatibility` (`compatible`, `too_old`,
+ * `too_new` or `unknown`) and `features`, the feature flags it needs. `enabled` has the IDs of
+ * those that are on, in the order they load. To turn one on or off, run `datapack` with
+ * `command_run_console`. (ID 441)
+ */
+CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
