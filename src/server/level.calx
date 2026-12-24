@@ -305,6 +305,11 @@ const RTICK_LIVE: u8 = 3
 // in isn't held up by them. The rest are scanned without until their turn comes.
 const TICK_BITS_A_TICK: usize = 64
 
+// How many waves a region worker scans a chunk's changed sections without their `TickBits` before it
+// works those out. That takes far longer than the scan they save, so in a chunk that changes every few
+// ticks, as by a clock or a fluid, they'd never pay off (CAL-3197).
+const TICK_BITS_WAIT: u32 = 20
+
 // Each holder's chunk, by its packed position, once it's there, and the flat chunk each flat one
 // is. A chunk held whole has its rest kept with the others' in `rests`, not in its body, from
 // when it's put in until it's taken out (D289). A chunk whose blocks have been set since it came
@@ -332,6 +337,10 @@ struct Columns {
     // more may have theirs worked out this tick.
     bits_held: OpenHashSet<i64> = OpenHashSet<i64>()
     bits_left: usize = 0
+    // On a region worker, how many waves it has run, and for a chunk whose sections have changed, the last
+    // of them that it goes through without the bits it lacks.
+    wave: u32 = 0
+    bits_due: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
     // 1-entry center-chunk cache for `ticking_chunk_mask`, `random_tick`, and `state_here`:
     // populated on first lookup of a full chunk and invalidated on any chunk/block/level mutation.
     rtick_key: i64 = 0
@@ -1316,11 +1325,15 @@ impl Columns {
         return some(gone)
     }
 
-    // Has the live chunk at `k`, the one at `idx`, work out its `TickBits` if it has none, where there's a
-    // turn left this tick.
+    // Has the live chunk at `k`, the one at `idx`, work out the `TickBits` it lacks, where there's a turn
+    // left this tick.
     fn give_live_bits(mut self, table: BlockStates, k: i64, idx: usize) {
         if self.bits_left == 0usize or not self.live_chunks[idx].wants_tick_bits() {
             return
+        }
+        if let due = self.bits_due.get(k) {
+            if self.wave <= due { return }
+            _ = self.bits_due.remove(k)
         }
         self.bits_left -= 1
         if let bits = self.live_chunks[idx].tick_bits_now(table) {
@@ -2719,6 +2732,84 @@ fn take_flips(level: mut Level, k: i64, limit: usize) -> (bool, usize, bool)? {
     return flips
 }
 
+// A chunk of four sections as it's saved, with `state` at each of `places`.
+fn saved_with(table: BlockStates, state: u32, places: List<(i32, i32, i32)>) -> SavedChunk {
+    var chunk = Chunk.new(table, 0, 4, 0)
+    for (x, y, z) in places { _ = chunk.set_block(table, x, y, z, state) }
+    return SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: true }
+}
+
+// Lends `level`'s chunk at `k` to `worker` as a wave starts, and gives its `TickBits` on the worker.
+fn lent_bits(level: mut Level, worker: mut Level, k: i64) -> TickBits? {
+    var keys = OpenHashSet<i64>()
+    keys.insert(k)
+    level.refresh_weather_loan(mut worker, keys, false)
+    level.start_weather_loan(mut worker, Shared(Owners.whole(1)), TerrainLoan.new(0, 1), TapedRandom.new(0))
+    let bits = worker.tick_bits_of(unpacked(k))
+    assert(worker.columns.bits_held.contains(k) == (bits != none))
+    return bits
+}
+
+@test
+fn weather_loan_keeps_the_tick_bits_of_what_is_the_same() {
+    let table = BlockStates.new([1], [1], 1)
+    var grass = 1u32
+    while table.flags(grass) & RANDOMLY_TICKING == 0u32 { grass += 1 }
+    var level = Level.new(0, 0)
+    level.track_weather_chunks()
+    level.opened = true
+    level.set_bounds(0, 64, 0)
+    level.table = some(table.copy())
+    var worker = Level.new(0, 0)
+    let k = ChunkPos { x: 3, z: 5 }.pack()
+
+    // A saved chunk keeps its bits while only its light changes.
+    level.accept(k, Loaded.Saved(saved_with(table, grass, [(3, 3, 3), (4, 20, 4)])))
+    assert(lent_bits(mut level, mut worker, k) == none and worker.columns.bits_left == TICK_BITS_A_TICK)
+    assert(worker.columns.give_saved_bits(table, k) != none)
+    level.mark_terrain_dirty(k)
+    assert(lent_bits(mut level, mut worker, k)!.bit(0, 3, 3, 3) == some(true))
+    // Another in its place has none of them.
+    level.accept(k, Loaded.Saved(saved_with(table, grass, [(5, 5, 5), (6, 20, 6)])))
+    assert(lent_bits(mut level, mut worker, k) == none)
+    assert(worker.columns.give_saved_bits(table, k)!.value.bit(0, 5, 5, 5) == some(true))
+    // Those the level worked out itself come with it.
+    level.accept(k, Loaded.Saved(saved_with(table, grass, [(7, 7, 7), (8, 20, 8)])))
+    level.columns.bits_left = 1
+    assert(level.columns.give_saved_bits(table, k) != none)
+    assert(lent_bits(mut level, mut worker, k)!.bit(0, 7, 7, 7) == some(true))
+
+    // Once it's the level's own to change, its bits are worked out in its first wave.
+    assert(level.made_live(k))
+    level.mark_terrain_dirty(k)
+    assert(lent_bits(mut level, mut worker, k) == none)
+    let at = worker.columns.live_idx[k]
+    worker.columns.give_live_bits(table, k, at)
+    assert(worker.tick_bits_of(unpacked(k))!.bit(1, 8, 4, 8) == some(true))
+    // A section that changes loses its bits, and the other keeps its.
+    level.set_section_block(k, 9, 20, 9, grass)
+    var left = lent_bits(mut level, mut worker, k)!
+    assert(left.bit(0, 7, 7, 7) == some(true) and left.bit(1, 8, 4, 8) == none)
+    // It has them again once it has gone `TICK_BITS_WAIT` waves without a change, whatever else changed.
+    for wave in 0..TICK_BITS_WAIT * 3 {
+        if wave < TICK_BITS_WAIT * 2 and wave % 5 == 0 { level.set_section_block(k, 1, 17, i32.wrap(wave % 16), grass) }
+        if wave == TICK_BITS_WAIT * 2 + 3 { level.mark_terrain_dirty(k) }
+        _ = lent_bits(mut level, mut worker, k)
+        worker.columns.give_live_bits(table, k, at)
+        left = worker.tick_bits_of(unpacked(k))!
+        assert(left.bit(0, 7, 7, 7) == some(true))
+        assert(left.bit(1, 9, 4, 9) == (if wave >= TICK_BITS_WAIT * 3 - 5 { some(true) } else { none }), "wave {wave}: {left.bit(1, 9, 4, 9)}")
+    }
+    assert(worker.columns.bits_due.is_empty() and worker.tick_bits_held() == (1, 1024))
+
+    // One that's no longer lent leaves nothing.
+    level.set_section_block(k, 2, 18, 2, grass)
+    _ = lent_bits(mut level, mut worker, k)
+    assert(not worker.columns.bits_due.is_empty())
+    level.refresh_weather_loan(mut worker, OpenHashSet<i64>(), true)
+    assert(worker.columns.bits_held.is_empty() and worker.columns.bits_due.is_empty() and worker.tick_bits_of(unpacked(k)) == none)
+}
+
 @test
 fn weather_loan_looks_up_blocks_again_each_wave() {
     let level = Level.new(0, 0)
@@ -3488,6 +3579,8 @@ pub struct Level {
     columns: Columns = Columns()
     // Whether the chunks that tick are given their `TickBits`, which only a test turns off.
     by_tick_bits: bool = true
+    // How long this level's region workers leave a section that changed without them.
+    tick_bits_wait: u32 = TICK_BITS_WAIT
     reading: Reading = Reading()
     // The chunks of holders at 34 read for light, which the generator takes to their decoration
     // and no further, as vanilla's level-34 holder takes its chunk to `INITIALIZE_LIGHT`
@@ -5249,12 +5342,23 @@ impl Level {
         let revision = self.weather_chunk_revision(k)
         if worker.weather_loan_revisions.get(k) == some((revision, true)) { return }
         worker.weather_loan_revisions.insert(k, (revision, true))
+        var has_bits = false
         if let slot_body = self.columns.slots.find(k) {
             worker.full_chunks.insert(k)
             cf_set(mut worker.columns.chunk_flags, mut worker.columns.grid_flags, worker.columns.cf_origin_x, worker.columns.cf_origin_z, k, CF_FULL)
+            // The worker keeps the bits it worked out for a saved chunk while it's the same one, known by its
+            // address: the worker still holds the one the bits are of, so no other can have it (CAL-3197).
+            var bits: Shared<TickBits>? = none
+            if let Body.Saved(was) = worker.columns.slots.find(k) {
+                if let Body.Saved(now) = slot_body {
+                    if unsafe { addr_of(was.chunk.value) == addr_of(now.chunk.value) } { bits = was.tick_bits.copy() }
+                }
+            }
             worker.columns.slots.insert(k, slot_body.copy())
-            // It scans its chunks without, as they're copied again each time they change.
-            if let Body.Saved(s) = mut worker.columns.slots[k] { s.tick_bits = none }
+            if let Body.Saved(s) = mut worker.columns.slots[k] {
+                if s.tick_bits == none { s.tick_bits = bits }
+                has_bits = s.tick_bits != none
+            }
         } else {
             worker.remove_weather_loan_column(k)
             return
@@ -5270,10 +5374,17 @@ impl Level {
         }
         if let idx = self.columns.live_idx.get(k) {
             self.columns.live_chunks[idx].share_own()
-            worker.columns.put_live(k, self.columns.live_chunks[idx].copy_to_read())
+            var lent = self.columns.live_chunks[idx].copy_to_read()
+            if let was = worker.columns.live_idx.get(k) {
+                if not lent.take_tick_bits(mut worker.columns.live_chunks[was]) { worker.columns.bits_due.insert(k, worker.columns.wave + self.tick_bits_wait) }
+            }
+            has_bits = lent.tick_bits_bytes() > 0usize
+            worker.columns.put_live(k, lent)
         } else {
             _ = worker.columns.remove_live(k)
+            _ = worker.columns.bits_due.remove(k)
         }
+        if has_bits { worker.columns.bits_held.insert(k) } else { worker.columns.bits_held.remove(k) }
         if let light = self.light_data.find(k) {
             worker.light_data.insert(k, light.copy())
         } else {
@@ -5332,6 +5443,8 @@ impl Level {
     }
 
     fn remove_weather_loan_column(mut self, k: i64) {
+        self.columns.bits_held.remove(k)
+        _ = self.columns.bits_due.remove(k)
         _ = self.columns.remove_live(k)
         _ = self.columns.slots.remove(k)
         _ = self.light_data.remove(k)
@@ -5345,6 +5458,8 @@ impl Level {
     }
 
     pub fn start_weather_loan(self, worker: mut Level, owners: own Shared<Owners>, loan: own TerrainLoan, random: own TapedRandom) {
+        worker.columns.bits_left = if self.by_tick_bits { TICK_BITS_A_TICK } else { 0usize }
+        worker.columns.wave += 1
         worker.place.darken = self.place.darken
         worker.place.raining = self.place.raining
         worker.place.max_snow = self.place.max_snow
@@ -11648,10 +11763,19 @@ impl Level {
         return self.block_ticking_cache.copy()
     }
 
+    /// Has at most `chunks` more given their `TickBits` this tick, and gives how many could be till now.
+    pub fn allow_tick_bits(mut self, chunks: usize) -> usize {
+        let left = self.columns.bits_left
+        self.columns.bits_left = chunks
+        return left
+    }
+
     /// Has the chunks that tick given their `TickBits`, `on`, or lets go of them all, for a test to tick
-    /// the same world both ways (CAL-3062).
-    pub fn use_tick_bits_for_test(mut self, on: bool) {
+    /// the same world both ways (CAL-3062). `at_once`, its region workers don't wait with those of a
+    /// section that changed (CAL-3197).
+    pub fn use_tick_bits_for_test(mut self, on: bool, at_once: bool) {
         self.by_tick_bits = on
+        self.tick_bits_wait = if at_once { 0u32 } else { TICK_BITS_WAIT }
         if not on {
             for k in self.columns.bits_held.copy() {
                 self.columns.let_go_bits(k)
@@ -11680,6 +11804,20 @@ impl Level {
         }
         if let Body.Saved(s) = self.columns.slots.find(k) {
             return if let bits = s.tick_bits { some(bits.value.copy()) } else { none }
+        }
+        return none
+    }
+
+    /// A copy of the chunk at `pos` that holds its `TickBits` as they are here, none where it isn't here.
+    pub fn chunk_with_tick_bits(self, pos: ChunkPos) -> Chunk? {
+        let k = pos.pack()
+        if let idx = self.columns.live_idx.get(k) {
+            return some(self.columns.live_chunks[idx].copy())
+        }
+        if let Body.Saved(s) = self.columns.slots.find(k) {
+            var chunk = s.chunk.value.copy()
+            chunk.hold_tick_bits(if let bits = s.tick_bits { some(bits.value.copy()) } else { none })
+            return some(chunk)
         }
         return none
     }
