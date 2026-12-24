@@ -1,0 +1,148 @@
+/// Who a converted plugin's events say it was, on a live server (CAL-2835), for each event whose field for that has a
+/// player's own handle and not the handle they have as an entity: what they press and hit, what's counted of them, what
+/// they see, throw, tie up, tame, hang up and put down.
+module test.plugin_java_handles
+
+import protocol.play.{ServerboundAttack, ServerboundInteract, ServerboundPlayerInput, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+on PlayerInputEvent
+  log "keys", e.getPlayer().getName(), e.getInput().isForward()
+on PrePlayerAttackEntityEvent
+  log "attacks", e.getPlayer().getName(), e.getAttacked().getType()
+on PlayerStatisticIncrementEvent
+  log "counts", e.getPlayer().getName(), e.getStatistic(), e.getEntityType()
+on PlayerTrackEntityEvent
+  log "sees", e.getPlayer().getName(), e.getEntity().getType()
+on PlayerUntrackEntityEvent
+  log "loses", e.getPlayer().getName(), e.getEntity().getType()
+on PlayerUseUnknownEntityEvent
+  log "clicks", e.getPlayer().getName(), e.getEntityId(), e.isAttack()
+on PlayerLaunchProjectileEvent
+  log "throws", e.getPlayer().getName(), e.getProjectile().getType()
+on PlayerLeashEntityEvent
+  log "ties", e.getPlayer().getName(), e.getEntity().getType()
+on PlayerUnleashEntityEvent
+  log "unties", e.getPlayer().getName(), e.getEntity().getType(), e.getReason()
+on HangingPlaceEvent
+  log "hangs", e.getPlayer().getName(), e.getEntity().getType(), e.getBlockFace()
+on EntityPlaceEvent
+  log "puts", e.getPlayer().getName(), e.getEntity().getType()
+on EntityTameEvent
+  log "tames", e.getOwner().getName(), e.getEntity().getType()
+"#
+
+/// The plugin logged a line with each of these since.
+fn told(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    let fine = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(fine, faults)
+    for one in want {
+        let is_there = s.log.any(|l| l.contains(one))
+        let said: String = "{what}: no {one} in {s.log}"
+        s.want(is_there, said)
+    }
+    s.log.clear()
+}
+
+/// Summons it, and gives the number Ann's client knows it by.
+fn summon(s: mut Server, ann: usize, line: str) -> i32 {
+    s.rig.clients[ann].seen.clear()
+    s.rig.console("summon {line}")
+    s.rig.tick_n(3)
+    let seen = s.rig.clients[ann].seen.copy()
+    s.want(seen.len() == 1, "{line}: Ann's client is shown {seen}")
+    return if seen.is_empty() { 0 } else { seen[0] }
+}
+
+fn holds(s: mut Server, item: str) {
+    s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+    s.rig.tick()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Handles.jar")
+    write(jar, plugin_jar("Handles", PLUGIN))!
+    let converted = convert(calx, [jar], join(plugins, "handles.calcite"))
+    assert(not converted.contains("aren't there") and not converted.contains("never tells it"), converted)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamerule spawn_mobs false", "gamemode survival Ann", "fill -3 99 -3 8 99 3 stone", "fill -3 100 -3 8 104 3 air", "tp Ann 0.5 100 0.5 -90 0"] { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 1u8 }, State.Play))
+    told(mut s, ["keys Ann true"], "a key")
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    s.rig.send(ann, packet(ServerboundAttack { entity_id: 99999999 }, State.Play))
+    told(mut s, ["keys Ann false", "clicks Ann 99999999 true"], "a hit on what isn't there")
+
+    holds(mut s, "iron_sword")
+    let pig = summon(mut s, ann, "pig 2 100 0.5 \{NoAI:1b,Health:1.0f\}")
+    told(mut s, ["sees Ann PIG"], "a pig comes")
+    s.rig.send(ann, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    s.rig.tick_n(25)
+    told(mut s, ["attacks Ann PIG", "counts Ann KILL_ENTITY PIG", "loses Ann PIG"], "a pig is killed")
+
+    holds(mut s, "snowball")
+    s.rig.send(ann, use_item(1, -90.0f32, -30.0f32))
+    told(mut s, ["throws Ann SNOWBALL"], "a snowball")
+
+    holds(mut s, "lead")
+    let sheep = summon(mut s, ann, "sheep 2 100 0.5 \{NoAI:1b\}")
+    s.rig.send(ann, packet(ServerboundInteract { entity_id: sheep, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    told(mut s, ["ties Ann SHEEP"], "a lead goes on")
+    holds(mut s, "air")
+    s.rig.send(ann, packet(ServerboundInteract { entity_id: sheep, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    told(mut s, ["unties Ann SHEEP PLAYER_UNLEASH"], "it comes off")
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(25)
+
+    // On the side of a block, and on the floor.
+    s.rig.console("setblock 3 101 0 stone")
+    for (item, y, x, side, want) in [("item_frame", 101, 3, 4, "hangs Ann ITEM_FRAME WEST"), ("armor_stand", 99, 2, 1, "puts Ann ARMOR_STAND")] {
+        holds(mut s, item)
+        s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: 0 }, direction: side, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        told(mut s, [want], item)
+    }
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(25)
+
+    // One bone in three does it.
+    holds(mut s, "bone 64")
+    let wolf = summon(mut s, ann, "wolf 2 100 0.5 \{NoAI:1b\}")
+    s.log.clear()
+    for _ in 0..60 {
+        s.rig.send(ann, packet(ServerboundInteract { entity_id: wolf, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        s.rig.tick_n(2)
+        s.listen()
+        if s.log.any(|l| l.contains("tames")) { break }
+    }
+    told(mut s, ["tames Ann WOLF"], "a wolf")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

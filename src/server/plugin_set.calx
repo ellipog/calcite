@@ -6,8 +6,10 @@
 /// file's SHA-256 and size, and only then gives the folder its name. A folder without that list
 /// is never used. The folders it copies are only read, so a failure leaves them as they were.
 /// Plugins go on writing meanwhile. Where they may, the server makes the copy of each plugin's
-/// `plugin.sqlite` (CAL-3019), and a file that's gone by the time it's copied is left out. SQLite
-/// reads the database for that, and may first finish what a crash left beside it.
+/// `plugin.sqlite` (CAL-3019) and of each database a plugin has open in its data folder (CAL-2839),
+/// and a file that's gone by the time it's copied is left out. SQLite reads the database for that, and may
+/// first finish what a crash left beside it. A database that's opened while the files are read is copied
+/// again after them.
 ///
 /// **Install.** `install` takes releases the way a verified selection hands them over, each an ID,
 /// a literal version, the expected SHA-256 and the bytes, and refuses any whose bytes aren't that
@@ -32,7 +34,7 @@
 /// undone at the next boot from what the pending record says.
 module server.plugin_set
 
-import plugin.db_copy.{CopyAsk, CopyAsks, CopyEnd, DATABASE, FILES, copy_files}
+import plugin.db_copy.{CopyAsk, CopyAsks, CopyEnd, DATABASE, FILES, Wanted, copy_files}
 import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, MANIFEST, ReadError, discover, may_have_plugins, read_bundle_bytes}
 import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
@@ -282,13 +284,47 @@ fn write_verified(to: String, bytes: own List<u8>, run: mut Run) ! SetProblem {
 // SQLite keeps beside it. Windows and macOS may have either in capitals.
 fn is_database(root: String, rel: String, end: str = "") -> bool {
     let (folder, given) = rel.split_once("/") else return false
-    let name = if os() == "linux" { given } else { given.to_lower_root() }
-    return root == PLUGINS and not folder.is_empty() and name == "{DATABASE}{end}"
+    return root == PLUGINS and not folder.is_empty() and folded(given) == "{DATABASE}{end}"
+}
+
+fn folded(name: String) -> String { return if os() == "linux" { name.copy() } else { name.to_lower_root() } }
+
+// The server that copies the databases plugins may have open, and those in data folders that it says are,
+// `folded`, by their paths in `plugins/`.
+struct Served {
+    asks: CopyAsks
+    open: List<String>
+}
+
+impl Served {
+    // Whether the server is to copy `rel` in `root`, or with `end` has what's in that file beside it.
+    fn copies(self, root: String, rel: String, end: str = "") -> bool {
+        if is_database(root, rel, end) { return true }
+        return root == PLUGINS and rel.ends_with(end) and self.open.contains(folded(rel[..rel.len() - end.len()].copy()))
+    }
+}
+
+// What the server answers to `what` of the plugins' folders in `src`.
+fn answer_to(asks: mut CopyAsks, src: String, what: own Wanted) -> CopyEnd ! SetProblem {
+    let back = Receiver<CopyEnd>()
+    asks.ask(CopyAsk { plugins: src.copy(), what: what, back: back.sender() })
+    var answer = back
+    return answer.wait() ?? CopyEnd.Stopping
+}
+
+// The databases plugins have open in their data folders, and with `since` those they opened since that was
+// asked last.
+fn opened(asks: mut CopyAsks, src: String, since: bool) -> List<String> ! SetProblem {
+    return match try answer_to(mut asks, src, Wanted.Opened(since)) {
+        CopyEnd.Opened(files) => files.map(|f| folded(f)),
+        CopyEnd.Stopping => fail SetProblem.Stopping(src.copy()),
+        _ => [],
+    }
 }
 
 // Lists what's under `base` into `items`, as `root`, never following a link. Without what SQLite
-// keeps beside a plugin's database where the server copies it, `served`.
-fn gather(base: String, root: str, rel: String, served: bool, items: mut List<Item>) ! SetProblem {
+// keeps beside a database that the server copies.
+fn gather(base: String, root: str, rel: String, served: Served?, items: mut List<Item>) ! SetProblem {
     let here = under(base.copy(), rel.copy())
     let names = match list(here.copy()) {
         ok(n) => n,
@@ -304,7 +340,9 @@ fn gather(base: String, root: str, rel: String, served: bool, items: mut List<It
         // SQLite makes its index of the log anew, and on Windows nothing else can read it while the
         // plugin writes.
         if is_database(root, child_rel, "-shm") { continue }
-        if served and (is_database(root, child_rel, "-journal") or is_database(root, child_rel, "-wal")) { continue }
+        if let s = served {
+            if ["-journal", "-wal", "-shm"].any(|end| s.copies(root, child_rel, end)) { continue }
+        }
         let full = path.join(here.copy(), name.copy())
         let k = match kind(full.copy()) {
             ok(some(k)) => k,
@@ -438,15 +476,14 @@ fn checked_record(dir: String) -> Record ! SetProblem {
 fn copy_database(asks: mut CopyAsks, src: String, root: str, rel: String, to: String, run: mut Run) -> List<Item> ! SetProblem {
     try run.hit("copy")
     let from = under(src.copy(), rel.copy())
-    let back = Receiver<CopyEnd>()
     let (plugin, _) = rel.split_once("/") ?? (rel.copy(), String())
-    asks.ask(CopyAsk { plugins: src.copy(), plugin: plugin, to: to.copy(), back: back.sender() })
-    var answer = back
-    match answer.wait() {
-        some(CopyEnd.Made) => {},
-        some(CopyEnd.NotOpen) => if let err(e) = copy_files(from.copy(), to.copy()) { fail SetProblem.Copy(from.copy(), fs_words(e)) },
-        some(CopyEnd.Failed(why)) => fail SetProblem.Copy(from, why),
-        some(CopyEnd.Stopping) | none => fail SetProblem.Stopping(from),
+    // The name plugins have for it, whatever its capitals.
+    let name = if is_database(root, rel) { "{plugin}/{DATABASE}" } else { rel.copy() }
+    match try answer_to(mut asks, src, Wanted.Copy(name, to.copy())) {
+        CopyEnd.Made => {},
+        CopyEnd.NotOpen | CopyEnd.Opened(_) => if let err(e) = copy_files(from.copy(), to.copy()) { fail SetProblem.Copy(from.copy(), fs_words(e)) },
+        CopyEnd.Failed(why) => fail SetProblem.Copy(from, why),
+        CopyEnd.Stopping => fail SetProblem.Stopping(from),
     }
     try run.hit("verify")
     var made = List<Item>()
@@ -475,8 +512,8 @@ fn synced(file: String) ! FsError {
 
 // Makes `items` of `root` under `base` from `src`, the folder they're read from: folders, links,
 // and files whose bytes are checked against `want` (the SHA-256 a list says) where it's given.
-// `databases` copies the plugins' databases where there is one.
-fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check_list: bool, databases: CopyAsks?, run: mut Run) ! SetProblem {
+// `served` copies the plugins' databases where there is one.
+fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check_list: bool, served: Served?, run: mut Run) ! SetProblem {
     if let err(e) = make_dir_all(base.copy()) {
         fail SetProblem.Write(base.copy(), fs_words(e))
     }
@@ -495,9 +532,9 @@ fn build_tree(src: String, base: String, root: str, items: mut List<Item>, check
                 }
             },
             Kind.File => {
-                if is_database(root, rel.copy()) {
-                    if let to_server = databases {
-                        var asks = to_server.copy()
+                if let s = served {
+                    if s.copies(root, rel) {
+                        var asks = s.asks.copy()
                         let made = try copy_database(mut asks, src.copy(), root, rel.copy(), to.copy(), mut run)
                         _ = items.remove(i)
                         for item in made {
@@ -609,8 +646,18 @@ fn fill_snapshot(paths: PluginPaths, part: String, run: mut Run) -> Record ! Set
             continue
         }
         r.roots.push(String(root))
-        try gather(from.copy(), root, String(), paths.databases != none, mut r.items)
-        try build_tree(from, path.join(part.copy(), String(root)), root, mut r.items, false, paths.databases, mut run)
+        let to = path.join(part.copy(), String(root))
+        var served: Served? = none
+        if let server = paths.databases {
+            var asks = server.copy()
+            let files = if root == PLUGINS { try opened(mut asks, from, false) } else { [] }
+            served = some(Served { asks: asks, open: files })
+        }
+        try gather(from.copy(), root, String(), served, mut r.items)
+        try build_tree(from.copy(), to.copy(), root, mut r.items, false, served, mut run)
+        if root == PLUGINS {
+            if let s = served { try copy_opened(s, from, to, mut r.items, mut run) }
+        }
     }
     try run.hit("commit")
     let text = record_text(r.copy())
@@ -619,6 +666,28 @@ fn fill_snapshot(paths: PluginPaths, part: String, run: mut Run) -> Record ! Set
         fail SetProblem.Write(list_path.copy(), fs_words(e))
     }
     return r
+}
+
+// Copies the databases again that a plugin opened while the files in `src` were read into `base`, which may
+// have been in the middle of a change.
+fn copy_opened(served: Served, src: String, base: String, items: mut List<Item>, run: mut Run) ! SetProblem {
+    var asks = served.asks.copy()
+    for file in try opened(mut asks, src, true) {
+        if served.copies(PLUGINS, file) { continue }
+        var rel: String? = none
+        for it in items {
+            if it.root == PLUGINS and it.kind == Kind.File and folded(it.rel) == file { rel = some(it.rel.copy()) }
+        }
+        let name = rel else continue
+        let to = under(base.copy(), name.copy())
+        for end in ["", "-journal", "-wal", "-shm"] {
+            if let ok(some(_)) = kind("{to}{end}") {
+                if let err(e) = remove_file("{to}{end}") { fail SetProblem.Remove("{to}{end}", fs_words(e)) }
+            }
+            items.retain(|it| it.root != PLUGINS or it.rel != "{name}{end}")
+        }
+        for it in try copy_database(mut asks, src.copy(), PLUGINS, name, to, mut run) { items.push(it.copy()) }
+    }
 }
 
 /// Checks the snapshot at `dir` holds what its list says.

@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 世界。 |
-| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。 |
+| `particle` | `bytes` | 一个无名的二进制 NBT compound：`type` 以及该类型的选项，写法与 `/particle` 相同。自 1.21 起还可包含 `speeds`（三个浮点数，分别用于各坐标轴，取代 `speed`）和 `randomization`（`default`、`alternative` 或 `alternative_with_speed`）。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 在各坐标轴上的散布范围。 |
 | `count` | `i32` | 粒子数量。为 0 时显示一个粒子，它以 `speed` 的速度沿 `spread` 方向移动。 |
@@ -685,7 +685,7 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 ## world_look
 
-读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、`structures`（会生成结构时为 1）和 `weather`（可以下雨时为 1）。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
+读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、时钟是否停住 `paused`、运行速度 `rate`、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、`autosave`、`view_distance`、`simulation_distance`、`structures`（会生成结构时为 1）和 `weather`（可以下雨时为 1）。`spawning` 包含 `monsters` 和 `animals`（会自然生成时为 1），以及 `limits` 和 `every`，即每名玩家对应的数量上限和每隔多少刻再生成，依次对应 `monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature` 和 `water_ambient`。`ticks` 包含服务器的刻速率 `rate`、是否冻结 `frozen` 或冲刺 `sprinting`、剩余的 `steps` 和 `sprint`、最近各刻的用时 `times` 及其平均值 `average`（纳秒）。`raids` 包含 `raids`，每项有编号 `raid`、`started`、`status`（`ongoing`、`victory`、`loss` 或 `stopped`）、`ticks`、`omen`、`waves` 中已出现的波数 `spawned`、`pos`、`heroes` 的 UUID、`raiders` 的句柄及其生命值总和 `health`。在有末影龙战斗的世界中，`battle` 包含 `killed`、`previously_killed`、`dragon` 的 UUID、返回传送门的位置 `portal`、复活阶段 `stage`（0 到 4）、尚未出现的 `gateways` 数量，以及用来复活它的 `crystals` 的 UUID。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`spawn` 还用 `first` 表示玩家是否最先来到该世界。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
-| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`rule` 把服务器的游戏规则 `rule` 设为 `value`，开关类规则为 1 或 0。`time` 把世界的时钟设为 `time` 刻。`weather` 设置 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`spawn` 用 `pos`、`yaw` 和 `pitch` 设置出生点，玩家只在主世界中出生于此。`border` 设置 `damage`、`buffer`、`warning_distance` 和 `warning_time`。`force` 在 `forced` 为 1 时让区块 `x`、`z` 保持加载，为 0 时将其释放。`ticket` 按 `held` 为该插件做同样的事，直到被释放或插件停止。`load` 在之后的刻中加载区块 `x`、`z`，不久后再释放：`chunk_loaded` 会说明它何时就绪。`inhabited` 把玩家在附近停留的刻数设为 `ticks`。`resend` 把它再次发送给拥有它的玩家。`save` 保存各个世界。`weather` 和 `border` 中省略的内容保持不变。 |
+| `act` | `bytes` | 一个 NBT compound，其中 `act` 说明做什么。`rule` 把服务器的游戏规则 `rule` 设为 `value`，开关类规则为 1 或 0。`time` 把世界的时钟设为 `time` 刻。`weather` 设置 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`spawn` 用 `pos`、`yaw` 和 `pitch` 设置出生点，玩家只在主世界中出生于此。`first` 为 1 时，玩家此后最先来到该世界。`border` 设置 `damage`、`buffer`、`warning_distance` 和 `warning_time`。`clock` 用 `paused` 停住世界的时钟，或改变其 `rate`。`autosave` 决定世界是否自动保存。`distances` 设置玩家在其中的可视距离 `view` 和围绕玩家运行的距离 `simulation`，为 2 到 32 个区块，-1 表示用服务器自己的。`spawning` 设置 `monsters` 和 `animals` 是否自然生成，以及某一 `category`（如 `minecraft:monster`）的 `limit` 和 `every`，-1 表示用游戏自己的。`ticks` 设置服务器的刻速率 `rate`，用 `frozen` 冻结，并让它在冻结时运行 `steps` 刻，或以 `sprint` 冲刺若干刻，0 表示停止。`raid` 设置编号为 `raid` 的袭击的 `omen` 和 `waves`。`battle` 设置 `previously_killed`；用 `respawn` 让末影龙回来，使用这些 UUID 的 `crystals` 或传送门周围的水晶；把复活推进到某个 `stage`（0 到 4），或用 -1 结束；用 `reset` 恢复塔上的水晶；创建一个 `gateway`，有 `pos` 时就在那里；并创建返回传送门 `portal`，为 1 时是打开的。`game_event` 在三个 double `at` 处产生游戏事件 `event`（如 `minecraft:step`），供幽匿方块听到；带有 `by` 时，视为由该句柄的实体产生。`force` 在 `forced` 为 1 时让区块 `x`、`z` 保持加载，为 0 时将其释放。`ticket` 按 `held` 为该插件做同样的事，直到被释放或插件停止。`load` 在之后的刻中加载区块 `x`、`z`，不久后再释放：`chunk_loaded` 会说明它何时就绪。`inhabited` 把玩家在附近停留的刻数设为 `ticks`。`resend` 把它再次发送给拥有它的玩家。`save` 保存各个世界。`weather` 和 `border` 中省略的内容保持不变。 |
 
 成功时返回 0。
 
@@ -743,7 +743,7 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 
 ## chunk_look
 
-在不加载区块的情况下读取它当前状况的一部分。`state` 有 `loaded`、`generated`、`forced`、玩家在附近停留的刻数 `inhabited`，表示哪些部分会运行游戏刻的 `ticking`（0 为无，1 为方块，2 为实体也运行），以及让它保持加载的插件的 ID `tickets`。`contents` 有 `block_entities`，依次为每个方块实体的 X、Y 和 Z。`viewers` 有 `players`，即客户端拥有该区块的玩家的句柄。`structures` 有 `structures`，即延伸到其中的结构的列表，每个都有其 `id`、起始区块的 `x` 和 `z`，以及 `pieces`，即每个部件的最低角和最高角，每个六个数。对其他部分返回 `bad_argument`。原生插件查询未加载区块的 `state` 时会得到 `unsupported`。
+在不加载区块的情况下读取它当前状况的一部分。`state` 有 `loaded`、`generated`、`forced`、玩家在附近停留的刻数 `inhabited`，表示哪些部分会运行游戏刻的 `ticking`（0 为无，1 为方块，2 为实体也运行），以及让它保持加载的插件的 ID `tickets`。超平坦世界中没有放置过任何东西的区块不会保存，因此只有服务器启动后加载过的才算 `generated`。`contents` 有 `block_entities`，依次为每个方块实体的 X、Y 和 Z。`viewers` 有 `players`，即客户端拥有该区块的玩家的句柄。`structures` 有 `structures`，即延伸到其中的结构的列表，每个都有其 `id`、起始区块的 `x` 和 `z`，以及 `pieces`，即每个部件的最低角和最高角，每个六个数。对其他部分返回 `bad_argument`。原生插件查询未加载区块的 `state` 时会得到 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -945,7 +945,7 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `act` | `bytes` | 一个 NBT 复合标签，其 `act` 说明要做什么。`make` 创建一张 `world`（句柄）中以 `x`、`z` 为中心的地图，其 `scale`、`tracking` 和 `unlimited` 与 `map_look` 中的相同。`set` 把给出的 `x`、`z`、`scale`、`world`、`tracking`、`unlimited` 和 `locked` 设给 `map`。`draw` 用 `drawn` 说明是否由插件自己绘制 `map`。服务器不会向任何人发送这样的地图：`map_wanted` 会向插件索取，插件用 `entity_act` 的 `show_map` 来显示它。 |
+| `act` | `bytes` | 一个 NBT 复合标签，其 `act` 说明要做什么。`make` 创建一张 `world`（句柄）中以 `x`、`z` 为中心的地图，其 `scale`、`tracking` 和 `unlimited` 与 `map_look` 中的相同。`explore` 创建一张像探险家地图那样显示地形轮廓的地图，以 `world` 的 `x`、`z` 为中心，使用 `scale`。`set` 把给出的 `x`、`z`、`scale`、`world`、`tracking`、`unlimited` 和 `locked` 设给 `map`。`draw` 用 `drawn` 说明是否由插件自己绘制 `map`。服务器不会向任何人发送这样的地图：`map_wanted` 会向插件索取，插件用 `entity_act` 的 `show_map` 来显示它。 |
 
 结果： `bytes`. 一个 NBT 复合标签，含 `map` 的编号。
 

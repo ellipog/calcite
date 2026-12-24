@@ -1,0 +1,817 @@
+module tools.jar2calcite.mined
+
+import std.json.{Json, parse as parse_json}
+import tools.jar2calcite.classfile.{ClassFile, Member}
+import tools.jar2calcite.ir.{Body, Val, translate}
+import tools.jar2calcite.maven.{Artifact, artifact}
+
+// Which libraries a plugin's code downloads as it runs, and from where. Paper knows nothing of them, so nothing
+// lists them: a plugin has their names in its texts, and gives them to a loader of its own or somebody else's
+// (libby, slimjar, AxAPI, LuckPerms' own). Those write a library as `GROUP:NAME:VERSION`, or as three texts one
+// after another, with `{}` for the dots in a package so that a tool that renames packages leaves them alone.
+//
+// So this goes through each method that has such texts, keeps what's known of every value, and looks at which texts
+// come together in one: a library, its checksum, and the packages that are renamed in it. It doesn't run anything,
+// and what it can't tell is left out. A wrong guess is one that no repository has.
+
+/// The most this takes from one plugin, and the most statements it goes through for it.
+const MOST_WANTED: usize = 200
+const MOST_STATEMENTS: usize = 2000000
+/// The most repositories, and the most classes of a loader of Paper's that are looked at.
+const MOST_PLACES: usize = 40
+const MOST_OF_A_LOADER: usize = 100
+/// The most texts it keeps with one value.
+const MOST_SAID: usize = 400
+/// The most a file with a list of libraries may have.
+const MOST_LIST: usize = 1048576
+
+/// What a repository's address has among its words.
+const REPOSITORY_WORDS: [str; 19] = ["maven", "maven2", "mvn", "m2", "repo", "repo1", "repo2", "repos", "repository", "repositories", "nexus", "artifactory", "artifacts", "libraries", "libs", "jitpack", "releases", "snapshots", "packages"]
+
+/// The groups of one word that libraries have which plugins use. Any other word before a `:` is something else.
+const ONE_WORD: [str; 36] = ["antlr", "aopalliance", "args4j", "asm", "cglib", "commons-beanutils", "commons-cli", "commons-codec", "commons-collections", "commons-configuration", "commons-daemon", "commons-dbcp", "commons-dbutils", "commons-digester", "commons-fileupload", "commons-io", "commons-lang", "commons-logging", "commons-net", "commons-pool", "commons-validator", "dom4j", "javassist", "jaxen", "jdom", "jline", "joda-time", "junit", "log4j", "mysql", "ognl", "oro", "postgresql", "xalan", "xerces", "xpp3"]
+
+/// What the group of a library begins with, after which nothing in an address is the repository's own.
+const GROUP_STARTS: [str; 40] = ["com", "org", "net", "io", "dev", "me", "de", "fr", "eu", "co", "uk", "ch", "nl", "be", "at", "it", "es", "pl", "cz", "ru", "se", "no", "dk", "fi", "us", "ca", "br", "cn", "jp", "au", "gg", "xyz", "cc", "tv", "info", "app", "tech", "space", "jakarta", "javax"]
+
+/// A library that's named, and what's said of it.
+pub struct Wanted {
+    pub artifact: Artifact
+    /// Its checksums, as they're written.
+    pub sums: List<String>
+    /// The packages that are renamed in it: each as it is, and what the plugin says of its new name.
+    pub renames: List<(String, String)>
+    /// How many libraries were named together with it. With fewer it's surer what's said of it alone.
+    pub beside: usize
+}
+
+pub struct Mined {
+    pub libraries: List<Wanted> = []
+    /// The addresses of repositories, in the order they're named, each with no `/` at its end.
+    pub repositories: List<String> = []
+    /// Whether the code reads POMs, so it gets what the libraries need too.
+    pub reads_poms: bool = false
+}
+
+// What's known of a value: a text or a number, or that it's an object that was given these texts. Those of one
+// call are together.
+struct Known {
+    text: String? = none
+    number: i64? = none
+    said: List<List<String>> = []
+    /// The characters of a `char[]`, and what a `StringBuilder` has.
+    chars: List<i32> = []
+    built: String? = none
+}
+
+// The values of one method, and which of them each temporary, local and place on the stack is.
+struct Values {
+    all: List<Known> = []
+    temps: Map<i32, usize> = Map()
+    locals: Map<i32, usize> = Map()
+    slots: Map<i32, usize> = Map()
+}
+
+impl Values {
+    fn add(mut self, k: own Known) -> usize {
+        self.all.push(k)
+        return self.all.len() - 1
+    }
+
+    // Which one a value is.
+    fn of(mut self, body: Body, v: Val) -> usize {
+        var k = Known()
+        match v {
+            Temp(n, _) => {
+                if let had = self.temps.get(n) {
+                    return had
+                }
+            },
+            Local(n, _) => {
+                if let had = self.locals.get(n) {
+                    return had
+                }
+                // A parameter: what one call gives it, the next has too.
+                self.locals.insert(n, self.all.len())
+            },
+            Slot(n, _) => {
+                if let had = self.slots.get(n) {
+                    return had
+                }
+            },
+            Int(n) => k.number = some(i64(n)),
+            Text(n) => k.text = some(body.texts[usize.wrap(n)].copy()),
+            _ => {},
+        }
+        return self.add(k)
+    }
+}
+
+struct Miner {
+    out: Mined
+    /// What's in the static fields whose class was looked at, and which those are.
+    fields: Map<String, String> = Map()
+    looked_at: Set<String> = Set()
+    places: Map<String, usize>
+    statements: usize = 0
+    /// The packages that a file says are renamed, and which libraries are named in files.
+    file_renames: List<(String, String)> = []
+    in_files: Set<String> = Set()
+}
+
+/// What the classes and the files name. `files` are the ones that could be a list, by their names.
+pub fn mine(classes: List<ClassFile>, files: List<(String, List<u8>)>) -> Mined {
+    var places = Map<String, usize>()
+    for (i, c) in classes.enumerate() {
+        places.insert(c.name.copy(), i)
+    }
+    var m = Miner { out: Mined(), places: places }
+    for c in classes {
+        m.repositories_of(c)
+        // libby gets a tool with these, which the converter has itself.
+        if c.name.contains("/libby/transitive/") {
+            continue
+        }
+        if may_name_any(c) {
+            m.read_class(classes, c)
+        }
+    }
+    for (name, bytes) in files {
+        if bytes.len() <= MOST_LIST {
+            m.read_file(name, bytes)
+        }
+    }
+    if not m.file_renames.is_empty() {
+        let renames = m.file_renames.copy()
+        for i in 0..m.out.libraries.len() {
+            if m.in_files.contains(m.out.libraries[i].artifact.shown()) {
+                m.out.libraries[i].renames.extend(renames)
+            }
+        }
+    }
+    return m.out.copy()
+}
+
+/// What the loader of a plugin for Paper has Paper get: `class` is the loader. Its lists are in the files it names.
+/// Every address in it is a repository's, as it's for nothing else.
+pub fn mine_loader(classes: List<ClassFile>, class: ClassFile, files: List<(String, List<u8>)>) -> Mined {
+    // Its own classes, and those it calls.
+    var its: List<ClassFile> = [class.copy()]
+    var names = Set<String>()
+    names.insert(class.name.copy())
+    var i: usize = 0
+    while i < its.len() and its.len() < MOST_OF_A_LOADER {
+        let consts = its[i].consts.copy()
+        i += 1
+        for k in consts.value {
+            let Class(at) = k else continue
+            let Utf8(name) = consts.value[at] else continue
+            if names.contains(name) {
+                continue
+            }
+            names.insert(name.copy())
+            if let c = classes.find(|x| x.name == name) {
+                its.push(c.copy())
+            }
+        }
+    }
+    var texts: List<String> = []
+    for c in its {
+        for k in c.consts.value {
+            if let Utf8(s) = k {
+                texts.push(s.copy())
+            }
+        }
+    }
+    var out = mine(its, files.filter(|f| texts.any(|t| t.len() > 3 and (t == f.0 or t.trim_prefix("/") == f.0))))
+    for t in texts {
+        let base = t.trim_suffix("/")
+        if base.starts_with("https://") and base.len() < 200 and is_address(base) and not out.repositories.any(|r| r == base) and out.repositories.len() < MOST_PLACES {
+            out.repositories.push(base.copy())
+        }
+    }
+    return out
+}
+
+// Whether a class has texts that could be a library's name and version.
+fn may_name_any(c: ClassFile) -> bool {
+    var versions = false
+    var groups = false
+    for k in c.consts.value {
+        let Utf8(s) = k else continue
+        if s.len() > 300 {
+            continue
+        }
+        if s.contains(":") {
+            if named_in(s) != none or at_address(s) != none {
+                return true
+            }
+        } else if is_version(s) {
+            versions = true
+        } else if s.contains(".") or s.contains("\{\}") or s.contains("/") {
+            groups = groups or is_group(as_group(s))
+        }
+        if versions and groups {
+            return true
+        }
+    }
+    return false
+}
+
+/// `com{}google{}gson` is `com.google.gson`.
+pub fn plain(text: String) -> String {
+    return text.replace("\{\}", ".")
+}
+
+fn is_part(text: String) -> bool {
+    return not text.is_empty() and text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-')
+}
+
+fn is_package(text: String) -> bool {
+    return text.len() <= 200 and text.split(".").all(|p| is_part(p))
+}
+
+fn is_group(text: String) -> bool {
+    let parts = text.split(".")
+    if parts.len() < 2 or parts.len() > 10 or text.len() > 100 or not parts.all(|p| is_part(p)) or text.byte_at(0) < b'a' or text.byte_at(0) > b'z' {
+        return false
+    }
+    // A file's name with something after it, and not `org.json`.
+    let is_file = ["yml", "yaml", "json", "txt", "properties", "conf", "toml", "xml", "log"].any(|e| parts[parts.len() - 1] == e)
+    if is_file and not ["com", "org", "net", "io", "dev"].any(|d| parts[0] == d) {
+        return false
+    }
+    // Only a name on GitHub or one like it has large letters. Anything else that has is a class.
+    return text == text.to_lower_root() or ["com.github.", "io.github.", "com.gitlab.", "org.bitbucket."].any(|s| text.starts_with(s))
+}
+
+fn is_name(text: String) -> bool {
+    return text.len() <= 100 and text.split(".").all(|p| is_part(p)) and not is_version(text)
+}
+
+fn is_version(text: String) -> bool {
+    let from = text.trim_prefix("v")
+    if from.is_empty() or text.len() > 60 or from.byte_at(0) < b'0' or from.byte_at(0) > b'9' {
+        return false
+    }
+    let is_plain = text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-' or b == b'+')
+    return is_plain and not text.ends_with(".") and text != "127.0.0.1" and text != "0.0.0.0" and (from.contains(".") or from.to_bytes().all(|b| b >= b'0' and b <= b'9'))
+}
+
+// A group, also as it's written in a path: `com/zaxxer`.
+fn as_group(text: String) -> String {
+    return if text.contains(".") { plain(text) } else { plain(text).replace("/", ".") }
+}
+
+/// The library whose jar is at an address, and the address of the repository it's in:
+/// `https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar`.
+fn at_address(text: String) -> (String, Artifact)? {
+    if not text.starts_with("https://") or not text.ends_with(".jar") or text.len() > 300 or not is_address(text) {
+        return none
+    }
+    let parts = text[8..text.len() - 4].split("/")
+    let n = parts.len()
+    if n < 5 or not is_name(parts[n - 3]) or not is_version(parts[n - 2]) {
+        return none
+    }
+    let start = "{parts[n - 3]}-{parts[n - 2]}"
+    if not parts[n - 1].starts_with(start) {
+        return none
+    }
+    let more = parts[n - 1][start.len()..].copy()
+    if not more.is_empty() and (more.len() < 2 or not more.starts_with("-")) {
+        return none
+    }
+    for i in 1..n - 3 {
+        if not GROUP_STARTS.any(|g| parts[i] == g) and not (i == n - 4 and ONE_WORD.any(|g| parts[i] == g)) {
+            continue
+        }
+        let group = parts[i..n - 3].join(".")
+        let middle = if more.is_empty() { String() } else { "jar:{more[1..]}:" }
+        let ok(a) = artifact("{group}:{parts[n - 3]}:{middle}{parts[n - 2]}") else return none
+        return some(("https://{parts[..i].join("/")}", a))
+    }
+    return none
+}
+
+/// The library `text` names, if it's one with a version: `GROUP:NAME:VERSION`.
+fn named_in(text: String) -> Artifact? {
+    let parts = plain(text).split(":")
+    if parts.len() < 3 or parts.len() > 5 or not (is_group(parts[0]) or ONE_WORD.any(|g| parts[0] == g)) or not is_name(parts[1]) or not is_version(parts[parts.len() - 1]) {
+        return none
+    }
+    return if let ok(a) = artifact(plain(text)) { some(a) } else { none }
+}
+
+/// Whether `text` can be a checksum: SHA-256 in base 64, or SHA-256, SHA-1 or MD5 in hexadecimal.
+pub fn is_sum(text: String) -> bool {
+    if text.len() == 44 and text.ends_with("=") {
+        return text[..43].to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'+' or b == b'/')
+    }
+    return (text.len() == 64 or text.len() == 40 or text.len() == 32) and text.to_bytes().all(|b| (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F') or (b >= b'0' and b <= b'9'))
+}
+
+// Whether an address has nothing in it that a repository's hasn't.
+fn is_address(text: String) -> bool {
+    return not [" ", "?", "#", "%", "@", "\\", "\n", "\u{1}"].any(|c| text.contains(c))
+}
+
+/// The start of a repository's address, if that's what `text` is, or what it's put together from.
+fn repository(given: String) -> String? {
+    let text = given[..given.find("\u{1}") ?? given.len()].copy()
+    if not text.starts_with("https://") or text.len() > 200 or not is_address(text) {
+        return none
+    }
+    let all = text.to_lower_root()
+    let host = all[8..8 + (all[8..].find("/") ?? (all.len() - 8))].copy()
+    // Where a plugin asks for its newest version, and one file in a repository.
+    if not host.contains(".") or host.ends_with("github.com") or host.ends_with("githubusercontent.com") or [".jar", ".pom", ".xml", ".json", ".sha1", ".md5", ".php"].any(|e| all.ends_with(e)) {
+        return none
+    }
+    let words = all[8..].replace("/", ".").replace("-", ".").split(".")
+    if not words.any(|w| REPOSITORY_WORDS.any(|r| w == r)) {
+        return none
+    }
+    var base = text.copy()
+    while base.ends_with("/") {
+        base = base[..base.len() - 1].copy()
+    }
+    return some(base)
+}
+
+impl Miner {
+    fn repositories_of(mut self, c: ClassFile) {
+        for k in c.consts.value {
+            let Utf8(s) = k else continue
+            self.repository_in(s)
+            if s.ends_with(".pom") {
+                self.out.reads_poms = true
+            }
+        }
+    }
+
+    fn repository_in(mut self, text: String) {
+        if let base = repository(text) {
+            self.asks(base)
+        }
+    }
+
+    fn asks(mut self, base: String) {
+        if not self.out.repositories.contains(base) and self.out.repositories.len() < MOST_PLACES {
+            self.out.repositories.push(base.copy())
+        }
+    }
+
+    // The library a text names by itself. One that's a jar's whole address says where its repository is too.
+    fn one_named(mut self, text: String) -> Artifact? {
+        if let (base, a) = at_address(text) {
+            self.asks(base)
+            return some(a)
+        }
+        return named_in(text)
+    }
+
+    fn read_class(mut self, classes: List<ClassFile>, c: ClassFile) {
+        self.looked_at.insert(c.name.copy())
+        // The static fields first, which the others use.
+        for first in [true, false] {
+            for m in c.methods {
+                if (m.name == "<clinit>") != first or m.code == none or self.statements > MOST_STATEMENTS {
+                    continue
+                }
+                let ok(body) = translate(c, m) else continue
+                self.read_body(classes, body, false)
+            }
+        }
+    }
+
+    // What a static field of the jar's has, if its class puts a text in it.
+    fn field(mut self, classes: List<ClassFile>, m: Member) -> String? {
+        let key = "{m.owner}.{m.name}"
+        if not self.looked_at.contains(m.owner) {
+            self.looked_at.insert(m.owner.copy())
+            if let at = self.places.get(m.owner) {
+                for k in classes[at].methods {
+                    if k.name == "<clinit>" and k.code != none {
+                        if let ok(body) = translate(classes[at], k) {
+                            self.read_body(classes, body, true)
+                        }
+                    }
+                }
+            }
+        }
+        return if let text = self.fields.find(key) { some(text.copy()) } else { none }
+    }
+
+    // Goes through a method from its start to its end, whatever jumps there are.
+    fn read_body(mut self, classes: List<ClassFile>, body: Body, only_fields: bool) {
+        var vals = Values()
+        for block in body.blocks {
+            for s in block.stmts {
+                self.statements += 1
+                if self.statements > MOST_STATEMENTS {
+                    return
+                }
+                var made: usize? = none
+                match s.op {
+                    Copy(v) => made = some(vals.of(body, v)),
+                    Cast(_, v) => made = some(vals.of(body, v)),
+                    SetLocal(n, v) => {
+                        let k = vals.of(body, v)
+                        vals.locals.insert(n, k)
+                    },
+                    SetSlot(n, v) => {
+                        let k = vals.of(body, v)
+                        vals.slots.insert(n, k)
+                    },
+                    PutStatic(m, v) => {
+                        let k = vals.of(body, v)
+                        if let t = vals.all[k].text.copy() {
+                            self.fields.insert("{m.owner}.{m.name}", t)
+                        }
+                    },
+                    GetStatic(m) => {
+                        let text = if m.desc == "Ljava/lang/String;" { self.field(classes, m) } else { none }
+                        made = some(vals.add(Known { text: text }))
+                    },
+                    Store(_, array, at, v) => {
+                        let a = vals.of(body, array)
+                        let k = vals.of(body, v)
+                        if let n = vals.all[k].number {
+                            if let Int(i) = at {
+                                if i >= 0 and i < 200 {
+                                    while vals.all[a].chars.len() <= usize.wrap(i) {
+                                        vals.all[a].chars.push(0)
+                                    }
+                                    vals.all[a].chars[usize.wrap(i)] = i32.wrap(n)
+                                }
+                            }
+                        } else {
+                            add_said(mut vals.all, a, k)
+                        }
+                    },
+                    Concat(recipe, constants, values, _) => {
+                        var texts: List<String?> = []
+                        for v in values {
+                            let k = vals.of(body, v)
+                            texts.push(shown_known(vals.all[k]))
+                        }
+                        made = some(vals.add(Known { text: joined(recipe, constants, texts) }))
+                    },
+                    Call(_, m, args) => {
+                        var given: List<usize> = []
+                        for v in args {
+                            given.push(vals.of(body, v))
+                        }
+                        made = some(self.call(mut vals.all, m, given, args.len() > takes(m.desc), only_fields))
+                    },
+                    _ => {
+                        made = some(vals.add(Known()))
+                    },
+                }
+                if s.dst >= 0 {
+                    if let k = made {
+                        vals.temps.insert(s.dst, k)
+                    }
+                }
+            }
+        }
+    }
+
+    // What a call gives. An object has the texts it was given, and so has what its methods give.
+    fn call(mut self, all: mut List<Known>, m: Member, given: List<usize>, has_object: bool, only_fields: bool) -> usize {
+        let start: usize = if has_object { 1 } else { 0 }
+        if m.owner == "java/lang/String" or m.owner == "java/lang/StringBuilder" {
+            if let text = text_made(mut all, m, given) {
+                all.push(Known { text: some(text) })
+                return all.len() - 1
+            }
+            if m.owner == "java/lang/StringBuilder" and has_object {
+                return given[0]
+            }
+        }
+        var texts: List<String> = []
+        for g in given[start..] {
+            if let t = all[g].text.copy() {
+                texts.push(t)
+            }
+        }
+        var to = all.len()
+        if has_object {
+            to = given[0]
+            // Its own text says nothing of what it was given.
+            if all[to].text != none {
+                to = all.len()
+                all.push(Known())
+            }
+        } else {
+            all.push(Known())
+        }
+        for g in given[start..] {
+            if g != to {
+                add_said(mut all, to, g)
+            }
+        }
+        if not texts.is_empty() and all[to].said.len() < MOST_SAID {
+            all[to].said.push(texts)
+            if not only_fields {
+                self.look(all[to].said)
+            }
+        }
+        return to
+    }
+
+    // The libraries in what one object was given.
+    fn look(mut self, said: List<List<String>>) {
+        // Only what the last call brought is new, but a name can have come in three.
+        var texts: List<String> = []
+        for group in said {
+            texts.extend(group)
+        }
+        var found: List<Wanted> = []
+        var i: usize = 0
+        while i < texts.len() {
+            var a = self.one_named(texts[i])
+            var next = i + 1
+            if a == none and i + 2 < texts.len() and is_group(as_group(texts[i])) and is_name(texts[i + 1]) and is_version(texts[i + 2]) {
+                a = named_in("{as_group(texts[i])}:{texts[i + 1]}:{texts[i + 2]}")
+                next = i + 3
+            }
+            if let one = a {
+                var sums: List<String> = []
+                for t in texts[next..(next + 3).min(texts.len())] {
+                    if is_sum(t) {
+                        sums.push(t.copy())
+                    } else if named_in(t) != none or at_address(t) != none {
+                        break
+                    }
+                }
+                found.push(Wanted { artifact: one, sums: sums, renames: [], beside: 0 })
+                i = next
+            } else {
+                i += 1
+            }
+        }
+        if found.is_empty() {
+            return
+        }
+        var renames: List<(String, String)> = []
+        for group in said {
+            if group.len() == 2 {
+                let (a, b) = (plain(group[0]), plain(group[1]))
+                // Which of the two is there first can't be told where neither has a dot.
+                if a.contains(".") and is_group(a) and is_name(b) {
+                    renames.push((a, b))
+                } else if is_group(b) and is_part(a) {
+                    renames.push((b, a))
+                } else if is_part(a) and a == b {
+                    renames.push((b, a))
+                }
+            }
+        }
+        let beside = found.len()
+        for f in found {
+            var w = f.copy()
+            w.renames = renames.copy()
+            w.beside = beside
+            self.want(w)
+        }
+    }
+
+    fn want(mut self, w: own Wanted) {
+        if let k = self.out.libraries.position(|l| l.artifact.shown() == w.artifact.shown()) {
+            // The same object with more in it, or one with only this library.
+            let had = self.out.libraries[k].copy()
+            if w.beside < had.beside or (w.beside == had.beside and w.renames.len() + w.sums.len() > had.renames.len() + had.sums.len()) {
+                self.out.libraries[k] = w
+            }
+            return
+        }
+        if self.out.libraries.len() < MOST_WANTED {
+            self.out.libraries.push(w)
+        }
+    }
+
+    // A list of libraries in a file: JSON with their names or the parts of those, as slimjar has it, or texts with
+    // their names. The packages that are renamed are in it as slimjar has them, or in a file of their own, `OLD:NEW`
+    // on a line each, as zapper has it.
+    fn read_file(mut self, name: String, bytes: List<u8>) {
+        let text = String.from_utf8(bytes.copy()) else return
+        if name.ends_with(".json") {
+            if let ok(doc) = parse_json(text) {
+                self.read_json(doc, 0)
+                return
+            }
+        }
+        let is_renames = name.ends_with("relocations.txt")
+        for line in text.lines() {
+            if line.len() > 500 or not line.contains(":") {
+                continue
+            }
+            if is_renames {
+                if let (from, to) = plain(line.trim()).split_once(":") {
+                    self.renamed(from, to)
+                }
+                continue
+            }
+            for word in line.split_whitespace() {
+                self.read_word(word.trim_prefix("\"").trim_prefix("'").trim_suffix(",").trim_suffix("\"").trim_suffix("'"))
+            }
+        }
+    }
+
+    // A file says that a package is renamed.
+    fn renamed(mut self, from: String, to: String) {
+        if from != to and is_package(from) and is_package(to) and self.file_renames.len() < MOST_WANTED {
+            self.file_renames.push((from.copy(), to.copy()))
+        }
+    }
+
+    // What a file says in one word: a library or a repository.
+    fn read_word(mut self, said: String) {
+        if let a = self.one_named(said) {
+            self.in_files.insert(a.shown())
+            self.want(Wanted { artifact: a, sums: [], renames: [], beside: 1 })
+        }
+        self.repository_in(said)
+    }
+
+    fn read_json(mut self, doc: Json, deep: i32) {
+        if deep > 40 {
+            return
+        }
+        match doc {
+            Array(all) => {
+                for x in all {
+                    self.read_json(x, deep + 1)
+                }
+            },
+            Object(all) => {
+                self.read_word("{text_at(doc, "groupId")}:{text_at(doc, "artifactId")}:{text_at(doc, "version")}")
+                self.renamed(plain(text_at(doc, "originalPackagePattern")), plain(text_at(doc, "relocatedPackagePattern")))
+                for (_, x) in all {
+                    self.read_json(x, deep + 1)
+                }
+            },
+            Str(s) => self.read_word(s),
+            _ => {},
+        }
+    }
+}
+
+fn text_at(doc: Json, key: str) -> String {
+    return if let Str(s) = doc.get(key) ?? Json.Null { s.copy() } else { "" }
+}
+
+// Gives the object at `to` what's said of the one at `from`.
+fn add_said(all: mut List<Known>, to: usize, from: usize) {
+    if to == from {
+        return
+    }
+    let more = all[from].said.copy()
+    if more.is_empty() {
+        return
+    }
+    if all[to].said.len() + more.len() > MOST_SAID {
+        return
+    }
+    all[to].said.extend(more)
+}
+
+fn takes(desc: String) -> usize {
+    var n: usize = 0
+    var i: usize = 1
+    while i < desc.len() and desc.byte_at(i) != b')' {
+        while desc.byte_at(i) == b'[' {
+            i += 1
+        }
+        if desc.byte_at(i) == b'L' {
+            i += (desc[i..].find(";") ?? 0)
+        }
+        i += 1
+        n += 1
+    }
+    return n
+}
+
+@test
+fn lists_in_files_are_read() {
+    let slim = "\{\"repositories\": [\{\"url\": \"https://repo.example.org/releases/\"\}], \"dependencies\": [\{\"groupId\": \"com.zaxxer\", \"artifactId\": \"HikariCP\", \"version\": \"5.1.0\", \"transitive\": [\{\"groupId\": \"org.slf4j\", \"artifactId\": \"slf4j-api\", \"version\": \"2.0.9\"\}]\}], \"relocations\": [\{\"originalPackagePattern\": \"com.zaxxer.hikari\", \"relocatedPackagePattern\": \"a.lib.hikari\"\}]\}"
+    let paper = "\{\"repositories\":\{\"MavenRepo\":\"https://repo.other.example/public\"\},\"dependencies\":[\"commons-io:commons-io:2.16.1\",\"com.google.code.gson:gson:2.10.1\"]\}"
+    let words = "- org.jetbrains:annotations:26.0.2\nmessage: 12:30:45\n# a.b:c\n"
+    let files = [("slimjar.json", slim), ("paper-libraries.json", paper), ("libs.yml", words), ("zapper/relocations.txt", "com\{\}google\{\}gson:a.lib.gson\nnot a rule\n")].to_list().map(|f| (String(f.0), f.1.to_bytes()))
+    let got = mine([], files)
+    let names = got.libraries.map(|l| l.artifact.shown())
+    assert(names == ["com.zaxxer:HikariCP:5.1.0", "org.slf4j:slf4j-api:2.0.9", "commons-io:commons-io:2.16.1", "com.google.code.gson:gson:2.10.1", "org.jetbrains:annotations:26.0.2"], "{names}")
+    assert(got.repositories == ["https://repo.example.org/releases", "https://repo.other.example/public"], "{got.repositories}")
+    let renames = got.libraries[0].renames.map(|r| "{r.0} {r.1}")
+    assert(renames == ["com.zaxxer.hikari a.lib.hikari", "com.google.gson a.lib.gson"], "{renames}")
+}
+
+@test
+fn addresses_of_jars_are_read() {
+    for (text, want) in [
+        ("https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar", "https://repo1.maven.org/maven2 com.h2database:h2:2.2.224"),
+        ("https://jitpack.io/com/github/Ann/Lib/v1.2/Lib-v1.2.jar", "https://jitpack.io com.github.Ann:Lib:v1.2"),
+        ("https://repo.example.org/repository/public/io/netty/netty-all/4.1.100.Final/netty-all-4.1.100.Final-linux-x86_64.jar", "https://repo.example.org/repository/public io.netty:netty-all:4.1.100.Final:linux-x86_64"),
+        ("https://repo1.maven.org/maven2/mysql/mysql-connector-java/8.0.30/mysql-connector-java-8.0.30.jar", "https://repo1.maven.org/maven2 mysql:mysql-connector-java:8.0.30"),
+        ("https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.1.jar", "nothing"),
+        ("https://github.com/ann/plugin/releases/download/1.2/plugin-1.2.jar", "nothing"),
+        ("http://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar", "nothing"),
+        ("https://example.org/plugin.jar", "nothing"),
+    ] {
+        let got = if let (base, a) = at_address(text) { "{base} {a.shown()}" } else { "nothing" }
+        assert(got == want, "{text}: {got}")
+    }
+}
+
+fn shown_known(k: Known) -> String? {
+    if k.text != none {
+        return k.text.copy()
+    }
+    return if let n = k.number { some("{n}") } else { none }
+}
+
+// A text put together from known ones, or none.
+fn joined(recipe: String, constants: List<String>, values: List<String?>) -> String? {
+    var out = String()
+    var v: usize = 0
+    var c: usize = 0
+    for r in recipe.runes() {
+        if r == '\u{1}' {
+            if v >= values.len() {
+                return none
+            }
+            let part = values[v].copy() else return none
+            out.push_str(part)
+            v += 1
+        } else if r == '\u{2}' {
+            if c >= constants.len() {
+                return none
+            }
+            out.push_str(constants[c])
+            c += 1
+        } else {
+            out.push(r)
+        }
+        if out.len() > 1000 {
+            return none
+        }
+    }
+    return some(out)
+}
+
+// What one of `String`'s methods, or a `StringBuilder`'s, makes of known texts.
+fn text_made(all: mut List<Known>, m: Member, given: List<usize>) -> String? {
+    if m.owner == "java/lang/StringBuilder" {
+        let at = given[0]
+        if m.name == "<init>" {
+            all[at].built = if given.len() == 1 { some(String()) } else { all[given[1]].text.copy() }
+        } else if m.name == "append" {
+            let had = all[at].built.copy()
+            let more = shown_known(all[given[1]])
+            all[at].built = if let a = had { if let b = more { some("{a}{b}") } else { none } } else { none }
+        } else if m.name == "toString" {
+            return all[at].built.copy()
+        }
+        return none
+    }
+    if (m.name == "valueOf" or m.name == "copyValueOf") and m.desc.starts_with("([C)") {
+        return of_chars(all[given[0]].chars)
+    }
+    if m.name == "<init>" and m.desc == "([C)V" and given.len() == 2 {
+        let text = of_chars(all[given[1]].chars)
+        // `new String(...)` is the object itself.
+        all[given[0]].text = text.copy()
+        return none
+    }
+    if m.name == "replace" and given.len() == 3 {
+        let text = all[given[0]].text.copy() else return none
+        let a = as_text(all[given[1]], m.desc) else return none
+        let b = as_text(all[given[2]], m.desc) else return none
+        return if a.is_empty() { none } else { some(text.replace(a, b)) }
+    }
+    if (m.name == "toString" or m.name == "intern" or m.name == "trim") and given.len() == 1 {
+        return all[given[0]].text.copy()
+    }
+    return none
+}
+
+fn as_text(k: Known, desc: String) -> String? {
+    if desc.starts_with("(CC)") {
+        let n = k.number else return none
+        return of_chars([i32.wrap(n)])
+    }
+    return k.text.copy()
+}
+
+fn of_chars(all: List<i32>) -> String? {
+    if all.is_empty() or not all.all(|c| c >= 32 and c < 127) {
+        return none
+    }
+    var out = String()
+    for c in all {
+        out.push_str("{rune(u8.wrap(c))}")
+    }
+    return some(out)
+}

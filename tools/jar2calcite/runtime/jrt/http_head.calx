@@ -1,0 +1,155 @@
+module jrt.http_head
+
+// What a client sends a small web server, before its body: the line of the request and its headers, and the sizes of a body's
+// chunks. `jrt.http_server` has the limits from Java's documentation, and this goes by RFC 9112.
+
+/// A header as it came. Its value has a char for each byte, as Java's has.
+pub struct HeadLine {
+    pub name: String
+    pub value: String
+}
+
+pub struct Head {
+    pub method: String
+    pub target: String
+    pub protocol: String
+    pub lines: List<HeadLine>
+    /// How many bytes it took, the empty line at its end included.
+    pub size: usize
+}
+
+pub enum Reading {
+    /// It isn't all there.
+    More
+    /// It has more or longer headers than the server takes, so the connection ends without an answer.
+    TooMuch
+    /// It's no request, and why.
+    Wrong(String)
+    Whole(Head)
+}
+
+/// How many headers a request can have, and how long they can be, each counted with 32 bytes more.
+const MOST_LINES: usize = 200
+const MOST_SIZE: usize = 393216
+
+/// Each byte as a char.
+pub fn latin(bytes: List<u8>) -> String {
+    var out = String()
+    for b in bytes {
+        out.push(rune(b))
+    }
+    return out
+}
+
+// Where the line that begins at `from` ends, and where the next begins.
+fn line_end(bytes: List<u8>, from: usize) -> (usize, usize)? {
+    for i in from..bytes.len() {
+        if bytes[i] == 10 {
+            return some((if i > from and bytes[i - 1] == 13 { i - 1 } else { i }, i + 1))
+        }
+    }
+    return none
+}
+
+// The chars a method or a header's name can have.
+fn is_token(text: String) -> bool {
+    return not text.is_empty() and text.to_bytes().all(|b| (b >= b'0' and b <= b'9') or (b >= b'A' and b <= b'Z') or (b >= b'a' and b <= b'z') or "!#$%&'*+-.^_`|~".to_bytes().contains(b))
+}
+
+fn trimmed(text: String) -> String {
+    var out = text.copy()
+    while out.starts_with(" ") or out.starts_with("\t") {
+        out = out[1..].copy()
+    }
+    while out.ends_with(" ") or out.ends_with("\t") {
+        out = out[..out.len() - 1].copy()
+    }
+    return out
+}
+
+/// The head that begins at the start of `bytes`.
+pub fn read_head(bytes: List<u8>) -> Reading {
+    // An empty line or two before a request are the end of the last one's body from an old client.
+    var at = 0usize
+    while at < bytes.len() and at < 4 and (bytes[at] == 13 or bytes[at] == 10) {
+        at += 1
+    }
+    let (first_end, first_next) = line_end(bytes, at) else return if bytes.len() - at > MOST_SIZE { Reading.TooMuch } else { Reading.More }
+    let line = latin(bytes[at..first_end].copy())
+    var size = line.len() + 32
+    var lines = List<HeadLine>()
+    var next = first_next
+    loop {
+        if size > MOST_SIZE or lines.len() > MOST_LINES {
+            return Reading.TooMuch
+        }
+        let (end, after) = line_end(bytes, next) else return if size + (bytes.len() - next) > MOST_SIZE { Reading.TooMuch } else { Reading.More }
+        if end == next {
+            next = after
+            break
+        }
+        let text = latin(bytes[next..end].copy())
+        size += text.len() + 32
+        next = after
+        if text.starts_with(" ") or text.starts_with("\t") {
+            // A value that goes on in the next line, which nobody writes any more.
+            if lines.is_empty() {
+                return Reading.Wrong("a header begins with a space")
+            }
+            let i = lines.len() - 1
+            lines[i].value = trimmed("{lines[i].value} {trimmed(text)}")
+            continue
+        }
+        let (name, value) = text.split_once(":") else return Reading.Wrong("a header has no colon")
+        if not is_token(name) {
+            return Reading.Wrong("a header's name isn't one")
+        }
+        lines.push(HeadLine { name: name, value: trimmed(value) })
+    }
+    let parts = line.split(" ")
+    if parts.len() != 3 or not is_token(parts[0]) or parts[1].is_empty() or not parts[2].starts_with("HTTP/") {
+        return Reading.Wrong("Bad request line")
+    }
+    return Reading.Whole(Head { method: parts[0].copy(), target: parts[1].copy(), protocol: parts[2].copy(), lines: lines, size: next })
+}
+
+/// What a line of a body in chunks says.
+pub enum ChunkLine {
+    More
+    Wrong
+    /// How many bytes come, and how many the line itself has.
+    Size(i64, usize)
+}
+
+/// The line with a chunk's size at the start of `bytes`.
+pub fn read_chunk_size(bytes: List<u8>) -> ChunkLine {
+    let (end, next) = line_end(bytes, 0) else return if bytes.len() > 4096 { ChunkLine.Wrong } else { ChunkLine.More }
+    let line = latin(bytes[..end].copy())
+    let digits = trimmed(if let (size, _) = line.split_once(";") { size } else { line })
+    if digits.is_empty() or digits.len() > 15 {
+        return ChunkLine.Wrong
+    }
+    var n: i64 = 0
+    for b in digits.to_bytes() {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return ChunkLine.Wrong,
+        }
+        n = n * 16 + i64(digit)
+    }
+    return ChunkLine.Size(n, next)
+}
+
+/// How many bytes the headers after the last chunk have, with the empty line at their end. None if they aren't all there.
+pub fn read_trailers(bytes: List<u8>) -> usize? {
+    var at = 0usize
+    loop {
+        let (end, next) = line_end(bytes, at) else return none
+        if end == at {
+            return some(next)
+        }
+        at = next
+    }
+}

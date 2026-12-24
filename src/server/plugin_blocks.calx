@@ -4,16 +4,23 @@ module server.plugin_blocks
 
 import nbt.tag.{Tag}
 import plugin.abi_v1.{BlockLook, REGISTRY_BIOME}
+import plugin.host.{BlockWork}
 import plugin.registries.{entry_handle}
 import server.level.{Level}
+import world.block_entity_ticks.{play_song, playing_song, stop_song}
 import world.block_level.{BLOCK_BROKEN, remove_block, update_output_signal}
-import world.block_updates.{on_place, tick_block}
+import world.block_updates.{let_ring, on_place, tick_block}
+import world.block_use.{pop_out_record}
 import world.containers.{hold_open}
 import world.drops.{get_drops, pop_resource, spawn_after_break}
+import world.event_source.{EventSource}
 import world.flowing.{tick_fluid}
+import world.game_events.{post}
 import world.level_writer.{UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_NEIGHBORS, UPDATE_SUPPRESS_DROPS}
 import world.pos.{BlockPos}
+import world.sculk_spread.{add_cursors, bloom}
 import worldgen.facts.{FULL, Facts, step_x, step_y, step_z}
+import worldgen.interval.{Thrown}
 import worldgen.signals.{signal, strongly_powered}
 import worldgen.survive.{Env, can_survive, sturdy_there}
 
@@ -149,6 +156,52 @@ pub fn tell_of_neighbor(level: mut Level, x: i32, y: i32, z: i32, from: u32) {
     level.neighbour_changed_as(state, x, y, z, shared.value.facts.block(from), BlockPos { x: x, y: y, z: z }, false, none)
 }
 
+/// The block there does what a player or redstone has it do, for `source`, an entity of the type `kind`,
+/// or for nobody.
+pub fn work_there(level: mut Level, x: i32, y: i32, z: i32, work: BlockWork, source: EventSource, kind: String) {
+    let shared = level.shared_env() else return
+    let state = level.read_block(x, y, z) else return
+    if let err(thrown) = work_block(shared.value.facts, mut level, state, x, y, z, work, source, kind) { level.unimplemented(thrown.message) }
+}
+
+fn work_block(f: Facts, level: mut Level, state: u32, x: i32, y: i32, z: i32, work: BlockWork, source: EventSource, kind: String) ! Thrown {
+    let block = f.block(state)
+    let is_jukebox = f.is_a(block, "JukeboxBlock")
+    match work.what {
+        "ring" => {
+            if not f.is_a(block, "BellBlock") or not let_ring(mut level, x, y, z, work.face, source.uuid, kind) { return }
+            level.block_event(x, y, z, block, 1, work.face)
+            level.play_sound(x, y, z, "block.bell.use", 2.0f32, 1.0f32)
+            try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, source, none)
+        },
+        "play" => {
+            let Tag.Compound(tags) = level.block_entity_tag(x, y, z) else return
+            let record = tags.find("RecordItem") else return
+            if not is_jukebox { return }
+            let song = level.jukebox_song(record.copy()) else return
+            try play_song(f, mut level, block, song, x, y, z)
+        },
+        "stop" => {
+            let Tag.Compound(tags) = level.block_entity_tag(x, y, z) else return
+            if is_jukebox and playing_song(level, tags) != none { try stop_song(f, mut level, state, x, y, z) }
+        },
+        "eject" => {
+            if is_jukebox { try pop_out_record(f, mut level, state, x, y, z) }
+        },
+        "bloom" => {
+            if not f.is_a(block, "SculkCatalystBlock") { return }
+            add_cursors(mut level, x, y, z, (work.at.x, work.at.y, work.at.z), work.charge)
+            try bloom(f, mut level, x, y, z)
+        },
+        "shriek" => {
+            if f.is_a(block, "SculkShriekerBlock") and source.player { level.shrieker_heard(x, y, z, source.uuid) }
+        },
+        "wobble" => {
+            if f.is_a(block, "DecoratedPotBlock") { level.block_event(x, y, z, block, 1, work.face.min(1)) }
+        },
+        _ => {},
+    }
+}
 /// A tick the block asked for, now.
 pub fn tick_there(level: mut Level, x: i32, y: i32, z: i32) {
     let shared = level.shared_env() else return

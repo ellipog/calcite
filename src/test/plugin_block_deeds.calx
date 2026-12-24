@@ -16,8 +16,9 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSystemChat}
-import protocol.state.{State}
+import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
@@ -54,6 +55,7 @@ pub struct Mason {
     layer: Layer
     laid: Laid
     outline: Outline
+    seek: Seek
 }
 
 fn code(e: AbiError) -> Text {
@@ -255,6 +257,16 @@ fn layer_at(ctx: ServerCtx, w: World, x: i32, z: i32, which: i32, at: i32) -> Te
     return Text.plain("{sections} sections with {value}.")
 }
 
+// What one of the world's acts that only look finds.
+@command("seek")
+pub fn seek(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let ok(Tag.Compound(fields)) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    let Tag.String(what) = fields.find("act") else fail Text.plain("no act.")
+    let bytes = match ctx.world_act(w, what, written(Tag.Compound(fields.copy()))) { ok(b) => b, err(e) => fail code(e) }
+    return Text.plain("sees {if bytes.is_empty() { String("nothing") } else { read(bytes) }}.")
+}
+
 @command("outline")
 pub fn outline(ctx: ServerCtx, state: Greedy) -> Text ! Text {
     let of = match ctx.block_state_resolve(state.text) { ok(n) => n, err(e) => fail code(e) }
@@ -421,8 +433,11 @@ fn exercise(dir: String, runtime: String) {
     expect(mut rig, steve, String("mason:act 2 -60 2 \"\{act:'dance'\}\""), String("refused "))
     expect(mut rig, steve, String("mason:act 2 -60 2 \"\{\}\""), String("refused "))
 
+    works(mut rig, steve)
+
     rig.console(String("kill @e[type=item]"))
     world(mut rig, steve, runtime == "wasm")
+    tuning(mut rig, steve, runtime == "wasm")
 
     if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
@@ -468,12 +483,20 @@ fn updates(rig: mut Rig, steve: usize) {
         rig.console("setblock {x} -60 18 minecraft:stone")
         rig.console("setblock {x + 1} -60 18 minecraft:redstone_lamp")
         rig.console("setblock {x} -59 18 minecraft:lever[face=floor,powered=true]")
+        // `setblock` tells only what's around the lever, and the lamp isn't.
+        _ = said(mut rig, steve, "mason:act {x + 1} -60 18 \"\{act:'neighbor',state:0\}\"")
         rig.tick_n(2)
         block_is(mut rig, x + 1, -60, 18, "redstone_lamp[lit=true]", "a lamp next to a powered stone is dark")
         _ = said(mut rig, steve, "mason:lay {x} -59 18 {if update == 0 { 19 } else { 18 }} {update} minecraft:air")
         rig.tick_n(10)
         block_is(mut rig, x + 1, -60, 18, if update == 0 { "redstone_lamp[lit=false]" } else { "redstone_lamp[lit=true]" }, "a lamp isn't as a lever that goes leaves it")
     }
+    // Their light is gone for what's asked of the chunk later.
+    for (x, z) in [(20, 14), (24, 14), (28, 14), (20, 18), (24, 18)] {
+        rig.console("setblock {x} -60 {z} minecraft:air")
+        rig.console("setblock {x + 1} -60 {z} minecraft:air")
+    }
+    rig.console("setblock 24 -59 18 minecraft:air")
     // Sand that wasn't put there hangs until it is.
     _ = said(mut rig, steve, String("mason:lay 20 -50 22 530 0 minecraft:sand"))
     rig.tick_n(10)
@@ -491,10 +514,129 @@ fn updates(rig: mut Rig, steve: usize) {
     block_is(mut rig, 15, 159, 15, "glass", "the last of many blocks isn't there")
 }
 
+// What a bell, a pot, a jukebox and a catalyst are for, done with no player and no redstone there.
+fn works(rig: mut Rig, steve: usize) {
+    rig.console(String("setblock 4 -60 24 minecraft:bell[attachment=floor,facing=north]"))
+    rig.console(String("setblock 6 -60 24 minecraft:decorated_pot"))
+    rig.console(String("setblock 8 -60 24 minecraft:jukebox[has_record=true]\{RecordItem:\{id:'minecraft:music_disc_cat',count:1\}\}"))
+    rig.console(String("setblock 11 -60 24 minecraft:sculk_catalyst"))
+    rig.tick_n(2)
+    rig.clients[steve].play_bytes = some([])
+    _ = said(mut rig, steve, String("mason:act 4 -60 24 \"\{act:'work',what:'ring',face:2\}\""))
+    check(told(rig, steve, "block_event") == 1, String("the bell didn't ring"))
+    // It shakes for 50 ticks, and nobody near it makes it resonate.
+    let shaking = said(mut rig, steve, String("mason:look 4 -60 24 minecraft:stone"))
+    check(not shaking.contains("working 0") and shaking.contains("working "), "the bell hangs still: {shaking}")
+    _ = said(mut rig, steve, String("mason:act 6 -60 24 \"\{act:'work',what:'wobble',face:1\}\""))
+    check(told(rig, steve, "block_event") == 2, String("the pot stood still"))
+    // What a block isn't for does nothing.
+    _ = said(mut rig, steve, String("mason:act 6 -60 24 \"\{act:'work',what:'ring',face:2\}\""))
+    check(told(rig, steve, "block_event") == 2, String("a pot rang"))
+
+    _ = said(mut rig, steve, String("mason:act 8 -60 24 \"\{act:'work',what:'play'\}\""))
+    let playing = answer(mut rig, "data get block 8 -60 24")
+    check(playing.contains("ticks_since_song_started"), playing.copy())
+    _ = said(mut rig, steve, String("mason:act 8 -60 24 \"\{act:'work',what:'stop'\}\""))
+    let stopped_now = answer(mut rig, "data get block 8 -60 24")
+    check(not stopped_now.contains("ticks_since_song_started") and stopped_now.contains("music_disc_cat"), stopped_now.copy())
+    _ = said(mut rig, steve, String("mason:act 8 -60 24 \"\{act:'work',what:'eject'\}\""))
+    check(holds(mut rig, String("block 8 -60 24 minecraft:jukebox[has_record=false]")), String("the jukebox kept its disc"))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:music_disc_cat\"\}\}]")), String("the disc is nowhere"))
+
+    _ = said(mut rig, steve, String("mason:act 11 -60 24 \"\{act:'work',what:'bloom',charge:30,at:[I;11,-61,26]\}\""))
+    rig.tick_n(60)
+    expect(mut rig, steve, String("mason:look 4 -60 24 minecraft:stone"), String(" working 0."))
+    let spread = answer(mut rig, "fill 8 -61 22 14 -61 30 minecraft:stone replace minecraft:sculk")
+    check(spread.contains("Successfully"), "no sculk spread: {spread}")
+    expect(mut rig, steve, String("mason:act 11 -60 24 \"\{act:'work',what:'dance'\}\""), String("refused "))
+    expect(mut rig, steve, String("mason:act 11 -60 24 \"\{act:'work',what:'ring',face:9\}\""), String("refused "))
+    rig.console(String("fill 4 -60 24 11 -60 24 minecraft:air"))
+}
+
 // The state of a chunk that isn't loaded has `want`. A native plugin can't wait for what's saved of
 // it, and is told so.
 fn unloaded(rig: mut Rig, steve: usize, waits: bool, x: i32, z: i32, want: str) {
     expect(mut rig, steve, "mason:chunk {x} {z} state", if waits { String(want) } else { "refused {STATUS_UNSUPPORTED}." })
+}
+
+// What a plugin tunes of a world and of the server's ticks, and what it looks for in it, which only one
+// that `waits` can.
+fn tuning(rig: mut Rig, steve: usize, waits: bool) {
+    expect(mut rig, steve, String("mason:change \"\{act:'clock',paused:1b,rate:2f\}\" time"), String("paused:1b"))
+    expect(mut rig, steve, String("mason:piece time"), String("rate:2.0f"))
+    expect(mut rig, steve, String("mason:change \"\{act:'clock',paused:0b,rate:1f\}\" time"), String("paused:0b"))
+    expect(mut rig, steve, String("mason:piece settings"), String("autosave:1b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'autosave',autosave:0b\}\" settings"), String("autosave:0b"))
+    expect(mut rig, steve, String("mason:piece settings"), String("autosave:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'autosave',autosave:1b\}\" settings"), String("autosave:1b"))
+
+    // Only the world's own distances are told, and they go back to the server's.
+    rig.clients[steve].play_bytes = some([])
+    expect(mut rig, steve, String("mason:change \"\{act:'distances',view:5,simulation:3\}\" settings"), String("simulation_distance:3"))
+    expect(mut rig, steve, String("mason:piece settings"), String("view_distance:5"))
+    rig.tick_n(2)
+    check(told(rig, steve, "set_chunk_cache_radius") == 1, String("nobody told Steve how far they see now"))
+    expect(mut rig, steve, String("mason:change \"\{act:'distances',view:1\}\" settings"), String("refused "))
+    expect(mut rig, steve, String("mason:change \"\{act:'distances',view:-1,simulation:-1\}\" settings"), String("flat:1b"))
+    expect(mut rig, steve, String("mason:piece settings"), String("view_distance:2"))
+
+    expect(mut rig, steve, String("mason:piece spawning"), String("limits:[I;70,10,15,5,5,5,20]"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("every:[I;1,400,1,1,1,1,1]"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawning',category:'minecraft:monster',limit:3,every:7,animals:0b\}\" spawning"), String("limits:[I;3,10,"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("every:[I;7,400,"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("animals:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawning',category:'minecraft:monster',limit:-1,every:-1,animals:1b\}\" spawning"), String("animals:1b"))
+    expect(mut rig, steve, String("mason:piece spawning"), String("limits:[I;70,10,"))
+    expect(mut rig, steve, String("mason:change \"\{act:'spawning',category:'minecraft:nothing',limit:3\}\" spawning"), String("refused "))
+
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',rate:40f\}\" ticks"), String("rate:40.0f"))
+    check(answer(mut rig, "tick query").contains("40.0"), String("the server doesn't tick faster"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',rate:20f,frozen:1b\}\" ticks"), String("frozen:1b"))
+    expect(mut rig, steve, String("mason:piece ticks"), String("frozen:1b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',steps:3\}\" ticks"), String("steps:3"))
+    rig.tick_n(6)
+    expect(mut rig, steve, String("mason:piece ticks"), String("steps:0"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',frozen:0b\}\" ticks"), String("frozen:0b"))
+    expect(mut rig, steve, String("mason:change \"\{act:'ticks',steps:-1\}\" ticks"), String("refused "))
+    expect(mut rig, steve, String("mason:piece ticks"), String("rate:20.0f"))
+    expect(mut rig, steve, String("mason:piece raids"), String("raids:[]"))
+    expect(mut rig, steve, String("mason:piece battle"), String("has \{\}."))
+
+    // What a plugin does in the world is heard by what listens there.
+    rig.console(String("setblock 12 -60 -12 minecraft:sculk_sensor"))
+    rig.tick_n(2)
+    expect(mut rig, steve, String("mason:change \"\{act:'game_event',event:'minecraft:explode',at:[12.5d,-59.5d,-9.5d]\}\" weather"), String("raining:0b"))
+    check(holds(mut rig, String("block 12 -60 -12 minecraft:sculk_sensor[sculk_sensor_phase=active]")), String("the sensor heard nothing"))
+    rig.console(String("setblock 12 -60 -12 minecraft:air"))
+
+    // The spawn can move to where players come first.
+    expect(mut rig, steve, String("mason:change \"\{act:'spawn',pos:[I;8,-60,8],first:1b\}\" spawn"), String("first:1b"))
+    expect(mut rig, steve, String("mason:piece spawn"), String("first:1b"))
+
+    rig.console(String("setblock 9 -60 9 minecraft:lectern"))
+    rig.tick_n(2)
+    let librarian = "of:['minecraft:librarian'],pos:[I;4,-60,9]"
+    if not waits {
+        expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16\}", String("refused "))
+        return
+    }
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16\}", String("found:[\"minecraft:librarian\"]"))
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16,taken:0\}", String("at:[[I;9,-60,9]]"))
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:4\}", String("found:[]"))
+    expect(mut rig, steve, "mason:seek \{act:'get_poi',{librarian},radius:16,taken:1\}", String("found:[]"))
+    // This world has no generator to ask for its biomes: `plugin_world_opens` looks for some.
+    expect(mut rig, steve, String("mason:seek \{act:'get_biome',of:['minecraft:plains'],pos:[I;5,-60,7],across:0\}"), String("refused "))
+    expect(mut rig, steve, String("mason:seek \{act:'get_structure',of:['minecraft:end_city'],pos:[I;5,-60,7],radius:4\}"), String("sees nothing."))
+}
+
+// How many of the packets Steve got since `play_bytes` was emptied are `name`.
+fn told(rig: Rig, at: usize, name: str) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var n = 0
+    if let packets = rig.clients[at].play_bytes {
+        for (id, _) in packets { if names[usize.wrap(id)] == name { n += 1 } }
+    }
+    return n
 }
 
 // The world's own state, as a plugin reads and changes it. One that `waits` can ask the threads

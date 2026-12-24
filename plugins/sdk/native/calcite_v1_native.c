@@ -3144,6 +3144,14 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
     return t->data_folder_set_modified(t->host, ctx, path_ptr, path_len, modified);
 }
 
+int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 414u || (size_t)t->struct_size < offsetof(CalciteHostV1, async_tcp_listen) + sizeof(t->async_tcp_listen) || t->async_tcp_listen == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->async_tcp_listen(t->host, ctx, address_ptr, address_len, callback, out);
+}
+
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 420u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_to_packet) + sizeof(t->item_to_packet) || t->item_to_packet == NULL) {
