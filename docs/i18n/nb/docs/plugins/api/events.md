@@ -550,9 +550,9 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
-| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. Den kan endres for en spiller ved en Nether- eller End-portal, og er `denied` for en gateway og for alt som ikke er en spiller. |
+| `to` | [`handle:world`](README.md#handles) | ja | Verdenen den skal til. Den kan endres for en spiller ved en Nether- eller Ende-portal, og er `denied` for en Ende-port og for alt som ikke er en spiller. |
 | `kind` | `str` | nei | Hva slags: `nether`, `end` eller `gateway`. Bare for en spiller, siden 1.21. Valgfritt. |
-| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og for en End-portal, som da sender dem til akkurat det stedet. Bare for en spiller, siden 1.21. Valgfritt. |
+| `at` | `vec3` | ja | Hvor den sender dem, før en utgang er funnet der. Kan endres for en Nether-portal, og for en Ende-portal, som da sender dem til akkurat det stedet. Bare for en spiller, siden 1.21. Valgfritt. |
 | `search_radius` | `i32` | ja | Hvor langt unna den leter etter en portal der, i blokker, høyst 256. Bare for en Nether-portal, siden 1.21. Valgfritt. |
 | `creates` | `bool` | ja | Om det bygges en portal når ingen finnes. Uten en går de ingen steder. Bare for en Nether-portal, siden 1.21. Valgfritt. |
 | `creation_radius` | `i32` | ja | Hvor langt unna den leter etter plass til å bygge en, høyst 64. Bare for en Nether-portal, siden 1.21. Valgfritt. |
