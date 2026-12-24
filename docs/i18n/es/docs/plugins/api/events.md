@@ -279,6 +279,7 @@ Un jugador está soltando un objeto. Cancelar lo deja donde estaba. Cuando un ju
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `item` | `item` | sí | La pila que se soltó. |
 | `uuid` | `str` | no | El UUID que tendrá la entidad del objeto. Aún no está en el mundo. Opcional. |
+| `entity_id` | `i32` | no | El número con el que la conocerán los clientes. Opcional. |
 | `nbt` | `nbt` | sí | Lo que guardará esa entidad, como lo daría `entity_nbt_read` pero sin la pila. Los cambios se combinan con ella al aparecer. Su `id`, `UUID` y `Pos` no se pueden cambiar. Opcional. |
 | `spawns` | `bool` | sí | Ponlo a falso para que la pila desaparezca: sale del inventario y no aparece nada. Cancelar tiene prioridad. Opcional. |
 
@@ -2055,7 +2056,7 @@ Una tolva, una vagoneta con tolva, un soltador o un fabricador está a punto de 
 
 ## hopper_pickup
 
-Una tolva está a punto de recoger un objeto que está sobre ella o encima de ella. Si se cancela, el objeto se queda, y la tolva vuelve a preguntar la próxima vez que lo intenta.
+Una tolva, o una vagoneta con una, está a punto de recoger un objeto que está sobre ella o encima de ella. Si se cancela, el objeto se queda, y la tolva vuelve a preguntar la próxima vez que lo intenta.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ Una tolva está a punto de recoger un objeto que está sobre ella o encima de el
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
-| `pos` | `block_pos` | no | La tolva. |
+| `pos` | `block_pos` | no | La tolva, o el bloque en el que está la vagoneta. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con tolva, cuando no es un bloque. Opcional. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
 | `item` | `item` | no | Su pila. |
 
@@ -2935,6 +2937,7 @@ Un jugador que planea está a punto de usar un cohete para ir más rápido. Si s
 | `item` | `item` | no | La pila de la que sale el cohete. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que la sostiene. |
 | `uuid` | `str` | no | El UUID que tendrá el cohete como entidad. Todavía no está en el mundo. |
+| `entity_id` | `i32` | no | El número con el que la conocerán los clientes. |
 | `nbt` | `nbt` | no | Lo que guardará el cohete. |
 | `spends` | `bool` | sí | Si el cohete se quita de la pila. |
 
@@ -2950,6 +2953,7 @@ Un huevo que lanzó un jugador ha dado en algo, salga algo de él o no.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | Quien lo lanzó. |
 | `uuid` | `str` | no | El UUID del huevo como entidad. |
+| `entity_id` | `i32` | no | El número con el que lo conocían los clientes. |
 | `nbt` | `nbt` | no | Lo que guarda el huevo. |
 | `hatches` | `bool` | sí | Si sale algo de él. |
 | `count` | `i32` | sí | Cuántos salen, 127 como mucho. |
@@ -3419,6 +3423,7 @@ Un objeto está a punto de caérsele a un jugador que ha muerto, sin que lo suel
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `item` | `item` | sí | La pila. |
 | `uuid` | `str` | no | El UUID que tendrá la entidad del objeto. Aún no está en el mundo. Opcional. |
+| `entity_id` | `i32` | no | El número con el que la conocerán los clientes. Opcional. |
 | `nbt` | `nbt` | sí | Lo que guardará esa entidad, igual que en `item_drop`. Opcional. |
 | `spawns` | `bool` | sí | Ponlo a falso para que la pila desaparezca. Cancelar tiene prioridad. Opcional. |
 

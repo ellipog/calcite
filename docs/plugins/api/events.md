@@ -279,6 +279,7 @@ A player is dropping an item. Cancelling keeps it where it was. A creative playe
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | The stack dropped. |
 | `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `entity_id` | `i32` | no | The number clients will know it by. Optional. |
 | `nbt` | `nbt` | yes | What that entity will save, as `entity_nbt_read` would give it but for the stack. Changes are merged into it as it spawns. Its `id`, `UUID` and `Pos` can't be changed. Optional. |
 | `spawns` | `bool` | yes | Set false to make the stack vanish: it leaves the inventory and nothing spawns. Cancelling goes before it. Optional. |
 
@@ -2055,7 +2056,7 @@ A hopper, a hopper minecart, a dropper or a crafter is about to move an item fro
 
 ## hopper_pickup
 
-A hopper is about to take in an item lying on it or above it. Cancelling leaves the item, and the hopper asks again the next time it tries.
+A hopper or a minecart with one is about to take in an item lying on it or above it. Cancelling leaves the item, and the hopper asks again the next time it tries.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ A hopper is about to take in an item lying on it or above it. Cancelling leaves 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
-| `pos` | `block_pos` | no | The hopper. |
+| `pos` | `block_pos` | no | The hopper, or the block the minecart is in. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a hopper, where it isn't a block. Optional. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
 | `item` | `item` | no | Its stack. |
 
@@ -2935,6 +2937,7 @@ A gliding player is about to use a firework rocket to go faster. Cancelling leav
 | `item` | `item` | no | The stack the rocket is from. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds it. |
 | `uuid` | `str` | no | The UUID the rocket will have as an entity. It isn't in the world yet. |
+| `entity_id` | `i32` | no | The number clients will know it by. |
 | `nbt` | `nbt` | no | What the rocket will save. |
 | `spends` | `bool` | yes | Whether the rocket is taken from the stack. |
 
@@ -2950,6 +2953,7 @@ An egg a player threw hit something, whether it hatches or not.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | Whoever threw it. |
 | `uuid` | `str` | no | The egg's UUID as an entity. |
+| `entity_id` | `i32` | no | The number clients knew it by. |
 | `nbt` | `nbt` | no | What the egg saves. |
 | `hatches` | `bool` | yes | Whether something hatches. |
 | `count` | `i32` | yes | How many hatch, 127 at most. |
@@ -3419,6 +3423,7 @@ An item is about to fall from a player who died, without them throwing it: what 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `item` | `item` | yes | The stack. |
 | `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `entity_id` | `i32` | no | The number clients will know it by. Optional. |
 | `nbt` | `nbt` | yes | What that entity will save, as `item_drop` has it. Optional. |
 | `spawns` | `bool` | yes | Set false to make the stack vanish. Cancelling goes before it. Optional. |
 

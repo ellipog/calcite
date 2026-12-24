@@ -279,6 +279,7 @@ En spelare håller på att släppa ett föremål. Att avbryta behåller det där
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | ja | Stacken som släpptes. |
 | `uuid` | `str` | nej | UUID:t som föremålsentiteten kommer att ha. Den är inte i världen än. Valfritt. |
+| `entity_id` | `i32` | nej | Numret som klienterna kommer att känna den under. Valfritt. |
 | `nbt` | `nbt` | ja | Det som entiteten kommer att spara, så som `entity_nbt_read` skulle ge det, men utan stapeln. Ändringar vävs in i den när den kommer till världen. `id`, `UUID` och `Pos` kan inte ändras. Valfritt. |
 | `spawns` | `bool` | ja | Sätt till falskt för att låta stapeln försvinna: den lämnar inventariet, och ingenting kommer till världen. Avbrytande går före. Valfritt. |
 
@@ -2055,7 +2056,7 @@ En tratt, en gruvvagn med tratt, en utmatare eller en tillverkningsmaskin är p�
 
 ## hopper_pickup
 
-En tratt är på väg att ta in ett föremål som ligger på den eller ovanför den. Att avbryta låter föremålet ligga, och tratten frågar igen nästa gång den försöker.
+En tratt eller en gruvvagn med en är på väg att ta in ett föremål som ligger på den eller ovanför den. Att avbryta låter föremålet ligga, och tratten frågar igen nästa gång den försöker.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ En tratt är på väg att ta in ett föremål som ligger på den eller ovanför 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
-| `pos` | `block_pos` | nej | Tratten. |
+| `pos` | `block_pos` | nej | Tratten, eller blocket som gruvvagnen är i. |
+| `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med en tratt, där det inte är ett block. Valfritt. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
 | `item` | `item` | nej | Dess stapel. |
 
@@ -2935,6 +2937,7 @@ En spelare som glidflyger är på väg att använda en fyrverkeriraket för att 
 | `item` | `item` | nej | Stapeln som raketen kommer från. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller den. |
 | `uuid` | `str` | nej | Det UUID som raketen får som entitet. Den finns inte i världen än. |
+| `entity_id` | `i32` | nej | Numret som klienterna kommer att känna den under. |
 | `nbt` | `nbt` | nej | Det som raketen kommer att spara. |
 | `spends` | `bool` | ja | Om raketen tas från stapeln. |
 
@@ -2950,6 +2953,7 @@ Ett ägg som en spelare kastade träffade något, vare sig det kläcks eller int
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Den som kastade det. |
 | `uuid` | `str` | nej | Det UUID som ägget har som entitet. |
+| `entity_id` | `i32` | nej | Numret som klienterna kände det under. |
 | `nbt` | `nbt` | nej | Det som ägget sparar. |
 | `hatches` | `bool` | ja | Om något kläcks. |
 | `count` | `i32` | ja | Hur många som kläcks, högst 127. |
@@ -3419,6 +3423,7 @@ Ett föremål är på väg att falla från en spelare som dog, utan att spelaren
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `item` | `item` | ja | Stapeln. |
 | `uuid` | `str` | nej | UUID:t som föremålsentiteten kommer att ha. Den är inte i världen än. Valfritt. |
+| `entity_id` | `i32` | nej | Numret som klienterna kommer att känna den under. Valfritt. |
 | `nbt` | `nbt` | ja | Det som entiteten kommer att spara, så som `item_drop` har det. Valfritt. |
 | `spawns` | `bool` | ja | Sätt till falskt för att låta stapeln försvinna. Avbrytande går före. Valfritt. |
 

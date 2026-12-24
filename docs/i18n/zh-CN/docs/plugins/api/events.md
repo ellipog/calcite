@@ -279,6 +279,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 是 | 丢出的物品堆叠。 |
 | `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
+| `entity_id` | `i32` | 否 | 客户端将用来识别它的编号。 可选。 |
 | `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `entity_nbt_read` 给出的相同，但不含物品堆。更改会在它生成时合并进去。`id`、`UUID` 和 `Pos` 不能更改。 可选。 |
 | `spawns` | `bool` | 是 | 设为 false 可让物品堆消失：它离开物品栏，且不会生成任何东西。取消优先于它。 可选。 |
 
@@ -2055,7 +2056,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## hopper_pickup
 
-漏斗即将吸入落在它上面或上方的物品。取消后物品留在原处，漏斗下次尝试时会再次询问。
+漏斗或漏斗矿车即将吸入落在它上面或上方的物品。取消后物品留在原处，漏斗下次尝试时会再次询问。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
-| `pos` | `block_pos` | 否 | 漏斗。 |
+| `pos` | `block_pos` | 否 | 漏斗，或者矿车所在的方块。 |
+| `minecart` | [`handle:entity`](README.md#handles) | 否 | 不是方块时的漏斗矿车。 可选。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
 | `item` | `item` | 否 | 它的物品堆。 |
 
@@ -2935,6 +2937,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `item` | `item` | 否 | 火箭所在的物品堆。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的那只手。 |
 | `uuid` | `str` | 否 | 火箭作为实体将拥有的 UUID。它尚未出现在世界中。 |
+| `entity_id` | `i32` | 否 | 客户端将用来识别它的编号。 |
 | `nbt` | `nbt` | 否 | 火箭将保存的内容。 |
 | `spends` | `bool` | 是 | 是否从物品堆中消耗这枚火箭。 |
 
@@ -2950,6 +2953,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 扔出它的玩家。 |
 | `uuid` | `str` | 否 | 蛋作为实体的 UUID。 |
+| `entity_id` | `i32` | 否 | 客户端曾用来识别它的编号。 |
 | `nbt` | `nbt` | 否 | 蛋保存的内容。 |
 | `hatches` | `bool` | 是 | 是否会孵化出东西。 |
 | `count` | `i32` | 是 | 孵化出的数量，最多 127。 |
@@ -3419,6 +3423,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `item` | `item` | 是 | 物品堆。 |
 | `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
+| `entity_id` | `i32` | 否 | 客户端将用来识别它的编号。 可选。 |
 | `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `item_drop` 中的相同。 可选。 |
 | `spawns` | `bool` | 是 | 设为 false 可让物品堆消失。取消优先于它。 可选。 |
 

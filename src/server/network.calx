@@ -69457,6 +69457,7 @@ impl Network {
             es.list.asks_ends = self.dry == none and self.plugins_listen(EVENT_ITEM_DESPAWN)
             es.list.asks_breaks = self.dry == none and self.plugins_listen(EVENT_HANGING_BREAK)
             es.list.asks_merges = self.dry == none and self.plugins_listen(EVENT_ITEM_MERGE)
+            es.list.asks_pickups = self.dry == none and self.plugins_listen(EVENT_HOPPER_PICKUP)
             es.list.asks_air = self.dry == none and self.plugins_listen(EVENT_ENTITY_AIR)
             es.list.asks_jumps = self.dry == none and self.plugins_listen(EVENT_ENTITY_MOVED)
             es.list.asks_acts = self.dry == none and self.plugins_listen(EVENT_ENTITY_ACT)
@@ -73411,6 +73412,7 @@ impl Network {
                 var fields = JavaHashMap<String, Tag>()
                 fields.insert(String("player"), Tag.Long(i64.wrap(thrower)))
                 fields.insert(String("uuid"), Tag.Str(Uuid.new(landed.uuid.0, landed.uuid.1).to_string()))
+                fields.insert(String("entity_id"), Tag.Int(landed.id))
                 fields.insert(String("nbt"), saved.copy())
                 fields.insert(String("hatches"), Tag.Byte(if count > 0 { 1 } else { 0 }))
                 fields.insert(String("count"), Tag.Int(count))
@@ -74599,14 +74601,7 @@ impl Network {
                 _ = self.fill_vehicle(d, id, none, 0.0f32)
                 all = self.take_entities(d)
             }
-            if let codecs = self.items.take() {
-                let gone = all.list.cart_takes_near(id, false, codecs)
-                self.items = some(codecs)
-                if let g = gone {
-                    all.list.cart_consumed(id)
-                    all = self.gone_now(all, d, g)
-                }
-            }
+            all = self.cart_takes_in(all, d, id, false)
             if let back_at = was {
                 _ = all.list.cart_put_at(id, back_at)
             }
@@ -74650,20 +74645,58 @@ impl Network {
                 _ = self.fill_vehicle(d, id, none, 0.0f32)
                 all = self.take_entities(d)
             }
-            if let codecs = self.items.take() {
-                let gone = all.list.cart_takes_near(id, suck, codecs)
-                self.items = some(codecs)
-                if let g = gone {
-                    all.list.cart_consumed(id)
-                    all = self.gone_now(all, d, g)
-                }
-            }
+            all = self.cart_takes_in(all, d, id, suck)
         }
         if let back_at = was {
             _ = all.list.cart_put_at(id, back_at)
         }
         self.send_level_events(d)
         return all
+    }
+
+    // The item entities the hopper minecart `id` reaches taken in, `cart_takes_near`, the one all taken
+    // in gone at once. Plugins that hear of it are asked about each first, `hopper_pickup` (CAL-2835).
+    fn cart_takes_in(mut self, es: own LevelEntities, d: usize, id: i32, suck: bool) -> LevelEntities {
+        var all = es
+        var gone: i32? = none
+        if self.dry == none and self.plugins_listen(EVENT_HOPPER_PICKUP) {
+            for (item, stack) in all.list.cart_reaches(id, suck) {
+                if not is_empty_stack(stack) {
+                    let (x, y, z) = all.list.place(id) else break
+                    self.put_entities(d, all)
+                    let goes = self.cart_let_take(d, id, (x, y, z), item, stack)
+                    all = self.take_entities(d)
+                    if not goes { continue }
+                }
+                let codecs = self.items.take() else break
+                let is_taken = all.list.cart_takes_item(id, item, codecs)
+                self.items = some(codecs)
+                if is_taken {
+                    gone = some(item)
+                    break
+                }
+            }
+        } else if let codecs = self.items.take() {
+            gone = all.list.cart_takes_near(id, suck, codecs)
+            self.items = some(codecs)
+        }
+        if let g = gone {
+            all.list.cart_consumed(id)
+            all = self.gone_now(all, d, g)
+        }
+        return all
+    }
+
+    // Whether plugins let the hopper minecart `id`, which is at `at`, take the item entity `item` in.
+    fn cart_let_take(mut self, d: usize, id: i32, at: (f64, f64, f64), item: i32, stack: Tag) -> bool {
+        let (x, y, z) = (mth_floor(at.0), mth_floor(at.1), mth_floor(at.2))
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+        fields.insert(String("minecart"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(item))))
+        fields.insert(String("item"), stack.copy())
+        return not self.located_region_event(d, EVENT_HOPPER_PICKUP, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
     }
 
     // `show_one`'s `Shown.CartLoot`, in a function of its own, so its locals aren't in a debug
@@ -74684,14 +74717,7 @@ impl Network {
         self.put_entities(d, moved)
         _ = self.fill_vehicle(d, id, none, 0.0f32)
         var all = self.take_entities(d)
-        if let codecs = self.items.take() {
-            let gone = all.list.cart_takes_near(id, true, codecs)
-            self.items = some(codecs)
-            if let g = gone {
-                all.list.cart_consumed(id)
-                all = self.gone_now(all, d, g)
-            }
-        }
+        all = self.cart_takes_in(all, d, id, true)
         if let back_at = was {
             _ = all.list.cart_put_at(id, back_at)
         }
@@ -74712,14 +74738,7 @@ impl Network {
             return all
         }
         let was = all.list.cart_put_at(id, at)
-        if let codecs = self.items.take() {
-            let gone = all.list.cart_takes_near(id, true, codecs)
-            self.items = some(codecs)
-            if let g = gone {
-                all.list.cart_consumed(id)
-                all = self.gone_now(all, d, g)
-            }
-        }
+        all = self.cart_takes_in(all, d, id, true)
         if let back_at = was {
             _ = all.list.cart_put_at(id, back_at)
         }
@@ -127459,6 +127478,7 @@ impl Network {
         var ready = self.next_drop(mut con, item, true)
         if let e = ready {
             fields.insert(String("uuid"), Tag.Str(Uuid.new(e.body.uuid.0, e.body.uuid.1).to_string()))
+            fields.insert(String("entity_id"), Tag.Int(e.body.id))
             fields.insert(String("nbt"), without_stack(e.saved()))
             fields.insert(String("spawns"), Tag.Byte(1))
         }
@@ -173324,6 +173344,7 @@ impl Network {
             fields.insert(String("item"), held.copy())
             fields.insert(String("hand"), Tag.Int(hand))
             fields.insert(String("uuid"), Tag.Str(Uuid.new(made.body.uuid.0, made.body.uuid.1).to_string()))
+            fields.insert(String("entity_id"), Tag.Int(made.body.id))
             fields.insert(String("nbt"), made.saved())
             fields.insert(String("spends"), Tag.Byte(1))
             ready = some(made)
@@ -180325,6 +180346,7 @@ impl Network {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("item"), item.copy())
         fields.insert(String("uuid"), Tag.Str(Uuid.new(e.body.uuid.0, e.body.uuid.1).to_string()))
+        fields.insert(String("entity_id"), Tag.Int(e.body.id))
         fields.insert(String("nbt"), without_stack(e.saved()))
         fields.insert(String("spawns"), Tag.Byte(1))
         let outcome = self.client_player_event(mut con, EVENT_ITEM_SPILL, fields)

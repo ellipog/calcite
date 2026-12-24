@@ -279,6 +279,7 @@ En spiller er i ferd med å kaste et item. Avbryter du, blir det der det var. I 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | ja | Stabelen som ble kastet. |
 | `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
+| `entity_id` | `i32` | nei | Nummeret klientene kommer til å kjenne den under. Valgfritt. |
 | `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `entity_nbt_read` ville gitt det, men uten stabelen. Endringer flettes inn i den når den kommer til verden. `id`, `UUID` og `Pos` kan ikke endres. Valgfritt. |
 | `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne: den går ut av inventaret, og ingenting kommer til verden. Avbryting går foran. Valgfritt. |
 
@@ -2055,7 +2056,7 @@ En trakt, en gruvevogn med trakt, en utmater eller en håndverksmaskin er i ferd
 
 ## hopper_pickup
 
-En trakt er i ferd med å ta inn en gjenstand som ligger på den eller over den. Avbryting lar gjenstanden ligge, og trakten spør igjen neste gang den prøver.
+En trakt eller en gruvevogn med en er i ferd med å ta inn en gjenstand som ligger på den eller over den. Avbryting lar gjenstanden ligge, og trakten spør igjen neste gang den prøver.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2064,7 +2065,8 @@ En trakt er i ferd med å ta inn en gjenstand som ligger på den eller over den.
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
-| `pos` | `block_pos` | nei | Trakten. |
+| `pos` | `block_pos` | nei | Trakten, eller blokken gruvevognen er i. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en trakt, der det ikke er en blokk. Valgfritt. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Gjenstandsenheten. |
 | `item` | `item` | nei | Stabelen dens. |
 
@@ -2935,6 +2937,7 @@ En spiller som svever, er i ferd med å bruke en fyrverkerirakett for å få mer
 | `item` | `item` | nei | Stabelen raketten er fra. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder den. |
 | `uuid` | `str` | nei | UUID-en raketten får som entitet. Den er ikke i verdenen ennå. |
+| `entity_id` | `i32` | nei | Nummeret klientene kommer til å kjenne den under. |
 | `nbt` | `nbt` | nei | Det raketten kommer til å lagre. |
 | `spends` | `bool` | ja | Om raketten tas fra stabelen. |
 
@@ -2950,6 +2953,7 @@ Et egg en spiller kastet, traff noe, enten det klekkes eller ikke.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Den som kastet det. |
 | `uuid` | `str` | nei | UUID-en egget har som entitet. |
+| `entity_id` | `i32` | nei | Nummeret klientene kjente det under. |
 | `nbt` | `nbt` | nei | Det egget lagrer. |
 | `hatches` | `bool` | ja | Om noe klekkes. |
 | `count` | `i32` | ja | Hvor mange som klekkes, høyst 127. |
@@ -3419,6 +3423,7 @@ En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren 
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `item` | `item` | ja | Stabelen. |
 | `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
+| `entity_id` | `i32` | nei | Nummeret klientene kommer til å kjenne den under. Valgfritt. |
 | `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `item_drop` har det. Valgfritt. |
 | `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne. Avbryting går foran. Valgfritt. |
 

@@ -260,8 +260,8 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"book_edit"` | ja | `player`, `slot`, `before`, `after`*, `signing` |
 | `"player_game_mode"` | ja | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
-| `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
-| `"egg_throw"` | nei | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
+| `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `entity_id`, `nbt`, `spends`* |
+| `"egg_throw"` | nei | `player`, `uuid`, `entity_id`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | ja | `player`, `pos`, `front`, `cause` |
 | `"sign_written"` | ja | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | ja | `player` |
@@ -341,7 +341,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | nei | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
-| `"item_drop"` | ja | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_drop"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | ja | `player`, `entity`, `item` |
 | `"arrow_pickup"` | ja | `player`, `entity`, `item` |
 | `"orb_pickup"` | ja | `player`, `entity` |
@@ -375,7 +375,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"stonecutter_select"` | ja | `player`, `info`, `recipe`* |
 | `"recipe_place"` | ja | `player`, `info`, `recipe`*, `all`* |
 | `"recipe_book_settings"` | nei | `player`, `book`, `open`, `filtering` |
-| `"item_spill"` | ja | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
+| `"item_spill"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 
 `"player_break_check"`, `"block_break"` og `"player_mined"` har med `input_flags` når klienten har meldt hvilke bevegelsestaster spilleren holder inne. Verdien er den siste klienten meldte, lest i ticken der blokken ødelegges (også ved sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles.
 
@@ -685,7 +685,7 @@ Sett `duration` etter spillets skalering til et positivt antall tick eller `-1` 
 | `"item_move"` | ja | `world`, `from`, `to`, `item`*, `pushes` |
 | `"hopper_transfer"` | nei | `world`, `pos`, `from`, `to`, `pushes`, `blocked`* |
 | `"hopper_search"` | nei | `world`, `pos`, `pushes`, `search`, `found`* |
-| `"hopper_pickup"` | ja | `world`, `pos`, `entity`, `item` |
+| `"hopper_pickup"` | ja | `world`, `pos`, `minecart`?, `entity`, `item` |
 | `"furnace_burn"` | ja | `world`, `pos`, `item`, `burn_time`*, `consume`* |
 | `"furnace_start"` | nei | `world`, `pos`, `item`, `recipe`, `ticks`* |
 | `"furnace_smelt"` | ja | `world`, `pos`, `item`, `result`*, `recipe` |
