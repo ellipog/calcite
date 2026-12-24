@@ -185,7 +185,7 @@ These are for any entity:
 | `kill` | Kills it. | `type`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. |
 | `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
-| `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, and `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`. |
+| `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing` and `invisible`, 0 or 1, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, and the words under [States](#states). |
 | `swing` | Swings a hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
 | `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
@@ -246,6 +246,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | Look | Answers | Takes |
 | --- | --- | --- |
 | `get_data` | The entity's saved data. | `keys`, a list, for only those. |
+| `get_state` | Those of the words under [States](#states) that it has. | `of`, a list of words. |
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
 | `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
 | `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
@@ -260,6 +261,61 @@ And of a world, with `world_act`:
 | `get_ray` | The block a line meets first: `at`, `block` and `face`. | `from`, `to`, `solid`, 1 for only what's in the way of moving, and `fluids`, 1 for sources and 2 for any. |
 | `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+
+### States
+
+The act `state` changes these words and the look `get_state` reads them. They aren't saved. A word the entity doesn't have is ignored, and the look leaves it out.
+
+Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and its UUID in the look, which leaves the word out where there's none.
+
+| For | Words |
+| --- | --- |
+| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. |
+| Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. |
+| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. |
+| Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
+| Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. |
+| Horses and the like | `rearing`. |
+| Llamas | `caravan_head` and `caravan_tail`, whom it follows and who follows it. |
+| Pigs, striders | `boost_ticks`, how long its burst of speed lasts, and `boosted_ticks`, how much of it is over. A strider has `shivering` too. |
+| Wolves | `interested`, whether it tilts its head. Only to look at: `wet`. |
+| Foxes | `interested`, `pouncing`, `faceplanted` and `defending`. |
+| Cats | `lying` and `head_up`. |
+| Pandas | `sitting`, `on_back`, `rolling` and `sneezing`. `unhappy`, `sneeze` and `eating`, in ticks. Only to look at: `thunder`, whether it's afraid of a storm. |
+| Villagers, wandering traders | `unhappy`, how many ticks it shakes its head. |
+| Allays | `dancing` and `can_duplicate`. |
+| Armadillos | `pose`: 0 idle, 1 rolling up, 2 scared, 3 unrolling. |
+| Sniffers | `pose`: 0 idle, 1 happy, 2 scenting, 3 sniffing, 4 searching, 5 digging, 6 rising. |
+| Copper golems | `pose`: 0 idle, 1 taking an item, 2 finding none, 3 leaving an item, 4 leaving none. |
+| Axolotls | `playing_dead`. |
+| Bats | `flies_to`, an int array of three. |
+| Bees | `rolling`, and `sting_ticks`, how long ago it stung. |
+| Camels | `dashing`. |
+| Dolphins | `treasure`, an int array of three. |
+| Frogs | `tongue_target`, whom its tongue is after. |
+| Parrots | Only to look at: `ride_ticks`, how long it has been off a shoulder. |
+| Polar bears | `standing`. |
+| Turtles | `laying`. Only to look at: `going_home`. |
+| Creakings | `active`. |
+| Creepers | `swell`, how far it is from exploding: 0 not at all, 30 there. |
+| Endermen | `screaming` and `stared_at`. |
+| Ghasts, vexes | `charging`. |
+| Guardians | `moving`, and `beam_target`, whom its beam is on. |
+| Piglins | `charging_crossbow` and `dancing`. |
+| Zombies | `drowning`, whether it shakes as it turns into a drowned. |
+| Raiders | `celebrating`. |
+| Evokers, illusioners | `spell`: 0 none, 1 vexes, 2 fangs, 3 wololo, 4 vanishing, 5 blindness. An evoker has `wololo` too, the sheep it means to turn red. |
+| Witches | `drinking`, and `using_ticks`, how long until its potion is empty. |
+| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. |
+| Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
+| Items | `mob_pickup`, 0 to keep mobs from picking it up. |
+| Minecarts | `damage`, how far it is from breaking. `max_speed`, in blocks a tick. `slows_empty`, whether it slows down with nobody in it. `in_air` and `derailed`, three doubles its speed is multiplied by each tick in the air and off its rails. |
+| Boats | Only to look at: `status`: 0 on water, 1 under it, 2 under flowing water, 3 on land, 4 in the air. |
+| Fishing hooks | `hooked`, whom it has caught. `wait_ticks`, how long until a fish comes, and `bite_ticks`, until it bites. `least_wait`, `most_wait`, `least_bite` and `most_bite`, what those are drawn from. `least_angle` and `most_angle`, where the fish comes from. `lures`, `sky` and `rain`, 0 to leave out what Lure, a covered sky and rain do to the wait. Only to look at: `hook_state`, 0 flying, 1 hooked, 2 bobbing, and `bites` and `open_water`. |
+| Firework rockets | `attached`, whom it pulls along. |
+| Lightning | `visual_only`, `flashes`, how many are left, `bolt_ticks`, how long this one lasts, and `cause`, the player who called it down. |
+| Eyes of ender | `eye_ticks`, how long it has flown. `drops_item`, whether it falls as an item. `target_at`, three doubles, where it flies. |
+| Tridents | `loyalty` and `glint`. |
 
 ## Custom entity types
 

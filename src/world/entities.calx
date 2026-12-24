@@ -48,6 +48,7 @@ import server.log.{Entry}
 import std.env.{variable}
 import std.pool.{workers}
 import std.time.{Instant}
+import world.traits.{bolt_trait, body_trait, cart_trait, eye_trait, mob_trait, set_body_trait, set_bolt_trait, set_cart_trait, set_eye_trait, set_mob_trait, set_stand_trait, set_thrown_trait, set_trident_trait, stand_trait, thrown_trait, trident_trait}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
@@ -8529,6 +8530,7 @@ impl Entities {
     /// primed TNT with nothing riding it is copied, for the saver's thread to write. What carries something
     /// is written here, as its passengers are saved in it.
     pub fn journal_deferred_item(mut self, id: i32) -> DeferredEntityItem? {
+        if let b = self.body_at(id) { if b.unsaved { return none } }
         if let tnt = self.journal_tnt(id) {
             return some(tnt)
         }
@@ -8559,7 +8561,7 @@ impl Entities {
             if self.raid_ended(raid) { _ = saved.rest.remove("RaidId") }
             return some(DeferredEntityItem.Mob(Box(saved)))
         }
-        if not self.saved_by_itself(id) or self.is_knot(id) or self.is_hook(id) or self.is_bolt(id) or self.one_player_rides(id) {
+        if not self.saved_by_itself(id) or self.never_saved(id) or self.one_player_rides(id) {
             return none
         }
         return some(DeferredEntityItem.Ready(self.saved(id)))
@@ -8591,7 +8593,7 @@ impl Entities {
         for p in riders {
             // Types with `.noSave()` (`canSerialize() == false`: players, leash knots, fishing
             // hooks, lightning bolts) aren't saved as passengers, `saveAsPassenger` (CAL-1424).
-            if self.is_knot(p) or self.is_hook(p) or self.is_bolt(p) {
+            if self.never_saved(p) {
                 continue
             }
             // An ender dragon's part, which `ride` put on it, as `saveAsPassenger` saves it, its
@@ -11490,6 +11492,69 @@ impl Entities {
             _ => (none, body.burning(false), shared_flags_of(e.value!)),
         }
         return some((body, type_name_of(e.value!), health, on_fire, i32(shared)))
+    }
+
+    /// What the entity `id` is doing or is like by the word `word`, as `world.traits` has it: none
+    /// where it isn't here or has nothing of the sort (CAL-2835).
+    pub fn trait_of(self, id: i32, word: String) -> Tag? {
+        let row = self.at.get(id) else return none
+        let held = self.stores[self.source(row)].rows[self.offset[row]] else return none
+        let own_trait: Tag? = match held.value! {
+            Entity.Mob(bx) => mob_trait(bx.value!, word),
+            Entity.Stand(bx) => stand_trait(bx.value!, word),
+            Entity.Cart(c) => cart_trait(c, word),
+            Entity.Thrown(p) => thrown_trait(p, word),
+            Entity.Bolt(b) => bolt_trait(b, word),
+            Entity.Eye(p) => eye_trait(p, word),
+            Entity.Arrow(p) => trident_trait(p, word),
+            Entity.Boat(b) => if word == "status" { some(Tag.Int(b.status)) } else { none },
+            Entity.Item(p) => if word == "mob_pickup" { some(Tag.Byte(if p.no_mobs { 0i8 } else { 1i8 })) } else { none },
+            _ => none,
+        }
+        return if own_trait != none { own_trait } else { body_trait(body_of(held.value!), word) }
+    }
+
+    /// Makes that `to`, and says whether it could.
+    pub fn set_trait(mut self, id: i32, word: String, to: Tag) -> bool {
+        if let lent = if self.is_mob(id) { self.lend_mob(id) } else { none } {
+            var mob = lent
+            let did = set_mob_trait(mut mob, word, to) or set_body_trait(mut mob.living.body, word, to)
+            self.give_back_mob(mob)
+            return did
+        }
+        let (i, taken) = self.take_own_row(id) else return false
+        var e = unbox_entity(taken)
+        var did = match mut e {
+            Entity.Stand(bx) => {
+                let a = mut bx.value else return false
+                set_stand_trait(mut a, word, to)
+            },
+            Entity.Cart(c) => set_cart_trait(mut c, word, to),
+            Entity.Thrown(p) => set_thrown_trait(mut p, word, to),
+            Entity.Bolt(b) => set_bolt_trait(mut b, word, to),
+            Entity.Eye(p) => set_eye_trait(mut p, word, to),
+            Entity.Arrow(p) => set_trident_trait(mut p, word, to),
+            Entity.Item(p) => {
+                if word == "mob_pickup" { p.no_mobs = (to.number_int() ?? 1) == 0 }
+                word == "mob_pickup"
+            },
+            _ => false,
+        }
+        if not did {
+            var body = body_of(e).copy()
+            did = set_body_trait(mut body, word, to)
+            if did { set_body_in_place(mut e, body) }
+        }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(e))
+        return did
+    }
+
+    /// Whether the entity `id` is never saved: a leash knot, a fishing hook or a lightning bolt, as
+    /// `noSave` has them, or one a plugin keeps out of the save (CAL-2835).
+    pub fn never_saved(self, id: i32) -> bool {
+        if self.is_knot(id) or self.is_hook(id) or self.is_bolt(id) { return true }
+        let b = self.body_at(id) else return false
+        return b.unsaved
     }
 
     /// Number of live (non-removed) entities currently held in this level (CAL-1546).
@@ -30165,6 +30230,7 @@ impl Entities {
                 let idx = self.at.get(o) else continue
                 let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
                 let Entity.Item(e) = slot.value else continue
+                if e.no_mobs { continue }
                 var n = item_near(o, e)
                 // A villager's own wants, `Villager.wantsToPickUp`, another's `wantsToPickUp`; and whether
                 // piglins love it, which a piglin admires (CAL-200).
@@ -32041,6 +32107,7 @@ impl Entities {
         let idx = self.at.get(id) else return
         var nearby = PushBlocks()
         var is_mob = false
+        var pushes = true
         var species = -1
         var mine: i32? = none
         var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
@@ -32050,6 +32117,7 @@ impl Entities {
                 let me = __mb400.value else panic("empty mob")
                 is_mob = true
                 species = me.species
+                pushes = not me.living.no_collide
                 let pos = me.living.body.block()
                 nearby.cx = pos.0 >> 4
                 nearby.cz = pos.2 >> 4
@@ -32078,7 +32146,7 @@ impl Entities {
                 }
             }
         }
-        if species == BAT {
+        if species == BAT or not pushes {
             return
         }
         if not self.cut_active and self.area_players.is_empty() and self.running == none {
@@ -32741,7 +32809,7 @@ impl Entities {
                 if not self.team_rules.is_empty() and not self.team_lets_push(by, m_ref.get_team()) {
                     return false
                 }
-                if m_ref.species == BAT {
+                if m_ref.species == BAT or m_ref.living.no_collide {
                     return false
                 }
                 if m_ref.species == PARROT {
@@ -33470,7 +33538,12 @@ impl Entities {
                     let a = mut __sb429.value else panic("empty stand")
                     was_stand = true
                     id = a.living.body.id
-                    if stage == 0 {
+                    if stage == 0 and a.no_ticks {
+                        a.tick_still(lf, items, sounds.len())
+                        self.keep_stand_shown(id, mut a.living)
+                        key = section_key(a.living.body.x, a.living.body.y, a.living.body.z)
+                        removed = a.living.body.removed
+                    } else if stage == 0 {
                         a.living.hurt_by_found = self.hurter_alive(a.living)
                         a.living.hurt_by_mob_live = a.living.hurt_by_found != none or match a.living.hurt_by_mob {
                             some(who) => players.any(|p| p.uuid == some(who)),

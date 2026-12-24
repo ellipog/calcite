@@ -185,7 +185,7 @@ Disse er for alle entiteter:
 | `kill` | Dreper den. | `type`. |
 | `effect`, `remove_effect` | Gir en mob-effekt eller fjerner en. Svarer med `changed`. | `id`, `duration` i tick, `amplifier` og `flags`, som i `entity_add_effect`. `remove_effect` uten `id` fjerner alle. |
 | `ride` | Setter den på noe eller får den av. Gir `conflict` der det ikke går. | `on`, eller ingenting for å gå av. |
-| `state` | Endrer hva den holder på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` og `visual_only` for lyn, 0 eller 1, og `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` og `stingers`. |
+| `state` | Endrer hva den holder på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing` og `invisible`, 0 eller 1, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` og `stingers`, og ordene under [Tilstander](#states). |
 | `swing` | Svinger en hånd. | `hand`. |
 | `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem. | `on`, 0 eller 1. |
@@ -246,6 +246,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | Oppslag | Svar | Hva det tar |
 | --- | --- | --- |
 | `get_data` | De lagrede dataene til entiteten. | `keys`, en liste, for å få bare dem. |
+| `get_state` | De av ordene under [Tilstander](#states) som den har. | `of`, en liste med ord. |
 | `get_viewers` | `viewers`, UUID-ene til spillerne som har den i klienten, og `by_default`. | |
 | `get_guards` | `guards`, hva hver type beskyttelse ville tatt av for en skade. | `type` og `amount`. |
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
@@ -260,6 +261,61 @@ Og for en verden, med `world_act`:
 | `get_ray` | Den første blokken en linje treffer: `at`, `block` og `face`. | `from`, `to`, `solid`, 1 for bare det som hindrer bevegelse, og `fluids`, 1 for kilder og 2 for alle. |
 | `get_near` | `entities`, handlene til det som er i en boks, og `boxes`, seks doubler for hver. | `box`, seks doubler. |
 | `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
+
+### Tilstander {#states}
+
+Handlingen `state` endrer disse ordene, og oppslaget `get_state` leser dem. De blir ikke lagret. Et ord som entiteten ikke har, blir oversett, og oppslaget utelater det.
+
+Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0 for ingen, og sin UUID i oppslaget, som utelater ordet når det ikke er noen.
+
+| For | Ord |
+| --- | --- |
+| Spillere | `ticks`, hvor lenge de har vært her. `exp_ticks`, hvor lenge til de kan plukke opp erfaring igjen. |
+| Spillere, mobs, rustningsstativer | `collides`, 0 for at andre ikke skal dytte den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. |
+| Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. |
+| Mobs, rustningsstativer | `most_air`, hvor mange tick den kan holde pusten. `arrow_ticks` og `stinger_ticks`, hvor lenge til den neste faller ut. `body_yaw`, hvor kroppen vender. `uses_portals`, 0 for å holde den unna portaler. Bare til å lese: `forwards`, `sideways` og `upwards`, hvordan den styrer. |
+| Mobs | `aware`, 0 for at den ikke skal gjøre noe av seg selv, selv om den fortsatt faller og kan dyttes. `aggressive`, om den ser klar ut til å angripe. `idle_ticks`, hvor lenge den ikke har hatt noen spiller i nærheten, som til slutt lar den forsvinne. `burns_in_day`, om dagslys brenner den. `raid_ticks_outside`, hvor lenge den har vært borte fra raidet sitt. Bare til å lese: `stays_in_peaceful`. |
+| Hester og lignende | `rearing`. |
+| Lamaer | `caravan_head` og `caravan_tail`, hvem den følger og hvem som følger den. |
+| Griser, stridere | `boost_ticks`, hvor lenge farten varer, og `boosted_ticks`, hvor mye av den som er over. En strider har `shivering` også. |
+| Ulver | `interested`, om den legger hodet på skakke. Bare til å lese: `wet`. |
+| Rever | `interested`, `pouncing`, `faceplanted` og `defending`. |
+| Katter | `lying` og `head_up`. |
+| Pandaer | `sitting`, `on_back`, `rolling` og `sneezing`. `unhappy`, `sneeze` og `eating`, i tick. Bare til å lese: `thunder`, om den er redd for et uvær. |
+| Landsbyboere, omreisende handelsfolk | `unhappy`, hvor mange tick den rister på hodet. |
+| Allayer | `dancing` og `can_duplicate`. |
+| Beltedyr | `pose`: 0 rolig, 1 ruller seg sammen, 2 redd, 3 ruller seg ut. |
+| Sniffere | `pose`: 0 rolig, 1 glad, 2 værer, 3 snuser, 4 leter, 5 graver, 6 reiser seg. |
+| Kobbergolemer | `pose`: 0 rolig, 1 tar en gjenstand, 2 finner ingen, 3 legger fra seg en gjenstand, 4 legger ikke fra seg noen. |
+| Axolotler | `playing_dead`. |
+| Flaggermus | `flies_to`, en int-array på tre. |
+| Bier | `rolling`, og `sting_ticks`, hvor lenge siden den stakk. |
+| Kameler | `dashing`. |
+| Delfiner | `treasure`, en int-array på tre. |
+| Frosker | `tongue_target`, hvem tungen er ute etter. |
+| Papegøyer | Bare til å lese: `ride_ticks`, hvor lenge den har vært borte fra en skulder. |
+| Isbjørner | `standing`. |
+| Skilpadder | `laying`. Bare til å lese: `going_home`. |
+| Creakinger | `active`. |
+| Creepere | `swell`, hvor nær den er å eksplodere: 0 ikke i det hele tatt, 30 framme. |
+| Endermenn | `screaming` og `stared_at`. |
+| Ghaster, vexer | `charging`. |
+| Guardianer | `moving`, og `beam_target`, hvem strålen er rettet mot. |
+| Pigliner | `charging_crossbow` og `dancing`. |
+| Zombier | `drowning`, om den skjelver mens den blir til en drowned. |
+| Raidere | `celebrating`. |
+| Evokere, illusjonister | `spell`: 0 ingen, 1 vexer, 2 kjever, 3 wololo, 4 forsvinner, 5 blindhet. En evoker har `wololo` også, sauen den vil gjøre rød. |
+| Hekser | `drinking`, og `using_ticks`, hvor lenge til drikken er tom. |
+| Withere | `head_0`, `head_1` og `head_2`, hvem hvert hode er ute etter, det midterste først. |
+| Rustningsstativer | `moves`, 0 for å holde det der det er. `ticks_itself`, 0 for at ingenting skal skje med det. |
+| Gjenstander | `mob_pickup`, 0 for å hindre mobs i å plukke den opp. |
+| Gruvevogner | `damage`, hvor nær den er å gå i stykker. `max_speed`, i blokker per tick. `slows_empty`, om den bremser når ingen sitter i den. `in_air` og `derailed`, tre doubler som farten ganges med hvert tick i lufta og utenfor skinnene. |
+| Båter | Bare til å lese: `status`: 0 på vann, 1 under vann, 2 under rennende vann, 3 på land, 4 i lufta. |
+| Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water`. |
+| Fyrverkeriraketter | `attached`, hvem den trekker med seg. |
+| Lyn | `visual_only`, `flashes`, hvor mange som er igjen, `bolt_ticks`, hvor lenge dette varer, og `cause`, spilleren som kalte det ned. |
+| Enderøyne | `eye_ticks`, hvor lenge det har fløyet. `drops_item`, om det faller ned som en gjenstand. `target_at`, tre doubler, hvor det flyr. |
+| Treforker | `loyalty` og `glint`. |
 
 ## Egendefinerte entitetstyper {#custom-entity-types}
 

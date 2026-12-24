@@ -432,6 +432,7 @@ import world.beds.{BedRule}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
 import world.end_portal.{fill_frame}
 import world.golem_building.{COPPER_GOLEM_BUILT, IRON_GOLEM_BUILT, check_wither_spawn}
+import world.traits.{trait_is_entity}
 import world.trees.{growth_fields}
 import world.block_updates.{portal_fields, after_removal, chain_next, command_block_automatic, command_block_begins, command_block_ends, command_block_mode_switched, command_block_placed, comparator_turns_on, diode_input, falling_free, fire_state, tilt_leaf}
 import world.states.{Prop, StateCodec}
@@ -5483,6 +5484,10 @@ struct Player {
     no_physics: bool = false
     body: Box<Living>? = none
     damage_cooldown: i32 = 0
+    // The ticks a full hit starts that with, and whether a plugin has them push nobody and be pushed by
+    // nobody (CAL-2835).
+    most_unhurt: i32 = 20
+    no_collide: bool = false
     // `hurtTime`, 10 as a hurt takes its whole damage and counted down in `baseTick`; and
     // `Entity`'s `permanentlyInvulnerable` and `invulnerableTime`, as their data had them, the
     // time counted down in `commonTick`. Each is saved and read back (CAL-1135).
@@ -9688,6 +9693,9 @@ const PLAYER_KEPT: [str; 6] = ["CustomName", "CustomNameVisible", "Glowing", "Ha
 
 // The shared flags a plugin may set of an entity, by what `state` calls them.
 const STATE_FLAGS: [(str, i32); 4] = [("gliding", FALL_FLYING_FLAG), ("swimming", SWIMMING_FLAG), ("invisible", INVISIBLE_FLAG), ("glowing", GLOWING_FLAG)]
+
+// The words of the act `state` that aren't in `world.traits`.
+const STATE_WORDS: [str; 14] = ["gliding", "swimming", "invisible", "glowing", "sneaking", "sprinting", "jumping", "no_damage_ticks", "last_damage", "arrows", "stingers", "attack_ticks", "visual_only", "after"]
 
 // `EquipmentSlot`'s names, by ID.
 const EQUIPMENT_WORDS: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
@@ -45866,6 +45874,7 @@ impl Network {
             },
             "state" => {
                 self.plugin_state(picked, d, m)
+                self.plugin_traits(picked, d, m)
                 return done
             },
             "by_default" => {
@@ -46236,6 +46245,37 @@ impl Network {
                 }
                 self.put_entities(d, all)
             },
+        }
+    }
+
+    // The rest of `state`: each word of `world.traits` that it has, made what `m` says.
+    fn plugin_traits(mut self, who: Picked, d: usize, m: JavaHashMap<String, Tag>) {
+        for (word, said) in m {
+            if STATE_WORDS.any(|w| word == w) { continue }
+            match who {
+                Picked.Player(slot) => {
+                    var con = self.take_conn(slot) else return
+                    let n = said.number_int() ?? 0
+                    match word {
+                        "collides" => con.player.no_collide = n == 0,
+                        "most_no_damage_ticks" => con.player.most_unhurt = n.max(0),
+                        "exp_ticks" => con.player.take_xp_delay = n.max(0),
+                        "ticks" => con.player.own_ticks = n,
+                        _ => {},
+                    }
+                    self.put_conn(slot, con)
+                },
+                Picked.Entity(_, id) => {
+                    var to = said.copy()
+                    if trait_is_entity(word) {
+                        to = Tag.Int(0)
+                        if let Tag.Long(raw) = said { if let other = self.handled(u64.wrap(raw)) { to = Tag.Int(self.picked_id(other)) } }
+                    }
+                    var all = self.take_entities(d)
+                    _ = all.list.set_trait(id, word, to)
+                    self.put_entities(d, all)
+                },
+            }
         }
     }
 
@@ -47058,6 +47098,10 @@ impl Network {
                 let found = state else return LiveAnswer.Refused(STATUS_NOT_FOUND, "it hasn't that attribute")
                 return LiveAnswer.Done(found)
             },
+            "get_state" => {
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                return self.plugin_traits_look(who, m)
+            },
             "get_data" => {
                 let found = match who {
                     Picked.Player(slot) => self.player_data_tag(slot),
@@ -47112,6 +47156,42 @@ impl Network {
             },
             _ => return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "nothing called {what}"),
         }
+    }
+
+    // Those of the words in `of` that it has, `world.traits`, each with its value. One that names an
+    // entity is there only where there's one.
+    fn plugin_traits_look(self, who: Picked, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if not m.contains("of") { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no words") }
+        let Tag.List(words) = m["of"] else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no words")
+        var out = JavaHashMap<String, Tag>()
+        for said in words {
+            let Tag.Str(word) = said else continue
+            var found: Tag? = none
+            match who {
+                Picked.Player(slot) => {
+                    let bx = self.connections[slot] else return LiveAnswer.Later
+                    let c = bx.value else return LiveAnswer.Later
+                    found = match word {
+                        "collides" => some(Tag.Byte(if c.player.no_collide { 0 } else { 1 })),
+                        "most_no_damage_ticks" => some(Tag.Int(c.player.most_unhurt)),
+                        "exp_ticks" => some(Tag.Int(c.player.take_xp_delay)),
+                        "ticks" => some(Tag.Int(c.player.own_ticks)),
+                        _ => none,
+                    }
+                },
+                Picked.Entity(d, id) => {
+                    let bx = self.entities[d] else return LiveAnswer.Later
+                    let es = bx.value else return LiveAnswer.Later
+                    found = es.list.trait_of(id, word)
+                    if trait_is_entity(word) {
+                        let named = if let value = found { value.number_int() ?? 0 } else { 0 }
+                        found = if let u = self.uuid_with(d, named) { some(Tag.IntArray(u.ints())) } else { none }
+                    }
+                },
+            }
+            if let value = found { out.insert(word.copy(), value) }
+        }
+        return LiveAnswer.Done(Tag.Compound(out))
     }
 
     // What an entity or player is that it doesn't save.
@@ -99476,9 +99556,7 @@ impl Network {
                 ids.push(id)
                 if not es.list.one_player_rides(id) {
                     counted += 1
-                    if not es.list.is_knot(id) and not es.list.is_hook(id) and not es.list.is_bolt(id) {
-                        tags.push(es.list.saved(id))
-                    }
+                    if not es.list.never_saved(id) { tags.push(es.list.saved(id)) }
                 }
             }
         }
@@ -105355,7 +105433,7 @@ impl Network {
     }
 
     fn player_pushable_with(self, c: Connection, lf: LivingFacts, f: Facts, health: f32, pose_box: Aabb) -> Aabb? {
-        if c.player.removed or c.player.mode == GameType.Spectator or not (health > 0.0f32) {
+        if c.player.removed or c.player.mode == GameType.Spectator or c.player.no_collide or not (health > 0.0f32) {
             return none
         }
         if not c.player.abilities.flying {
@@ -105387,7 +105465,7 @@ impl Network {
     // what's about them, being no longer alive, `isPushable` (CAL-290).
     fn push_entities(mut self, con: mut Connection) {
         let d = con.player.dim
-        if not self.living_ready(d) {
+        if con.player.no_collide or not self.living_ready(d) {
             return
         }
         let shared = self.levels[d].shared_env() else return
@@ -158458,7 +158536,7 @@ impl Network {
         }
         // Vanilla's cooldown rule, or plugins' `combat` `invulnerability` op's answer where a claim
         // on players asks it (CAL-2186).
-        var cooled = cooldown_rule(came, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN))
+        var cooled = cooldown_rule(came, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(kind, BYPASSES_COOLDOWN), con.player.most_unhurt)
         if let (frame, chain) = self.player_chain(con.player.dim, COMBAT_COOLDOWN) {
             let snapshot = self.player_victim(mut con)
             if snapshot.entity != 0 {
@@ -158645,7 +158723,7 @@ impl Network {
     // decides that.
     fn player_hurt_left(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32, striker: Striker?) -> (f32, f64?)? {
         let hit = self.unblocked(con, lf, source.kind, damage)
-        let (rule, _) = cooldown_rule(hit, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(source.kind, BYPASSES_COOLDOWN))
+        let (rule, _) = cooldown_rule(hit, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(source.kind, BYPASSES_COOLDOWN), con.player.most_unhurt)
         let claimed = self.player_chain(con.player.dim, COMBAT_COOLDOWN) != none
         if rule == HIT_IGNORE and not claimed { return some((damage, none)) }
         let full = rule == HIT_FULL or claimed
