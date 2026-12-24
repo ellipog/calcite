@@ -1409,7 +1409,7 @@ La comida de un jugador está a punto de cambiar porque come, le entra hambre o 
 
 ## entity_combust
 
-Una criatura o un jugador ha empezado a arder, antes de que el fuego haga nada. Cancelar le devuelve el fuego que tenía antes, que casi siempre es ninguno.
+Una criatura, un jugador, un objeto en el suelo o un orbe de experiencia ha empezado a arder, antes de que el fuego haga nada. Cancelar le devuelve el fuego que tenía antes, que casi siempre es ninguno.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ Una criatura está a punto de morir, salvo que la salve un tótem de la inmortal
 
 ## object_damage
 
-Una entidad que no está viva, como un objeto en el suelo, un orbe de experiencia o un cristal del End, está a punto de recibir daño. Las barcas y vagonetas disparan `vehicle_damage`, lo que cuelga dispara `hanging_break`, y los mobs, soportes para armaduras y jugadores disparan `entity_damage`. Cancelar la deja sin daño.
+Una entidad que no está viva, como un objeto en el suelo, un orbe de experiencia, un cristal del End o un proyectil de shulker, está a punto de recibir daño. Las barcas y vagonetas disparan `vehicle_damage`, lo que cuelga dispara `hanging_break`, y los mobs y jugadores disparan `entity_damage`. El daño a un soporte para armaduras no dispara ninguno. Cancelar la deja sin daño.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3381,7 +3381,7 @@ Una entidad que no está viva, como un objeto en el suelo, un orbe de experienci
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Quien lo causó. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Opcional. |
-| `amount` | `f32` | sí | El daño. Un cristal del End desaparece sea cual sea. |
+| `amount` | `f32` | sí | El daño. Un cristal del End o un proyectil de shulker desaparece sea cual sea. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## slime_pieces

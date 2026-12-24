@@ -185,7 +185,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
-| `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。そして[状態の語](#states)にある語。 |
+| `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。 | 0 か 1 の `on`。 |
@@ -288,6 +288,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_biome` | 最も近いバイオームの ID `found` とその場所 `at`、またはなし。 | `pos`、バイオームの ID のリスト `of`、ブロック単位の `radius`、探す間隔の `across` と `up`（省略時は 32 と 64）。 |
 | `get_biome` と `natural` | チャンクの中身に関係なく、ワールド自身のジェネレーターが示すもの。`biome` ではその場所のバイオームの ID、`all` では作れるすべてのバイオームのリストである `found`、または、その場所の温度、湿度、大陸度、侵食度、深さ、奇妙さを 1 万分の 1 単位で示す `climate`。 | `biome`、`all`、`climate` のどれかの `natural` と、場所の `pos`。 |
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
+| `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
 
@@ -302,6 +303,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。読み取り専用は、`view_distance` で設定した値の `view_chunks`。 |
 | プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
+| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
+| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
 | モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` は体の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
 | モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 |
 | ウマの仲間 | `rearing`。`most_temper` は気性の上限で、100、ラマは 30。 |

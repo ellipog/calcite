@@ -161,9 +161,8 @@ import world.leash.{ELASTIC_DISTANCE, GHAST_ELASTIC_DISTANCE, GHAST_SNAP_DISTANC
 import world.fireball.{BREEZE_WIND_CHARGE, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WITHER_SKULL}
 import world.event_source.{EventSource}
 import world.loot.{Drawless, Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
-import world.living.{BODY_SLOT, BURNS_FIRE, BURNS_LAVA, BURNS_SUN, Barter, Common, Creep, CrossbowShot, CubeKnock, Death, FireballFired, Fired, Flung, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, Hunt, Hurled, Hurt, KNOCK_HURT, Kinetic, LEAP_ASKS, LEAP_MAY, LEAP_NONE, LEAP_WAITS, Laid, Listening, Living, LivingFacts, Reach, Removed, SavedLiving, Sent, Shown, Spilled, Split, Spread, StabDue, Stepped, Tossed, Wake, Ward, Warding, Wings, WornLocated, consumed_sound, drawn_block, equip_sound, floatable_depth, infested_silverfish, kinetic_of, random_teleport_spot, reach_of, view_vector}
+import world.living.{AskedHit, BODY_SLOT, BURNS_FIRE, BURNS_LAVA, BURNS_SUN, Barter, Common, Creep, CrossbowShot, CubeKnock, Death, FireballFired, Fired, Flung, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, HEARS_TOTEM, Hunt, Hurled, Hurt, KNOCK_HURT, Kinetic, LEAP_ASKS, LEAP_MAY, LEAP_NONE, LEAP_WAITS, Laid, Listening, Living, LivingFacts, Reach, Removed, SavedLiving, Sent, Shown, Spilled, Split, Spread, StabDue, Stepped, Tossed, Wake, Ward, Warding, Wings, WornLocated, consumed_sound, drawn_block, equip_sound, floatable_depth, infested_silverfish, kinetic_of, loads_alone, random_teleport_spot, reach_of, view_vector}
 import world.callbacks.{BLOCK_OPEN}
-
 import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component, template_string}
 import world.menu.{count_of, empty_stack, same_components, same_stack, with_count}
@@ -11572,9 +11571,10 @@ impl Mob {
         // motion isn't slowed so, and thinks no more than it does on a rider's client.
         let controller = self.player_controller(players)
         let controlled = controller != none
-        let thinks = self.living.ai_start_as(immobile, not client_moves(controller)) and not self.no_ai() and not self.unaware and self.species != MANNEQUIN and not controlled
-        if thinks {
-            self.no_action_time += 1
+        let acts = self.living.ai_start_as(immobile, not client_moves(controller)) and not self.no_ai() and self.species != MANNEQUIN and not controlled
+        // One that a plugin has made unaware idles too, though it doesn't think (CAL-2835).
+        if acts { self.no_action_time += 1 }
+        if acts and not self.unaware {
             if self.monster {
                 self.read_held(items)
             }
@@ -44478,6 +44478,7 @@ impl Mob {
         if amount > 0.0f32 and blocks.hears_of(HEARS_HEAL) and self.living.healable(lf) {
             let left = blocks.ask_heal(self.address(), self.living.victim(), amount, reason) else return
             gained = left
+            _ = blocks.settle(self.address(), self.living.body.id, lf)
         }
         self.living.heal(lf, gained)
     }
@@ -44517,6 +44518,13 @@ impl Mob {
         if not shrugged and not ward.asked and blocks.hears_of(HEARS_DAMAGE) {
             let answer = self.living.ask_hit(self.address(), lf, types, d, dealt, blocks) else return Hurt { cancelled: true }
             asked = some(answer)
+        }
+        // What they wrote on it as they were asked, before anything of the hit is done (CAL-2835).
+        if let hit = asked {
+            // One that a plugin took away meanwhile takes nothing of it, so it doesn't die of it either.
+            if blocks.settle(self.address(), self.living.body.id, lf) {
+                asked = some(AskedHit { damage: hit.damage, rule: hit.rule, cooldown: hit.cooldown, deals: hit.deals, push: hit.push, taken: some(0.0f32), last: hit.last })
+            }
         }
         if self.species == BEE and not invulnerable {
             // `Bee.hurtServer`: its pollinating stopped, `stopPollinating` (CAL-177).
@@ -44581,6 +44589,8 @@ impl Mob {
         }
         self.living.still_on_hurt = false
         self.living.stands_on_hurt = false
+        // And as they were asked of its push and its totem, before its death is told.
+        if h.hurt and (blocks.hears_of(HEARS_TOTEM) or blocks.hears_of(HEARS_DAMAGE)) { _ = blocks.settle(self.address(), self.living.body.id, lf) }
         if h.actually and self.species == ARMADILLO {
             // Its rolling up's sound, in `actuallyHurt`, before its damage event.
             self.armadillo_hurt(types, d, h.stilled, h.still_draws, mut sounds)
@@ -46423,6 +46433,27 @@ impl Mob {
             if given != default_description() {
                 t.insert(String("description"), given.copy())
             }
+        }
+    }
+
+    /// Whether `load_one` reads `key` into it by itself: not a wither's name, which its bar has too.
+    pub fn loads_alone(self, key: String) -> bool {
+        return match key {
+            "CustomName" => self.species != WITHER_BOSS,
+            "CanPickUpLoot" | "PersistenceRequired" | "LeftHanded" | "NoAI" => self.species != MANNEQUIN,
+            _ => loads_alone(key),
+        }
+    }
+
+    /// Reads what `tag` has as `key` into it as `load_onto` does, but nothing else of it, so what it's doing
+    /// goes on (CAL-2835).
+    pub fn load_one(mut self, lf: LivingFacts, key: String, tag: JavaHashMap<String, Tag>) {
+        match key {
+            "CanPickUpLoot" => self.can_pick_up_loot = bool_or(tag, "CanPickUpLoot"),
+            "PersistenceRequired" => self.persistence_required = bool_or(tag, "PersistenceRequired"),
+            "LeftHanded" => self.set_flag(LEFT_HANDED_FLAG, bool_or(tag, "LeftHanded")),
+            "NoAI" => self.set_flag(NO_AI_FLAG, bool_or(tag, "NoAI")),
+            _ => self.living.load_one(lf, key, tag),
         }
     }
 

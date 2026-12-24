@@ -1409,7 +1409,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 
 ## entity_combust
 
-A mob or a player has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
+A mob, a player, a dropped item or an experience orb has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 
 ## object_damage
 
-An entity that isn't alive, such as a dropped item, an experience orb or an end crystal, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs, armor stands and players fire `entity_damage`. Cancelling leaves it unhurt.
+An entity that isn't alive, such as a dropped item, an experience orb, an end crystal or a shulker's bullet, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs and players fire `entity_damage`. An armor stand's damage fires none of them. Cancelling leaves it unhurt.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3381,7 +3381,7 @@ An entity that isn't alive, such as a dropped item, an experience orb or an end 
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
-| `amount` | `f32` | yes | The damage. An end crystal goes whatever it is. |
+| `amount` | `f32` | yes | The damage. An end crystal or a shulker's bullet goes whatever it is. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## slime_pieces
