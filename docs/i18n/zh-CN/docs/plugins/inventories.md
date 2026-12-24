@@ -310,6 +310,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | `player_select_slot` | 让玩家手持快捷栏的另一个槽位。 |
 | `player_cooldown`、`player_set_cooldown` | 玩家还要多久才能再次使用某物品。 |
 | `item_upgrade` | 将旧版本游戏保存的物品转换为当前版本的格式。 |
+| `item_to_packet`、`item_from_packet` | 物品在发给客户端的数据包中的形式，供自己读写数据包的插件使用。 |
 | `tag_entries` | 标签中的内容，例如所有原木。 |
 
 以下事件在菜单或物品发生变化之前触发，处理函数可以阻止或更改它：

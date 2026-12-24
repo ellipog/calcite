@@ -67,8 +67,9 @@ const MOST_JOINS: usize = 100000
 const MOST_BYTES: usize = 400
 /// The most classes of the library's that an object can be of for their names to be known.
 const MOST_BEHIND: usize = 8
-/// The most classes a name with something unknown in it can find.
+/// The most classes a name with something unknown in it can find, and how many are looked at for that.
 const MOST_BETWEEN: usize = 40
+const MOST_LIKE: usize = 400
 
 /// Where a node's values are from, if that's not one other node: nowhere yet, or more than one place.
 const NOTHING: i32 = -1
@@ -282,6 +283,8 @@ pub struct Flow {
     /// plugin's own classes of them.
     held: usize = 0
     tokens: usize = 0
+    /// The objects of Minecraft's that a method or a field by its name can give.
+    got: usize = 0
     pub sites: List<Site> = []
     /// Every text in the code.
     pub texts: Set<String> = Set()
@@ -301,7 +304,14 @@ pub struct Flow {
     /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
     /// not, with where they're looked for.
     pub by_unknown_name: SortedMap<String, bool> = SortedMap()
+    /// The library's classes that something finds by their names. Then the texts the code puts together,
+    /// and the names it finds with a part that isn't known.
+    found_by_name: Set<i32> = Set()
+    pieced: Set<String> = Set()
     pub undecided: SortedMap<String, (String, bool)> = SortedMap()
+    /// What `completed` gave, by what it was asked, and whether a name of Minecraft's was one of those.
+    complete: Map<String, List<String>> = Map()
+    pub asks_for_vanilla: bool = false
 }
 
 /// The classes the server has, for names that aren't in the jar or the library.
@@ -365,6 +375,17 @@ impl Names {
         }
         self.has_all = true
         return true
+    }
+
+    /// Those that start and end like this.
+    fn like(self, start: String, end: String) -> List<String> {
+        var out: List<String> = []
+        for n in self.names {
+            if n.starts_with(start) and n.ends_with(end) {
+                out.push(n.copy())
+            }
+        }
+        return out
     }
 
     /// Whether it's certain that Paper doesn't have the class. The list only has those of Minecraft's and
@@ -442,6 +463,10 @@ fn holds(desc: String) -> Holds {
     }
 }
 
+fn is_plugins(p: Program, class: i32) -> bool {
+    return if let Plugin(_) = p.classes[usize.wrap(class)].origin { true } else { false }
+}
+
 // `holds`, for a class's name.
 fn holds_class(name: String) -> Holds {
     return holds(if name.starts_with("[") { name.copy() } else { "L{name};" })
@@ -460,6 +485,7 @@ pub fn follow(p: mut Program, server: Names) -> Flow {
     f.noted = f.node()
     f.held = f.node()
     f.tokens = f.node()
+    f.got = f.node()
     f.read_kept(p)
     f.read_tokens(p)
     for i in 0..p.functions.len() {
@@ -763,9 +789,36 @@ impl Flow {
                 }
             }
         }
+        // Of the library's own it's the members that are asked for by name, or gone over.
+        for c in p.reflected.callables {
+            if let Library(_) = p.classes[usize.wrap(c.class)].origin {
+                self.add_types(p, c.desc.copy())
+                self.add_got(p, if c.desc.starts_with("(") { result_of(c.desc) } else { c.desc.copy() })
+            }
+        }
         for (c, _) in p.reflected.heads {
             if let Plugin(k) = p.classes[usize.wrap(c)].origin {
                 self.add_noted(p, p.files[k].annotations)
+            }
+        }
+    }
+
+    // What a member that's reached by its name gives, where that's Minecraft's own: plugins go on from one
+    // such object to the next, with nothing in their code that says what it is. One of the library's that
+    // stands for something of a jar's, as a codec does, is of that class exactly.
+    fn add_got(mut self, p: Program, desc: String) {
+        let got = self.got
+        let name = class_in(desc)
+        if name.starts_with("net/minecraft/") {
+            if let id = p.class_ids.get(name) {
+                self.add(got, Value.Kin(id))
+            }
+        }
+        for c in p.lib.classes {
+            if c.is_open and c.from_jars.contains(name) {
+                if let id = p.class_ids.get(c.name) {
+                    self.add(got, Value.Exact(id))
+                }
             }
         }
     }
@@ -1179,6 +1232,54 @@ impl Flow {
         self.joins(pieces, to)
     }
 
+    // What `String.join` gives for texts that are written one after the other in the call, as a library
+    // does that hides a name from what moves its classes to another package.
+    fn read_join(mut self, p: Program, i: usize, args: List<Val>, to: usize) {
+        let made = self.made_as(args[1])
+        var parts: List<Val?> = []
+        if let Temp(t, _) = made {
+            if let NewArray(_, count) = self.defs[usize.wrap(t)] {
+                if let Int(n) = count {
+                    parts = [none; usize.wrap(n.max(0)).min(MOST_JOINED)]
+                }
+            }
+        }
+        for b in p.functions[i].body.blocks {
+            for s in b.stmts {
+                let Store(_, a, at, v) = s.op else continue
+                let Int(n) = at else continue
+                if self.made_as(a) == made and n >= 0 and usize.wrap(n) < parts.len() {
+                    parts[usize.wrap(n)] = some(v)
+                }
+            }
+        }
+        if parts.is_empty() or parts.any(|v| v == none) {
+            self.add(to, Value.AnyText)
+            return
+        }
+        var pieces: List<Piece> = []
+        for (n, part) in parts.enumerate() {
+            if n > 0 {
+                let between = self.piece(p, i, args[0])
+                pieces.push(between)
+            }
+            let one = self.piece(p, i, part ?? Val.Null)
+            pieces.push(one)
+        }
+        self.joins(pieces, to)
+    }
+
+    // The value `v` is a copy of.
+    fn made_as(self, v: Val) -> Val {
+        var at = v
+        for _ in 0..8 {
+            let Temp(t, _) = at else break
+            let Copy(x) = self.defs[usize.wrap(t)].copy() ?? Op.Copy(Val.Null) else break
+            at = x
+        }
+        return at
+    }
+
     // Calls.
 
     fn read_call(mut self, p: Program, i: usize, how: CallKind, m: Member, args: List<Val>, to: usize, where_at: String) {
@@ -1192,10 +1293,19 @@ impl Flow {
             self.read_builder(p, i, args[0], to)
             return
         }
+        if m.owner == "java/lang/String" and m.name == "join" and m.desc.starts_with("(Ljava/lang/CharSequence;[") {
+            self.read_join(p, i, args, to)
+            return
+        }
         let ok(sig) = signature(m.desc) else return
         // Nothing to follow goes in or comes out of it.
         if p.is_plugin(m.owner) and holds(sig.result) == Holds.Nothing and not sig.params.any(|t| holds(t) != Holds.Nothing) {
             return
+        }
+        // What it makes has the interface that the type of its factory gives.
+        if m.owner == "java/lang/invoke/LambdaMetafactory" and args.len() > 2 {
+            let gives = self.type_given(p, i, args[2])
+            self.site(Asks.Proxy, gives, none, none, where_at)
         }
         // What it's given, at a place of its own if it's an object that isn't followed.
         let extra = args.len() - sig.params.len()
@@ -1360,6 +1470,29 @@ impl Flow {
             return true
         }
         return false
+    }
+
+    // The place of the class that a `MethodType` the function made gives, or none for another object.
+    fn type_given(mut self, p: Program, i: usize, v: Val) -> usize? {
+        var at = v
+        for _ in 0..8 {
+            if let Local(_, _) = at {
+                let from = only_value(p, i, at) else return none
+                at = from
+            } else if let Temp(t, _) = at {
+                let op = self.defs[usize.wrap(t)].copy() else return none
+                match op {
+                    Copy(x) => at = x,
+                    Call(_, m, args) => {
+                        return if m.owner == "java/lang/invoke/MethodType" and m.name == "methodType" { self.place(p, i, args[0]) } else { none }
+                    },
+                    _ => return none,
+                }
+            } else {
+                return none
+            }
+        }
+        return none
     }
 
     // What the function puts in a list or a map that it made itself, or none for another object.
@@ -1666,6 +1799,11 @@ impl Flow {
             self.from_library(result_of(m.desc), to)
             return true
         }
+        if (m.owner == "java/lang/reflect/Method" and m.name == "invoke") or (m.owner == "java/lang/reflect/Field" and m.name == "get") or (m.owner == "java/lang/invoke/MethodHandle" and m.name.starts_with("invoke")) {
+            let got = self.got
+            self.add(to, Value.From(got, Taken.Same))
+            return false
+        }
         match m.owner {
             "java/lang/Class" => return self.read_class_call(m, first, second, third, to, where_at),
             "java/lang/String" => return self.read_text_call(m, first, second, third, to),
@@ -1930,7 +2068,7 @@ impl Flow {
             steps_to[s.to].push(i)
         }
         // What's shared is always needed, and its size is no matter.
-        var waiting: List<(usize, u8)> = [(self.library, FOR_CLASSES), (self.types, FOR_CLASSES), (self.owners, FOR_CLASSES), (self.held, FOR_CLASSES), (self.tokens, FOR_CLASSES)]
+        var waiting: List<(usize, u8)> = [(self.library, FOR_CLASSES), (self.types, FOR_CLASSES), (self.owners, FOR_CLASSES), (self.held, FOR_CLASSES), (self.tokens, FOR_CLASSES), (self.got, FOR_CLASSES)]
         for s in self.sites {
             waiting.push((s.class, FOR_CLASSES))
             if let n = s.name {
@@ -2243,6 +2381,11 @@ impl Flow {
                     Class(c) => self.take_class(p, does, c, to),
                     Below(c) => {
                         if does.gives() != FOR_TEXTS or not self.take_librarys(p, does, c, to) {
+                            // A plugin's object can be of a class below its own, but hardly ever is where its
+                            // name is asked for, as in `getClass().getPackage().getName() + ".Wrapper"`.
+                            if does.gives() == FOR_TEXTS and is_plugins(p, c) {
+                                self.take_class(p, does, c, to)
+                            }
                             self.take_near(does, c, to)
                         }
                     },
@@ -2298,6 +2441,16 @@ impl Flow {
             self.take_class(p, does, id, to)
         }
         return not all.is_empty()
+    }
+
+    /// Whether the code looks for a library's class by a name it writes itself. One whose name is only
+    /// ever asked of the class, as in `Class.forName(value.getClass().getName())`, isn't looked for.
+    pub fn is_looked_for(self, p: Program, id: i32) -> bool {
+        if not self.found_by_name.contains(id) {
+            return false
+        }
+        let name = p.classes[usize.wrap(id)].name.replace("/", ".")
+        return self.texts.contains(name) or self.pieced.contains(name)
     }
 
     // What `does` gives for one class.
@@ -2456,7 +2609,14 @@ impl Flow {
     }
 
     fn add_text(mut self, text: String, to: usize) {
-        self.add(to, if text.len() > MOST_BYTES { Value.AnyText } else { Value.Text(text.copy()) })
+        if text.len() > MOST_BYTES {
+            self.add(to, Value.AnyText)
+            return
+        }
+        if text.contains(".") {
+            self.pieced.insert(text.copy())
+        }
+        self.add(to, Value.Text(text.copy()))
     }
 
     fn add_between(mut self, starts: List<String>, end: String, to: usize) {
@@ -2536,10 +2696,21 @@ impl Flow {
                 let b = end.replace(".", "/")
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
                 let says_much = a.len() > 3 or b.len() > 3
-                let all = if says_much { p.names_like(a, b, MOST_BETWEEN + 1) } else { [] }
-                if says_much and all.len() <= MOST_BETWEEN {
+                if says_much {
+                    self.asks_for_vanilla = self.asks_for_vanilla or a.starts_with("net/minecraft/")
+                    for name in self.completed(p, server, a, b) {
+                        self.pieced.insert(name.copy())
+                        self.find_class(mut p, server, Value.Text(name.copy()), from, to)
+                    }
+                }
+                let like = if says_much { p.names_like(a, b, MOST_LIKE) } else { [] }
+                // A helper for each version often has classes within it, which nobody asks for by name.
+                let few = like.len() <= MOST_BETWEEN
+                let all = like.filter(|name| few or not name[a.len()..].contains("$"))
+                if says_much and like.len() < MOST_LIKE and all.len() <= MOST_BETWEEN {
                     for name in all {
                         if let id = p.class_for(loader, name) {
+                            self.pieced.insert(name.replace("/", "."))
                             self.found(mut p, id, to, asker)
                         }
                     }
@@ -2561,6 +2732,30 @@ impl Flow {
             },
             _ => {},
         }
+    }
+
+    // The library's and the server's classes that something finds which puts `start` before a name and `end`
+    // after it, as a helper for one package does. The name in between is a text somewhere in the code.
+    fn completed(mut self, p: Program, server: Names, start: String, end: String) -> List<String> {
+        let key = "{start}\u{0}{end}"
+        if let had = self.complete.find(key) {
+            return had.copy()
+        }
+        var all = server.like(start, end)
+        for c in p.lib.classes {
+            if c.name.starts_with(start) and c.name.ends_with(end) {
+                all.push(c.name.copy())
+            }
+        }
+        var out: List<String> = []
+        for name in all {
+            if name.len() > start.len() + end.len() and self.texts.contains(name[start.len()..name.len() - end.len()].replace("/", ".")) {
+                out.push(name.replace("/", "."))
+            }
+        }
+        out.sort()
+        self.complete.insert(key, out.copy())
+        return out
     }
 
     // A name that isn't known can be any text in the code that's a class of the plugins' or of the
@@ -2651,6 +2846,8 @@ impl Flow {
             if p.files[k].flags & ACC_ENUM != 0 and not p.enums.contains(id) {
                 p.enums.push(id)
             }
+        } else {
+            self.found_by_name.insert(id)
         }
     }
 
