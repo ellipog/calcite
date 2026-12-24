@@ -227,3 +227,22 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 Returns the count. The time left, in microseconds.
+
+## async_start_tls
+
+Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches, once the plugin has read the server's answer to that. The socket keeps its handle. Its next result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why not, and then the socket is closed: it never goes back to the clear. Until that result `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict` while something the server sent hasn't been given to the plugin, `pending` before the socket is open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for a host that can't be one. If the server says more before the handshake, that's refused, as it came unencrypted, and the socket is closed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | The socket. |
+| `server` | `str` | Who the server's certificate has to be for: the name the plugin connected to, without the port. Certificates in PEM after a line break are trusted in place of the system's. |
+
+Returns 0 on success.

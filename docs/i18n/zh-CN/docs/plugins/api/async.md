@@ -227,3 +227,22 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 返回数量。 剩余时间，单位为微秒。
+
+## async_start_tls
+
+在已打开的 TCP 套接字上转入 TLS，用于先以明文开始、随后切换的协议。请在插件读完服务器对切换的答复之后调用。套接字的句柄保持不变。它的下一个结果说明已重新打开，并像 `tls` 类型的套接字那样附上协商的内容，或说明未能打开的原因；若未能打开，套接字随即关闭，绝不会退回明文。在该结果到来之前，`async_send` 返回 `pending`，且不发送任何内容。之前发送的内容会先发出。服务器发来的内容尚有未交给插件的部分时返回 `conflict`，套接字打开之前返回 `pending`，不是由插件打开的 TCP 连接时返回 `bad_handle`，主机无效时返回 `bad_argument`。如果服务器在握手之前又发来内容，由于它未经加密，将被拒绝，并关闭套接字。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 705 | 1.24 | region, global, server, live | `sockets` | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `op` | [`handle:async_op`](README.md#handles) | 套接字。 |
+| `server` | `str` | 服务器证书必须对应的主机：插件所连接的名称，不含端口。换行之后的 PEM 证书会代替系统的证书受到信任。 |
+
+成功时返回 0。

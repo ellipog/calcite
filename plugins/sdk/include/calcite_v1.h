@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 24u
 #define CALCITE_V1_ABI_VERSION 0x10018u
-#define CALCITE_V1_FN_COUNT 705u
+#define CALCITE_V1_FN_COUNT 706u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2670,6 +2670,7 @@ typedef struct CalciteHostV1 {
     int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
     int32_t (*data_pack_file)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
     int32_t (*data_pack_read)(void* host, uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*async_start_tls)(void* host, uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5274,6 +5275,17 @@ CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t c
  * isn't there yet. `bad_argument` if it isn't a folder a pack can have. (ID 704)
  */
 CALCITE_V1_IMPORT("data_pack_read") int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+/* Goes on under TLS over an open TCP socket, for a protocol that begins in the clear and switches,
+ * once the plugin has read the server's answer to that. The socket keeps its handle. Its next
+ * result says it's open again, with what was agreed, as for a socket of the kind `tls`, or why
+ * not, and then the socket is closed: it never goes back to the clear. Until that result
+ * `async_send` gives `pending` and sends nothing. What was sent before goes first. `conflict`
+ * while something the server sent hasn't been given to the plugin, `pending` before the socket is
+ * open, `bad_handle` for any other than a TCP connection the plugin opened, and `bad_argument` for
+ * a host that can't be one. If the server says more before the handshake, that's refused, as it
+ * came unencrypted, and the socket is closed. (ID 705)
+ */
+CALCITE_V1_IMPORT("async_start_tls") int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
