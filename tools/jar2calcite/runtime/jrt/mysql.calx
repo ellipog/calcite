@@ -1,16 +1,20 @@
 module jrt.mysql
 
+import jrt.addresses.{bytes_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
+import jrt.game.{plugin_of}
 import jrt.jobs.{NEVER, pause, until}
+import jrt.log_records.{log_as}
+import jrt.logging.{logger_name}
 import jrt.mysql_parts.{Asks, Part, split}
-import jrt.mysql_talk.{Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Talk}
+import jrt.mysql_talk.{Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Secrecy, Talk}
 import jrt.properties
 import jrt.sql.{init_code_cause, sql_error}
 import jrt.throwable.{init_both}
-import jrt.vm.{Vm, Want}
+import jrt.vm.{PLUGIN_LOGGER, Vm, Want}
 import jrt.waits.{TALK_FRAME, WAIT_FRAME}
 import std.url.{decode}
 
@@ -20,7 +24,8 @@ import std.url.{decode}
 // protocol, and `jrt.mysql_results` what a query gives.
 //
 // Statements go to the server as text, with their parameters written into them, as they do with the
-// driver's own settings. It has no TLS, no streaming and no stored procedures' results by name.
+// driver's own settings. It has no TLS, no streaming and no stored procedures' results by name. What it does
+// where the driver on Paper would encrypt is up to where the server is: see `Talk.greeted`.
 
 // A connection's references: the address it was given, its properties, its database's name, why it's over,
 // once it is, and two that hardly a plugin asks for.
@@ -152,17 +157,73 @@ fn is_on(text: String, other: bool) -> bool {
     }
 }
 
-/// Whether the settings take only an encrypted connection. With others it's encrypted if the server can,
-/// and goes on in the clear if not.
-fn has_to_encrypt(vm: mut Vm, info: Ref) -> bool ! Thrown {
-    let mode = (try setting(mut vm, info, "sslMode")).to_upper_root()
+/// What the settings say of encryption. `sslMode` goes before the older three, and `useSSL=false` before the
+/// other two of those.
+fn secrecy_in(vm: mut Vm, info: Ref) -> Secrecy ! Thrown {
+    let mode = try setting(mut vm, info, "sslMode")
     if not mode.is_empty() {
-        return mode != "PREFERRED" and mode != "DISABLED"
+        return match mode.to_upper_root() {
+            "PREFERRED" => Secrecy.Unsaid,
+            "DISABLED" => Secrecy.Off,
+            _ => Secrecy.Needed("sslMode={mode}"),
+        }
     }
-    if not is_on(try setting(mut vm, info, "useSSL"), true) {
-        return false
+    let uses = try setting(mut vm, info, "useSSL")
+    if not is_on(uses, true) {
+        return Secrecy.Off
     }
-    return is_on(try setting(mut vm, info, "requireSSL"), false) or is_on(try setting(mut vm, info, "verifyServerCertificate"), false)
+    for name in ["requireSSL", "verifyServerCertificate"] {
+        if is_on(try setting(mut vm, info, name), false) {
+            return Secrecy.Needed("{name}=true")
+        }
+    }
+    return if uses.is_empty() { Secrecy.Unsaid } else { Secrecy.Wanted("useSSL={uses}") }
+}
+
+/// How far away an IP address is. One nobody knows is as far as can be.
+fn reach_of(address: String) -> Reach {
+    let b = bytes_of(address) else return Reach.Far
+    if b.len() == 4 {
+        if b[0] == 127 {
+            return Reach.Here
+        }
+        let is_private = b[0] == 10 or (b[0] == 172 and b[1] & 0xF0 == 16) or (b[0] == 192 and b[1] == 168) or (b[0] == 169 and b[1] == 254)
+        return if is_private { Reach.Near } else { Reach.Far }
+    }
+    if b[15] == 1 and b[..15].all(|x| x == 0) {
+        return Reach.Here
+    }
+    return if b[0] & 0xFE == 0xFC or (b[0] == 0xFE and b[1] & 0xC0 == 0x80) { Reach.Near } else { Reach.Far }
+}
+
+// The driver's own object has the addresses it has warned of.
+const WARNED_OF: usize = 0
+
+// Says once for each address in a private network that a connection there isn't encrypted.
+fn warn_of(vm: mut Vm, c: Ref) ! Thrown {
+    var place = String()
+    var words = String()
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            if t.is_bare and t.reach == Reach.Near {
+                place = t.place.copy()
+                words = t.bare_words()
+            }
+        }
+    }
+    if place.is_empty() {
+        return
+    }
+    let driver = vm.single(MYSQL_DRIVER)
+    let had = text_or_none(vm, vm.peek_r(driver, WARNED_OF))
+    if had.split(" ").contains(place) {
+        return
+    }
+    let all = vm.new_text("{had} {place}")
+    vm.put_r(driver, WARNED_OF, all)
+    let plugin = plugin_of(mut vm)
+    let name = if plugin == NULL { String() } else { try vm.text(try logger_name(vm, vm.peek_r(plugin, PLUGIN_LOGGER))) }
+    try log_as(mut vm, "WARN", name, words)
 }
 
 // The driver.
@@ -213,10 +274,10 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     }
     let address = address_of(try vm.text(url)) else return NULL
     let settings = try settings_of(mut vm, address, info)
-    if try has_to_encrypt(mut vm, settings) {
-        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with sslMode or requireSSL", LINK_FAILED)
+    let secrecy = try secrecy_in(mut vm, settings)
+    if let Needed(name) = secrecy {
+        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {name}", LINK_FAILED)
     }
-    let has_no_tls = (try setting(mut vm, settings, "sslMode")).to_upper_root() == "DISABLED" or not is_on(try setting(mut vm, settings, "useSSL"), true)
     let c = vm.new_object(MYSQL_CONNECTION)
     let name = vm.new_text(address.database.copy())
     vm.put_r(c, ADDRESS, url)
@@ -238,10 +299,12 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
         counts_changed: is_on(try setting(mut vm, settings, "useAffectedRows"), false),
         many_statements: is_on(try setting(mut vm, settings, "allowMultiQueries"), false),
         takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false),
-        would_encrypt: not has_no_tls,
+        secrecy: secrecy,
         seed: seed,
     }
-    vm.set_data(c, Data.MySql(Box(Part.Line(Talk.new(login)))))
+    var talk = Talk.new(login)
+    talk.place = address.host.copy()
+    vm.set_data(c, Data.MySql(Box(Part.Line(talk))))
     let socket = vm.host.socket_open(if address.host.contains(":") { "[{address.host}]:{address.port}" } else { "{address.host}:{address.port}" })
     vm.put_l(c, SOCKET, socket)
     if let err(e) = log_in(mut vm, c) {
@@ -254,6 +317,7 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
 //~ pausable
 fn log_in(vm: mut Vm, c: Ref) ! Thrown {
     try converse(mut vm, c)
+    try warn_of(mut vm, c)
     for a in taken(mut vm, c) {
         if let Failed(f) = a {
             vm.host.socket_close(vm.peek_l(c, SOCKET))
@@ -357,7 +421,17 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
     for news in vm.host.socket_news(vm.peek_l(c, SOCKET)) {
         vm.put_i(c, HAS_NEWS, 1)
         match news {
-            Opened => vm.put_i(c, IS_THERE, 1),
+            Opened(address) => {
+                vm.put_i(c, IS_THERE, 1)
+                if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                    if let Line(t) = mut b.value {
+                        t.reach = reach_of(address)
+                        if not address.is_empty() {
+                            t.place = address.copy()
+                        }
+                    }
+                }
+            },
             Came(bytes) => {
                 let now = vm.now_millis()
                 vm.put_l(c, HEARD, now)

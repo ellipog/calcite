@@ -69,6 +69,7 @@ fn on_the_servers_thread(vm: mut Vm) {
     let took = vm.host.clock - from
     assert(took > 0 and took < 1000, "it took {took} ms")
     changing_rows(mut vm, c)
+    unencrypted(mut vm, w)
 
     // The settings say how long it waits, or the server does.
     vm.host.held_most = 60000
@@ -84,6 +85,71 @@ fn on_the_servers_thread(vm: mut Vm) {
     let words = "java.io.IOException: Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can"
     fails_to_connect(mut vm, w, "jdbc:mysql://silent/homes", 4000, words)
     _ = unsafe { Global<Told>.take() }
+}
+
+const REFUSED: str = "SQLNonTransientConnectionException: Calcite can't encrypt a connection to a database yet, and the settings ask for it with"
+
+// Connections that the driver on Paper would encrypt, by where the server is and what the settings say.
+fn unencrypted(vm: mut Vm, w: Ref) {
+    vm.host.held_most = 60000
+    let had = vm.host.done.len()
+    let far = "SQLNonTransientConnectionException: {bare("203.0.113.9")} 08001 0"
+    let cases: List<(str, String)> = [
+        // Nothing said: this machine, a private network, and one far away.
+        ("here", ""), ("here6", ""), ("docker", ""), ("docker", ""), ("docker6", ""), ("link", ""), ("far", far.copy()), ("almost", "SQLNonTransientConnectionException: {bare("172.32.0.1")} 08001 0"),
+        ("docker/homes?sslMode=PREFERRED", ""), ("far/homes?sslMode=preferred", far.copy()),
+        // Whether the name sounds like this machine makes no difference, and the driver's settings do.
+        ("localhost.far", far.copy()), ("old", "SQLNonTransientConnectionException: {bare("tls.old")} 08001 0"),
+        ("far/homes?useSSL=false", ""), ("far/homes?sslMode=DISABLED", ""), ("far/homes?useSSL=false&requireSSL=true", ""), ("far/homes?sslMode=DISABLED&useSSL=true", ""), ("docker/homes?useSSL=false", ""),
+        // Asked for, wherever it is.
+        ("here/homes?useSSL=true", "{REFUSED} useSSL=true 08001 0"), ("far/homes?useSSL=true", "{REFUSED} useSSL=true 08001 0"),
+        ("nobody/homes?requireSSL=true", "{REFUSED} requireSSL=true 08S01 0"), ("nobody/homes?useSSL=true&verifyServerCertificate=true", "{REFUSED} verifyServerCertificate=true 08S01 0"),
+        ("nobody/homes?sslMode=REQUIRED", "{REFUSED} sslMode=REQUIRED 08S01 0"), ("nobody/homes?sslMode=VERIFY_CA", "{REFUSED} sslMode=VERIFY_CA 08S01 0"), ("nobody/homes?useSSL=false&sslMode=verify_identity", "{REFUSED} sslMode=verify_identity 08S01 0"),
+        // A server that can't.
+        ("far.plain", ""), ("far.plain/homes?useSSL=true", ""),
+        // The server's own key takes the password only where Paper would have encrypted that.
+        ("docker.caching", KEY), ("docker.caching/homes?useSSL=false", NO_KEY), ("far.caching/homes?useSSL=false", NO_KEY), ("far.caching", far.copy()), ("docker.caching.plain", NO_KEY),
+        ("docker.caching/homes?useSSL=false&allowPublicKeyRetrieval=true", KEY),
+    ]
+    for (address, want) in cases {
+        let url = vm.new_text("jdbc:mysql://tls.{address}")
+        let driver = vm.peek_r(w, DRIVER)
+        let all = info(mut vm, "me", "secret")
+        let before = vm.host.sockets.len()
+        let came = match mysql.connect(mut vm, driver, url, all) {
+            ok(_) => String(),
+            err(e) => shown_error(vm, vm.caught(e)),
+        }
+        assert(came == want, "{address}: {came}\nnot {want}")
+        if want.starts_with(REFUSED) and want.contains("08S01") {
+            assert(vm.host.sockets.len() == before, "{address}: it went to the server")
+        }
+    }
+    let said = vm.host.done[had..].filter(|l| l.starts_with("log "))
+    let wanted: List<String> = ["172.18.0.2", "fd00::5", "169.254.7.7"].to_list().map(|a| "log WARN {bare(a)}")
+    assert(said == wanted, "one warning for each address: {said}")
+    // Those that were refused have heard nothing of the user.
+    let told = unsafe { Global<Told>.take() }!
+    is(told.lines.join("\n"), "  the server is asked for its key\n  the server is asked for its key", "what the servers were told")
+    unsafe { Global.put(Told { world: NULL, lines: [], owes: 0 }) }
+}
+
+const KEY: str = "SQLNonTransientConnectionException: the server's public key can't be read 08001 0"
+const NO_KEY: str = "SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0"
+
+fn bare(place: str) -> String {
+    return "The database at {place} can encrypt the connection, but Calcite can't do that yet. Anyone on the way there could get at the password and the data. If that's fine, set useSSL=false in the plugin's database settings."
+}
+
+// Where the servers of those tests are, by their names.
+fn place_of(name: String) -> str {
+    let places = [
+        ("here6", "::1"), ("here", "127.0.0.1"), ("docker6", "fd00::5"), ("docker", "172.18.0.2"), ("link", "169.254.7.7"), ("far", "203.0.113.9"), ("almost", "172.32.0.1"), ("localhost", "203.0.113.9"),
+    ]
+    for (begins, address) in places {
+        if name.starts_with(begins) { return address }
+    }
+    return ""
 }
 
 // Rows changed in the result they're in, by the statements the server gets for that.
@@ -679,7 +745,7 @@ closed: true, valid: false
 SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
 connected to jdbc:mysql://native:3306/homes
 closed: true
-SQLNonTransientConnectionException: Calcite can't encrypt a connection to a database yet, and the settings ask for it with sslMode or requireSSL 08S01 0
+SQLNonTransientConnectionException: Calcite can't encrypt a connection to a database yet, and the settings ask for it with sslMode=VERIFY_CA 08S01 0
 SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
   another thread aborts it
   and it's done
@@ -822,11 +888,17 @@ fn server(l: mut FakeSocket) {
         return
     }
     if host == "mute" {
-        l.news.push(SocketNews.Opened)
+        l.news.push(SocketNews.Opened("127.0.0.1"))
+        return
+    }
+    let tls = host.trim_prefix("tls.").copy()
+    if tls != host and l.sent.is_empty() {
+        l.news.push(SocketNews.Opened(String(place_of(tls))))
+        l.news.push(SocketNews.Came(greeting(if tls.contains("caching") { "caching_sha2_password" } else { "mysql_native_password" }, "8.4.0", not tls.contains("plain"))))
         return
     }
     if l.sent.is_empty() {
-        l.news.push(SocketNews.Opened)
+        l.news.push(SocketNews.Opened("127.0.0.1"))
         let plugin = if host == "native" { "mysql_native_password" } else if host == "plain" { "mysql_clear_password" } else { "caching_sha2_password" }
         l.news.push(SocketNews.Came(greeting(plugin, "8.0.36", host == "offers")))
         return
@@ -843,7 +915,7 @@ fn server(l: mut FakeSocket) {
         for i in 6..body.len() + 1 {
             assert(body[i - 6..i] != "secret".to_bytes(), "the password goes in the clear")
         }
-        if host == "offers" and body == [2] {
+        if (host == "offers" or tls != host) and body == [2] {
             tell("  the server is asked for its key")
             l.news.push(SocketNews.Came(packet(count + 1, [1, 0])))
             continue
@@ -868,10 +940,11 @@ fn server(l: mut FakeSocket) {
             l.news.push(SocketNews.Came(packet(2, other)))
             continue
         }
-        let plugin = if host == "caching" or host == "stranger" or host == "offers" { "caching_sha2_password" } else { "mysql_native_password" }
+        let plugin = if host == "caching" or host == "stranger" or host == "offers" or tls.contains("caching") { "caching_sha2_password" } else { "mysql_native_password" }
         if not proves(plugin, proof, "secret") {
+            assert(tls == host, "{host} is told a wrong password")
             l.news.push(SocketNews.Came(failed(count + 1, 1045, "28000", "Access denied for user 'me'@'localhost' (using password: YES)")))
-        } else if host == "stranger" or host == "offers" {
+        } else if host == "stranger" or host == "offers" or (tls != host and tls.contains("caching")) {
             l.news.push(SocketNews.Came(packet(2, [1, 4])))
         } else if host == "caching" {
             l.news.push(SocketNews.Came(packet(2, [1, 3])))
