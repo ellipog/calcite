@@ -1,7 +1,9 @@
 /// Commands a converted plugin runs with `dispatchCommand` and `performCommand`, on a live server (CAL-2835,
-/// D2905): each has run by the time the call returns, so the next line sees what it did and what's said comes in
-/// order, from a command and an event's handler. The answer for one there isn't, a sender that listens, a command
-/// block and an entity as senders, and one that has to wait, which is said once.
+/// D2905), as recorded on Paper 26.4.1. Where no command runs, as in a task or a handler of a click, each has run by
+/// the time the call returns, so the next line sees what it did and what's said comes in order. While one runs, as
+/// in `onCommand` or a handler of what it sets off, all of it goes into that one's queue, the plugin's own as well.
+/// The answer for one there isn't or they may not run, a sender that listens, a command block and an entity as
+/// senders, one that throws, and one that has to wait although no command runs, which is said once.
 module test.plugin_java_dispatch
 
 import protocol.play.{ServerboundPlayerInput}
@@ -9,13 +11,15 @@ import protocol.state.{State}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import test.support.hostile.{answer_fast, packet}
-import test.support.java_lines.{plugin_jar}
+import test.support.java_class.{files_of, jar_of}
+import test.support.java_lines.{class_text}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 const PLUGIN: str = #"
+field String line
 command reward
-  Player p = sender as Player
+  Player p = Bukkit.getPlayer("Ann")
   p.sendMessage("one")
   log "had", p.getInventory().contains(Material.STONE)
   log "give", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "give Ann stone 3")
@@ -26,11 +30,18 @@ command reward
   log "own", p.performCommand("own")
   p.sendMessage("four")
 command own
+  log "own runs"
   sender.sendMessage("own")
+command around
+  log "before"
+  log "dispatched", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "reward")
+command later
+  line = String.join(" ", Arrays.asList(args))
+  Bukkit.getScheduler().runTask(this, () -> this.getCommand(line).execute(Bukkit.getConsoleSender(), "later", "x".split("/")))
 command nothing
   Player p = sender as Player
   log "as the console", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "nothere a b")
-  log "as her", p.performCommand("nothere a b")
+  log "as her", p.performCommand("nothere a b"), p.performCommand("give Ann dirt 1")
 command hears
   CommandSender s = Bukkit.createCommandSender((Component c) -> this.getLogger().info(GsonComponentSerializer.gson().serialize(c) as String))
   log "hears", s.isOp(), Bukkit.dispatchCommand(s, "scoreboard players add Ann seen 4")
@@ -42,31 +53,77 @@ command aspig
   log "as a pig", Bukkit.dispatchCommand(pig, "give Ann diamond")
   pig.remove()
 command away
-  Player p = sender as Player
-  log "tp", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tp Ann 3.5 100 0.5"), p.getLocation().getX()
+  log "tp", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tp Ann 3.5 100 0.5"), Bukkit.getPlayer("Ann").getLocation().getX()
+command breaks
+  Integer.parseInt("not a number")
+command again
+  log "breaks", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "breaks")
+  log "own", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "own")
 on PlayerToggleSneakEvent
   if e.isSneaking()
-    log "in an event", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "give Ann dirt 2"), e.getPlayer().getInventory().contains(Material.DIRT, 2)
+    this.getCommand("reward").execute(Bukkit.getConsoleSender(), "reward", "x".split("/"))
   end
 on PlayerTeleportEvent
   log "teleports", e.getTo().getX()
+  log "in it", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "give Ann dirt 1"), e.getPlayer().getInventory().contains(Material.DIRT)
 "#
 
 /// The plugin logged exactly these lines since.
 fn logged(s: mut Server, want: List<str>, what: str) {
+    let got = lines(mut s, what)
+    let fine_2 = got == want.map(|w| String(w))
+    let said_2: String = "{what}: {got}"
+    s.want(fine_2, said_2)
+}
+
+fn lines(s: mut Server, what: str) -> List<String> {
     s.rig.tick_n(3)
     s.listen()
     let fine_1 = s.faults.is_empty()
     let said_1: String = "{what}: faults: {s.faults}"
     s.want(fine_1, said_1)
     let got = s.log.map(|l| l.trim_prefix("[runs] ").copy())
-    let fine_2 = got == want.map(|w| String(w))
-    let said_2: String = "{what}: {got}"
-    s.want(fine_2, said_2)
     s.log.clear()
+    return got
+}
+
+/// Which of the words Ann was told, in turn.
+fn words(said: List<String>) -> List<String> {
+    var out = List<String>()
+    for one in said {
+        for w in ["one", "two", "three", "four", "own"] { if one.contains("\"{w}\"") { out.push(String(w)) } }
+    }
+    return out
+}
+
+fn told(s: mut Server, said: List<String>, want: List<str>, what: str) {
+    let heard = words(said)
+    let in_order = heard == want.map(|w| String(w))
+    let as_heard: String = "{what}, she's told: {heard}"
+    s.want(in_order, as_heard)
+}
+
+/// The plugin as a jar, whose `/breaks` throws past it.
+fn made() -> List<u8> {
+    let text = class_text("Runs", PLUGIN)
+    let start = text.find("method run_breaks ") ?? panic("no /breaks")
+    let end = start + (text[start..].find("\nend\n") ?? panic("no end"))
+    var kept = List<String>()
+    for line in text[start..end].split("\n") { if not line.starts_with("catch ") { kept.push(line.copy()) } }
+    return jar_of("{text[..start]}{kept.join("\n")}{text[end..]}")
+}
+
+// A text of a single space is one in the class file too, as `String.join(" ", ...)` needs.
+fn keeps_spaces() {
+    var found = false
+    for (_, bytes) in files_of(class_text("Runs", PLUGIN)) {
+        for i in 3..bytes.len() { if bytes[i - 3..i + 1] == [1u8, 0, 1, 32] { found = true } }
+    }
+    assert(found, "a single space is lost")
 }
 
 pub fn main() {
+    keeps_spaces()
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
         println("ok")
@@ -76,59 +133,95 @@ pub fn main() {
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins)!
     let jar = join(dir.copy(), "Runs.jar")
-    write(jar, plugin_jar("Runs", PLUGIN))!
-    let told = convert(calx, [jar], join(plugins, "runs.calcite"))
-    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    write(jar, made())!
+    let converted = convert(calx, [jar], join(plugins, "runs.calcite"))
+    assert(not converted.contains("aren't there") and not converted.contains("never tells it"), converted)
     var s = Server.start(dir.copy())
     let ann = s.join("Ann")
     for line in ["gamemode survival Ann", "op Ann", "scoreboard objectives add seen dummy", "fill -3 99 -3 6 99 3 stone", "fill -3 100 -3 6 104 3 air", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
     s.rig.tick_n(2)
     s.rig.accept_pending(ann)
     s.rig.tick_n(2)
+    s.rig.console("clear Ann")
     s.listen()
     s.log.clear()
 
-    let words: List<str> = ["one", "two", "three", "own", "four"]
-    var heard = List<String>()
-    for said in s.run(ann, "reward") {
-        for w in words { if said.contains("\"{w}\"") { heard.push(String(w)) } }
-    }
-    logged(mut s, ["had false", "give true", "has true", "tellraw true", "herself true false", "own true"], "one after the other")
-    let in_order = heard == words.map(|w| String(w))
-    let as_heard: String = "what she's told: {heard}"
-    s.want(in_order, as_heard)
+    // A command runs: what it gives waits until it's over, each in its turn.
+    let typed = s.run(ann, "reward")
+    let waited: List<str> = ["had false", "give true", "has false", "tellraw true", "herself true false", "own true", "own runs"]
+    logged(mut s, waited, "in a command")
+    told(mut s, typed, ["one", "three", "four", "two", "own"], "in a command")
+    let two = answer_fast(mut s.rig, "clear Ann stone 0")
+    s.want(two.contains("2"), "all of it is done: {two}")
 
+    // None runs, in a handler and in a task.
+    s.rig.console("clear Ann")
+    _ = s.told(ann)
+    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    let at_once: List<str> = ["had false", "give true", "has true", "tellraw true", "herself true false", "own runs", "own true"]
+    logged(mut s, at_once, "in a handler")
+    let sneaking = s.told(ann)
+    told(mut s, sneaking, ["one", "two", "three", "own", "four"], "in a handler")
+    s.rig.console("clear Ann")
+    let tasked = s.run(ann, "later reward")
+    logged(mut s, at_once, "in a task")
+    told(mut s, tasked, ["one", "two", "three", "own", "four"], "in a task")
+    // The plugin's own command from there runs at once, what it gives waits for it, and all of it is done before
+    // that first call returns.
+    s.rig.console("clear Ann")
+    let around = s.run(ann, "later around")
+    logged(mut s, ["before", "had false", "give true", "has false", "tellraw true", "herself true false", "own true", "own runs", "dispatched true"], "a command of its own in a task")
+    told(mut s, around, ["one", "three", "four", "two", "own"], "a command of its own in a task")
+
+    s.rig.console("deop Ann")
     _ = s.run(ann, "nothing")
-    logged(mut s, ["as the console false", "as her false"], "one there isn't")
-    _ = s.run(ann, "hears")
-    s.rig.tick_n(3)
-    s.listen()
-    let hears = s.log.map(|l| l.trim_prefix("[runs] ").copy())
-    let in_turn = hears.len() == 3 and hears[0].contains("commands.scoreboard.players.add.success.single") and hears[0].contains("Ann") and hears[1] == "hears true true" and hears[2].contains("itself")
-    let all: String = "a sender that listens: {hears}"
-    s.want(in_turn, all)
-    s.log.clear()
+    logged(mut s, ["as the console false", "as her false false"], "one there isn't, and one she may not run")
+    s.rig.console("op Ann")
+    for (line, waits) in [("later hears", false), ("hears", true)] {
+        _ = s.run(ann, line)
+        let hears = lines(mut s, line)
+        let at = if waits { 2usize } else { 0 }
+        let fine = hears.len() == 3 and hears[at].contains("commands.scoreboard.players.add.success.single") and hears[at].contains("Ann") and hears.contains("hears true true") and hears.any(|l| l.contains("itself"))
+        let all: String = "a sender that listens, {line}: {hears}"
+        s.want(fine, all)
+    }
     _ = answer_fast(mut s.rig, "setblock 2 100 0 command_block\{Command:\"asblock\",auto:1b\}")
     logged(mut s, ["as a block true"], "a command block")
     let last = answer_fast(mut s.rig, "scoreboard players get Ann seen")
-    s.want(last.contains("9"), last)
+    s.want(last.contains("13"), last)
     _ = answer_fast(mut s.rig, "setblock 2 100 0 air")
     _ = s.run(ann, "aspig")
     logged(mut s, ["as a pig false"], "a pig, which may not give")
 
-    s.rig.send(ann, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
-    logged(mut s, ["in an event true true"], "from a handler")
+    // One that throws ends the queue. It's logged with the first command, and whoever gave that one is told.
+    let failed = s.run(ann, "again")
+    let logs = lines(mut s, "one that throws")
+    let is_logged = logs.len() == 3 and logs[0] == "breaks true" and logs[1] == "own true" and logs[2].contains("Command exception: /again") and logs[2].contains("Unhandled exception executing command 'breaks' in plugin Runs v1")
+    let its_log: String = "one that throws: {logs}"
+    s.want(is_logged, its_log)
+    let is_told = failed.any(|l| l.contains("command.failed"))
+    let its_words: String = "one that throws, she's told: {failed}"
+    s.want(is_told, its_words)
 
-    // It listens to teleports, so this one waits, and that's said the first time.
+    // In a handler of what a command sets off, one runs still.
+    s.rig.console("clear Ann")
+    _ = s.run(ann, "away")
+    s.rig.accept_pending(ann)
+    logged(mut s, ["tp true 0.5", "teleports 3.5", "in it true false"], "one that moves her")
+    let dirt = answer_fast(mut s.rig, "clear Ann dirt 0")
+    s.want(dirt.contains("1"), "and then it ran: {dirt}")
+    // The plugin listens to teleports, so with no command running this one waits, and that's said the first time.
     let waits = "/tp runs once this call of the plugin is over, not before dispatchCommand returns, because a plugin listens to something it can set off"
-    _ = s.run(ann, "away")
+    s.rig.console("clear Ann")
+    _ = s.run(ann, "later away")
     s.rig.accept_pending(ann)
-    logged(mut s, [waits, "tp true 0.5", "teleports 3.5"], "one that waits")
-    _ = s.run(ann, "away")
+    logged(mut s, [waits, "tp true 3.5", "teleports 3.5", "in it true false"], "one that waits")
+    s.rig.console("clear Ann")
+    _ = s.run(ann, "later away")
     s.rig.accept_pending(ann)
-    logged(mut s, ["tp true 3.5", "teleports 3.5"], "and once more")
-    s.all_well()
+    logged(mut s, ["tp true 3.5", "teleports 3.5", "in it true false"], "and once more")
     s.stop()
+    s.all_well()
     remove_dir_all(dir)!
     println("ok")
 }

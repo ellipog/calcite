@@ -14,7 +14,7 @@ import jrt.entity_events
 import jrt.enums_bukkit as enums
 import jrt.events
 import jrt.game.{component, listed, plugin_of, text_list, texts_in}
-import jrt.outside.{EntityInfo, Place, Uuid}
+import jrt.outside.{EntityInfo, LineRan, Place, Uuid}
 import jrt.lang
 import jrt.locations
 import jrt.object.{box_int, new_table, same, table_get, table_put, text_of}
@@ -123,6 +123,7 @@ fn main() {
     what_they_see()
     who_may()
     command_lines()
+    command_queues()
     listening()
     game_events()
     tasks()
@@ -568,15 +569,15 @@ fn command_lines() {
     let bob = Who.Player(id_of(vm, "Bob"))
     assert(vm.host.commands == ["sethome", "admindelhome", "secret", "throws"], "the server knows the commands: {vm.host.commands}")
 
-    assert(plugins.run_command(mut vm, bob, "sethome  base "), "a command of the plugin's")
-    assert(plugins.run_command(mut vm, bob, "SetHome:SetHome"), "with the plugin's name, in any case")
-    assert(not plugins.run_command(mut vm, bob, "spawn") and not plugins.run_command(mut vm, bob, ""), "not another's")
+    assert(plugins.run_command(mut vm, bob, "sethome  base ") == LineRan.Done, "a command of the plugin's")
+    assert(plugins.run_command(mut vm, bob, "SetHome:SetHome") == LineRan.Done, "with the plugin's name, in any case")
+    assert(plugins.run_command(mut vm, bob, "spawn") == LineRan.Unknown and plugins.run_command(mut vm, bob, "") == LineRan.Unknown, "not another's")
     same_lines(done(mut vm), ["ran sethome for Bob with [base]", "ran sethome:sethome for Bob with []", ##"send Bob {"extra":["/sethome:sethome <name>"],"text":""}"##], "running")
 
-    assert(not plugins.run_command(mut vm, bob, "adh x y"), "one he may not run is unknown to him")
+    assert(plugins.run_command(mut vm, bob, "adh x y") == LineRan.Unknown, "one he may not run is unknown to him")
     _ = plugins.run_command(mut vm, Who.Console, "adh")
     same_lines(done(mut vm), ["ran adh for CONSOLE with []", ##"console {"extra":["/adh <player> <home>"],"text":""}"##, ##"console {"extra":["Deletes <home>"],"text":""}"##], "an alias, its permission and a usage of two lines")
-    assert(not plugins.run_command(mut vm, bob, "hidden"), "by an alias too")
+    assert(plugins.run_command(mut vm, bob, "hidden") == LineRan.Unknown, "by an alias too")
     same_lines(done(mut vm), [], "and nothing is said")
     // `Command.testPermission`, which a plugin calls itself, does say it.
     let its_plugin = plugin_of(mut vm)
@@ -587,10 +588,11 @@ fn command_lines() {
     assert(not commands.test_permission(mut vm, its_command, bob_himself)!, "it's refused")
     same_lines(done(mut vm), [##"send Bob {"extra":["&cNo homeplugin.secret"],"text":""}"##], "a permission message of its own")
 
-    _ = plugins.run_command(mut vm, bob, "throws now")
+    // Whoever gave the outermost command is the server's to tell, by what the exception says.
+    let threw = plugins.run_command(mut vm, bob, "throws now")
     let told = done(mut vm)
-    assert(told.len() == 2 and told[0].starts_with("log ERROR Command exception: /throws now\norg.bukkit.command.CommandException") and told[0].contains("\nCaused by: java.lang.RuntimeException"), "an exception is logged: {told[0]}")
-    assert(told[1] == ##"send Bob {"text":"","extra":[{"translate":"command.failed","hover_event":{"action":"show_text","value":"Unhandled exception executing command 'throws' in plugin SetHome v6.3"}}],"color":"red"}"##, "and the sender is told")
+    assert(told.len() == 1 and told[0].starts_with("log ERROR Command exception: /throws now\norg.bukkit.command.CommandException") and told[0].contains("\nCaused by: java.lang.RuntimeException"), "an exception is logged: {told[0]}")
+    assert(threw == LineRan.Threw("Unhandled exception executing command 'throws' in plugin SetHome v6.3"), "and the server hears of it")
 
     same_lines(plugins.complete_command(mut vm, bob, "sethome "), ["Ann", "Bob"], "completing falls back to players")
     same_lines(plugins.complete_command(mut vm, bob, "sethome x b"), ["Bob"], "by what's typed")
@@ -623,6 +625,72 @@ fn command_lines() {
     if let err(e) = bukkit.dispatch_command(mut vm, player, line) {
         throws(mut vm, e, UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't run another plugin's command as a player: /say hi")
     }
+}
+
+// `/sethome outer LINES` runs each of the lines between slashes as the console, and says when it begins and ends.
+fn on_outer(vm: mut Vm, by: Ref, who: Ref, command: Ref, label: Ref, args: Ref) -> i32 ! Thrown {
+    if (try vm.array_length(args)) < 2 {
+        return try on_command(mut vm, by, who, command, label, args)
+    }
+    vm.host.done.push("begins")
+    let console = bukkit.get_console(mut vm)
+    var words: List<String> = []
+    for i in 1..try vm.array_length(args) {
+        words.push(try vm.text(try vm.load_r(args, i)))
+    }
+    for one in words.join(" ").split("/") {
+        let line = vm.new_text(one.trim().copy())
+        let known = try bukkit.dispatch_command(mut vm, console, line)
+        vm.host.done.push("{one.trim()}: {known}")
+    }
+    vm.host.done.push("ends")
+    return 1
+}
+
+fn gives(vm: mut Vm, who: Ref, line: str) -> bool {
+    let words = text(mut vm, line)
+    return bukkit.dispatch_command(mut vm, who, words)!
+}
+
+// What a plugin runs while a command runs waits in that one's queue, as recorded on Paper 26.4.1, and otherwise it
+// runs before the call returns (D2905).
+fn command_queues() {
+    var vm = server()
+    vm.hooks.on_command = on_outer
+    vm.host.no_commands.insert("nothere")
+    let console = bukkit.get_console(mut vm)
+    _ = done(mut vm)
+
+    // No command runs: the plugin's own runs at once, and what it gives waits until it's over.
+    assert(gives(mut vm, console, "/sethome outer sethome one/say hi/nothere a/sethome two"), "it's one of the plugin's")
+    same_lines(done(mut vm), ["begins", "sethome one: true", "say hi: true", "nothere a: false", "sethome two: true", "ends", "ran sethome for CONSOLE with [one]", "run say hi", "ran sethome for CONSOLE with [two]"], "each in the order it was given, once it's over")
+    // What one of those gives goes before what waits already.
+    assert(gives(mut vm, console, "sethome outer sethome outer say deep/say last"), "one in one")
+    same_lines(done(mut vm), ["begins", "sethome outer say deep: true", "say last: true", "ends", "begins", "say deep: true", "ends", "run say deep", "run say last"], "the game's order")
+    // An exception ends it all. It's logged with the first command, and whoever gave that one is told.
+    let bob_id = id_of(vm, "Bob")
+    let bob = players.player_ref(mut vm, bob_id)
+    assert(gives(mut vm, bob, "sethome outer throws now/say never"), "the answer says nothing of what comes of it")
+    let told = done(mut vm)
+    assert(told.len() == 6 and told[4].starts_with("log ERROR Command exception: /sethome outer throws now/say never\norg.bukkit.command.CommandException: Unhandled exception executing command 'throws' in plugin SetHome v6.3"), "logged: {told}")
+    assert(told[5].starts_with("send Bob ") and told[5].contains("command.failed") and told[5].contains("Unhandled exception executing command 'throws' in plugin SetHome v6.3"), "told: {told[5]}")
+    assert(gives(mut vm, console, "say hi") and done(mut vm) == ["run say hi"], "and nothing's left of it")
+
+    // While a command of the server's runs, all of it is that one's.
+    vm.host.command_runs = true
+    vm.host.commands_wait = some(String("command"))
+    assert(gives(mut vm, console, "sethome one") and gives(mut vm, console, "say hi") and gives(mut vm, bob, "throws now"), "each is known")
+    assert(not gives(mut vm, console, "nothere a") and not gives(mut vm, bob, "adh x y"), "one there isn't, and one he may not run")
+    let queued = done(mut vm)
+    assert(queued.len() == 4 and queued[0].starts_with("turn ") and queued[1] == "run say hi" and queued[2].starts_with("turn ") and queued[3] == "run as Bob adh x y", "nothing runs yet, and nothing's logged: {queued}")
+    let (first, second) = (i64.parse(queued[0].trim_prefix("turn "))!, i64.parse(queued[2].trim_prefix("turn "))!)
+    vm.collect()
+    assert(plugins.run_turn(mut vm, first, "again sethome") == LineRan.Done, "the first one's turn")
+    same_lines(done(mut vm), ["ran sethome for CONSOLE with [one]"], "it runs then")
+    assert(plugins.run_turn(mut vm, second, "again throws") == LineRan.Threw("Unhandled exception executing command 'throws' in plugin SetHome v6.3"), "the second one's")
+    let logged = done(mut vm)
+    assert(logged.len() == 1 and logged[0].starts_with("log ERROR Command exception: /again throws\n"), "by the outermost command: {logged}")
+    assert(plugins.run_turn(mut vm, second, "again throws") == LineRan.Done and done(mut vm).is_empty(), "a turn comes once")
 }
 
 // Handlers that say they ran. A cancelled event isn't given to one that ignores them.
