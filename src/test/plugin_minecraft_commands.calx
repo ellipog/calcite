@@ -30,6 +30,7 @@ import std.nbt.{Tag}
 pub struct Rights {
     asked: Asked
     told: Told
+    levelled: Levelled
 }
 
 /// The server asks about a node it wasn't told of.
@@ -61,7 +62,23 @@ pub fn told(token: u64, event: Event) ! AbiError {
         try ctx.permission_answers(words[1] == "on")
     } else if words[0] == "rights-answer" {
         try remember(token, "answer {words[1]}", if words[2] == "1" { 1 } else { 0 })
+    } else if words[0] == "rights-follow" {
+        try remember(token, "follow", 1)
     }
+}
+
+/// Once it's told to, what it says of a player goes by whether they're an operator.
+@on("player_op_change")
+pub fn levelled(token: u64, event: Event) ! AbiError {
+    let ctx = GlobalCtx { token: token }
+    let Tag.Int(had) = event.fields["old_level"] else return
+    let Tag.Int(has) = event.fields["new_level"] else return
+    if recall(token, "follow") != some(1) { return }
+    try ctx.log(LOG_LEVEL_INFO, "Steve goes from {had} to {has}")
+    var nodes = LinkedMap<String, Tag>()
+    nodes.insert(String("minecraft.admin.command_feedback"), Tag.Byte(if has > 0 { 1 } else { 0 }))
+    nodes.insert(String("minecraft.command.me"), Tag.Byte(if has > 0 { 0 } else { 1 }))
+    try ctx.player_set_permissions(try ctx.player_by_name("Steve"), to_bytes(Tag.Compound(nodes)))
 }
 "##
 
@@ -264,6 +281,47 @@ fn others(g: mut Game) {
     g.console("rights Steve")
 }
 
+// Another operator level can mean other permissions: what was answered is forgotten, and what a plugin says as it
+// hears of it counts for the commands sent then and for who's told of `/op` itself.
+fn levels(g: mut Game) {
+    g.console("rights Steve")
+    g.console("rights-ask on")
+    g.console("rights-answer asks.level 1")
+    g.console("asks Steve asks.level")
+    g.console("rights-answer asks.level 0")
+    g.console("asks Steve asks.level")
+    g.console("op Steve")
+    g.console("asks Steve asks.level")
+    let said = g.logged.filter(|l| l.contains("asks.level is ")).map(|l| l[l.find("asks.level is ")!..].copy())
+    assert(said == ["asks.level is 1", "asks.level is 1", "asks.level is 0"], "answers before and after `/op`: {said}")
+    g.console("deop Steve")
+    g.console("rights-ask off")
+
+    g.console("rights-follow")
+    g.console("rights Steve minecraft.admin.command_feedback=0")
+    for op in [true, false, true, false] {
+        g.rig.tick_n(10)
+        _ = g.sent()
+        g.rig.console(if op { "op Steve" } else { "deop Steve" })
+        g.rig.tick_n(1)
+        let packets = g.sent()
+        let list_at = packets.position(|p| p.0 == "commands") ?? panic("op {op}: no commands are sent")
+        var r = Reader.new(packets[list_at].1.copy())
+        let shown = ClientboundCommands.read(mut r)!
+        assert((named(shown, "gamemode") != none) == op and (named(shown, "me") != none) == not op, "op {op}: the commands sent are those of before")
+        assert(packets.filter(|p| p.0 == "commands").len() == 1, "op {op}: they're sent more than once")
+        let told_at = packets.position(|p| p.0 == "system_chat")
+        assert((told_at != none) == op, "op {op}: Steve is told of it, {told_at}")
+        if let at = told_at { assert(at > list_at, "Steve is told of it before the commands come") }
+    }
+    g.listen()
+    let went = g.logged.filter(|l| l.contains("Steve goes from "))
+    assert(went.len() == 4 and went[0].contains("from 0 to 4") and went[1].contains("from 4 to 0"), "{went}")
+    // One of level 4 stays that.
+    g.console("deop Steve")
+    assert(g.logged.filter(|l| l.contains("Steve goes from ")).len() == 4, "nothing changed")
+}
+
 const UNKNOWN: str = "command.unknown.command"
 
 fn named(all: ClientboundCommands, name: str) -> CommandNode? {
@@ -383,6 +441,7 @@ fn exercise(dir: String, runtime: String) {
     g.console("rights Steve")
     assert(g.commands().0 == before, "taken back with a plugin's command there, the commands aren't the same bytes")
     others(mut g)
+    levels(mut g)
     stopped(mut g.rig)
     println(runtime)
 }

@@ -85,7 +85,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
-import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN}
 import plugin.host.{BeforeClosing, LentLive, LiveAnswer, LiveCommand, LiveRun, NowAct, Staged}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
@@ -12253,6 +12253,9 @@ pub struct Network {
     // The players a call sent to another world and closed the one they were in, with both worlds'
     // handles, for plugins to hear of once it's over (CAL-2839).
     late_moves: List<(u64, u64, u64)> = []
+    // The players whose operator level changed while a call waited, with the one they had, for plugins to
+    // hear of once it's over (CAL-2835).
+    late_levels: List<(u64, i32)> = []
     // Whether a player's respawning in the middle of the call of the plugin that asks for it (CAL-2835).
     called_back: bool = false
     // The world that's closing without what changed in it being saved.
@@ -41133,6 +41136,11 @@ impl Network {
             let moves = self.late_moves.copy()
             self.late_moves.clear()
             for (who, from, to) in moves { if let slot = self.plugin_teleport_slot(who) { self.tell_changed_world(slot, who, from, to, 0) } }
+        }
+        if not self.late_levels.is_empty() {
+            let levels = self.late_levels.copy()
+            self.late_levels.clear()
+            for (who, had) in levels { if let slot = self.plugin_slot(who) { self.tell_level(slot, who, had) } }
         }
         if self.worlds_told.is_empty() { return }
         let told = self.worlds_told.copy()
@@ -152893,6 +152901,8 @@ impl Network {
     // their effective level, sent as an entity event from 24 up, then the
     // commands it lets them use.
     fn permissions_changed(mut self, id: Uuid) {
+        // A permission plugin can say something else of them now, for the commands and for who's told of this.
+        self.permission_level_refreshed(id)
         let slot = self.player_with(id) else return
         var con = self.take_conn(slot) else return
         self.send_permissions(mut con, id)
@@ -152900,8 +152910,10 @@ impl Network {
     }
 
     fn send_permissions(mut self, con: mut Connection, id: Uuid) {
+        let had = con.player.level
         self.refresh_authority(mut con, id)
         let (level, entity) = (con.player.level, con.player.entity_id)
+        if level != had { self.tell_level_later(plugin_player(con), had) }
         self.send(mut con, ClientboundEntityEvent { entity_id: entity, event: i8.wrap(24 + level) }, State.Play)
         self.send_commands(mut con)
     }
@@ -152912,8 +152924,29 @@ impl Network {
     fn permission_level_refreshed(mut self, id: Uuid) {
         let slot = self.player_with(id) else return
         var con = self.take_conn(slot) else return
+        let had = con.player.level
         self.refresh_authority(mut con, id)
+        let (level, who) = (con.player.level, plugin_player(con))
         self.put_conn(slot, con)
+        if level == had { return }
+        // No plugin can be called while the call of one waits for this.
+        if self.loading_for_plugin { self.tell_level_later(who, had) } else { self.tell_level(slot, who, had) }
+    }
+
+    fn tell_level_later(mut self, who: u64, had: i32) {
+        if self.hooks.has(EVENT_PLAYER_OP_CHANGE) and not self.late_levels.any(|l| l.0 == who) { self.late_levels.push((who, had)) }
+    }
+
+    // Tells plugins that a player's operator level isn't `had` any more (CAL-2835).
+    fn tell_level(mut self, slot: usize, who: u64, had: i32) {
+        if not self.plugins_listen(EVENT_PLAYER_OP_CHANGE) { return }
+        let level = if let con = self.connections[slot] { if let c = con.value { c.player.level } else { had } } else { had }
+        if level == had { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(who)))
+        fields.insert(String("old_level"), Tag.Int(had))
+        fields.insert(String("new_level"), Tag.Int(level))
+        _ = self.slot_event(slot, EVENT_PLAYER_OP_CHANGE, fields)
     }
 
     // `kickUnlistedPlayers` (CAL-361): where the whitelist's on and enforced, `enforce-whitelist`,
