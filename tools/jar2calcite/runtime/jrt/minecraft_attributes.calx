@@ -3,7 +3,7 @@ module jrt.minecraft_attributes
 import jrt.attributes.{attribute_key, attribute_ref, default_of, get_attribute, get_base, get_value, modifier_of, modifier_ref, set_base}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bodies.{AttributeChange, Modifier}
-import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MINECRAFT_ATTRIBUTE_BASE, MINECRAFT_ATTRIBUTE_BUILDER, MINECRAFT_ATTRIBUTE_INSTANCE, MINECRAFT_ATTRIBUTE_MODIFIER, MINECRAFT_ATTRIBUTE_SUPPLIER, MINECRAFT_MODIFIER_OPERATION}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MINECRAFT_ATTRIBUTE_BASE, MINECRAFT_ATTRIBUTE_BUILDER, MINECRAFT_ATTRIBUTE_INSTANCE, MINECRAFT_ATTRIBUTE_MODIFIER, MINECRAFT_ATTRIBUTE_SUPPLIER, MINECRAFT_ATTRIBUTE_TABLE, MINECRAFT_MODIFIER_OPERATION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.entities.{here, kind_of}
 import jrt.entity_host.{attribute, change_attribute, kind_attributes}
 import jrt.entries.{entry_key}
@@ -183,25 +183,45 @@ pub fn which_is_it(vm: Vm, this: Ref) -> Ref ! Thrown {
 //@ net/minecraft/world/entity/ai/attributes/AttributeInstance.getBaseValue()D
 pub fn base(vm: mut Vm, this: Ref) -> f64 ! Thrown {
     let its = try vm.get_r(this, 0)
+    if its == NULL { return vm.peek_d(this, 0) }
     return try get_base(mut vm, its)
 }
 
 //@ net/minecraft/world/entity/ai/attributes/AttributeInstance.setBaseValue(D)V
 pub fn put_base(vm: mut Vm, this: Ref, to: f64) ! Thrown {
     let its = try vm.get_r(this, 0)
+    if its == NULL {
+        vm.put_d(this, 0, to)
+        return
+    }
     try set_base(mut vm, its, to)
 }
 
 //@ net/minecraft/world/entity/ai/attributes/AttributeInstance.getValue()D
 pub fn value(vm: mut Vm, this: Ref) -> f64 ! Thrown {
     let its = try vm.get_r(this, 0)
+    if its == NULL {
+        let (low, high, _) = try range_of(vm, try held(vm, vm.peek_r(this, 1)))
+        return vm.peek_d(this, 0).max(low).min(high)
+    }
     return try get_value(mut vm, its)
+}
+
+/// One that no entity has yet, with what it has by default as its base. Whom it tells of a change isn't asked: once an
+/// entity has it, the server tells its clients.
+//@ net/minecraft/world/entity/ai/attributes/AttributeInstance.<init>(Lnet/minecraft/core/Holder;Ljava/util/function/Consumer;)V
+pub fn init_instance(vm: mut Vm, this: Ref, which: Ref, _dirty: Ref) ! Thrown {
+    let its = try held(vm, which)
+    let begins = try usual(mut vm, its)
+    vm.put_r(this, 1, which)
+    vm.put_d(this, 0, begins)
 }
 
 // What changes one.
 
 fn change(vm: mut Vm, this: Ref, to: AttributeChange) ! Thrown {
     let craft = try vm.get_r(this, 2)
+    if craft == NULL { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "an attribute that no entity has yet can't have modifiers") }
     let key = try key_in(vm, vm.peek_r(this, 1))
     let who = (try here(mut vm, craft)) else return
     _ = change_attribute(mut vm.host, who, key, to)
@@ -209,6 +229,7 @@ fn change(vm: mut Vm, this: Ref, to: AttributeChange) ! Thrown {
 
 fn modifiers_of(vm: mut Vm, this: Ref) -> List<Modifier> ! Thrown {
     let craft = try vm.get_r(this, 2)
+    if craft == NULL { return [] }
     let key = try key_in(vm, vm.peek_r(this, 1))
     let who = (try here(mut vm, craft)) else return []
     return if let a = attribute(vm.host, who, key) { a.modifiers } else { [] }
@@ -396,6 +417,57 @@ pub fn put_all(vm: mut Vm, this: Ref, map: Ref) ! Thrown {
         }
         _ = change_attribute(mut vm.host, who, key, AttributeChange.Base(to))
     }
+}
+
+/// All it has, by attribute, where a plugin can put one that its entity hasn't got.
+//@ net/minecraft/world/entity/ai/attributes/AttributeMap.attributes:Ljava/util/Map;
+pub fn table(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(MINECRAFT_ATTRIBUTE_TABLE)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+//@ calcite/AttributeTable.get(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn table_at(vm: mut Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    let map = try vm.get_r(this, 0)
+    return try instance_in(mut vm, map, which)
+}
+
+//@ calcite/AttributeTable.containsKey(Ljava/lang/Object;)Z
+pub fn table_has(vm: mut Vm, this: Ref, which: Ref) -> bool ! Thrown {
+    return (try table_at(mut vm, this, which)) != NULL
+}
+
+/// Gives the entity an attribute with the base that this one has, and has this one be the entity's from then on.
+//@ calcite/AttributeTable.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn put_in_table(vm: mut Vm, this: Ref, which: Ref, one: Ref) -> Ref ! Thrown {
+    try vm.not_null(one)
+    let map = try vm.get_r(this, 0)
+    let entity = vm.peek_r(map, 0)
+    if entity == NULL { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "nothing can be put in the attributes of no entity") }
+    let had = try table_at(mut vm, this, which)
+    let to = try base(mut vm, one)
+    let craft = try craft_of(mut vm, entity)
+    let key = try key_in(vm, which)
+    let who = (try here(mut vm, craft)) else return had
+    if had == NULL { _ = change_attribute(mut vm.host, who, key, AttributeChange.Register(to)) }
+    _ = change_attribute(mut vm.host, who, key, AttributeChange.Base(to))
+    let now = try of_living(mut vm, entity, which)
+    if now != NULL {
+        let (its, of) = (vm.peek_r(now, 0), vm.peek_r(now, 2))
+        vm.put_r(one, 0, its)
+        vm.put_r(one, 2, of)
+    }
+    return had
+}
+
+/// Those whose clients aren't told of a change yet: none, since the server has seen to it.
+//@ net/minecraft/world/entity/ai/attributes/AttributeMap.getAttributesToSync()Ljava/util/Set;
+//@ net/minecraft/world/entity/ai/attributes/AttributeMap.getAttributesToUpdate()Ljava/util/Set;
+pub fn unseen(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_table(mut vm, LINKED_HASH_SET, true)
 }
 
 /// Null for one that isn't in it, and for any of a map that no entity has yet.
