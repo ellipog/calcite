@@ -751,6 +751,27 @@ fn refused_flushes(dir: String) {
     check(w.close() == none, "the store didn't close")
 }
 
+// A refused flush must not be skipped on a subsequent flush with no new writes in between, while a
+// clean back-to-back flush with no intervening writes is skipped.
+fn refused_flush_is_not_skipped(dir: String) {
+    var w = open_world(dir, "refused-flush-retry")
+    w.save(1, "taken")
+    w.provider.refuse(["flush"])
+    _ = w.provider.calls()
+    check(w.entities.sync() != none, "a refused flush says it's done")
+    check(w.provider.calls() == calls_of(["flush"]), "the first refused flush didn't reach the provider")
+    check(w.entities.sync() != none, "a second flush after a refused one was skipped")
+    check(w.provider.calls() == calls_of(["flush"]), "the second flush after a refused one didn't reach the provider")
+    w.provider.refuse([])
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a flush once the provider accepts again failed")
+    check(w.provider.calls().contains("flush"), "the retry flush didn't reach the provider")
+    _ = w.provider.calls()
+    check(w.entities.sync() == none, "a back-to-back clean flush failed")
+    check(w.provider.calls().is_empty(), "a back-to-back clean flush with no writes hit the provider")
+    check(w.close() == none, "the store didn't close")
+}
+
 /// A chunk with those sections, each full of one byte.
 pub fn sections_with(values: List<(u32, u8)>) -> SectionState {
     var state = SectionState()
@@ -861,13 +882,23 @@ fn journal_checks_the_bytes(dir: String) {
         ("a change said to be a first save", none, change.encode()!),
         ("the bytes of another save", some(other), change.encode()!),
     ]
+    let good3 = sections_with([(0, 3u8), (1, 4u8)]).encode_snapshot()!
     for (what, entry, bytes) in bad {
-        let taken = match journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), entry.copy(), bytes.copy())]) {
+        var batch: List<(ChunkPos, SectionEntry?, List<u8>)> = [
+            (at(1), none, good.copy()),
+            (at(2), entry.copy(), bytes.copy()),
+            (at(3), none, good3.copy()),
+        ]
+        let taken = match journal.sync_sections_encoded_batch_or_restore(id, mut batch) {
             ok(_) => true,
             err(_) => false,
         }
         check(not taken, "the journal took bytes that are {what}")
         check(source.snapshot(id)!.is_empty(), "a batch with bytes that are {what} is in the journal")
+        check(
+            batch.len() == 3 and batch[0].0 == at(1) and batch[0].2 == good and batch[1].0 == at(2) and batch[1].2 == bytes and batch[2].0 == at(3) and batch[2].2 == good3,
+            "a failed batch ({what}) didn't leave every item intact in order"
+        )
     }
     let writes = journal.sync_sections_encoded_batch(id, [(at(1), none, good.copy()), (at(2), some(change.copy()), change.encode()!)])!
     check(writes.len() == 2 and writes[0].pos == at(1) and writes[1].pos == at(2) and writes[1].provider!.next == wire_section_revision(2), "the journal gave back other saves")
@@ -2332,6 +2363,7 @@ pub fn main() {
     refused_for_good(dir)
     refused_reads(dir)
     refused_flushes(dir)
+    refused_flush_is_not_skipped(dir)
     refused_sections(dir, true)
     refused_sections(dir, false)
     first_saves_through_a_crash(dir)
