@@ -180,3 +180,22 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 | `timeout_ms` | `u32` | 待つ時間の上限 (ミリ秒)。 |
 
 結果: [`layout:AsyncWait`](types.md#asyncwait). 何が届いたかと、かかった時間。
+
+## async_tcp_listen
+
+TCP 接続を待ち受けます。最初の結果は、ポートが開いたことを `address` と `port` で示すか、開けなかった理由を示します。届いた接続はそれぞれ `connection` を持つ結果になります。これは同じコールバックを持つ独立した操作で、接続元の `address` と `port` も付きます。接続から届くデータと切断は、TCP ソケットと同じく、その操作の結果です。待ち受けを取り消すとポートは閉じますが、接続は開いたままです。運営者の `listen` が許可しないアドレスと、記録中や再生中は `denied` になります。プラグインが開いたポートはすべてサーバーのログに残ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `address` | `str` | `host:port`。ホストはこのマシンの IP アドレス、`localhost`、またはすべてのアドレスを表す `*`。ポート 0 はシステムが選びます。1024 未満のポートには運営者の `listen` が必要です。 |
+| `callback` | `u32` | コールバック番号。 |
+
+結果: [`handle:async_op`](README.md#handles). 待ち受け。`async_cancel` でポートを閉じます。

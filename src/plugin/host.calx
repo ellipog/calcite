@@ -28,7 +28,7 @@ import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
-import world.effects.{effect_id as gear_effect_id}
+import world.effects.{effect_entry, effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_LOGIN_PROFILE, EVENT_PLAYER_TELEPORT, EVENT_PORTAL_USE, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, STATUS_WRONG_SCOPE, valid_game_mode}
@@ -48,7 +48,7 @@ import plugin.abi_v1.{BlockBox, BlockLook, CHUNK_LAYER_BLOCKS, FEATURE_PROVIDERS
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
 import plugin.block_rules.{RULE_NAMED, encode_power, power_call, vanilla_rule_answer}
 import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_RAID_WAVE}
-import plugin.spawning.{SPAWNING_OPS, raid_wave_layer_answer_ok, spawning_answer_ok, spawning_routes, vanilla_spawning}
+import plugin.spawning.{NATURAL_TARGETS, SPAWNING_OPS, raid_wave_layer_answer_ok, spawning_answer_ok, spawning_routes, vanilla_spawning}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_answer_valid, vanilla_fluid_answer}
 import plugin.abi_v1.{PROVIDER_FLUID_RULES}
 import plugin.combat.{COMBAT_NAMED, answer_in_range, vanilla_answer}
@@ -710,7 +710,28 @@ pub enum BlockDeed {
     Biome(u32)
     /// Holds its lid open, or lets it go.
     Lid(bool)
+    /// Has it do what it's for.
+    Work(BlockWork)
 }
+
+/// What a plugin has a block do that players and redstone have it do (CAL-2839).
+pub struct BlockWork {
+    /// `ring`, `play`, `stop`, `eject`, `bloom`, `shriek` or `wobble`.
+    pub what: String = String()
+    /// The side a bell is rung on, and which way a pot wobbles.
+    pub face: i32 = 0
+    /// The handle of the entity it does it for, or 0.
+    pub by: u64 = 0
+    /// Where a catalyst's sculk starts, and how much of it.
+    pub at: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+    pub charge: i32 = 0
+}
+
+/// As much charge as a catalyst can hold, 32 cursors of 1000.
+const MOST_SCULK: i32 = 32000
+
+/// The words `BlockWork.what` can be.
+const BLOCK_WORK: [str; 7] = ["ring", "play", "stop", "eject", "bloom", "shriek", "wobble"]
 
 /// What the calls so far do to blocks that the server hasn't done yet, for the reads of a call in the
 /// server scope (CAL-2839): each block's state, and what's done to the data of one that has any.
@@ -1292,8 +1313,9 @@ impl Fare {
 pub enum PacketFx {
     /// A sound by its ID, one a client has or a resource pack's, with its `SoundCategory`.
     Sound(String, u32, f32, f32)
-    // A particle type, its options (`End` for none), spread, count and speed, and whether it's forced.
-    Particles(String, Tag, Vec3, i32, f32, bool)
+    // A particle type, its options (`End` for none), spread, count, speed along each axis and way of
+    // randomizing, and whether it's forced.
+    Particles(String, Tag, Vec3, i32, (f32, f32, f32), i32, bool)
 }
 
 // Whether particles can be sent `count` at once, spread this far, at `speed`.
@@ -1792,7 +1814,8 @@ pub enum WorldChange {
     Sky(Sky)
     /// A game rule of the server, true as 1 and false as 0.
     Rule(String, i32)
-    Spawn((i32, i32, i32), f32, f32)
+    /// Where one spawns in it, and whether players come to this world first from now on.
+    Spawn((i32, i32, i32), f32, f32, bool)
     /// What the border does to those outside and warns of: the damage for each block past the buffer,
     /// the buffer, and how far off and how many ticks ahead it warns.
     Edge(f64?, f64?, i32?, i32?)
@@ -1807,6 +1830,63 @@ pub enum WorldChange {
     /// Sends a chunk once more to those who have it.
     Resend(i32, i32)
     Save
+    /// Whether the world is saved by itself.
+    AutoSave(bool)
+    /// Whether the clock it goes by stands still, and how fast that runs, each only where it's told.
+    Clock(bool?, f32?)
+    /// How far players see in it and how far from them it ticks, in chunks, -1 for the server's own.
+    Distances(i32?, i32?)
+    /// What spawns in it by itself.
+    Spawns(SpawnWish)
+    /// The server's ticks.
+    Ticks(TickWish)
+    /// A raid's level of bad omen and how many waves it has.
+    Raid(i32, i32?, i32?)
+    /// Its dragon fight.
+    Battle(BattleWish)
+    /// Makes a game event there, by the entity with this handle or, at 0, by none.
+    Event(String, (f64, f64, f64), u64)
+}
+
+/// What a plugin sets of what spawns in a world, each only where it's told (CAL-2839).
+pub struct SpawnWish {
+    /// Whether monsters do, and whether anything else does.
+    pub monsters: bool? = none
+    pub animals: bool? = none
+    /// Which of `MobCategory`, in its order, how many of them there can be for each player and every how
+    /// many ticks more come, -1 for the game's own.
+    pub category: usize? = none
+    pub limit: i32? = none
+    pub every: i32? = none
+}
+
+/// What a plugin wants of the server's ticks, each only where it's told (CAL-2839).
+pub struct TickWish {
+    /// How many a second.
+    pub rate: f32? = none
+    pub frozen: bool? = none
+    /// How many to run while it's frozen, 0 to stop those.
+    pub steps: i32? = none
+    /// How many to run as fast as they go, 0 to stop that.
+    pub sprint: i32? = none
+}
+
+/// What a plugin does to a dragon fight, each only where it's told (CAL-2839).
+pub struct BattleWish {
+    /// Whether its dragon was killed before.
+    pub previously: bool? = none
+    /// Has its dragon come again, as its crystals or as those named do.
+    pub respawn: bool = false
+    pub crystals: List<ProfileId>? = none
+    /// The respawn's stage, 0 to 4, or -1 to end it.
+    pub stage: i32? = none
+    /// Has the spikes' crystals as they were.
+    pub reset: bool = false
+    /// Makes the next of its gateways, or one at a place.
+    pub gateway: bool = false
+    pub at: (i32, i32, i32)? = none
+    /// Makes its exit portal, open or not.
+    pub portal: bool? = none
 }
 
 /// What a plugin sets of a world's weather (CAL-2839).
@@ -1870,7 +1950,8 @@ impl WorldChange {
                 let number = rule_is_number(name.copy()) ?? true
                 fields.insert(name.copy(), if number { Tag.Int(value) } else { Tag.Byte(if value != 0 { 1 } else { 0 }) })
             },
-            WorldChange.Spawn(at, yaw, pitch) => if part == "spawn" {
+            WorldChange.Spawn(at, yaw, pitch, first) => if part == "spawn" {
+                if first { put_flag(mut fields, "first", some(true)) }
                 fields.insert(String("pos"), Tag.IntArray([at.0, at.1, at.2]))
                 fields.insert(String("yaw"), Tag.Float(yaw))
                 fields.insert(String("pitch"), Tag.Float(pitch))
@@ -1888,13 +1969,29 @@ impl WorldChange {
                 if on { now.push(k) }
                 fields.insert(String("forced"), Tag.LongArray(now))
             },
+            WorldChange.AutoSave(on) => if part == "settings" { put_flag(mut fields, "autosave", some(on)) },
+            WorldChange.Clock(paused, rate) => if part == "time" and fields.contains("clock") {
+                put_flag(mut fields, "paused", paused)
+                if let now = rate { fields.insert(String("rate"), Tag.Float(now)) }
+            },
+            WorldChange.Distances(view, simulation) => if part == "settings" {
+                if (view ?? -1) >= 0 { put_number(mut fields, "view_distance", view) }
+                if (simulation ?? -1) >= 0 { put_number(mut fields, "simulation_distance", simulation) }
+            },
+            WorldChange.Spawns(wish) => if part == "spawning" { wish.tell(mut fields) },
+            WorldChange.Ticks(wish) => if part == "ticks" { wish.tell(mut fields) },
+            WorldChange.Battle(wish) => if part == "battle" { put_flag(mut fields, "previously_killed", wish.previously) },
             _ => {},
         }
     }
 
     // Whether it's done to all of the worlds.
     fn is_everywhere(self) -> bool {
-        return if let WorldChange.Rule(_, _) = self { true } else { false }
+        return match self {
+            WorldChange.Rule(_, _) => true,
+            WorldChange.Ticks(_) => true,
+            _ => false,
+        }
     }
 
     fn project(self, border: mut WorldBorderState) {
@@ -1909,6 +2006,40 @@ impl WorldChange {
                 border.center_z = z
             },
             _ => {},
+        }
+    }
+}
+
+impl SpawnWish {
+    fn tell(self, fields: mut JavaHashMap<String, Tag>) {
+        put_flag(mut fields, "monsters", self.monsters)
+        put_flag(mut fields, "animals", self.animals)
+        let at = self.category else return
+        for (key, to) in [("limits", self.limit), ("every", self.every)] {
+            let now = to else continue
+            var all = List<i32>()
+            if let Tag.IntArray(had) = fields.find(key) { all = had.copy() }
+            if now < 0 or at >= all.len() { continue }
+            all[at] = now
+            fields.insert(String(key), Tag.IntArray(all))
+        }
+    }
+}
+
+impl TickWish {
+    fn tell(self, fields: mut JavaHashMap<String, Tag>) {
+        if let rate = self.rate { fields.insert(String("rate"), Tag.Float(if rate > 1.0f32 { rate } else { 1.0f32 })) }
+        put_flag(mut fields, "frozen", self.frozen)
+        if self.frozen == some(true) {
+            put_number(mut fields, "steps", some(0))
+            put_number(mut fields, "sprint", some(0))
+        }
+        if let n = self.steps {
+            if n == 0 or told_flag(fields, "frozen") == some(true) { put_number(mut fields, "steps", some(n)) }
+        }
+        if let n = self.sprint {
+            put_number(mut fields, "sprint", some(n))
+            if n > 0 { put_flag(mut fields, "frozen", some(false)) }
         }
     }
 }
@@ -3246,8 +3377,21 @@ impl CoreState {
         if let number = registry_number(registry) {
             if let e = b.custom.value.named(number, name) { return (STATUS_OK, some(e.definition.copy())) }
         }
+        // Those whose files the server reads with its loot tables, such as `trial_spawner` (CAL-2839).
+        if let i = v.value.find_reloadable(registry) {
+            if let id = v.value.reloadable[i].id_named(name) {
+                if let data = v.value.reloadable[i].server_tag(usize.wrap(id)) { return (STATUS_OK, some(data)) }
+            }
+        }
         let there = if let i = v.value.find_builtin(registry) {
-            v.value.builtin[i].id_named(name)
+            let id = v.value.builtin[i].id_named(name)
+            // What an effect does, which the game has in its code.
+            if let n = id {
+                if registry.trim_prefix("minecraft:") == "mob_effect" {
+                    if let data = effect_entry(n) { return (STATUS_OK, some(data)) }
+                }
+            }
+            id
         } else if let i = v.value.find_world(registry) {
             let id = v.value.world[i].id_named(name)
             if let n = id {
@@ -3772,11 +3916,7 @@ impl CoreHost {
             unsafe { _ = e.into_ptr() }
         }
         unsafe { _ = s.into_ptr() }
-        if b.folder_clock != 0 {
-            var clocks: List<u64> = [b.folder_clock]
-            if b.service_clock != 0 { clocks.push(b.service_clock) }
-            off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
-        }
+        self.kept_off(wall, cpu)
     }
 
     fn world_lifecycle_call(self, ctx: CtxToken, world: AbiHandle, op: u8) -> i32 {
@@ -4284,7 +4424,7 @@ impl CoreHost {
             "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" | "geyser" | "geyser_plume" | "geyser_base" | "geyser_poof" | "dragon_breath" | "dust" | "dust_color_transition" | "effect" | "instant_effect" | "entity_effect" | "tinted_leaves" | "flash" | "item" | "vibration" | "trail" | "shriek" | "sculk_charge" | "current_down" | "bubble_column_up" => return STATUS_UNSUPPORTED,
             _ => {},
         }
-        return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), Tag.End, spread, count, speed, false), name.len())
+        return self.queue_fx(player, world, at, PacketFx.Particles(name.copy(), Tag.End, spread, count, (speed, speed, speed), 0, false), name.len())
     }
 
     fn inventory_player(self, inventory: AbiHandle) -> u64 ! i32 {
@@ -6208,7 +6348,7 @@ fn world_change_in(given: JavaHashMap<String, Tag>, owner: String) -> WorldChang
         "spawn" => {
             let Tag.IntArray(at) = given.find("pos") else fail STATUS_BAD_ARGUMENT
             if at.len() != 3 { fail STATUS_BAD_ARGUMENT }
-            return WorldChange.Spawn((at[0], at[1], at[2]), told_float(given, "yaw"), told_float(given, "pitch"))
+            return WorldChange.Spawn((at[0], at[1], at[2]), told_float(given, "yaw"), told_float(given, "pitch"), told_flag(given, "first") ?? false)
         },
         "border" => {
             let distance = told_number(given, "warning_distance")
@@ -6240,6 +6380,67 @@ fn world_change_in(given: JavaHashMap<String, Tag>, owner: String) -> WorldChang
             return WorldChange.Resend(x, z)
         },
         "save" => return WorldChange.Save,
+        "autosave" => return WorldChange.AutoSave(told_flag(given, "autosave") ?? true),
+        "clock" => {
+            let rate = if given.contains("rate") { some(told_float(given, "rate")) } else { none }
+            return WorldChange.Clock(told_flag(given, "paused"), rate)
+        },
+        "distances" => {
+            let view = told_number(given, "view")
+            let simulation = told_number(given, "simulation")
+            for far in [view, simulation] {
+                if let n = far { if n != -1 and (n < 2 or n > 32) { fail STATUS_BAD_ARGUMENT } }
+            }
+            return WorldChange.Distances(view, simulation)
+        },
+        "spawning" => {
+            var wish = SpawnWish { monsters: told_flag(given, "monsters"), animals: told_flag(given, "animals"), limit: told_number(given, "limit"), every: told_number(given, "every") }
+            if let Tag.Str(name) = given.find("category") {
+                wish.category = NATURAL_TARGETS.position(|t| t == name)
+                if wish.category == none { fail STATUS_NOT_FOUND }
+            }
+            if wish.category == none and (wish.limit != none or wish.every != none) { fail STATUS_BAD_ARGUMENT }
+            return WorldChange.Spawns(wish)
+        },
+        "ticks" => {
+            let steps = told_number(given, "steps")
+            let sprint = told_number(given, "sprint")
+            if (steps ?? 0) < 0 or (sprint ?? 0) < 0 { fail STATUS_BAD_ARGUMENT }
+            let rate = if given.contains("rate") { some(told_float(given, "rate")) } else { none }
+            if let n = rate { if n > 10000.0f32 { fail STATUS_BAD_ARGUMENT } }
+            return WorldChange.Ticks(TickWish { rate: rate, frozen: told_flag(given, "frozen"), steps: steps, sprint: sprint })
+        },
+        "raid" => {
+            let id = told_number(given, "raid") else fail STATUS_BAD_ARGUMENT
+            return WorldChange.Raid(id, told_number(given, "omen"), told_number(given, "waves"))
+        },
+        "battle" => {
+            var wish = BattleWish { previously: told_flag(given, "previously_killed"), respawn: told_flag(given, "respawn") ?? false, stage: told_number(given, "stage"), reset: told_flag(given, "reset") ?? false, gateway: told_flag(given, "gateway") ?? false, portal: told_flag(given, "portal") }
+            if let n = wish.stage { if n < -1 or n > 4 { fail STATUS_BAD_ARGUMENT } }
+            if let Tag.IntArray(at) = given.find("pos") {
+                if at.len() != 3 { fail STATUS_BAD_ARGUMENT }
+                wish.at = some((at[0], at[1], at[2]))
+            }
+            if let Tag.List(all) = given.find("crystals") {
+                var ids = List<ProfileId>()
+                for one in all {
+                    let Tag.IntArray(parts) = one else fail STATUS_BAD_ARGUMENT
+                    if parts.len() != 4 { fail STATUS_BAD_ARGUMENT }
+                    ids.push(ProfileId.from_ints(parts.copy()))
+                }
+                wish.crystals = some(ids)
+            }
+            return WorldChange.Battle(wish)
+        },
+        "game_event" => {
+            let Tag.Str(event) = given.find("event") else fail STATUS_BAD_ARGUMENT
+            let Tag.List(at) = given.find("at") else fail STATUS_BAD_ARGUMENT
+            if at.len() != 3 { fail STATUS_BAD_ARGUMENT }
+            let (x, y, z) = (at[0].number_double() ?? f64.NAN, at[1].number_double() ?? f64.NAN, at[2].number_double() ?? f64.NAN)
+            if not (x.abs() <= 3.0e7 and z.abs() <= 3.0e7 and y.abs() <= 1.0e6) { fail STATUS_BAD_ARGUMENT }
+            let by = if let n = given.find("by") { u64.wrap(n.number_long() ?? 0) } else { 0u64 }
+            return WorldChange.Event(event.copy(), (x, y, z), by)
+        },
         _ => fail STATUS_BAD_ARGUMENT,
     }
 }
@@ -6253,6 +6454,21 @@ fn told_chunk(given: JavaHashMap<String, Tag>) -> (i32, i32) ! i32 {
 }
 
 // The number `key` has in a call's NBT, 0 where it has none.
+/// What a `work` act has the block at `pos` do, or `none` for something it can't.
+fn work_in(given: JavaHashMap<String, Tag>, pos: BlockPos) -> BlockDeed? {
+    let Tag.Str(what) = given.find("what") else return none
+    if BLOCK_WORK.position(|word| what == word) == none { return none }
+    let face = number_in(given, "face")
+    if face < 0 or face > 5 { return none }
+    var at = pos
+    if let Tag.IntArray(place) = given.find("at") {
+        if place.len() != 3 { return none }
+        at = BlockPos { x: place[0], y: place[1], z: place[2] }
+    }
+    let by = if let n = given.find("by") { u64.wrap(n.number_long() ?? 0) } else { 0u64 }
+    return some(BlockDeed.Work(BlockWork { what: what.copy(), face: face, by: by, at: at, charge: number_in(given, "charge").max(0).min(MOST_SCULK) }))
+}
+
 fn number_in(fields: JavaHashMap<String, Tag>, key: str) -> i32 {
     return if let n = fields.find(key) { i32.wrap(n.number_long() ?? 0) } else { 0 }
 }
@@ -8533,7 +8749,12 @@ impl HostV1 for CoreHost {
         let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
         let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
-        return self.live_act(AbiHandle { raw: 0 }, dim, act, Tag.Compound(given), with.len(), mut out)
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let status = self.live_act(AbiHandle { raw: 0 }, dim, act, Tag.Compound(given), with.len(), mut out)
+        // The generator's thread and the disk answer these, while the call waits.
+        if act == "get_structure" or act == "get_biome" or act == "get_poi" { self.kept_off(wall, cpu) }
+        return status
     }
 
     // One argument of a command by itself (CAL-2839). A profile may have to be asked of Mojang, which
@@ -9089,7 +9310,7 @@ impl HostV1 for CoreHost {
                 "random_tick" => deed = some(BlockDeed.RandomTick),
                 "lid" => deed = some(BlockDeed.Lid(number_in(given, "open") != 0)),
                 "fluid_tick" => deed = some(BlockDeed.FluidTick),
-
+                "work" => deed = work_in(given, pos),
                 "event" => {
                     var record: Tag? = none
                     if let item = given.find("record") { record = some(item.copy()) }
@@ -9545,7 +9766,7 @@ impl HostV1 for CoreHost {
             if p.info.world != world.raw { return STATUS_BAD_ARGUMENT }
             only = some(player)
         }
-        return self.queue_fx(only, world, at, PacketFx.Particles(given.name.copy(), given.options.copy(), spread, count, speed, (flags & PARTICLE_FLAG_FORCE) != 0), given.name.len() + given.size)
+        return self.queue_fx(only, world, at, PacketFx.Particles(given.name.copy(), given.options.copy(), spread, count, given.speeds ?? (speed, speed, speed), given.randomization, (flags & PARTICLE_FLAG_FORCE) != 0), given.name.len() + given.size)
     }
 
     fn player_play_sound(mut self, ctx: CtxToken, player: AbiHandle, sound: AbiHandle, at: Vec3, volume: f32, pitch: f32) -> i32 {
@@ -12050,6 +12271,15 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_udp_listen(token, address, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_tcp_listen(mut self, ctx: CtxToken, address: String, callback: u32, out: mut AbiHandle) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_tcp_listen(token, address, callback, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }

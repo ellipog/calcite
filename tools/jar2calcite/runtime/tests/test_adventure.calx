@@ -4,18 +4,20 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{COMPONENT, COMPONENT_LIKE, DURATION, ILLEGAL_ARGUMENT_EXCEPTION, NAMED_TEXT_COLOR, OBJECT_ARRAY, OUT_OF_MEMORY_ERROR, PARSING_EXCEPTION, STACK_OVERFLOW_ERROR, TEXT_COMPONENT, THROWABLE}
 import jrt.component.{append, append_all, append_newline, build, chat_equals, color_hex, compact, component_from_json, decorate, empty, get_children, get_color, get_content, get_decoration, get_style, has_decoration, join, join_array_like, json_of, key_compare, key_compare_any, key_from, key_itself, key_string, named_text_color, set_click_event, set_color, set_content, set_decoration, set_hover_event, style_of_parts, text_builder, text_color, text_decoration, text_i, text_in, text_of_string, to_builder, translatable_with}
 import jrt.component_events.{click_open_url, hover_show_text}
-import jrt.component_replace.{replace_text, replacement_build, replacement_builder, replacement_literal, replacement_text}
+import jrt.component_replace.{replace_text, replacement_build, replacement_builder, replacement_by_match, replacement_literal, replacement_pattern, replacement_text}
 import jrt.enums_bukkit.{key_of_keyed, new_key}
 import jrt.materials.{material_ref}
 import jrt.bungee_colors
 import jrt.flattener.{basic, flattener_builder, map_text, nesting_limit, text_only}
 import jrt.legacy.{bungee_color_by_char, bungee_color_equals, bungee_color_of, bungee_color_text, chat_color_named, chat_color_text, gson, gson_deserialize, gson_serialize, last_colors, legacy_ampersand, legacy_deserialize, legacy_section, legacy_serialize, message_json, plain_serialize, plain_text, strip_color, text_json, translate_codes}
 import jrt.legacy_extras.{plain_build, plain_builder, set_plain_flattener}
-import jrt.minimessage.{deserialize, deserialize_with, escape_tags, mini_message, strip_tags}
+import jrt.minimessage.{context_sure_target, deserialize, deserialize_for_with, deserialize_with, escape_tags, mini_message, strip_tags}
 import jrt.minimessage_make.{builder_before, builder_build, builder_strict, mini_builder}
-import jrt.minimessage_tags.{placeholder_component, placeholder_parsed, placeholder_unparsed, resolver_of_function, tag_styling}
+import jrt.minimessage_tags.{placeholder_component, placeholder_parsed, placeholder_unparsed, resolver_of_function, tag_raw, tag_styling}
 import jrt.minimessage_write.{serialize}
 import jrt.object.{hash_of, same as equal_objects, text_of}
+import jrt.regex.{compile, group_at}
+import jrt.text_tags.{message_tag, tag_json}
 import jrt.title.{default_times, times_fade_in, times_of, title_equals, title_for, title_for_ticks, title_times}
 import jrt.vm.{MESSAGE, Vm}
 
@@ -24,11 +26,13 @@ fn main() {
     components(mut vm)
     through_hooks(mut vm)
     joining_and_replacing(mut vm)
+    replacing_by_match(mut vm)
     mini(mut vm)
     placeholders(mut vm)
     gradients(mut vm)
     strictness(mut vm)
     sent_text(mut vm)
+    deep_text()
     serializers(mut vm)
     chat_colors(mut vm)
     titles(mut vm)
@@ -41,6 +45,41 @@ fn same(got: String, want: str, what: str) {
 
 fn shows(vm: Vm, o: Ref, want: str, what: str) {
     same(json_of(vm, o)!, want, what)
+}
+
+// A component in twenty others with nothing of their own to show.
+fn in_twenty(json: String) -> String {
+    var all = json.copy()
+    for _ in 0..20 {
+        all = #"{"text":"","extra":[@]}"#.replace("@", all)
+    }
+    return all
+}
+
+// A message deeper than the server takes one comes as one list that looks the same.
+fn deep_text() {
+    let part = String(#"{"text":"a","color":"red","extra":[{"text":"b"},{"text":"c","color":"blue","bold":true}]}"#)
+    let listed = String(#"{"text":"","extra":[{"text":"a","color":"red"},{"text":"b","color":"red"},{"text":"c","color":"blue","bold":true}]}"#)
+    let leaning = String(#"{"text":"","extra":[{"text":"x","italic":true},{"text":"a","italic":true,"color":"red"},{"text":"b","italic":true,"color":"red"},{"text":"c","italic":true,"color":"blue","bold":true}]}"#)
+    let deep = in_twenty(part)
+    sent_as(part, part)
+    sent_as(deep, listed)
+    sent_as(#"{"text":"x","italic":true,"extra":[@]}"#.replace("@", deep), leaning)
+    for alone in [#"{"text":"x"}"#, #"{"text":""}"#] {
+        sent_as(in_twenty(String(alone)), String(alone))
+    }
+    for holder in [
+        #"{"text":"h","hover_event":{"action":"show_text","value":@}}"#,
+        #"{"text":"n","hover_event":{"action":"show_entity","id":"minecraft:pig","name":@}}"#,
+        #"{"translate":"k","with":[{"text":"v"},@],"bold":true}"#,
+    ] {
+        sent_as(holder.replace("@", deep), holder.replace("@", listed))
+    }
+}
+
+fn sent_as(json: String, want: String) {
+    let got = tag_json(message_tag(json)) ?? ""
+    assert(got == want, "{json} was sent as {got}, not {want}")
 }
 
 fn string(vm: Vm, o: Ref) -> String {
@@ -185,6 +224,44 @@ fn joining_and_replacing(vm: mut Vm) {
     shows(vm, replaced, #"{"extra":[{"extra":["A",", ",{"color":"blue","text":"b"},"]"],"text":"["},"A"],"text":""}"#, "replaceText")
 }
 
+// A `BiFunction` that gives nothing for a match with a `-` in it, and otherwise the match's first
+// group in the builder it gets.
+fn by_group(vm: mut Vm, _: Ref, matcher: Ref, builder: Ref) -> Ref ! Thrown {
+    let name = try group_at(mut vm, matcher, 1)
+    if (try vm.text(name)).contains("-") {
+        return NULL
+    }
+    return try set_content(mut vm, builder, name)
+}
+
+fn replacing_by_match(vm: mut Vm) {
+    let before = vm.hooks.apply_two
+    vm.hooks.apply_two = by_group
+    let function = vm.new_text("a function")
+    let names = vm.new_text("\\\{([a-z-]+)\\\}")
+    let pattern = compile(mut vm, names)!
+    let r = replacement_builder(mut vm)
+    _ = replacement_pattern(mut vm, r, pattern)!
+    _ = replacement_by_match(mut vm, r, function)!
+    let made = replacement_build(mut vm, r)!
+    let format = component_from_json(mut vm, #"{"text":"é{a} {b-c}: {d}!","color":"red","extra":[{"text":"{e}","bold":true,"extra":["f"]},{"text":"{g}h"}]}"#)!
+    let replaced = replace_text(mut vm, format, made)!
+    shows(vm, replaced, #"{"color":"red","extra":["a"," ",": ","d","!",{"bold":true,"extra":["f"],"text":"e"},{"extra":["g","h"],"text":""}],"text":"é"}"#, "replaceText by a match's group")
+    let named = component_from_json(mut vm, #"{"text":"x","hover_event":{"action":"show_entity","id":"minecraft:pig","uuid":[1,131075,262144,5],"name":"{a}"}}"#)!
+    let shown = replace_text(mut vm, named, made)!
+    shows(vm, shown, #"{"hover_event":{"action":"show_entity","id":"minecraft:pig","uuid":[1,131075,262144,5],"name":"a"},"text":"x"}"#, "replaceText in an entity's name")
+    vm.hooks.apply_two = before
+    let empty_one = replacement_builder(mut vm)
+    _ = replacement_pattern(mut vm, empty_one, pattern)!
+    match replacement_build(mut vm, empty_one) {
+        ok(_) => panic("a configuration without a replacement was made"),
+        err(e) => {
+            let Ex(o) = e else panic("another kind of exception")
+            same(string(vm, vm.peek_r(o, MESSAGE)), "A replacement action must be provided", "build without a replacement")
+        },
+    }
+}
+
 fn read_mini(vm: mut Vm, text: String) -> Ref ! Thrown {
     let mm = mini_message(mut vm)
     let given = vm.new_text(text.copy())
@@ -255,6 +332,19 @@ fn placeholders(vm: mut Vm) {
     vm.pausable.apply_two = give_result
     let all = deserialize_with(mut vm, mm, longer, more)!
     shows(vm, all, #"{"extra":[{"color":"blue","text":"Bo"},", ",{"bold":true,"text":"hey"}],"text":"<red>Al "}"#, "the other placeholders")
+    // The plugin's function can ask who the text is for. Without anybody it stays text.
+    vm.hooks.apply_two = give_target
+    vm.pausable.apply_two = give_target
+    let asking = vm.new_text("<loud>!")
+    let target = vm.new_text("Ann")
+    let told = deserialize_for_with(mut vm, mm, asking, target, handled)!
+    shows(vm, told, #""Ann!""#, "a tag of who it's for")
+    let untold = deserialize_with(mut vm, mm, asking, handled)!
+    shows(vm, untold, #""<loud>!""#, "a tag of who it's for, without anybody")
+    match deserialize_for_with(mut vm, mm, asking, NULL, handled) {
+        ok(_) => panic("nobody is no target"),
+        err(e) => _ = vm.caught(e),
+    }
     // A player's text can name the placeholder it's in. That throws, and mustn't end the plugin.
     for (own_text, wanted) in [("<hover:show_text:'<name>'>x", STACK_OVERFLOW_ERROR), ("<name><name><name><name>", OUT_OF_MEMORY_ERROR)] {
         let value = vm.new_text(String(own_text))
@@ -285,7 +375,20 @@ fn give_result(vm: mut Vm, _function: Ref, _queue: Ref, _context: Ref) -> Ref ! 
     return vm.peek_r(kept, 0)
 }
 
+fn give_target(vm: mut Vm, _function: Ref, _queue: Ref, context: Ref) -> Ref ! Thrown {
+    let target = try context_sure_target(mut vm, context)
+    return try tag_raw(mut vm, target)
+}
+
 fn gradients(vm: mut Vm) {
+    // A flag is a gradient of its colors, and is written back as one.
+    let trans = read_mini(mut vm, "<pride:Trans>abcdefg")!
+    let same_colors = read_mini(mut vm, "<gradient:#5bcffb:#f5abb9:#ffffff:#f5abb9:#5bcffb>abcdefg")!
+    assert(chat_equals(vm, trans, same_colors)!, "a flag")
+    let rainbow = read_mini(mut vm, "<pride:-0.5>abcdefg")!
+    let backwards = read_mini(mut vm, "<gradient:#e50000:#ff8d00:#ffee00:#028121:#004cff:#770088:-0.5>abcdefg")!
+    assert(chat_equals(vm, rainbow, backwards)!, "the rainbow's, from a phase on")
+    mini_is(mut vm, "<pride:nobodys>a<pride:2>b", #""<pride:nobodys>a<pride:2>b""#)
     mini_is(mut vm, "<gradient:red:blue>abc</gradient>!", ##"{"extra":[{"extra":[{"extra":[{"color":"red","text":"a"},{"color":"#AA55AA","text":"b"},{"color":"blue","text":"c"}],"text":""}],"text":""},"!"],"text":""}"##)
     mini_is(mut vm, "<rainbow>ab", ##"{"extra":[{"extra":[{"color":"#FF0000","text":"a"},{"color":"#00FFFF","text":"b"}],"text":""}],"text":""}"##)
     mini_is(mut vm, "<gradient:red>a", #""<gradient:red>a""#)

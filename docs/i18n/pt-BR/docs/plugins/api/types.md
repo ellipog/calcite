@@ -789,7 +789,7 @@ Como é um bloco onde ele está, além do estado. 48 bytes, com alinhamento de 8
 | `temperature` | `f32` | 32 | A temperatura ali, que cai com a altura. |
 | `downfall` | `f32` | 36 | O quanto o bioma é úmido. |
 | `stands` | `u32` | 40 | 1 se o estado perguntado pode ficar ali; senão, 0. |
-| `working` | `u32` | 44 | Para um recipiente com tampa, quantos jogadores estão com ele aberto, e mais 65536 enquanto um plugin o mantém aberto. Para um canalizador, 1 enquanto está ativo. 0 para qualquer outro bloco. |
+| `working` | `u32` | 44 | Para um recipiente com tampa, quantos jogadores estão com ele aberto, e mais 65536 enquanto um plugin o mantém aberto. Para um canalizador, 1 enquanto está ativo. Para um sino, dois números de 16 bits: na metade baixa, há quantos ticks ele balança mais 1; na metade alta, há quantos ticks ele ressoa mais 1; cada um 0 enquanto não o faz. 0 para qualquer outro bloco. |
 
 ### StageInfo
 

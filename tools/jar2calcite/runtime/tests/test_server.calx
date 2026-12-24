@@ -7,7 +7,7 @@ import jrt.bukkit
 import jrt.carried
 import jrt.chat_events
 import jrt.data.{Data}
-import jrt.classes.{ASYNC_CHAT_EVENT, ASYNC_PLAYER_PRE_LOGIN_EVENT, ASYNC_TAB_COMPLETE_EVENT, ASYNC_TURN, BROADCAST_MESSAGE_EVENT, BUKKIT_COMMAND, BYTE_ARRAY, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_COW, CRAFT_PLAYER, CRAFT_SERVER, CRAFT_TASK, DEFAULT_CHAT_RENDERER, ENTITY_SPIGOT, EVENT_PRIORITY, FIXED_METADATA_VALUE, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, LAZY_METADATA_VALUE, LIGHTNING_SPIGOT, LOGIN_RESULT, OBJECT, ONCE_RENDERER, PERMISSION_DEFAULT, PLAYER_ANIMATION_EVENT, PLAYER_BUCKET_FILL_EVENT, PLAYER_CHANGED_MAIN_HAND_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_COMMAND_SEND_EVENT, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PLAYER_JOIN_EVENT, PLAYER_KICK_EVENT, PLAYER_LOCALE_CHANGE_EVENT, PLAYER_LOGIN_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, PLAYER_SPAWN_LOCATION_EVENT, PRE_LOGIN_RESULT, REGION_TASK, REGION_TURN, REMOTE_SERVER_COMMAND_EVENT, REMOVE_ATTACHMENT, RESERVED_CHANNEL_EXCEPTION, SERVER_COMMAND_EVENT, SERVER_EXCEPTION_EVENT, SERVER_LIST_PING_EVENT, SERVER_LOAD_EVENT, TAB_COMPLETE_EVENT, UNKNOWN_COMMAND_EVENT}
+import jrt.classes.{ASYNC_CHAT_EVENT, ASYNC_PLAYER_PRE_LOGIN_EVENT, ASYNC_TAB_COMPLETE_EVENT, ASYNC_TURN, BROADCAST_MESSAGE_EVENT, BUKKIT_COMMAND, BYTE_ARRAY, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_COW, CRAFT_PLAYER, CRAFT_SERVER, CRAFT_TASK, DEFAULT_CHAT_RENDERER, ENTITY_SPIGOT, EVENT_PRIORITY, FIXED_METADATA_VALUE, FUTURE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, LAZY_METADATA_VALUE, LIGHTNING_SPIGOT, LOGIN_RESULT, OBJECT, ONCE_RENDERER, PERMISSIBLE_BASE, PERMISSION_DEFAULT, PLAYER_ANIMATION_EVENT, PLAYER_BUCKET_FILL_EVENT, PLAYER_CHANGED_MAIN_HAND_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_COMMAND_SEND_EVENT, PLAYER_CONNECTION_VALIDATE_LOGIN_EVENT, PLAYER_JOIN_EVENT, PLAYER_KICK_EVENT, PLAYER_LOCALE_CHANGE_EVENT, PLAYER_LOGIN_EVENT, PLAYER_RESOURCE_PACK_STATUS_EVENT, PLAYER_SPAWN_LOCATION_EVENT, PRE_LOGIN_RESULT, REGION_TASK, REGION_TURN, REMOTE_SERVER_COMMAND_EVENT, REMOVE_ATTACHMENT, RESERVED_CHANNEL_EXCEPTION, SERVER_COMMAND_EVENT, SERVER_EXCEPTION_EVENT, SERVER_LIST_PING_EVENT, SERVER_LOAD_EVENT, SERVER_TICK_END_EVENT, SERVER_TICK_START_EVENT, TAB_COMPLETE_EVENT, UNKNOWN_COMMAND_EVENT}
 import jrt.completions.{for_client, last_word}
 import jrt.client_events
 import jrt.command_map
@@ -29,10 +29,13 @@ import jrt.messaging
 import jrt.metadata
 import jrt.object.{box_bool, box_int, table_remove, text_of}
 import jrt.outside.{LineRan, Place, Uuid}
+import jrt.permissible_base.{is_operator}
+import jrt.permissibles
 import jrt.permissions
 import jrt.ping_events
 import jrt.player_admin
 import jrt.player_events
+import jrt.players
 import jrt.players.{Who, is_op, player_ref}
 import jrt.jobs
 import jrt.plugin_events
@@ -65,6 +68,7 @@ fn main() {
     own_commands()
     players_events()
     server_commands()
+    tick_events()
     logins()
     join_places()
     identities()
@@ -79,6 +83,8 @@ fn main() {
     notes()
     attachments()
     attached_early()
+    permissibles_of_plugins()
+    permission_maps()
     kicks()
     faults()
     descriptions()
@@ -517,6 +523,27 @@ fn server_commands() {
     same_lines(done(mut vm), ["org.bukkit.event.server.RemoteServerCommandEvent list"], "RCON's command")
 }
 
+fn on_tick(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let name = vm.class_name(vm.class_of(event)!)
+    vm.host.done.push("{name} {vm.peek_i(event, 2) > 0}")
+}
+
+fn tick_events() {
+    var vm = server()
+    for class in [SERVER_TICK_START_EVENT, SERVER_TICK_END_EVENT] {
+        listen(mut vm, class, on_tick)
+    }
+    plugins.tick(mut vm)
+    // One isn't about a player, and what's beside it in the machine's memory isn't its own to write.
+    let kept = vm.new_text("kept")
+    for run in [server_events.tick_started, server_events.tick_ended] {
+        let beside = server_events.completion(mut vm, kept)
+        bring(mut vm, run, [])
+        assert(vm.peek_r(beside, 0) == kept, "an event writes past its own fields")
+    }
+    same_lines(done(mut vm), ["com.destroystokyo.paper.event.server.ServerTickStartEvent true", "com.destroystokyo.paper.event.server.ServerTickEndEvent true"], "a tick's start and end")
+}
+
 fn on_changed_world(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
     try say(mut vm, event, "r1 r2")
 }
@@ -573,6 +600,8 @@ fn on_pre_login(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown
 fn on_login(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
     assert(bukkit.is_primary_thread(mut vm), "this one's on it")
     try say(mut vm, event, "r1 r2 r3 r4 r5")
+    let who = vm.peek_r(event, 1)
+    assert(try players.get_world(mut vm, who) != NULL, "in a world")
     let result_now = vm.peek_r(event, 5)
     let was = shown(mut vm, result_now)
     if was == "KICK_BANNED" {
@@ -1147,6 +1176,116 @@ fn on_attachment_run(vm: mut Vm, this: Ref) ! Thrown {
     } else {
         try on_run(mut vm, this)
     }
+}
+
+// A plugin's own permissible in a player's place, as permission plugins put one there.
+
+fn own_answer(vm: mut Vm, _this: Ref, name: Ref) -> i32 ! Thrown {
+    return try is_node(mut vm, name, "kit.use")
+}
+
+fn other_answer(vm: mut Vm, _this: Ref, name: Ref) -> i32 ! Thrown {
+    return try is_node(mut vm, name, "kit.never")
+}
+
+fn is_node(vm: mut Vm, name: Ref, wanted: str) -> i32 ! Thrown {
+    let text = vm.new_text(String(wanted))
+    return if (try vm.text(name)) == (try vm.text(text)) { 1 } else { 0 }
+}
+
+fn permissibles_of_plugins() {
+    var vm = server()
+    let bob_id = vm_bob(vm)
+    let bob = player_ref(mut vm, bob_id)
+    let ann_id = vm.host.players[0].id
+    let ann = player_ref(mut vm, ann_id)
+    let nobody = known(mut vm, PERMISSION_DEFAULT, "FALSE")
+    let use_kit = permissions.new_permission(mut vm, "Kit.Use", "", nobody, [])!
+    let never = permissions.new_permission(mut vm, "kit.never", "", nobody, [])!
+    permissions.add_permission(mut vm, use_kit)!
+    permissions.add_permission(mut vm, never)!
+    let use_it = vm.new_text("kit.use")
+    let other = vm.new_text("kit.never")
+
+    // Everybody has one of the server's, which answers as the player does.
+    let was = permissibles.perm(mut vm, bob)!
+    assert(vm.class_of(was)! == PERMISSIBLE_BASE and permissibles.perm(mut vm, bob)! == was, "one of the server's")
+    assert(not permissibles.has_named(mut vm, was, use_it)!, "Bob has nothing")
+    let of_ann = permissibles.perm(mut vm, ann)!
+    vm.hooks.is_operator = on_is_op
+    assert(of_ann != was and is_operator(mut vm, of_ann)! and not is_operator(mut vm, was)!, "each has their own")
+    vm.host.done.clear()
+
+    vm.hooks.perm_has = own_answer
+    let own_one = vm.new_object(OBJECT)
+    permissibles.set_perm(mut vm, bob, own_one)!
+    same_lines(done(mut vm), ["permissions Bob -kit.never +kit.use"], "the server hears of it")
+    assert(permissibles.perm(mut vm, bob)! == own_one, "it's there")
+    assert(permissions.has_permission(mut vm, bob, use_it)! and not permissions.has_permission(mut vm, bob, other)!, "and is asked")
+    assert(permissions.has_permission(mut vm, ann, use_it)! == permissibles.has_named(mut vm, of_ann, use_it)!, "Ann still has the server's")
+
+    // What hasn't changed isn't told again. What has is, once a plugin says so, or within seconds.
+    permissions.tell_answers(mut vm, bob)!
+    assert(done(mut vm).is_empty(), "nothing new")
+    vm.hooks.perm_has = other_answer
+    permissions.tell_answers(mut vm, bob)!
+    same_lines(done(mut vm), ["permissions Bob +kit.never -kit.use"], "it has changed")
+    vm.hooks.perm_has = own_answer
+    let told_again = ticks(mut vm, 41).filter(|line| line != "|")
+    same_lines(told_again, ["permissions Bob -kit.never +kit.use"], "it's seen")
+
+    // The server's comes back once the plugin puts it back.
+    permissibles.set_perm(mut vm, bob, was)!
+    same_lines(done(mut vm), ["permissions Bob "], "and is told again")
+    assert(not permissions.has_permission(mut vm, bob, use_it)!, "nothing's left of it")
+}
+
+fn on_is_op(vm: mut Vm, who: Ref) -> i32 ! Thrown {
+    let name = try players.get_name(mut vm, who)
+    return try is_node(mut vm, name, "Ann")
+}
+
+fn permission_maps() {
+    var vm = server()
+    let nobody = known(mut vm, PERMISSION_DEFAULT, "FALSE")
+    let everybody = known(mut vm, PERMISSION_DEFAULT, "TRUE")
+    let one = permissions.new_permission(mut vm, "Kit.One", "", nobody, [])!
+    permissions.add_permission(mut vm, one)!
+    let manager = vm.new_object(OBJECT)
+    let names = permissibles.by_name(mut vm, manager)!
+    let key = vm.new_text("kit.one")
+    assert(table_value(mut vm, names, key) == one, "by its name, in small letters")
+    let sets = permissibles.by_default(mut vm, manager)!
+    let two = permissions.new_permission(mut vm, "kit.two", "", everybody, [])!
+    permissions.add_permission(mut vm, two)!
+    let other = vm.new_text("kit.two")
+    assert(table_value(mut vm, names, other) == two, "a new one is there too")
+    for op in [true, false] {
+        let which = box_bool(mut vm, op)
+        let set = table_value(mut vm, sets, which)
+        assert(game.elements(mut vm, set)! == [two], "everybody has it")
+    }
+    permissions.remove_permission_named(mut vm, NULL, other)!
+    assert(table_value(mut vm, names, other) == NULL and table_value(mut vm, names, key) == one, "it's gone again")
+
+    // A plugin's own map, which hears of the next.
+    vm.hooks.map_put = on_put
+    let own_map = vm.new_object(OBJECT)
+    permissibles.set_by_name(mut vm, manager, own_map)!
+    assert(permissibles.by_name(mut vm, manager)! == own_map, "its own")
+    vm.host.done.clear()
+    permissions.add_permission(mut vm, two)!
+    assert(done(mut vm).contains("put kit.two"), "it hears")
+}
+
+fn table_value(vm: mut Vm, table: Ref, key: Ref) -> Ref {
+    return (vm.hooks.map_get)(mut vm, table, key)!
+}
+
+fn on_put(vm: mut Vm, _map: Ref, key: Ref, _value: Ref) -> Ref ! Thrown {
+    let name = try vm.text(key)
+    vm.host.done.push("put {name}")
+    return NULL
 }
 
 // Kicks.

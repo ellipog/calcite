@@ -129,6 +129,7 @@ export const STORE_ZH: StoreDict = {
 		whole_world: '从任何调用中访问所有玩家、方块和实体',
 		data_folder: '读写 plugins 中的一个文件夹，例如它原来的 Java 插件文件夹',
 		hold_tick: '一次最多可让服务器等待 5 秒',
+		tcp_listen: '打开自己的网络端口，用于网页或供其他程序连接',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',
