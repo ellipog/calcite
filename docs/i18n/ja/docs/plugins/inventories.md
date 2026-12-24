@@ -5,7 +5,7 @@ description: プレイヤーのインベントリの読み取りと変更、カ�
 
 # インベントリ
 
-プラグインは `player_inventory` でプレイヤーのインベントリを取得し、1 スロットずつ読み書きします。アイテムスタックは、バニラが保存する形式と同じ NBT で ABI を受け渡されます：`id`、`count`、省略可能な `components` を持つコンパウンドです。空のスロットは空のバイト列です。
+プラグインは `player_inventory` でプレイヤーのインベントリを取得し、1 スロットずつ読み書きします。アイテムスタックは、バニラが保存する形式と同じ NBT で ABI を受け渡されます：`id`、`count`、省略可能な `components` を持つコンパウンドです。空のスロットは空のバイト列です。[live インスタンス](live-instance.md#menus)は、自分でスロットを管理するメニューを開けます。Mod 入りのクライアントにも使えます。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

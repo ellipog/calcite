@@ -6,12 +6,15 @@
 /// memory that work growing with the square of a jar's size is far over.
 module test.plugin_java_hostile
 
-import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
-import std.fs.{read_text, remove_dir_all, temp_dir, write}
+import std.bytes.{hex, put_u16_le, put_u32_le, u16_le, u32_le}
+import std.fs
+import std.fs.{exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha1}
 import std.path.{join}
 import std.process.{Command, output_all, processors}
 import std.zip.{Writer, Zip}
 import test.support.java_class.{files_of, jar_of}
+import test.support.java_libraries.{library}
 import test.support.java_probes.{build_converter}
 import test.support.plugin_compiler.{test_calx}
 
@@ -52,6 +55,8 @@ struct Case {
     /// The part of the review whose fix it waits for.
     waits: String = ""
     options: List<String> = []
+    /// Whether it may ask for libraries, which are in the folder `repository` then.
+    asks: bool = false
 }
 
 struct Trial {
@@ -85,7 +90,11 @@ impl Trial {
     fn run(self, converter: String) -> List<String> {
         var commands: List<Command> = []
         for c in self.cases {
-            commands.push(Command.new(converter.copy()).args(c.options).args(["--calx", c.file.copy(), "{c.file}.out"]).measured().timeout(120000))
+            var command = Command.new(converter.copy()).args(c.options).args(["--calx", c.file.copy(), "{c.file}.out"]).measured().timeout(120000)
+            if c.asks {
+                command = command.env("JAR2CALCITE_REPOSITORY", join(self.dir.copy(), "repository")).env("JAR2CALCITE_CACHE", join(self.dir.copy(), "cache"))
+            }
+            commands.push(command)
         }
         var wrong: List<String> = []
         let all = output_all(commands, usize(unsafe { processors() }).max(2).min(6))!
@@ -325,6 +334,78 @@ fn jars_in_it(t: mut Trial) {
     t.try_jar("a jar in it whose files lie over each other", opener("", [("x.jar", overlapping(lying.finish(), 40))]), "", "its files lie over each other")
     let half = small[..small.len() / 2]
     t.try_jar("half a jar in it", opener("", [("x.jar", half)]), "", "the jar x.jar in it isn't whole")
+    // Names that lead out of the folder the program is written to. `main` looks for them.
+    var out_of_it = Writer.new()
+    for (name, bytes) in files_of(one_class("a/A")) {
+        out_of_it.add(name, bytes)
+        out_of_it.add("../../evil/{name}", bytes)
+    }
+    out_of_it.add("../evil.txt", [65])
+    out_of_it.add("/evil.txt", [65])
+    out_of_it.add("a/../../evil.txt", [65])
+    let leads = out_of_it.finish()
+    t.try_jar("jars in it whose names lead elsewhere", opener("", [("../evil.jar", leads.copy()), ("/tmp/evil.jar", leads), ("../../evil.txt", [65])]), "")
+}
+
+/// A library that plugins can download, whose jar is `jar`.
+fn put_library(dir: String, name: str, jar: List<u8>) {
+    _ = library(dir, "org.free:{name}:1", one_class("free/A"))
+    let file = join(dir, "repository/org/free/{name}/1/{name}-1.jar")
+    write(file, jar)!
+    write_text("{file}.sha1", hex(sha1(jar)))!
+}
+
+/// Libraries that are there, and are as bad as a plugin's jar can be. The plugin is converted without them.
+fn bad_libraries(t: mut Trial) {
+    var huge = Writer.new()
+    huge.add("free/A.class", [])
+    huge.add("data.bin", [0; 80000000])
+    put_library(t.dir, "huge", huge.finish())
+    var many = Writer.new()
+    many.add("free/A.class", [])
+    let zeros: List<u8> = [0; 60000000]
+    for i in 0..9 {
+        many.add("data{i}.bin", zeros, level: 1)
+    }
+    put_library(t.dir, "many", many.finish())
+    var lying = Writer.new()
+    lying.add("free/A.class", [])
+    lying.add("data.bin", [0; 10000000])
+    put_library(t.dir, "lying", overlapping(lying.finish(), 40))
+    let small = jar_of(one_class("free/A"))
+    put_library(t.dir, "half", small[..small.len() / 2])
+    var out_of_it = Writer.new()
+    for (name, bytes) in files_of(one_class("free/A")) {
+        out_of_it.add(name, bytes)
+        out_of_it.add("../../evil/{name}", bytes)
+    }
+    out_of_it.add("../../evil.txt", [65])
+    put_library(t.dir, "leads", out_of_it.finish())
+    for (what, name, tells) in [
+        ("a library with a huge file", "huge", "it downloads org.free:huge:1 as it runs, which can't be converted: its file data.bin unpacks to 76 MiB, and the most is 64 MiB"),
+        ("a library with many large files", "many", "which can't be converted: it unpacks to over 512 MiB, which is the most"),
+        ("a library whose files lie over each other", "lying", "which can't be converted: its files lie over each other"),
+        ("half a library", "half", "which can't be converted: its jar isn't whole"),
+        ("a library whose names lead elsewhere", "leads", "org.free:leads:1"),
+        ("a library whose own name leads elsewhere", "../../../evil", ""),
+    ] {
+        t.try_jar(what, opener("ldc_w text \"https://repo1.maven.org/maven2/\npop\naload_0\nldc_w text \"org.free:{name}:1\ninvokevirtual probe/Main.m (Ljava/lang/String;)V", []), "", tells)
+        t.cases[t.cases.len() - 1].asks = true
+    }
+}
+
+/// Whether anything called `evil` is in the folder `at` or one in it.
+fn has_evil(at: String) -> bool {
+    for name in fs.list(at)! {
+        if name.starts_with("evil") {
+            return true
+        }
+        if not fs.is_dir(join(at.copy(), name.copy())) { continue }
+        if has_evil(join(at.copy(), name)) {
+            return true
+        }
+    }
+    return false
 }
 
 /// Libraries that a plugin says it downloads. Nothing is asked for here, as the test can't answer.
@@ -366,8 +447,12 @@ pub fn main() {
     names_looked_for(mut t)
     jars_in_it(mut t)
     downloads(mut t)
+    bad_libraries(mut t)
     names_as_code(mut t)
-    let wrong = t.run(converter)
+    var wrong = t.run(converter)
+    if has_evil(dir) or exists("{dir}/../evil.txt") or exists("{dir}/../evil") or exists("{dir}/../evil.jar") {
+        wrong.push("a file of a jar was put where its name leads")
+    }
     assert(wrong.is_empty(), "{wrong.len()} wrong:\n{wrong.join("\n")}")
     remove_dir_all(dir)!
     println("ok")

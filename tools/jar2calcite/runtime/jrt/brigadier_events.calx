@@ -1,0 +1,104 @@
+module jrt.brigadier_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ASYNC_PLAYER_SEND_COMMANDS_EVENT}
+import jrt.command_checks.{is_of, node_of}
+import jrt.command_map.{wanted}
+import jrt.command_trees.{ARGUMENT, Sent, tree_of_all}
+import jrt.events.{ASYNC}
+import jrt.game.{elements, log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.player_events.{about, tell}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Paper's event for a player whose client is about to be sent the commands, with the nodes it's to show.
+// Commodore puts what a plugin's commands take there, for one, as LuckPerms has it do.
+//
+// The commands that aren't Brigadier's or aren't the plugin's are nodes with nothing after them, as the
+// server only tells their names. What a listener does with a node is told to the server by the command's name:
+// one that's another now is shown as that one is, and what's added to one comes beside what it has.
+//
+// It comes before Bukkit's event with only the names, `jrt.client_events`, and `jrt.command_trees` leaves what
+// it changed as it is. The files' own names see to that, as what listens goes by them.
+
+const ROOT: usize = 2
+const FIRED: usize = 2
+
+// The plugin's own Brigadier commands by the names they have.
+fn own_nodes(vm: mut Vm) -> Map<String, Ref> ! Thrown {
+    var out: Map<String, Ref> = Map()
+    for (_, command) in wanted(mut vm) {
+        let node = node_of(vm, command)
+        if node != NULL {
+            let name = try (vm.hooks.node_name)(mut vm, node)
+            out.insert(try vm.text(name), node)
+        }
+    }
+    return out
+}
+
+fn bring(vm: mut Vm, e: Happening, event: Ref, reply: mut Reply) ! Thrown {
+    let names = e.texts("commands")
+    let dispatcher = try (vm.hooks.new_dispatcher)(mut vm)
+    let root = try (vm.hooks.dispatcher_root)(mut vm, dispatcher)
+    let known = try own_nodes(mut vm)
+    // Each name's node, and whether it's one with nothing after it.
+    var given: Map<String, (Ref, bool)> = Map()
+    for name in names {
+        var node = NULL
+        if let had = known.get(name) {
+            node = had
+        } else {
+            let word = vm.new_text(name.copy())
+            let builder = try (vm.hooks.new_literal)(mut vm, word)
+            node = try (vm.hooks.literal_build)(mut vm, builder)
+        }
+        given.insert(name.copy(), (node, not known.contains(name)))
+        try (vm.hooks.node_add)(mut vm, root, node)
+    }
+    vm.put_r(event, ROOT, root)
+    for turn in 0i32..2 {
+        vm.put_i(event, ASYNC, 1 - turn)
+        vm.put_i(event, FIRED, turn)
+        _ = tell(mut vm, event)
+    }
+    var left: List<String> = []
+    var sent: List<Sent> = []
+    let all = try (vm.hooks.node_children)(mut vm, root)
+    for node in try elements(mut vm, all) {
+        if is_of(mut vm, node, ARGUMENT) {
+            continue
+        }
+        let word = try (vm.hooks.node_name)(mut vm, node)
+        let name = try vm.text(word)
+        left.push(name.copy())
+        if let (before, is_bare) = given.get(name) {
+            if before == node {
+                let under = try (vm.hooks.node_children)(mut vm, node)
+                if is_bare and not (try elements(mut vm, under)).is_empty() {
+                    sent.push(Sent { node: node, name: name, adds: true })
+                }
+                continue
+            }
+        }
+        sent.push(Sent { node: node, name: name, adds: false })
+    }
+    if left != names {
+        reply.set("commands", Tag.List(left.map(|n| Tag.String(n.copy()))))
+    }
+    if not sent.is_empty() {
+        var trees: List<Tag> = if let List(had) = e.tag("trees") ?? Tag.End { had } else { [] }
+        trees.push(try tree_of_all(mut vm, sent))
+        reply.set("trees", Tag.List(trees))
+    }
+}
+
+//@on commands_sent com/destroystokyo/paper/event/brigadier/AsyncPlayerSendCommandsEvent
+pub fn nodes_sent(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, ASYNC_PLAYER_SEND_COMMANDS_EVENT) else return
+    if let err(why) = bring(mut vm, e, event, mut reply) {
+        // They're shown as they were then.
+        log_thrown(mut vm, "ERROR", "Could not show a player the commands as a plugin changed them", why)
+    }
+}

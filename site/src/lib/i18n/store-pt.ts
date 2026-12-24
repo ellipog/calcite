@@ -134,6 +134,7 @@ export const STORE_PT: StoreDict = {
 		whole_world: 'Alcança todos os jogadores, blocos e entidades a partir de qualquer chamada',
 		data_folder: 'Lê e grava uma pasta em plugins, como a que usava em Java',
 		hold_tick: 'Pode segurar o servidor por até 5 segundos de cada vez',
+		live: 'Lê e altera na hora o mundo, suas entidades e os jogadores, com memória própria',
 		tcp_listen: 'Abre portas de rede próprias, para uma página web ou para outros programas se conectarem',
 	},
 	targets: {

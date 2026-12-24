@@ -1,0 +1,340 @@
+/// A plugin whose live instance runs one numbered step each time a player uses a block of the
+/// ground, and a server for it, for the tests of the live functions (CAL-2676). The steps say what
+/// they found in the log, which `lines` reads.
+module test.support.live_probe
+
+import pack.repository.{Setup, discover}
+import pack.vanilla.{data_path, vanilla_data}
+import plugin.datapacks.{find_packs}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import registry.load.{load_with_plugins}
+
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{Network}
+import std.fs.{make_dir_all}
+import std.net.{Net}
+import std.path.{join}
+import storage.players.{PlayerFiles}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, load_vanilla_data, load_vanilla_data_for, open_server_in, packet, with_plugin_blocks_from, with_registries}
+import world.guards.{GuardBox, GuardSet, Guards}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+
+const HEAD: str = #"
+
+import calcite.abi
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{decode_any, encode_any, parse_snbt}
+
+pub fn nbt(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(snbt)!, mut out)
+    return out
+}
+
+pub fn text(bytes: List<u8>) -> String {
+    if bytes.is_empty() { return String("nothing") }
+    var at: usize = 0
+    return decode_any(bytes, mut at)!.to_snbt()
+}
+
+pub fn stack(id: u32, count: i32, components: String) -> List<u8> {
+    var out = List<u8>()
+    put_u32_le(mut out, id)
+    put_u32_le(mut out, u32.wrap(count))
+    if not components.is_empty() { out.extend(nbt(components)) }
+    return out
+}
+
+// A stack as text: its item's number, its count and its components.
+pub fn shown(bytes: List<u8>) -> String {
+    if bytes.is_empty() { return String("empty") }
+    let more = if bytes.len() > 8 { " {text(bytes[8..].copy())}" } else { String() }
+    return "{u32_le(bytes, 0)} x{u32_le(bytes, 4)}{more}"
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Probe {}
+}
+
+fn say(ctx: LiveCtx, what: String) {
+    ctx.log(LOG_LEVEL_INFO, what)!
+}
+
+impl abi.LiveInstance for Probe {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        let c = LiveCtx { token: ctx }
+        // A command of its own, `other`'s call 0.
+        if kind == 1 {
+            return match self.other(c, 0, input) {
+                ok(_) => 0,
+                err(e) => e.code,
+            }
+        }
+        // A callback of an entry of its own, `other`'s call 1000, a call of a service of its own, 3000, or
+        // one as the provider of something, 4000: 1 where it's handled.
+        if kind == CALL_KIND_CALLBACK or kind == CALL_KIND_SERVICE or kind == CALL_KIND_PROVIDER {
+            return match self.other(c, if kind == CALL_KIND_CALLBACK { 1000 } else if kind == CALL_KIND_SERVICE { 3000 } else { 4000 }, input) {
+                ok(handled) => {
+                    if handled { _ = abi.invocation_output(ctx, [1]) }
+                    0
+                },
+                err(e) => e.code,
+            }
+        }
+        // An event its plugin subscribed to, `other`'s call 2000, or a task of its own, 5000.
+        if kind == CALL_KIND_EVENT or kind == CALL_KIND_TASK {
+            return match self.other(c, if kind == CALL_KIND_EVENT { 2000 } else { 5000 }, input) {
+                ok(_) => 0,
+                err(e) => e.code,
+            }
+        }
+        if kind != CALL_KIND_LIVE { return 0 }
+        if target == u64(LIVE_CALL_USE_BLOCK) {
+            let use = BlockUseCall.read(input, 0)
+            if use.y != -61 {
+                if let err(e) = self.other(c, LIVE_CALL_USE_BLOCK, input) { say(c, "use: {e.name()}") }
+                return 0
+            }
+            let n = use.x + use.z * 4 + i32.wrap(use.face) * 16
+            if let err(e) = self.step(c, n, World { raw: use.world }, Player { raw: use.player }) { say(c, "step {n}: {e.name()}") }
+            _ = abi.invocation_output(ctx, [1])
+            return 0
+        }
+        return match self.other(c, u32.wrap(target), input) {
+            ok(handled) => {
+                if handled { _ = abi.invocation_output(ctx, [1]) }
+                0
+            },
+            err(e) => {
+                say(c, "call {target}: {e.name()}")
+                0
+            },
+        }
+    }
+}
+"#
+
+/// The probe's code: `imports` from `calcite` beside those every probe has, then `code`, which has
+/// `register`, the struct `Probe` and its `step` and `other`.
+pub fn probe(imports: str, code: str) -> String {
+    return "import calcite.\{BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_EVENT, CALL_KIND_LIVE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, GlobalCtx, LIVE_CALL_USE_BLOCK, LOG_LEVEL_INFO, LiveCtx, Player, World, {imports}\}\n{HEAD}\n{code}"
+}
+
+/// A server on a flat world in `dir` with the plugin `id` built there loaded as the server loads
+/// one: before the packs, its own among them. With `worldgen`, its levels generate from the packs
+/// too, and its feature types place. `beside` are other native plugins there.
+pub fn probe_server(dir: String, id: str, worldgen: bool = false, beside: List<str> = []) -> Rig {
+    return server_on(probe_settings(dir, id, worldgen, beside), id, beside)
+}
+
+/// `probe_server` on `settings`, which `probe_settings` makes.
+pub fn server_on(settings: Settings, id: str, beside: List<str>) -> Rig {
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings.copy(), [], some(vanilla.registries.copy()))
+    all_loaded(mut host, id, beside)
+    var rig = plugin_server(host, settings.universe.copy(), true, settings.live_terrain)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.server.server_started()
+    return rig
+}
+
+/// What `probe_server` boots its plugins with.
+pub fn probe_settings(dir: String, id: str, worldgen: bool, beside: List<str>) -> Settings {
+    var trusted: List<String> = [String(id)]
+    for other in beside { trusted.push(String(other)) }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: trusted, live_terrain: worldgen }
+    settings.budgets.tick_ms = 5000
+    return settings
+}
+
+/// Checks `host` loaded the plugin `id` and those `beside` it, and nothing else.
+pub fn all_loaded(host: mut PluginHost, id: str, beside: List<str>) {
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order.contains(id) and host.load_order.len() == 1 + beside.len(), "{id} didn't load: {host.load_order}")
+}
+
+/// `probe_server`, which records its session, its levels' randoms drawn from `seed`.
+pub fn recorded_server(dir: String, id: str, beside: List<str>, seed: i64) -> Rig {
+    let net = Net.new()!
+    var link = Link.record(net)
+    var host = PluginHost.before_packs_with_inputs(probe_settings(dir, id, false, beside), mut link)
+    all_loaded(mut host, id, beside)
+    var server = plugin_network(host, dir, true, link)
+    server.server_started()
+    server.reseed_levels(0, seed)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+/// The server that replays the session `log` of `recorded_server`, which was given the rest.
+pub fn replaying_server(dir: String, id: str, beside: List<str>, seed: i64, log: List<u8>) -> Network {
+    var link = Link.replay(log.copy())!
+    var settings = probe_settings(dir, id, false, beside)
+    settings.replays = true
+    var host = PluginHost.before_packs_with_inputs(settings, mut link)
+    all_loaded(mut host, id, beside)
+    var server = plugin_network(host, dir, true, link, folder: "replay", stores: false)
+    server.server_started()
+    server.reseed_levels(0, seed)
+    return server
+}
+
+/// A server on a flat world in `dir`, a new one where `fresh`, with the plugins `host` loaded, their
+/// items, tags and data packs read as the server reads them, for its levels' generators too with
+/// `worldgen`. Its players and what's in its `data` are saved too with `saving`, though players
+/// aren't read again. It hasn't started yet.
+pub fn plugin_server(host: own PluginHost, dir: String, fresh: bool, worldgen: bool = false, saving: bool = false) -> Rig {
+    let net = Net.new()!
+    let server = plugin_network(host, dir, fresh, Link.live(net), worldgen, saving)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// `plugin_server`'s, on `link`, its world in `folder` of `dir`.
+fn plugin_network(host: own PluginHost, dir: String, fresh: bool, link: own Link, worldgen: bool = false, saving: bool = false, folder: str = "world", stores: bool = true) -> Network {
+    let packs = find_packs(host)
+    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    let setup = Setup { datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(), plugins: packs.packs }
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let zip = vanilla_data(data_path(), mut logs)!
+    let repository = discover(zip, setup, mut allow, mut logs)
+    let selection = repository.select(setup, mut logs)
+    let selected = selection.packs.copy()
+    var resources = repository.open(selection, mut logs)
+    let registries = load_with_plugins(mut resources, none, mut logs, some(host.bindings.custom.copy())) ?? panic("the registries didn't load: {logs.map(|e| e.message.copy()).join("\n")}")
+    for e in logs { assert(not e.message.contains("Couldn't"), e.message.copy()) }
+    let (bound, ready) = load_vanilla_data_for(host)
+    var v = with_registries(bound, registries)
+    var early: PluginHost? = none
+    var late: PluginHost? = none
+    if worldgen {
+        // As `calcite.calx` gathers it.
+        let dirs: List<(String, String)> = [("worldgen", ".json"), ("tags/worldgen", ".json"), ("structure", ".nbt"), ("dimension", ".json"), ("block_transformer", ".json")]
+        v = with_plugin_blocks_from(v, ready.bindings.custom.copy(), Shared(resources.data(dirs)))
+        early = some(ready)
+    } else {
+        late = some(ready)
+    }
+    v.world.packs_setup = some(setup)
+    v.world.allow = some(allow)
+    let world = join(dir.copy(), String(folder))
+    var server = open_server_in(v, link, world.copy(), fresh, stores, none, none, -1, false, none, early)
+    if saving {
+        let players = join(world.copy(), "players/data")
+        make_dir_all(players.copy())!
+
+        server.open_saving(PlayerFiles { folder: players }, world)
+    }
+    server.set_level(some(LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, selected, VANILLA_FEATURES)), String("world"), String("calcite"))
+    if let given = late { server.install_plugins(given) }
+    return server
+}
+
+fn notice(n: Notice) -> String {
+    return match n {
+        Notice.Log(_, _, line) => line.copy(),
+        Notice.Faulted(f) => "fault in {f.handler}: {f.message}",
+        _ => String("a notice"),
+    }
+}
+
+/// What the plugin said since it was last asked, and its faults. That one held a tick up isn't among
+/// them, as that goes by how busy the machine is.
+pub fn lines(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.HeldTick(_, _, _, _, _) = n { continue }
+        out.push(notice(n))
+    }
+    return out
+}
+
+/// A player in creative mode near the ground's first blocks.
+pub fn joined(rig: mut Rig, name: str) -> usize {
+    let at = rig.join(String(name))
+    rig.console("op {name}")
+    rig.console("gamemode creative {name}")
+    rig.console("tp {name} 2 -60 3")
+    rig.accept_pending(at)
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    return at
+}
+
+/// Has the player `client` set off step `n`, 0 to 63, and gives what it said.
+pub fn step(rig: mut Rig, client: usize, n: i32) -> List<String> {
+    sets_off(mut rig, client, n)
+    return lines(mut rig)
+}
+
+/// Has the player `client` set off step `n`, 0 to 63, and lets it run.
+pub fn sets_off(rig: mut Rig, client: usize, n: i32) {
+    rig.accept_pending(client)
+    rig.send(client, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: n % 4, y: -61, z: n / 4 % 4 }, direction: n / 16, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: n }, State.Play))
+    rig.tick_n(1)
+}
+
+/// Checks step `n` said `want`.
+pub fn says(rig: mut Rig, client: usize, n: i32, want: List<str>) {
+    let got = step(mut rig, client, n)
+    assert(got.join("; ") == want.join("; "), "step {n}: said [{got.join("; ")}], not [{want.join("; ")}]")
+}
+
+/// Has the level `world` guarded by the plugin `owner` in `box`, in place of the guards it had.
+pub fn guard(rig: mut Rig, world: u64, owner: str, box: own GuardBox) {
+    var guards = Guards()
+    guards.set(String(owner), GuardSet { boxes: [box] })
+    if let d = mut rig.server.driver.value {
+        d.host.guards.insert(world, Shared(guards))
+        d.host.protection += 1
+    }
+    rig.tick_n(1)
+}
+
+/// The names of the packets the player `client` got since it was last asked, but those of every
+/// tick, while it's `listening`.
+pub fn hears(rig: mut Rig, client: usize) -> List<String> {
+    let quiet: List<String> = ["set_time", "bundle_delimiter", "block_changed_ack", "chunk_batch_start", "chunk_batch_finished", "level_chunk_with_light", "keep_alive", "system_chat"]
+    let got = rig.clients[client].heard.filter(|n| not quiet.contains(n))
+    rig.clients[client].heard.clear()
+    return got
+}
+
+/// Checks a whole run's lines are `want`, and shows them all where they aren't.
+pub fn went(got: List<String>, want: List<str>) {
+    var same = got.len() == want.len()
+    for i in 0..got.len().min(want.len()) {
+        if got[i] != want[i] { same = false }
+    }
+    assert(same, "went:\n{got.join("\n")}")
+}

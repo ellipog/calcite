@@ -1,0 +1,569 @@
+---
+title: live 实例
+description: 让原生插件的内存从启动保留到卸载，在服务器线程上立即更改世界、实体和玩家，以及需要注意的事项。
+---
+
+# live 实例
+
+拥有 `live` 能力的插件有一个 live 实例：插件自己的一个值，在各次调用之间一直留在内存中。服务器在服务器线程上调用它，它用 `live_*` 函数更改的内容立即生效，因此下一行代码读到的就是新的方块、实体或物品堆。它适合拥有自己的机器、网络或载具的模组，在这类模组中，一处更改会在同一刻内引出另一处更改。
+
+只有用 1.22 或更高版本 SDK 构建的原生插件才能拥有它：`abi.live_call` 需要 SDK 的原生部分。其他插件如果被授予 `live`，服务器不会加载它们。
+
+## 何时使用 {#when-to-use-one}
+
+| 用 live 实例做 | 用普通 API 做 |
+| --- | --- |
+| 状态以结构体保存、每刻都要计算的方块和实体。 | 命令、聊天、权限、经济、领地保护，以及其他对事件作出反应后就结束的插件。 |
+| 取决于前一处更改结果的更改，例如在一刻内让一个物品堆经过五个容器。 | 可以等到调用结束时才生效的更改，使用 `block_set` 或 `blocks_write`。 |
+| 事件没有提供的切入点，例如在方块作出任何反应之前，对任意方块的任何使用。 | 取消或更改玩家的操作，使用[事件](events.md)及其优先级。 |
+| 有自己槽位的菜单，以及装有你的模组的客户端。 | 原版客户端上的箱子菜单和对话框，使用[物品栏](inventories.md)。 |
+
+以下方面普通 API 也做得更好：
+
+- 失败的处理函数不会更改任何东西。失败的 live 调用已经更改的内容则保持更改。
+- 处理函数有刻预算，因此慢的插件会被停止。live 调用可能让服务器停顿一分钟。
+- 用 [`@save`](data-and-config.md) 保存的记录会自动保存。live 实例内存中的内容如果没有写出，就会丢失。
+- 处理函数运行时，该刻的其他工作会尽可能继续进行。live 调用期间，该刻的其余部分都在等待。
+- 插件还可以构建为 [WebAssembly](wasm.md)。
+
+有 live 实例的插件仍可使用普通 API 的大部分内容：见[普通 API](#the-ordinary-api)。
+
+## 示例 {#example}
+
+使用水晶会在它上面长出一列玻璃，最高 8 个方块，在一次调用中完成。实例会记住自启动以来长出了多少方块。
+
+```calx
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockUseCall, CALL_KIND_CALLBACK, CALL_KIND_LIVE, GlobalCtx, LIVE_CALL_START, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LiveCtx, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, World}
+import calcite.abi
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "crystals", name: "Crystals", version: "0.1.0", api: "1.22")
+pub struct Crystals {
+    crystal: Crystal
+}
+
+pub struct Crystal {}
+
+impl Part for Crystal {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, String("crystal"), try nbt(#"{shown: "minecraft:amethyst_block", hardness: 1.5f, item: "crystals:crystal", callbacks: ["use"]}"#))
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("crystal"), try nbt(#"{block: "crystals:crystal", base: "minecraft:amethyst_block"}"#))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_LIVE and kind != CALL_KIND_CALLBACK { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Grower {} }
+
+/// Stays in memory between calls.
+struct Grower {
+    air: u32 = 0
+    glass: u32 = 0
+    grown: i32 = 0
+}
+
+impl abi.LiveInstance for Grower {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        match self.run(c, kind, target, input) {
+            ok(handled) => if handled { return abi.invocation_output(ctx, [1]) },
+            // A negative status is a fault, so a failed call is only logged.
+            err(e) => if let err(_) = c.log(LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}") {},
+        }
+        return 0
+    }
+}
+
+impl Grower {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) -> bool ! AbiError {
+        if kind == CALL_KIND_LIVE {
+            if u32.wrap(target) == LIVE_CALL_START {
+                self.air = try c.block_state_resolve("minecraft:air")
+                self.glass = try c.block_state_resolve("minecraft:glass")
+            }
+            return false
+        }
+        // The crystal lists one callback, `use`. The input starts with the callback's bit.
+        let u = BlockUseCall.read(input, 4)
+        let world = World { raw: u.world }
+        for y in u.y + 1..u.y + 9 {
+            if (try c.live_block_get(world, u.x, y, u.z)) != self.air { break }
+            if try c.live_block_set(world, u.x, y, u.z, self.glass, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS) { self.grown += 1 }
+        }
+        try c.log(LOG_LEVEL_INFO, "{self.grown} blocks grown")
+        return true
+    }
+}
+
+fn nbt(snbt: str) -> List<u8> ! AbiError {
+    let ok(tag) = parse_snbt(String(snbt)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return to_bytes(tag)
+}
+```
+
+[live showcase 示例](../../../../../plugins/samples/live_showcase/live_showcase.calx)更进一步：一个带方块实体的方块，它每刻运行、保存自己的数字、把数字传给相邻方块，并展示给比较器。
+
+## 能力和清单 {#capability-and-manifest}
+
+`plugins/<id>.toml`，或插件包中的 `plugin.toml`，请求 `live`：
+
+```toml
+id = "crystals"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["live", "registries"]
+```
+
+`live` 涵盖所有 `live_*` 函数。其他函数照常需要各自的能力：注册方块和物品需要 `registries`；只有装了你的模组的客户端才认识的方块和菜单，以及发给它的负载，需要 `modded_clients`；`async_file` 需要 `files`。
+
+设置了 `require-trusted-plugins=true` 时，管理员必须把插件列入 `trusted-plugins` 或授予 `live`（见[能力](capabilities-and-budgets.md#capabilities)）。没有该能力时插件仍会加载，但服务器永远不会调用 live 实例。要告知管理员，请在 `part_load` 中查询 `has_capability(CAP_LIVE)`。`has_feature(FEATURE_LIVE)` 说明服务器是否支持 live 实例，这是随 ABI 1.22 加入的。
+
+`calx.toml` 允许该包使用 `calcite.abi` 模块，其中有 `LiveInstance` 和 `live_call`：
+
+```toml
+[package]
+name = "crystals"
+version = "0.1.0"
+allow_unsafe_modules = ["calcite.abi"]
+```
+
+## 它收到的调用 {#the-calls-it-gets}
+
+`abi.live_call` 把调用转给实例，并在第一次调用时用 `create` 创建实例。live 调用没有对应的属性，因此由部件的 `part_call` 决定哪些种类的调用转到那里。其余的返回 `none`，它们随后会到达插件的其他部件。
+
+| 种类 | 何时到来 | `live_*` 函数 |
+| --- | --- | --- |
+| `CALL_KIND_LIVE` | 服务器告知每个 live 实例的事情，目标是一个 `LIVE_CALL_*` 编号。 | 可用 |
+| `CALL_KIND_CALLBACK` | 插件的方块、物品和实体类型的[回调](registries.md#callbacks)，目标是该类型的注册表条目。输入是回调的位（小端序 `u32`），后接其布局。 | 可用 |
+| `CALL_KIND_COMMAND` | 以 `live` 作用域注册的命令。 | 可用 |
+| `CALL_KIND_EVENT`、`CALL_KIND_TASK`、`CALL_KIND_MESSAGE`、`CALL_KIND_ASYNC` 以及其他种类 | 与任何插件相同。实例的内存可以访问，但调用处于区域或全局作用域。 | 不可用，`wrong_scope` |
+
+世界生成调用和原始数据包帧（`CALL_KIND_FRAME`）在别处运行，无法访问实例。不要转交它们。
+
+在 [`command_spec`](commands-and-permissions.md) 中使用作用域 `"live"`，命令就会进入 live 实例：`command_spec([String("crystals")], [], -1, "", "live")`。控制台和玩家都可以执行它。`@command` 做不到这一点。
+
+### live 调用 {#live-calls}
+
+| 调用 | 时机 | 应答 |
+| --- | --- | --- |
+| `LIVE_CALL_START` | 世界已打开，或实例重新启动。始终是第一个调用。 | |
+| `LIVE_CALL_RELOAD` | 数据包已重新读取。请重新读取标签和配方。 | |
+| `LIVE_CALL_LEVEL_TICK` | 一个世界的方块实体已执行完本刻。 | |
+| `LIVE_CALL_TICK_END` | 所有世界都已执行完本刻。 | |
+| `LIVE_CALL_CHUNK_LOAD`、`LIVE_CALL_CHUNK_UNLOAD` | 含有插件方块实体的区块已完全加载，或不再加载。 | |
+| `LIVE_CALL_CHUNK_WATCH` | 玩家的客户端即将收到这样的区块。 | |
+| `LIVE_CALL_SAVE`、`LIVE_CALL_STOP` | 服务器即将保存所有内容。服务器停止或插件重新加载时，随后是 `stop`。 | |
+| `LIVE_CALL_BLOCK_ENTITY_DATA` | 服务器把 NBT 写入了插件的一个方块实体。 | |
+| `LIVE_CALL_BLOCK_ENTITY_READ` | 服务器即将读取一个方块实体。 | |
+| `LIVE_CALL_BLOCK_FIT` | `/setblock`、`/fill` 或结构放下一个带有 `shape` 回调的方块。 | 它在该处的状态。 |
+| `LIVE_CALL_USE_BLOCK`、`LIVE_CALL_ITEM_USE_ON`、`LIVE_CALL_ITEM_USE`、`LIVE_CALL_USE_ENTITY`、`LIVE_CALL_ATTACK_BLOCK`、`LIVE_CALL_ATTACK_ENTITY` | 玩家的点击，在产生任何效果之前。`use_block`、`item_use`、`use_entity` 和攻击对任何方块、物品和实体都会到来。`item_use_on` 只对插件自己的物品到来。 | 已处理时为字节 1。`use_block` 还接受 2，见参考文档。 |
+| `LIVE_CALL_BLOCK_MINED`、`LIVE_CALL_ENTITY_HIT` | 玩家破坏了方块，或击中了生物实体。 | |
+| `LIVE_CALL_PROJECTILE_HIT` | 弹射物击中了方块。仅当插件的某个方块有 `projectile` 回调时才有。 | |
+| `LIVE_CALL_MENU_CLICK`、`LIVE_CALL_MENU_BUTTON`、`LIVE_CALL_MENU_CLOSE` | 玩家使用了插件的菜单。 | |
+| `LIVE_CALL_PLAYER_JOIN`、`LIVE_CALL_PLAYER_LEAVE` | 玩家已进入世界，或即将离开。 | |
+| `LIVE_CALL_PAYLOAD` | 客户端在插件命名空间的通道上发来了负载。 | |
+| `LIVE_CALL_ENTITY_LOAD`、`LIVE_CALL_ENTITY_UNLOAD`、`LIVE_CALL_ENTITY_SAVE`、`LIVE_CALL_ENTITY_SEEN`、`LIVE_CALL_ENTITY_DISMOUNT` | 插件某个类型的实体到来、离开、即将保存、进入玩家的视野，或失去了一个骑乘者。 | 后三个见[实体](#entities)。 |
+| `LIVE_CALL_ENTITY_TICK`、`LIVE_CALL_ITEM_COME` | `live_entity_watch` 所请求的内容。 | |
+| `LIVE_CALL_LIVING_DROPS` | 一个生物死亡。 | 字节 1，然后是代替它自身掉落物的物品堆。 |
+| `LIVE_CALL_CONTAINER_READ`、`LIVE_CALL_CONTAINER_MAY`、`LIVE_CALL_CONTAINER_FITS`、`LIVE_CALL_CONTAINER_SET` | 漏斗、投掷器或合成器访问插件的方块。 | 见[容器](#containers-and-stacks)。 |
+| `LIVE_CALL_MAP_MARK_CHECK` | 地图上有插件标记的位置被重新绘制。 | 见[地图上的标记](#marks-on-maps)。 |
+| `LIVE_CALL_CRAFT` | 用插件的配方类型尝试匹配一个合成格。 | 见[数据包](registries.md#in-a-data-pack)。 |
+
+每个调用的输入见[参考文档](../../../../../docs/plugins/api/types.md#livecall)。在 SDK 中有记录类型的输入，例如 `BlockUseCall` 或 `LiveMenuCall`，用其 `read(input, at)` 读取。其他的用 `std.bytes` 中的 `u32_le` 和 `u64_le` 读取。插件不应答时，服务器会当它不存在一样继续，因此只在有应答时才调用 `invocation_output`。如果应答以插件是否处理了调用开头，那就是一个字节。
+
+区块的输入有 16 字节的世界和区块信息，然后每个方块实体 16 字节：
+
+```calx
+fn places(input: List<u8>) -> List<(i32, i32, i32)> {
+    var all = List<(i32, i32, i32)>()
+    var at = 16usize
+    while at + 16 <= input.len() {
+        all.push((i32.wrap(u32_le(input, at)), i32.wrap(u32_le(input, at + 4)), i32.wrap(u32_le(input, at + 8))))
+        at += 16
+    }
+    return all
+}
+```
+
+## 实例的生命周期 {#the-life-of-an-instance}
+
+1. **加载。** `part_load` 在普通堆中运行，此时还没有打开任何世界。在这里注册方块、物品、命令和通道。它保存在内存中的任何内容都不会到达实例。
+2. **启动。** 世界打开后创建实例，并收到 `start`。然后，每个含有插件方块实体的已加载区块对应一个 `chunk_load`，每个属于其类型的实体对应一个 `entity_load`，每个玩家对应一个 `player_join`。
+3. **运行。** 刻、回调和其他内容。
+4. **停止。** 在最后一次保存之前先是 `save`，然后是 `stop`。内存随服务器一起释放。
+
+预热的 `/restart` 会把世界交给新进程。旧实例在此之前收到 `save`，但不会收到 `stop`，新进程会启动自己的实例。如果重启失败，旧实例会带着内存中的全部内容继续运行。玩家会留在游戏中，装有该插件模组的玩家会保留其频道和 ID。如果插件注册的内容或 `pack_registry_send` 发送的内容有变化，所有玩家都会重新配置，期间会短暂显示加载画面。
+
+`/plugin reload` 会替换实例。旧实例会像服务器停止时一样，先收到其实体的 `entity_save`，再收到 `save` 和 `stop`。然后 `on_unload` 在普通堆中运行，没有实例。如果部件转交，新实例会在全局作用域收到种类为 `CALL_KIND_RELOAD` 的调用，接着是 `start`，再为现有的一切收到 `chunk_load`、`entity_load` 和 `player_join`，与重启后相同。它的菜单会被关闭。如果新版本在旧版本停止之后被拒绝，旧版本的内存仍在，它会再次收到 `start` 和其余调用。因此请在 `start` 时清空一切。注册了方块的插件只有在[重新加载的规则](reloading.md#when-its-refused)允许时才能重新加载。
+
+### 刻 {#ticks}
+
+`level_tick` 依次为每个世界到来，紧接在其方块实体执行完刻之后。用 `/tick freeze` 冻结刻时不会到来；世界中连续 300 刻没有任何人且没有强制加载区块时也不会到来。`tick_end` 每刻到来一次，无论是否冻结。机器应放在 `level_tick` 中。发送更改的内容和取回文件读取的结果应放在 `tick_end` 中。
+
+并非每个已加载的区块都会运行。`live_chunk_state` 给出位：1 完全加载，2 其方块会运行，4 其实体会运行。在方块实体工作之前检查 2，原版也是这样做的。
+
+### 区块 {#chunks}
+
+`chunk_load` 和 `chunk_unload` 只对含有插件方块实体的区块到来。在 `chunk_load` 时，用 `live_block_entity_read` 读取每一个。重新设置不会保存的内容：`live_signal_set` 的信号和 `live_block_boxes` 的盒子。在 `chunk_unload` 时，写出更改过的内容并丢弃这些方块实体。调用期间仍可读写这些方块实体，但该区块的方块已经返回 `not_found`。
+
+比一个区块更长的结构或机器可能只加载了一部分。对于没有完全加载的区块，`live_block_get` 和 `live_blocks_read` 返回 `not_found`。那不是空气：等区块加载后再查询。
+
+### 保存 {#saving}
+
+内存不会保存。以下内容会保存：
+
+| 内容 | 位置 |
+| --- | --- |
+| 方块的状态 | 它的方块实体，使用 `live_block_entity_write` |
+| 实体的状态 | 实体上，使用 `live_entity_keep` |
+| 地图上的标记 | 地图上，使用 `live_map_mark` |
+| 插件自己的内容 | 用 `data_write` 写入记录，或用 `async_file` 写入文件 |
+
+每刻都写方块实体很慢。把它标记为已更改，在需要时再写：在 `save`、`stop`、`chunk_unload`、`chunk_watch` 和 `block_entity_read` 时。正是最后一个让 `/data get block` 和 `/clone` 看到当前的状态。
+
+`data_write` 只有在其所在的调用没有失败时才有效。服务器停止时会取消仍在进行的文件操作，所以不要把文件留到 `stop` 时再写。
+
+### 故障 {#faults}
+
+发生 panic 或耗尽预算的调用会被停止，实例的内存会被释放。它用 `live_*` 函数在世界中更改的内容会保留。它向普通 API 提出的请求会被丢弃。它打开的菜单会被关闭。下一个调用会创建新实例并按上文启动它，通常就在同一刻内。
+
+返回负状态的调用也是故障，但内存不会释放：同一个实例会再次收到 `start`、`chunk_load` 和其余调用。因此请在 `start` 时清空一切，否则每个方块实体都会出现两份。更好的做法是永远不要返回负状态。像示例那样记录错误并返回 0。
+
+60 秒内发生 5 次故障后，插件会被[禁用](capabilities-and-budgets.md#faults)，直到服务器重启。此时其实例不会收到 `save` 或 `stop`，因为它的调用不再运行：没有写入方块实体、实体或记录的内容都会丢失。它的方块会保留，但什么也不做。
+
+## 更改引发的后果 {#what-a-change-sets-off}
+
+服务器把插件方块的回调放入队列，在引起它们的步骤（玩家的数据包、命令、计划刻）结束时按顺序调用。函数中的每条命令都是一个步骤。live 调用不能在另一个 live 调用中进行，因此插件自己的更改所引发的回调也要等待。有两种方式得到它们：
+
+- 在调用期间，紧接着更改之后用 `live_event` 取出。它给出等待中的第一个：8 字节的目标，然后是回调本来会收到的输入；没有剩余时为空。各世界按其顺序，同一世界内最早的在前。目标为 0 时，表示有骑乘者离开了插件的一个实体，即 `LIVE_CALL_ENTITY_DISMOUNT`，后接其输入。
+- 放着不管。没有取出的会在调用结束后作为单独的调用到来。会造成伤害的摔落的 `fall_on` 总是这样到来，因为服务器在等待它的应答。
+
+`drops` 在方块的 `remove` 之前到来，因此实例仍保有它为该方块实体保存的内容，虽然服务器自己的那份已经没有了。用 `live_event` 取出时不需要应答：请用 `live_item_spawn` 自己掉落物品堆。作为单独的调用到来时，用这些物品堆应答。
+
+取出它们可以保持原版的顺序：在原版中，`setBlock` 之后相邻方块已经得到通知。
+
+```calx
+/// Sets a block, then deals with what that set off among the plugin's blocks.
+fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! AbiError {
+    _ = try c.live_block_set(world, x, y, z, state, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+    var due = List<(u64, List<u8>)>()
+    loop {
+        let one = try c.live_event()
+        if one.is_empty() { break }
+        due.push((u64_le(one, 0), one[8..].copy()))
+    }
+    // Take them all before acting on any, since acting sets off more.
+    for (target, input) in due { try happened(c, target, input) }
+}
+```
+
+无论哪种方式，方块到那时都可能已经变成别的或已消失，所以在处理之前先查看它。回调中提到的实体可能在同一刻已经离开，此时无法读取。
+
+相互引发的回调链在一个世界中达到 512 个后停止，并在日志中给出警告。
+
+只有方块定义的 `callbacks` 中列出的回调才会到来。其中没有 `neighbor` 的方块永远不会得知相邻方块的变化。
+
+以下调用也在引起它们的调用之后到来：它添加或移除的实体的 `entity_load` 和 `entity_unload`，由其他原因关闭的菜单的 `menu_close`，以及被它杀死的生物的 `living_drops`。`live_menu_close` 和 `live_block_entity_write` 写入的内容不会再告知插件。
+
+## 方块 {#blocks}
+
+位置是世界句柄之后的三个 `i32`。大多数调用都带有世界。`live_worlds` 列出世界，`world_by_name("minecraft:overworld")` 查找一个世界。
+
+| 函数 | 作用 |
+| --- | --- |
+| `live_block_get`、`live_blocks_read` | 读取一个状态，或一个最多 4,096 个方块的盒子。 |
+| `live_block_set` | 像原版的 `setBlock` 一样设置状态，带有 `BLOCK_UPDATE_*` 标志。没有任何变化时返回 false。 |
+| `live_block_break` | 破坏方块，带有粒子、声音，并可按要求产生掉落物。 |
+| `live_block_update` | 按 `LIVE_UPDATE_*` 告知相邻方块、比较器或客户端某个方块已更改。 |
+| `live_block_shape`、`live_survives` | 某个状态在另一个状态旁边会变成什么，以及它能否存在于某处。 |
+| `live_block_boxes` | 给单个方块设置自己的碰撞箱和轮廓箱，前提是其定义有 `own_shape`。当其状态的 `collision` 为空时，这些盒子只是轮廓，物体仍能穿过它。 |
+| `live_signal`、`live_signal_set` | 读取红石信号，以及设置插件的方块发出的信号。 |
+| `live_tick_schedule`、`live_fluid_tick` | 为某处的方块或流体安排一个刻，方块最多提前 72,000 刻。 |
+| `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | 方块实体的保存数据，以及客户端收到的内容。 |
+| `live_chunk_state`、`live_chunk_watchers` | 区块加载到什么程度，以及谁能看到它。 |
+| `live_drops`、`live_tree` | 方块会掉落什么，以及树苗会长成什么。 |
+| `live_block_projectile` | 让原版方块对弹射物作出反应。 |
+| `live_block_placed` | 执行方块放置之后的动作，例如床的另一半。在 `live_block_set` 之后调用。 |
+
+用已经在那里的状态调用 `live_block_set` 什么也不做。同一方块的另一个状态会保留方块实体，不会调用 `remove`，但会有 `place`，与原版的 `onPlace` 相同。因此请在 `place` 中检查是否已经知道该方块，或传入 `BLOCK_UPDATE_SKIP_ON_PLACE`。
+
+当 `remove` 到来且其调用的 `moved` 中有 `BLOCK_PLACE_FLAG_SKIP_SIDE_EFFECTS` 时，不要掉落方块实体中的任何内容。`/setblock`、`/fill`、`/clone` 和活塞就是这样移除方块的（带 `destroy` 时除外），带有 `BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` 的 `live_block_set` 也是如此。
+
+`live_signal_set` 的信号会取代方块状态的信号。`weak` 和 `strong` 每个侧面占 4 位，侧面 0（下）在最低位；`analog` 是比较器读取的值，0 到 15，或用 -1 表示没有。要让比较器读取该方块，其定义需要有 `analog: 1b`。该函数不会通知任何方块：之后请用 `LIVE_UPDATE_NEIGHBORS` 或 `LIVE_UPDATE_COMPARATORS` 调用 `live_block_update`。
+
+### 方块实体 {#block-entities}
+
+方块在 `block_entity` 中指定其方块实体类型，该类型在 `blocks` 中列出方块。服务器随方块一起创建和移除方块实体，因此不需要创建任何东西。实例按世界和位置为每个方块实体保存自己的结构体。
+
+`live_block_entity_write` 接收保存数据和发给客户端的数据，各为一个无名的二进制 NBT 复合标签。空字节表示该部分保持不变。每次写入都会替换整个复合标签，因此请写入全部内容。使用 `send` 时，所有能看到该区块的人会立即收到客户端部分。
+
+```calx
+/// Saves a machine, and shows it to those who see it.
+fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, lit: bool) ! AbiError {
+    try c.live_block_entity_write(world, x, y, z, try nbt("\{heat: {heat}\}"), try nbt("\{lit: {lit}\}"), true)
+}
+```
+
+命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。
+
+## 实体 {#entities}
+
+| 函数 | 作用 |
+| --- | --- |
+| `live_entities`、`live_entity` | 以 `LiveEntity` 给出盒子中的实体（按 `LIVE_ENTITIES_*` 种类）或单个实体。 |
+| `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
+| `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
+| `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
+| `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
+| `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
+| `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
+| `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
+| `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
+| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 |
+| `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |
+| `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
+| `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
+| `live_watchers` | 能看到它的玩家。 |
+| `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+插件的实体类型在加载时[注册](registries.md#what-can-be-registered)。它的状态与方块实体的一样保存：内存中的结构体，以及用 `live_entity_keep` 保存需要长久保留的内容。到 `entity_unload` 时再保存就太晚了。要么在更改时保存，要么在 `entity_save` 中用要保存的 NBT 应答，该调用在实体即将保存或读取之前到来。
+
+```calx
+/// Puts a cart of the plugin's at a place, with what it carries kept on it.
+fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f64, load: i32) -> Entity ! AbiError {
+    let cart = try c.live_entity_spawn(world, kind, Location { world: world.raw, x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+    try c.live_entity_keep(cart, try nbt("\{load: {load}\}"))
+    return cart
+}
+```
+
+实体在其世界中时，句柄一直有效。前往另一个世界的实体在那里是另一个实体，有另一个句柄，由 `live_entity_level` 给出。玩家的句柄不变。实体离开后，这些函数对它返回 `not_found`。这不是错误，只是每次都要检查的情况。
+
+`entity_dismount` 让插件决定把骑乘者放在哪里：用 `Vec3` 应答，或不应答而使用服务器的位置。`entity_seen` 只对其 `live_entity_spawn_data` 用 `when_seen` 请求过的实体到来，用发给该玩家的负载应答。插件类型的实体只在其 `entity_load` 之后才发送给客户端，因此在那里设置的内容能及时到达客户端，用 `/summon` 添加的实体也是如此。
+
+## 玩家 {#players}
+
+| 函数 | 作用 |
+| --- | --- |
+| `live_player` | 以 `LivePlayer` 给出位置、触及距离、游戏模式、选中的槽位、饱食度、等级和标志。 |
+| `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | 其物品栏，槽位 0 到 40。 |
+| `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
+| `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
+| `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
+| `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
+
+玩家有两个句柄：自己的句柄，供 `live_player` 使用；以及其实体的句柄 `LivePlayer.entity`，供实体函数使用。插件要替玩家更改方块，而原版此前没有检查过时，请先调用 `live_may_build` 和 `live_may_use`。服务器不会为 `live_block_set` 检查这两者。不过，其他插件用 `world_guards_set` 对插件设防的内容会保持不变：在那里更改方块、实体或容器会返回 `conflict`，`live_block_set` 和 `live_block_break` 则返回 false，`live_act` 则什么也不做。插件自己在那里的实体和方块实体仍可更改，但不能新增。
+
+移动东西的插件在一次调用中取走，在另一次调用中给出，而被拒绝的可能只有前一次：位于受保护区域边缘的机器会把那里的箱子连同其中的全部物品复制一份，或每个 tick 都复制一次掉落在那里的物品。因此，在取走或给出任何东西之前，请先用 `live_guarded` 询问每个位置，并把受保护的内容当作不存在。插件无法更改任何内容的位置返回 2，只有其他位置受保护时返回 1，世界中没有任何内容受保护时返回 0，此时询问一次就够了。
+
+在 live 调用期间，其他插件的事件中只有 `"entity_damage"` 和 `"entity_heal"` 会触发，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。
+
+点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
+
+## 容器和物品堆 {#containers-and-stacks}
+
+物品堆依次为：物品的运行时 ID（小端序 `u32`）、数量（小端序 `i32`），以及组件（如果有）的无名 NBT。没有字节表示空物品堆。物品的运行时 ID 是 `id_resolve(REGISTRY_ITEM, ...)` 所给句柄的低 32 位。
+
+| 函数 | 作用 |
+| --- | --- |
+| `live_container`、`live_container_read`、`live_container_set` | 某位置的箱子、熔炉或其他容器：有多少槽位、其中有什么、设置一个槽位。 |
+| `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
+| `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
+| `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
+| `live_craft` | 合成格会产出什么。 |
+| `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
+
+要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。
+
+## 菜单 {#menus}
+
+`live_menu_open(player, menu, title)` 打开菜单并返回其窗口编号。`menu` 可以是任何菜单类型：原版的类型，例如 `REGISTRY_MENU` 中的 `generic_9x1`，对所有客户端都有效。插件自己的类型需要装有该模组的客户端，对其他客户端返回 `unsupported`。标题为空时服务器什么也不发送，供用自己的负载打开界面的插件使用。
+
+服务器只显示收到的内容，自己不保存任何槽位：
+
+| 函数 | 作用 |
+| --- | --- |
+| `live_menu_slots` | 说明每个槽位（包括玩家自己的 36 个）和光标上有什么。客户端会收到有差异的部分。 |
+| `live_menu_slot` | 发送一个槽位。 |
+| `live_menu_number` | 发送菜单的一个数字，例如进度条的数字。 |
+| `live_menu_close` | 关闭菜单，不会有 `menu_close`。 |
+
+每次点击都作为 `menu_click` 到来，带有 `LiveMenuCall`：槽位、按钮和点击种类（一个 `LIVE_MENU_INPUT_*`）。插件移动物品堆，用 `live_player_stack_set` 把玩家的物品堆放入其物品栏，然后再次发送 `live_menu_slots`。服务器已检查该菜单就是玩家打开的菜单，且玩家活着并且不是旁观者。其余的请自行检查：槽位存在，按钮合适，玩家仍在附近，方块仍在那里。拒绝点击之后也要发送 `live_menu_slots`，因为客户端已经在自己那边移动了物品堆。
+
+## 装有模组的客户端 {#clients-with-the-mod}
+
+客户端会说明它认识哪些通道。它在插件命名空间的通道上发送的内容，例如插件 `crystals` 的 `crystals:grow`，无需注册通道就会作为 `LIVE_CALL_PAYLOAD` 到来：玩家的句柄、前面带有长度的通道，然后是数据。这些字节来自客户端，因此请检查其中的每个长度和数字，以及玩家是否可以做它们所要求的事。
+
+要发送负载，请在加载时用 `channel_register` 注册通道，然后：
+
+```calx
+/// Sends a payload to a player's client.
+fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError {
+    let now = try c.live_player(player)
+    try c.custom_payload_send(Connection { raw: now.connection }, channel, data)
+}
+```
+
+两者都需要 `modded_clients`。它在调用结束后发出。要发给所有能看到某个方块或实体的人，请使用 `live_chunk_watchers` 和 `live_watchers`。装有模组的客户端需要的注册表 ID，以及原版客户端看到的替代内容，见[原始数据包和模组客户端](raw-packets.md)。
+
+## 周围的世界 {#the-world-around}
+
+| 函数 | 作用 |
+| --- | --- |
+| `live_worlds`、`live_world` | 已打开的世界，以及某个世界的时间、天气、高度、难度和标志。 |
+| `live_light`、`live_biome` | 某位置的光照和生物群系。 |
+| `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
+| `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
+| `live_loot` | 抽取战利品表。 |
+| `live_portal_exit` | 下界传送门通向哪里。 |
+| `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
+| `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
+| `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
+
+`live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
+
+### 地图上的标记 {#marks-on-maps}
+
+`live_map_mark` 用地图的 ID（即其物品堆的 `minecraft:map_id`）和插件自己的键在地图上放置标记。再次使用同一个键会更改该标记。它的外观是一个 `minecraft:map_decoration_type`，可以是原版的，也可以是插件[注册](registries.md#what-can-be-registered)的。它在距地图中心 63 像素以内时显示，函数会返回它是否显示。`data` 中的字节由插件自行决定，例如标记所代表的方块在哪里。对于插件注册的类型的标记，只有在插件为 `REGISTRY_MAP_DECORATION_TYPE` 调用过 `registry_remap` 之后，才会发送给装有该插件模组的客户端。
+
+标记随地图一起保存。插件没有加载时，标记会保留但不显示。其他插件的标记可以有相同的键，两个插件都看不到也不能更改对方的标记。地图的锁定副本也有这些标记。
+
+在原版中，当地图在某处重新绘制而那里的旗帜已消失时，旗帜会从地图上移除。`map_mark_check` 对标记起同样的作用：当放置标记的那一列方块绘制完成后，它带着地图的 ID、键和 `data` 到来。请查看世界中的方块，如果它不再是原来的样子，就调用 `live_map_unmark` 或 `live_map_mark`。输入：
+
+| 字节 | |
+| --- | --- |
+| 0 到 7 | 世界的句柄，`u64` |
+| 8 到 11 | 地图的 ID，`i32` |
+| 12 到 15 | 键的字节数，`u32` |
+| 从 16 起 | 键，然后是 `data` |
+
+要像旗帜那样用地图点击来放置或移除标记，请对 `minecraft:filled_map` 应答 `use_block`：如果 `live_map_mark_data` 给出的内容与该标记会有的相同，就调用 `live_map_unmark`，否则调用 `live_map_mark`，除非 `live_map` 的 `counted` 超过 256。
+
+## 数据包 {#data-packs}
+
+插件的 `data/` 文件夹是一个[数据包](registries.md#in-a-data-pack)，包含其配方、标签、战利品表和进度。旁边带有 `below_world` 的 `pack.mcmeta` 允许世界自己的数据包更改它们。
+
+| 函数 | 给出 |
+| --- | --- |
+| `live_resources` | 所有数据包中某个文件夹里的文件，例如 `recipe` 或 `recipe/crafting`：每个文件的 ID，例如 `create:recipe/crafting/shaft.json`。 |
+| `live_resource` | 一个文件，取自拥有它的最高层数据包。 |
+| `live_tag` | 标签中的内容，以运行时 ID 表示。 |
+| `live_data_fix` | 把旧版本游戏的结构、文本、方块状态或物品堆更新到当前版本。 |
+
+在 `start` 时读取需要的内容，在 `reload` 时再读一次，不要每刻都读。前两个函数可以读取插件自己的、原版用不到的文件，例如自己机器的配方。不存在的名称会返回 `not_found`，而人们很容易只把它记入日志却从不查看，因此请写一个测试，查找代码中提到的每个标签、声音和进度。
+
+## 普通 API {#the-ordinary-api}
+
+在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。
+
+以下函数不可用，请改用 live 函数：
+
+| 代替 | 它返回 | 使用 |
+| --- | --- | --- |
+| `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
+| `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+
+`command_run_console` 执行的命令也在调用之后运行，因此不能在同一次调用中读取其效果。
+
+加载时注册的内容，例如 `registry_register`、`command_register` 和 `event_subscribe`，在 `LiveCtx` 上没有对应的方法。
+
+插件也可以同时拥有 [`whole_world`](calling-the-host.md#the-whole-world)。这时它的事件、命令和任务可以用普通函数访问整个世界，并能使用实例的内存。它的 live 调用保持不变，在其中 `chunk_load` 和 `player_has_played` 返回 `wrong_scope`。当另一个插件的 `chunk_load` 使区块加载或卸载时，实例会在该插件的调用结束后收到通知。
+
+## 稍后执行 {#later}
+
+- **对于方块**：`live_tick_schedule`，它会调用该方块的 `tick` 回调。
+- **对于实例中的任何内容**：在结构体中保存一个刻数，在 `level_tick` 或 `tick_end` 中递减。这是通常的做法。
+- **使用 `task_schedule`**：任务的调用可以访问实例的内存，但没有 live 作用域，因此只能留下记录。事件、消息以及 `async_file` 和 `async_http` 的结果也是如此。
+
+```calx
+struct Notes {
+    /// Results that came in and wait for the end of the tick.
+    arrived: List<List<u8>> = List<List<u8>>()
+}
+
+impl Notes {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) ! AbiError {
+        if kind == CALL_KIND_ASYNC {
+            // No `live_*` function works here.
+            self.arrived.push(try c.async_result(AsyncOp { raw: u64_le(input, 0) }))
+        } else if kind == CALL_KIND_LIVE and u32.wrap(target) == LIVE_CALL_TICK_END {
+            for one in self.arrived.copy() { try use_result(c, one) }
+            self.arrived.clear()
+        }
+    }
+}
+```
+
+为此，`part_call` 必须转交 `CALL_KIND_ASYNC`；如果插件还使用 `@io` 或 `kit.file`，就需要把自己的操作与它们区分开。
+
+## 限制 {#limits}
+
+| 限制 | |
+| --- | --- |
+| 时间 | 每次调用 60 秒，与插件的刻预算无关。这只用来停止卡住的调用。一刻总共只有 50 毫秒，因此请以几毫秒为目标。这适用于所有能访问实例内存的调用，包括事件和任务，但不包括它的服务和它对其他插件的事件的处理函数，这些调用每次使用[刻预算](capabilities-and-budgets.md#budgets)。`hold_tick` 不会改变这一点，live 调用的时间也不计入拥有它的插件。 |
+| 内存 | `plugin-heap-mb`，默认 256 MiB，或 `plugins/capabilities.toml` 中该插件自己的 `heap-mb`，最高 1024。实例运行期间保存的所有内容都在其中。 |
+| 日志 | 一次调用 128 行或 64 KiB。 |
+| `live_blocks_read` | 4,096 个方块。 |
+| `live_clip` | 每个轴 4,096 个方块。 |
+| `live_collide`、`live_entity_move`、`live_entity_box` | 盒子及其路径覆盖 33,554,432 个方块，且路径在每个轴上为 1,000。 |
+| `live_tick_schedule` | 72,000 刻。 |
+| 位置 | x 和 z 距中心 30,000,000 个方块，y 为 20,000,000。 |
+| NBT | 嵌套 496 层。 |
+
+超过后六项中的任何一项都会返回 `bad_argument`。
+
+使用 `calx build --plugin --release` 构建。Create 插件这样构建后的运行速度大约是调试构建的五倍。
+
+## 线程 {#threads}
+
+实例收到的一切都在服务器线程上运行，一次一个调用，服务器的其余部分等待。它不需要锁。不在该线程上的有：
+
+- 世界生成阶段，在没有实例内存的工作线程上运行，
+- 原始数据包帧，它们有自己的内存，
+- 文件、HTTP、SQL 和套接字工作，其结果以调用的形式返回。
+
+其他插件的 live 调用也不会插到中间。两个有 live 实例的插件按加载顺序轮流运行。
+
+## 常见问题 {#pitfalls}
+
+其中大多数是在把 Create 模组做成插件时遇到的。
+
+- **从不到来的回调。** 它的名称不在定义的 `callbacks` 中。不会有任何提示。
+- **重启后红石信号或盒子消失。** `live_signal_set` 和 `live_block_boxes` 只持续到方块或其区块消失为止。请在 `chunk_load` 时重新设置。
+- **故障后一切都出现两份。** `start` 没有清空已有的内容。见[故障](#faults)。
+- **在循环中变化的列表。** 设置方块可能带来添加和移除方块实体的回调。请遍历副本，并检查每一个是否仍在。
+- **在取出第二个 `live_event` 之前就处理第一个。** 你此时的操作会引发更多回调，顺序就丢失了。先全部取出，再处理。
+- **被未加载的区块切成两半的机器。** 它的另一端读到的是 `not_found`。让它保持原样，在那个区块的 `chunk_load` 时再修正。
+- **数据发送得过于频繁。** 客户端随区块收到方块实体的数据，`chunk_watch` 就在此之前到来。在那里写入会自行变化的内容，例如角度，只对客户端无法推算的更改使用 `send`。
+- **客户端能让插件记住的内容。** 负载可以提到任何位置、玩家或数字。限制为每个玩家保存的数量，并在 `player_leave` 时丢弃。
+- **旧句柄。** 位于另一个世界的实体有另一个句柄。对需要长久保留的内容保存 UUID，并用 `live_entity_by_uuid` 查找。
+- **`craft` 的应答取决于合成格以外的内容。** 服务器会保留每个应答。
+- **对插件自己代码的配方使用 `live_craft`。** live 调用不能在另一个 live 调用中进行，因此 `live_craft` 不会询问 `craft`，也找不到 `recipe_serializer` 带有 `crafting` 的配方。自己进行合成的插件也要尝试这些配方。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
+- **正式使用调试构建。** 见[限制](#limits)。
+
+## 测试 {#testing}
+
+live 实例需要带有世界的服务器，因此[只测试宿主](testing.md)是不够的。请在单独的世界文件夹上启动测试服务器，绝不要用你在意的世界，并通过命令检查：`/setblock`、`/data get block`、`/execute if block`、`/tick step` 和 `/forceload`。`data get block` 显示的就是保存的内容，因此它也测试了 `block_entity_read`。
+
+每个方块实体都值得进行的测试：
+
+1. 放置它，使用它，并将 `/data get block` 与预期比较。
+2. 卸载其区块再重新加载。只有当三个区块以内没有强制加载的区块且附近没有人时，`/forceload remove` 才会卸载区块。
+3. 停止服务器，再启动，然后再次查看。
+4. 带 NBT 的 `/setblock`、带 `strict` 的 `/setblock`，以及 `/clone`。
+5. 故意触发 panic，并确认之后一切照常运行。
+
+在 Calcite 的代码仓库中，`src/test/plugin_live*.calx` 在一个进程中用一个小插件和一个服务器测试 live 函数，由 `src/test/support/live_probe.calx` 进行设置。`src/test/plugin_live_showcase.calx` 运行该示例。
+
+参考文档（英文）：[live](../../../../../docs/plugins/api/live.md)、[布局和常量](../../../../../docs/plugins/api/types.md)。
