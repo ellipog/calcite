@@ -461,6 +461,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `attacker` | [`handle:player`](README.md#handles) | いいえ | 判明している場合、致命傷の原因となった接続中のプレイヤー。討伐者と異なることがあります。 省略できます。 |
 | `direct` | `bool` | いいえ | 原因となったエンティティと直接ダメージを与えたエンティティが両方とも判明している場合、両者が同じかどうか。 省略できます。 |
 | `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.21 で追加。 省略できます。 |
+| `sound` | `str` | はい | 死亡時に鳴る音の ID。`minecraft:entity.zombie.death` など。省略すると何も聞こえません。Calcite 1.21 で追加。 省略できます。 |
+| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`hostile` など。Calcite 1.21 で追加。 省略できます。 |
+| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.21 で追加。 省略できます。 |
+| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.21 で追加。 省略できます。 |
 
 ## entity_heal
 
@@ -877,6 +881,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `respawn_level` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時のレベル。`keep_level` が有効なら使われません。Calcite 1.21 で追加。 省略できます。 |
 | `respawn_total_xp` | `i32` | はい | `respawn_xp` を加える前の、リスポーン時の合計経験値。`keep_level` が有効なら使われません。Calcite 1.21 で追加。 省略できます。 |
 | `revive` | `f32` | はい | 死亡がキャンセルされたときに残る体力。0 より大きく、最大体力以下です。省略すると最大体力になります。Calcite 1.21 で追加。 省略できます。 |
+| `sound` | `str` | はい | 死亡時にほかのプレイヤーに聞こえる音の ID。`minecraft:entity.player.death` など。省略すると何も聞こえません。Calcite 1.21 で追加。 省略できます。 |
+| `sound_category` | `str` | はい | その音の種類。`/playsound` で使う名前で、`player` など。Calcite 1.21 で追加。 省略できます。 |
+| `sound_volume` | `f32` | はい | 音量。通常は 1。Calcite 1.21 で追加。 省略できます。 |
+| `sound_pitch` | `f32` | はい | 音の高さ。通常は 1。Calcite 1.21 で追加。 省略できます。 |
 
 ## player_swing
 
@@ -3346,6 +3354,53 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | モブ。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | トーテムを持っている手。どちらの手にもなければ省略されます。 省略できます。 |
 | `saves` | `bool` | はい | 生き残るかどうか。生き残るとトーテムを消費します。ハンドラーはトーテムがなくても助けられます。 |
+
+## object_damage
+
+落ちているアイテム、経験値オーブ、エンドクリスタルなど、生きていないエンティティがダメージを受ける直前です。ボートとトロッコは `vehicle_damage`、掛けてあるものは `hanging_break`、モブ、防具立て、プレイヤーは `entity_damage` を発火します。キャンセルするとダメージを受けません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | ダメージを受けるもの。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
+| `attacker` | [`handle:entity`](README.md#handles) | いいえ | ダメージを与えたもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
+| `amount` | `f32` | はい | ダメージ。エンドクリスタルは、いくつであっても消えます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
+
+## slime_pieces
+
+スライム、マグマキューブ、硫黄キューブが分裂してできる小さなものが作られ、ワールドに現れる直前です。`slime_split` の後に発火します。ハンドラーが加えた変更は、そのまま反映されて現れます。キャンセルすると何も残りません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `body` | `nbt` | いいえ | 分裂したものの元の姿。形は `entity_body` と同じで、身につけていたものやしていたことは含みません。もうワールドにはいません。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | それがいたワールド。 |
+| `pieces` | [`list:handle:entity`](README.md#handles) | いいえ | 小さなもの。 |
+
+## item_spill
+
+死亡したプレイヤーから、本人が捨てたわけではないアイテムが落ちようとしています。ワールドから取り除かれるときにカーソルやクラフトグリッドにあったもの、またはハンドラーが `player_death` の `drops` に加えたスタックです。キャンセルすると本人に戻ります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 236 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `item` | `item` | はい | アイテムスタック。 |
+| `uuid` | `str` | いいえ | アイテムエンティティが持つことになるUUID。まだワールドにはありません。 省略できます。 |
+| `nbt` | `nbt` | はい | そのエンティティが保存する内容。`item_drop` と同じです。 省略できます。 |
+| `spawns` | `bool` | はい | falseにするとスタックが消えます。キャンセルが優先されます。 省略できます。 |
 
 ## player_join_place
 
