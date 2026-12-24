@@ -86,7 +86,7 @@ A player left.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The quit message, left out to send none. Optional. |
-| `kicked` | `bool` | no | Whether they leave because they were kicked. Left out otherwise. Since 1.21. Optional. |
+| `kicked` | `bool` | no | Whether they leave because they were kicked. Left out otherwise. Since 1.23. Optional. |
 
 ## player_kick
 
@@ -101,8 +101,8 @@ A player is being kicked. Cancelling keeps them.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `reason` | `text` | yes | The reason they see. |
 | `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.21. |
-| `leave_message` | `text` | yes | What everyone else is told as they leave. While a plugin with `whole_world` is loaded the name in it has nothing to click, as on Paper. Leaving it out tells nobody. Since 1.21. Optional. |
-| `cause` | `str` | no | Why: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` where they aren't on an enforced whitelist, `idle` where they've done nothing for too long, or `flying`, where the server kicks somebody who floats for too long. All but the first two only come while a plugin with `whole_world` is loaded. Since 1.21. Optional. |
+| `leave_message` | `text` | yes | What everyone else is told as they leave. While a plugin with `whole_world` is loaded the name in it has nothing to click, as on Paper. Leaving it out tells nobody. Since 1.23. Optional. |
+| `cause` | `str` | no | Why: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` where they aren't on an enforced whitelist, `idle` where they've done nothing for too long, or `flying`, where the server kicks somebody who floats for too long. All but the first two only come while a plugin with `whole_world` is loaded. Since 1.23. Optional. |
 
 ## player_move_block
 
