@@ -5,7 +5,7 @@
 module test.resend
 
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundBlockUpdate, ClientboundLightUpdate}
+import protocol.play.{ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundLightUpdate}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import std.crypto.{RsaKey}
@@ -131,8 +131,50 @@ pub fn main() {
     let often = lights(kept(mut rig, c))
     assert(often.len() >= 3 and often.len() <= 10, "a lamp changed in each of ten ticks, and its light was sent {often.len()} times")
     assert(level_at(often[often.len() - 1].light.block[0].data, 26, -58, 26) == 15, "the last light that was sent is an older one")
+
+    // However long light takes, it's sent with what changed before it was asked for, and no earlier.
+    rig.clients[c].play_bytes = some([])
+    rig.server.stall_light_for_test(true)
+    rig.server.rcon("setblock 26 -58 26 air")
+    _ = rig.server.rcon_reply()
+    rig.server.resend_light_for_test(id, one, -4, -4)
+    for _ in 0..5 { tick_unwaited(mut rig) }
+    assert(lights(rig.clients[c].play_bytes.copy() ?? panic("nothing was kept")).is_empty(), "the light was sent before light had been through what changed")
+    rig.server.stall_light_for_test(false)
+    rig.tick_n(5)
+    let late = lights(kept(mut rig, c))
+    assert(late.len() == 1 and level_at(late[0].light.block[0].data, 26, -58, 26) < 15, "the lamp is gone, and the client was sent {late.len()} light updates")
+
+    // With the light of what changed before it was asked for, however long light takes: a roof over all of it.
+    assert(sky(alone, 24, -60, 24) == 15, "the open chunk was sent with {sky(alone, 24, -60, 24)} for the sky's light")
+    rig.clients[c].play_bytes = some([])
+    rig.server.stall_light_for_test(true)
+    rig.server.rcon("fill 16 -50 16 31 -50 31 stone")
+    _ = rig.server.rcon_reply()
+    rig.server.resend_chunks_for_test(id, [one.pack()])
+    tick_unwaited(mut rig)
+    // And once more for what changes while the first waits.
+    rig.server.rcon("setblock 24 -60 26 glowstone")
+    _ = rig.server.rcon_reply()
+    rig.server.resend_chunks_for_test(id, [one.pack()])
+    for _ in 0..5 { tick_unwaited(mut rig) }
+    let early = rig.clients[c].play_bytes.copy() ?? panic("nothing was kept")
+    assert(chunks(early).is_empty(), "the chunk was sent before light had been through what changed")
+    rig.server.stall_light_for_test(false)
+    rig.tick_n(5)
+    let roofed = kept(mut rig, c)
+    assert(chunks(roofed) == [one], "asked for one chunk twice while light was held, the client was sent {chunks(roofed)}")
+    assert(sky(roofed, 24, -60, 24) == 7, "under the roof the chunk was sent with {sky(roofed, 24, -60, 24)} for the sky's light")
+    assert(block(roofed, 24, -60, 26) != 0, "the chunk came without the last block")
     stopped(mut rig)
     println("ok")
+}
+
+// A tick that doesn't wait for light, which is held.
+fn tick_unwaited(rig: mut Rig) {
+    rig.now += 50000000
+    rig.server.tick(rig.now)
+    rig.wait_step()
 }
 
 // What the client was sent since `play_bytes` was set, which is kept no longer.
@@ -163,6 +205,29 @@ fn changed(packets: List<(i32, List<u8>)>, x: i32, y: i32, z: i32) -> List<i32> 
         }
     }
     return out
+}
+
+// The sky's light at `x`, `y` and `z` in the first chunk among `packets`, or -1 where it has none.
+fn sky(packets: List<(i32, List<u8>)>, x: i32, y: i32, z: i32) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for p in packets {
+        if names[usize.wrap(p.0)] != "level_chunk_with_light" { continue }
+        var r = Reader.new(p.1.copy())
+        let sent = ClientboundLevelChunkWithLight.read(mut r)!
+        let light = sent.light
+        // The first is below the world.
+        let section = ((y + 64) >> 4) + 1
+        if not has_layer(light.sky_mask, section) { return -1 }
+        var before = 0usize
+        for i in 0..section { if has_layer(light.sky_mask, i) { before += 1 } }
+        let at = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+        return (i32(light.sky[before].data[usize.wrap(at >> 1)]) >> ((at & 1) * 4)) & 15
+    }
+    return -1
+}
+
+fn has_layer(mask: List<u8>, i: i32) -> bool {
+    return usize.wrap(i >> 3) < mask.len() and (i32(mask[usize.wrap(i >> 3)]) >> (i & 7)) & 1 != 0
 }
 
 // The block at `x`, `y` and `z` in its chunk among `packets`.
