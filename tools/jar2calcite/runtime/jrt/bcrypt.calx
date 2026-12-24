@@ -1,0 +1,117 @@
+module jrt.bcrypt
+
+import jrt.base.{Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.old_tables.{PI}
+import jrt.vm.{Vm}
+
+// BCrypt, which stores passwords, by Provos and Mazières: Blowfish, whose key is made again and again. Plugins bring it
+// along in Java, as at.favre.lib's, Bouncy Castle's or jBCrypt, and that takes over a second here with the usual cost.
+// `rewrites.calx` has each ask for a `calcite.BCrypt` here instead, for the bytes alone: what's before them, as the
+// version and how long a password may be, stays the plugin's.
+
+/// Blowfish's 18 subkeys, then its four boxes.
+type Key = [u32; 1042]
+
+fn sum(a: u32, b: u32) -> u32 {
+    return u32.wrap(u64(a) + u64(b))
+}
+
+fn half(key: Key, x: u32) -> u32 {
+    let a = key[18 + usize(x >> 24)]
+    let b = key[274 + usize(x >> 16 & 255)]
+    let c = key[530 + usize(x >> 8 & 255)]
+    let d = key[786 + usize(x & 255)]
+    return sum(sum(a, b) ^ c, d)
+}
+
+fn encrypted(key: Key, left: u32, right: u32) -> (u32, u32) {
+    var l = left
+    var r = right
+    for round in 0usize..8 {
+        l ^= key[round * 2]
+        r ^= half(key, l)
+        r ^= key[round * 2 + 1]
+        l ^= half(key, r)
+    }
+    return (r ^ key[17], l ^ key[16])
+}
+
+// The next four bytes of `bytes`, which start again at the end. No bytes at all are zeros.
+fn next_word(bytes: List<u8>, at: mut usize) -> u32 {
+    var out: u32 = 0
+    for _ in 0..4 {
+        out = out << 8 | (if bytes.is_empty() { 0 } else { u32(bytes[at]) })
+        at = if at + 1 >= bytes.len() { 0 } else { at + 1 }
+    }
+    return out
+}
+
+// Mixes a password into the key, and with `salt` that into each block of it as it's encrypted.
+fn mix(key: mut Key, words: [u32; 18], salt: [u32; 4]) {
+    for i in 0usize..18 {
+        key[i] ^= words[i]
+    }
+    var l: u32 = 0
+    var r: u32 = 0
+    for i in 0usize..521 {
+        let from = i % 2 * 2
+        let (a, b) = encrypted(key, l ^ salt[from], r ^ salt[from + 1])
+        l = a
+        r = b
+        key[i * 2] = l
+        key[i * 2 + 1] = r
+    }
+}
+
+fn words_of(bytes: List<u8>) -> [u32; 18] {
+    var out: [u32; 18] = [0; 18]
+    var at: usize = 0
+    for i in 0usize..18 {
+        out[i] = next_word(bytes, mut at)
+    }
+    return out
+}
+
+/// The 24 bytes of a password with a salt of 16, whose key is made `rounds` times.
+pub fn hashed(password: List<u8>, salt: List<u8>, rounds: i64) -> List<u8> {
+    var key: Key = PI
+    let words = words_of(password)
+    let salted = words_of(salt)
+    let nothing: [u32; 4] = [0; 4]
+    mix(mut key, words, [salted[0], salted[1], salted[2], salted[3]])
+    for _ in 0..rounds {
+        mix(mut key, words, nothing)
+        mix(mut key, salted, nothing)
+    }
+    let text = "OrpheanBeholderScryDoubt".to_bytes()
+    var out: List<u8> = []
+    var at: usize = 0
+    for _ in 0..3 {
+        var l = next_word(text, mut at)
+        var r = next_word(text, mut at)
+        for _ in 0..64 {
+            let (a, b) = encrypted(key, l, r)
+            l = a
+            r = b
+        }
+        for w in [l, r] {
+            out.extend([u8.wrap(w >> 24), u8.wrap(w >> 16), u8.wrap(w >> 8), u8.wrap(w)])
+        }
+    }
+    return out
+}
+
+//@ calcite/BCrypt.raw([B[BJ)[B
+pub fn raw(vm: mut Vm, password: Ref, salt: Ref, rounds: i64) -> Ref ! Thrown {
+    let secret = try byte_array(vm, password)
+    let with = try byte_array(vm, salt)
+    if with.len() != 16 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "bad salt length")
+    }
+    if rounds < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "rounds must not be negative")
+    }
+    return new_byte_array(mut vm, hashed(secret, with, rounds))
+}
