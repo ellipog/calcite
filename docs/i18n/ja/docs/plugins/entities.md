@@ -202,6 +202,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `goals_out` | 読み込まれている間、モブからゴールを取り除きます。`name` のもの、`controls` のどれかを使うもの、またはすべてです。 | `get_goals` と同じ `name` と、`controls`（1 移動、2 視線、4 ジャンプ、8 標的の合計）。`priority` を付けると、その優先度のものだけです。 |
 | `goal` | プラグイン自身が動かすゴールのために、モブのゴールの中に場所を取ります。`wants` で操作を持っている間、`priority` の数がより大きいゴールはその操作を得られません。 | プラグインが選ぶ番号 `id`、`priority`、`controls`、`wants`。`gone` で場所を手放します。`firm` は、動いている間ほかのゴールに操作を取らせません。`name` を付けると、`PanicGoal` のような Minecraft 自身のゴールになり、サーバーが動かします。`speed`、`interval`、`chance`、`distance`、`up`、`within`、`of` と、はい・いいえの `level`、`checks_idle`、`follows_unseen`、`alerts`、`must_see` から作られます。`of` は探す種類のリストで、`mobs` はすべてです。 |
 | `move` | 途中のブロックが許すところまで、モブをすぐに動かします。 | 3 つの double の `by`。 |
+| `travel` | モブを自身の tick と同じように、`speed` に従って水中や空中で、段差も上りながら動かします。 | 3 つの double の `by`。横、上、前の順です。 |
 
 プレイヤー用のもの：
 
@@ -297,10 +298,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- |
 | プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。読み取り専用は、`view_distance` で設定した値の `view_chunks`。 |
 | プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
-| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手。 |
+| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手。`ticks_itself` を 0 にするとサーバーは tick せず、プラグインが変えるまでそのままです。`step_height` は上れる段差の高さで、生き物では代わりに属性が決めます。 |
 | モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。`moves_to` はまっすぐ向かう先と速さで、4 つの double です。空のリストで止まります。`behaviors` は頭脳にすることがあるかどうかで、0 ですべて取り除きます。変更専用: `strafes` は前と横に動く量で 2 つの float、`jumps` は 1 でジャンプさせます。読み取り専用: `moves` と `looks` はまっすぐ向かっているか、どこかを見ているか、`looks_to` は見ている先です。 |
-| モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` と `head_yaw` は体と頭の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
-| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 |
+| モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` と `head_yaw` は体と頭の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。`forwards`、`sideways`、`upwards` は進もうとする向きで、`speed` はその速さです。`travels` を 0 にすると、向きは決めても自分では動きません。`travel` で動かすプラグインのためのものです。`hurt_ticks` はあとどれだけ傷ついて見えるか。`steps_heard` を 0 にすると足音が消えます。変更専用は、足音にする音の `step_sound`。読み取り専用は、音のない歩数の `steps`。 |
+| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。変更専用は `ambient_sound`、`hurt_sound`、`death_sound` で、元の音の代わりにする音の ID です。空の文字列なら無音です。 |
 | ウマの仲間 | `rearing`。`most_temper` は気性の上限で、100、ラマは 30。 |
 | ラマ | ついて行く相手 `caravan_head` と、ついて来る相手 `caravan_tail`。 |
 | ブタ、ストライダー | `boost_ticks` は加速が続く時間、`boosted_ticks` はそのうち過ぎた分。ストライダーには `shivering` もあります。 |
