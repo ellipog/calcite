@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 結果: `bytes`. NBT複合タグ。`recipe`はレシピのID、`result`はできるアイテムスタック、`remaining`は空のバケツなど、グリッドに残るスタックをスロットごとに持ちます。
 
+## advancement_load
+
+サーバーの実行中に進捗を追加します。同じ呼び出しの中ですぐに読んだり達成させたりでき、クライアントにはティックの終わりに伝わります。それまでに達成させていれば通知も出ます。`keep` は、Paper と同じようにワールドのデータパック `bukkit` に残すかどうかです。残さないものは `/reload` か再起動までです。同じ ID のものがあれば `conflict`、進捗でない場合や、`keep` で ID がファイル名にできない場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+| `json` | `str` | 進捗。データパックのファイルと同じ JSON です。 |
+| `keep` | `bool` | ワールドに残すかどうか。 |
+
+成功時は 0 を返します。
+
+## advancement_remove
+
+`advancement_load` でワールドに残した進捗を取り除きます。Paper と同じように、進捗そのものは `/reload` か再起動まであるので、まだプレイヤーに達成させられます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bool`. ワールドに残っていたかどうか。
+
 ## brew_mix_add
 
 サーバーの稼働中に醸造台の調合を追加します。材料を1つ使い、受け付けた瓶をそれぞれ結果に変えます。調合はレシピより先に、最後に追加したものから順に調べられます。レシピの一覧には入りませんが、`recipe_read`と`recipe_remove`はそのIDを受け付けます。再起動、`brew_mix_remove`、プラグインの再読み込みまで残ります。同じIDの調合かレシピがあれば`conflict`、調合でなければ`bad_argument`。

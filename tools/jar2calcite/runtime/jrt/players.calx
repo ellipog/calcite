@@ -2,16 +2,17 @@ module jrt.players
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{plain_component}
-import jrt.classes.{CRAFT_BLOCK_COMMAND_SENDER, CRAFT_ENTITY, CRAFT_MINECART_COMMAND, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_SERVER, ENTITY_TELEPORT_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LISTENING_SENDER, OFFLINE_PLAYER, PLAYER_TELEPORT_EVENT, TELEPORT_CAUSE, TERMINAL_CONSOLE_COMMAND_SENDER}
+import jrt.classes.{CRAFT_BLOCK_COMMAND_SENDER, CRAFT_ENTITY, CRAFT_MINECART_COMMAND, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_REMOTE_CONSOLE_COMMAND_SENDER, CRAFT_SERVER, ENTITY_TELEPORT_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LISTENING_SENDER, OFFLINE_PLAYER, PLAYER_TELEPORT_EVENT, TELEPORT_CAUSE, TERMINAL_CONSOLE_COMMAND_SENDER}
 import jrt.component.{like}
 import jrt.entities
 import jrt.entities.{GONE, NAME, body_of, info, kind_of, last_place, loaded_ref, note}
 import jrt.entity_host.{move_to as put_there}
-import jrt.entity_kinds.{english, type_ref}
+import jrt.entity_kinds.{type_ref}
+import jrt.entity_names.{type_name, type_words}
 import jrt.entity_values.{custom_name_text, saved_component}
 import jrt.enums_bukkit.{game_mode, game_mode_number, known, sound_key}
 import jrt.events.{CAUSE, FROM, TO, fire, is_cancelled, new_event}
-import jrt.game.{PLAYERS, component, json_of, need, need_there, table_in}
+import jrt.game.{ENGLISH, PLAYERS, component, in_language, json_of, need, need_there, table_in}
 import jrt.outside.{EntityInfo, Experience, Place, TitleTimes, Uuid}
 import jrt.locations.{check_finite, clone_location, spot}
 import jrt.legacy.{last_colors, message_json, section_component, section_text, text_json}
@@ -48,11 +49,11 @@ pub fn is_command_block(vm: Vm, o: Ref) -> bool {
 /// Whether it's the console, or a sender that may do what the console may.
 pub fn is_console(vm: Vm, o: Ref) -> bool {
     let class = vm.class_at(o)
-    return class == TERMINAL_CONSOLE_COMMAND_SENDER or class == LISTENING_SENDER
+    return class == TERMINAL_CONSOLE_COMMAND_SENDER or class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER or class == LISTENING_SENDER
 }
 
 /// Who runs a command.
-pub enum Who { Console, Player(Uuid) }
+pub enum Who { Console, Rcon, Player(Uuid) }
 
 // Finding them.
 
@@ -141,6 +142,7 @@ pub fn console(vm: mut Vm) -> Ref {
 pub fn sender(vm: mut Vm, who: Who) -> Ref {
     return match who {
         Console => console(mut vm),
+        Rcon => vm.single(CRAFT_REMOTE_CONSOLE_COMMAND_SENDER),
         Player(id) => player_ref(mut vm, id),
     }
 }
@@ -224,6 +226,9 @@ pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if class == TERMINAL_CONSOLE_COMMAND_SENDER {
         return vm.new_text("CONSOLE")
     }
+    if class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
+        return vm.new_text("Rcon")
+    }
     if class == LISTENING_SENDER {
         return vm.new_text("FeedbackForwardingSender")
     }
@@ -242,7 +247,7 @@ pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     }
     let kind = try kind_of(mut vm, this)
     // One with commands is called what a command block is.
-    let words = if kind == "minecraft:command_block_minecart" { String("@") } else { english(mut vm, kind) }
+    let words = if kind == "minecraft:command_block_minecart" { String("@") } else { try type_words(mut vm, this, kind) }
     return vm.new_text(words)
 }
 
@@ -260,8 +265,14 @@ pub fn name_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         if given != NULL {
             return given
         }
+        let kind = try kind_of(mut vm, this)
+        if kind != "minecraft:command_block_minecart" {
+            let name = try type_name(mut vm, this, kind)
+            return component(mut vm, some(name))
+        }
     }
     let name = try name_text(mut vm, this)
+
     return component(mut vm, some(plain_component(name)))
 }
 
@@ -308,7 +319,11 @@ pub fn set_display_name_text(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 //@ org/bukkit/entity/Entity.getUniqueId()Ljava/util/UUID;
 //@ org/bukkit/entity/AnimalTamer.getUniqueId()Ljava/util/UUID;
 pub fn get_unique_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let who = try uuid_of(vm, this)
+    var who = try uuid_of(vm, this)
+    if let i = vm.host.unborn.position(|u| u.id == who) {
+        // One that's to have the ID of one that's still there.
+        who = vm.host.unborn[i].wanted ?? who
+    }
     return new_uuid(mut vm, who)
 }
 
@@ -324,7 +339,12 @@ pub fn is_connected(vm: Vm, this: Ref) -> bool ! Thrown {
 
 //@ org/bukkit/OfflinePlayer.hasPlayedBefore()Z
 pub fn has_played_before(vm: Vm, this: Ref) -> bool ! Thrown {
-    return vm.host.has_played(try uuid_of(vm, this))
+    let who = try uuid_of(vm, this)
+    // The file of who's logging in isn't read yet.
+    if vm.is_a(this, CRAFT_PLAYER) and vm.host.is_arriving(who) {
+        return false
+    }
+    return vm.host.has_played(who)
 }
 
 //@ org/bukkit/OfflinePlayer.getPlayer()Lorg/bukkit/entity/Player;
@@ -401,7 +421,14 @@ pub fn get_server(vm: mut Vm, _this: Ref) -> Ref {
 pub fn send_json(vm: mut Vm, to: Ref, json: String) ! Thrown {
     let class = try vm.class_of(to)
     if class == TERMINAL_CONSOLE_COMMAND_SENDER {
-        vm.host.send_console(json)
+        let said = try in_language(mut vm, json.copy(), ENGLISH)
+        vm.host.send_console(said)
+    } else if class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
+        let said = try in_language(mut vm, json.copy(), ENGLISH)
+        let told = component(mut vm, some(said))
+        let held = try section_text(mut vm, told)
+        let text = try vm.text(held)
+        vm.host.reply(rcon_answer(text))
     } else if class == LISTENING_SENDER {
         let told = component(mut vm, some(json.copy()))
         let listener = vm.peek_r(to, 0)
@@ -410,12 +437,67 @@ pub fn send_json(vm: mut Vm, to: Ref, json: String) ! Thrown {
         vm.host.reply(json)
     } else if try is_here(vm, to) {
         let who = try uuid_of(vm, to)
-        vm.host.send(who, json)
+        let said = try as_sent(mut vm, who, json.copy())
+        vm.host.send(who, said)
     }
 }
 
-/// Sends text with `§` codes, a message a line.
+// What RCON is answered, as recorded of Paper: the text with its `§` codes, and a line break after each message.
+fn rcon_answer(text: String) -> String {
+    return plain_component("{text}\n")
+}
+
+/// The JSON of a component as Paper sends it to a player: with the words of the plugin's own translations, in the
+/// language of their client.
+pub fn as_sent(vm: mut Vm, who: Uuid, json: own String) -> String ! Thrown {
+    if let _ = vm.translate {
+        let language = language_of(vm, who)
+        return try in_language(mut vm, json, language)
+    }
+    return json
+}
+
+/// The language of a player's client, such as `de_de`.
+pub fn language_of(vm: Vm, who: Uuid) -> String {
+    return vm.host.client_option(who, "locale").as_str() ?? ENGLISH
+}
+
+/// The language that the clients of all these players have, or English if they haven't the same: for a text that the
+/// server shows to several as one.
+pub fn language_of_all(vm: Vm, players: List<Ref>) -> String {
+    var found: String? = none
+    if let _ = vm.translate {
+        for p in players {
+            let ok(who) = uuid_of(vm, p) else continue
+            let one = language_of(vm, who)
+            if let other = found {
+                if other != one {
+                    return ENGLISH
+                }
+            }
+            found = some(one)
+        }
+    }
+    return found ?? ENGLISH
+}
+
+/// The same of one that may not be there.
+pub fn part_sent(vm: mut Vm, who: Uuid, json: own String?) -> String? ! Thrown {
+    return if let text = json { some(try as_sent(mut vm, who, text)) } else { none }
+}
+
+/// Sends text with `§` codes: a message a line, and to the console and RCON one with its line breaks.
 pub fn send_text(vm: mut Vm, to: Ref, text: String) ! Thrown {
+    let class = try vm.class_of(to)
+    if class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
+        vm.host.reply(rcon_answer(text))
+        return
+    }
+    if class == TERMINAL_CONSOLE_COMMAND_SENDER {
+        let json = try text_json(mut vm, text)
+        try send_json(mut vm, to, json)
+        return
+    }
     for json in try message_json(mut vm, text) {
         try send_json(mut vm, to, json)
     }
@@ -482,7 +564,8 @@ pub fn send_action_bar(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
     let json = (try json_of(vm, one)) ?? ""
     if try is_here(vm, this) {
         let who = try uuid_of(vm, this)
-        vm.host.action_bar(who, json)
+        let said = try as_sent(mut vm, who, json)
+        vm.host.action_bar(who, said)
     }
 }
 
@@ -507,7 +590,9 @@ pub fn show_title(vm: mut Vm, this: Ref, title: Ref) ! Thrown {
     let times: TitleTimes? = if held == NULL { none } else { some(TitleTimes { fade_in: ticks(vm, held, 0), stay: ticks(vm, held, 1), fade_out: ticks(vm, held, 2) }) }
     if try is_here(vm, this) {
         let who = try uuid_of(vm, this)
-        vm.host.show_title(who, first, second, times)
+        let over = try part_sent(mut vm, who, first)
+        let under = try part_sent(mut vm, who, second)
+        vm.host.show_title(who, over, under, times)
     }
 }
 
@@ -746,6 +831,10 @@ fn move_to(vm: mut Vm, this: Ref, to: Ref, cause: Ref) -> bool ! Thrown {
         return put_there(mut vm.host, who, there)
     }
     if not (try is_here(vm, this)) or (try health(mut vm, this)) <= 0.0 {
+        return false
+    }
+    // They sleep on, and nobody hears of it.
+    if try entities.is_so(mut vm, "sleeping", this) {
         return false
     }
     let event = new_event(mut vm, PLAYER_TELEPORT_EVENT, this)

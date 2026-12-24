@@ -3,19 +3,25 @@ module jrt.block_acts
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{new_data, state_of}
 import jrt.block_events.{SIDES, actor, block_in}
-import jrt.classes.{BELL_RESONATE_EVENT, BLOCK_BREAK_BLOCK_EVENT, BLOCK_COOK_EVENT, BLOCK_DESTROY_EVENT, BLOCK_FACE, BREWING_START_EVENT, CAMPFIRE_START_EVENT, CRAFTER_CRAFT_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, NOTE_PLAY_EVENT, PAPER_BELL_RING_EVENT}
+import jrt.classes.{BEACON_ACTIVATED_EVENT, BEACON_DEACTIVATED_EVENT, BELL_REVEAL_RAIDER_EVENT, BLOCK_BREAK_PROGRESS_UPDATE_EVENT, BLOCK_CAN_BUILD_EVENT, BLOCK_FAILED_DISPENSE_EVENT, SCULK_BLOOM_EVENT, SPAWN_CHANGE_EVENT, BELL_RESONATE_EVENT, BLOCK_BREAK_BLOCK_EVENT, BLOCK_COOK_EVENT, BLOCK_DESTROY_EVENT, BLOCK_FACE, BREWING_START_EVENT, CAMPFIRE_START_EVENT, CRAFTER_CRAFT_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, NOTE_PLAY_EVENT, PAPER_BELL_RING_EVENT}
 import jrt.block_looks.{instrument_named, name_of_instrument, new_note}
+import jrt.deeds.{hand_in}
 import jrt.enums_bukkit.{known}
+import jrt.entities.{uuid_of}
+import jrt.entity_events.{block_in as block_near, entity_in, player_in}
 import jrt.entity_host.{spawn}
+import jrt.game.{elements}
 import jrt.events.{new_event}
 import jrt.happenings.{Happening, Reply}
 import jrt.loot.{items_of, say_loot}
-import jrt.outside.{Place}
+import jrt.locations.{new_location}
+import jrt.outside.{Place, Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{entity_ref}
 import jrt.recipes.{get_cooking_time}
-import jrt.vm.{Vm}
+import jrt.vm.{Vm, int}
 import jrt.work_events.{item_in, recipe_in, say_flag, say_int, say_item}
+import jrt.worlds.{world_ref}
 import std.nbt.{Tag}
 
 // What crafters, campfires, brewing stands, note blocks and bells do, and blocks that break without anybody
@@ -182,8 +188,107 @@ pub fn rings(vm: mut Vm, e: Happening, reply: mut Reply) {
             let list = vm.new_list(all.filter(|o| o != NULL))
             vm.put_r(event, 2, list)
             _ = tell(mut vm, event)
+            reveals(mut vm, e, mut reply, block, list)
         },
     }
+}
+
+// Asks about each of the raiders in `list`, and says who's left.
+fn reveals(vm: mut Vm, e: Happening, reply: mut Reply, block: Ref, list: Ref) {
+    let ok(now) = elements(mut vm, list) else return
+    var lit: List<Uuid> = []
+    for who in now {
+        if who == NULL { continue }
+        let event = new_event(mut vm, BELL_REVEAL_RAIDER_EVENT, block)
+        vm.put_r(event, 2, who)
+        if tell(mut vm, event) { continue }
+        if let ok(id) = uuid_of(vm, who) { lit.push(id) }
+    }
+    let Tag.List(had) = e.tag("entities") ?? Tag.End else return
+    var left: List<Tag> = []
+    for one in had {
+        let raw = one.as_int() else continue
+        let who = vm.host.uuid_of_entity(u64.wrap(raw)) else continue
+        if lit.contains(who) { left.push(one.copy()) }
+    }
+    if left.len() != had.len() { reply.set("entities", Tag.List(left)) }
+}
+
+// What beacons, dispensers and catalysts do.
+
+//@on block_act io/papermc/paper/event/block/BeaconActivatedEvent io/papermc/paper/event/block/BeaconDeactivatedEvent io/papermc/paper/event/block/BlockFailedDispenseEvent org/bukkit/event/block/SculkBloomEvent
+pub fn acts(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    match e.text("what") ?? "" {
+        "beacon_on" => {
+            let event = new_event(mut vm, BEACON_ACTIVATED_EVENT, block)
+            _ = tell(mut vm, event)
+        },
+        "beacon_off" => {
+            let event = new_event(mut vm, BEACON_DEACTIVATED_EVENT, block)
+            _ = tell(mut vm, event)
+        },
+        "dispense_fail" => {
+            let event = new_event(mut vm, BLOCK_FAILED_DISPENSE_EVENT, block)
+            vm.put_i(event, 2, int(e.flag("effect")))
+            _ = tell(mut vm, event)
+            say_flag(vm, e, mut reply, "effect", event, 2)
+        },
+        "bloom" => {
+            let event = new_event(mut vm, SCULK_BLOOM_EVENT, block)
+            vm.put_i(event, 2, e.int("charge") ?? 0)
+            if tell(mut vm, event) { reply.cancel() }
+            say_int(vm, e, mut reply, "charge", event, 2)
+        },
+        _ => {},
+    }
+}
+
+// Whether a block fits, and the cracks in one.
+
+//@on block_can_build org/bukkit/event/block/BlockCanBuildEvent
+pub fn can_build(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let player = player_in(mut vm, e, "player")
+    if player == NULL { return }
+    let block = block_near(mut vm, e, "pos", player)
+    if block == NULL { return }
+    let event = new_event(mut vm, BLOCK_CAN_BUILD_EVENT, block)
+    vm.put_r(event, 2, player)
+    let data = new_data(mut vm, e.int("state") ?? 0)
+    vm.put_r(event, 3, data)
+    let hand = hand_in(mut vm, e)
+    vm.put_r(event, 4, hand)
+    vm.put_i(event, 2, int(e.flag("allowed")))
+    _ = tell(mut vm, event)
+    say_flag(vm, e, mut reply, "allowed", event, 2)
+}
+
+//@on block_crack io/papermc/paper/event/block/BlockBreakProgressUpdateEvent
+pub fn cracks(vm: mut Vm, e: Happening) {
+    let stage = e.int("stage") ?? -1
+    let block = block_in(mut vm, e, "pos") else return
+    let digger = player_in(mut vm, e, "player")
+    let who = if digger != NULL { digger } else { entity_in(mut vm, e, "entity") }
+    if who == NULL { return }
+    let event = new_event(mut vm, BLOCK_BREAK_PROGRESS_UPDATE_EVENT, block)
+    vm.put_r(event, 2, who)
+    vm.put_f(event, 2, f32.nearest(stage.max(0).min(10)) / 10.0)
+    _ = tell(mut vm, event)
+}
+
+// The world's spawn.
+
+//@on spawn_change org/bukkit/event/world/SpawnChangeEvent
+pub fn spawn_moved(vm: mut Vm, e: Happening) {
+    let id = e.world(vm, "world") else return
+    let old = e.world(vm, "was_world") else return
+    let (x, y, z) = e.block("was") else return
+    let world = world_ref(mut vm, id)
+    let event = new_event(mut vm, SPAWN_CHANGE_EVENT, world)
+    let there = world_ref(mut vm, old)
+    let was = new_location(mut vm, there, (f64(x), f64(y), f64(z)), f32.nearest(e.decimal("was_yaw") ?? 0.0), f32.nearest(e.decimal("was_pitch") ?? 0.0))
+    vm.put_r(event, 2, was)
+    _ = tell(mut vm, event)
 }
 
 fn plays(vm: mut Vm, e: Happening, reply: mut Reply, block: Ref) {

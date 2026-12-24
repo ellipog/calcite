@@ -203,3 +203,21 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 結果: [`layout:PluginLimits`](types.md#pluginlimits). 上限。
+
+## console_send
+
+コンソールにメッセージを送ります。サーバー自身のログと同じく、プラグイン名の付かない 1 行です。色を表示できるコンソールではメッセージの色が付き、ログファイルにはテキストだけが残ります。翻訳可能な部分はサーバーの言語になります。1 回の呼び出しが 1 行になり、メッセージの改行はそのまま残ります。`log` と同じく、1 回の呼び出しで書けるログの量に数えられます。コマンドへの返答には、RCON にも届く `command_reply` を使ってください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.23 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `message` | `bytes` | メッセージを表す NBT テキストコンポーネント。 |
+
+成功時は 0 を返します。

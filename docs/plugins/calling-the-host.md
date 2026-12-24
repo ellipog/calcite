@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | How much memory the plugin may have and how much of the stack a call may use, both in bytes. The stack is 0 for a native plugin. | |
 | `last_error` | Why the last failed call in this handler failed, in words, or an empty string. | |
 | `log` | Writes a line to the server log under the plugin's ID, at a `LOG_LEVEL_*`. | `budget_exceeded` past 128 lines or 64 KiB in one handler. |
+| `console_send` | Writes a message to the console as it is, colors included, without the plugin's ID. The log file has its text. To answer a command, use `command_reply`. | As `log`, and `bad_argument` if it isn't a text component. |
 | `plugin_id` | The plugin's ID from `plugin.toml`. | |
 | `invocation_input` | The bytes the host passed to this call. The attributes read it for you. | |
 | `invocation_output` | Sets this call's result, such as a provider operation's answer. The attributes set it for you. | |
@@ -132,6 +133,7 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `player_has_played` | Whether a player has been on the server before. Also in the net scope. | |
 | `players_known` | Everybody with saved data on the server, with when they were last saved. It reads the names of the files, so not every tick. Only in the server scope. | |
 | `chunk_load` | Loads a chunk before it returns, making it if nothing has. The server waits for it, off the plugin's budgets. 0 where it can't wait, as in the middle of an entity's tick, or once this tick has waited 15 seconds for plugins' [files](data-and-config.md) and chunks. The chunk may be there in a later tick. Needs `world_write`. Only in the server scope. | `stale_handle` for a world that isn't loaded. `bad_argument` past the world's edge. `unsupported` in a native plugin, for a chunk that isn't loaded. |
+| `chunks_load` | Loads up to 4096 chunks as `chunk_load` loads one, and makes the new ones side by side. Returns how many of them are loaded then. | As `chunk_load`, but always `unsupported` in a native plugin. `budget_exceeded` for more. |
 | `world_uuid` | A world's own UUID, the same after a restart. Bukkit's `uid.dat` in the world's folder gives it where there is one. Also in the region and global scopes. | `wrong_phase` during the load. `stale_handle` |
 | `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region, global and net scopes. | `wrong_phase` during the load. |
 | `player_sound`, `world_sound` | Play a sound named as `/playsound` names it, under a `SOUND_CATEGORY_*` slider. Also in the region scope. | `bad_argument` for a name that isn't an ID or an unknown slider. |

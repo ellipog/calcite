@@ -3,7 +3,7 @@ module jrt.entity_host
 import calcite.{Entity, EntitySnapshot, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
 import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
-import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Hurt, Modifier, RayHit, Seen, changed, merged, respawn_in, saved_attribute, tag_at, tag_of, tag_uuid, uuid_tag, with_attribute}
+import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Found, Hurt, Modifier, RayHit, Seen, Times, changed, merged, respawn_in, saved_attribute, tag_at, tag_of, tag_uuid, times_in, uuid_tag, with_attribute}
 import jrt.host.{Host, theirs}
 import jrt.outside.{Place, Uuid}
 import jrt.potions.{effect_tag, tag_effect}
@@ -306,9 +306,17 @@ pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
         let usual = kind_attributes(h, u.kind)
         return saved_attribute(u.tag, key, if let base = usual.find(key) { some(base) } else { none })
     }
-    let ok(bytes) = h.ctx().entity_attribute(e, key) else return none
-    let ok(t) = from_bytes(bytes) else return none
-    var out = AttributeState { base: decimal(t, "base", 0.0), value: decimal(t, "value", 0.0), modifiers: [] }
+    var t = Tag.End
+    var start = 0.0
+    if let ok(bytes) = h.ctx().entity_attribute(e, key) {
+        let ok(read) = from_bytes(bytes) else return none
+        t = read
+    } else {
+        // One the plugin gave it in this call comes once that's over.
+        let given = given_now(h, who, key) else return none
+        start = given
+    }
+    var out = AttributeState { base: decimal(t, "base", start), value: decimal(t, "value", start), modifiers: [] }
     if let List(all) = t.get("modifiers") ?? Tag.End {
         for m in all {
             let id = if let String(s) = m.get("id") ?? Tag.End { s } else { continue }
@@ -328,11 +336,23 @@ pub fn attribute(h: Host, who: Uuid, key: String) -> AttributeState? {
     return some(out)
 }
 
+fn given_now(h: Host, who: Uuid, key: String) -> f64? {
+    for (of, which, change) in h.waiting.attributes {
+        if let Register(base) = change {
+            if of == who and which == key {
+                return some(base)
+            }
+        }
+    }
+    return none
+}
+
 pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeChange) -> bool {
     if handle(h, who) == none {
         let at = h.unborn.position(|u| u.id == who) else return false
         let usual = kind_attributes(h, h.unborn[at].kind)
-        let base = usual.find(key) else return false
+        let given = if let Register(b) = change { some(b) } else { saved_attribute(h.unborn[at].tag, key, none)?.base }
+        let base = (usual.get(key) ?? given) else return false
         let had = saved_attribute(h.unborn[at].tag, key, some(base)) else return false
         let to = if let Reset = change { AttributeChange.Base(base) } else { change.copy() }
         h.unborn[at].tag = with_attribute(h.unborn[at].tag, key, changed(had, to))
@@ -354,6 +374,7 @@ pub fn change_attribute(h: mut Host, who: Uuid, key: String, change: AttributeCh
         },
         Remove(id) => fields.push(("remove", Tag.String(id.copy()))),
         Reset => fields.push(("reset", flag(true))),
+        Register(_) => fields.push(("register", flag(true))),
     }
     if act(mut h, who, "attribute", fields) == none {
         return false
@@ -536,14 +557,10 @@ pub fn hurt(h: mut Host, who: Uuid, blow: Blow) -> Hurt {
         }
     }
     let said = act(mut h, who, "hurt", fields) else return Hurt.Nothing
-    if blow.waits {
-        h.waiting.save(who, tag_of("Health", Tag.Float(0.0)))
-        return Hurt.Died
-    }
     // Another plugin may have a say in it, or it's in the middle of an event.
-    if h.waiting.is_later {
+    if blow.waits or h.waiting.is_later {
         h.waiting.save(who, tag_of("Health", Tag.Float(blow.leaves)))
-        return Hurt.Hurt
+        return if blow.leaves <= 0.0 { Hurt.Died } else { Hurt.Hurt }
     }
     if whole(said, "dead", 0) == 1 {
         return Hurt.Died
@@ -555,9 +572,13 @@ pub fn late_for(h: Host) -> str {
     return if not h.waiting.is_later { "" } else if h.in_event { "in an event" } else { "others listen" }
 }
 
-pub fn kill(h: mut Host, who: Uuid) -> bool {
+pub fn kill(h: mut Host, who: Uuid, kind: str) -> bool {
     // It waits for the call to be over, so that the death is told.
-    let is_done = act(mut h, who, "kill", [("after", flag(true))]) != none
+    var fields: List<(str, Tag)> = [("after", flag(true))]
+    if kind != "" {
+        fields.push(("type", Tag.String(String(kind))))
+    }
+    let is_done = act(mut h, who, "kill", fields) != none
     h.waiting.save(who, tag_of("Health", Tag.Float(0.0)))
     return is_done
 }
@@ -586,11 +607,13 @@ pub fn strike(h: mut Host, who: Uuid, whom: Uuid) -> bool {
 }
 
 pub fn walk(h: mut Host, who: Uuid, to: (f64, f64, f64)?, speed: f64) -> bool {
-    var fields: List<(str, Tag)> = [("speed", Tag.Float(f32.nearest(speed)))]
+    var fields: List<(str, Tag)> = [("speed", Tag.Double(speed))]
     if let p = to {
         fields.push(("to", list_of(p)))
     }
-    return act(mut h, who, "walk", fields) != none
+    let said = act(mut h, who, "walk", fields) else return false
+    // Whether there's a way there.
+    return if let goes = said.get("goes") { (goes.as_int() ?? 0) != 0 } else { true }
 }
 
 pub fn look_at(h: mut Host, who: Uuid, at: (f64, f64, f64)) -> bool {
@@ -705,6 +728,35 @@ pub fn respawn_place(h: Host, who: Uuid) -> Place? {
     return some(Place { world: id, x: at[0].as_float() ?? 0.0, y: at[1].as_float() ?? 0.0, z: at[2].as_float() ?? 0.0, yaw: f32.nearest(decimal(said, "yaw", 0.0)), pitch: f32.nearest(decimal(said, "pitch", 0.0)) })
 }
 
+/// Has the server find where a dead player comes back.
+pub fn find_comeback(h: mut Host, who: Uuid) -> Found {
+    var found = Found { said: Tag.End }
+    if let said = act(mut h, who, "respawn", [("ask", Tag.Byte(1))]) {
+        found.is_later = h.waiting.is_later
+        let world = h.world_of(u64.wrap((said.get("world") ?? Tag.End).as_int() ?? 0))
+        if let List(at) = said.get("at") ?? Tag.End {
+            if at.len() == 3 and world != none {
+                found.at = some(Place { world: world!, x: at[0].as_float() ?? 0.0, y: at[1].as_float() ?? 0.0, z: at[2].as_float() ?? 0.0, yaw: f32.nearest(decimal(said, "yaw", 0.0)), pitch: f32.nearest(decimal(said, "pitch", 0.0)) })
+            }
+        }
+        found.said = said
+    }
+    return found
+}
+
+/// Has them come back there, and says whether they did.
+pub fn come_back(h: mut Host, who: Uuid, to: Place) -> bool {
+    var fields: List<(str, Tag)> = [("go", Tag.Byte(1))]
+    if let world = h.world(to.world) {
+        fields.push(("world", long(world.raw)))
+        fields.push(("at", Tag.List([Tag.Double(to.x), Tag.Double(to.y), Tag.Double(to.z)])))
+        fields.push(("yaw", Tag.Float(to.yaw)))
+        fields.push(("pitch", Tag.Float(to.pitch)))
+    }
+    let said = act(mut h, who, "respawn", fields) else return false
+    return (said.get("back") ?? Tag.End).as_int() == some(1)
+}
+
 /// What the server answers to what's asked of no world in particular.
 fn ask_server(h: Host, what: str, fields: List<(str, Tag)>) -> Tag? {
     let w = h.world("minecraft:overworld") else return none
@@ -717,9 +769,9 @@ pub fn saved_player(h: Host, who: Uuid) -> Tag? {
     return said.get("data")
 }
 
-pub fn times(h: Host, who: Uuid) -> (i64?, i64?, i64?) {
-    let said = ask_server(h, "get_saved", [("uuid", uuid_tag(who)), ("times", Tag.Byte(1))]) else return (none, none, none)
-    return (said.get("first_played")?.as_int(), said.get("last_login")?.as_int(), said.get("last_seen")?.as_int())
+pub fn times(h: Host, who: Uuid) -> Times {
+    let said = ask_server(h, "get_saved", [("uuid", uuid_tag(who)), ("times", Tag.Byte(1))]) else return Times()
+    return times_in(said)
 }
 
 pub fn saved_count(h: Host, who: Uuid, kind: String, value: String) -> i32 {
@@ -752,17 +804,24 @@ pub fn sees(h: Host, who: Uuid, other: Uuid) -> bool {
     if let at = h.waiting.sights.position(|s| s.0 == who and s.1 == other) {
         return h.waiting.sights[at].2
     }
+    if let at = h.waiting.by_default.position(|s| s.0 == other) {
+        return h.waiting.by_default[at].1
+    }
     let said = look(h, who, "get_sees", [("uuid", uuid_tag(other))]) else return true
     return said.as_int() != some(0)
 }
 
-/// Shows `other` to the player `who`, or hides it from them, as far as this plugin goes.
-pub fn set_sees(h: mut Host, who: Uuid, other: Uuid, to: bool) {
-    _ = act(mut h, who, "hide", [("uuid", uuid_tag(other)), ("on", flag(not to))])
+/// Shows `other` to the player `who`, or hides it from them, as far as the plugin of the name `by` goes. Says whether
+/// that changed what they see, none where that comes later.
+pub fn set_sees(h: mut Host, who: Uuid, other: Uuid, to: bool, by: own String) -> bool? {
+    let said = act(mut h, who, "hide", [("uuid", uuid_tag(other)), ("on", flag(not to)), ("by", Tag.String(by))])
     if h.waiting.is_later {
         h.waiting.sights.retain(|s| s.0 != who or s.1 != other)
         h.waiting.sights.push((who, other, to))
+        return none
     }
+    let all = said else return none
+    return some(whole(all, "changed", 0) != 0)
 }
 
 /// Whether everyone sees it whom no plugin keeps from it.
@@ -774,12 +833,29 @@ pub fn seen_by_default(h: Host, who: Uuid) -> bool {
     return whole(said, "by_default", 1) != 0
 }
 
-pub fn set_seen_by_default(h: mut Host, who: Uuid, to: bool) {
-    _ = act(mut h, who, "by_default", [("on", flag(to))])
+/// Has everyone see it whom no plugin keeps from it, or nobody who isn't shown it. Gives those whose sight of it that
+/// changed, none of them where that comes later.
+pub fn set_seen_by_default(h: mut Host, who: Uuid, to: bool) -> List<Uuid> {
+    // Where it's so already nothing changes, so what plugins turned stays.
+    if seen_by_default(h, who) == to {
+        return []
+    }
+    let said = act(mut h, who, "by_default", [("on", flag(to))])
     if h.waiting.is_later {
+        h.waiting.sights.retain(|s| s.1 != who)
         h.waiting.by_default.retain(|s| s.0 != who)
         h.waiting.by_default.push((who, to))
+        return []
     }
+    var out: List<Uuid> = []
+    if let Tag.List(all) = said?.get("changed") ?? Tag.End {
+        for t in all {
+            if let id = tag_uuid(t) {
+                out.push(id)
+            }
+        }
+    }
+    return out
 }
 
 /// The players whose clients have it.

@@ -1,20 +1,18 @@
 module jrt.minecraft_syncher
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{DATA_ACCESSOR, DATA_ITEM, DATA_ITEM_ARRAY, DATA_SERIALIZER, DATA_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, SYNCHED_ENTITY_DATA, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{DATA_ACCESSOR, DATA_ITEM, DATA_ITEM_ARRAY, DATA_SERIALIZER, DATA_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, SYNCHED_ENTITY_DATA}
 import jrt.bodies.{tag_at}
 import jrt.component.{each}
 import jrt.data.{Data}
-import jrt.entities.{get_entity_id, make_so, set_value, uuid_of}
+import jrt.entities.{get_entity_id, uuid_of}
 import jrt.entity_host.{look}
-import jrt.game.{json_of}
-import jrt.minecraft_handles.{ENTITY_DATA, OF}
+import jrt.minecraft_handles.{ENTITY_DATA, OF, OWN_NUMBER, craft_of, own_state}
 import jrt.minecraft_packets.{Body, Reader, fill, name_packet}
-import jrt.minecraft_text.{adventure_text}
+import jrt.minecraft_saves.{change}
 import jrt.minecraft_values.{BOOLEAN, BYTE, INT, KINDS, OPTIONAL_COMPONENT, POSE, kind_name, kind_number, read, written}
 import jrt.object.{same, shared_box, text_of}
 import jrt.packet_ids as packets
-import jrt.text_tags.{json_tag}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
@@ -135,13 +133,43 @@ pub fn accessor_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 // One value with its accessor, `SynchedEntityData.DataItem`. refs: the accessor, the value, or null while
-// it's only in its payload as the packet has it, and what it was defined as. prims: whether it's another
-// than that, for one that came from the server.
+// it's only in its payload as the packet has it, and what it was defined as, or null while nobody has set
+// another. prims: whether it's another than that, for one that came from the server, and whether it was set
+// since the last time its changes were asked for.
 
 const ACCESSOR: usize = 0
 const VALUE: usize = 1
 const DEFINED: usize = 2
 const CHANGED: usize = 0
+const DIRTY: usize = 1
+
+/// One with the value that the packet has as `bytes`.
+pub fn item_of_bytes(vm: mut Vm, id: i32, kind: i32, bytes: List<u8>) -> Ref {
+    let access = accessor(mut vm, id, kind)
+    let made = new_item(mut vm, access, NULL)
+    vm.set_data(made, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+    return made
+}
+
+/// What it has in its payload, which is the server's last or what one of a plugin's started with.
+pub fn payload(vm: Vm, item: Ref) -> List<u8> {
+    if let Bytes(b) = vm.objects[item.page()].value[item.slot()].data {
+        return b.map(|x| u8.wrap(x))
+    }
+    return []
+}
+
+// Has it as the server has it now.
+fn hold(vm: mut Vm, item: Ref, value: Ref, bytes: List<u8>) {
+    vm.set_data(item, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+    vm.put_r(item, VALUE, value)
+    vm.put_i(item, CHANGED, 1)
+}
+
+/// What a plugin has set it to, or null if nobody did.
+pub fn value_set(vm: Vm, item: Ref) -> Ref {
+    return if vm.peek_r(item, DEFINED) == NULL { NULL } else { vm.peek_r(item, VALUE) }
+}
 
 fn new_item(vm: mut Vm, access: Ref, value: Ref) -> Ref {
     let made = vm.new_object(DATA_ITEM)
@@ -162,10 +190,7 @@ pub fn item_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if had != NULL {
         return had
     }
-    var bytes: List<u8> = []
-    if let Bytes(b) = vm.objects[this.page()].value[this.slot()].data {
-        bytes = b.map(|x| u8.wrap(x))
-    }
+    let bytes = payload(vm, this)
     let kind = try kind_in(vm, vm.peek_r(vm.peek_r(this, ACCESSOR), 0))
     let made = try read(mut vm, kind, bytes)
     vm.put_r(this, VALUE, made)
@@ -232,20 +257,43 @@ pub fn value_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_text("DataValue[id={id}, serializer={how_text}, value={what_text}]")
 }
 
-// All of an entity's values. refs: the entity they're of, or null for a plugin's, and an array with the
-// item of each number. prims: whether they're the entity's own.
+// All of an entity's values. refs: the entity they're of, or null for a plugin's, an array with the item of
+// each number, and what an entity that's only the plugin's has besides (`OWN_STATE`), or null. prims:
+// whether they're those of an entity that the server has.
 
 const HOLDER: usize = 0
-const ITEMS: usize = 1
+pub const ITEMS: usize = 1
 const IS_OWN: usize = 0
 
-fn new_data(vm: mut Vm, holder: Ref, items: own List<Ref>, own_one: bool) -> Ref {
+pub fn new_data(vm: mut Vm, holder: Ref, items: own List<Ref>, servers: bool) -> Ref {
     let made = vm.new_object(SYNCHED_ENTITY_DATA)
     vm.put_r(made, HOLDER, holder)
     let all = vm.new_array_of(DATA_ITEM_ARRAY, items)
     vm.put_r(made, ITEMS, all)
-    vm.put_i(made, IS_OWN, if own_one { 1 } else { 0 })
+    vm.put_i(made, IS_OWN, if servers { 1 } else { 0 })
     return made
+}
+
+/// Has the values of an entity that was only a plugin's be the server's, and tells it of those the plugin
+/// has set.
+pub fn give_over(vm: mut Vm, this: Ref) ! Thrown {
+    vm.put_i(this, IS_OWN, 1)
+    let holder = vm.peek_r(this, HOLDER)
+    let all = vm.peek_r(this, ITEMS)
+    for item in try each(mut vm, all) {
+        let value = value_set(vm, item)
+        if value == NULL {
+            continue
+        }
+        let access = vm.peek_r(item, ACCESSOR)
+        let (id, kind) = (vm.peek_i(access, 0), try kind_in(vm, vm.peek_r(access, 0)))
+        let now = try written(mut vm, kind, value)
+        let was = payload(vm, item)
+        if was != now {
+            try change(mut vm, holder, id, was, now, value)
+            hold(mut vm, item, value, now)
+        }
+    }
 }
 
 /// The one an entity has.
@@ -261,7 +309,7 @@ pub fn entity_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 /// The values every entity has, as they are from the start, for one the server has nothing to say of.
-fn first_items() -> List<(i32, i32, List<u8>)> {
+pub fn first_items() -> List<(i32, i32, List<u8>)> {
     // Its flags, its air, no name of its own, whether that's shown, silence, no gravity, how it stands and
     // the ticks it has been in powder snow.
     return [(0, BYTE, [0]), (1, INT, [172, 2]), (2, OPTIONAL_COMPONENT, [0]), (3, BOOLEAN, [0]), (4, BOOLEAN, [0]), (5, BOOLEAN, [0]), (6, POSE, [0]), (7, INT, [0])]
@@ -296,8 +344,7 @@ fn look_again(vm: mut Vm, this: Ref) ! Thrown {
     if n != values.len() {
         var made: List<Ref> = []
         for (id, kind, _, _) in values {
-            let access = accessor(mut vm, id, kind)
-            made.push(new_item(mut vm, access, NULL))
+            made.push(item_of_bytes(mut vm, id, kind, []))
         }
         let all = vm.new_array_of(DATA_ITEM_ARRAY, made)
         vm.put_r(this, ITEMS, all)
@@ -368,8 +415,32 @@ pub fn non_default(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return if out.is_empty() { NULL } else { vm.new_list(out) }
 }
 
+/// Those that were set to something else since it was last asked, for a packet, or null if there are none.
+//@ net/minecraft/network/syncher/SynchedEntityData.packDirty()Ljava/util/List;
+pub fn pack_dirty(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for item in try items_in(mut vm, this) {
+        if vm.peek_i(item, DIRTY) != 0 {
+            vm.put_i(item, DIRTY, 0)
+            out.push(try item_as_value(mut vm, item))
+        }
+    }
+    return if out.is_empty() { NULL } else { vm.new_list(out) }
+}
+
+//@ net/minecraft/network/syncher/SynchedEntityData.isDirty()Z
+pub fn is_dirty(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try items_in(mut vm, this)).any(|item| vm.peek_i(item, DIRTY) != 0)
+}
+
 //@ net/minecraft/network/syncher/SynchedEntityData.set(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;)V
 pub fn set(vm: mut Vm, this: Ref, access: Ref, value: Ref) ! Thrown {
+    try set_or_force(mut vm, this, access, value, false)
+}
+
+/// `force` has it count as changed even where it's what it was.
+//@ net/minecraft/network/syncher/SynchedEntityData.set(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;Z)V
+pub fn set_or_force(vm: mut Vm, this: Ref, access: Ref, value: Ref, force: bool) ! Thrown {
     let item = try get_item(mut vm, this, access)
     try vm.not_null(value)
     let kind = try kind_in(vm, vm.peek_r(access, 0))
@@ -380,54 +451,23 @@ pub fn set(vm: mut Vm, this: Ref, access: Ref, value: Ref) ! Thrown {
     }
     if vm.peek_i(this, IS_OWN) != 0 {
         let now = try written(mut vm, kind, value)
-        var was: List<u8> = []
-        if let Bytes(b) = vm.objects[item.page()].value[item.slot()].data {
-            was = b.map(|x| u8.wrap(x))
-        }
-        if was != now {
-            let craft = vm.peek_r(vm.peek_r(this, HOLDER), OF)
+        let was = payload(vm, item)
+        if force or was != now {
+            let holder = vm.peek_r(this, HOLDER)
             let id = vm.peek_i(access, 0)
-            try change(mut vm, craft, id, was, now, value)
+            try change(mut vm, holder, id, was, now, value)
+            hold(mut vm, item, value, now)
+            vm.put_i(item, DIRTY, 1)
         }
         return
     }
-    vm.put_r(item, VALUE, value)
-}
-
-// Changes an entity's own value, which is the entity itself: what it saves as that value.
-fn change(vm: mut Vm, craft: Ref, id: i32, was: List<u8>, now: List<u8>, value: Ref) ! Thrown {
-    var r = Reader { bytes: now.copy() }
-    let (path, tag) = match id {
-        0 => {
-            try change_flags(mut vm, craft, was[0], now[0])
-            return
-        },
-        1 => ("Air", Tag.Short(i16.wrap(r.varint()))),
-        2 => {
-            let text = vm.peek_r(value, 0)
-            let json: String? = if text == NULL { none } else { try json_of(vm, try adventure_text(vm, text)) }
-            ("CustomName", if let j = json { json_tag(j) } else { Tag.End })
-        },
-        3 => ("CustomNameVisible", Tag.Byte(i8.wrap(r.byte()))),
-        4 => ("Silent", Tag.Byte(i8.wrap(r.byte()))),
-        5 => ("NoGravity", Tag.Byte(i8.wrap(r.byte()))),
-        7 => ("TicksFrozen", Tag.Int(r.varint())),
-        _ => fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "value {id} of an entity's data can't be set here. It can be sent to a player in a ClientboundSetEntityDataPacket, or set by what Bukkit has for it"),
+    let had = try item_value(mut vm, item)
+    if vm.peek_r(item, DEFINED) == NULL {
+        vm.put_r(item, DEFINED, had)
     }
-    _ = try set_value(mut vm, craft, path, tag)
-}
-
-/// The bits of an entity's flags that a plugin can set, and what each is.
-const FLAGS: [(u8, str); 6] = [(2, "sneaking"), (8, "sprinting"), (16, "swimming"), (32, "invisible"), (64, "glowing"), (128, "gliding")]
-
-fn change_flags(vm: mut Vm, craft: Ref, was: u8, now: u8) ! Thrown {
-    for (bit, what) in FLAGS {
-        if (now ^ was) & bit != 0 {
-            try make_so(mut vm, what, craft, now & bit != 0)
-        }
-    }
-    if (now ^ was) & 1 != 0 {
-        _ = try set_value(mut vm, craft, "HasVisualFire", Tag.Byte(i8.wrap(now & 1)))
+    if force or not try same(mut vm, had, value) {
+        vm.put_r(item, VALUE, value)
+        vm.put_i(item, DIRTY, 1)
     }
 }
 
@@ -493,6 +533,10 @@ pub fn new_set_data(vm: mut Vm, this: Ref, entity: i32, values: Ref) ! Thrown {
 
 //@ net/minecraft/world/entity/Entity.getId()I
 pub fn get_id(vm: mut Vm, this: Ref) -> i32 ! Thrown {
-    let craft = try vm.get_r(this, OF)
+    let mine = try own_state(vm, this)
+    if mine != NULL {
+        return vm.peek_i(mine, OWN_NUMBER)
+    }
+    let craft = try craft_of(mut vm, this)
     return try get_entity_id(mut vm, craft)
 }

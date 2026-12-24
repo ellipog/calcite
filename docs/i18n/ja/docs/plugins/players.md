@@ -71,6 +71,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_experience(player)` | コールバック開始時に確定していたレベル `level`、経験値バーの割合 `progress`、保存済みの合計値 `total`（`XpTotal`）を含む `ExperienceStatus`。`player_give_experience` による保留中の変更は含みません。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | `minecraft:story/root` などの進捗をプレイヤーが達成したかどうか。存在する進捗が未達成の場合のみ `false` を返します。 | ID の形式が不正なら `bad_argument`、進捗が存在しない場合は `not_found`。スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `advancement_list()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
+| `advancement_load(id, json, keep)`、`advancement_remove(id)` | サーバーの実行中に進捗を追加し、ワールドに残したものを取り除きます。追加した進捗はすぐに使えるので、1 回の呼び出しで追加し、達成させ、取り除くこともでき、プレイヤーには通知が出ます。`keep` でワールドに残さない限り、`/reload` か再起動で消えます。`whole_world` と `world_write` を持つサーバースコープで使えます。 | ID が使われている場合は `conflict`、進捗でない場合は `bad_argument`、ほかのスコープでは `wrong_phase`。 |
 | `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | プレイヤーが進捗をどこまで進めたかと、各条件を満たした時刻。条件を与えたり取り消したりもできます。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`。`stale_handle`。ほかのスコープでは `wrong_phase`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |

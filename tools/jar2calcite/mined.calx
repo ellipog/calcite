@@ -24,8 +24,9 @@ const MOST_STATEMENTS: usize = 2000000
 /// The most repositories, and the most classes of a loader of Paper's that are looked at.
 const MOST_PLACES: usize = 40
 const MOST_OF_A_LOADER: usize = 100
-/// The most texts it keeps with one value.
+/// The most calls whose texts it keeps with one value, and how many texts it looks at again for all of them.
 const MOST_SAID: usize = 400
+const MOST_LOOKED: usize = 20000000
 /// The most a file with a list of libraries may have.
 const MOST_LIST: usize = 1048576
 /// The most ways to write this version of Minecraft that are taken from one plugin.
@@ -101,12 +102,12 @@ pub struct Mined {
     pub reads_poms: bool = false
 }
 
-// What's known of a value: a text or a number, or that it's an object that was given these texts. Those of one
-// call are together.
+// What's known of a value: a text or a number, or that it's an object that was given texts, by these of
+// `Miner.calls`.
 struct Known {
     text: String? = none
     number: i64? = none
-    said: List<List<String>> = []
+    said: List<usize> = []
     /// The characters of a `char[]`, and what a `StringBuilder` has.
     chars: List<i32> = []
     built: String? = none
@@ -155,8 +156,51 @@ impl Values {
     }
 }
 
+// A text that a call gives something, with what it says by itself. An object is looked at again with each call that
+// gives it more, so each text is read once.
+struct Said {
+    text: String
+    is_read: bool = false
+    /// The library it names, by its place in `Miner.named`.
+    names: usize? = none
+    is_group: bool = false
+    is_name: bool = false
+    is_version: bool = false
+    is_sum: bool = false
+}
+
+// The texts of one call, by their places in `Miner.texts`, and which of `Miner.renames` they are.
+struct Call {
+    texts: List<usize>
+    is_read: bool = false
+    renames: usize? = none
+}
+
+// A library that's named, and the most that's said of it. Its checksums are places in `Miner.texts`, and what's
+// renamed in it is in `Miner.renames`.
+struct Named {
+    artifact: Artifact
+    guesses: List<Artifact>
+    is_wanted: bool = false
+    sums: List<usize> = []
+    renames: List<usize> = []
+    beside: usize = 0
+}
+
 struct Miner {
     out: Mined
+    texts: List<Said> = []
+    text_ids: Map<String, usize> = Map()
+    calls: List<Call> = []
+    renames: List<(String, String)> = []
+    named: List<Named> = []
+    named_ids: Map<String, usize> = Map()
+    /// The libraries named by three texts.
+    threes: Map<(usize, usize, usize), usize?> = Map()
+    /// Those that go in `out`, as they're found.
+    wanted: List<usize> = []
+    /// How many texts have been looked at, each time one was.
+    looked: usize = 0
     /// What's in the static fields whose class was looked at, and which those are.
     fields: Map<String, String> = Map()
     looked_at: Set<String> = Set()
@@ -164,7 +208,7 @@ struct Miner {
     statements: usize = 0
     /// The packages that a file says are renamed, and which libraries are named in files.
     file_renames: List<(String, String)> = []
-    in_files: Set<String> = Set()
+    in_files: Set<usize> = Set()
     /// How the plugin writes this version of Minecraft.
     ways: List<String> = []
 }
@@ -191,20 +235,27 @@ pub fn mine(classes: List<ClassFile>, files: List<(String, List<u8>)>) -> Mined 
             m.read_file(name, bytes)
         }
     }
-    if not m.file_renames.is_empty() {
-        let renames = m.file_renames.copy()
-        for i in 0..m.out.libraries.len() {
-            if m.in_files.contains(m.out.libraries[i].artifact.shown()) {
-                m.out.libraries[i].renames.extend(renames)
-            }
+    var out = m.out.copy()
+    for i in m.wanted {
+        let n = m.named[i].copy()
+        var renames = n.renames.map(|r| m.renames[r].copy())
+        if m.in_files.contains(i) {
+            renames.extend(m.file_renames.copy())
         }
+        out.libraries.push(Wanted { artifact: n.artifact.copy(), sums: n.sums.map(|s| m.texts[s].text.copy()), renames: renames, beside: n.beside, guesses: n.guesses.copy() })
     }
-    return m.out.copy()
+    return out
 }
 
 /// What the loader of a plugin for Paper has Paper get: `class` is the loader. Its lists are in the files it names.
 /// Every address in it is a repository's, as it's for nothing else.
 pub fn mine_loader(classes: List<ClassFile>, class: ClassFile, files: List<(String, List<u8>)>) -> Mined {
+    var places = Map<String, usize>()
+    for (at, c) in classes.enumerate() {
+        if not places.contains(c.name) {
+            places.insert(c.name.copy(), at)
+        }
+    }
     // Its own classes, and those it calls.
     var its: List<ClassFile> = [class.copy()]
     var names = Set<String>()
@@ -220,20 +271,25 @@ pub fn mine_loader(classes: List<ClassFile>, class: ClassFile, files: List<(Stri
                 continue
             }
             names.insert(name.copy())
-            if let c = classes.find(|x| x.name == name) {
-                its.push(c.copy())
+            if let place = places.get(name) {
+                its.push(classes[place].copy())
             }
         }
     }
     var texts: List<String> = []
+    var could_be_files = Set<String>()
     for c in its {
         for k in c.consts.value {
             if let Utf8(s) = k {
                 texts.push(s.copy())
+                if s.len() > 3 {
+                    could_be_files.insert(s.copy())
+                    could_be_files.insert(s.trim_prefix("/").copy())
+                }
             }
         }
     }
-    var out = mine(its, files.filter(|f| texts.any(|t| t.len() > 3 and (t == f.0 or t.trim_prefix("/") == f.0))))
+    var out = mine(its, files.filter(|f| could_be_files.contains(f.0)))
     for t in texts {
         let base = t.trim_suffix("/")
         if base.starts_with("https://") and base.len() < 200 and is_address(base) and not out.repositories.any(|r| r == base) and out.repositories.len() < MOST_PLACES {
@@ -590,10 +646,10 @@ impl Miner {
                 return given[0]
             }
         }
-        var texts: List<String> = []
+        var texts: List<usize> = []
         for g in given[start..] {
             if let t = all[g].text.copy() {
-                texts.push(t)
+                texts.push(self.text_id(t))
             }
         }
         var to = all.len()
@@ -613,7 +669,8 @@ impl Miner {
             }
         }
         if not texts.is_empty() and all[to].said.len() < MOST_SAID {
-            all[to].said.push(texts)
+            all[to].said.push(self.calls.len())
+            self.calls.push(Call { texts: texts })
             if not only_fields {
                 self.look(all[to].said)
             }
@@ -621,83 +678,162 @@ impl Miner {
         return to
     }
 
-    // The libraries in what one object was given.
-    fn look(mut self, said: List<List<String>>) {
-        // Only what the last call brought is new, but a name can have come in three.
-        var texts: List<String> = []
-        for group in said {
-            texts.extend(group)
+    // Which of `texts` it is.
+    fn text_id(mut self, text: String) -> usize {
+        if let had = self.text_ids.get(text) {
+            return had
         }
-        var found: List<Wanted> = []
+        let id = self.texts.len()
+        self.text_ids.insert(text.copy(), id)
+        self.texts.push(Said { text: text.copy() })
+        return id
+    }
+
+    fn read_text(mut self, id: usize) {
+        if self.texts[id].is_read {
+            return
+        }
+        let text = self.texts[id].text.copy()
+        if let a = self.one_named(text) {
+            let library = self.library(a)
+            self.texts[id].names = some(library)
+        }
+        self.texts[id].is_read = true
+        self.texts[id].is_group = is_group(as_group(text))
+        self.texts[id].is_name = is_name(text)
+        self.texts[id].is_version = is_version(text)
+        self.texts[id].is_sum = is_sum(text)
+    }
+
+    // Which of `named` it is.
+    fn library(mut self, a: Artifact) -> usize {
+        let name = a.shown()
+        if let had = self.named_ids.get(name) {
+            return had
+        }
+        var guesses: List<Artifact> = []
+        if has_hole(a) {
+            for way in self.ways {
+                if let g = with_put_in(a, way) {
+                    guesses.push(g)
+                }
+            }
+        }
+        let id = self.named.len()
+        self.named_ids.insert(name, id)
+        self.named.push(Named { artifact: a.copy(), guesses: guesses })
+        return id
+    }
+
+    // The library that three texts name one after another.
+    fn in_three(mut self, a: usize, b: usize, c: usize) -> usize? {
+        if not self.texts[a].is_group or not self.texts[b].is_name or not self.texts[c].is_version {
+            return none
+        }
+        if let had = self.threes.get((a, b, c)) {
+            return had
+        }
+        var it: usize? = none
+        if let one = named_in("{as_group(self.texts[a].text)}:{self.texts[b].text}:{self.texts[c].text}") {
+            it = some(self.library(one))
+        }
+        self.threes.insert((a, b, c), it)
+        return it
+    }
+
+    // The package that a call renames, if its texts are that.
+    fn renamed_by(mut self, call: usize) -> usize? {
+        if self.calls[call].is_read {
+            return self.calls[call].renames
+        }
+        self.calls[call].is_read = true
+        if self.calls[call].texts.len() != 2 {
+            return none
+        }
+        let a = plain(self.texts[self.calls[call].texts[0]].text)
+        let b = plain(self.texts[self.calls[call].texts[1]].text)
+        // Which of the two is there first can't be told where neither has a dot.
+        if a.contains(".") and is_group(a) and is_name(b) {
+            self.renames.push((a, b))
+        } else if (is_group(b) and is_part(a)) or (is_part(a) and a == b) {
+            self.renames.push((b, a))
+        } else {
+            return none
+        }
+        self.calls[call].renames = some(self.renames.len() - 1)
+        return self.calls[call].renames
+    }
+
+    // The libraries in what one object was given.
+    fn look(mut self, said: List<usize>) {
+        // Only what the last call brought is new, but a name can have come in three.
+        var texts: List<usize> = []
+        for call in said {
+            texts.extend(self.calls[call].texts)
+        }
+        self.looked += texts.len()
+        if self.looked > MOST_LOOKED {
+            return
+        }
+        for t in texts {
+            self.read_text(t)
+        }
+        var found: List<(usize, List<usize>)> = []
         var i: usize = 0
         while i < texts.len() {
-            var a = self.one_named(texts[i])
+            var one = self.texts[texts[i]].names
             var next = i + 1
-            if a == none and i + 2 < texts.len() and is_group(as_group(texts[i])) and is_name(texts[i + 1]) and is_version(texts[i + 2]) {
-                a = named_in("{as_group(texts[i])}:{texts[i + 1]}:{texts[i + 2]}")
+            if one == none and i + 2 < texts.len() {
+                one = self.in_three(texts[i], texts[i + 1], texts[i + 2])
                 next = i + 3
             }
-            if let one = a {
-                var sums: List<String> = []
-                for t in texts[next..(next + 3).min(texts.len())] {
-                    if is_sum(t) {
-                        sums.push(t.copy())
-                    } else if named_in(t) != none or at_address(t) != none {
-                        break
-                    }
-                }
-                var guesses: List<Artifact> = []
-                if has_hole(one) {
-                    for way in self.ways {
-                        if let g = with_put_in(one, way) {
-                            guesses.push(g)
-                        }
-                    }
-                }
-                found.push(Wanted { artifact: one, sums: sums, renames: [], beside: 0, guesses: guesses })
-                i = next
-            } else {
+            let library = one else {
                 i += 1
+                continue
             }
+            var sums: List<usize> = []
+            for t in texts[next..(next + 3).min(texts.len())] {
+                if self.texts[t].is_sum {
+                    sums.push(t)
+                } else if self.texts[t].names != none {
+                    break
+                }
+            }
+            found.push((library, sums))
+            i = next
         }
         if found.is_empty() {
             return
         }
-        var renames: List<(String, String)> = []
-        for group in said {
-            if group.len() == 2 {
-                let (a, b) = (plain(group[0]), plain(group[1]))
-                // Which of the two is there first can't be told where neither has a dot.
-                if a.contains(".") and is_group(a) and is_name(b) {
-                    renames.push((a, b))
-                } else if is_group(b) and is_part(a) {
-                    renames.push((b, a))
-                } else if is_part(a) and a == b {
-                    renames.push((b, a))
-                }
+        var renames: List<usize> = []
+        for call in said {
+            if let r = self.renamed_by(call) {
+                renames.push(r)
             }
         }
-        let beside = found.len()
-        for f in found {
-            var w = f.copy()
-            w.renames = renames.copy()
-            w.beside = beside
-            self.want(w)
+        for (library, sums) in found {
+            self.want(library, sums, renames, found.len())
         }
     }
 
-    fn want(mut self, w: own Wanted) {
-        if let k = self.out.libraries.position(|l| l.artifact.shown() == w.artifact.shown()) {
-            // The same object with more in it, or one with only this library.
-            let had = self.out.libraries[k].copy()
-            if w.beside < had.beside or (w.beside == had.beside and w.renames.len() + w.sums.len() > had.renames.len() + had.sums.len()) {
-                self.out.libraries[k] = w
+    // Takes a library, or what's said of it now where that's surer: the same object with more in it, or one with
+    // only this library.
+    fn want(mut self, library: usize, sums: List<usize>, renames: List<usize>, beside: usize) {
+        if self.named[library].is_wanted {
+            let before = self.named[library].beside
+            let had = self.named[library].renames.len() + self.named[library].sums.len()
+            if beside > before or (beside == before and renames.len() + sums.len() <= had) {
+                return
             }
+        } else if self.wanted.len() < MOST_WANTED {
+            self.wanted.push(library)
+            self.named[library].is_wanted = true
+        } else {
             return
         }
-        if self.out.libraries.len() < MOST_WANTED {
-            self.out.libraries.push(w)
-        }
+        self.named[library].sums = sums.copy()
+        self.named[library].renames = renames.copy()
+        self.named[library].beside = beside
     }
 
     // A list of libraries in a file: JSON with their names or the parts of those, as slimjar has it, or texts with
@@ -738,8 +874,13 @@ impl Miner {
     // What a file says in one word: a library or a repository.
     fn read_word(mut self, said: String, sum: String = "") {
         if let a = self.one_named(said) {
-            self.in_files.insert(a.shown())
-            self.want(Wanted { artifact: a, sums: if is_sum(sum) { [sum.copy()] } else { [] }, renames: [], beside: 1 })
+            let library = self.library(a)
+            self.in_files.insert(library)
+            var sums: List<usize> = []
+            if is_sum(sum) {
+                sums.push(self.text_id(sum))
+            }
+            self.want(library, sums, [], 1)
         }
         self.repository_in(said)
     }
@@ -784,13 +925,10 @@ fn add_said(all: mut List<Known>, to: usize, from: usize) {
     if to == from {
         return
     }
+    if all[from].said.is_empty() or all[to].said.len() + all[from].said.len() > MOST_SAID {
+        return
+    }
     let more = all[from].said.copy()
-    if more.is_empty() {
-        return
-    }
-    if all[to].said.len() + more.len() > MOST_SAID {
-        return
-    }
     all[to].said.extend(more)
 }
 

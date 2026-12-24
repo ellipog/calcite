@@ -1,0 +1,340 @@
+/// Checks on a live server, natively and on Wasmtime, that what a handler does to a block is there before
+/// the game goes on with what it told of (CAL-2839, D2974): a block taken away in `block_break` drops
+/// nothing, and one put in its place is what breaks; an explosion breaks what's left of its blocks; a
+/// click is on the block as it's then; and a sign that's given another colour in `sign_change` still gets
+/// the player's lines. A container that a call has placed, or that a player is only just placing, can be
+/// opened in the same call.
+module test.plugin_handled_blocks
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundPlayerAction, ServerboundSignUpdate, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+// What it does to a block goes by the one two below.
+const KEEPER: str = #"
+import calcite.{AbiError, BlockPos, Player, RegionCtx, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
+
+@plugin(id: "keeper", api: "1.23")
+pub struct Keeper {
+    broken: Broken
+    clicked: Clicked
+    blown: Blown
+    signed: Signed
+    placing: Placing
+    crate: Crate
+}
+
+fn written(tag: Tag) -> List<u8> {
+    var out: List<u8> = []
+    encode_any(tag, mut out)
+    return out
+}
+
+fn handle(ctx: RegionCtx, at: BlockPos) ! AbiError {
+    let world = try overworld(ctx)
+    let mark = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: at.x, y: at.y - 2, z: at.z }))
+    if mark == "minecraft:red_concrete" { try ctx.block_set(world, at, try ctx.block_state_resolve("minecraft:air"), 3) }
+    if mark == "minecraft:blue_concrete" { try ctx.block_set(world, at, try ctx.block_state_resolve("minecraft:honey_block"), 3) }
+    if mark == "minecraft:yellow_concrete" { try ctx.block_set(world, at, try ctx.block_state_resolve("minecraft:lever[face=floor,facing=north,powered=true]"), 3) }
+    if mark == "minecraft:green_concrete" {
+        let ok(how) = parse_snbt("\{act:\"break\",drop:1b\}") else fail AbiError { code: -1 }
+        try ctx.block_act(world, at, written(how))
+    }
+}
+
+fn overworld(ctx: RegionCtx) -> World ! AbiError {
+    return try ServerCtx { token: ctx.token }.world_by_name("minecraft:overworld")
+}
+
+fn place(e: Event) -> BlockPos ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+    return at
+}
+
+@on("block_break")
+pub fn broken(ctx: RegionCtx, e: Event) ! AbiError { try handle(ctx, try place(e)) }
+
+@on("player_interact_block")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError { try handle(ctx, try place(e)) }
+
+@on("explosion_blocks")
+pub fn blown(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.List(all) = e.fields["blocks"] else return
+    for one in all {
+        let Tag.IntArray(at) = one else continue
+        if at[1] == -60 { try handle(ctx, BlockPos { x: at[0], y: at[1], z: at[2] }) }
+    }
+}
+
+// Makes the front of a sign red, with the lines that are there, and notes something on it.
+@on("sign_change")
+pub fn signed(ctx: RegionCtx, e: Event) ! AbiError {
+    let world = try overworld(ctx)
+    let at = try place(e)
+    var from: usize = 0
+    let Tag.Compound(had) = decode_any(try ctx.block_entity_nbt_read(world, at), mut from)! else return
+    let Tag.Compound(front) = had.find("front_text") else return
+    var red = front.copy()
+    red.insert("color", Tag.String("red"))
+    var all = had.copy()
+    all.insert("front_text", Tag.Compound(red))
+    let ok(mark) = parse_snbt("\{\"minecraft:custom_data\":\{\"keeper:shop\":1b\}\}") else return
+    all.insert("components", mark)
+    var act: LinkedMap<String, Tag> = LinkedMap()
+    act.insert("act", Tag.String("data"))
+    act.insert("data", Tag.Compound(all))
+    try ctx.block_act(world, at, written(Tag.Compound(act)))
+}
+
+fn show(ctx: ServerCtx, player: Player, world: World, at: BlockPos) ! AbiError {
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("block", Tag.IntArray([at.x, at.y, at.z]))
+    over.insert("world", Tag.Long(i64.wrap(world.raw)))
+    _ = try ctx.menu_open(player, "", [], written(Tag.Compound(over)), [])
+}
+
+// Shows a barrel to who places it.
+@on("block_place")
+pub fn placing(ctx: RegionCtx, e: Event) ! AbiError {
+    let state = e.get<u32>("state") else return
+    if not (try ctx.block_state_name(state)).starts_with("minecraft:barrel") { return }
+    let player = Player { raw: e.get<u64>("player") ?? 0 }
+    try show(ServerCtx { token: ctx.token }, player, try overworld(ctx), try place(e))
+}
+
+fn put_chest(ctx: ServerCtx, player: Player, at: BlockPos) ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    try ctx.block_set(world, at, try ctx.block_state_resolve("minecraft:chest"), 3)
+    try show(ctx, player, world, at)
+}
+
+// Puts a chest there and shows it.
+@command("crate")
+pub fn crate(ctx: ServerCtx, me: Player, x: i32, y: i32, z: i32) -> Text ! Text {
+    if let err(e) = put_chest(ctx, me, BlockPos { x: x, y: y, z: z }) { fail Text.plain("refused {e.code}.") }
+    return Text.plain("shown.")
+}
+"#
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe") }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn holds(rig: mut Rig, what: String) -> bool {
+    return answer(mut rig, "execute if {what}").contains("Test passed")
+}
+
+fn is_there(rig: mut Rig, x: i32, z: i32, block: str) -> bool {
+    return holds(mut rig, "block {x} -60 {z} minecraft:{block}")
+}
+
+// How many of `item` lie about.
+fn dropped(rig: mut Rig, item: str) -> i32 {
+    var n = 0
+    for count in 1..5 {
+        if holds(mut rig, "entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{count}\}\}]") { n += count }
+    }
+    return n
+}
+
+// The block at x, z of the ground, with what the plugin is to do with it two below.
+fn lay(rig: mut Rig, x: i32, z: i32, block: str, mark: str) {
+    rig.console("setblock {x} -62 {z} minecraft:{mark}")
+    rig.console("setblock {x} -60 {z} minecraft:{block}")
+}
+
+fn clear(rig: mut Rig) {
+    rig.console(String("kill @e[type=item]"))
+    rig.tick_n(2)
+}
+
+// Steve breaks a block that breaks at once.
+fn breaks(rig: mut Rig, steve: usize, x: i32, z: i32, sequence: i32) {
+    rig.send(steve, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: x, y: -60, z: z }, direction: 1u8, sequence: sequence }, State.Play))
+    rig.tick_n(3)
+}
+
+fn uses(rig: mut Rig, steve: usize, x: i32, y: i32, z: i32, sequence: i32) {
+    rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(3)
+}
+
+// How many of the packets Steve got since `play_bytes` was emptied are `name`.
+fn told(rig: Rig, at: usize, name: str) -> i32 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var n = 0
+    if let packets = rig.clients[at].play_bytes {
+        for (id, _) in packets { if names[usize.wrap(id)] == name { n += 1 } }
+    }
+    return n
+}
+
+fn breaking(rig: mut Rig, steve: usize) {
+    rig.console(String("gamemode survival Steve"))
+    rig.tick_n(2)
+    lay(mut rig, 2, 2, "slime_block", "dirt")
+    breaks(mut rig, steve, 2, 2, 1)
+    check(is_there(mut rig, 2, 2, "air") and dropped(mut rig, "slime_block") == 1, String("a block nobody touched"))
+    clear(mut rig)
+    // Taken away by the plugin, there's nothing left to break.
+    lay(mut rig, 2, 2, "slime_block", "red_concrete")
+    breaks(mut rig, steve, 2, 2, 2)
+    check(is_there(mut rig, 2, 2, "air") and dropped(mut rig, "slime_block") == 0, String("a block a plugin took away dropped itself"))
+    // What the plugin put there is what breaks.
+    lay(mut rig, 2, 2, "slime_block", "blue_concrete")
+    breaks(mut rig, steve, 2, 2, 3)
+    check(is_there(mut rig, 2, 2, "air"), String("a block a plugin put in its place still stands"))
+    check(dropped(mut rig, "honey_block") == 1 and dropped(mut rig, "slime_block") == 0, String("a block a plugin put in its place dropped another"))
+    clear(mut rig)
+    // Broken by the plugin, it drops once.
+    lay(mut rig, 2, 2, "slime_block", "green_concrete")
+    breaks(mut rig, steve, 2, 2, 4)
+    check(is_there(mut rig, 2, 2, "air") and dropped(mut rig, "slime_block") == 1, String("a block a plugin broke didn't drop once"))
+    clear(mut rig)
+    lay(mut rig, 2, 2, "air", "dirt")
+}
+
+fn clicking(rig: mut Rig, steve: usize) {
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:air"))
+    // Off, then on by the plugin, and off again by the click.
+    lay(mut rig, 2, 2, "lever[face=floor,facing=north,powered=false]", "yellow_concrete")
+    rig.tick_n(2)
+    uses(mut rig, steve, 2, -60, 2, 5)
+    check(is_there(mut rig, 2, 2, "lever[powered=false]"), String("the click was on the lever as it was"))
+    lay(mut rig, 2, 2, "barrel", "red_concrete")
+    rig.tick_n(2)
+    rig.clients[steve].play_bytes = some([])
+    uses(mut rig, steve, 2, -60, 2, 6)
+    check(told(rig, steve, "open_screen") == 0, String("a barrel that's gone was opened"))
+    lay(mut rig, 2, 2, "air", "dirt")
+}
+
+fn signing(rig: mut Rig, steve: usize) {
+    lay(mut rig, 2, 2, "oak_sign[rotation=0]", "dirt")
+    rig.tick_n(2)
+    uses(mut rig, steve, 2, -60, 2, 7)
+    rig.send(steve, packet(ServerboundSignUpdate { pos: BlockPos { x: 2, y: -60, z: 2 }, line0: String("one"), line1: String("two"), line2: String(), line3: String("four"), slot: 1 }, State.Play))
+    rig.tick_n(3)
+    let said = answer(mut rig, "data get block 2 -60 2")
+    check(said.contains("one") and said.contains("two") and said.contains("four"), "the sign lost its lines: {said}")
+    check(said.contains("color: \"red\"") and said.contains("keeper:shop"), "the sign lost what the plugin gave it: {said}")
+    lay(mut rig, 2, 2, "air", "dirt")
+}
+
+fn blasting(rig: mut Rig) {
+    clear(mut rig)
+    lay(mut rig, 20, 2, "slime_block", "red_concrete")
+    lay(mut rig, 21, 2, "slime_block", "blue_concrete")
+    lay(mut rig, 22, 2, "hay_block", "dirt")
+    rig.console(String("summon minecraft:tnt 21.5 -59 2.5 \{fuse:1\}"))
+    rig.tick_n(6)
+    check(is_there(mut rig, 20, 2, "air") and is_there(mut rig, 21, 2, "air") and is_there(mut rig, 22, 2, "air"), String("the TNT left some of the blocks"))
+    check(dropped(mut rig, "slime_block") == 0, String("a block taken away before it blew up dropped itself"))
+    check(dropped(mut rig, "honey_block") == 1 and dropped(mut rig, "hay_block") == 1, String("what was left before it blew up dropped something else"))
+    clear(mut rig)
+}
+
+fn opening(rig: mut Rig, steve: usize) {
+    rig.clients[steve].play_bytes = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("keeper:crate 3 -60 3") }, State.Play))
+    rig.tick_n(3)
+    check(is_there(mut rig, 3, 3, "chest") and told(rig, steve, "open_screen") == 1, String("a chest just placed wasn't opened"))
+    rig.console(String("setblock 3 -60 3 minecraft:air"))
+    rig.tick_n(3)
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:barrel"))
+    rig.tick_n(2)
+    rig.clients[steve].play_bytes = some([])
+    uses(mut rig, steve, 3, -61, 3, 8)
+    check(is_there(mut rig, 3, 3, "barrel") and told(rig, steve, "open_screen") == 1, String("a barrel being placed wasn't opened"))
+    check(told(rig, steve, "container_close") == 0, String("a barrel being placed was closed at once"))
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    breaking(mut rig, steve)
+    clicking(mut rig, steve)
+    signing(mut rig, steve)
+    blasting(mut rig)
+    opening(mut rig, steve)
+
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") }
+        }
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: blocks broken, clicked, blown up, written on and opened as handlers left them")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HANDLED_BLOCKS_DIR") {
+        exercise(dir, variable("CALCITE_HANDLED_BLOCKS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_HANDLED_BLOCKS_FIXTURES")
+    let publish = "CALCITE_BUILD_HANDLED_BLOCKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["keeper"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.23"), "building keeper needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_handled_blocks").env("CALCITE_HANDLED_BLOCKS_DIR", dir.copy()).env("CALCITE_HANDLED_BLOCKS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

@@ -74,6 +74,7 @@ A player joined and is in the world. A hot restart's carried players get `hot_re
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The join message, left out to send none. Optional. |
+| `to_player` | `bool` | yes | Never sent. Set it to true to have the message go to the player who joined too, who otherwise isn't sent it, as in vanilla. Added in Calcite 1.23. Optional. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ A player is placing a block. It fires before the server writes the block or uses
 | `state` | `u32` | yes | Its runtime block-state ID. |
 | `against` | `block_pos` | no | The block it was placed against. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. Since 1.21. |
+| `data` | `nbt` | yes | What its block entity will have, as the item gives it and as `block_entity_nbt_read` would show it. Missing for a block without one. What a handler sets is given to it once the block is placed. Its `id`, `x`, `y` and `z` can't be changed. Since 1.23. Optional. |
 
 ## item_drop
 
@@ -2694,7 +2696,7 @@ Water or lava that isn't fed any more is about to sink or dry up. Cancelling kee
 
 ## world_load
 
-A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did.
+A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did. For a world that's closed again by then, neither this nor `world_unload` fires.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2851,7 +2853,7 @@ A note block is about to play or a bell to ring, or a bell that has rung shows t
 | `instrument` | `str` | yes | The instrument of a note block, as its block state names it, such as `harp`. Optional. |
 | `note` | `i32` | yes | Its note, from 0 to 24. Optional. |
 | `side` | [`enum:Face`](types.md#face) | no | The side a bell is hit on. Optional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | no | The raiders that will glow. Optional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | yes | The raiders that will glow. Only those among them stay. Optional. |
 | `source` | `str` | no | The type of the entity that rings a bell, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever rings it, as a compound with the `uuid` as four ints. Optional. |
 
@@ -3375,7 +3377,7 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 
 ## object_damage
 
-An entity that isn't alive, such as a dropped item, an experience orb, an end crystal or a shulker's bullet, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs and players fire `entity_damage`. An armor stand's damage fires none of them. Cancelling leaves it unhurt.
+An entity that isn't alive, such as a dropped item, an experience orb, an end crystal, a shulker's bullet or an armor stand, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs and players fire `entity_damage`. An armor stand fires it for damage that does nothing to it too, but not for `/kill` or the void. Cancelling leaves it unhurt.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3387,7 +3389,7 @@ An entity that isn't alive, such as a dropped item, an experience orb, an end cr
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
 | `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
-| `amount` | `f32` | yes | The damage. An end crystal or a shulker's bullet goes whatever it is. |
+| `amount` | `f32` | yes | The damage. An end crystal or a shulker's bullet goes whatever it is. For an armor stand it only matters whether it's 0, which does nothing to it. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## slime_pieces
@@ -3419,6 +3421,24 @@ An item is about to fall from a player who died, without them throwing it: what 
 | `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
 | `nbt` | `nbt` | yes | What that entity will save, as `item_drop` has it. Optional. |
 | `spawns` | `bool` | yes | Set false to make the stack vanish. Cancelling goes before it. Optional. |
+
+## armor_stand_death
+
+An armor stand is about to break or be killed. It still has what it wears. Cancelling leaves it as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The armor stand. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
+| `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
+| `drops` | `list:item` | yes | What falls: the armor stand itself where a player or an arrow breaks it, then what it wears. Empty where it's killed or a player in creative mode breaks it. What its loot table has falls besides. |
+| `xp` | `i32` | yes | The experience it leaves, 0 unless a handler sets it. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## player_join_place
 
@@ -3752,6 +3772,71 @@ Water that flows in or a piston breaks a block, and what it drops is about to co
 | `state` | `u32` | no | Its runtime block-state ID. |
 | `from` | `block_pos` | no | The water or the piston that breaks it. |
 | `items` | `list:item` | yes | What it drops. |
+
+## block_act
+
+A block does something by itself that no other event tells. Only `bloom` can be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block, or for `bloom` the place the charge starts from. |
+| `what` | `str` | no | `beacon_on` and `beacon_off` as a beacon starts and stops working, `dispense_fail` for a dispenser or dropper with nothing in it, or `bloom` for a sculk catalyst that takes in a charge. |
+| `effect` | `bool` | yes | Whether the click of `dispense_fail` is heard. Optional. |
+| `from` | `block_pos` | no | The catalyst of `bloom`. Optional. |
+| `charge` | `i32` | yes | The charge of `bloom`, 1000 at most. Optional. |
+
+## block_can_build
+
+A player is trying to place a block, and the server has worked out whether it fits. It fires before `block_place`, and also where the block doesn't fit.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | Where it goes. |
+| `state` | `u32` | no | Its runtime block-state ID. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the block. |
+| `allowed` | `bool` | yes | Whether it can go there. |
+
+## block_crack
+
+The cracks on a block that's being mined, or on a door a zombie breaks, change.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `stage` | `i32` | no | How far it is, from 0 to 10, or -1 where the cracks go. |
+| `player` | [`handle:player`](README.md#handles) | no | The player mining it. Optional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob breaking it. Optional. |
+
+## spawn_change
+
+A world's spawn point moved, or a plugin put it where it was already.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in now. |
+| `was_world` | [`handle:world`](README.md#handles) | no | The world it was in. |
+| `was` | `block_pos` | no | Where it was. |
+| `was_yaw` | `f32` | no | The way it faced. |
+| `was_pitch` | `f32` | no | How far up or down it faced. |
 
 ## brew_mix
 

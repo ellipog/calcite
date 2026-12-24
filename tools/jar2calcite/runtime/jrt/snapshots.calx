@@ -1,10 +1,10 @@
 module jrt.snapshots
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bodies.{Unborn, merged, place_tags, tag_of, uuid_tag}
+import jrt.bodies.{Unborn, merged, place_tags, tag_of, tag_uuid, uuid_tag}
 import jrt.classes.{CRAFT_ENTITY_FACTORY, CRAFT_ENTITY_SNAPSHOT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION}
 import jrt.entities.{info, kind_of, uuid_of, value}
-import jrt.entity_host.{move_to}
+import jrt.entity_host.{mount, move_to}
 import jrt.entity_kinds.{type_ref}
 import jrt.enums_bukkit.{entity_type_of}
 import jrt.game.{need}
@@ -54,12 +54,12 @@ fn read(vm: mut Vm, this: Ref) -> (String, Tag) ! Thrown {
     return (kind, tag)
 }
 
-// What it saves without what's only that one's: who it is and where.
+// What it saves without what's only that one's: who it is and who rides it.
 fn another(tag: Tag) -> Tag {
     let Compound(has) = tag else return tag.copy()
     var out = LinkedMap<String, Tag>()
     for (k, v) in has {
-        if k != "UUID" and k != "id" {
+        if k != "UUID" and k != "id" and k != "Passengers" {
             out.insert(k.copy(), v.copy())
         }
     }
@@ -106,10 +106,50 @@ pub fn snapshot_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 /// One that's in no world yet, until `spawnAt`.
 pub fn unborn(vm: mut Vm, kind: String, world: String, tag: Tag) -> Ref ! Thrown {
-    let id = random_uuid(mut vm)
-    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
-    vm.host.unborn.push(Unborn { id: who, kind: kind.copy(), world: world.copy(), tag: another(tag) })
+    let who = another_id(mut vm)
+    vm.host.unborn.push(Unborn { id: who, kind: kind.copy(), world: world.copy(), tag: another(tag), wanted: none })
     return entity_ref(mut vm, who)
+}
+
+fn another_id(vm: mut Vm) -> Uuid {
+    let id = random_uuid(mut vm)
+    return Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+}
+
+/// The same with the UUID that's saved where `keeps_id`, and with who rides it where `with_riders`. `none`
+/// for what isn't an entity.
+pub fn unborn_as(vm: mut Vm, world: String, tag: Tag, keeps_id: bool, with_riders: bool) -> Uuid? {
+    let kind = (tag.get("id") ?? Tag.End).as_str()?.copy() else return none
+    if entity_type_of(mut vm, kind) == NULL {
+        return none
+    }
+    var who = another_id(mut vm)
+    var wanted: Uuid? = none
+    if keeps_id {
+        if let its = tag_uuid(tag.get("UUID") ?? Tag.End) {
+            // Whoever has that ID now stays who it is.
+            if vm.host.entity(its) != none {
+                wanted = some(its)
+            } else {
+                who = its
+            }
+        }
+    }
+    var riders: List<Uuid> = []
+    if with_riders {
+        if let List(all) = tag.get("Passengers") ?? Tag.End {
+            for one in all {
+                if let rider = unborn_as(mut vm, world, one, keeps_id, true) {
+                    if let at = vm.host.unborn.position(|u| u.id == rider) {
+                        vm.host.unborn[at].vehicle = some(who)
+                    }
+                    riders.push(rider)
+                }
+            }
+        }
+    }
+    vm.host.unborn.push(Unborn { id: who, kind: kind, world: world.copy(), tag: another(tag), riders: riders, wanted: wanted })
+    return some(who)
 }
 
 //@ org/bukkit/entity/EntitySnapshot.createEntity(Lorg/bukkit/World;)Lorg/bukkit/entity/Entity;
@@ -170,11 +210,29 @@ pub fn spawn_at_for(vm: mut Vm, this: Ref, at: Ref, reason: Ref) -> bool ! Throw
         _ = move_to(mut vm.host, who, place)
         return false
     }
+    // Minecraft takes none with the ID of one that's there.
+    let its = vm.host.unborn[i].wanted ?? who
+    if its != who {
+        if vm.host.entity(its) != none {
+            return false
+        }
+        vm.put_l(this, 0, its.most)
+        vm.put_l(this, 1, its.least)
+    }
     let now = vm.host.unborn.swap_remove(i)
-    let tag = merged(turned(now.tag, place), tag_of("UUID", uuid_tag(who)))
+    let tag = merged(turned(now.tag, place), tag_of("UUID", uuid_tag(its)))
     let made = try spawn_one(mut vm, now.kind.copy(), place, tag, reason, NULL)
-    born_with(mut vm, who, now.state)
-    return made != NULL
+    born_with(mut vm, its, now.state)
+    if made == NULL { return false }
+    for rider in now.riders {
+        let it = entity_ref(mut vm, rider)
+        if it != NULL and (try spawn_at_for(mut vm, it, at, reason)) {
+            let its_own = try uuid_of(vm, it)
+            _ = mount(mut vm.host, its_own, some(its))
+        }
+    }
+    for born in vm.births.copy() { try born(mut vm, this) }
+    return true
 }
 
 //@ org/bukkit/Bukkit.getEntityFactory()Lorg/bukkit/entity/EntityFactory;

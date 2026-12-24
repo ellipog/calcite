@@ -1,7 +1,7 @@
 module jrt.world_entities
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.bodies.{Made, Seen, merged, tag_of}
+import jrt.bodies.{Made, Seen, Unborn, merged, place_tags, tag_at, tag_of}
 import jrt.bounds.{corners}
 import jrt.classes.{CREATURE_SPAWN_EVENT, CREATURE_SPAWN_EVENT_SPAWN_REASON, ENTITY, ENTITY_SPAWN_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_SPAWN_EVENT, LIGHTNING_STRIKE_EVENT, LIGHTNING_STRIKE_EVENT_CAUSE, LIVING_ENTITY, PROJECTILE, PROJECTILE_LAUNCH_EVENT, VEHICLE, VEHICLE_CREATE_EVENT}
 import jrt.entities.{ref_with, uuid_of}
@@ -10,9 +10,10 @@ import jrt.entity_kinds.{interface_of_kind, kind_of_class}
 import jrt.enums_bukkit.{constant_name, key_text, known}
 import jrt.events.{new_event}
 import jrt.game.{need, need_there}
+import jrt.ids.{random_uuid}
 import jrt.iterators.{array_items}
 import jrt.items.{stack_nbt}
-import jrt.locations.{WORLD, spot, world_of}
+import jrt.locations.{WORLD, spot, world_for, world_of}
 import jrt.outside.{Place, Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{entity_ref, player_ref}
@@ -263,7 +264,7 @@ fn chance(vm: mut Vm) -> f64 {
 
 fn drop_at(vm: mut Vm, place: Place, item: Ref, setup: Ref) -> Ref ! Thrown {
     try need(mut vm, item, "ItemStack cannot be null")
-    let stack = (try stack_nbt(vm, item)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot drop AIR items")
+    let stack = (try stack_nbt(vm, item)) else return try drop_nothing(mut vm, place, setup)
     var m = LinkedMap<String, Tag>()
     m.insert("Item", stack)
     m.insert("PickupDelay", Tag.Short(10))
@@ -274,6 +275,30 @@ fn drop_at(vm: mut Vm, place: Place, item: Ref, setup: Ref) -> Ref ! Thrown {
     let turn = f32.nearest(chance(mut vm) * 360.0)
     m.insert("Rotation", Tag.List([Tag.Float(turn), Tag.Float(0.0)]))
     return try spawn_one(mut vm, "minecraft:item", place, Tag.Compound(m), NULL, setup)
+}
+
+// How many items of nothing are kept.
+const NOTHINGS: usize = 20
+
+// Nothing at all makes an item too, which never comes into the world.
+fn drop_nothing(vm: mut Vm, place: Place, setup: Ref) -> Ref ! Thrown {
+    // Nobody adds one later, so only the last few are kept.
+    let is_nothing = |u: Unborn| u.kind == "minecraft:item" and not u.is_leaving and tag_at(u.tag, "Item") == none
+    if vm.host.unborn.count(is_nothing) >= NOTHINGS {
+        if let first = vm.host.unborn.position(is_nothing) {
+            _ = vm.host.unborn.remove(first)
+        }
+    }
+    let id = random_uuid(mut vm)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    let (pos, turn) = place_tags(place)
+    let tag = merged(merged(tag_of("Pos", pos), tag_of("Rotation", turn)), merged(tag_of("PickupDelay", Tag.Short(10)), tag_of("Health", Tag.Short(5))))
+    vm.host.unborn.push(Unborn { id: who, kind: "minecraft:item", world: place.world.copy(), tag: tag })
+    let entity = entity_ref(mut vm, who)
+    if setup != NULL {
+        try (vm.hooks.accept)(mut vm, setup, entity)
+    }
+    return entity
 }
 
 //@ org/bukkit/World.dropItem(Lorg/bukkit/Location;Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/entity/Item;
@@ -539,8 +564,23 @@ pub fn one_there(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
 fn around(vm: mut Vm, this: Ref, at: Ref, x: f64, y: f64, z: f64) -> (f64, f64, f64, f64, f64, f64) ! Thrown {
     try vm.not_null(this)
     try need(mut vm, at, "Location cannot be null")
+    if (try world_of(mut vm, at)) != this {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Location cannot be in a different world")
+    }
     let c = try spot(vm, at)
-    return (c.0 - x, c.1 - y, c.2 - z, c.0 + x, c.1 + y, c.2 + z)
+    return in_order((c.0 - x, c.1 - y, c.2 - z, c.0 + x, c.1 + y, c.2 + z))
+}
+
+// A box with its least corner first. Less than nothing to each side is as much as the same of it.
+fn in_order(b: (f64, f64, f64, f64, f64, f64)) -> (f64, f64, f64, f64, f64, f64) {
+    return (b.0.min(b.3), b.1.min(b.4), b.2.min(b.5), b.0.max(b.3), b.1.max(b.4), b.2.max(b.5))
+}
+
+// The world of a location that's asked who's near it.
+fn world_near(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try world_of(mut vm, this)
+    try need(mut vm, world, "Location has no world")
+    return world
 }
 
 //@ org/bukkit/World.getNearbyEntities(Lorg/bukkit/Location;DDD)Ljava/util/Collection; = #org/bukkit/entity/Entity
@@ -633,7 +673,7 @@ pub fn near_entity(vm: mut Vm, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Throw
     // To each side of its own box.
     let own_box = if let b = entities_box(vm, who) { b } else { (e.place.x, e.place.y, e.place.z, e.place.x, e.place.y, e.place.z) }
     var out: List<Ref> = []
-    for s in entities_in(vm.host, e.place.world, some((own_box.0 - x, own_box.1 - y, own_box.2 - z, own_box.3 + x, own_box.4 + y, own_box.5 + z))) {
+    for s in entities_in(vm.host, e.place.world, some(in_order((own_box.0 - x, own_box.1 - y, own_box.2 - z, own_box.3 + x, own_box.4 + y, own_box.5 + z)))) {
         if s.id != who {
             let o = ref_seen(mut vm, s)
             if o != NULL {
@@ -654,7 +694,7 @@ fn entities_box(vm: Vm, who: Uuid) -> (f64, f64, f64, f64, f64, f64)? {
 //@ org/bukkit/Location.getNearbyLivingEntities(DDD)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
 //@ org/bukkit/Location.getNearbyPlayers(DDD)Ljava/util/Collection; = #org/bukkit/entity/Player
 pub fn near_place(vm: mut Vm, kind: i32, this: Ref, x: f64, y: f64, z: f64) -> Ref ! Thrown {
-    let world = try world_of(mut vm, this)
+    let world = try world_near(mut vm, this)
     return try near(mut vm, kind, world, this, x, y, z)
 }
 
@@ -673,7 +713,7 @@ pub fn near_place_round(vm: mut Vm, kind: i32, this: Ref, flat: f64, up: f64) ->
 //@ org/bukkit/Location.getNearbyLivingEntities(DDDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/LivingEntity
 //@ org/bukkit/Location.getNearbyPlayers(DDDLjava/util/function/Predicate;)Ljava/util/Collection; = #org/bukkit/entity/Player
 pub fn near_place_kept(vm: mut Vm, kind: i32, this: Ref, x: f64, y: f64, z: f64, keep: Ref) -> Ref ! Thrown {
-    let world = try world_of(mut vm, this)
+    let world = try world_near(mut vm, this)
     return try near_kept(mut vm, kind, world, this, x, y, z, keep)
 }
 
@@ -716,7 +756,7 @@ pub fn near_place_class_round_kept(vm: mut Vm, this: Ref, class: Ref, flat: f64,
 
 //@ org/bukkit/Location.getNearbyEntitiesByType(Ljava/lang/Class;DDDLjava/util/function/Predicate;)Ljava/util/Collection;
 pub fn near_place_class_kept(vm: mut Vm, this: Ref, class: Ref, x: f64, y: f64, z: f64, keep: Ref) -> Ref ! Thrown {
-    let world = try world_of(mut vm, this)
+    let world = try world_near(mut vm, this)
     return try near_class_kept(mut vm, world, class, this, x, y, z, keep)
 }
 
@@ -738,6 +778,7 @@ pub fn explode_place_by_break(vm: mut Vm, this: Ref, source: Ref, power: f32, fi
 
 //@ org/bukkit/Location.createExplosion(F)Z
 pub fn explode_place(vm: mut Vm, this: Ref, power: f32) -> bool ! Thrown {
+    _ = try world_for(mut vm, this, "createExplosion(org.bukkit.Location, float)")
     return try explode_place_break(mut vm, this, power, true, true)
 }
 

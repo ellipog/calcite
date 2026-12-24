@@ -26,13 +26,13 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import chat.component.{Component}
+import chat.component.{Component, Run}
 import chat.language.{Language}
 import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH, SCOPE_SERVER, SCOPE_LIVE}
 import plugin.abi_v1.{CAP_DATA_FOLDER, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_BETWEEN, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
@@ -68,7 +68,8 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
-import std.net.{Net}
+import std.net.{Net, Waker}
+import plugin.between.{Between}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
@@ -297,6 +298,9 @@ pub enum Problem {
     DuplicateLibrary(String)
     /// The data folder it names is another plugin's, given with that plugin's ID (CAL-2839).
     FolderTaken(String, String)
+    /// It's several Java plugins in one, and one of them, given by its folder, is in another plugin too, given by
+    /// its ID (CAL-2835).
+    InTwoBundles(String, String)
     /// The data folder it names is one in `plugins/` that a source plugin is built from.
     FolderBuilt(String)
     /// It was built for this `calcite_v1` major and minor version.
@@ -376,6 +380,8 @@ pub enum Problem {
 
 /// What the loader has to say: what the server logs, and tells the operators.
 pub enum Notice {
+    /// What a plugin, by ID, sent the console, in pieces with how each looks (D2928).
+    Said(String, List<Run>)
     /// A plugin loaded: its ID, version, runtime and the microseconds it took.
     Loaded(String, String, String, u64)
     /// It took longer than `SLOW_LOAD_MS`: its ID and microseconds.
@@ -443,6 +449,9 @@ pub enum Notice {
     MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
+    /// A plugin without `session_op` gave a player these nodes of commands for operators of level 3 and 4, where
+    /// that takes it: they don't count (D2927).
+    GivenInVain(String, List<String>)
     /// The plugin that decided permissions was disabled: its ID, and whether nodes go by their
     /// defaults, not to operators of level 4 alone (CAL-2799).
     PermissionsLost(String, bool)
@@ -555,7 +564,7 @@ pub struct Plugin {
 // services, loading and network calls keep the scopes any plugin's have.
 fn whole_kind(kind: u32) -> bool {
     return match kind {
-        CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC => true,
+        CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC | CALL_KIND_BETWEEN => true,
         CALL_KIND_CALLBACK | CALL_KIND_DIALOG | CALL_KIND_RPC | CALL_KIND_RELOAD => true,
         _ => false,
     }
@@ -2695,6 +2704,18 @@ impl ServiceRouter for Router {
         return self.run_lent(frame, found!, scope, lending, input, parent, owner)
     }
 
+    fn ask_permission(mut self, scope: u32, owner: String, player: u64, node: String, parent: CtxToken) -> Routed {
+        let cell: [u64; 1] = [self.at]
+        let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let found = frame.value.find(owner)
+        if let status = may_lend(frame.value, found) {
+            unsafe { _ = frame.into_ptr() }
+            return Routed { status: status }
+        }
+        let lending = Lending { handler: String("permissions.check"), budget: Budget.Service, kind: CALL_KIND_PROVIDER, subject: 0, stat: SLOT_PERMISSIONS }
+        return self.run_lent(frame, found!, scope, lending, permission_input(player, node), parent, owner)
+    }
+
     fn subscribers(self, event: u32) -> List<(String, u32)> {
         let cell: [u64; 1] = [self.at]
         let frame = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
@@ -3988,6 +4009,11 @@ pub struct PluginHost {
     /// What the calls so far did to the recipes, for the server to do (CAL-2835).
     pub recipe_ops: List<RecipeOp> = []
     pub permission_tick: u64 = 0
+    /// Who has something to do between two ticks, once a plugin that's called then is there, what wakes the
+    /// server's loop for it, and how much of what a call takes then holds nobody up (D2960).
+    between: Between? = none
+    loop_waker: Waker? = none
+    spare_ns: u64 = 0
     pub brew_policy_epoch: u64 = 0
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
@@ -4774,6 +4800,11 @@ impl PluginHost {
                 if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
                 if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.tick_ms) }
                 s.value.io.set_listen(id, policy.listen(id.copy()))
+                if c.manifest.between_ticks {
+                    s.value.call_between(id)
+                    if let w = self.loop_waker { s.value.wake_on(w) }
+                    if self.between == none { self.between = some(Between {}) }
+                }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -5927,7 +5958,7 @@ impl PluginHost {
         }
         for report in reports {
             for line in report.logs {
-                self.notices.push(logged(self.plugins[i].manifest, line.level, line.text))
+                self.notices.push(logged(self.plugins[i].manifest, line))
             }
             if let fault = report.fault {
                 self.plugins[i].guard.count_told(fault)
@@ -7343,7 +7374,14 @@ impl PluginHost {
     /// What a plugin said of `node` for the player whose handle is `player`, with `player_set_permissions`.
     pub fn permission_said(self, player: u64, node: String) -> bool? {
         let s = self.services else return none
-        return s.value.permissions.said(player, node)
+        return s.value.permissions.settled(player, node)
+    }
+
+    /// What plugins said of the nodes of Minecraft's own commands for that player, `none` for one nothing was
+    /// said of, whose commands go as if there were no such function (D2927).
+    pub fn commands_said(self, player: u64) -> Map<String, bool>? {
+        let s = self.services else return none
+        return s.value.permissions.said_of_commands(player)
     }
 
     pub fn command_default(self, node: String, level: i32) -> bool {
@@ -7362,7 +7400,15 @@ impl PluginHost {
         self.bindings.subject = none
         if out.fault != none or out.status == none { return none }
         let data = self.output(usize(owner))
-        return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
+        let answer = if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default }
+        // A yes that doesn't count is as no opinion (D2927).
+        if let Granted = answer {
+            let id = self.plugins[usize(owner)].manifest.id.copy()
+            if let s = mut self.services {
+                if not s.value.takes_yes(id, subject.player, node) { return some(Answer.Default) }
+            }
+        }
+        return some(answer)
     }
 
     // What a call that succeeded changed of its plugin's guards, watches and edits.
@@ -7597,8 +7643,12 @@ impl PluginHost {
     // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
     // files included, of which `ns` is its doing. No other such plugin starts a call once they've
     // taken long enough together (CAL-2839).
-    fn note_held(mut self, i: usize, handler: String, wall: u64, ns: u64) {
+    fn note_held(mut self, i: usize, handler: String, wall: u64, taken: u64) {
         self.held_ns += wall
+        // The time between two ticks that it was given is nobody's.
+        let ns = taken.saturating_sub(self.spare_ns)
+        self.spare_ns = self.spare_ns.saturating_sub(taken)
+        if ns == 0 and taken > 0 { return }
         let id = self.plugins[i].manifest.id.copy()
         var h = self.held_up.remove(id) ?? HeldUp { plugin: id.copy() }
         h.tick_ns += ns
@@ -7976,6 +8026,7 @@ impl PluginHost {
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
         services.use_recovered_data(self.settings.recovered_data.copy())
+        if self.settings.require_trusted { services.permissions.keep_from_untrusted() }
         if let kept = self.idle.take() { services.store = kept }
         if not replay and not self.settings.cache.is_empty() { services.io.packs.folder = join(self.settings.cache.copy(), PACKS_FOLDER) }
         // The server warns of one that can't be read as it starts.
@@ -8254,8 +8305,12 @@ impl PluginHost {
     // where it may call one and some plugin exports one. Worldgen never does.
     fn routes_services(self, i: usize, scope: u32) -> bool {
         if scope == SCOPE_WORLDGEN or self.bindings.services == 0 or self.bindings.serving { return false }
-        if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         let s = self.services else return false
+        // Any plugin's check of a permission can have to ask the one that answers for them (D2927).
+        if scope == SCOPE_GLOBAL or scope == SCOPE_SERVER {
+            if let who = s.value.permissions.answerer() { if who != self.plugins[i].manifest.id { return true } }
+        }
+        if self.plugins[i].granted & (1u64 << CAP_MESSAGING) == 0 { return false }
         // A plugin event's subscribers are lent as services are (CAL-2085).
         return s.value.exports_services() or not self.plugin_subs.value.is_empty()
     }
@@ -8342,7 +8397,10 @@ impl PluginHost {
         var lines = List<(String, u32, String)>()
         var over = List<String>()
         var ports = List<PortNote>()
+        var in_vain = List<(String, List<String>)>()
         if let s = mut self.services {
+            in_vain = s.value.in_vain.copy()
+            s.value.in_vain.clear()
             lines = s.value.logs.copy()
             s.value.logs.clear()
             over = s.value.over_total.copy()
@@ -8353,6 +8411,7 @@ impl PluginHost {
         for (id, level, text) in lines {
             self.notices.push(Notice.Log(id.copy(), level, text.copy()))
         }
+        for (id, nodes) in in_vain { self.notices.push(Notice.GivenInVain(id.copy(), nodes.copy())) }
         for id in over { self.notices.push(Notice.OverTotal(id.copy())) }
         for note in ports { self.notices.push(Notice.Port(note.copy())) }
     }
@@ -8447,7 +8506,7 @@ impl PluginHost {
     /// What `plugin` says of a player's permissions from now on, and gives what it said before.
     pub fn give_permissions(mut self, plugin: String, player: u64, nodes: own Map<String, bool>) -> Map<String, bool> {
         let s = mut self.services else return Map<String, bool>()
-        return s.value.permissions.give(plugin, player, nodes)
+        return s.value.give_permissions(plugin, player, nodes)
     }
 
     /// Takes the first `n` of what calls did to menus out, for the server to do.
@@ -8455,6 +8514,23 @@ impl PluginHost {
         let now = self.menu_ops[..n].copy()
         self.menu_ops = self.menu_ops[n..].copy()
         self.menus_taken += u64(n)
+        return now
+    }
+
+    /// What calls put in blocks' slots that the server hasn't yet, for it to do now: only in those that are, or
+    /// are beside, one of the blocks `near` where that's given. The places of those taken stay, as they count for
+    /// the ones after them.
+    pub fn take_block_puts(mut self, near: Set<(u64, i32, i32, i32)>?) -> List<MenuOp> {
+        var now = List<MenuOp>()
+        for n in 0..self.menu_ops.len() {
+            let MenuOp.Put(BagKey.Block(world, x, y, z), _, _) = self.menu_ops[n] else continue
+            if let all = near {
+                let beside = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].any(|by| all.contains((world, x + by.0, y, z + by.1)))
+                if not beside { continue }
+            }
+            now.push(self.menu_ops[n].copy())
+            self.menu_ops[n] = MenuOp.Put(BagKey.Player(0), 0, none)
+        }
         return now
     }
 
@@ -8922,6 +8998,64 @@ impl PluginHost {
         return []
     }
 
+    /// What wakes the server's loop when something comes for a plugin that's called between two ticks.
+    pub fn wake_loop_on(mut self, waker: Waker) {
+        self.loop_waker = some(waker)
+        if self.between == none { return }
+        if let s = mut self.services { s.value.wake_on(waker) }
+    }
+
+    /// A tick begins (D2960).
+    pub fn between_ticked(mut self) {
+        if let b = mut self.between { b.ticked() }
+    }
+
+    /// How long the next call between two ticks may go on with `left` nanoseconds to the next tick, or 0
+    /// where there's nothing to do or no time for it.
+    pub fn between_most(mut self, left: u64) -> u64 {
+        if self.between == none or self.unload_prepared or self.settings.probation { return 0 }
+        if let s = mut self.services {
+            for id in s.value.between_news() {
+                if let b = mut self.between { b.want(id) }
+            }
+        }
+        return if let b = self.between { b.most(left) } else { 0 }
+    }
+
+    /// Whom that call is for.
+    pub fn between_next(mut self) -> String? {
+        if let b = mut self.between { return b.next() }
+        return none
+    }
+
+    /// Begins the turn of plugin `id` between two ticks, which may go on for `most` nanoseconds, or on a
+    /// replay as long as it did, and gives what came for it.
+    pub fn begin_between<T: IoTape>(mut self, id: String, began: Instant, most: u64, tape: mut T) -> List<Completion> {
+        self.spare_ns = most
+        if let s = mut self.services {
+            s.value.begin_between(began, most)
+            return s.value.cut(mut tape, some(id.copy()))
+        }
+        return []
+    }
+
+    /// Calls it, once it has what came.
+    pub fn call_between(mut self, id: String) {
+        let i = self.find(id) else return
+        _ = self.call(i, "between", SCOPE_GLOBAL, Budget.Tick, CALL_KIND_BETWEEN, 0, [], tick_limited: false)
+        self.clear_region()
+    }
+
+    pub fn end_between(mut self) {
+        self.spare_ns = 0
+        if let s = mut self.services { s.value.end_between() }
+    }
+
+    /// The turn that might take `most` took `ns`.
+    pub fn note_between(mut self, id: String, most: u64, ns: u64) {
+        if let b = mut self.between { b.note(id, most, ns) }
+    }
+
     /// Tests only: has the disk take `ns` over each data folder call from now on.
     pub fn slow_data_folders_for_test(mut self, ns: u64) {
         let s = mut self.services else panic("no plugin services")
@@ -9245,19 +9379,20 @@ fn drain_logs_into(notices: mut List<Notice>, p: mut Plugin) {
         _ => [],
     }
     for l in lines {
-        notices.push(logged(p.manifest, l.level, l.text))
+        notices.push(logged(p.manifest, l))
     }
 }
 
 // A line plugin `m` logged. One made of several of Paper's plugins starts it with the name of the one
 // that says it, `[Vault] `, and the log shows that name, not the plugin's ID (D2590).
-fn logged(m: Manifest, level: u32, text: String) -> Notice {
-    if m.names_folders and text.starts_with("[") {
-        if let (name, rest) = text[1..].split_once("] ") {
-            if m.data_folders.contains(name) { return Notice.Log(name, level, rest) }
+fn logged(m: Manifest, line: LogLine) -> Notice {
+    if let runs = line.said { return Notice.Said(m.id.copy(), runs.copy()) }
+    if m.names_folders and line.text.starts_with("[") {
+        if let (name, rest) = line.text[1..].split_once("] ") {
+            if m.data_folders.contains(name) { return Notice.Log(name, line.level, rest) }
         }
     }
-    return Notice.Log(m.id.copy(), level, text.copy())
+    return Notice.Log(m.id.copy(), line.level, line.text.copy())
 }
 
 fn cache_hash(name: String) -> bool {
@@ -9898,13 +10033,19 @@ fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, foun
     if all[i].granted & mask == 0 { return none }
     for mine in all[i].manifest.data_folders {
         let folded = mine.to_lower_root()
-        if folded != all[i].manifest.id and ids.contains(folded) { return some(Problem.FolderTaken(mine.copy(), folded)) }
+        if folded != all[i].manifest.id and ids.contains(folded) {
+            return some(if all[i].manifest.names_folders { Problem.InTwoBundles(mine.copy(), folded) } else { Problem.FolderTaken(mine.copy(), folded) })
+        }
         for a in found {
             if a.kind == Kind.Source and (file_name(a.path) ?? String()).to_lower_root() == folded { return some(Problem.FolderBuilt(mine.copy())) }
         }
         for (j, other) in all.enumerate() {
             if j == i or other.granted & mask == 0 { continue }
-            if other.manifest.data_folders.any(|theirs| theirs.to_lower_root() == folded) { return some(Problem.FolderTaken(mine.copy(), other.manifest.id.copy())) }
+            if other.manifest.data_folders.any(|theirs| theirs.to_lower_root() == folded) {
+                // Only a plugin that was several Java plugins names a list of folders, one for each.
+                let is_several = all[i].manifest.names_folders or other.manifest.names_folders
+                return some(if is_several { Problem.InTwoBundles(mine.copy(), other.manifest.id.copy()) } else { Problem.FolderTaken(mine.copy(), other.manifest.id.copy()) })
+            }
         }
     }
     return none
@@ -10805,6 +10946,7 @@ impl PluginHost {
         }
         // Only a start checks it against every other plugin's.
         if m.data_folders != self.plugins[i].manifest.data_folders or m.names_folders != self.plugins[i].manifest.names_folders { return some(Problem.ReloadRestart) }
+        if m.between_ticks != self.plugins[i].manifest.between_ticks { return some(Problem.ReloadRestart) }
         if a.data_hash != self.plugins[i].artifact.data_hash {
             return some(Problem.ReloadPacks)
         }

@@ -11,14 +11,14 @@ import plugin.host.{PermissionSubject}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.notices.{entries, ops_chat}
-import plugin.permissions.{Answer, Permissions, RegionCache}
+import plugin.permissions.{Answer, Permissions, RegionCache, command_of}
 import plugin.service_host.{Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
-import protocol.play.{ServerboundClientTickEnd}
+import protocol.play.{NodeKind, ServerboundClientTickEnd}
 import protocol.state.{State}
-import server.command_permissions.{Access, Decisions, command_paths, command_roots}
-import server.commands.{full_tree, parse_in, signable_in}
+import server.command_permissions.{Access, Decisions, ToldCommands, command_paths, command_roots}
+import server.commands.{full_tree, packet as commands_packet, parse_in, signable_in}
 import server.i18n.{Locale}
 import server.log.{Level}
 import std.crypto.{RsaKey}
@@ -452,7 +452,7 @@ fn parsing(host: mut PluginHost) {
     var op_access = Decisions { level: 4 }
     let denied = String("execute as run run return run tell Steve hi")
     op_access.resolve(mut host, subject, index, command_roots(t, types, denied))
-    op_access.apply(mut nested_tree)
+    op_access.apply(mut nested_tree, Set<usize>())
     if let ok(_) = parse_in(nested_tree, denied, 4, types) { panic("nested alias bypassed denial") }
     if let err(_) = parse_in(t, denied, 4, types) { panic("invalid redirect fixture") }
     host.new_tick()
@@ -487,7 +487,7 @@ fn parsing(host: mut PluginHost) {
         vote.resolve(mut host, viewer, index, ["whitelist"], polling: true)
         assert(vote.ready, "incomplete notice permissions")
         var projected = full_tree()
-        vote.apply(mut projected)
+        vote.apply(mut projected, Set<usize>())
         if mode == 0 {
             if let err(_) = parse_in(projected, approval.copy(), 0, types) { panic("missing child grant") }
             if let ok(_) = parse_in(projected, "whitelist remove .Guest", 0, types) { panic("grant leaked to remove") }
@@ -499,7 +499,7 @@ fn parsing(host: mut PluginHost) {
     host.new_tick()
     var permissions = Decisions()
     permissions.resolve(mut host, subject, index)
-    permissions.apply(mut t)
+    permissions.apply(mut t, Set<usize>())
     if not permissions.ready { panic("incomplete permission snapshot") }
     for text in ["xp query Steve levels", "experience query Steve points", "execute run gmc", "gamemode creative"] {
         if let err(_) = parse_in(t, String(text), 0, types) { panic("denied {text}") }
@@ -513,7 +513,7 @@ fn parsing(host: mut PluginHost) {
     }
     var op = full_tree()
     permissions.level = 4
-    permissions.apply(mut op)
+    permissions.apply(mut op, Set<usize>())
     for text in ["gamerule keep_inventory", "gamerule minecraft:keep_inventory", "execute run give Steve stone"] {
         if let ok(_) = parse_in(op, String(text), 4, types) { panic("operator allowed {text}") }
     }
@@ -754,8 +754,100 @@ fn dynamic_defaults() {
     assert(not permissions.any_open())
 }
 
+fn nodes(all: List<(str, bool)>) -> Map<String, bool> {
+    var out = Map<String, bool>()
+    for (name, has) in all { out.insert("minecraft.command.{name}", has) }
+    return out
+}
+
+fn nodes_shown(p: Permissions) -> String {
+    var out = List<String>()
+    for (node, has) in p.said_of_commands(1) ?? Map<String, bool>() { out.push("{node.trim_prefix("minecraft.command.")} {has}") }
+    out.sort()
+    return out.join(", ")
+}
+
+// Who can hand out the commands of operators of level 3 and 4: any plugin, or only those with `session_op` where the
+// server keeps to its trusted plugins (D2927).
+fn kept_commands() {
+    let said = nodes([("op", true), ("stop", true), ("ban", false), ("time", true)])
+    var open = Permissions.new()
+    _ = open.give("homes", 1, said.copy())
+    assert(nodes_shown(open) == "ban false, op true, stop true, time true" and open.in_vain("homes", said, 0).is_empty(), "any plugin's: {nodes_shown(open)}")
+
+    var p = Permissions.new()
+    p.keep_from_untrusted()
+    _ = p.give("homes", 1, said.copy())
+    assert(nodes_shown(p) == "ban false", "without session_op: {nodes_shown(p)}")
+    assert(p.said(1, "minecraft.command.op") == some(true), "a plugin that asks")
+    assert(p.in_vain("homes", said, 0) == ["minecraft.command.op", "minecraft.command.stop", "minecraft.command.time"] and p.in_vain("homes", said, 3) == ["minecraft.command.stop"] and p.in_vain("homes", said, 4).is_empty(), "in vain: {p.in_vain("homes", said, 3)}")
+    // Command blocks run commands too. The other nodes stay with `player_admin`, and the log needn't tell of a command
+    // everybody has.
+    var others = Map<String, bool>()
+    for node in ["minecraft.debugstick", "minecraft.commandblock", "minecraft.command.selector", "minecraft.command.me", "bukkit.command.help"] { others.insert(String(node), true) }
+    assert(p.in_vain("homes", others, 0) == ["minecraft.command.selector", "minecraft.commandblock"], "others in vain: {p.in_vain("homes", others, 0)}")
+    _ = p.give("homes", 2, others)
+    assert(p.said_of_commands(2)?.len() == some(1) and p.said_of_commands(2)?.get("minecraft.debugstick") == some(true), "other nodes")
+    assert(not p.may_give("homes", "minecraft.command.time.set") and p.may_give("homes", "homes.use") and open.may_give("homes", "minecraft.command.op"), "a provider's yes")
+    assert(command_of("minecraft.command.time.set") == "minecraft.command.time" and command_of("minecraft.command.op") == "minecraft.command.op" and command_of("homes.use.far") == "homes.use.far", "a part of a command")
+    p.may_give_op("ranks", true)
+    _ = p.give("ranks", 1, nodes([("op", true)]))
+    _ = p.give("homes", 1, nodes([("stop", true)]))
+    assert(nodes_shown(p) == "op true" and p.in_vain("ranks", said, 0).is_empty(), "with it: {nodes_shown(p)}")
+    _ = p.give("homes", 1, nodes([("op", false)]))
+    assert(nodes_shown(p) == "op false", "taken away without it: {nodes_shown(p)}")
+    _ = p.give("homes", 1, nodes([]))
+    p.may_give_op("ranks", false)
+    assert(nodes_shown(p) == "", "once it's taken back: {nodes_shown(p)}")
+}
+
+// What a plugin says of Minecraft's commands for one player, in the tree of theirs (D2927).
+fn said_of_commands() {
+    let types = entity_types()
+    let plain = full_tree()
+    for level in [0, 2, 4] {
+        var t = full_tree()
+        let decided = ToldCommands().apply(mut t)
+        assert(decided.is_empty() and packet(commands_packet(t, level), State.Play) == packet(commands_packet(plain, level), State.Play), "a tree nothing was said of isn't the same for level {level}")
+    }
+    var said = Map<String, bool>()
+    for (name, has) in [("time", true), ("gamemode", true), ("execute", true), ("msg", false), ("give", false), ("list", false), ("give.others", true)] {
+        said.insert("minecraft.command.{name}", has)
+    }
+    said.insert("bukkit.command.help", false)
+    let told = ToldCommands { said: said }
+    assert(told.game_mode() and not told.selects(), "the game mode and the selectors")
+    var t = full_tree()
+    _ = told.apply(mut t)
+    // Who may type what, at level 0 and as an operator.
+    for (line, anyone, operator) in [
+        ("time query gametime", true, true), ("gamemode creative", true, true), ("execute run time query gametime", true, true), ("execute run give Steve stone", false, true),
+        ("give Steve stone", false, true), ("weather clear", false, true), ("msg Steve hi", false, false), ("tell Steve hi", false, false), ("w Steve hi", false, false),
+        ("me waves", true, true), ("list", false, false), ("help", false, false), ("teammsg hi", true, true), ("gamemode creative @s", false, true),
+    ] {
+        for (level, wants) in [(0, anyone), (4, operator)] {
+            let may = match parse_in(t, String(line), level, types) {
+                ok(_) => true,
+                err(_) => false,
+            }
+            assert(may == wants, "/{line} at level {level}: {may}")
+        }
+    }
+    // The client still hears that a command asks for a level.
+    let shown = commands_packet(t, 0)
+    let time = shown.nodes.find(|n| if let NodeKind.Literal(name) = n.kind { name == "time" } else { false }) ?? panic("no /time")
+    assert(time.restricted, "/time isn't marked")
+    var selecting = Map<String, bool>()
+    for name in ["gamemode", "selector"] { selecting.insert("minecraft.command.{name}", true) }
+    var with_selectors = full_tree()
+    _ = ToldCommands { said: selecting }.apply(mut with_selectors)
+    if let err(_) = parse_in(with_selectors, "gamemode creative @s", 0, types) { panic("a selector with its node") }
+}
+
 pub fn main() {
     dynamic_defaults()
+    kept_commands()
+    said_of_commands()
     if let dir = variable("CALCITE_TYPED_BORDER_DIR") {
         typed_border(dir, variable("CALCITE_TYPED_BORDER_WASM") != none)
         return

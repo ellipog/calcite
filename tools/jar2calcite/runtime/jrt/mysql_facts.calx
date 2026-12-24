@@ -1,12 +1,15 @@
 module jrt.mysql_facts
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{SQLEXCEPTION}
+import jrt.classes.{ROW_ID_LIFETIME, SQLEXCEPTION}
+import jrt.lang.{library_enum}
 import jrt.mysql.{ask, catalog_of, has_plain_backslashes, info_of, ways_for}
 import jrt.mysql_binary.{quoted}
+import jrt.mysql_kin.{is_maria}
 import jrt.mysql_parts.{Found, made}
 import jrt.mysql_rows.{new_rows}
-import jrt.mysql_talk.{VAR_STRING}
+import jrt.mysql_talk.{Kinds, LONG, SHORT, STRING, TINY, VAR_STRING}
+import jrt.mysql_traits.{MARIA_TYPES, MYSQL_TYPES}
 import jrt.mysql_ways.{setting}
 import jrt.sql.{sql_error}
 import jrt.vm.{Vm}
@@ -139,6 +142,64 @@ pub fn table_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return new_rows(mut vm, this, made([("TABLE_TYPE", VAR_STRING)], all), NULL, true)
 }
 
+// The words SQL:2003 keeps for itself.
+const STANDARD_WORDS: str = "ADD ALL ALLOCATE ALTER AND ANY ARE ARRAY AS ASENSITIVE ASYMMETRIC AT ATOMIC AUTHORIZATION BEGIN BETWEEN BIGINT BINARY BLOB BOOLEAN BOTH BY CALL CALLED CASCADED CASE CAST CHAR CHARACTER CHECK CLOB CLOSE COLLATE COLUMN COMMIT CONNECT CONSTRAINT CONTINUE CORRESPONDING CREATE CROSS CUBE CURRENT CURRENT_DATE CURRENT_DEFAULT_TRANSFORM_GROUP CURRENT_PATH CURRENT_ROLE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_TRANSFORM_GROUP_FOR_TYPE CURRENT_USER CURSOR CYCLE DATE DAY DEALLOCATE DEC DECIMAL DECLARE DEFAULT DELETE DEREF DESCRIBE DETERMINISTIC DISCONNECT DISTINCT DOUBLE DROP DYNAMIC EACH ELEMENT ELSE END END-EXEC ESCAPE EXCEPT EXEC EXECUTE EXISTS EXTERNAL FALSE FETCH FILTER FLOAT FOR FOREIGN FREE FROM FULL FUNCTION GET GLOBAL GRANT GROUP GROUPING HAVING HOLD HOUR IDENTITY IMMEDIATE IN INDICATOR INNER INOUT INPUT INSENSITIVE INSERT INT INTEGER INTERSECT INTERVAL INTO IS ISOLATION JOIN LANGUAGE LARGE LATERAL LEADING LEFT LIKE LOCAL LOCALTIME LOCALTIMESTAMP MATCH MEMBER MERGE METHOD MINUTE MODIFIES MODULE MONTH MULTISET NATIONAL NATURAL NCHAR NCLOB NEW NO NONE NOT NULL NUMERIC OF OLD ON ONLY OPEN OR ORDER OUT OUTER OUTPUT OVER OVERLAPS PARAMETER PARTITION PRECISION PREPARE PRIMARY PROCEDURE RANGE READS REAL RECURSIVE REF REFERENCES REFERENCING RELEASE RETURN RETURNS REVOKE RIGHT ROLLBACK ROLLUP ROW ROWS SAVEPOINT SCROLL SEARCH SECOND SELECT SENSITIVE SESSION_USER SET SIMILAR SMALLINT SOME SPECIFIC SPECIFICTYPE SQL SQLEXCEPTION SQLSTATE SQLWARNING START STATIC SUBMULTISET SYMMETRIC SYSTEM SYSTEM_USER TABLE THEN TIME TIMESTAMP TIMEZONE_HOUR TIMEZONE_MINUTE TO TRAILING TRANSLATION TREAT TRIGGER TRUE UNION UNIQUE UNKNOWN UNNEST UPDATE USER USING VALUE VALUES VARCHAR VARYING WHEN WHENEVER WHERE WINDOW WITH WITHIN WITHOUT YEAR"
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getTypeInfo()Ljava/sql/ResultSet;
+pub fn types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = if is_maria(vm, this) { MARIA_TYPES } else { MYSQL_TYPES }
+    let word = if is_maria(vm, this) { VAR_STRING } else { STRING }
+    var all: List<List<String?>> = []
+    for line in text.lines() {
+        if not line.is_empty() {
+            all.push(line.split("|").map(|v| some(v.copy())))
+        }
+    }
+    let its_columns: List<(str, u8)> = [
+        ("TYPE_NAME", word), ("DATA_TYPE", LONG), ("PRECISION", LONG), ("LITERAL_PREFIX", word), ("LITERAL_SUFFIX", word), ("CREATE_PARAMS", word), ("NULLABLE", SHORT), ("CASE_SENSITIVE", TINY),
+        ("SEARCHABLE", SHORT), ("UNSIGNED_ATTRIBUTE", TINY), ("FIXED_PREC_SCALE", TINY), ("AUTO_INCREMENT", TINY), ("LOCAL_TYPE_NAME", word), ("MINIMUM_SCALE", SHORT), ("MAXIMUM_SCALE", SHORT),
+        ("SQL_DATA_TYPE", LONG), ("SQL_DATETIME_SUB", LONG), ("NUM_PREC_RADIX", LONG),
+    ]
+    var found = made(its_columns, all)
+    for c in mut found.columns {
+        c.kinds = Kinds { bit_is_boolean: true, is_maria: is_maria(vm, this) }
+        if c.kind == TINY {
+            c.length = 1
+        }
+    }
+    return new_rows(mut vm, this, found, NULL, true)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getRowIdLifetime()Ljava/sql/RowIdLifetime;
+pub fn row_ids(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return library_enum(mut vm, ROW_ID_LIFETIME, 0, "ROWID_UNSUPPORTED")
+}
+
+/// The words MySQL keeps for itself, which a server of MariaDB's has no list of.
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getSQLKeywords()Ljava/lang/String;
+//~ pausable
+pub fn keywords(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    var all: List<String> = []
+    for a in try ask(mut vm, c, "SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD") {
+        if let Rows(r) = a {
+            var found = Found.new(r.copy())
+            for at in 0..found.count() {
+                _ = found.go_to(i64.wrap(at) + 1)
+                // Those that are in the standard's SQL:2003 as well don't belong in here.
+                if let word = found.text(0) {
+                    if not STANDARD_WORDS.split(" ").contains(word) {
+                        all.push(word)
+                    }
+                }
+            }
+        }
+    }
+    return vm.new_text(all.join(","))
+}
+
 //@ com/mysql/cj/jdbc/DatabaseMetaData.getUserName()Ljava/lang/String;
 //~ pausable
 pub fn user_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
@@ -147,7 +208,10 @@ pub fn user_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         if let Rows(r) = a {
             var found = Found.new(r.copy())
             if found.go_to(1) {
-                return vm.new_text(found.text(0) ?? String())
+                let user = found.text(0) ?? String()
+                // MariaDB's leaves out where they're from.
+                let name = if let at = user.find_last("@") { if is_maria(vm, this) { user[..at].copy() } else { user } } else { user }
+                return vm.new_text(name)
             }
         }
     }

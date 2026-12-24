@@ -1,0 +1,910 @@
+module jrt.gson_components
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{parse_double, parse_int}
+import jrt.chat.{BLOCK_ATLAS, Click, Contents, Form, Hover, HoverEntity, HoverItem, MARKS, NbtText, Node, ObjectText, Picture, PlayerHead, Style, Translation, hex_color, named_color, quoted}
+import jrt.classes.{CLASS_CAST_EXCEPTION, EOFEXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, NUMBER_FORMAT_EXCEPTION}
+import jrt.component.{full_key, new_component, new_key, uuid_text}
+import jrt.component_events.{check_click}
+import jrt.gson_reader.{GUIDE, Kind, Reader, Value}
+import jrt.ids.{uuid_from_text}
+import jrt.legacy.{form_of}
+import jrt.throwable.{init_cause}
+import jrt.vm.{Vm}
+import std.json.{Json, parse}
+
+// Reading a component from JSON as a plugin's `GsonComponentSerializer` does, which takes much and says
+// what's wrong with the rest. `jrt.chat_read` reads what comes from the server. It follows
+// adventure-text-serializer-gson 5.2.0 (MIT, see licences/kyori.txt), one part here for each of its
+// serializers, and has its messages and Gson's.
+
+/// How a value is read.
+struct Read {
+    /// The text it's in, if Gson reads that as it goes. A style is put in a tree first, whose places have
+    /// no line and no column.
+    text: Reader?
+    form: Form
+}
+
+// What's wrong.
+
+/// `JsonParseException`.
+fn refused(vm: mut Vm, why: String) -> Thrown {
+    let text = vm.new_text(why.copy())
+    return match (vm.hooks.new_json_refusal)(mut vm, text) {
+        ok(e) => Thrown.Ex(e),
+        err(other) => other,
+    }
+}
+
+fn unsure(vm: mut Vm, what: String) -> Thrown {
+    return refused(mut vm, "Don't know how to turn {what} into a Component")
+}
+
+/// `JsonSyntaxException`, for what went wrong in Gson itself.
+fn in_gson(vm: mut Vm, cause: Ref) -> Thrown {
+    return match (vm.hooks.new_json_fault)(mut vm, cause) {
+        ok(e) => Thrown.Ex(e),
+        err(other) => other,
+    }
+}
+
+fn malformed(vm: mut Vm, message: String, is_end: bool) -> Thrown {
+    if is_end {
+        let cause = vm.new_throwable(EOFEXCEPTION, message)
+        return in_gson(mut vm, cause)
+    }
+    let text = vm.new_text(message.copy())
+    return match (vm.hooks.new_malformed_json)(mut vm, text) {
+        ok(cause) => in_gson(mut vm, cause),
+        err(other) => other,
+    }
+}
+
+fn no_number(vm: mut Vm, why: String, inner: Thrown) -> Thrown {
+    let cause = vm.caught(inner)
+    let e = vm.new_throwable(NUMBER_FORMAT_EXCEPTION, why)
+    return match init_cause(mut vm, e, cause) {
+        ok(made) => Thrown.Ex(made),
+        err(other) => other,
+    }
+}
+
+fn token(v: Value) -> str {
+    return match v.kind {
+        Null => "NULL",
+        Flag(_) => "BOOLEAN",
+        Number(_) => "NUMBER",
+        Text(_) => "STRING",
+        Array(_) => "BEGIN_ARRAY",
+        Object(_) => "BEGIN_OBJECT",
+    }
+}
+
+/// A value's JSON, as `JsonElement.toString()` has it.
+fn shown(v: Value) -> String {
+    return match v.kind {
+        Null => "null",
+        Flag(on) => "{on}",
+        Number(text) => text.copy(),
+        Text(text) => quoted(text),
+        Array(all) => "[{all.map(|one| shown(one)).join(",")}]",
+        Object(all) => "\{{all.map(|one| "{quoted(one.0)}:{shown(one.1)}").join(",")}\}",
+    }
+}
+
+// `GsonHacks.readString` and `readBoolean`.
+
+fn loose_string(vm: mut Vm, v: Value) -> String ! Thrown {
+    return match v.kind {
+        Text(text) => text.copy(),
+        Number(text) => text.copy(),
+        Flag(on) => "{on}",
+        _ => fail refused(mut vm, "Token of type {token(v)} cannot be interpreted as a string"),
+    }
+}
+
+fn loose_boolean(vm: mut Vm, v: Value) -> bool ! Thrown {
+    return match v.kind {
+        Flag(on) => on,
+        Text(text) => text.to_lower_root() == "true",
+        Number(text) => text == "1",
+        _ => fail refused(mut vm, "Token of type {token(v)} cannot be interpreted as a boolean"),
+    }
+}
+
+impl Read {
+    fn in_tree(self) -> Read {
+        return Read { text: none, form: self.form }
+    }
+
+    // The fault of finding `is` where the value has to be of another kind, whose name each of Gson's two
+    // readers has its own for.
+    fn unexpected(self, vm: mut Vm, wanted: str, is: str, path: String, at: usize) -> Thrown {
+        let why = if let r = self.text {
+            let more = if is == "NULL" { "adapter-not-null-safe" } else { "unexpected-json-structure" }
+            "Expected {wanted} but was {is}{r.place(path, at)}{GUIDE}{more}"
+        } else {
+            let kind = match wanted {
+                "a string" => "STRING",
+                "a boolean" => "BOOLEAN",
+                "an int" | "a double" => "NUMBER",
+                _ => wanted,
+            }
+            "Expected {kind} but was {is} at path {path}"
+        }
+        let cause = vm.new_throwable(ILLEGAL_STATE_EXCEPTION, why)
+        return in_gson(mut vm, cause)
+    }
+
+    fn mismatch(self, vm: mut Vm, wanted: str, v: Value, path: String) -> Thrown {
+        return self.unexpected(mut vm, wanted, token(v), path, v.at)
+    }
+
+    fn fields(self, vm: mut Vm, v: Value, path: String) -> List<(String, Value)> ! Thrown {
+        let Object(all) = v.kind else fail self.mismatch(mut vm, "BEGIN_OBJECT", v, path)
+        return all.copy()
+    }
+
+    fn items(self, vm: mut Vm, v: Value, path: String) -> List<Value> ! Thrown {
+        let Array(all) = v.kind else fail self.mismatch(mut vm, "BEGIN_ARRAY", v, path)
+        return all.copy()
+    }
+
+    fn string(self, vm: mut Vm, v: Value, path: String) -> String ! Thrown {
+        return match v.kind {
+            Text(text) => text.copy(),
+            Number(text) => text.copy(),
+            _ => fail self.mismatch(mut vm, "a string", v, path),
+        }
+    }
+
+    fn boolean(self, vm: mut Vm, v: Value, path: String) -> bool ! Thrown {
+        let Flag(on) = v.kind else fail self.mismatch(mut vm, "a boolean", v, path)
+        return on
+    }
+
+    fn int(self, vm: mut Vm, v: Value, path: String) -> i32 ! Thrown {
+        let place = if let r = self.text { r.place(path, v.end) } else { " at path {path}" }
+        match v.kind {
+            Number(text) => {
+                if let n = i64.parse(text) {
+                    if self.text == none or i64(i32.wrap(n)) == n {
+                        return i32.wrap(n)
+                    }
+                } else {
+                    // The tree cuts off what an `int` hasn't, and the other refuses it.
+                    let d = f64.parse(text) ?? 0.0
+                    let cut = i32.saturate(d)
+                    if self.text == none or f64(cut) == d {
+                        return cut
+                    }
+                }
+                fail vm.raise(NUMBER_FORMAT_EXCEPTION, "Expected an int but was {text}{place}")
+            },
+            Text(text) => {
+                if text.to_bytes().any(|b| b > 127) {
+                    fail malformed(mut vm, "String contains non-ASCII characters: {text}{place}", false)
+                }
+                let given = vm.new_text(text.copy())
+                match parse_int(mut vm, given) {
+                    ok(n) => return n,
+                    err(why) => fail no_number(mut vm, "Expected an int but was {text}{place}", why),
+                }
+            },
+            _ => fail self.mismatch(mut vm, "an int", v, path),
+        }
+    }
+
+    // Only a shadow's color has any, which is in a tree.
+    fn double(self, vm: mut Vm, v: Value, path: String) -> f64 ! Thrown {
+        match v.kind {
+            Number(text) => return f64.parse(text) ?? 0.0,
+            Text(text) => {
+                let given = vm.new_text(text.copy())
+                match parse_double(mut vm, given) {
+                    ok(n) => return n,
+                    err(why) => fail no_number(mut vm, "Expected a double but was {text} at path {path}", why),
+                }
+            },
+            _ => fail self.mismatch(mut vm, "a double", v, path),
+        }
+    }
+
+    fn key(self, vm: mut Vm, v: Value, path: String) -> String ! Thrown {
+        let text = try self.string(mut vm, v, path)
+        return try whole_key(mut vm, text)
+    }
+
+    fn key_or_none(self, vm: mut Vm, v: Value, path: String) -> String? ! Thrown {
+        if v.kind == Kind.Null {
+            return none
+        }
+        return some(try self.key(mut vm, v, path))
+    }
+
+    // `UUIDSerializer`: text, or four numbers.
+    fn uuid(self, vm: mut Vm, v: Value, path: String) -> String? ! Thrown {
+        if v.kind == Kind.Null {
+            return none
+        }
+        if let Array(all) = v.kind {
+            var parts: List<i64> = []
+            for i in 0usize..4 {
+                if i >= all.len() {
+                    fail self.unexpected(mut vm, "an int", "END_ARRAY", "{path}[{i}]", v.end)
+                }
+                parts.push(i64(try self.int(mut vm, all[i], "{path}[{i}]")) & 0xFFFFFFFF)
+            }
+            if all.len() > 4 {
+                fail self.mismatch(mut vm, "END_ARRAY", all[4], "{path}[4]")
+            }
+            return some(uuid_text(parts[0] << 32 | parts[1], parts[2] << 32 | parts[3]))
+        }
+        let text = try self.string(mut vm, v, path)
+        return some(try uuid_in(mut vm, text))
+    }
+}
+
+fn whole_key(vm: mut Vm, text: String) -> String ! Thrown {
+    if let key = full_key(text) {
+        return key
+    }
+    // It isn't one, which this says as Adventure does.
+    _ = try new_key(mut vm, text)
+    return text.copy()
+}
+
+/// A UUID as Java writes it, from what `UUID.fromString` takes.
+fn uuid_in(vm: mut Vm, text: String) -> String ! Thrown {
+    let given = vm.new_text(text.copy())
+    let made = try uuid_from_text(mut vm, given)
+    return uuid_text(vm.peek_l(made, 0), vm.peek_l(made, 1))
+}
+
+// Components, `ComponentSerializerImpl`.
+
+/// What a component's fields say it is, before it's known which of them count.
+struct Parts {
+    text: String? = none
+    key: String? = none
+    fallback: String? = none
+    args: List<Node> = []
+    score: (String, String, String?)? = none
+    selector: String? = none
+    keybind: String? = none
+    path: String? = none
+    interpret: bool = false
+    plain: bool = false
+    block: String? = none
+    entity: String? = none
+    storage: String? = none
+    separator: Box<Node>? = none
+    atlas: String? = none
+    sprite: String? = none
+    head: PlayerHead = PlayerHead()
+    has_head: bool = false
+    instead: Box<Node>? = none
+}
+
+fn number_in(text: String) -> Json {
+    return match parse(text) {
+        ok(n) => n,
+        err(_) => Json.Null,
+    }
+}
+
+/// A field in place of an earlier one of its name, as in Gson's tree.
+fn put(all: mut List<(String, Value)>, name: String, v: Value) {
+    if let i = all.position(|one| one.0 == name) {
+        all[i] = (name.copy(), v.copy())
+    } else {
+        all.push((name.copy(), v.copy()))
+    }
+}
+
+impl Read {
+    fn node(self, vm: mut Vm, v: Value, path: String) -> Node ! Thrown {
+        match v.kind {
+            Text(_) | Number(_) | Flag(_) => {
+                let text = try loose_string(mut vm, v)
+                return Node.text(text)
+            },
+            Null => fail unsure(mut vm, path),
+            Array(all) => {
+                if all.is_empty() {
+                    fail unsure(mut vm, "{path}[0]")
+                }
+                var out = try self.node(mut vm, all[0], "{path}[0]")
+                for (i, one) in all[1..].enumerate() {
+                    out.add(try self.node(mut vm, one, "{path}[{i + 1}]"))
+                }
+                return out
+            },
+            Object(fields) => return try self.component(mut vm, fields, path),
+        }
+    }
+
+    fn boxed(self, vm: mut Vm, v: Value, path: String) -> Box<Node>? ! Thrown {
+        // Calx loses the box if `try` fails inside `Box(...)`, so what goes in one is read first.
+        let n = try self.node(mut vm, v, path)
+        return some(Box(n))
+    }
+
+    fn component(self, vm: mut Vm, fields: List<(String, Value)>, path: String) -> Node ! Thrown {
+        var p = Parts()
+        var style: List<(String, Value)> = []
+        var extra: List<Node> = []
+        var has_no_extra = false
+        var at = "{path}."
+        for (name, v) in fields {
+            at = "{path}.{name}"
+            match name {
+                "text" => p.text = some(try loose_string(mut vm, v)),
+                "translate" => p.key = some(try self.string(mut vm, v, at)),
+                "fallback" => match v.kind {
+                    Null => fail unsure(mut vm, at),
+                    Array(_) | Object(_) => p.instead = try self.boxed(mut vm, v, at),
+                    _ => {
+                        let text = try loose_string(mut vm, v)
+                        p.fallback = some(text.copy())
+                        p.instead = some(Box(Node.text(text)))
+                    },
+                },
+                "with" => p.args = try self.arguments(mut vm, v, at),
+                "score" => p.score = some(try self.score(mut vm, v, at)),
+                "selector" => p.selector = some(try self.string(mut vm, v, at)),
+                "keybind" => p.keybind = some(try self.string(mut vm, v, at)),
+                "nbt" => p.path = some(try self.string(mut vm, v, at)),
+                "interpret" => p.interpret = try self.boolean(mut vm, v, at),
+                "plain" => p.plain = try self.boolean(mut vm, v, at),
+                "block" => p.block = try self.position(mut vm, v, at),
+                "entity" => p.entity = some(try self.string(mut vm, v, at)),
+                "storage" => p.storage = try self.key_or_none(mut vm, v, at),
+                "separator" => p.separator = try self.boxed(mut vm, v, at),
+                "atlas" => p.atlas = try self.key_or_none(mut vm, v, at),
+                "sprite" => p.sprite = try self.key_or_none(mut vm, v, at),
+                "player" => {
+                    let is_one = try self.head(mut vm, v, at, mut p.head)
+                    p.has_head = p.has_head or is_one
+                },
+                "hat" => p.head.hat = try self.boolean(mut vm, v, at),
+                "extra" => {
+                    has_no_extra = v.kind == Kind.Null
+                    extra = []
+                    if not has_no_extra {
+                        for (i, one) in (try self.items(mut vm, v, at)).enumerate() {
+                            if one.kind == Kind.Null {
+                                fail vm.raise_plain(NULL_POINTER_EXCEPTION)
+                            }
+                            extra.push(try self.node(mut vm, one, "{at}[{i}]"))
+                        }
+                    }
+                },
+                _ => put(mut style, name, v),
+            }
+        }
+        let contents = try contents_of(mut vm, p, at)
+        var out = Node { contents: contents, style: try self.in_tree().style(mut vm, style) }
+        if has_no_extra {
+            fail vm.raise_plain(NULL_POINTER_EXCEPTION)
+        }
+        for one in extra {
+            out.add(one.copy())
+        }
+        return out
+    }
+
+    // `TranslationArgumentSerializer`.
+    fn arguments(self, vm: mut Vm, v: Value, path: String) -> List<Node> ! Thrown {
+        var out: List<Node> = []
+        if v.kind == Kind.Null {
+            return out
+        }
+        for (i, one) in (try self.items(mut vm, v, path)).enumerate() {
+            out.push(match one.kind {
+                Flag(on) => Node { contents: Contents.Literal(Json.Bool(on)) },
+                Number(text) => Node { contents: Contents.Literal(number_in(text)) },
+                Null => fail vm.raise(NULL_POINTER_EXCEPTION, "likes[{i}]"),
+                _ => try self.node(mut vm, one, "{path}[{i}]"),
+            })
+        }
+        return out
+    }
+
+    fn score(self, vm: mut Vm, v: Value, path: String) -> (String, String, String?) ! Thrown {
+        var name: String? = none
+        var objective: String? = none
+        var value: String? = none
+        for (field, one) in try self.fields(mut vm, v, path) {
+            let at = "{path}.{field}"
+            match field {
+                "name" => name = some(try self.string(mut vm, one, at)),
+                "objective" => objective = some(try self.string(mut vm, one, at)),
+                "value" => value = some(try self.string(mut vm, one, at)),
+                _ => {},
+            }
+        }
+        if let n = name {
+            if let o = objective {
+                return (n.copy(), o.copy(), value)
+            }
+        }
+        fail refused(mut vm, "A score component requires a name and objective")
+    }
+
+    // `BlockNBTComponentPosSerializer`.
+    fn position(self, vm: mut Vm, v: Value, path: String) -> String? ! Thrown {
+        if v.kind == Kind.Null {
+            return none
+        }
+        let text = try self.string(mut vm, v, path)
+        let where = block_position(text) else fail refused(mut vm, "Don't know how to turn {text} into a Position")
+        return some(where)
+    }
+
+    // Whose head, and whether it says whose at all.
+    fn head(self, vm: mut Vm, v: Value, path: String, head: mut PlayerHead) -> bool ! Thrown {
+        if let Text(name) = v.kind {
+            head.name = name.copy()
+            return true
+        }
+        let Object(fields) = v.kind else return false
+        for (field, one) in fields {
+            let at = "{path}.{field}"
+            match field {
+                "name" => head.name = try self.string(mut vm, one, at),
+                "id" => head.uuid = (try self.uuid(mut vm, one, at)) ?? "",
+                "texture" => head.texture = (try self.key_or_none(mut vm, one, at)) ?? "",
+                "properties" => match one.kind {
+                    Array(all) => {
+                        head.properties = []
+                        for (i, property) in all.enumerate() {
+                            head.properties.push(try self.property(mut vm, property, "{at}[{i}]"))
+                        }
+                    },
+                    // Each name's values.
+                    Object(all) => {
+                        for (name, values) in all {
+                            for (i, value) in (try self.items(mut vm, values, "{at}.{name}")).enumerate() {
+                                let text = try self.string(mut vm, value, "{at}.{name}[{i}]")
+                                head.properties.push((name.copy(), text, none))
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        return true
+    }
+
+    // `ProfilePropertySerializer`.
+    fn property(self, vm: mut Vm, v: Value, path: String) -> (String, String, String?) ! Thrown {
+        if v.kind == Kind.Null {
+            fail vm.raise_plain(NULL_POINTER_EXCEPTION)
+        }
+        var name: String? = none
+        var value: String? = none
+        var signature: String? = none
+        for (field, one) in try self.fields(mut vm, v, path) {
+            let at = "{path}.{field}"
+            match field {
+                "name" => name = some(try self.string(mut vm, one, at)),
+                "value" => value = some(try self.string(mut vm, one, at)),
+                "signature" => signature = some(try self.string(mut vm, one, at)),
+                _ => {},
+            }
+        }
+        if let n = name {
+            if let x = value {
+                return (n.copy(), x.copy(), signature)
+            }
+        }
+        fail refused(mut vm, "A profile property requires both a name and value")
+    }
+}
+
+// The first of these that's there counts.
+fn contents_of(vm: mut Vm, p: Parts, path: String) -> Contents ! Thrown {
+    if let text = p.text {
+        return Contents.Text(text.copy())
+    }
+    if let key = p.key {
+        return Contents.Translatable(Translation { key: key.copy(), fallback: p.fallback.copy(), args: p.args.copy() })
+    }
+    if let (name, objective, value) = p.score {
+        return Contents.Score(name.copy(), objective.copy(), value.copy())
+    }
+    if let pattern = p.selector {
+        return Contents.Selector(pattern.copy(), p.separator.copy())
+    }
+    if let key = p.keybind {
+        return Contents.Keybind(key.copy())
+    }
+    if let nbt = p.path {
+        let sources = [("block", p.block.copy()), ("entity", p.entity.copy()), ("storage", p.storage.copy())]
+        for (source, from) in sources {
+            if let where = from {
+                if p.plain and p.interpret {
+                    fail refused(mut vm, "Cannot have `plain` and `interpret` set to true at the same time")
+                }
+                return Contents.Nbt(NbtText { path: nbt.copy(), source: String(source), from: where.copy(), interpret: p.interpret, plain: p.plain, separator: p.separator.copy() })
+            }
+        }
+        fail unsure(mut vm, path)
+    }
+    if let sprite = p.sprite {
+        let shows = Picture.Sprite(p.atlas.copy() ?? BLOCK_ATLAS, sprite.copy())
+        return Contents.Object(ObjectText { shows: shows, fallback: p.instead.copy() })
+    }
+    if p.has_head {
+        return Contents.Object(ObjectText { shows: Picture.Head(p.head.copy()), fallback: p.instead.copy() })
+    }
+    fail unsure(mut vm, path)
+}
+
+/// A block's place in a component as `BlockNBTComponent.Pos` writes it: `^1.0 ^2.0 ^3.0`, or numbers with
+/// or without a `~`.
+fn block_position(text: String) -> String? {
+    let parts = text.split(" ")
+    if parts.len() != 3 {
+        return none
+    }
+    var out: List<String> = []
+    if parts.all(|one| one.starts_with("^")) {
+        for one in parts {
+            let digits = one[1..].trim_prefix("-").split(".")
+            if digits.len() > 2 or not digits.all(|d| is_digits(d)) {
+                return none
+            }
+            out.push("^{f64.parse(one[1..].copy()) ?? 0.0}")
+        }
+        return some(out.join(" "))
+    }
+    for one in parts {
+        let number = one.trim_prefix("~")
+        if not is_digits(number.trim_prefix("-")) {
+            return none
+        }
+        let n = i32.parse(number.copy()) else return none
+        out.push("{if one.starts_with("~") { "~" } else { "" }}{n}")
+    }
+    return some(out.join(" "))
+}
+
+fn is_digits(text: String) -> bool {
+    return not text.is_empty() and text.to_bytes().all(|b| b >= b'0' and b <= b'9')
+}
+
+// Styles, `StyleSerializer`. They're in a tree of their own, so every path starts there.
+
+impl Read {
+    fn style(self, vm: mut Vm, fields: List<(String, Value)>) -> Style ! Thrown {
+        var out = Style()
+        for (name, v) in fields {
+            let at = "$.{name}"
+            match name {
+                "font" => out.font = try self.key_or_none(mut vm, v, at),
+                "color" => {
+                    let given = try self.string(mut vm, v, at)
+                    if let rgb = if given.starts_with("#") { hex_color(given) } else { named_color(given) } {
+                        out.color = some(rgb)
+                    } else if let i = MARKS.position(|m| m == given) {
+                        out.marks[i] = some(true)
+                    } else if given != "reset" {
+                        fail refused(mut vm, "Don't know how to parse {given} at {at}")
+                    }
+                },
+                "shadow_color" => out.shadow = try self.shadow(mut vm, v, at),
+                "insertion" => out.insertion = some(try self.string(mut vm, v, at)),
+                "click_event" | "clickEvent" => {
+                    if let click = try self.click(mut vm, v, at) {
+                        out.click = some(click.copy())
+                    }
+                },
+                "hover_event" | "hoverEvent" => {
+                    if let hover = try self.hover(mut vm, v, at) {
+                        out.hover = some(hover.copy())
+                    }
+                },
+                _ => if let i = MARKS.position(|m| m == name) {
+                    out.marks[i] = some(try loose_boolean(mut vm, v))
+                },
+            }
+        }
+        return out
+    }
+
+    // `ShadowColorSerializer`.
+    fn shadow(self, vm: mut Vm, v: Value, path: String) -> i32? ! Thrown {
+        if v.kind == Kind.Null {
+            return none
+        }
+        let Array(all) = v.kind else return some(try self.int(mut vm, v, path))
+        var part: List<i32> = []
+        for i in 0usize..4 {
+            if i >= all.len() {
+                fail self.unexpected(mut vm, "a double", "END_ARRAY", "{path}[{i}]", v.end)
+            }
+            let d = try self.double(mut vm, all[i], "{path}[{i}]")
+            part.push(i32.saturate(f32.nearest(d) * 255.0) & 255)
+        }
+        if all.len() > 4 {
+            fail refused(mut vm, "Failed to parse shadow colour at {path}[4]: expected end of 4-element array but got {token(all[4])} instead.")
+        }
+        return some(part[3] << 24 | part[0] << 16 | part[1] << 8 | part[2])
+    }
+
+    fn click(self, vm: mut Vm, v: Value, path: String) -> Click? ! Thrown {
+        var action = String()
+        var value: String? = none
+        var key: String? = none
+        var page: i32? = none
+        for (name, one) in try self.fields(mut vm, v, path) {
+            let at = "{path}.{name}"
+            match name {
+                "action" => action = if one.kind == Kind.Null { String() } else { try self.string(mut vm, one, at) },
+                "page" => match one.kind {
+                    Number(_) => page = some(try self.int(mut vm, one, at)),
+                    Text(text) => {
+                        let given = vm.new_text(text.copy())
+                        page = some(try parse_int(mut vm, given))
+                    },
+                    Null => fail unsure(mut vm, name),
+                    _ => {},
+                },
+                "value" | "url" | "path" | "command" | "payload" => if one.kind == Kind.Null {
+                    if self.form.is_strict {
+                        fail unsure(mut vm, name)
+                    }
+                } else {
+                    value = some(try self.string(mut vm, one, at))
+                },
+                "id" => key = some(try self.key(mut vm, one, at)),
+                _ => {},
+            }
+        }
+        // A file and a dialog can't be read.
+        let what = match action {
+            "open_url" | "run_command" | "suggest_command" | "copy_to_clipboard" => value.copy(),
+            "change_page" => if let n = page { some("{n}") } else { none },
+            "custom" => key,
+            _ => none,
+        }
+        let held = what else return none
+        var click = Click { action: action, value: held.copy() }
+        if click.action == "custom" {
+            click.payload = value
+        }
+        try check_click(mut vm, click)
+        return some(click)
+    }
+
+    fn hover(self, vm: mut Vm, v: Value, path: String) -> Hover? ! Thrown {
+        let Object(fields) = v.kind else fail wrong_class(mut vm, v, path)
+        let given = held_in(fields, "action") else return none
+        if let Array(_) | Object(_) | Null = given.kind {
+            fail vm.raise(CLASS_CAST_EXCEPTION, "class {class_of(given)} cannot be cast to class com.google.gson.JsonPrimitive")
+        }
+        let action = try self.string(mut vm, given, "$")
+        if not HOVERS.any(|one| one == action) {
+            fail vm.raise_plain(NULL_POINTER_EXCEPTION)
+        }
+        if let contents = held_in(fields, "contents") {
+            if try self.is_nothing(mut vm, contents) {
+                return none
+            }
+            return match action {
+                "show_text" => try self.hover_text(mut vm, contents),
+                "show_item" => some(try self.item(mut vm, contents)),
+                "show_entity" => some(try self.entity(mut vm, contents)),
+                _ => none,
+            }
+        }
+        if let value = held_in(fields, "value") {
+            if try self.is_nothing(mut vm, value) {
+                return none
+            }
+            // Text with the SNBT of an item or an entity isn't read: Adventure looks for that behind a
+            // check that only a text's value gets through.
+            return match action {
+                "show_text" => try self.hover_text(mut vm, value),
+                "show_achievement" => {
+                    let name = if let Flag(on) = value.kind { "{on}" } else { try self.string(mut vm, value, "$") }
+                    some(Hover.Achievement(name))
+                },
+                _ => none,
+            }
+        }
+        match action {
+            "show_item" => return some(try self.item(mut vm, v)),
+            "show_entity" => return some(try self.entity(mut vm, v)),
+            _ => {},
+        }
+        if self.form.is_strict {
+            fail unsure(mut vm, shown(v))
+        }
+        return none
+    }
+
+    fn hover_text(self, vm: mut Vm, v: Value) -> Hover? ! Thrown {
+        let n = try self.node(mut vm, v, "$")
+        return some(Hover.Text(Box(n)))
+    }
+
+    // Whether there's nothing in a hover event, which a strict serializer refuses.
+    fn is_nothing(self, vm: mut Vm, v: Value) -> bool ! Thrown {
+        let is_empty = match v.kind {
+            Null => true,
+            Array(all) => all.is_empty(),
+            Object(all) => all.is_empty(),
+            _ => false,
+        }
+        if is_empty and self.form.is_strict {
+            fail unsure(mut vm, shown(v))
+        }
+        return is_empty
+    }
+
+    // `ShowItemSerializer`.
+    fn item(self, vm: mut Vm, v: Value) -> Hover ! Thrown {
+        var id: String? = none
+        var item = HoverItem { id: "", count: 1 }
+        var has_components = false
+        for (name, one) in try self.fields(mut vm, v, "$") {
+            let at = "$.{name}"
+            match name {
+                "id" => id = try self.key_or_none(mut vm, one, at),
+                "count" => item.count = try self.int(mut vm, one, at),
+                "tag" => match one.kind {
+                    Null => {},
+                    Array(_) | Object(_) => fail refused(mut vm, "Expected tag to be a string"),
+                    _ => item.tag = some(try loose_string(mut vm, one)),
+                },
+                "components" => {
+                    for (component, value) in try self.fields(mut vm, one, at) {
+                        has_components = true
+                        let is_gone = component.starts_with("!")
+                        let key = try whole_key(mut vm, component.trim_prefix("!").copy())
+                        item.components.retain(|c| c.0.trim_prefix("!") != key)
+                        item.components.push((if is_gone { "!{key}" } else { key }, if is_gone { "\{\}" } else { shown(value) }))
+                    }
+                },
+                _ => {},
+            }
+        }
+        let what = id else fail refused(mut vm, "Not sure how to deserialize show_item hover event")
+        item.id = what
+        if has_components {
+            item.tag = none
+        }
+        return Hover.Item(item)
+    }
+
+    // `ShowEntitySerializer`.
+    fn entity(self, vm: mut Vm, v: Value) -> Hover ! Thrown {
+        var kind: String? = none
+        var uuid: String? = none
+        var name: Box<Node>? = none
+        for (field, one) in try self.fields(mut vm, v, "$") {
+            let at = "$.{field}"
+            match field {
+                // Which of the two it is, only the text itself says.
+                "id" => if let Array(_) = one.kind {
+                    uuid = try self.uuid(mut vm, one, at)
+                } else {
+                    let text = try self.string(mut vm, one, at)
+                    if text.contains(":") {
+                        kind = some(try self.key(mut vm, one, at))
+                    }
+                    if let ok(id) = uuid_in(mut vm, text) {
+                        uuid = some(id)
+                    } else if let key = full_key(text) {
+                        kind = some(key)
+                    }
+                },
+                "type" => kind = try self.key_or_none(mut vm, one, at),
+                "uuid" => uuid = try self.uuid(mut vm, one, at),
+                "name" => name = if one.kind == Kind.Null { none } else { try self.boxed(mut vm, one, at) },
+                _ => {},
+            }
+        }
+        if let k = kind {
+            if let u = uuid {
+                return Hover.Entity(HoverEntity { kind: k.copy(), uuid: u.copy(), name: name })
+            }
+        }
+        fail refused(mut vm, "A show entity hover event needs type and id fields to be deserialized")
+    }
+}
+
+const HOVERS: [str; 4] = ["show_text", "show_item", "show_entity", "show_achievement"]
+
+fn held_in(fields: List<(String, Value)>, name: str) -> Value? {
+    let i = fields.position(|one| one.0 == name) else return none
+    return some(fields[i].1.copy())
+}
+
+fn class_of(v: Value) -> str {
+    return match v.kind {
+        Null => "com.google.gson.JsonNull",
+        Array(_) => "com.google.gson.JsonArray",
+        Object(_) => "com.google.gson.JsonObject",
+        _ => "com.google.gson.JsonPrimitive",
+    }
+}
+
+fn wrong_class(vm: mut Vm, v: Value, path: String) -> Thrown {
+    let text = vm.new_text("Expected a com.google.gson.JsonObject but was {class_of(v)}; at path {path}")
+    return match (vm.hooks.new_json_error)(mut vm, text) {
+        ok(e) => Thrown.Ex(e),
+        err(other) => other,
+    }
+}
+
+// The serializer itself.
+
+fn read(vm: mut Vm, this: Ref, text: String, is_tree: bool) -> Ref ! Thrown {
+    let form = try form_of(vm, this)
+    var r = Reader.over(text)
+    let found = match r.document() {
+        ok(v) => v,
+        err(fault) => {
+            let is_end = if let End = fault { true } else { false }
+            fail malformed(mut vm, r.message(fault), is_end)
+        },
+    }
+    let v = found else return NULL
+    if v.kind == Kind.Null {
+        return NULL
+    }
+    let more = if let err(fault) = r.finish() { some(r.message(fault)) } else { none }
+    let n = try Read { text: if is_tree { none } else { some(r) }, form: form }.node(mut vm, v, "$")
+    if let why = more {
+        fail malformed(mut vm, why, false)
+    }
+    return new_component(mut vm, n)
+}
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserialize(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserialize(Ljava/lang/String;)Lnet/kyori/adventure/text/Component;
+pub fn gson_deserialize(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if text == NULL {
+        return NULL
+    }
+    let json = try vm.text(text)
+    if json == "null" {
+        return new_component(mut vm, Node.text(json))
+    }
+    return try read(mut vm, this, json, false)
+}
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserializeOr(Ljava/lang/Object;Lnet/kyori/adventure/text/Component;)Lnet/kyori/adventure/text/Component;
+pub fn gson_deserialize_or(vm: mut Vm, this: Ref, text: Ref, fallback: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if text == NULL {
+        return fallback
+    }
+    let json = try vm.text(text)
+    return try read(mut vm, this, json, false)
+}
+
+/// Of a `JsonElement`, whose text is its JSON.
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserializeFromTree(Lcom/google/gson/JsonElement;)Lnet/kyori/adventure/text/Component;
+pub fn gson_deserialize_tree(vm: mut Vm, this: Ref, tree: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if tree == NULL {
+        return NULL
+    }
+    let text = try (vm.hooks.to_string)(mut vm, tree)
+    let json = try vm.text(text)
+    return try read(mut vm, this, json, true)
+}
+
+//@ net/kyori/adventure/text/serializer/gson/GsonComponentSerializer.deserializeOrNull(Ljava/lang/Object;)Lnet/kyori/adventure/text/Component;
+pub fn gson_deserialize_or_null(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    return try gson_deserialize_or(mut vm, this, text, NULL)
+}

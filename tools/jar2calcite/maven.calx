@@ -7,6 +7,7 @@ import std.hash.{md5, sha1, sha256}
 import std.http.{get}
 import std.net.{resolve as addresses_of}
 import std.path
+import std.thread.{sleep}
 import std.url.{Url}
 import std.xml.{Element, parse as parse_xml}
 
@@ -42,6 +43,10 @@ const MOST_REQUESTS: usize = 1000
 const MOST_FETCHED: usize = 536870912
 /// How often a repository can send this on to another address.
 const MOST_MOVES: usize = 3
+/// How often a repository is asked again that says it has too much to do, and the longest wait before that,
+/// in seconds.
+const MOST_WAITS: u32 = 6
+const LONGEST_WAIT: i64 = 60
 
 /// One version of a library.
 pub struct Artifact {
@@ -172,6 +177,34 @@ fn cache_folder() -> String {
         }
     }
     return ""
+}
+
+/// How long to wait before a repository is asked again, in seconds, where it answered `status` as it has too much
+/// to do: as long as it says itself in `after`, or else twice as long each time. None where that's no use.
+fn pause_after(status: u32, after: String?, waits: u32) -> i64? {
+    if (status != 429 and status != 503) or waits >= MOST_WAITS {
+        return none
+    }
+    var said = 1i64 << (waits + 1)
+    if let text = after {
+        if let n = i64.parse(text.trim()) { said = n }
+    }
+    return some(said.max(1).min(LONGEST_WAIT))
+}
+
+// Waits before the next request to `at`.
+fn wait_for(at: String, seconds: i64) {
+    eprintln("jar2calcite: {at} has too much to do right now, trying again in {seconds} s")
+    unsafe { sleep(u64.wrap(seconds) * 1000000000) }
+}
+
+@test
+fn a_busy_repository_is_asked_again() {
+    assert(pause_after(200, none, 0) == none and pause_after(404, some("5"), 0) == none, "one that answered")
+    assert(pause_after(429, some(" 7 "), 0) == some(7i64) and pause_after(503, some("3600"), 0) == some(60i64), "as long as it says, up to a minute")
+    assert(pause_after(429, none, 0) == some(2i64) and pause_after(429, some("Wed, 21 Oct 2026 07:28:00 GMT"), 3) == some(16i64), "twice as long each time")
+    assert(pause_after(429, none, MOST_WAITS) == none, "not for ever")
+    println("ok a_busy_repository_is_asked_again")
 }
 
 /// The store of whoever runs this.
@@ -335,7 +368,9 @@ impl Store {
     // What's at an address a plugin named, in a repository.
     fn fetched_for_a_plugin(mut self, url: String, most: usize) -> List<u8> ! Error {
         var at = url.copy()
-        for _ in 0..MOST_MOVES + 1 {
+        var moves: usize = 0
+        var waits: u32 = 0
+        while moves <= MOST_MOVES {
             if self.requests >= MOST_REQUESTS or self.fetched_so_far >= MOST_FETCHED {
                 fail "the libraries it downloads come to more than the most that's got for a bundle, {MOST_REQUESTS} files and {MOST_FETCHED / 1048576} MiB"
             }
@@ -360,12 +395,18 @@ impl Store {
             match request.wait() {
                 ok(resp) => {
                     self.fetched_so_far += resp.body.len()
+                    if let seconds = pause_after(resp.status, resp.header("retry-after")?.copy(), waits) {
+                        waits += 1
+                        wait_for(at, seconds)
+                        continue
+                    }
                     if resp.status == 301 or resp.status == 302 or resp.status == 303 or resp.status == 307 or resp.status == 308 {
                         let next = resp.header("location") else fail "{at} answered {resp.status} and not where to"
                         match to.join(next) {
                             ok(u) => at = "{u}",
                             err(why) => fail "{at} sends this on to {next}, which isn't an address: {why}",
                         }
+                        moves += 1
                         continue
                     }
                     if resp.status == 404 {
@@ -395,18 +436,26 @@ impl Store {
         if self.is_plugins {
             return try self.fetched_for_a_plugin(url, most)
         }
-        var request = get(url, [], 300000, most, connect_timeout_ms: 15000, read_timeout_ms: 30000)
-        match request.wait() {
-            ok(resp) => {
-                if resp.status == 404 {
-                    fail "{NOT_THERE} ({url})"
-                }
-                if resp.status != 200 {
-                    fail "{url} answered {resp.status} {resp.reason}"
-                }
-                return resp.body.copy()
-            },
-            err(e) => fail "it isn't in {self.folder} yet and can't be downloaded: {e} ({url})",
+        var waits: u32 = 0
+        loop {
+            var request = get(url, [], 300000, most, connect_timeout_ms: 15000, read_timeout_ms: 30000)
+            match request.wait() {
+                ok(resp) => {
+                    if let seconds = pause_after(resp.status, resp.header("retry-after")?.copy(), waits) {
+                        waits += 1
+                        wait_for(url, seconds)
+                        continue
+                    }
+                    if resp.status == 404 {
+                        fail "{NOT_THERE} ({url})"
+                    }
+                    if resp.status != 200 {
+                        fail "{url} answered {resp.status} {resp.reason}"
+                    }
+                    return resp.body.copy()
+                },
+                err(e) => fail "it isn't in {self.folder} yet and can't be downloaded: {e} ({url})",
+            }
         }
     }
 

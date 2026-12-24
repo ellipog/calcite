@@ -1,0 +1,183 @@
+module jrt.minecraft_component_maps
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COMPONENT_MAP, LINKED_HASH_SET, PATCH_HALVES, TYPED_COMPONENT, VALUE_CODEC, WHOLE_VALUE}
+import jrt.component_names.{component_ids}
+import jrt.component_types.{held}
+import jrt.component_values.{new_value, value_tag}
+import jrt.data.{Data}
+import jrt.entries.{entry_key}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.minecraft_items.{item_in, part_from, value_of}
+import jrt.minecraft_patches.{parts_of, tree_with}
+import jrt.minecraft_registries.{COMPONENT_TYPES, thing_in}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.stack.{Stack}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// An item's components one after the other, each with its value and with the codec that saves it. A value of
+// a kind that the library has no class of Minecraft's for is kept as it's saved: it can be handed on and
+// written by its codec, and nothing in it can be asked for.
+
+fn new_map(vm: mut Vm, parts: own LinkedMap<String, Tag>) -> Ref {
+    return vm.new_with(COMPONENT_MAP, Data.Item(Box(Stack { id: String(), parts })))
+}
+
+/// What a patch adds and what it takes away. refs: the patch.
+//@ net/minecraft/core/component/DataComponentPatch.split()Lnet/minecraft/core/component/DataComponentPatch$SplitResult;
+pub fn split(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(PATCH_HALVES)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+//@ net/minecraft/core/component/DataComponentPatch$SplitResult.added()Lnet/minecraft/core/component/DataComponentMap;
+pub fn added(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let patch = try vm.get_r(this, 0)
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    for (id, value) in parts_of(vm, patch) {
+        if not id.starts_with("!") {
+            parts.insert(id.copy(), value.copy())
+        }
+    }
+    return new_map(mut vm, parts)
+}
+
+//@ net/minecraft/core/component/DataComponentPatch$SplitResult.removed()Ljava/util/Set;
+pub fn removed(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let patch = try vm.get_r(this, 0)
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for (id, _) in parts_of(vm, patch) {
+        if id.starts_with("!") {
+            let which = thing_in(mut vm, COMPONENT_TYPES, id.trim_prefix("!").copy())
+            _ = try table_put(mut vm, out, which, NULL)
+        }
+    }
+    return out
+}
+
+/// All a stack has, with what every one of its item has.
+//@ net/minecraft/world/item/ItemStack.getComponents()Lnet/minecraft/core/component/DataComponentMap;
+pub fn all_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, this)
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    for id in component_ids() {
+        if let tag = held(mut vm, stack, id) {
+            parts.insert(id.copy(), tag)
+        }
+    }
+    return new_map(mut vm, parts)
+}
+
+fn each(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    for (id, tag) in parts_of(vm, this) {
+        let which = thing_in(mut vm, COMPONENT_TYPES, id)
+        let value = try new_whole(mut vm, id, tag)
+        let made = vm.new_object(TYPED_COMPONENT)
+        vm.put_r(made, 0, which)
+        vm.put_r(made, 1, value)
+        out.push(made)
+    }
+    return vm.new_list(out)
+}
+
+// A component's value: Minecraft's own where the library has its class, or as it's saved.
+fn new_whole(vm: mut Vm, id: String, tag: Tag) -> Ref ! Thrown {
+    if let known = try value_of(mut vm, id, tag) {
+        return known
+    }
+    return new_value(mut vm, WHOLE_VALUE, Tag.List([tag.copy()]))
+}
+
+//@ calcite/ComponentMap.iterator()Ljava/util/Iterator;
+pub fn iterate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let list = try each(mut vm, this)
+    return try (vm.hooks.iterator)(mut vm, list)
+}
+
+//@ calcite/ComponentMap.size()I
+pub fn size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(parts_of(vm, this).len())
+}
+
+//@ calcite/ComponentMap.has(Lnet/minecraft/core/component/DataComponentType;)Z
+pub fn has(vm: Vm, this: Ref, which: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(which)
+    return parts_of(vm, this).contains(try entry_key(vm, which))
+}
+
+//@ calcite/ComponentMap.get(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(which)
+    let id = try entry_key(vm, which)
+    let parts = parts_of(vm, this)
+    return if let tag = parts.find(id) { try new_whole(mut vm, id, tag) } else { NULL }
+}
+
+//@ net/minecraft/core/component/TypedDataComponent.type()Lnet/minecraft/core/component/DataComponentType;
+pub fn type_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/minecraft/core/component/TypedDataComponent.value()Ljava/lang/Object;
+pub fn whole_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+/// The codec of a component's values.
+//@ net/minecraft/core/component/DataComponentType.codec()Lcom/mojang/serialization/Codec;
+//@ net/minecraft/core/component/DataComponentType.codecOrThrow()Lcom/mojang/serialization/Codec;
+pub fn codec_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(VALUE_CODEC)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+//@ calcite/ValueCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_value(vm: mut Vm, this: Ref, value: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    try vm.not_null(value)
+    var tag = Tag.End
+    if vm.class_at(value) == WHOLE_VALUE {
+        if let List(kept) = try value_tag(vm, value) {
+            tag = kept[0].copy()
+        }
+    } else {
+        let which = try vm.get_r(this, 0)
+        tag = (try part_from(mut vm, which, value)).1
+    }
+    let tree = try tree_with(mut vm, nbt, tag)
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+/// A value from its tree. The server only says whether it can be one as an item is given it.
+//@ calcite/ValueCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_value(vm: mut Vm, this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var tag = Tag.End
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            tag = try read(vm, input)
+        }
+    }
+    if not nbt {
+        tag = json_tag(try text_of(mut vm, input))
+    }
+    if tag == Tag.End {
+        return try fault(mut vm, "Not a value: null")
+    }
+    let id = try entry_key(vm, try vm.get_r(this, 0))
+    let made = try new_whole(mut vm, id, tag)
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}

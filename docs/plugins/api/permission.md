@@ -88,7 +88,7 @@ Returns 1 for yes and 0 for no.
 
 ## player_set_permissions
 
-Gives a player permission nodes or takes them from them, whatever their level, the nodes' defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all the plugin says of that player from now on: an empty compound takes back what it said before. Where several plugins say something of one node, the last one to call decides. It holds until the player leaves or the plugin is disabled or reloaded.
+Gives a player permission nodes or takes them from them, whatever their level, the nodes' defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all the plugin says of that player from now on: an empty compound takes back what it said before. Where several plugins say something of one node, the last one to call decides. It holds until the player leaves or the plugin is disabled or reloaded. It counts for Minecraft's commands too, by the names Paper has: `minecraft.command.op` lets someone who isn't an operator run `/op`, and so make themselves one. With `require-trusted-plugins=true`, giving Minecraft's commands also takes `session_op`, and taking them away doesn't.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | An NBT compound with a byte for each node, up to 4096 of them: 1 if they have it, 0 if they don't. |
 
 Returns 0 on success.
+
+## permission_answers
+
+Has the server ask the plugin whether a player has a permission node that it said nothing of with `player_set_permissions`, or stop asking. It's asked in a call of the kind `provider` with an empty target: the input is the operation, 0, as a `u32`, the player's handle as a `u64` and the node, and the output one byte, 1 if they have it, 0 if they don't and 2 for no opinion. Only another plugin's check in the global or server scope waits for an answer, never one in a region. An answer is kept until the plugin calls `player_set_permissions` for that player or this function. Where several plugins answer, the last to call this is asked.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `on` | `bool` | Whether to ask it. |
+
+Returns 0 on success.
+
+## permission_nodes
+
+The permission nodes plugins registered and those their commands need, for a plugin that says who has them. An NBT compound: `version`, a long that changes when one is added or dropped, and unless that's `seen`, `nodes`, a compound with a byte for each node, its `PermissionDefault`. One that no plugin registered has `op_level_4`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `seen` | `u64` | The version the plugin already has, or 0. |
+
+Result: `bytes`. The nodes, an NBT compound.

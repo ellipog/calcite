@@ -202,7 +202,7 @@ They're committed, and hold only the names, IDs and facts about states the proto
 
 ## Java's Unicode tables
 
-[`names.calx`](../unicode/names.calx) and [`categories.calx`](../unicode/categories.calx) in `oracle/unicode/` write `src/java/names.calx`, the character names Java's `Character.codePointOf` reads, and `src/java/categories.calx`, what Java's regular expressions know of each code point. They ask JDK 25 through its public API and need no jar. With `--check` they fail if the committed file is out of date.
+[`names.calx`](../unicode/names.calx) and [`categories.calx`](../unicode/categories.calx) in `oracle/unicode/` write `src/java/names.calx`, the character names Java's `Character.codePointOf` reads, and `src/java/categories.calx`, what Java's regular expressions know of each code point. [`characters.calx`](../unicode/characters.calx) writes `tools/jar2calcite/runtime/jrt/char_tables.calx`, the direction and the number Java's `Character` gives each code point, for converted plugins. They ask JDK 25 through its public API and need no jar. With `--check` they fail if the committed file is out of date.
 
 ## Tests
 

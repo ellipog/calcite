@@ -74,6 +74,7 @@ En spiller kom inn i verdenen. Spillere som følger med ved hot restart, får `h
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren kommer inn. Utelat feltet for å hoppe over meldingen. Valgfritt. |
+| `to_player` | `bool` | ja | Sendes aldri. Sett den til true for at meldingen også skal gå til spilleren som kom inn, som ellers ikke får den, som i vanilla. Siden 1.23. Valgfritt. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 | `state` | `u32` | ja | Blokktilstandens kjøretids-ID. |
 | `against` | `block_pos` | nei | Blokken den ble plassert mot. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.23. |
+| `data` | `nbt` | ja | Det blokkentiteten kommer til å ha, slik gjenstanden gir den det og slik `block_entity_nbt_read` ville vist det. Mangler for en blokk uten en. Det en behandler setter, får den når blokken er plassert. `id`, `x`, `y` og `z` kan ikke endres. Siden 1.23. Valgfritt. |
 
 ## item_drop
 
@@ -2694,7 +2696,7 @@ Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke op
 
 ## world_load
 
-En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som åpnet den, er over, også for pluginen som gjorde det.
+En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som åpnet den, er over, også for pluginen som gjorde det. Er verdenen lukket igjen innen da, utløses verken denne eller `world_unload`.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2851,7 +2853,7 @@ En noteblokk skal til å spille eller en klokke til å ringe, eller en klokke so
 | `instrument` | `str` | ja | Instrumentet til en noteblokk, slik blokktilstanden kaller det, som `harp`. Valgfritt. |
 | `note` | `i32` | ja | Noten, fra 0 til 24. Valgfritt. |
 | `side` | [`enum:Face`](types.md#face) | nei | Siden en klokke blir truffet på. Valgfritt. |
-| `entities` | [`list:handle:entity`](README.md#handles) | nei | Raiderne som skal lyse. Valgfritt. |
+| `entities` | [`list:handle:entity`](README.md#handles) | ja | Raiderne som skal lyse. Bare de som alt er blant dem, kan bli igjen. Valgfritt. |
 | `source` | `str` | nei | Typen til entiteten som ringer en klokke, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som ringer den, som et compound med `uuid` i fire heltall. Valgfritt. |
 
@@ -3375,7 +3377,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 ## object_damage
 
-En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall eller et shulkerprosjektil, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Skade på et rustningsstativ utløser ingen av dem. Avbryter du, blir den ikke skadet.
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall, et shulkerprosjektil eller et rustningsstativ, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Et rustningsstativ utløser den også for skade som ikke gjør det noe, men ikke for `/kill` eller tomrommet. Avbryter du, blir den ikke skadet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3387,7 +3389,7 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en end
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
-| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. |
+| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. For et rustningsstativ er det bare om den er 0 som betyr noe, og da skjer det ingenting med det. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## slime_pieces
@@ -3419,6 +3421,24 @@ En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren 
 | `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
 | `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `item_drop` har det. Valgfritt. |
 | `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne. Avbryting går foran. Valgfritt. |
+
+## armor_stand_death
+
+Et rustningsstativ er i ferd med å gå i stykker eller bli drept. Det har fortsatt på seg det det bærer. Avbryter du, blir det stående som det var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Rustningsstativet. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen. |
+| `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
+| `drops` | `list:item` | ja | Det som faller: selve stativet når en spiller eller en pil knuser det, så det det har på seg. Tomt når det blir drept, eller når en spiller i kreativ modus knuser det. Det loot-tabellen har, faller i tillegg. |
+| `xp` | `i32` | ja | Erfaringen det legger igjen, 0 hvis ingen handler setter den. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## player_join_place
 
@@ -3752,6 +3772,71 @@ Vann som renner inn eller et stempel ødelegger en blokk, og det blokken slipper
 | `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
 | `from` | `block_pos` | nei | Vannet eller stempelet som ødelegger den. |
 | `items` | `list:item` | ja | Det den slipper. |
+
+## block_act
+
+En blokk gjør noe av seg selv som ingen annen hendelse forteller om. Bare `bloom` kan avbrytes.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken, eller for `bloom` stedet ladningen starter fra. |
+| `what` | `str` | nei | `beacon_on` og `beacon_off` når et fyrlys begynner og slutter å virke, `dispense_fail` for en tom utskyter eller dropper, eller `bloom` for en sculk-katalysator som tar opp en ladning. |
+| `effect` | `bool` | ja | Om klikket til `dispense_fail` høres. Valgfritt. |
+| `from` | `block_pos` | nei | Katalysatoren til `bloom`. Valgfritt. |
+| `charge` | `i32` | ja | Ladningen til `bloom`, høyst 1000. Valgfritt. |
+
+## block_can_build
+
+En spiller prøver å plassere en blokk, og serveren har funnet ut om den får plass. Den utløses før `block_place`, og også når blokken ikke får plass.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Hvor den skal stå. |
+| `state` | `u32` | nei | Blokktilstands-ID-en dens under kjøring. |
+| `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. |
+| `allowed` | `bool` | ja | Om den kan stå der. |
+
+## block_crack
+
+Sprekkene i en blokk noen hogger på, eller i en dør en zombie ødelegger, endrer seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `stage` | `i32` | nei | Hvor langt det er kommet, fra 0 til 10, eller -1 når sprekkene forsvinner. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som hogger. Valgfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet som ødelegger den. Valgfritt. |
+
+## spawn_change
+
+Startpunktet til en verden ble flyttet, eller en plugin satte det der det alt var.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det er i nå. |
+| `was_world` | [`handle:world`](README.md#handles) | nei | Verdenen det var i. |
+| `was` | `block_pos` | nei | Hvor det var. |
+| `was_yaw` | `f32` | nei | Hvilken vei det vendte. |
+| `was_pitch` | `f32` | nei | Hvor langt opp eller ned det vendte. |
 
 ## brew_mix
 

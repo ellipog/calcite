@@ -13,14 +13,17 @@
 module test.advancement_tree
 
 import json.tree.{Json, Member, write}
+import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import protocol.wire.{Reader, Writer}
 import registry.load.{load_registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import rig.nbt.{load_language}
 import server.log.{Entry}
+import std.text.utf8.{decode_lossy}
 import std.time.{ThreadClock, Timestamp}
-import world.advancements.{Advancement, Advancements, Criterion, PlayerAdvancements, Progress, SCANNED_UP_TO, TimeOffsets}
+import world.advancements.{Advancement, Advancements, Criterion, DisplayInfo, PlayerAdvancements, Progress, SCANNED_UP_TO, TimeOffsets}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -31,6 +34,7 @@ fn check(got: String, want: String) {
 pub fn main() {
     loaded_listener_order()
     criterion_lookups()
+    loaded_late()
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
     let lang = load_language()!
@@ -242,6 +246,80 @@ fn saved(a: Advancements, p: PlayerAdvancements, table: usize) {
     check("{loose_lines.len()} {plain(Json.Object(lenient.to_json(a, TimeOffsets.Fixed(3600))))}", "0 ('minecraft:story/root':('criteria':('crafting_table':'1970-01-01 01:00:01 +0100'),'done':true))")
     muted_and_revoke(a, table)
     read_order()
+}
+
+// Advancements plugins load while the server runs (CAL-2839), after `a`, `b` under it, done, and `c` under
+// that, for one who has them and one who hasn't started: each keeps its place, those there already are
+// sent again only where one's laid out somewhere else, and what comes with a toast is told as an addition.
+fn loaded_late() {
+    var logs = List<Entry>()
+    let r = Registries { builtin: builtin_registries(), synced: [] }
+    let was = Advancements.made([late("rig:a", "", "minecraft:tick"), late("rig:b", "rig:a", "minecraft:location"), late("rig:c", "rig:b", "minecraft:tick")], mut logs)
+    var p = PlayerAdvancements.fresh(was)
+    _ = p.award(was, 1, String("x"), 5000)
+    check(late_sent(mut p, was, r), "all [rig:a, rig:b, rig:c]")
+    check(late_sent(mut p, was, r), "none")
+
+    // A toast of its own: nothing to send till it's granted, then only that.
+    let toast = was.with([Shared(late("rig:toast", "", "minecraft:impossible"))])
+    check("{toast.find(String("rig:toast"))} {toast.find(String("rig:c"))} {toast.root(3)} {toast.moved_since(0, 3)}", "some(3) some(2) 3 false")
+    check("{p.needs_flush(3)} {p.needs_flush(4)} {p.done_now(toast, 3)} {p.criterion_done(toast, 3, String("x"))} {p.progress_now(toast, 3).criteria.len()}", "false true false some(false) 1")
+    check(late_sent(mut p, toast, r), "none")
+    check("{p.award(toast, 3, String("x"), 6000).finished}", "true")
+    check(late_sent(mut p, toast, r), "more [rig:toast]")
+    // Granted before the last was sent, by one who has yet to take it in.
+    var quick = PlayerAdvancements.fresh(was)
+    check(late_sent(mut quick, was, r), "none")
+    check("{quick.award(toast, 3, String("x"), 6000).finished}", "true")
+    check(late_sent(mut quick, toast, r), "more [rig:toast]")
+    check(plain(Json.Object(quick.to_json(toast, TimeOffsets.Fixed(0)))), "('rig:toast':('criteria':('x':'1970-01-01 00:00:06 +0000'),'done':true))")
+
+    // It listens for what one who joined after would, and what was done stays done.
+    let more = toast.with([Shared(late("rig:tick", "", "minecraft:tick"))])
+    p.catch_up(more)
+    var lines = List<Entry>()
+    let joined = PlayerAdvancements.loaded(more, some(Json.Object(p.to_json(more, TimeOffsets.Fixed(0)))), String("f.json"), mut lines)
+    for trigger in ["minecraft:tick", "minecraft:location", "minecraft:impossible"] {
+        check("{p.listening(String(trigger)).map(|l| l.0.id.to_string())}", "{joined.listening(String(trigger)).map(|l| l.0.id.to_string())}")
+    }
+    check("{p.is_done(more, 1)} {p.is_done(more, 3)} {p.is_done(more, 4)} {p.completed_now(more).value.len()}", "true true false 2")
+    check(late_sent(mut p, more, r), "none")
+
+    // A second child moves its parent, so they're sent everything they're shown anew.
+    let moved = more.with([Shared(late("rig:d", "rig:b", "minecraft:tick"))])
+    check("{moved.moved_since(1, 5)} {moved.moved_since(3, 5)} {more.moved_since(1, 5)}", "true false false")
+    p.catch_up(moved)
+    check(late_sent(mut p, moved, r), "all [rig:a, rig:b, rig:c, rig:d, rig:toast]")
+    // One who missed that, and what came after, is told too.
+    let last = moved.with([Shared(late("rig:e", "", "minecraft:tick"))])
+    check("{last.moved_since(1, 5)} {last.moved_since(1, 6)}", "true false")
+    // One whose parent isn't there waits outside the tree till it is.
+    let orphan = last.with([Shared(late("rig:g", "rig:f", "minecraft:tick"))])
+    let found = orphan.with([Shared(late("rig:f", "", "minecraft:tick"))])
+    check("{orphan.placed[7]} {found.placed[7]} {found.root(7)}", "false true 8")
+    p.catch_up(orphan)
+    check("{p.award(found, 7, String("x"), 7000).finished}", "true")
+    check(late_sent(mut p, found, r), "more [rig:f, rig:g]")
+}
+
+fn late(id: str, parent: str, trigger: str) -> Advancement {
+    let c = Criterion { name: String("x"), trigger: String(trigger), conditions_nbt: Shared(List<u8>()) }
+    var icon = JavaHashMap<String, Tag>()
+    icon.insert(String("id"), Tag.Str(String("minecraft:stick")))
+    let looks = DisplayInfo { title: Tag.Str(String(id)), description: Tag.Str(String("")), icon: Tag.Compound(icon) }
+    return Advancement { id: String(id), parent: if parent.is_empty() { none } else { some(String(parent)) }, display: some(looks), criteria: [c], requirements: [[String("x")]] }
+}
+
+// Which advancements the next update names, and whether it's a whole new one.
+fn late_sent(p: mut PlayerAdvancements, a: Advancements, r: Registries) -> String {
+    let sent = p.flush(a, true, Streams.new(), r) else return String("none")
+    var w = Writer.new()
+    sent.write(mut w)
+    let bytes = w.into_bytes()
+    let said = decode_lossy(bytes, 0, bytes.len())
+    var ids = a.all.map(|one| one.id.copy()).filter(|id| said.contains(id))
+    ids.sort()
+    return "{if bytes[0] == 1 { "all" } else { "more" }} {ids}"
 }
 
 // The thirteenth listener doubles the table. Loading one completed advancement must

@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | プラグインが使えるメモリと、1 回の呼び出しで使えるスタックの量。どちらもバイト単位です。ネイティブプラグインではスタックは 0 です。 | |
 | `last_error` | このハンドラー内で最後に失敗した呼び出しの失敗理由を表す文章。なければ空文字列。 | |
 | `log` | `LOG_LEVEL_*` のレベルで、プラグインの ID の下にサーバーログへ 1 行書き込みます。 | 1 つのハンドラーで 128 行または 64 KiB を超えると `budget_exceeded`。 |
+| `console_send` | メッセージを色も含めてそのままコンソールに書き込みます。プラグインの ID は付きません。ログファイルにはテキストだけが残ります。コマンドへの返答には `command_reply` を使います。 | `log` と同じ。テキストコンポーネントでなければ `bad_argument`。 |
 | `plugin_id` | `plugin.toml` に書かれたプラグインの ID。 | |
 | `invocation_input` | ホストがこの呼び出しに渡したバイト列。属性が代わりに読み取ります。 | |
 | `invocation_output` | プロバイダー操作の応答など、この呼び出しの結果を設定します。属性が代わりに設定します。 | |
@@ -132,6 +133,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_has_played` | プレイヤーが以前このサーバーに来たことがあるかどうか。net スコープでも使えます。 | |
 | `players_known` | サーバーにセーブデータがある全員と、最後に保存された時刻。ファイル名を読むため、毎 tick は呼ばないでください。サーバースコープ専用です。 | |
 | `chunk_load` | 戻る前にチャンクをロードし、なければ生成します。サーバーは待ちますが、プラグインの予算には数えません。エンティティのティックの途中など待てないときと、このティックがプラグインの[ファイル](data-and-config.md)とチャンクをすでに 15 秒待ったときは 0 です。チャンクは後のティックでロードされていることがあります。`world_write` が必要です。サーバースコープ専用です。 | ロードされていないワールドには `stale_handle`。ワールドの端を越えると `bad_argument`。 ネイティブプラグインでは、ロードされていないチャンクに `unsupported`。 |
+| `chunks_load` | `chunk_load` と同じ方法で最大 4096 個のチャンクをロードし、新しいものは並行して生成します。その時点でロード済みの数を返します。 | `chunk_load` と同じ。ただしネイティブプラグインでは常に `unsupported`。それより多いと `budget_exceeded`。 |
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョン、グローバル、net のスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
