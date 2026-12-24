@@ -190,8 +190,15 @@ Disse er for alle entiteter:
 | `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem, noe som lagres med den. Gir `changed`, UUID-ene til spillerne som begynte eller sluttet å se den, i rekkefølgen de ble med. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
-| `shoot` | Får en mob som skyter eller kaster, til å gjøre det mot noen i sin neste tur. | `to`, og `power`, hvor langt en bue er spent, 1 om den utelates. |
-| `blink` | Får en enderman til å teleportere. Svarer med `moved`. | `to`, for å komme nær noen, eller ingenting for et sted innen 32 blokker. |
+| `shoot` | Får en mob som skyter eller kaster, til å gjøre det mot noen i sin neste tur. | `entity`, og `power`, hvor langt en bue er spent, 1 om den utelates. |
+| `blink` | Får en enderman til å teleportere. Svarer med `moved`. | `entity`, for å komme nær noen, eller ingenting for et sted innen 32 blokker. |
+| `burst` | Får en kastet trylledrikk eller en vindladning til å sprekke der den er, og så er den borte. | |
+| `sleep`, `wake` | Får en landsbyboer til å legge seg i en seng, eller stå opp. Svarer `slept` eller `woken`. | `pos`, sengens blokk. |
+| `drink` | Får en heks til å drikke en trylledrikk. | `item`. |
+| `swallow`, `ignite_cube` | Får en svovelkube til å svelge en gjenstand, eller tenner blokken den bærer. Svarer `did`. | `item`, eller `soon`, 1 for kort lunte. |
+| `disturb` | Får en warden som ikke er sint på noen, til å gå og se på en blokk. | `pos`. |
+| `rouse` | Får en creaking til å våkne mot en spiller, eller stå stille igjen. | `entity`, eller ingenting. |
+| `school` | Får en torsk, laks eller tropisk fisk til å svømme etter en annen, eller slutte med det. | `entity`, eller ingenting. |
 | `walk` | Får en mob til å gå et sted. | `to` og `speed`. Uten `to` stopper den. Svarer `goes`, om det finnes en vei. |
 | `look` | Får en mob til å se et sted. | `at`, og `turn` og `tilt`, hvor mange grader den snur seg per tick og hvor langt den bøyer hodet på det meste. |
 | `use` | Får den til å bruke det den holder. | `do`, som er `start`, `stop` eller `finish`, `hand`, og `ticks`, hvor lenge det er igjen. |
@@ -307,7 +314,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. `incendiary`, om eksplosjonen etterlater ild, utelatt til en plugin setter det. `blast_power`, hvor sterk eksplosjonen til en ildkule eller en witherskalle er, utelatt til en plugin setter det. `shot_from`, dispenseren den kom ut av, en int array på tre. `size`, hvor bred og hvor høy den er, to flyttall, som gjelder til noe ved den som bestemmer størrelsen endrer seg; en tom liste gir den vanlige størrelsen tilbake. Bare til å lese: `controller`, hvem som styrer den. |
 | Skapninger | Bare til å lese: `seats`, hvor de som rir på den holdes før den snur seg, en liste med tre desimaltall for hver. `moves_to`, hvor den går i rett linje og hvor fort, fire desimaltall, eller en tom liste for å stoppe. `behaviors`, om hjernen har noe å gjøre, 0 for å ta ut alt. Bare til å endre: `strafes`, hvor langt fram og til siden den går, to flyttall, og `jumps`, 1 for å få den til å hoppe. Bare til å lese: `moves` og `looks`, om den er på vei i rett linje og ser et sted, og `looks_to`, hvor. |
 | Mobs, rustningsstativer | `most_air`, hvor mange tick den kan holde pusten. `arrow_ticks` og `stinger_ticks`, hvor lenge til den neste faller ut. `body_yaw` og `head_yaw`, hvor kroppen og hodet vender. `uses_portals`, 0 for å holde den unna portaler. `riptiding`, om den spinner slik strømvirvel får noen til, også en spillers. Bare til å lese: `forwards`, `sideways` og `upwards`, hvordan den styrer. |
-| Mobs | `aware`, 0 for at den ikke skal gjøre noe av seg selv, selv om den fortsatt faller og kan dyttes. `aggressive`, om den ser klar ut til å angripe. `idle_ticks`, hvor lenge den ikke har hatt noen spiller i nærheten, som til slutt lar den forsvinne. `burns_in_day`, om dagslys brenner den. `raid_ticks_outside`, hvor lenge den har vært borte fra raidet sitt. Bare til å lese: `stays_in_peaceful`. `floats`, `opens_doors` og `passes_doors`, om veiene dens går gjennom vann, lukkede dører og åpne dører. |
+| Mobs | `aware`, 0 for at den ikke skal gjøre noe av seg selv, selv om den fortsatt faller og kan dyttes. `aggressive`, om den ser klar ut til å angripe. `idle_ticks`, hvor lenge den ikke har hatt noen spiller i nærheten, som til slutt lar den forsvinne. `burns_in_day`, om dagslys brenner den. `raid_ticks_outside`, hvor lenge den har vært borte fra raidet sitt. Bare til å lese: `stays_in_peaceful`. `floats`, `opens_doors` og `passes_doors`, om veiene dens går gjennom vann, lukkede dører og åpne dører. `goes_in_peaceful`, om den forlater verdenen i fredelig modus, -1 for slik typen gjør. |
 | Hester og lignende | `rearing`. `most_temper`, hvor høyt temperamentet går, 100 eller 30 for en lama. |
 | Lamaer | `caravan_head` og `caravan_tail`, hvem den følger og hvem som følger den. |
 | Griser, stridere | `boost_ticks`, hvor lenge farten varer, og `boosted_ticks`, hvor mye av den som er over. En strider har `shivering` også. |
@@ -325,7 +332,10 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Kobbergolemer | `pose`: 0 rolig, 1 tar en gjenstand, 2 finner ingen, 3 legger fra seg en gjenstand, 4 legger ikke fra seg noen. |
 | Axolotler | `playing_dead`. |
 | Flaggermus | `flies_to`, en int-array på tre. |
-| Bier | `rolling`, og `sting_ticks`, hvor lenge siden den stakk. |
+| Bier | `rolling`, og `sting_ticks`, hvor lenge siden den stakk. `keeps_rolling`, 1 eller 0 for at den skal rulle eller ikke, -1 for å overlate det til bien. |
+| Svovelkuber | Bare til å se på: `can_explode`, om den bærer noe som eksploderer og ikke er tent ennå. |
+| Fantomer | Bare til å se på: `came_for`, UUID-en til spilleren den kom etter av seg selv. |
+| Torsk, laks, tropiske fisker | Bare til å se på: `school_size` og `school_most`, hvor mange som er i stimen og kan være det, og `school_leader`, hvem den svømmer etter. |
 | Kameler | `dashing`. |
 | Delfiner | `treasure`, en int-array på tre. |
 | Frosker | `tongue_target`, hvem tungen er ute etter. |
@@ -336,7 +346,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Creepere | `swell`, hvor nær den er å eksplodere: 0 ikke i det hele tatt, 30 framme. `igniter`, UUID-en til den som tente den, slik den lagres. |
 | Endermenn | `screaming` og `stared_at`. |
 | Ghaster, vexer | `charging`. |
-| Guardianer | `moving`, og `beam_target`, hvem strålen er rettet mot. |
+| Guardianer | `moving`, og `beam_target`, hvem strålen er rettet mot. `beam_ticks`, hvor langt strålen er fra å skade, fra -10 til 80, eller 60 for en eldre vokter. |
 | Pigliner | `charging_crossbow` og `dancing`. `barter_items` og `loved_items`, lister med ID-er på items den bytter for og er ute etter i tillegg til spillets egne, som lagres med den. Bare til å endre: `dance_ticks`, hvor lenge den danser fra nå av. |
 | Zombier | `drowning`, om den skjelver mens den blir til en drowned. |
 | Raidere | `celebrating`. |

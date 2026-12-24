@@ -34671,7 +34671,7 @@ impl Network {
         for (_, slot) in order {
             if let cx_cb_22795 = self.connections[slot] {
                 let c = cx_cb_22795.value else panic("empty conn")
-                out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator or (spawning and c.player.no_spawning), creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.time_since_rest() })
+                out.push(SpawnerPlayer { spectator: c.player.mode == GameType.Spectator or (spawning and c.player.no_spawning), creative: c.player.mode == GameType.Creative, alive: c.player.entity_data.float(HEALTH) > 0.0f32 and not c.player.removed, removed: c.player.removed, x: c.player.x, y: c.player.y, z: c.player.z, since_rest: c.player.stats.time_since_rest(), uuid: c.player.uuid })
             }
         }
         return out
@@ -50228,7 +50228,7 @@ impl Network {
             // A shot at somebody, as its kind shoots, on its next turn.
             "shoot" => {
                 let Picked.Entity(_, id) = picked else return refused
-                let to = self.handled_in(m, "to") else return refused
+                let to = self.handled_in(m, "entity") else return refused
                 let es = self.take_entities(d)
                 let can = es.list.is_mob(id) and es.list.mob(id).is_shooter()
                 self.put_entities(d, es)
@@ -50236,6 +50236,73 @@ impl Network {
                 let target = self.picked_id(to)
                 _ = self.plugin_mob_follows(d, id, MobOrder.Shoot(target, float_field(m, "power", 1.0f32)))
                 return done
+            },
+            // A fish follows another from now on, or nobody.
+            "school" => {
+                let Picked.Entity(_, id) = picked else return refused
+                var to: i32? = none
+                if let other = self.handled_in(m, "entity") { to = some(self.picked_id(other)) }
+                var es = self.take_entities(d)
+                let did = es.list.school_with(id, to)
+                self.put_entities(d, es)
+                return if did { done } else { refused }
+            },
+            // A sulfur cube swallows an `item`, or lights the block it holds.
+            "swallow" | "ignite_cube" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let es = self.take_entities(d)
+                let can = es.list.is_mob(id) and es.list.mob(id).species == SULFUR_CUBE
+                self.put_entities(d, es)
+                if not can or (what == "swallow" and not m.contains("item")) { return refused }
+                let lf = self.living_facts.copy() else return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready")
+                var all = self.take_entities(d)
+                let did = all.list.cube_told(id, lf, if what == "swallow" { some(m["item"].copy()) } else { none }, int_or(m, "soon", 0) != 0)
+                self.put_entities(d, all)
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("did"), Tag.Byte(if did { 1 } else { 0 }))
+                return LiveAnswer.Done(Tag.Compound(out))
+            },
+            // A warden goes to look at a block.
+            "disturb" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let (x, y, z) = block_field(m, "pos")
+                _ = self.plugin_mob_follows(d, id, MobOrder.Disturbance(x, y, z))
+                return done
+            },
+            // A creaking comes alive against somebody, or stands still again.
+            "rouse" => {
+                let Picked.Entity(_, id) = picked else return refused
+                var to: i32? = none
+                if let other = self.handled_in(m, "entity") { to = some(self.picked_id(other)) }
+                _ = self.plugin_mob_follows(d, id, MobOrder.Rouse(to))
+                return done
+            },
+            // A witch's potion, drunk from now on.
+            "drink" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let es = self.take_entities(d)
+                let can = es.list.is_mob(id) and es.list.mob(id).species == WITCH
+                self.put_entities(d, es)
+                if not can or not m.contains("item") { return refused }
+                _ = self.plugin_mob_follows(d, id, MobOrder.Drink(m["item"].copy()))
+                return done
+            },
+            // A thrown potion splashes or a wind charge bursts where it is, and is gone.
+            "burst" => {
+                let Picked.Entity(_, id) = picked else return refused
+                return if self.plugin_bursts(d, id, plugin) { done } else { refused }
+            },
+            // A villager's bed. A player's is below.
+            "sleep" | "wake" => {
+                if let Picked.Entity(_, id) = picked {
+                    var out = JavaHashMap<String, Tag>()
+                    if what == "sleep" {
+                        out.insert(String("slept"), Tag.Byte(if self.villager_bed(d, id, some(block_field(m, "pos"))) { 1 } else { 0 }))
+                    } else {
+                        out.insert(String("woken"), Tag.Byte(if self.villager_bed(d, id, none) { 1 } else { 0 }))
+                    }
+                    return LiveAnswer.Done(Tag.Compound(out))
+                }
             },
             // An enderman's teleport, near somebody or anywhere about.
             "blink" => {
@@ -50245,7 +50312,7 @@ impl Network {
                 self.put_entities(d, es)
                 if not can { return refused }
                 var to: Follower? = none
-                if let other = self.handled_in(m, "to") {
+                if let other = self.handled_in(m, "entity") {
                     let near = self.picked_id(other)
                     to = self.plugin_follower(d, near)
                     if to == none { return refused }
@@ -50397,6 +50464,37 @@ impl Network {
         }
         self.living_facts = some(lf)
         return did
+    }
+
+    // Has the thrown potion or wind charge `id` do what it does as it hits something, where it is, and
+    // takes it out; whether it's one of those.
+    fn plugin_bursts(mut self, d: usize, id: i32, plugin: String) -> bool {
+        var all = self.take_entities(d)
+        var splash: Splash? = none
+        var burst: FireballHit? = none
+        if all.list.is_thrown(id) {
+            if let p = all.list.lend_thrown(id) {
+                if p.type_name().ends_with("_potion") { splash = some(p.splash_at(none, none, none)) }
+                all.list.give_back_thrown(p)
+            }
+        } else if all.list.is_fireball(id) {
+            if let b = all.list.lend_fireball(id) {
+                burst = b.burst_here()
+                all.list.give_back_fireball(b)
+            }
+        }
+        if splash == none and burst == none {
+            self.put_entities(d, all)
+            return false
+        }
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: plugin.copy() })
+        if let s = splash { all = self.splash(all, d, s) }
+        if let b = burst { all = self.wind_burst(all, d, b) }
+        let left = self.gone_now(all, d, id)
+        self.put_entities(d, left)
+        self.levels[d].end_cause(was)
+        self.show_outside_tick(d)
+        return true
     }
 
     // Has the mob `id` do `order` at once, `Mob.follow_now`.
@@ -119671,6 +119769,19 @@ impl Network {
     // meets its block, as `getEntitiesOfClass` finds them, woken, `stopSleeping`, and its bed set
     // free; whether there was one.
     fn kick_villager(mut self, d: usize, x: i32, y: i32, z: i32) -> bool {
+        let (bx, by, bz) = (f64(x), f64(y), f64(z))
+        let b = Aabb { min_x: bx, min_y: by, min_z: bz, max_x: bx + 1.0, max_y: by + 1.0, max_z: bz + 1.0 }
+        let es = self.take_entities(d)
+        let near = es.list.find_living(b, -1)
+        self.put_entities(d, es)
+        for id in near {
+            if self.villager_bed(d, id, none) { return true }
+        }
+        return false
+    }
+
+    // Has the villager `id` lie down in the bed at `lie`, or get up where that's none, and says whether it did.
+    fn villager_bed(mut self, d: usize, id: i32, lie: (i32, i32, i32)?) -> bool {
         self.prepare_straw_leave(d)
         let lf = self.living_facts.copy() else return false
         let shared = self.levels[d].shared_env() else return false
@@ -119680,25 +119791,23 @@ impl Network {
         }
         let m = self.movement.take() else return false
         var es = self.take_entities(d)
-        let (bx, by, bz) = (f64(x), f64(y), f64(z))
-        let b = Aabb { min_x: bx, min_y: by, min_z: bz, max_x: bx + 1.0, max_y: by + 1.0, max_z: bz + 1.0 }
-        var kicked = false
+        var did = false
         var shown = List<Shown>()
-        for id in es.list.find_living(b, -1) {
-            var mob = es.list.lend_mob(id) else continue
-            var wake_ctx = es.list.take_wake_ctx(some(write_mob_wake_bed))
-            let got_up = mob.kicked_out(lf, f, m, mut self.levels[d], mut es.list, mut wake_ctx)
-            es.list.path_types = some(wake_ctx.cache)
-            if got_up {
-                kicked = true
+        if let lent = if es.list.is_mob(id) { es.list.lend_mob(id) } else { none } {
+            var mob = lent
+            if let (x, y, z) = lie {
+                did = mob.lies_down(f, m, self.levels[d], x, y, z)
+            } else {
+                var wake_ctx = es.list.take_wake_ctx(some(write_mob_wake_bed))
+                did = mob.kicked_out(lf, f, m, mut self.levels[d], mut es.list, mut wake_ctx)
+                es.list.path_types = some(wake_ctx.cache)
+            }
+            if did {
                 shown = mob.living.shown.copy()
                 mob.living.shown.clear()
                 mob.living.shown_after.clear()
             }
             es.list.give_back_mob(mob)
-            if kicked {
-                break
-            }
         }
         self.put_entities(d, es)
         self.movement = some(m)
@@ -119711,7 +119820,7 @@ impl Network {
                 }
             }
         }
-        return kicked
+        return did
     }
 
     // `ServerPlayer.startSleepInBed` in the bed `state` whose head is at x, y, z, by its rule

@@ -190,8 +190,15 @@ These are for any entity:
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
 | `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
 | `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
-| `shoot` | Has a mob that shoots or throws do so at somebody, on its next turn. | `to`, and `power`, how far a bow is drawn, 1 if left out. |
-| `blink` | Has an enderman teleport. Answers `moved`. | `to`, to get near somebody, or nothing for anywhere within 32 blocks. |
+| `shoot` | Has a mob that shoots or throws do so at somebody, on its next turn. | `entity`, and `power`, how far a bow is drawn, 1 if left out. |
+| `blink` | Has an enderman teleport. Answers `moved`. | `entity`, to get near somebody, or nothing for anywhere within 32 blocks. |
+| `burst` | Has a thrown potion splash or a wind charge burst where it is, after which it's gone. | |
+| `sleep`, `wake` | Has a villager lie down in a bed, or get up. Answers `slept` or `woken`. | `pos`, the bed's block. |
+| `drink` | Has a witch drink a potion. | `item`. |
+| `swallow`, `ignite_cube` | Has a sulfur cube swallow an item, or lights the block it holds. Answers `did`. | `item`, or `soon`, 1 for a short fuse. |
+| `disturb` | Has a warden that's angry at nobody go and look at a block. | `pos`. |
+| `rouse` | Has a creaking come alive against a player, or stand still again. | `entity`, or nothing. |
+| `school` | Has a cod, salmon or tropical fish swim after another, or no longer. | `entity`, or nothing. |
 | `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. Answers `goes`, whether there's a way. |
 | `look` | Has a mob look somewhere. | `at`, and `turn` and `tilt`, how many degrees a tick it turns and how far it tilts its head at most. |
 | `use` | Has it use what it holds. | `do`, which is `start`, `stop` or `finish`, `hand`, and `ticks`, how long is left. |
@@ -307,7 +314,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `blast_power`, how strong the explosion of a fireball or a wither skull is, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. `size`, how wide and how high it is, two floats, which holds until something of it that decides its size changes; an empty list goes back to its usual size. Only to look at: `controller`, who steers it. |
 | Mobs | Only to look at: `seats`, where those riding it are held before it turns, a list of three doubles for each. `moves_to`, where it goes in a straight line and how fast, four doubles, or an empty list to stop. `behaviors`, whether its brain has anything to do, 0 to take all of it out. Only to change: `strafes`, how far forwards and sideways it steps, two floats, and `jumps`, 1 to have it jump. Only to look at: `moves` and `looks`, whether it's on its way in a straight line and looking somewhere, and `looks_to`, where. |
 | Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw` and `head_yaw`, where its body and its head face. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
-| Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. |
+| Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. `goes_in_peaceful`, whether it leaves the world in peaceful, -1 for as its type does. |
 | Horses and the like | `rearing`. `most_temper`, how high its temper goes, 100 or 30 for a llama. |
 | Llamas | `caravan_head` and `caravan_tail`, whom it follows and who follows it. |
 | Pigs, striders | `boost_ticks`, how long its burst of speed lasts, and `boosted_ticks`, how much of it is over. A strider has `shivering` too. |
@@ -325,7 +332,10 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Copper golems | `pose`: 0 idle, 1 taking an item, 2 finding none, 3 leaving an item, 4 leaving none. |
 | Axolotls | `playing_dead`. |
 | Bats | `flies_to`, an int array of three. |
-| Bees | `rolling`, and `sting_ticks`, how long ago it stung. |
+| Bees | `rolling`, and `sting_ticks`, how long ago it stung. `keeps_rolling`, 1 or 0 to have it roll or not, -1 to leave it to the bee. |
+| Sulfur cubes | Only to look at: `can_explode`, whether it holds something that explodes and isn't lit yet. |
+| Phantoms | Only to look at: `came_for`, the UUID of the player it came for by itself. |
+| Cod, salmon, tropical fish | Only to look at: `school_size` and `school_most`, how many are in its school and can be, and `school_leader`, whom it swims after. |
 | Camels | `dashing`. |
 | Dolphins | `treasure`, an int array of three. |
 | Frogs | `tongue_target`, whom its tongue is after. |
@@ -336,7 +346,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Creepers | `swell`, how far it is from exploding: 0 not at all, 30 there. `igniter`, the UUID of who lit it, as it's saved. |
 | Endermen | `screaming` and `stared_at`. |
 | Ghasts, vexes | `charging`. |
-| Guardians | `moving`, and `beam_target`, whom its beam is on. |
+| Guardians | `moving`, and `beam_target`, whom its beam is on. `beam_ticks`, how far its beam is from hurting, from -10 to 80, or 60 for an elder guardian. |
 | Piglins | `charging_crossbow` and `dancing`. `barter_items` and `loved_items`, lists of item IDs it barters for and is after besides the game's own, which are saved with it. Only to change: `dance_ticks`, how long it dances from now on. |
 | Zombies | `drowning`, whether it shakes as it turns into a drowned. |
 | Raiders | `celebrating`. |
