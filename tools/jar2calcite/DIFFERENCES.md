@@ -95,6 +95,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. This is from Paper's documentation, not recorded. | It's always a message without one, as Paper gives for the console. The client is shown a text up to the end of the line. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
 | The server stops when a plugin's `requires` throws as the commands are sent or as the console types one. A player's client gets no commands, and a line with that word is answered with nothing. | The exception is logged, once for each `requires` until the next reload, and it counts as false: the client gets the commands without that word, and typing it says so, as for any word that isn't known. | Nothing: no plugin can rely on a server that stops. |
+| `AsyncPlayerSendCommandsEvent.getCommandNode()` has every command with all its nodes, the game's and other plugins' too. | A plugin's own Brigadier commands have theirs, and any other command its name and the one argument a plain command has. What a handler changes is shown to the client either way. | Letting the server hand a plugin its whole tree of commands. |
 
 ## Data packs
 

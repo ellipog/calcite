@@ -122,6 +122,7 @@ En inställning som ändrats före omstarten, eller ett nytt bygge, kan betyda a
 | `max-world-size`, världsgränsen | Världsgränsen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sina chunkar igen, de närmaste först, lika mycket data som när de ansluter. Med `hide-ores-decoys` på händer det vid varje hot restart, eftersom varje process lägger ut sina egna falska malmer |
 | Taggar, recept och framsteg, från datapaket eller ett nytt bygge | Taggarna, recepten, receptboken och framstegen |
+| Kanalerna som pluginer registrerar | Den nya listan |
 | Allt annat i spelet | Spelarlistan, tid, väder, spawnpunkt, tickhastighet, hälsa, erfarenhet, effekter, attribut, boss bars, kommandon och inventarium skickas igen |
 
 De här berättar ingenting för klienterna och gäller från den nya processens start: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; lyssnarna, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; och varje inställning i calcite.properties som de andra tabellerna i det här avsnittet inte nämner. `crash-guard` och `crash-keep-players` läses bara när processen du startade startar, så en omstart ändrar dem inte.
@@ -149,6 +150,8 @@ De här berättar ingenting för klienterna och gäller från den nya processens
 | Dimensionerna, som ett datapaket som lägger till eller tar bort en |
 | Registren, som ett datapaket som ändrar en målningsvariant, ett biom eller en dimensionstyp, eller ett nytt bygge med andra register |
 | De aktiverade funktionerna, som ett funktionspaket |
+| Blocken, föremålen, entiteterna och annat som pluginer registrerar, som när en plugin läggs till, tas bort eller uppdateras |
+| Ett register från ett datapaket som en plugin skickar till klienter med sin mod |
 | `level-name`, en annan värld |
 | Något som det gamla bygget berättade för klienterna som det här bygget inte känner till |
 
@@ -448,6 +451,7 @@ Viss panik får bara den sak den inträffade i att misslyckas, och servern forts
 | Kodning av paket till en spelare | Den spelarens anslutning stängs |
 | Tolkning av ett kommando | Avsändaren får ”Ett oväntat fel inträffade när kommandot skulle köras” |
 | Belysning av chunkar | Dimensionens ljus börjar om och belyser varje inläst chunk på nytt; fram till dess behåller chunkarna det ljus de hade. Chunkar som sparas under tiden sparas obelysta, och belyses igen när de läses in nästa gång. |
+| Fråga pluginer om en träff eller en läkning under en plugins [liveanrop](plugins/live-instance.md) | Träffen eller läkningen fortsätter som om ingen plugin hade tillfrågats |
 
 Var och en skriver en rapport till `crash-reports/contained-<time>-<where>.txt`, eller för en chunk till `debug/`, och loggar var den är. Fler än 20 av dem på en minut på ett ställe är en krasch, eller fler än 3 i ljuset. En panik någon annanstans är en krasch.
 

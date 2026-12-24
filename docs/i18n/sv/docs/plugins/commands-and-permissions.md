@@ -111,7 +111,7 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `args` | En lista med dess argument, upp till 16. |
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
-| `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+| `scope` | `"region"` för bara spelare, i deras region, `"global"` för den globala instansen, även för konsolen och RCON, eller `"live"` för samma sak i pluginens [liveinstans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
 | `blocks` | En bool: kommandoblock och gruvvagnar med ett kommandoblock kör också kommandot, med scope `"global"`. `CommandInput.block` säger vilket det var, och `sender` är `Source.Console`. Spelets egna kommandon behåller sina namn där. |
 | `namespace` | En av pluginens [datamappar](data-and-config.md) med små bokstäver, till exempel `shop`: kommandot är då `/shop:<name>` i stället för `/<plugin>:<name>`. Kommandon med samma `path` och olika `namespace` är olika kommandon, och det första får det korta namnet. Kräver behörigheten `data_folder`. |

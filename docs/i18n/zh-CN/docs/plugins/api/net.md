@@ -82,7 +82,7 @@ int32_t calcite_v1_packet_cancel(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 126 | 1.0 | region, global, net, server | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 126 | 1.0 | region, global, net, server, live | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_packet_send(uint64_t ctx, uint64_t connection, uint32_t state, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -154,7 +154,7 @@ int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net, server | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 130 | 1.0 | region, global, net, server, live | `modded_clients` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -233,7 +233,7 @@ int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t re
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 134 | 1.0 | net, global, server | `auth` | `providers` | 不绑定协议版本 |
+| 134 | 1.0 | net, global, server, live | `auth` | `providers` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
@@ -253,7 +253,7 @@ int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t acc
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 160 | 1.0 | global, region, net, server | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 160 | 1.0 | global, region, net, server, live | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_packet_intercept_for(uint64_t ctx, uint64_t subscription, uint64_t connection, uint32_t on);
@@ -312,7 +312,7 @@ int32_t calcite_v1_frame_replace(uint64_t ctx, uint32_t packet, const uint8_t* d
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 208 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 208 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direction, uint32_t packet, const uint8_t* data_ptr, size_t data_len);
@@ -333,7 +333,7 @@ int32_t calcite_v1_frame_emit(uint64_t ctx, uint64_t connection, uint32_t direct
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 209 | 1.3 | net, region, global, server | 无 | `core` | 不绑定协议版本 |
+| 209 | 1.3 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -351,7 +351,7 @@ int32_t calcite_v1_connection_state_read(uint64_t ctx, uint64_t connection, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 210 | 1.3 | net, region, global, server | 无 | `core` | 不绑定协议版本 |
+| 210 | 1.3 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_state_write(uint64_t ctx, uint64_t connection, const uint8_t* data_ptr, size_t data_len);
@@ -385,11 +385,11 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.21 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.23 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 212 | 1.3 | net, region, global, server | 无 | `core` | 不绑定协议版本 |
+| 212 | 1.3 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -407,7 +407,7 @@ int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* o
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 213 | 1.3 | net, global, server | `raw_packets` | `core` | 不绑定协议版本 |
+| 213 | 1.3 | net, global, server, live | `raw_packets` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, const uint8_t* reason_ptr, size_t reason_len);
@@ -426,7 +426,7 @@ int32_t calcite_v1_connection_disconnect(uint64_t ctx, uint64_t connection, cons
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 214 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 214 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, const uint8_t* keys_ptr, size_t keys_len);
@@ -445,7 +445,7 @@ int32_t calcite_v1_connection_set_encryption(uint64_t ctx, uint64_t connection, 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 215 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 215 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection, int32_t threshold);
@@ -464,7 +464,7 @@ int32_t calcite_v1_connection_set_compression(uint64_t ctx, uint64_t connection,
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 216 | 1.3 | net, global, server | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 216 | 1.3 | net, global, server, live | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_login_complete(uint64_t ctx, uint64_t connection, const uint8_t* profile_ptr, size_t profile_len);
@@ -586,13 +586,33 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 成功时返回 0。
 
+## pack_registry_send
+
+向处于配置阶段的客户端发送其模组的数据包注册表，客户端期望任何服务器都会发送它：即模组添加到 `RegistryDataLoader.SYNCHRONIZED_REGISTRIES` 的注册表。其条目是已启用数据包的 `data/<namespace>/<folder>/` 及其子文件夹中的 `.json` 文件。文件的 ID 是不含 `.json` 的 `<namespace>:<path>`。每个 ID 以最后一个数据包的文件为准，客户端收到的条目按 ID 排序，内容是转成 NBT 的 JSON。值为 null 的字段被省略。无法发送的文件会记入日志并省略：不是 JSON、列表中含有 null 或超过 1 MiB 的文件。没有文件时，客户端收到空注册表。它在调用结束后发送，与该调用的自定义负载保持顺序；无论调用多少次，每次配置只发送一次。名称或文件夹无效时为 `bad_argument`，不在配置阶段时为 `wrong_phase`，服务器自己会发送的注册表为 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.22 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 连接。 |
+| `registry` | `str` | 注册表的名称，例如 `mymod:gem_type`。 |
+| `folder` | `str` | 每个命名空间中的文件夹，例如 `mymod/gem_type`。 |
+
+成功时返回 0。
+
 ## channel_open
 
 随时打开一个游戏阶段的自定义数据通道，在调用结束后生效。与 `channel_register` 的通道不同，任意数量的插件都可以打开它。当前在游戏中的客户端和之后加入的客户端都会通过 `minecraft:register` 得知，它们在该通道上发送的内容会触发 `client_payload`。插件被禁用或重新加载时会释放其通道。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 以及 Velocity 的通道，返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 304 | 1.21 | global, server | `modded_clients` | `core` | 不绑定协议版本 |
+| 504 | 1.23 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +630,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 305 | 1.21 | global, server | `modded_clients` | `core` | 不绑定协议版本 |
+| 505 | 1.23 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +648,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 306 | 1.21 | region, global, server | `modded_clients` | `core` | 不绑定协议版本 |
+| 506 | 1.23 | region, global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -648,7 +668,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 442 | 1.21 | region, global, net, server | `world_write` | `core` | 不绑定协议版本 |
+| 642 | 1.23 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -666,7 +686,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 443 | 1.21 | region, global, net, server | `world_write` | `core` | 不绑定协议版本 |
+| 643 | 1.23 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -686,7 +706,7 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 444 | 1.21 | net, region, global, server | 无 | `core` | 不绑定协议版本 |
+| 644 | 1.23 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);

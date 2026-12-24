@@ -1,0 +1,183 @@
+/// Checks what the callbacks of a plugin's entities that keep a lot of data are told of them each
+/// tick, that they move as they answer, carry what rides them and keep their data (CAL-2676). With
+/// `CALCITE_CROWD_TIMES` it times the ticks of 200 of them with 20 riders each instead, with little
+/// data and with a lot.
+module test.plugin_live_crowd
+
+import std.env.{variable}
+import std.time.{Instant}
+import test.support.hostile.{Rig, chunks_received}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "AbiError, ENTITY_CALLBACK_COLLIDE, ENTITY_CALLBACK_PHYSICS, Entity, EntityCollideCall, EntityPhysicsCall, LIVE_REMOVE_DISCARD, Location, REGISTRY_ENTITY_TYPE, Vec3"
+
+const CODE: str = #"
+struct Probe {
+    // Each that's there, with what it's called.
+    named: List<(u64, String)> = List<(u64, String)>()
+    // Whether it says what it's told, and how many of those calls there were.
+    loud: bool = false
+    moves: i32 = 0
+    meets: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "carriage", nbt("\{template:'minecraft:interaction',width:2f,height:1.5f,callbacks:['physics','collide']\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "actor", nbt("\{template:'minecraft:interaction',width:0.5f,height:0.5f\}"))
+}
+
+// What a carriage of `blocks` blocks keeps.
+fn cargo(blocks: i32) -> List<u8> {
+    var each = List<String>()
+    for i in 0..blocks { each.push("\{Pos:[I;{i % 16},{i / 256},{i / 16 % 16}],State:\{Name:'minecraft:oak_planks',Properties:\{axis:'y'\}\},Data:\{id:'probe:chest',Slot:{i}\}\}") }
+    return nbt("\{Name:'cargo',Blocks:[{each.join(",")}]\}")
+}
+
+impl Probe {
+    fn called(self, e: u64) -> String {
+        for (raw, name) in self.named {
+            if raw == e { return name.copy() }
+        }
+        return String("another")
+    }
+
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != 1000 { return false }
+        let bit = u32_le(input, 0)
+        if bit == ENTITY_CALLBACK_PHYSICS {
+            let c = EntityPhysicsCall.read(input, 4)
+            self.moves += 1
+            if self.loud { say(ctx, "{self.called(c.entity)} at {c.x} {c.y} {c.z} goes {c.vx} {c.vy} {c.vz}, {c.flags}") }
+            // East, and down till the ground stops it.
+            _ = abi.invocation_output(ctx.token, Vec3 { x: 0.0625, y: -0.25, z: 0.0 }.encode())
+        } else if bit == ENTITY_CALLBACK_COLLIDE {
+            let c = EntityCollideCall.read(input, 4)
+            self.meets += 1
+            if self.loud { say(ctx, "{self.called(c.entity)} meets {self.called(c.other)}") }
+        }
+        return false
+    }
+
+    // A carriage of `blocks` blocks at `x`, `z` with `riders` on it.
+    fn carriage(mut self, ctx: LiveCtx, world: World, x: f64, z: f64, blocks: i32, riders: i32) ! AbiError {
+        let at = Location { x: x, y: -59.5, z: z, yaw: 0.0f32, pitch: 0.0f32 }
+        let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:carriage")
+        let mine = try ctx.live_entity_spawn(world, kind, at, [])
+        try ctx.live_entity_keep(mine, cargo(blocks))
+        let k = self.named.len()
+        self.named.push((mine.raw, "carriage {k}"))
+        let seat = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:actor")
+        for i in 0..riders {
+            let actor = try ctx.live_entity_spawn(world, seat, at, [])
+            try ctx.live_entity_keep(actor, cargo(2))
+            _ = try ctx.live_entity_ride(actor, some(mine), true)
+            self.named.push((actor.raw, "actor {i} of {k}"))
+        }
+    }
+
+    fn clear(mut self, ctx: LiveCtx) ! AbiError {
+        for i in 0..self.named.len() { try ctx.live_entity_remove(Entity { raw: self.named[self.named.len() - 1 - i].0 }, LIVE_REMOVE_DISCARD) }
+        self.named.clear()
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        if n == 0 {
+            self.loud = true
+            try self.carriage(ctx, world, 5.5, 8.5, 300, 2)
+            try self.carriage(ctx, world, 7.0, 8.5, 1, 0)
+        } else if n == 1 {
+            self.loud = not self.loud
+        } else if n == 2 {
+            for (raw, name) in self.named {
+                let e = Entity { raw: raw }
+                let now = try ctx.live_entity(e)
+                say(ctx, "{name} at {now.x} {now.y} {now.z}, box {now.min_x} {now.min_y} to {now.max_x} {now.max_y}")
+            }
+            say(ctx, "{self.moves} moves, {self.meets} meets")
+        } else if n == 3 {
+            let kept = try ctx.live_entity_kept(Entity { raw: self.named[0].0 })
+            // The order of a compound's names isn't kept, as in vanilla.
+            say(ctx, "keeps all it had {text(kept) == text(cargo(300))}, {kept.len()} bytes")
+        } else if n == 4 {
+            try self.clear(ctx)
+        } else if n >= 10 and n < 50 {
+            // 10 more carriages of 20 riders, 3 blocks apart, those from 30 on with a lot of data.
+            let row = n % 20
+            for i in 0..10 { try self.carriage(ctx, world, f64(i * 3) - 12.0, f64(row * 3) - 28.0, if (n - 10) / 20 == 0 { 1 } else { 1000 }, 20) }
+        }
+    }
+}
+"#
+
+// The ticks of 200 carriages, `n` ticks after 10 not timed: the median and the longest.
+fn timed(rig: mut Rig, client: usize, what: str) {
+    var took = List<i64>()
+    for i in 0..50 {
+        rig.send(client, chunks_received())
+        rig.now += 50000000
+        let start = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let nanos = i64.wrap(unsafe { Instant.now() }.nanos_since(start))
+        if i >= 10 { took.push(nanos) }
+        rig.settle()
+    }
+    took.sort()
+    println("{what}: a tick took {took[took.len() / 2] / 1000} us, at most {took[took.len() - 1] / 1000} us")
+}
+
+fn times(rig: mut Rig, client: usize) {
+    timed(mut rig, client, "nothing there")
+    for (first, what) in [(10, "200 carriages of 1 block, 20 riders each"), (30, "200 carriages of 1000 blocks, 20 riders each")] {
+        for n in first..first + 20 {
+            let said = step(mut rig, client, n)
+            assert(said.is_empty(), said.join("; "))
+        }
+        timed(mut rig, client, what)
+        let said = step(mut rig, client, 4)
+        assert(said.is_empty(), said.join("; "))
+    }
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_CROWD") == none {
+        let built = live_fixture("crowd", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_crowd", "CALCITE_LIVE_CROWD", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_CROWD")!, ID)
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    if variable("CALCITE_CROWD_TIMES") != none {
+        times(mut rig, steve)
+        return
+    }
+    var got = List<String>()
+    got.push("made {step(mut rig, steve, 0)}")
+    rig.tick_n(1)
+    got.push("told {lines(mut rig)}")
+    got.push("then {step(mut rig, steve, 2)}")
+    rig.tick_n(1)
+    got.push("told {lines(mut rig)}")
+    got.push("quiet {step(mut rig, steve, 1)}")
+    rig.tick_n(6)
+    got.push("there {step(mut rig, steve, 2)}")
+    got.push("kept {step(mut rig, steve, 3)}")
+    got.push("gone {step(mut rig, steve, 4)}")
+    rig.tick_n(3)
+    got.push("after {step(mut rig, steve, 2)}")
+    went(got, [
+        "made [carriage 0 at 5.5 -59.5 8.5 goes 0.0 0.0 0.0, 0, carriage 0 meets actor 0 of 0, carriage 0 meets actor 1 of 0, carriage 0 meets carriage 3, carriage 3 at 7.0 -59.5 8.5 goes 0.0 0.0 0.0, 0, carriage 3 meets carriage 0]",
+        "told [carriage 0 at 5.5625 -59.75 8.5 goes 0.0625 0.0 0.0, 0, carriage 0 meets carriage 3, carriage 3 at 7.0625 -59.75 8.5 goes 0.0625 0.0 0.0, 0, carriage 3 meets carriage 0]",
+        "then [carriage 0 at 5.625 -60.0 8.5, box 4.625 -60.0 to 6.625 -58.5, actor 0 of 0 at 5.625 -58.5 8.5, box 5.375 -58.5 to 5.875 -58.0, actor 1 of 0 at 5.625 -58.5 8.5, box 5.375 -58.5 to 5.875 -58.0, carriage 3 at 7.125 -60.0 8.5, box 6.125 -60.0 to 8.125 -58.5, 4 moves, 6 meets, carriage 0 at 5.625 -60.0 8.5 goes 0.0625 0.0 0.0, 0, carriage 0 meets carriage 3, carriage 3 at 7.125 -60.0 8.5 goes 0.0625 0.0 0.0, 0, carriage 3 meets carriage 0]",
+        "told [carriage 0 at 5.6875 -60.0 8.5 goes 0.0625 0.0 0.0, 1, carriage 0 meets carriage 3, carriage 3 at 7.1875 -60.0 8.5 goes 0.0625 0.0 0.0, 1, carriage 3 meets carriage 0]",
+        "quiet []",
+        "there [carriage 0 at 6.1875 -60.0 8.5, box 5.1875 -60.0 to 7.1875 -58.5, actor 0 of 0 at 6.1875 -58.5 8.5, box 5.9375 -58.5 to 6.4375 -58.0, actor 1 of 0 at 6.1875 -58.5 8.5, box 5.9375 -58.5 to 6.4375 -58.0, carriage 3 at 7.6875 -60.0 8.5, box 6.6875 -60.0 to 8.6875 -58.5, 22 moves, 24 meets]",
+        "kept [keeps all it had true, 36630 bytes]",
+        "gone []",
+        "after [26 moves, 28 meets]",
+    ])
+}

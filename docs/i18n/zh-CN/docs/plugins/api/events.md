@@ -15,7 +15,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## status_ping
 
-客户端向服务器列表发出了探测请求。更改字段会更改应答；自 1.21 起，取消会不作应答并关闭连接。
+客户端向服务器列表发出了探测请求。更改字段会更改应答；自 1.23 起，取消会不作应答并关闭连接。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `sample` | `list:str` | 是 | 客户端在指针悬停于玩家数量时显示的名称。发送前 100 个，每个最多 256 字节。 |
 | `hide_players` | `bool` | 是 | 是否省略人数和名称，使客户端显示 `???`。 |
 | `icon` | `str` | 是 | 代替服务器自身图标显示的图标：64×64 的 PNG，采用 base64。处理函数给出之前省略；空值表示不显示图标；不是 base64 或超过 64 KiB 时不作更改。 可选。 |
-| `contact` | `str` | 是 | 联系服务器管理者的方式，即 `server.properties` 中的 `status-contact-details`。没有则为空，超过 1 KiB 的不会改变任何内容。在 Calcite 1.21 中添加。 |
+| `contact` | `str` | 是 | 联系服务器管理者的方式，即 `server.properties` 中的 `status-contact-details`。没有则为空，超过 1 KiB 的不会改变任何内容。在 Calcite 1.23 中添加。 |
 
 ## pre_auth
 
@@ -100,7 +100,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
-| `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.21 起。 |
+| `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.23 起。 |
 
 ## player_move_block
 
@@ -160,11 +160,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
-| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.21 起。 |
-| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.21 起。 |
-| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.21 起。 |
-| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.21 起。 |
-| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.21 起。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.23 起。 |
+| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.23 起。 |
+| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.23 起。 |
+| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.23 起。 |
+| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.23 起。 |
 
 ## player_chat
 
@@ -210,7 +210,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
-| `at` | `vec3` | 否 | 点击方块的位置，以世界坐标表示。自 1.21 起。 |
+| `at` | `vec3` | 否 | 点击方块的位置，以世界坐标表示。自 1.23 起。 |
 
 ## player_interact_entity
 
@@ -225,7 +225,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
-| `at` | `vec3` | 否 | 点击实体的位置，以其脚部为原点。自 1.21 起。 |
+| `at` | `vec3` | 否 | 点击实体的位置，以其脚部为原点。自 1.23 起。 |
 
 ## block_break
 
@@ -258,7 +258,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 放置位置。 |
 | `state` | `u32` | 是 | 其运行时方块状态 ID。 |
 | `against` | `block_pos` | 否 | 放置时所依附的方块。 |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.21 起。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.23 起。 |
 
 ## item_drop
 
@@ -388,22 +388,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
-| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。1.21 起的宿主会发送。 可选。 |
-| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.21 起的宿主会发送。 可选。 |
-| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.21 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 否 | 它出现的位置。1.21 起的宿主会发送。 可选。 |
-| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。1.21 起的宿主会发送。 可选。 |
-| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。1.21 起的宿主会发送。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。1.21 起的宿主会发送。 可选。 |
-| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。1.21 起的宿主会发送。 可选。 |
-| `stack` | `item` | 否 | `placer` 手持的物品。1.21 起的宿主会发送。 可选。 |
-| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.21 起的宿主会发送。 可选。 |
-| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.21 起的宿主会发送。 可选。 |
-| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.21 起的宿主会发送。 可选。 |
-| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.21 起的宿主会发送。 可选。 |
-| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.21 起的宿主会发送。 可选。 |
-| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.21 起的宿主会发送。 可选。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 生成的原因，比 `reason` 更详细：例如 `natural`、`spawner`、`trial_spawner`、`spawner_egg`、`breeding`、`raid`、`slime_split`、`reinforcements`、`build_wither`、`lightning`、`command`，插件生成的为 `custom`，都不是时为 `default`。以后可能增加。1.23 起的宿主会发送。 可选。 |
+| `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.23 起的宿主会发送。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.23 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 否 | 它出现的位置。1.23 起的宿主会发送。 可选。 |
+| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。1.23 起的宿主会发送。 可选。 |
+| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。1.23 起的宿主会发送。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。1.23 起的宿主会发送。 可选。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。1.23 起的宿主会发送。 可选。 |
+| `stack` | `item` | 否 | `placer` 手持的物品。1.23 起的宿主会发送。 可选。 |
+| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.23 起的宿主会发送。 可选。 |
+| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.23 起的宿主会发送。 可选。 |
+| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.23 起的宿主会发送。 可选。 |
+| `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.23 起的宿主会发送。 可选。 |
+| `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.23 起的宿主会发送。 可选。 |
+| `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.23 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -417,10 +417,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。它已经不在了，只有 `body` 说明它原来是什么。 |
 | `reason` | `str` | 否 | 原版的移除原因：`killed`、`discarded`、`unloaded_to_chunk` 或 `changed_dimension`。 |
-| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。1.21 起的宿主会发送。 可选。 |
-| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
-| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。1.21 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 否 | 它原来的位置。1.21 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 离开的原因，比 `reason` 更详细：`death`、`despawn`、`drop`、`explode`、`hit`、`merge`、`out_of_world`、`pickup`、`plugin`、`transformation`、`unload`、`world` 或 `discard`。1.23 起的宿主会发送。 可选。 |
+| `body` | `nbt` | 否 | 它原来是什么：带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它原来所在的世界。1.23 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 否 | 它原来的位置。1.23 起的宿主会发送。 可选。 |
 
 ## entity_damage
 
@@ -435,17 +435,17 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
-| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.21 起的宿主会发送。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.23 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
-| `guards` | `nbt` | 否 | 保护它的东西，每项都是 double，不起作用时省略。还要从 `amount` 中扣除的，依次为：`shield`，举起的盾牌挡下的比例；`armor` 和 `toughness`，护甲值与韧性；`resistance` 和 `enchantments`，各自减去的比例；`absorption`，伤害吸收的点数。`amount` 中已经算入的：`last`，上次攻击覆盖的部分；`cold`，寒冷对它多造成的倍数；`hat`，头盔减去的比例。在 Calcite 1.21 中添加。 可选。 |
-| `final` | `f32` | 是 | 从不发送。设置后，无论有何防护，都正好扣除这么多，但伤害吸收仍会先抵掉它的部分。须为不小于 0 的有限值。在 Calcite 1.21 中添加。 可选。 |
-| `critical` | `bool` | 否 | 是否为玩家的暴击。在 Calcite 1.21 中添加。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
+| `guards` | `nbt` | 否 | 保护它的东西，每项都是 double，不起作用时省略。还要从 `amount` 中扣除的，依次为：`shield`，举起的盾牌挡下的比例；`armor` 和 `toughness`，护甲值与韧性；`resistance` 和 `enchantments`，各自减去的比例；`absorption`，伤害吸收的点数。`amount` 中已经算入的：`last`，上次攻击覆盖的部分；`cold`，寒冷对它多造成的倍数；`hat`，头盔减去的比例。在 Calcite 1.23 中添加。 可选。 |
+| `final` | `f32` | 是 | 从不发送。设置后，无论有何防护，都正好扣除这么多，但伤害吸收仍会先抵掉它的部分。须为不小于 0 的有限值。在 Calcite 1.23 中添加。 可选。 |
+| `critical` | `bool` | 否 | 是否为玩家的暴击。在 Calcite 1.23 中添加。 可选。 |
 
 ## entity_death
 
-一个生物即将死亡。取消后它会以 `revive` 的生命值存活，且不掉落任何东西（在 Calcite 1.21 中添加）。此时击杀者已获得击杀归属，袭击者也已离开袭击。
+一个生物即将死亡。取消后它会以 `revive` 的生命值存活，且不掉落任何东西（在 Calcite 1.23 中添加）。此时击杀者已获得击杀归属，袭击者也已离开袭击。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -461,7 +461,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 导致受害者死亡的伤害类型（如已知）。 可选。 |
 | `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
-| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.23 中添加。 可选。 |
+| `sound` | `str` | 是 | 它死亡时播放的声音 ID，例如 `minecraft:entity.zombie.death`。省略时听不到声音。在 Calcite 1.23 中添加。 可选。 |
+| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `hostile`。在 Calcite 1.23 中添加。 可选。 |
+| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.23 中添加。 可选。 |
+| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.23 中添加。 可选。 |
 
 ## entity_heal
 
@@ -515,7 +519,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 被击中的实体（如有）。 可选。 |
 | `pos` | `block_pos` | 否 | 被击中的方块（如有）。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。在 Calcite 1.21 中添加。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。在 Calcite 1.23 中添加。 可选。 |
 
 ## explosion
 
@@ -535,10 +539,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `cause` | `i32` | 否 | 爆炸的种类，使用 `world_guards_set` 的原因编号：4 为 TNT，5 为苦力怕，6 为火球，7 为凋灵，8 为其他。1.11 起的宿主会发送。 可选。 |
 | `source` | `str` | 否 | 爆炸实体的类型，例如 `minecraft:tnt`；没有实体时为空，例如床。1.11 起的宿主会发送。 可选。 |
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。1.11 起的宿主会发送。 可选。 |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.21 起的宿主会发送。 可选。 |
-| `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.21 起的宿主会发送。 可选。 |
-| `fire` | `bool` | 是 | 是否在破坏方块的地方留下火。1.21 起的宿主会发送。 可选。 |
-| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.23 起的宿主会发送。 可选。 |
+| `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.23 起的宿主会发送。 可选。 |
+| `fire` | `bool` | 是 | 是否在破坏方块的地方留下火。1.23 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.23 起的宿主会发送。 可选。 |
 
 ## entity_target
 
@@ -552,8 +556,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
 | `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
-| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。1.21 起的宿主会发送。 可选。 |
-| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。1.21 起的宿主会发送。 可选。 |
+| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。1.23 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。1.23 起的宿主会发送。 可选。 |
 
 ## portal_use
 
@@ -568,11 +572,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。下界传送门可以修改，玩家通过末地传送门时也可以；其他情况会返回 `denied`。只有玩家能在所在的世界内被带往别处：其他实体会留在原地。 |
-| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.21 起的宿主会发送。 可选。 |
-| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改；玩家通过末地传送门时也可以，此时玩家会被送到该确切位置。1.21 起的宿主会发送。 可选。 |
-| `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.21 起。 可选。 |
-| `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.21 起。 可选。 |
-| `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.21 起。 可选。 |
+| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.23 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改；玩家通过末地传送门时也可以，此时玩家会被送到该确切位置。1.23 起的宿主会发送。 可选。 |
+| `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.23 起。 可选。 |
+| `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.23 起。 可选。 |
+| `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.23 起。 可选。 |
 
 ## chunk_load
 
@@ -587,8 +591,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
 | `generated` | `bool` | 否 | 是否刚刚生成。 |
-| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
-| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
 
 ## chunk_unload
 
@@ -602,8 +606,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `chunk` | [`handle:chunk`](README.md#handles) | 否 | 区块。 |
-| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
-| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.21 起的宿主会发送。 可选。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。1.23 起的宿主会发送。 可选。 |
 
 ## block_physics
 
@@ -665,9 +669,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `raining` | `bool` | 是 | 是否下雨。 |
 | `thundering` | `bool` | 是 | 是否打雷。 |
-| `was_raining` | `bool` | 否 | 之前是否下雨。1.21 起的宿主会发送。 可选。 |
-| `was_thundering` | `bool` | 否 | 之前是否打雷。1.21 起的宿主会发送。 可选。 |
-| `cause` | `i32` | 否 | 改变天气的原因：0 为天气自身，1 为睡过一夜，2 为插件，3 为命令。1.21 起的宿主会发送。 可选。 |
+| `was_raining` | `bool` | 否 | 之前是否下雨。1.23 起的宿主会发送。 可选。 |
+| `was_thundering` | `bool` | 否 | 之前是否打雷。1.23 起的宿主会发送。 可选。 |
+| `cause` | `i32` | 否 | 改变天气的原因：0 为天气自身，1 为睡过一夜，2 为插件，3 为命令。1.23 起的宿主会发送。 可选。 |
 
 ## tick_start
 
@@ -692,8 +696,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `tick` | `i64` | 否 | 游戏时间。 |
-| `took` | `i64` | 否 | 本刻到目前为止所用的时间，单位为纳秒。在 Calcite 1.21 中添加。 |
-| `left` | `i64` | 否 | 距离下一刻应开始的时间，单位为纳秒。已延迟时小于 0。在 Calcite 1.21 中添加。 |
+| `took` | `i64` | 否 | 本刻到目前为止所用的时间，单位为纳秒。在 Calcite 1.23 中添加。 |
+| `left` | `i64` | 否 | 距离下一刻应开始的时间，单位为纳秒。已延迟时小于 0。在 Calcite 1.23 中添加。 |
 
 ## datapack_reload
 
@@ -833,9 +837,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `command` | `str` | 否 | 玩家输入的内容，不含开头的斜杠。 |
 | `suggestions` | `list:str` | 是 | 命令补全建议，每条都替换命令中的同一段。 |
-| `from` | `i32` | 是 | 该部分在 `command` 中的起始位置，以 UTF-16 单元计。会被限制在命令范围内。在 Calcite 1.21 中添加。 |
-| `length` | `i32` | 是 | 该部分的长度，以 UTF-16 单元计。在 Calcite 1.21 中添加。 |
-| `tooltips` | `nbt` | 是 | 客户端在指针悬停于某条建议时显示的内容：一个 compound 列表，每个包含作为 `text` 的建议和作为 `tooltip` 的文本组件。没有提示文字的建议不在其中。在 Calcite 1.21 中添加。 |
+| `from` | `i32` | 是 | 该部分在 `command` 中的起始位置，以 UTF-16 单元计。会被限制在命令范围内。在 Calcite 1.23 中添加。 |
+| `length` | `i32` | 是 | 该部分的长度，以 UTF-16 单元计。在 Calcite 1.23 中添加。 |
+| `tooltips` | `nbt` | 是 | 客户端在指针悬停于某条建议时显示的内容：一个 compound 列表，每个包含作为 `text` 的建议和作为 `tooltip` 的文本组件。没有提示文字的建议不在其中。在 Calcite 1.23 中添加。 |
 
 ## virtual_interact
 
@@ -856,7 +860,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_death
 
-玩家即将死亡，此时尚未通知任何人，也尚未掉落任何东西。取消后玩家会以 `revive` 的生命值存活，死亡的其他后果都不会发生（在 Calcite 1.21 中添加）。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。带有消失诅咒的物品和其他战利品表不在 `drops` 中。
+玩家即将死亡，此时尚未通知任何人，也尚未掉落任何东西。取消后玩家会以 `revive` 的生命值存活，死亡的其他后果都不会发生（在 Calcite 1.23 中添加）。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。带有消失诅咒的物品和其他战利品表不在 `drops` 中。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -873,16 +877,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
 | `killer` | [`handle:player`](README.md#handles) | 否 | 获得击杀归属的在线玩家（如有）。 可选。 |
 | `weapon` | `item` | 否 | 受害者死亡时获得击杀归属的玩家的武器快照。 可选。 |
-| `message` | `text` | 是 | 告知所有人并显示在死亡界面上的内容。省略时不通知任何人，界面也不显示原因。在 Calcite 1.21 中添加。 可选。 |
-| `screen_message` | `text` | 是 | 死亡界面显示的内容，代替 `message`。在 Calcite 1.21 中添加。 可选。 |
-| `show_messages` | `bool` | 是 | 是否显示 `message`。除非处理程序更改，否则以 `showDeathMessages` 为准。在 Calcite 1.21 中添加。 可选。 |
-| `keep_inventory` | `bool` | 是 | 是否保留携带的物品。除非处理程序更改，否则以 `keepInventory` 为准。`drops` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
-| `keep_level` | `bool` | 是 | 是否保留经验。除非处理程序更改，否则以 `keepInventory` 为准。`xp` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
-| `keep_items` | `list:item` | 是 | 失去其他物品时仍保留的物品。请将它们从 `drops` 中移除，否则每件会变成两件。在 Calcite 1.21 中添加。 可选。 |
-| `respawn_xp` | `i32` | 是 | 重生时获得的经验点数，除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
-| `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
-| `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
-| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
+| `message` | `text` | 是 | 告知所有人并显示在死亡界面上的内容。省略时不通知任何人，界面也不显示原因。在 Calcite 1.23 中添加。 可选。 |
+| `screen_message` | `text` | 是 | 死亡界面显示的内容，代替 `message`。在 Calcite 1.23 中添加。 可选。 |
+| `show_messages` | `bool` | 是 | 是否显示 `message`。除非处理程序更改，否则以 `showDeathMessages` 为准。在 Calcite 1.23 中添加。 可选。 |
+| `keep_inventory` | `bool` | 是 | 是否保留携带的物品。除非处理程序更改，否则以 `keepInventory` 为准。`drops` 无论如何都会掉落。在 Calcite 1.23 中添加。 可选。 |
+| `keep_level` | `bool` | 是 | 是否保留经验。除非处理程序更改，否则以 `keepInventory` 为准。`xp` 无论如何都会掉落。在 Calcite 1.23 中添加。 可选。 |
+| `keep_items` | `list:item` | 是 | 失去其他物品时仍保留的物品。请将它们从 `drops` 中移除，否则每件会变成两件。在 Calcite 1.23 中添加。 可选。 |
+| `respawn_xp` | `i32` | 是 | 重生时获得的经验点数，除非 `keep_level` 已开启。在 Calcite 1.23 中添加。 可选。 |
+| `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.23 中添加。 可选。 |
+| `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.23 中添加。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.23 中添加。 可选。 |
+| `sound` | `str` | 是 | 玩家死亡时其他人听到的声音 ID，例如 `minecraft:entity.player.death`。省略时听不到声音。在 Calcite 1.23 中添加。 可选。 |
+| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `player`。在 Calcite 1.23 中添加。 可选。 |
+| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.23 中添加。 可选。 |
+| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.23 中添加。 可选。 |
 
 ## player_swing
 
@@ -898,9 +906,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 主手。 |
 | `item` | `item` | 否 | 主手中的物品堆，空手时省略。 可选。 |
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
-| `block` | `block_pos` | 否 | 玩家看着的方块（在触及范围内且前面没有实体时）。自 1.21 起。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。自 1.21 起。 可选。 |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家看着的实体，前提是在其触及范围内且前面没有方块。自 1.21 起。 可选。 |
+| `block` | `block_pos` | 否 | 玩家看着的方块（在触及范围内且前面没有实体时）。自 1.23 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 玩家看着的那个方块的面。自 1.23 起。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 玩家看着的实体，前提是在其触及范围内且前面没有方块。自 1.23 起。 可选。 |
 
 ## player_slot_change
 
@@ -1131,9 +1139,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `sneaking` | `bool` | 否 | 服务器是否认为玩家正在潜行。 |
 | `handled` | `bool` | 是 | 设为 true 可替代正常使用。服务器保留物品，只应用指定的冷却时间。 |
 | `cooldown_ticks` | `i32` | 是 | 替代使用时，0 表示无冷却，1 到 72000 表示物品原冷却组的游戏刻数。 |
-| `block` | `block_pos` | 否 | 玩家触及范围内所看的方块，忽略其前面的实体。自 1.21 起。 可选。 |
-| `face` | [`enum:Face`](types.md#face) | 否 | 所看的那一面。自 1.21 起。 可选。 |
-| `at` | `vec3` | 否 | 所看的位置，以世界坐标表示。自 1.21 起。 可选。 |
+| `block` | `block_pos` | 否 | 玩家触及范围内所看的方块，忽略其前面的实体。自 1.23 起。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 所看的那一面。自 1.23 起。 可选。 |
+| `at` | `vec3` | 否 | 所看的位置，以世界坐标表示。自 1.23 起。 可选。 |
 
 ## player_crafted
 
@@ -1272,7 +1280,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
-| `aimed` | `bool` | 否 | 是否是攻击本身，而不是也波及该实体的横扫或突刺。在 Calcite 1.21 中添加。 可选。 |
+| `aimed` | `bool` | 否 | 是否是攻击本身，而不是也波及该实体的横扫或突刺。在 Calcite 1.23 中添加。 可选。 |
 
 ## player_boxes_changed
 
@@ -1322,7 +1330,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 80 | 1.21 | region | 是 | `core` |
+| 80 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1344,7 +1352,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 81 | 1.21 | region | 是 | `core` |
+| 81 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1360,7 +1368,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 82 | 1.21 | region | 是 | `core` |
+| 82 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1378,7 +1386,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 83 | 1.21 | region | 是 | `core` |
+| 83 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1392,7 +1400,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 84 | 1.21 | region | 是 | `core` |
+| 84 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1407,7 +1415,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 85 | 1.21 | region | 是 | `core` |
+| 85 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1423,7 +1431,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 86 | 1.21 | region | 是 | `core` |
+| 86 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1440,7 +1448,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 87 | 1.21 | region | 是 | `core` |
+| 87 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1455,7 +1463,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 88 | 1.21 | region | 是 | `core` |
+| 88 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1474,7 +1482,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 89 | 1.21 | region | 否 | `core` |
+| 89 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1488,7 +1496,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 90 | 1.21 | region | 是 | `core` |
+| 90 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1503,7 +1511,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 91 | 1.21 | region | 是 | `core` |
+| 91 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1518,7 +1526,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 92 | 1.21 | region | 是 | `core` |
+| 92 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1536,7 +1544,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 94 | 1.21 | region | 是 | `core` |
+| 94 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1554,7 +1562,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 95 | 1.21 | region | 是 | `core` |
+| 95 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1568,7 +1576,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 96 | 1.21 | region | 是 | `core` |
+| 96 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1584,7 +1592,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 97 | 1.21 | region | 是 | `core` |
+| 97 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1597,7 +1605,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 98 | 1.21 | region | 是 | `core` |
+| 98 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1610,7 +1618,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 99 | 1.21 | region | 是 | `core` |
+| 99 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1629,7 +1637,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 100 | 1.21 | region | 否 | `core` |
+| 100 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1643,7 +1651,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 101 | 1.21 | region | 否 | `core` |
+| 101 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1657,7 +1665,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 102 | 1.21 | region, global | 否 | `core` |
+| 102 | 1.23 | region, global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1672,7 +1680,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 103 | 1.21 | region | 否 | `core` |
+| 103 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1686,7 +1694,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 104 | 1.21 | region | 否 | `core` |
+| 104 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1700,7 +1708,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 105 | 1.21 | region | 是 | `core` |
+| 105 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1720,7 +1728,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 106 | 1.21 | region | 是 | `core` |
+| 106 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1736,7 +1744,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 107 | 1.21 | region | 否 | `core` |
+| 107 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1750,7 +1758,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 108 | 1.21 | region | 否 | `core` |
+| 108 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1765,7 +1773,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 109 | 1.21 | region | 是 | `core` |
+| 109 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1778,7 +1786,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 112 | 1.21 | global | 否 | `core` |
+| 112 | 1.23 | global | 否 | `core` |
 
 ## item_despawn
 
@@ -1786,7 +1794,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 113 | 1.21 | region | 是 | `core` |
+| 113 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1799,7 +1807,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 114 | 1.21 | region | 是 | `core` |
+| 114 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1824,7 +1832,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 115 | 1.21 | region | 是 | `core` |
+| 115 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1840,7 +1848,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 116 | 1.21 | region | 否 | `core` |
+| 116 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1854,7 +1862,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 117 | 1.21 | region | 是 | `core` |
+| 117 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1868,7 +1876,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 118 | 1.21 | region | 是 | `core` |
+| 118 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1885,7 +1893,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 119 | 1.21 | region | 否 | `core` |
+| 119 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1904,7 +1912,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 120 | 1.21 | region | 是 | `core` |
+| 120 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1921,7 +1929,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 121 | 1.21 | region | 是 | `core` |
+| 121 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1935,7 +1943,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 122 | 1.21 | region | 否 | `core` |
+| 122 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1947,7 +1955,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 123 | 1.21 | region | 是 | `core` |
+| 123 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1961,7 +1969,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 124 | 1.21 | region | 是 | `core` |
+| 124 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1977,7 +1985,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 125 | 1.21 | region | 否 | `core` |
+| 125 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1991,7 +1999,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 126 | 1.21 | region | 是 | `core` |
+| 126 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2008,7 +2016,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 127 | 1.21 | region | 否 | `core` |
+| 127 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2024,7 +2032,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 128 | 1.21 | region | 是 | `core` |
+| 128 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2040,7 +2048,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 129 | 1.21 | region | 是 | `core` |
+| 129 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2055,7 +2063,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 130 | 1.21 | region | 是 | `core` |
+| 130 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2071,7 +2079,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 131 | 1.21 | region | 否 | `core` |
+| 131 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2087,7 +2095,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 132 | 1.21 | region | 是 | `core` |
+| 132 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2103,7 +2111,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 133 | 1.21 | region | 否 | `core` |
+| 133 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2121,7 +2129,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 134 | 1.21 | region | 是 | `core` |
+| 134 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2137,7 +2145,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 135 | 1.21 | region | 是 | `core` |
+| 135 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2153,7 +2161,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 136 | 1.21 | region | 是 | `core` |
+| 136 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2172,7 +2180,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 137 | 1.21 | region | 是 | `core` |
+| 137 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2186,7 +2194,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 140 | 1.21 | region | 否 | `core` |
+| 140 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2199,7 +2207,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 141 | 1.21 | region | 是 | `core` |
+| 141 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2212,7 +2220,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 142 | 1.21 | region | 否 | `core` |
+| 142 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2230,7 +2238,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 143 | 1.21 | region | 是 | `core` |
+| 143 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2243,7 +2251,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 144 | 1.21 | region | 是 | `core` |
+| 144 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2256,7 +2264,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 145 | 1.21 | region | 是 | `core` |
+| 145 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2272,7 +2280,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 146 | 1.21 | region | 是 | `core` |
+| 146 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2287,7 +2295,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 147 | 1.21 | region | 是 | `core` |
+| 147 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2301,7 +2309,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 148 | 1.21 | region | 是 | `core` |
+| 148 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2315,7 +2323,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 149 | 1.21 | region | 是 | `core` |
+| 149 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2328,7 +2336,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 150 | 1.21 | region | 是 | `core` |
+| 150 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2347,7 +2355,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 151 | 1.21 | region | 是 | `core` |
+| 151 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2365,7 +2373,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 152 | 1.21 | region | 是 | `core` |
+| 152 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2384,7 +2392,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 153 | 1.21 | region | 是 | `core` |
+| 153 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2403,7 +2411,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 154 | 1.21 | region | 是 | `core` |
+| 154 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2422,7 +2430,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 155 | 1.21 | region | 是 | `core` |
+| 155 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2441,7 +2449,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 156 | 1.21 | region | 是 | `core` |
+| 156 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2459,7 +2467,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 157 | 1.21 | region | 是 | `core` |
+| 157 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2477,7 +2485,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 158 | 1.21 | region | 是 | `core` |
+| 158 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2498,7 +2506,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 159 | 1.21 | region | 是 | `core` |
+| 159 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2514,7 +2522,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 160 | 1.21 | region | 是 | `core` |
+| 160 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2531,7 +2539,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 161 | 1.21 | region | 是 | `core` |
+| 161 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2547,7 +2555,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 162 | 1.21 | region | 是 | `core` |
+| 162 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2565,7 +2573,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 163 | 1.21 | region | 是 | `core` |
+| 163 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2582,7 +2590,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 164 | 1.21 | region | 否 | `core` |
+| 164 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2597,7 +2605,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 165 | 1.21 | region | 是 | `core` |
+| 165 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2614,7 +2622,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 166 | 1.21 | global | 是 | `core` |
+| 166 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2631,7 +2639,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 167 | 1.21 | global | 是 | `core` |
+| 167 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2647,7 +2655,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 168 | 1.21 | global | 否 | `core` |
+| 168 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2663,7 +2671,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 169 | 1.21 | region | 是 | `core` |
+| 169 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2681,7 +2689,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 170 | 1.21 | global | 否 | `core` |
+| 170 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2695,7 +2703,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 171 | 1.21 | global | 否 | `core` |
+| 171 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2709,7 +2717,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 172 | 1.21 | global | 否 | `core` |
+| 172 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2721,7 +2729,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 173 | 1.21 | global | 否 | `core` |
+| 173 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2733,7 +2741,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 174 | 1.21 | global | 否 | `core` |
+| 174 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2748,7 +2756,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 175 | 1.21 | region | 是 | `core` |
+| 175 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2768,7 +2776,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 176 | 1.21 | region | 是 | `core` |
+| 176 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2783,7 +2791,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 177 | 1.21 | region | 是 | `core` |
+| 177 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2805,7 +2813,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 178 | 1.21 | region | 是 | `core` |
+| 178 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2824,7 +2832,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 179 | 1.21 | region | 是 | `core` |
+| 179 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2844,7 +2852,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 180 | 1.21 | region | 是 | `core` |
+| 180 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2858,7 +2866,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 181 | 1.21 | region | 是 | `core` |
+| 181 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2874,7 +2882,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 182 | 1.21 | region | 是 | `core` |
+| 182 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2889,7 +2897,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 183 | 1.21 | region | 是 | `core` |
+| 183 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2907,7 +2915,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 184 | 1.21 | region | 是 | `core` |
+| 184 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2924,7 +2932,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 185 | 1.21 | region | 否 | `core` |
+| 185 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2940,7 +2948,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 186 | 1.21 | region | 是 | `core` |
+| 186 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2955,7 +2963,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 187 | 1.21 | region | 是 | `core` |
+| 187 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2967,7 +2975,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 188 | 1.21 | region | 是 | `core` |
+| 188 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -2982,7 +2990,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 189 | 1.21 | region | 否 | `core` |
+| 189 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3003,7 +3011,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 190 | 1.21 | region | 是 | `core` |
+| 190 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3016,7 +3024,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 191 | 1.21 | region | 是 | `core` |
+| 191 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3030,7 +3038,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 192 | 1.21 | region | 否 | `core` |
+| 192 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3044,7 +3052,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 193 | 1.21 | region | 是 | `core` |
+| 193 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3059,7 +3067,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 194 | 1.21 | region | 是 | `core` |
+| 194 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3074,7 +3082,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 195 | 1.21 | region | 是 | `core` |
+| 195 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3090,7 +3098,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 196 | 1.21 | region | 是 | `core` |
+| 196 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3104,7 +3112,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 197 | 1.21 | region | 否 | `core` |
+| 197 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3121,7 +3129,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 200 | 1.21 | region | 否 | `core` |
+| 200 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3135,7 +3143,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 220 | 1.21 | region | 是 | `core` |
+| 220 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3155,7 +3163,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 221 | 1.21 | region | 是 | `core` |
+| 221 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3172,7 +3180,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 222 | 1.21 | region | 是 | `core` |
+| 222 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3188,7 +3196,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 223 | 1.21 | region | 是 | `core` |
+| 223 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3203,7 +3211,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 224 | 1.21 | region | 是 | `core` |
+| 224 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3219,7 +3227,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 225 | 1.21 | region | 是 | `core` |
+| 225 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3239,7 +3247,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 226 | 1.21 | region | 是 | `core` |
+| 226 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3256,7 +3264,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 227 | 1.21 | region | 是 | `core` |
+| 227 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3275,7 +3283,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 228 | 1.21 | region | 否 | `core` |
+| 228 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3288,7 +3296,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 229 | 1.21 | region | 是 | `core` |
+| 229 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3302,7 +3310,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 230 | 1.21 | region | 否 | `core` |
+| 230 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3316,7 +3324,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 231 | 1.21 | region | 否 | `core` |
+| 231 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3329,7 +3337,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 232 | 1.21 | region | 否 | `core` |
+| 232 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3345,7 +3353,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 233 | 1.21 | region | 否 | `core` |
+| 233 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3353,13 +3361,60 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持有图腾的手。两只手都没有时省略。 可选。 |
 | `saves` | `bool` | 是 | 它是否存活，存活会消耗图腾。即使没有图腾，处理程序也可以救下它。 |
 
+## object_damage
+
+没有生命的实体即将受到伤害，例如掉落的物品、经验球或末地水晶。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物、盔甲架和玩家触发 `entity_damage`。取消则它不受伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 234 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受到伤害的实体。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
+| `amount` | `f32` | 是 | 伤害。末地水晶无论伤害多少都会消失。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
+
+## slime_pieces
+
+史莱姆、岩浆怪或硫磺立方体分裂出的更小个体已经生成，即将进入世界，在 `slime_split` 之后触发。处理器对它们的更改会随它们一起出现。取消则什么都不留下。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 235 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `body` | `nbt` | 否 | 分裂者原来的样子，形式与 `entity_body` 相同，但不含它穿戴的和正在做的一切。它已经不在了。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `pieces` | [`list:handle:entity`](README.md#handles) | 否 | 更小的个体。 |
+
+## item_spill
+
+死亡的玩家即将掉落一个并非由其丢出的物品：玩家被移出世界时光标上或合成格中的物品，或处理器加入 `player_death` 的 `drops` 的物品堆。取消会把它还给玩家。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 236 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 是 | 物品堆。 |
+| `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
+| `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `item_drop` 中的相同。 可选。 |
+| `spawns` | `bool` | 是 | 设为 false 可让物品堆消失。取消优先于它。 可选。 |
+
 ## player_join_place
 
 正在加入的玩家进入游戏的位置，在那里的区块加载之前触发。玩家此时还不在线，但可以通过句柄获得其名称和 UUID。热重启保留下来的玩家不会触发。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 240 | 1.21 | global | 否 | `core` |
+| 240 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3377,7 +3432,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 241 | 1.21 | net | 是 | `core` |
+| 241 | 1.23 | net | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3396,7 +3451,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 242 | 1.21 | region | 是 | `core` |
+| 242 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3412,7 +3467,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 280 | 1.21 | region | 是 | `core` |
+| 280 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3428,7 +3483,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 281 | 1.21 | global | 是 | `core` |
+| 281 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3444,7 +3499,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 282 | 1.21 | global | 否 | `core` |
+| 282 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3459,7 +3514,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 283 | 1.21 | region | 是 | `core` |
+| 283 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3475,7 +3530,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 284 | 1.21 | global | 是 | `core` |
+| 284 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3494,7 +3549,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 285 | 1.21 | global | 是 | `core` |
+| 285 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3512,7 +3567,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 286 | 1.21 | region | 是 | `core` |
+| 286 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3528,7 +3583,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 287 | 1.21 | region | 是 | `core` |
+| 287 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3544,7 +3599,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 288 | 1.21 | region | 是 | `core` |
+| 288 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3560,7 +3615,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 289 | 1.21 | region | 是 | `core` |
+| 289 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3578,7 +3633,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 290 | 1.21 | region | 是 | `core` |
+| 290 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3594,7 +3649,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 291 | 1.21 | region | 否 | `core` |
+| 291 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3610,7 +3665,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 292 | 1.21 | region | 否 | `core` |
+| 292 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3628,7 +3683,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 293 | 1.21 | region | 是 | `core` |
+| 293 | 1.23 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3643,7 +3698,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 300 | 1.21 | region | 否 | `core` |
+| 300 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3660,7 +3715,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 310 | 1.21 | region | 否 | `core` |
+| 310 | 1.23 | region | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3674,7 +3729,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 311 | 1.21 | global | 否 | `core` |
+| 311 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3686,7 +3741,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 312 | 1.21 | global | 是 | `core` |
+| 312 | 1.23 | global | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3700,7 +3755,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 313 | 1.21 | global | 否 | `core` |
+| 313 | 1.23 | global | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3723,7 +3778,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 314 | 1.21 | net | 否 | `core` |
+| 314 | 1.23 | net | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3737,7 +3792,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 315 | 1.21 | net | 否 | `core` |
+| 315 | 1.23 | net | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3752,7 +3807,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 316 | 1.21 | net | 否 | `core` |
+| 316 | 1.23 | net | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -3767,10 +3822,243 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 317 | 1.21 | net | 否 | `core` |
+| 317 | 1.23 | net | 否 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | 否 | 处于配置阶段的连接。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 正在登录的玩家。尚未在线。 |
 | `text` | `str` | 是 | 文本，服务器有客户端语言的版本时使用该版本。服务器没有时缺失。空文本表示不作要求，超过 32767 个字符的不会改变任何内容。 可选。 |
+
+## bundle_select
+
+玩家在打开的菜单或物品栏中，切换到了收纳袋里的另一个物品。该物品会最先取出。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 320 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `slot` | `i32` | 否 | 收纳袋在菜单中的槽位。 |
+| `item` | `item` | 否 | 收纳袋。 |
+| `from` | `i32` | 否 | 之前选中的物品的位置，从 0 开始，没有则为 -1。 |
+| `to` | `i32` | 否 | 现在选中的物品的位置，格式相同。 |
+
+## trade_result
+
+由于支付物品或所选交易发生变化，重新计算了商人针对菜单中支付物品所给出的东西。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 321 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 正在交易的玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `index` | `i32` | 否 | 支付物品所能购买的交易的位置，从 0 开始，没有则为 -1。 |
+| `result` | `item` | 否 | 所给出的物品。支付物品买不到东西时省略。 可选。 |
+
+## hopper_transfer
+
+漏斗或漏斗矿车即将在一个容器中寻找要移动的物品。它在 `item_move` 之前触发，对容器的所有槽位只触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 322 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 漏斗，或矿车所在的方块。 |
+| `from` | `nbt` | 否 | 所搜索的容器，格式与 `item_move` 相同。 |
+| `to` | `nbt` | 否 | 物品将进入的容器，格式相同。 |
+| `pushes` | `bool` | 否 | 是否由第一个容器来移动，而不是第二个。 |
+| `blocked` | `list:i32` | 是 | 第一个容器中不允许取出物品的槽位。初始为空。 |
+
+## hopper_search
+
+漏斗或漏斗矿车正在寻找可以取出或放入的容器。每次尝试都会触发，因此请尽量少做处理。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 323 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 漏斗，或矿车所在的方块。 |
+| `pushes` | `bool` | 否 | 是否在寻找可放入的容器，而不是可取出的容器。 |
+| `search` | `block_pos` | 否 | 所寻找的位置。 |
+| `found` | `nbt` | 是 | 那里的容器，格式与 `item_move` 相同，没有则为空的复合标签。在此填入本世界的一个方块，则改用该方块。 |
+
+## item_cooldown
+
+玩家的某类物品即将进入冷却。取消后它们仍可使用。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 324 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `group` | `str` | 否 | 进入冷却的物品组：物品所指定的 ID，或物品自身的 ID。 |
+| `item` | `str` | 否 | 所使用的物品。仅指定物品组时省略。 可选。 |
+| `ticks` | `i32` | 是 | 持续多少刻。 |
+
+## loom_select
+
+玩家正在织布机中选择图案。取消后保留之前所选的图案。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 325 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `pattern` | `str` | 是 | 图案的 ID。在此填入另一个图案，则改用它。 |
+
+## stonecutter_select
+
+玩家正在切石机中选择配方。取消后保留之前所选的配方。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 326 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `recipe` | `str` | 是 | 配方的 ID。在此填入适用于同一原料的另一个配方，则改选它。 |
+
+## lectern_page
+
+玩家正在翻动讲台上一本书的书页。取消后页码不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 327 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 讲台。 |
+| `item` | `item` | 否 | 书。 |
+| `from` | `i32` | 否 | 当前打开的页，从 0 开始。 |
+| `to` | `i32` | 是 | 将要打开的页。 |
+| `jump` | `bool` | 否 | 玩家是否直接选择了页码，而不是翻到下一页或上一页。 |
+
+## lectern_insert
+
+玩家正要把一本书放到讲台上。取消后书留在手中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 328 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 讲台。 |
+| `item` | `item` | 是 | 书。在此填入另一本，则改为放上那一本。 |
+
+## map_fill
+
+玩家使用了空地图，并为其生成了一张新地图。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 329 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 使用前的空地图。 |
+| `map` | `item` | 是 | 新地图。在此填入另一个物品，则改为给予玩家该物品。 |
+
+## item_pick
+
+玩家正用鼠标中键选取一个方块或实体，以取得其物品。取消后物品栏保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 330 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 可选。 |
+| `item` | `item` | 否 | 所选取的物品。 |
+| `data` | `bool` | 否 | 玩家是否同时要求取得方块所保存的内容。 |
+| `to` | `i32` | 是 | 所放入的快捷栏槽位，从 0 到 8。 |
+| `from` | `i32` | 是 | 物品所在的物品栏槽位，玩家没有该物品时为 -1。 |
+
+## equipment_swap
+
+玩家正通过使用手中的物品来穿戴它。取消后物品留在手中。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 331 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 手中的物品。 |
+| `slot` | `str` | 否 | 穿戴的位置：`head`、`chest`、`legs`、`feet`、`body`、`saddle` 或 `offhand`。 |
+| `worn` | `item` | 否 | 该位置当前穿戴的物品。 可选。 |
+
+## recipe_place
+
+玩家点击了配方书中的一个配方，这会把原料放入网格。取消后网格保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 332 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `info` | `nbt` | 否 | `menu_info` 对该菜单的描述。 |
+| `recipe` | `str` | 是 | 配方的 ID。在此填入另一个配方，则改用它。 |
+| `all` | `bool` | 是 | 是否放入尽可能多的原料，而不是每种再放一个。 |
+
+## recipe_book_settings
+
+玩家打开或关闭了配方书，或更改了是否只显示可合成的配方。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 333 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `book` | `str` | 否 | 哪一本：`crafting`、`furnace`、`blast_furnace` 或 `smoker`。 |
+| `open` | `bool` | 否 | 是否打开。 |
+| `filtering` | `bool` | 否 | 是否只显示可合成的配方。 |
+
+## compost
+
+一个来自玩家、村民或漏斗的物品即将进入堆肥桶。取消后物品和堆肥桶都保持不变。来自漏斗的物品无法取消，因为它那时已经离开漏斗。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 334 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 堆肥桶。 |
+| `item` | `item` | 否 | 物品。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 放入物品的玩家。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 放入物品的村民。 可选。 |
+| `levels` | `i32` | 是 | 会增加多少层。为 0 时物品消失，堆肥桶保持不变。 |
