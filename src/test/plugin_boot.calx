@@ -67,6 +67,7 @@ import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plug
 import test.support.kept_world.{RELAY, build_keeper, kept_world_restarts, relay}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.rescue_handles.{check_rescue_handles_closed}
+import test.support.whole_journal.{WholeJournal}
 import test.login.{auth_provider, bridge_services}
 import test.plugin_net_hooks.{loaded_tcp}
 import test.support.local_identity_claims.{port_fixture, run as test_identity_claims}
@@ -1585,12 +1586,13 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
             var failed = false
             for batch in saver.take_done() {
                 for line in batch {
-                    check(line.message.contains("Failed to save player data for CrashProbe"), "unexpected crash fixture save failure: {line}")
+                    check(line.message.contains("Failed to save player data for CrashProbe") or line.message.contains("Couldn't write to the world folder"), "unexpected crash fixture save failure: {line}")
                     failed = true
                 }
             }
             check(failed == (fail_player and tick == 2), "crash fixture did not reach its intended player-write outcome (fault enabled: {fail_player}, tick: {tick}, failed: {failed})")
-            check(saver.take_journal_durable() == (if failed { 0 } else { tick }), "crash fixture reported the wrong saver fence")
+            // The journal has the player's file, which is written later (CAL-2891).
+            check(saver.take_journal_durable() == tick, "crash fixture reported the wrong saver fence")
             if tick == 1 {
                 for file in provider_files { old.push(read("{root}/{file}")!) }
                 old_player = read("{players}/{player_file}")!
@@ -1673,7 +1675,7 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("journal") }
     saving.open_journal_with(setup, some(source))
     saving.provider(dimension.copy(), stores.shared_checkpoint()!)
-    if fail_sync { saving.fail_next_journal_sync() }
+    if fail_sync { saving.fail_journal_syncs(1000000) }
     let pos = ChunkPos { x: 9, z: 0 }
     let entity_folder = String("dimensions/testmod/world/entities")
     let player = Uuid.parse("e39e5865-8988-44cc-a9d5-9c3fbc8f802a")!
@@ -1686,12 +1688,17 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     ], batch_seq: 1, entity_tick: some(2))
     saving.wait()
     let durable = saving.take_journal_durable()
-    let synced = playback.snapshot(id)!
+    let synced = playback.snapshot(id.copy())!
     var lines = List<Entry>()
     var entities = stores.take(RecordKind.Entities)!
     let got = entities.read_revision(pos, mut lines)
     if fail_sync {
         check(durable == 0 and synced.is_empty() and got == RevisionRead.Absent, "provider mutation escaped a failed shared batch: {got}")
+        saving.fail_journal_syncs(0)
+        saving.begin_flush()
+        check(saving.flush_status() == (true, true) and saving.take_journal_durable() == 1, "the shared batch isn't saved once the journal can be written")
+        let later = playback.snapshot(id)!
+        check(later.len() == 1 and entities.read_revision(pos, mut lines) == RevisionRead.Found(later[0].provider!.next, none), "the shared batch's provider record was never dispatched")
     } else {
         check(durable == 1 and synced.len() == 1 and got == RevisionRead.Found(synced[0].provider!.next, none), "the synced shared provider record was not dispatched")
         let files = journal_files(rescue.copy(), "journal")
@@ -2070,7 +2077,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     let section_journal = LiveProviderJournal.open(section_setup, section_folder, id.dimension, source.copy(), mut lines)!
     let section_dimension_factory = section_factory.in_dimension(section_folder, id.dimension)!
     let root = section_dimension_factory.root.copy()
-    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, section_journal)!
+    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, WholeJournal { of: section_journal })!
     check(section_stores.open_provider(mut lines) == none, "wire section open")
     var section_checkpoint = section_stores.checkpoint()!
     let saver_checkpoint = section_stores.checkpoint()!

@@ -5,6 +5,7 @@
 //
 //     args TEST...
 //     exe PROGRAM
+//     size BYTES
 //     used BYTES depth N
 //     OFFSET DEPTH_AT_ENTRY
 //     ...
@@ -25,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define MAX_DEPTH 16384
@@ -130,6 +132,11 @@ __attribute__((destructor)) static void stack_hook_report(void) {
         ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
         exe[n > 0 ? n : 0] = 0;
         fprintf(f, "exe %s\n", exe);
+        // Its size, to know it by where a test ran a copy and has removed it since. The link
+        // still leads to the program then.
+        struct stat program;
+        long long size = stat("/proc/self/exe", &program) == 0 ? (long long)program.st_size : 0;
+        fprintf(f, "size %lld\n", size);
         fprintf(f, "used %zu depth %d\n", (size_t)best_used, best_depth);
         for (int i = 0; i < best_depth; i++) {
             Dl_info info;

@@ -31,5 +31,6 @@ No Linux e no macOS, os jogadores continuam conectados enquanto o servidor reini
 9. [Instalar plugins](installing-plugins.md)
 10. [Gravação e replay](recording.md)
 11. [Mundos e vanilla](vanilla.md)
-12. [Profiling](profiling.md)
-13. [Seu primeiro plugin nativo em Calx](../plugins/first-plugin.md)
+12. [Mapas de mundos e geradores](maps.md)
+13. [Profiling](profiling.md)
+14. [Seu primeiro plugin nativo em Calx](../plugins/first-plugin.md)

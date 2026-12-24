@@ -165,7 +165,7 @@ Calcite is meant to do what vanilla does wherever a player, a farm or a data pac
 
 ## Documentation
 
-**Run a server:** [Getting started](docs/guide/start.md) · [Playing with friends](docs/guide/friends.md) · [Configuration](docs/guide/configuration.md) · [Docker and hosting panels](docs/guide/docker.md) · [Restarts, crashes and hosting](docs/hosting.md) · [Pregenerating chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Profiling](docs/guide/profiling.md) · [Recording and replay](docs/guide/recording.md) · [Worlds and vanilla](docs/guide/vanilla.md)
+**Run a server:** [Getting started](docs/guide/start.md) · [Playing with friends](docs/guide/friends.md) · [Configuration](docs/guide/configuration.md) · [Docker and hosting panels](docs/guide/docker.md) · [Restarts, crashes and hosting](docs/hosting.md) · [Pregenerating chunks](docs/pregen.md) · [Behind a proxy](docs/guide/proxies.md) · [The console](docs/guide/console.md) · [Profiling](docs/guide/profiling.md) · [Recording and replay](docs/guide/recording.md) · [Worlds and vanilla](docs/guide/vanilla.md) · [Maps of worlds and generators](docs/guide/maps.md)
 
 **Write plugins:** [Your first plugin](docs/plugins/first-plugin.md) · [Plugin API, with every guide](plugins/api/HOST_API.md) · [API reference](docs/plugins/api/README.md) · [Packaging](docs/plugins/packaging.md) · [WebAssembly](docs/plugins/wasm.md) · [Testing](docs/plugins/testing.md) · [Samples](plugins/samples/README.md)
 

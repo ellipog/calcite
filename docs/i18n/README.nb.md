@@ -165,7 +165,7 @@ Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller 
 
 ## Dokumentasjon
 
-**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md)
+**Kjør en server:** [Kom i gang](nb/docs/guide/start.md) · [Spill med venner](nb/docs/guide/friends.md) · [Innstillinger](nb/docs/guide/configuration.md) · [Docker og serverpaneler](nb/docs/guide/docker.md) · [Omstart, krasj og drift](nb/docs/hosting.md) · [Forhåndsgenerere chunker](nb/docs/pregen.md) · [Bak en proxy](nb/docs/guide/proxies.md) · [Konsollen](nb/docs/guide/console.md) · [Profilering](nb/docs/guide/profiling.md) · [Opptak og avspilling](nb/docs/guide/recording.md) · [Verdener og vanilla](nb/docs/guide/vanilla.md) · [Kart over verdener og generatorer](nb/docs/guide/maps.md)
 
 **Skriv plugins:** [Din første plugin](nb/docs/plugins/first-plugin.md) · [Plugin-API-et, med alle guidene](nb/plugins/api/HOST_API.md) · [API-referanse](nb/docs/plugins/api/README.md) · [Pakking](nb/docs/plugins/packaging.md) · [WebAssembly](nb/docs/plugins/wasm.md) · [Testing](nb/docs/plugins/testing.md) · [Eksempler](nb/plugins/samples/README.md)
 
