@@ -533,3 +533,31 @@ En calcite.properties, leídos cuando arranca el servidor y de nuevo antes de ca
 Mantén `restart: unless-stopped` o `Restart=on-failure`. El supervisor se encarga por sí mismo de los fallos. Solo termina cuando el servidor se detiene, con el código de salida del servidor, o con código 1 cuando se le ordena detenerse mientras había dejado el servidor parado. Dale tiempo a `docker stop` para guardar, como antes: `--stop-timeout 60`.
 
 Igual que Java, Calcite sube su límite de archivos abiertos hasta donde el sistema lo permite. Si aun así queda por debajo de 4096, el registro lo avisa al arrancar el servidor. Súbelo con `LimitNOFILE=` en la unidad de systemd o con `docker run --ulimit nofile=`.
+
+## Suspensión profunda {#deep-sleep}
+
+Con `deep-sleep=true` en `calcite.properties`, el servidor se apaga mientras no hay nadie conectado y vuelve a arrancar cuando alguien entra. Está desactivado por defecto. Está pensado para máquinas que ejecutan muchos servidores: en un mundo nuevo, un servidor que solo estaba en pausa (`pause-when-empty-seconds`) ocupaba 120 MB de memoria, y uno dormido, 11 MB. Ninguno de los dos usaba un tiempo de procesador medible.
+
+Cuando no ha habido nadie conectado durante `deep-sleep-after-seconds`, el servidor guarda y se detiene, igual que con `stop`. El [supervisor](#when-the-server-crashes) sigue en marcha con el mismo ID de proceso, así que un panel de hosting o un contenedor sigue viendo el servidor como activo. Mientras el servidor duerme, el supervisor:
+
+- responde a la lista de servidores con el último estado del servidor, que aparece en línea y sin nadie conectado;
+- arranca el servidor cuando entra un jugador, que espera en la pantalla de inicio de sesión hasta que esté listo: menos de un segundo en un mundo plano pequeño, y lo que el servidor tarde normalmente en arrancar en uno más grande;
+- arranca el servidor cuando se escribe algo en la consola, que luego se ejecuta, y con SIGUSR2;
+- termina con código 0 al recibir SIGTERM, SIGINT o SIGHUP.
+
+Ver el servidor en la lista de servidores no lo despierta, y tampoco una comprobación de estado que solo se conecta. Cualquier inicio de sesión sí, también el de un bot o el de un jugador que no está en la lista blanca.
+
+Antes de activarlo:
+
+- **El mundo se queda quieto.** Nada crece ni se mueve, igual que cuando el servidor está en pausa.
+- **Los plugins también se detienen.** Se descargan cuando el servidor se duerme y se cargan de nuevo cuando despierta, así que entretanto no hacen nada, y el servidor no busca actualizaciones. Si un plugin cambia lo que muestra la lista de servidores, se muestra la última respuesta que dio sin nadie conectado.
+- **RCON, el query y el servidor de gestión deben estar desactivados**, porque nada les respondería. Con alguno activado, el servidor sigue despierto y lo indica en el registro.
+- **Necesita que el supervisor mantenga las conexiones**: Linux o macOS, con `crash-guard` y `crash-keep-players` activados y `record-inputs` desactivado. En otro caso, el servidor sigue despierto y lo indica en el registro.
+- Un comando escrito mientras el servidor guarda para dormirse se pierde. `stop` no.
+
+Los dos ajustes están en calcite.properties y se leen cuando arranca el servidor:
+
+| Ajuste | Valor predeterminado | Qué hace |
+| --- | --- | --- |
+| `deep-sleep` | `false` | `true` apaga el servidor mientras no hay nadie conectado y lo vuelve a arrancar cuando alguien entra |
+| `deep-sleep-after-seconds` | 60 | Cuántos segundos sin nadie conectado pasan antes de que el servidor se duerma, 1 como mínimo |

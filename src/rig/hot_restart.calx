@@ -1849,7 +1849,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `cold-upgrade`, `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `stop-hang` or `update-wasm`.
+    /// Only one phase: `cold-upgrade`, `crash`, `hops`, `plugins`, `rcon`, `server-ip`, `sleep`, `stop-hang` or `update-wasm`.
     only: String?
     /// A build from before the console channel (CAL-1756), which the stop-hang phase restarts
     /// into and back from before its hang.
@@ -1965,6 +1965,10 @@ pub fn main() {
         cold_upgrade_server(program, dir)
         return
     }
+    if args.only == some(String("sleep")) {
+        sleep_server(program, dir)
+        return
+    }
     if args.only == some(String("update-wasm")) {
         updated_wasm_server(program, dir)
         return
@@ -2005,6 +2009,7 @@ pub fn main() {
         pid_one(program.copy(), discovery.copy(), dir.copy())
         updated_wasm_server(program.copy(), dir.copy())
         cold_upgrade_server(program.copy(), dir.copy())
+        sleep_server(program.copy(), dir.copy())
     }
     stop_hang_server(program.copy(), discovery.copy(), dir.copy(), older)
     crash_server(program, discovery, dir)
@@ -4218,6 +4223,140 @@ fn cold_upgrade_server(program: String, dir: String) {
     println("cold-upgrade: original supervisor kept its PID and gate, one replacement answered status, and the panel did not restart it")
 }
 
+// Says who answers the server list, as a plugin that sets its text does.
+const SLEEP_PLUGIN: str = #"
+import calcite.{AbiError, NetCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "sleeper")
+pub struct Sleeper {
+    ping: Ping
+}
+
+@on("status_ping")
+pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
+    _ = e
+    try ctx.event_set_field("version_name", to_bytes(Tag.String(String("A plugin's own"))))
+}
+"#
+
+// Waits till the server's asleep, having said so since its line `from`: its process has ended, the
+// supervisor's the only one left, and the server list is answered as before with nobody on. Asking
+// for that, or only connecting, doesn't wake it. Gives how many lines the server had said by then.
+fn slept_since(check: mut Check, from: usize, why: str) -> usize {
+    check.expect_since(from, "The server is asleep")
+    let lines = check.lines.len()
+    for _ in 0..3 {
+        let json = status_of(check.port) ?? check.abort("{why}: asleep, the gate answered no status")
+        if not json.contains("\"online\":0") or not json.contains("Sleeps") {
+            check.abort("{why}: asleep, the gate answered {json}")
+        }
+        let conn = check.net.connect("127.0.0.1", check.port)!
+        check.pump(500)
+        check.net.close(conn)
+    }
+    if let pid = first_child(check.server.id()) {
+        check.abort("{why}: asleep, the server's process {pid} is still there")
+    }
+    if check.lines.len() != lines or check.server.ended() {
+        check.abort("{why}: it didn't stay asleep")
+    }
+    return lines
+}
+
+// `deep-sleep` (D2662): the server's process ends once nobody's been on for `deep-sleep-after-seconds`,
+// and not before, while the supervisor answers the server list. A player who joins starts it and
+// gets in, with what the world had, as does a command typed, which runs, and SIGUSR2. A player's
+// back where they left. SIGTERM ends it asleep with status 0, and so does a `stop` typed. What a
+// plugin made of the server list's status is what's answered asleep too, and it's loaded again.
+fn sleep_server(program: String, dir: String) {
+    let world = path.join(dir, "sleep-{hex(random_bytes(6))}")
+    let port = crash_port()
+    for ending in ["stop", "SIGTERM"] {
+        prepare(world.copy(), Props { port: port, online_mode: false })
+        let settings = path.join(world.copy(), "server.properties")
+        let text = read_text(settings.copy())! ?? String()
+        put(settings, "{text}motd=Sleeps\n")
+        let plugged = ending == "SIGTERM"
+        crash_settings(world.copy(), "auto-update=off\ntrusted-plugins=sleeper\ndeep-sleep=true\ndeep-sleep-after-seconds=2\n")
+        if plugged {
+            assert(build_plugin(world.copy(), "sleeper", String(SLEEP_PLUGIN), "\"events\""), "the sleep rig needs calx")
+        }
+        let server = Command.new(program.copy()).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+        var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+        check.expect_since(0, "Done (")
+        let supervisor = check.server.id()
+        if not plugged {
+            let ada = check.connect("Ada", false)
+            check.expect_since(0, "Ada joined the game")
+            check.enter(String("time set 5000"))
+            check.pump(3500)
+            if check.count("going to sleep") != 0 {
+                check.abort("it went to sleep with Ada on")
+            }
+            var from = check.lines.len()
+            check.net.close(check.players[ada].conn)
+            check.players[ada].gone = true
+            from = slept_since(mut check, from, "Ada left")
+            let began = check.now()
+            let bea = check.connect("Bea", false)
+            check.expect_since(from, "Bea joined the game")
+            let took = check.now() - began
+            if check.count("A player is joining, so the server wakes up") != 1 {
+                check.abort("Bea joined, and the supervisor never said it woke the server")
+            }
+            from = check.lines.len()
+            check.net.close(check.players[bea].conn)
+            check.players[bea].gone = true
+            from = slept_since(mut check, from, "Bea left")
+            check.enter(String("say Awake again"))
+            check.expect_since(from, "[Server] Awake again")
+            from = slept_since(mut check, from, "a command was typed")
+            if let err(e) = Command.new(String("kill")).args([String("-USR2"), "{supervisor}"]).run() {
+                check.abort("couldn't send the supervisor SIGUSR2: {e}")
+            }
+            check.expect_since(from, "Done (")
+            from = slept_since(mut check, from, "SIGUSR2")
+            check.enter(String("stop"))
+            println("sleep: Bea was in {took} ms after she connected to a server that slept")
+        } else {
+            check.expect_since(0, "Loaded plugin sleeper")
+            // The gate closes a ping that comes before it knows the server's up.
+            var awake = String()
+            while not awake.contains("A plugin's own") {
+                if check.now() > WAIT_MS or check.count("The server is asleep") != 0 {
+                    check.abort("awake, the plugin's status never came: {awake}")
+                }
+                check.pump(20)
+                awake = status_of(port) ?? String()
+            }
+            var from = slept_since(mut check, 0, "nobody came")
+            let asleep = status_of(port) ?? check.abort("asleep, the gate answered no status")
+            if asleep != awake {
+                check.abort("the plugin's status was {awake}, and asleep {asleep}")
+            }
+            let cat = check.connect("Cat", false)
+            check.expect_since(from, "Loaded plugin sleeper")
+            check.expect_since(from, "Cat joined the game")
+            from = check.lines.len()
+            check.net.close(check.players[cat].conn)
+            check.players[cat].gone = true
+            _ = slept_since(mut check, from, "Cat left")
+            if let err(e) = Command.new(String("kill")).args([String("-TERM"), "{supervisor}"]).run() {
+                check.abort("couldn't send the supervisor SIGTERM: {e}")
+            }
+        }
+        let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("{ending}: the supervisor did not end")
+        if not ended.success() {
+            check.abort("{ending}: the supervisor ended with {ended}")
+        }
+    }
+    remove_dir_all(world)!
+    println("sleep: the server's process ended while nobody was on, the server list was answered, and a player, a command and SIGUSR2 each started it again")
+}
+
 // The server list's status of what listens on `port`, as a client asks for it: its JSON.
 fn status_of(port: u16) -> String? {
     let net = Net.new()!
@@ -4233,7 +4372,8 @@ fn status_of(port: u16) -> String? {
     let request = codec.encode(packet(ServerboundStatusRequest {}, State.Status))!
     let began = unsafe { Instant.now() }
     var events = List<Event>()
-    while ms_since(began) < 5000 {
+    var closed = false
+    while not closed and ms_since(began) < 5000 {
         net.poll(20, mut events)
         for e in events {
             if e == Event.Connected(conn) {
@@ -4241,6 +4381,8 @@ fn status_of(port: u16) -> String? {
                 net.write(conn, request.copy())
             } else if e == Event.Received(conn) {
                 _ = codec.read_from(net, conn)
+            } else if e == Event.Closed(conn) {
+                closed = true
             }
         }
         if let ok(some(body)) = codec.next() {

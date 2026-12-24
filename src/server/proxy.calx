@@ -918,6 +918,8 @@ pub struct Proxy {
     pub said: List<Said> = List<Said>()
     /// The server list's last status, which the gate answers with while no server's up.
     status: String? = none
+    /// Whether no server's up because it sleeps (`server.sleep`), which can last for days.
+    asleep: bool = false
     /// What clients are told: in the hotbar as they're held, where that's on, and as they're sent
     /// away because they can't be held.
     pub held_message: String? = none
@@ -975,6 +977,10 @@ const MOST_TRIES: u32 = 3
 /// How long a closed connection the server left to its client is waited on, in ms.
 const LINGER_MS: u64 = 5000
 
+/// How long a client that connects while the server sleeps has to say it came to play before it's
+/// closed, in ms: as long as a server lets a connection be silent.
+const STRAY_MS: u64 = 30000
+
 /// How long a client the gate closed has to take what's queued for it, in ms, as a server with no
 /// gate gives one it kicks (CAL-2739).
 const CLOSE_MS: u64 = 30000
@@ -995,6 +1001,12 @@ fn ms_since(t: Instant) -> u64 {
 // leave out the packets that `Gated.phase` goes by.
 fn to_play(g: Gated) -> bool {
     return g.inbound.state != State.Status
+}
+
+// Whether the client's handshake came, and said it came to play or was sent here by another server.
+fn came_to_join(g: Gated) -> bool {
+    let i = g.inbound.intention else return false
+    return i.intention != ClientIntent.Status
 }
 
 impl Proxy {
@@ -1224,7 +1236,8 @@ impl Proxy {
                 }
                 g.inbound.pings.clear()
             }
-        } else {
+        } else if g.stage != Stage.Waiting {
+            // One that waits is answered here after all where the server goes before it takes it.
             g.inbound.status_requests = 0
             g.inbound.pings.clear()
         }
@@ -1519,9 +1532,31 @@ impl Proxy {
     /// A server is up and reading its channel: the clients waiting are offered to it.
     pub fn server_up(mut self) {
         self.up = true
+        self.asleep = false
         for slot in 0..self.gated.len() {
             self.offer(slot)
         }
+    }
+
+    /// The server stopped to sleep (`server.sleep`): it had no players, so none are held, and the
+    /// server list is answered with `status` till one's up again, or not at all for none.
+    pub fn server_asleep(mut self, status: own String?) {
+        self.status = status
+        self.server_died()
+        self.crashed_at = none
+        self.asleep = true
+    }
+
+    /// Whether a client waits for a server to play on, which wakes one that sleeps. One that asks for
+    /// the server list's status, or hasn't said what it wants, doesn't.
+    pub fn joining(self) -> bool {
+        for c in self.gated {
+            let g = c else continue
+            if g.stage == Stage.Waiting and came_to_join(g) {
+                return true
+            }
+        }
+        return false
     }
 
     pub fn server_cold(mut self) {
@@ -1776,8 +1811,18 @@ impl Proxy {
                         g.stage = Stage.Closing
                     }
                 },
+                Stage.Answering => {
+                    if self.asleep and ms_since(g.since) >= STRAY_MS {
+                        self.end_client(g.client)
+                        g.stage = Stage.Closing
+                    }
+                },
                 Stage.Waiting => {
-                    if self.up {
+                    // An old ping, or no client's bytes: nothing here answers those.
+                    if self.asleep and not came_to_join(g) and (g.inbound.legacy or g.inbound.broken or ms_since(g.since) >= STRAY_MS) {
+                        self.end_client(g.client)
+                        g.stage = Stage.Closing
+                    } else if self.up {
                         let again = match g.asked_at {
                             some(at) => ms_since(at) >= ASK_AGAIN_MS,
                             none => true,

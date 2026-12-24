@@ -533,3 +533,31 @@ In calcite.properties, read when the server starts and again before each start a
 Keep `restart: unless-stopped` or `Restart=on-failure`. The supervisor handles crashes itself. It ends only when the server stops, with the server's status, or with status 1 when it's told to stop while it's left the server stopped. Give `docker stop` time to save, as before: `--stop-timeout 60`.
 
 As Java does, Calcite raises its limit on open files as far as the system lets it. If that's still under 4096, the log warns of it as the server starts. Raise it with `LimitNOFILE=` in the systemd unit, or with `docker run --ulimit nofile=`.
+
+## Deep sleep
+
+With `deep-sleep=true` in `calcite.properties`, the server shuts down while nobody is online and starts again when somebody joins. It's off by default. It's meant for machines that run many servers: on a new world, a server that was only paused (`pause-when-empty-seconds`) kept about 120 MB of memory, and one asleep about 11 MB. Neither used any measurable processor time.
+
+Once nobody has been online for `deep-sleep-after-seconds`, the server saves and stops, as `stop` does. The [supervisor](#when-the-server-crashes) keeps running with the same process ID, so a hosting panel or a container still sees the server as running. While the server is asleep, the supervisor:
+
+- answers the server list with the server's last status, so it shows as online with nobody on;
+- starts the server when a player joins. They wait on the login screen until it's up: under a second on a small flat world, and as long as the server usually takes to start on a larger one;
+- starts the server when something is typed in the console, which it then runs, and on SIGUSR2;
+- ends with status 0 on SIGTERM, SIGINT or SIGHUP.
+
+Seeing the server in the server list doesn't wake it, and neither does a health check that only connects. Every login does, also one from a bot or from a player who isn't on the whitelist.
+
+Before you turn it on:
+
+- **The world stands still.** Nothing grows or moves, as while the server is paused.
+- **Plugins stop too.** They're unloaded as the server goes to sleep and loaded again as it wakes, so they do nothing in between, and the server doesn't look for updates. Where a plugin changes what the server list shows, the last answer it gave with nobody online is shown.
+- **RCON, the query and the management server must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log.
+- **It needs the supervisor to hold the connections**: Linux or macOS, with `crash-guard` and `crash-keep-players` on and `record-inputs` off. Elsewhere the server stays awake and says so in the log.
+- A command typed while the server is saving to go to sleep is lost. `stop` isn't.
+
+Both settings are in calcite.properties and are read when the server starts:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `deep-sleep` | `false` | `true` shuts the server down while nobody is online, and starts it again when somebody joins |
+| `deep-sleep-after-seconds` | 60 | How long nobody has been online before the server goes to sleep, 1 or more |

@@ -227,6 +227,8 @@ import server.rays.{Eyes as RayEyes, NEVER as RAY_NEVER, RayStats, Reach as RayR
 import server.ray_work.{RayDone, RayJob, RayOp, Rays as RayThreads}
 import server.cpu_probe.{cpu_model, in_container}
 import server.diag.{DIAG_SECONDS, DiagJob, write_diag}
+import server.sleep.{Slept}
+import server.i18n.{log_sleeping}
 import server.stall.{STALL_GAP_NS, STALL_NS, StallJob, TICKS_BEFORE, long_tick_line, write_stall}
 import server.written.{STOP_WAIT_NS, Writing, Written}
 import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_late, cmd_diag_started, stall_kept, stall_not_kept}
@@ -10479,6 +10481,11 @@ pub struct Network {
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
     // (CAL-1756).
     supervisor: Conn? = none
+    // What the server list is answered with while the server sleeps, once it's stopping to
+    // (`server.sleep`), and the status a plugin's `status_ping` last left a client of this version
+    // while nobody was on.
+    slept: Slept? = none
+    empty_ping: String? = none
     travels: List<Travel> = List<Travel>()
     // Every player's chunks nearest first, for the widest view yet.
     spiral: Spiral
@@ -15943,6 +15950,60 @@ impl Network {
     /// (CAL-1756).
     pub fn supervised_on(mut self, supervisor: Conn?) {
         self.supervisor = supervisor
+    }
+
+    /// Whether nobody's on or joining, and nothing runs that was asked for and takes a while, so the
+    /// time till the server sleeps goes on (`server.sleep`). A ping of the server list isn't somebody.
+    pub fn empty(self) -> bool {
+        return self.players_online() == 0 and not self.has_active_players() and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.profiler.active and self.diag == none
+    }
+
+    /// Whether an empty server has nothing left under way that a stop would cut short: a command
+    /// typed, a restart, an answer or a file on its way, or a client that hasn't said what it wants.
+    pub fn may_sleep(self) -> bool {
+        if self.stopping() or self.stop_due or self.restart_in_progress() or self.link.replaying() or not self.console_lines.is_empty() {
+            return false
+        }
+        if not self.downloads.is_empty() or not self.fetches.is_empty() or not self.profile_uploads.is_empty() or not self.diag_runs.is_empty() or self.stall_run != none {
+            return false
+        }
+        for slot in self.connections {
+            if let held = slot {
+                let con = held.value else panic("empty conn")
+                if not con.gone {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// Stops the server to sleep, after `seconds` with nobody on: as `stop` does, with the
+    /// supervisor told first that it's only for a while (`server.sleep`).
+    pub fn sleep(mut self, seconds: i32) {
+        if self.halted {
+            return
+        }
+        self.rebuild_status()
+        var status: String? = none
+        if self.status.enabled {
+            var json = self.status_json.copy()
+            if self.plugins_listen(EVENT_STATUS_PING) {
+                json = self.empty_ping.copy() ?? json
+            }
+            status = some(json)
+        }
+        self.slept = some(Slept { status: status })
+        if let c = self.supervisor {
+            self.link.tell(c, "sleeping\n")
+        }
+        self.logs.push(Entry.info(log_sleeping(Locale.En, seconds)).calcite(Look.Words(log_sleeping(self.locale, seconds))))
+        self.stop()
+    }
+
+    /// What the server list is answered with now, where the server stopped to sleep.
+    pub fn take_slept(mut self) -> Slept? {
+        return self.slept.take()
     }
 
     // Stops the server once the tick a stop came in is done, as vanilla's loop stops once
@@ -35104,7 +35165,10 @@ impl Network {
         fields.insert(String("max_players"), Tag.Int(self.status.status.max_players))
         fields.insert(String("version_name"), Tag.Str(self.status.status.version_name.copy()))
         let outcome = self.net_event(mut con, PROTOCOL_STATE_STATUS, EVENT_STATUS_PING, fields)
-        if outcome.touched.is_empty() { return self.status_json.copy() }
+        if outcome.touched.is_empty() {
+            self.empty_ping = none
+            return self.status_json.copy()
+        }
         var shown = self.status.status.copy()
         if let tag = outcome.field("motd") {
             if let ok(c) = Component.from_nbt(tag) { shown.description = c }
@@ -35115,7 +35179,13 @@ impl Network {
         if outcome.touched.contains(String("protocol")) {
             if let Tag.Int(proto) = outcome.field("protocol") ?? Tag.End { shown.protocol = proto }
         }
-        return shown.to_json()
+        let json = shown.to_json()
+        if self.players_online() > 0 {
+            self.empty_ping = none
+        } else if ping_proto == PROTOCOL_VERSION {
+            self.empty_ping = some(json.copy())
+        }
+        return json
     }
 
     // `pre_auth` (D2315): whether the plugins let `con`'s login go on, before it's

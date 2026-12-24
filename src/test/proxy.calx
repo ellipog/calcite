@@ -948,6 +948,72 @@ fn another_version() {
     }
 }
 
+// What a client that connects to `gate` sends: a handshake saying what it came for, then `then`.
+fn opening(intention: ClientIntent, then: own List<u8>) -> List<u8> {
+    var codec = Codec.new()
+    var wire = codec.encode(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: intention }, State.Handshake))!
+    wire.extend(codec.encode(then)!)
+    return wire
+}
+
+// The gate of a server that sleeps (D2662): it answers the server list with the status the server
+// left, or closes the connection where it left none, and only a client that comes to play is one
+// that wakes the server, which is then offered it with all it sent. An old ping, or bytes no client
+// sends, are closed at once, as nothing's there to answer them.
+fn asleep() {
+    let request = packet_bytes(ServerboundStatusRequest {}, State.Status)
+    let hello = packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login)
+    let older: List<u8> = [0xfe, 1]
+    let broken: List<u8> = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    for case in ["status", "no status", "asked before", "older ping", "broken", "silent", "login", "transfer"] {
+        var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
+        gate.up = true
+        let other = Net.new()!
+        let left: String? = if case == "no status" { none } else { some(String("\{\"text\":\"asleep\"\}")) }
+        let before = case == "asked before"
+        if not before {
+            gate.server_asleep(left.copy())
+        }
+        let client = other.connect(String("127.0.0.1"), gate.port)!
+        var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+        match case {
+            "older ping" => other.write(client, older.copy()),
+            "broken" => other.write(client, broken.copy()),
+            "silent" => {},
+            "login" => other.write(client, opening(ClientIntent.Login, hello.copy())),
+            "transfer" => other.write(client, opening(ClientIntent.Transfer, hello.copy())),
+            _ => other.write(client, opening(ClientIntent.Status, request.copy())),
+        }
+        if before {
+            // It asked while the server was still stopping, which never took it.
+            _ = run.wait_offer(String("asked before: the gate offered no client"))
+            for _ in 0..10 {
+                run.step(1)
+            }
+            run.gate.server_asleep(left.copy())
+        }
+        let plays = case == "login" or case == "transfer"
+        if case == "status" or before {
+            run.wait_got(1, "{case}: the status")
+            var r = Reader.new(run.got_bodies[0].copy())
+            check("{r.varint()!} {ClientboundStatusResponse.read(mut r)!.json}", "0 \{\"text\":\"asleep\"\}", "{case}: the status")
+        } else if not plays and case != "silent" {
+            run.wait_closed("{case}: the client is still there")
+        }
+        for _ in 0..20 {
+            run.step(2)
+        }
+        check("{run.gate.joining()} {run.closed} {run.gate.lines.len()}", if plays or case == "silent" or case == "status" or before { "{plays} false 0" } else { String("false true 0") }, "{case}: whether it wakes the server, is closed, and what a server's told")
+        check(run.said(), String(), "{case}: what the gate says")
+        if plays {
+            run.gate.server_up()
+            var server = run.taken()
+            run.wait_server(mut server, State.Login, 2, "{case}: all the client sent")
+            check("{run.gate.joining()}", "false", "{case}: once a server has it")
+        }
+    }
+}
+
 // A client that sends more than the gate keeps for a waiting server is closed, not buffered
 // without bound while no server has taken it.
 fn waiting_cap() {
@@ -1546,6 +1612,7 @@ pub fn main() {
     lines()
     through()
     another_version()
+    asleep()
     waiting_cap()
     unread_by_server()
     unread_end()
