@@ -3619,6 +3619,24 @@ Un jugador está a punto de hacer una embestida con su lanza, después de lo que
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `power` | `i32` | sí | Lo fuerte que es: el nivel del encantamiento de la lanza. El empuje y el agotamiento crecen con él. Vale cualquier número: 0 no lo empuja, y uno menor lo empuja hacia atrás. |
 
+## player_effect_end
+
+Un jugador ya no tiene un efecto. Con su muerte llega cuando se le saca del mundo, antes de que caiga lo que lleva en el cursor y en la cuadrícula de fabricación, y en los demás casos en la siguiente barrera de plugins. Una bonificación de lo que lleva puesto no cuenta.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto. |
+| `duration` | `i32` | no | Los ticks que le quedaban, -1 si era infinito. |
+| `amplifier` | `i32` | no | Su amplificador, 0 para el primer nivel. |
+| `flags` | `i32` | no | 1 para ambiente, 2 para partículas y 4 para el icono, sumados. |
+| `cause` | `str` | no | Por qué se fue: `expired`, `death`, `totem`, `consume`, `command`, `plugin` u `other`. |
+| `all` | `bool` | no | Si se fueron todos sus efectos a la vez, como con la leche. |
+
 ## block_shear
 
 Un jugador está a punto de usar tijeras en un bloque: para tallar una calabaza, sacar panal de una colmena o detener el crecimiento de una planta.

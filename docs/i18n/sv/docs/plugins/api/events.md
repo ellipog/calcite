@@ -3619,6 +3619,24 @@ En spelare är på väg att göra ett utfall med sitt spjut, efter det själva s
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `power` | `i32` | ja | Hur kraftigt det är: nivån på spjutets förtrollning. Knuffen och utmattningen ökar med den. Vilket tal som helst går bra: 0 knuffar dem inte, och ett tal under det knuffar dem bakåt. |
 
+## player_effect_end
+
+En spelare har inte längre en effekt. Vid död kommer den när spelaren tas ur världen, innan det som finns i markören och tillverkningsrutnätet faller, och annars vid nästa pluginbarriär. En bonus från det spelaren bär räknas inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
+| `duration` | `i32` | nej | Tickarna den hade kvar, -1 för oändligt. |
+| `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
+| `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
+| `cause` | `str` | nej | Varför den är borta: `expired`, `death`, `totem`, `consume`, `command`, `plugin` eller `other`. |
+| `all` | `bool` | nej | Om alla effekter försvann på en gång, som med mjölk. |
+
 ## block_shear
 
 En spelare är på väg att använda sax på ett block: för att snida en pumpa, ta vaxkakor ur en bikupa eller hindra en växt från att växa.

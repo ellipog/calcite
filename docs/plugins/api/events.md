@@ -3619,6 +3619,24 @@ A player is about to lunge with their spear, after what the stab itself did. Can
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `power` | `i32` | yes | How strong it is: the level of the spear's enchantment. The push and the exhaustion grow with it. Any number will do: 0 doesn't push them, and one below that pushes them backwards. |
 
+## player_effect_end
+
+A player no longer has an effect. With their death it comes as they're taken out of the world, before what's in their cursor and crafting grid drops, and otherwise at the next plugin barrier. A bonus of what they wear isn't one of these.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | The ticks it had left, -1 for ever. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
+| `cause` | `str` | no | Why it's gone: `expired`, `death`, `totem`, `consume`, `command`, `plugin` or `other`. |
+| `all` | `bool` | no | Whether all their effects went at once, as with milk. |
+
 ## block_shear
 
 A player is about to use shears on a block: to carve a pumpkin, take honeycomb from a hive, or stop a plant from growing.

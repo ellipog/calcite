@@ -3619,6 +3619,24 @@ En spiller er i ferd med å gjøre et utfall med spydet sitt, etter det selve st
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `power` | `i32` | ja | Hvor kraftig det er: nivået på fortryllelsen på spydet. Dyttet og utmattelsen øker med det. Alle tall går an: 0 dytter dem ikke, og et tall under det dytter dem bakover. |
 
+## player_effect_end
+
+En spiller har ikke lenger en effekt. Ved død kommer den når spilleren tas ut av verdenen, før det som ligger i markøren og byggerutenettet faller, og ellers ved neste plugin-barriere. En bonus fra det spilleren har på seg, regnes ikke med.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick den hadde igjen, -1 for ubegrenset. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `cause` | `str` | nei | Hvorfor den er borte: `expired`, `death`, `totem`, `consume`, `command`, `plugin` eller `other`. |
+| `all` | `bool` | nei | Om alle effektene forsvant på én gang, som med melk. |
+
 ## block_shear
 
 En spiller er i ferd med å bruke saks på en blokk: for å skjære ut et gresskar, ta voksplater fra en bikube eller hindre en plante i å vokse.

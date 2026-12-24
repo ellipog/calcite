@@ -3619,6 +3619,24 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `power` | `i32` | 是 | 突进的强度：长矛上魔咒的等级。推力和消耗随之增大。任何数字都可以：0 不会推动玩家，小于 0 则把玩家向后推。 |
 
+## player_effect_end
+
+玩家不再拥有某个效果。因死亡失去时，在玩家被移出世界时送达，早于光标和合成格中物品的掉落；其他情况在下一次插件屏障处送达。穿戴物品带来的加成不算在内。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 该玩家。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 否 | 该效果。 |
+| `duration` | `i32` | 否 | 剩余的游戏刻，无限为 -1。 |
+| `amplifier` | `i32` | 否 | 效果的倍率，一级为 0。 |
+| `flags` | `i32` | 否 | 环境效果为 1，粒子为 2，图标为 4，相加而得。 |
+| `cause` | `str` | 否 | 消失的原因：`expired`、`death`、`totem`、`consume`、`command`、`plugin` 或 `other`。 |
+| `all` | `bool` | 否 | 是否所有效果同时消失，例如喝牛奶。 |
+
 ## block_shear
 
 玩家即将对方块使用剪刀：雕刻南瓜、从蜂巢取下蜜脾，或阻止植物生长。

@@ -3619,6 +3619,24 @@ Um jogador está prestes a dar uma investida com a lança, depois do que a estoc
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `power` | `i32` | sim | A força dela: o nível do encantamento da lança. O empurrão e a exaustão crescem com ele. Qualquer número serve: 0 não o empurra, e um menor o empurra para trás. |
 
+## player_effect_end
+
+Um jogador não tem mais um efeito. Com a morte, chega quando ele é tirado do mundo, antes de cair o que está no cursor e na grade de fabricação, e nos outros casos na próxima barreira de plugins. Um bônus do que ele veste não conta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks que restavam, -1 se era infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | Por que acabou: `expired`, `death`, `totem`, `consume`, `command`, `plugin` ou `other`. |
+| `all` | `bool` | não | Se todos os efeitos acabaram de uma vez, como com leite. |
+
 ## block_shear
 
 Um jogador está prestes a usar uma tesoura em um bloco: para esculpir uma abóbora, tirar favos de uma colmeia ou impedir uma planta de crescer.
