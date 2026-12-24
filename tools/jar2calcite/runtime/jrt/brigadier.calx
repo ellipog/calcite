@@ -2,19 +2,21 @@ module jrt.brigadier
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{quoted}
-import jrt.classes.{BASIC_COMMAND_WRAPPER, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_SET, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
-import jrt.command_checks.{NODE, check_command}
-import jrt.command_map.{ABOUT, ALIASES, register, server_map}
+import jrt.classes.{BASIC_COMMAND_WRAPPER, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
+import jrt.command_checks.{NODE, OWN_NODES, check_command}
+import jrt.command_map.{ABOUT, ALIASES, get_known, register, server_map}
 import jrt.commands.{init_named}
+import jrt.data.{Data}
 import jrt.enums_bukkit.{known}
 import jrt.events.{full_name}
 import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, need, text_list, texts_in}
 import jrt.legacy.{plain_serialize, plain_text}
 import jrt.locations.{new_location, spot}
-import jrt.object.{new_table, table_put}
+import jrt.object.{table_put, table_remove}
 import jrt.outside.{Completed}
 import jrt.permissions.{allowed}
 import jrt.players.{location, send_json}
+import jrt.table.{Table}
 import jrt.text_tags.{json_tag}
 import jrt.futures.{future_join}
 import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_NAME, Vm}
@@ -194,18 +196,66 @@ fn take_direct(vm: mut Vm, commands: Ref) ! Thrown {
     let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
     let nodes = try (vm.hooks.node_children)(mut vm, root)
     let plugin = vm.peek_r(commands, 1)
+    let known_ones = own_nodes(mut vm, commands)
+    let had = listed(vm, known_ones)
     for node in try elements(mut vm, nodes) {
-        _ = try add_node(mut vm, plugin, own_one, node, NULL, [])
+        if not had.contains(node) {
+            add_to(mut vm, known_ones, node)
+            _ = try add_node(mut vm, plugin, node, NULL, [])
+        }
     }
-    vm.put_r(commands, 0, NULL)
+}
+
+// The dispatcher's nodes that are a command's already, one for each of its names.
+fn own_nodes(vm: mut Vm, commands: Ref) -> Ref {
+    let had = vm.peek_r(commands, OWN_NODES)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_list([])
+    vm.put_r(commands, OWN_NODES, made)
+    return made
+}
+
+// Gives the dispatcher a command under one of its names, in place of the one that has it. Each name has a node of
+// its own with what's under the first: a line is read with the name it's typed by, as recorded on Paper 26.4.1.
+fn put_node(vm: mut Vm, node: Ref, name: String) ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    let own_one = try dispatcher(mut vm, commands)
+    let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
+    let word = vm.new_text(name.copy())
+    let had = try (vm.hooks.node_child)(mut vm, root, word)
+    if had == node {
+        return
+    }
+    if had != NULL {
+        let by_name = try (vm.hooks.nodes_by_name)(mut vm, root)
+        _ = try table_remove(mut vm, by_name, word)
+        let literals = try (vm.hooks.literals_by_name)(mut vm, root)
+        _ = try table_remove(mut vm, literals, word)
+    }
+    let runs = try (vm.hooks.node_command)(mut vm, node)
+    let check = try (vm.hooks.node_requirement)(mut vm, node)
+    let to = try (vm.hooks.node_redirect)(mut vm, node)
+    let modifier = try (vm.hooks.node_modifier)(mut vm, node)
+    let forks = try (vm.hooks.node_forks)(mut vm, node)
+    let made = try (vm.hooks.new_literal_node)(mut vm, word, runs, check, to, modifier, forks)
+    let under = try (vm.hooks.node_children)(mut vm, node)
+    for c in try elements(mut vm, under) {
+        try (vm.hooks.node_add)(mut vm, made, c)
+    }
+    try (vm.hooks.node_add)(mut vm, root, made)
+    let known_ones = own_nodes(mut vm, commands)
+    add_to(mut vm, known_ones, made)
 }
 
 fn plugin_name(vm: Vm, plugin: Ref) -> String ! Thrown {
     return (try vm.text(try vm.get_r(plugin, PLUGIN_NAME))).to_lower_root()
 }
 
-// Adds a command to the map, and gives the names it has.
-fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, aliases: List<String>) -> Ref ! Thrown {
+// Adds a command to the map, and gives the names it has. Its own name is its from then on, whoever had it, and its
+// other names only if they're free, as recorded on Paper 26.4.1.
+fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, aliases: List<String>) -> List<String> ! Thrown {
     let text = vm.new_text(name.copy())
     try init_named(mut vm, command, text)
     if about != NULL {
@@ -215,6 +265,9 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
     vm.put_r(command, ALIASES, given)
     let owner = try plugin_name(vm, plugin)
     let map = server_map(mut vm, NULL)
+    let known_ones = try get_known(vm, map)
+    let own_name = vm.new_text(name.to_lower_root())
+    _ = try table_remove(mut vm, known_ones, own_name)
     var names: List<String> = []
     if try register(mut vm, map, name, owner, command) {
         names.push(name.copy())
@@ -225,7 +278,13 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
         names.push(a.copy())
         names.push("{owner}:{a}")
     }
-    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    return names
+}
+
+// The names a command has, as `Commands.register` gives them: a set as large as recorded on Paper 26.4.1, since a
+// plugin that writes it to the log shows its order.
+fn name_set(vm: mut Vm, names: List<String>) -> Ref ! Thrown {
+    let out = vm.new_with(HASH_SET, Data.Table(Table.new(false, i32.wrap(names.len()))))
     for n in names {
         let held = vm.new_text(n.copy())
         _ = try table_put(mut vm, out, held, NULL)
@@ -233,13 +292,16 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
     return out
 }
 
-fn add_node(vm: mut Vm, plugin: Ref, own_one: Ref, node: Ref, about: Ref, aliases: List<String>) -> Ref ! Thrown {
+fn add_node(vm: mut Vm, plugin: Ref, node: Ref, about: Ref, aliases: List<String>) -> Ref ! Thrown {
     let command = vm.new_object(BRIGADIER_COMMAND)
-    vm.put_r(command, DISPATCHER, own_one)
     vm.put_r(command, NODE, node)
     let held = try (vm.hooks.node_name)(mut vm, node)
     let name = try vm.text(held)
-    return try add_command(mut vm, plugin, command, name, about, aliases)
+    let names = try add_command(mut vm, plugin, command, name, about, aliases)
+    for n in names {
+        try put_node(mut vm, node, n)
+    }
+    return try name_set(mut vm, names)
 }
 
 fn alias_texts(vm: mut Vm, aliases: Ref) -> List<String> ! Thrown {
@@ -255,12 +317,8 @@ pub fn register_node(vm: mut Vm, this: Ref, node: Ref, about: Ref, aliases: Ref)
 fn register_for(vm: mut Vm, plugin: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
     try vm.not_null(node)
     try check_command(mut vm, plugin, node)
-    // One of its own, so commands of one name don't become one tree.
-    let own_one = try (vm.hooks.new_dispatcher)(mut vm)
-    let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
-    try (vm.hooks.node_add)(mut vm, root, node)
     let names = try alias_texts(mut vm, aliases)
-    return try add_node(mut vm, plugin, own_one, node, about, names)
+    return try add_node(mut vm, plugin, node, about, names)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;)Ljava/util/Set;
@@ -302,7 +360,8 @@ fn add_basic(vm: mut Vm, plugin: Ref, label: Ref, about: Ref, aliases: Ref, basi
     vm.put_r(command, BASIC, basic)
     let name = try vm.text(label)
     let names = try alias_texts(mut vm, aliases)
-    return try add_command(mut vm, plugin, command, name, about, names)
+    let all = try add_command(mut vm, plugin, command, name, about, names)
+    return try name_set(mut vm, all)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
@@ -390,9 +449,7 @@ pub fn may_use(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
 
 // Running one.
 
-/// The places of a `BrigadierCommand`'s dispatcher and what a `BasicCommandWrapper` is around, after a
-/// command's own. `NODE` is the one after.
-const DISPATCHER: usize = 9
+/// The place of what a `BasicCommandWrapper` is around, after a command's own. `NODE` is a Brigadier one's.
 const BASIC: usize = 9
 
 /// The places of a `CommandSource`'s sender, who it's run as and where.
@@ -459,38 +516,49 @@ pub fn source_as(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
     return try with(mut vm, this, EXECUTOR, to)
 }
 
-// The line as Brigadier has it: the command's own name, whichever it was typed by, and the rest.
-fn line_of(vm: mut Vm, this: Ref, args: Ref) -> String ! Thrown {
-    let node = vm.peek_r(this, NODE)
-    let held = try (vm.hooks.node_name)(mut vm, node)
-    var line = try vm.text(held)
+// The line as Brigadier has it, and the dispatcher that reads it: the name it was typed by, or the command's own if
+// that isn't one of the dispatcher's, and the rest.
+fn line_of(vm: mut Vm, this: Ref, label: Ref, args: Ref) -> (Ref, String) ! Thrown {
+    let commands = vm.single(PAPER_COMMANDS)
+    let own_one = try dispatcher(mut vm, commands)
+    let root = try (vm.hooks.dispatcher_root)(mut vm, own_one)
+    var typed = label
+    if label == NULL or (try (vm.hooks.node_child)(mut vm, root, label)) == NULL {
+        let node = vm.peek_r(this, NODE)
+        typed = try (vm.hooks.node_name)(mut vm, node)
+    }
+    var line = try vm.text(typed)
     for i in 0..try vm.array_length(args) {
         line.push_str(" ")
         line.push_str(try vm.text(try vm.load_r(args, i)))
     }
-    return line
+    return (own_one, line)
 }
 
-//@ calcite/BrigadierCommand.testPermissionSilent(Lorg/bukkit/command/CommandSender;)Z
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.testPermissionSilent(Lorg/bukkit/command/CommandSender;)Z
 pub fn node_allows(vm: mut Vm, this: Ref, who: Ref) -> bool ! Thrown {
     let source = try new_source(mut vm, who)
     let node = vm.peek_r(this, NODE)
     return (try (vm.hooks.node_can_use)(mut vm, node, source)) != 0
 }
 
-//@ calcite/BrigadierCommand.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
-pub fn execute(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> bool ! Thrown {
-    let line = try line_of(mut vm, this, args)
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn execute(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> bool ! Thrown {
+    let (own_one, line) = try line_of(mut vm, this, label, args)
     let text = vm.new_text(line)
     let source = try new_source(mut vm, who)
-    let own_one = vm.peek_r(this, DISPATCHER)
-    if let err(e) = (vm.hooks.dispatcher_execute)(mut vm, own_one, text, source) {
+    let parsed = try (vm.hooks.dispatcher_parse)(mut vm, own_one, text, source)
+    let reader = try (vm.hooks.parse_reader)(mut vm, parsed)
+    let is_unread = (try (vm.hooks.reader_goes_on)(mut vm, reader)) != 0
+    if let err(e) = (vm.hooks.dispatcher_execute)(mut vm, own_one, parsed) {
         if e.passes() {
             fail e
         }
         let why = vm.caught(e)
         let class = vm.find_class("com/mojang/brigadier/exceptions/CommandSyntaxException") ?? 0
-        if class == 0 or not vm.is_a(why, class) {
+        // A plugin that has a line run which can't be read to its end gets that itself, and nobody's told. What's
+        // wrong with one that can, its sender is told all the same.
+        if class == 0 or not vm.is_a(why, class) or (vm.runs_own and is_unread) {
             fail Thrown.Ex(why)
         }
         try tell_syntax(mut vm, who, why)
@@ -607,12 +675,11 @@ fn suggested(vm: mut Vm, future: Ref) -> Ref ! Thrown {
     }
 }
 
-//@ calcite/BrigadierCommand.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
-pub fn complete(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> Ref ! Thrown {
-    let line = try line_of(mut vm, this, args)
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete(vm: mut Vm, this: Ref, who: Ref, label: Ref, args: Ref) -> Ref ! Thrown {
+    let (own_one, line) = try line_of(mut vm, this, label, args)
     let text = vm.new_text(line.copy())
     let source = try new_source(mut vm, who)
-    let own_one = vm.peek_r(this, DISPATCHER)
     let parsed = try (vm.hooks.dispatcher_parse)(mut vm, own_one, text, source)
     let future = try (vm.hooks.dispatcher_suggest)(mut vm, own_one, parsed)
     let found = try suggested(mut vm, future)
