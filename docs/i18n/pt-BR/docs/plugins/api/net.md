@@ -605,3 +605,23 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `folder` | `str` | A pasta em cada namespace, como `mymod/gem_type`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_resend_chunk
+
+Envia mais uma vez a um cliente traduzido um único chunk que ele já tem, para um que fica melhor com o chunk do que com o que mudou nele. Um jogo até a 1.13.2, por exemplo, calcula sozinho a luz de cada bloco de um `section_blocks_update`, e fica parado com um piso grande muito acima do solo. Depois de uma chamada bem-sucedida, o chunk vai antes dos que `connection_resend` pôs na fila, no espaço que os que ainda faltam ao cliente deixam, assim que a luz tiver levado em conta o que mudou antes da chamada, quase sempre em poucos ticks. É um `level_chunk_with_light` com o que o chunk contém ao ser enviado, e chega ao plugin como um frame igual a qualquer outro. Enquanto isso o cliente mantém o chunk, então o que muda e se move nele é enviado como antes. Pedido de novo enquanto espera, um chunk vai no máximo duas vezes, a última com tudo o que veio antes da última chamada. Com 1.024 deles esperando, mais um faz com que todos os que o cliente tem sejam enviados, como `connection_resend` faz. Nada é enviado para um que o cliente não tem, nem para um a mais de 33 do jogador em qualquer um dos eixos. Retorna `bad_argument` para um chunk fora do mundo, `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `chunk_x` | `i32` | A coordenada X do chunk, o X do bloco dividido por 16 e arredondado para baixo. |
+| `chunk_z` | `i32` | A coordenada Z do chunk. |
+
+Retorna 0 se a operação for bem-sucedida.
