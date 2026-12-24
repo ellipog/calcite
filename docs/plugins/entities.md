@@ -252,7 +252,7 @@ And these only change what a player's client shows, until the server next sends 
 | `stop_sound` | Stops sounds. | `sound` and `category`. |
 | `game_event` | A game event, such as rain. | `event` and `param`. |
 
-`world_act` has one that does something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`.
+`world_act` has one that does something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`. Without a `source` every block it breaks drops. With one, the game rules for TNT or for mobs decide.
 
 ### Looks
 
