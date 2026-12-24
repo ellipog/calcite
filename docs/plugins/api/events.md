@@ -159,6 +159,11 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
+| `yaw` | `f32` | yes | Which way they'll face. Since 1.21. |
+| `pitch` | `f32` | yes | How far up or down. Since 1.21. |
+| `kind` | `str` | no | What they respawn at: `bed`, `anchor`, `forced` for a place a command or a plugin gave them, or `world`. Since 1.21. |
+| `missing` | `bool` | no | Whether their bed or anchor is gone. Since 1.21. |
+| `ends` | `bool` | no | Whether they come from the End's credits, and not from their death. Since 1.21. |
 
 ## player_chat
 
@@ -386,6 +391,13 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `kind` | `str` | no | Its type, such as `minecraft:zombie`. Hosts from 1.21 on send it. Optional. |
 | `world` | [`handle:world`](README.md#handles) | no | Its world. Hosts from 1.21 on send it. Optional. |
 | `at` | `vec3` | no | Where it comes. Hosts from 1.21 on send it. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | no | The player who puts it down, for what's put down from an item: a painting, a frame, a boat, a minecart, an armor stand, an end crystal or a cushion. Hosts from 1.21 on send it. Optional. |
+| `on` | `block_pos` | no | The block `placer` puts it down at. Hosts from 1.21 on send it. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.21 on send it. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.21 on send it. Optional. |
+| `stack` | `item` | no | The item `placer` holds. Hosts from 1.21 on send it. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
+| `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
 
 ## entity_remove
 
@@ -511,7 +523,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 
 ## entity_target
 
-A mob is choosing a new target. The server doesn't fire this event yet.
+A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -521,6 +533,8 @@ A mob is choosing a new target. The server doesn't fire this event yet.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
 | `target` | [`handle:entity`](README.md#handles) | yes | The new target, left out for none. Optional. |
+| `was` | [`handle:entity`](README.md#handles) | no | The target it has, left out for none. Hosts from 1.21 on send it. Optional. |
+| `why` | `str` | no | Why: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` or `reinforcement_target`, or `forgot_target` or `target_died` where it lets one go. Hosts from 1.21 on send it. Optional. |
 
 ## portal_use
 
@@ -1346,6 +1360,21 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 | `item` | `item` | no | What they eat. Optional. |
 | `why` | `str` | no | `eat`, `hunger` or `effect`. |
 
+## entity_combust
+
+A mob or a player has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 85 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | Who burns. |
+| `seconds` | `f32` | yes | For how long, before their armor makes it shorter. |
+| `by` | [`handle:entity`](README.md#handles) | no | The entity that did it, such as a burning zombie, an arrow or a bolt of lightning. Optional. |
+| `why` | `str` | no | `entity`, `fire`, `lava` or `sun`. |
+
 ## player_fish
 
 A player casts a fishing rod or reels it in. Cancelling a cast keeps the hook out of the world, and cancelling the rest leaves the hook where it is.
@@ -1407,6 +1436,128 @@ A plugin hid a player or entity from a player, or shows it to them again, told a
 | `player` | [`handle:player`](README.md#handles) | no | The player it's hidden from. |
 | `uuid` | `str` | no | The UUID of who or what is hidden, in lowercase with hyphens. |
 | `hidden` | `bool` | no | Whether they can't see it any more. |
+
+## entity_interact
+
+An entity that isn't a player is about to set off a block by being on it, in it or at it. Cancelling leaves the block as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 90 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `how` | `str` | no | What it does: press a `plate` or a wooden `button`, pull a `tripwire`, tilt a `dripleaf`, light up an `ore`, open a `door`, `trample` farmland or step on an `egg`. |
+
+## entity_mount
+
+An entity or a player gets on another one, or off it. Cancelling prevents that where `asked` is true. Otherwise it happens anyway, or has happened already.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 91 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The rider. |
+| `vehicle` | [`handle:entity`](README.md#handles) | no | What it rides. |
+| `on` | `bool` | no | Whether it gets on. |
+| `asked` | `bool` | no | Whether cancelling prevents it. |
+
+## vehicle_damage
+
+A boat or a minecart is about to be hurt by an attack, a projectile or an explosion. Where that breaks it, this comes a second time with `breaks`, and cancelling that one keeps it whole.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 92 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The boat or minecart. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
+| `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `amount` | `f32` | yes | The damage. One changed where `breaks` is true counts for nothing. |
+| `breaks` | `bool` | no | Whether it's about to break. |
+
+## hanging_break
+
+A painting, an item frame, a leash's knot or a cushion is about to break, or a frame's item to be knocked out of it. Cancelling leaves it as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 94 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | What hangs there. |
+| `cause` | `str` | no | `physics` where nothing holds it any more, `obstruction` where something is in its place, `entity`, `explosion` or `default`. |
+| `by` | [`handle:entity`](README.md#handles) | no | Who or what breaks it. Optional. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type, where it's hurt. Optional. |
+| `item` | `bool` | no | Whether only a frame's item is knocked out, and the frame stays. |
+
+## entity_leash
+
+An entity's lead is about to be tied to something, or comes off. Cancelling prevents it where a player does it, and otherwise it has happened already.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 96 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity on the lead. |
+| `holder` | [`handle:entity`](README.md#handles) | no | Who or what it's tied to, a player or a fence's knot, left out where the lead comes off. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who does it. Optional. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they use. Optional. |
+| `why` | `str` | no | `tie`, or as it comes off `player`, `distance` or `holder_gone`. |
+
+## entity_tame
+
+A player tamed a mob. Cancelling leaves it wild, as if it hadn't worked.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 97 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `owner` | [`handle:player`](README.md#handles) | no | The player. |
+
+## creeper_charge
+
+Lightning is about to charge a creeper. Cancelling leaves it as it is, but it's still hurt.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 98 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The creeper. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | The bolt. Optional. |
+
+## entity_knockback
+
+A hit or an explosion is about to push a mob or a player. Cancelling leaves their motion as it is. Not fired for a push that changes nothing, as one that's resisted, or for an armor stand's.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 99 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | Who is pushed. |
+| `by` | [`handle:entity`](README.md#handles) | no | Who caused it: who struck, or who shot what hit them. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `by`, such as the arrow. Optional. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type of the hit it's part of. Optional. |
+| `why` | `str` | no | `hurt` for the push any hit gives, `attack` for the one a sprint or an enchantment adds, `sweep`, `shield`, `projectile` for an arrow's own, or `explosion`. |
+| `strength` | `f64` | no | How strong it is, before their resistance. |
+| `push` | `vec3` | yes | What it adds to their motion, in blocks per tick. |
 
 ## client_payload
 
@@ -2007,8 +2158,11 @@ A dispenser or a dropper is about to do something with an item. Cancelling leave
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The dispenser or dropper. |
-| `item` | `item` | yes | One of the item it drew. Another one is dispensed in its place, and one of what was drawn is used up. |
+| `item` | `item` | yes | One of the item it drew. Another one that does the same is dispensed in its place, for one of what was drawn. One that does something else is dispensed for itself: the event fires again for it, and nothing is used up. |
 | `slot` | `i32` | no | The slot it's in, 0 to 8. |
+| `count` | `i32` | no | How many of it are in the slot. |
+| `behavior` | `str` | no | What's done with it, such as `minecraft:shoot_projectile` or `minecraft:drop_item`. |
+| `to` | `block_pos` | no | The block in front of it. |
 | `dropper` | `bool` | no | Whether it's a dropper. |
 | `velocity` | `vec3` | yes | How fast the item goes, only where it's dropped. Optional. |
 | `wearer` | `nbt` | no | Who would put it on, only where someone does, as a compound with the `uuid` as four ints. Optional. |
@@ -2096,6 +2250,133 @@ A block of TNT is about to be primed. Cancelling leaves the block, or only the T
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The dispenser that lit it, if one did. Optional. |
+
+## chunk_view
+
+A player was sent chunks, or left some behind that their client forgets. It comes at the end of the tick, so what a plugin sends of its own then comes after them.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world the chunks are in. |
+| `sent` | `bool` | no | Whether they were sent, and not left behind. |
+| `chunks` | `nbt` | no | `chunks`, two ints for each: its X and its Z, in chunks. |
+
+## game_event
+
+Something happened that sculk sensors, wardens and allays can hear, such as a step or a block that's placed. Cancelling keeps all of them from hearing it, and what happened stays as it is. It comes very often: do little in it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block it's in. |
+| `at` | `vec3` | no | Where exactly. |
+| `event` | `str` | no | The game event, such as `minecraft:step`. |
+| `radius` | `i32` | yes | How far it's heard, in blocks. At most 128. |
+| `actor` | `nbt` | no | Whoever made it, as a compound with the `uuid` as four ints. Optional. |
+
+## rule_change
+
+A command, a player or a plugin is about to change a game rule. Cancelling leaves it as it is. What plugins change fires once the tick is over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world of whoever changes it. The rule changes in every world. |
+| `rule` | `str` | no | The rule, such as `keep_inventory`. |
+| `was` | `i32` | no | What it is now. A rule that's on or off is 1 or 0. |
+| `value` | `i32` | yes | What it's to be. A value the rule can't have becomes the closest one it can. |
+| `reason` | `str` | no | `command`, `screen` for a client's screen of rules, or `plugin`. |
+| `actor` | `nbt` | no | The player or entity that changes it, as a compound with the `uuid` as four ints. Optional. |
+
+## time_skip
+
+A world's clock is about to jump, as a command or a plugin has it or because everyone slept. Cancelling leaves the clock as it is. What plugins change fires once the tick is over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world whose players slept or that a plugin changes, or that of whoever ran the command. |
+| `clock` | `str` | no | The clock, such as `minecraft:overworld`. |
+| `reason` | `str` | no | `command`, `sleep` or `plugin`. |
+| `time` | `i64` | no | The ticks the clock has now. |
+| `amount` | `i64` | yes | How many ticks it jumps, back where it's below 0. |
+
+## chunk_entities
+
+The entities of a chunk came into the world, or are about to be saved and leave it with their chunk. They can come some ticks after `chunk_load`, and it fires for a chunk without any too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `x` | `i32` | no | The chunk's X, in chunks. |
+| `z` | `i32` | no | The chunk's Z, in chunks. |
+| `loaded` | `bool` | no | Whether they came, and don't leave. |
+| `entities` | [`list:handle:entity`](README.md#handles) | no | The entities in it. |
+
+## fluid_change
+
+Water or lava that isn't fed any more is about to sink or dry up. Cancelling keeps it as high as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The fluid. |
+| `was` | `u32` | no | Its runtime block-state ID. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `cause` | `i32` | no | What changes it, a `CAUSE_` value. |
+| `source` | `str` | no | The type of the entity behind it, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
+
+## world_load
+
+A world was opened while the server runs. It fires once the call that opened it is over, also for the plugin that did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `name` | `str` | no | Its ID. |
+| `plugin` | `str` | no | The ID of the plugin that opened it. |
+
+## world_unload
+
+A world was closed while the server runs, and is gone. It fires once the call that closed it is over, also for the plugin that did.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The handle it had. |
+| `name` | `str` | no | Its ID. |
+| `plugin` | `str` | no | The ID of the plugin that closed it. |
 
 ## lectern_take
 

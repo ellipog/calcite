@@ -126,7 +126,7 @@ import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_w
 import world.brewing.{BrewDecision, BrewOffer, BrewingState, brewing_tick, loaded_ingredient, offer_brew}
 import world.furnace.{campfire_tick, furnace_tick}
 import world.block_asks.{asks_of}
-import world.plugin_asks.{BLOCK_ASKS, CAUSED_ASKS, ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
+import world.plugin_asks.{BLOCK_ASKS, CAUSED_ASKS, EVENT_REACH, ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
 import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
@@ -158,7 +158,7 @@ import chat.component.{Component}
 import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
-import world.living.{CombatAsks, CombatCalls, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
+import world.living.{COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_KNOCKBACK, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
 import math.mth.{floor as mth_floor}
 import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
 import world.movement.{MovementStates, Mover}
@@ -3399,6 +3399,8 @@ pub struct Level {
     /// Whether it's not to save, `noSave`, as `save-off` sets it (CAL-165): its chunks don't
     /// unload, nor save but when they're made to.
     pub no_save: bool = false
+    // Whether it's closing with nothing more of it to be saved, `leave_unsaved`.
+    left_unsaved: bool = false
     // Each holder's chunk, and those of them still being read.
     columns: Columns = Columns()
     reading: Reading = Reading()
@@ -6672,7 +6674,9 @@ impl Level {
         fields.insert(String("source"), Tag.Str(cause.by.copy()))
         fields.insert(String("was"), Tag.Int(i32.wrap(old)))
         if what != WorkAsk.BlockBurn and what != WorkAsk.FluidFlow { fields.insert(String("state"), Tag.Int(i32.wrap(new))) }
-        if let (fx, fy, fz) = cause.from { fields.insert(String("from"), Tag.IntArray([fx, fy, fz])) }
+        if let (fx, fy, fz) = cause.from {
+            if what != WorkAsk.FluidChange { fields.insert(String("from"), Tag.IntArray([fx, fy, fz])) }
+        }
         if let who = cause.actor { fields.insert(String("actor"), who_tag(who)) }
         let said = self.asked_aside(what, x, y, z, fields)
         if said.cancelled { return none }
@@ -23159,7 +23163,7 @@ impl Level {
     /// `PoiManager.tick`'s saving, and `flushAll`'s: each chunk whose points of interest changed
     /// written, in the order they did.
     pub fn save_pois(mut self) {
-        if self.poi_checkpointed { return }
+        if self.poi_checkpointed or self.left_unsaved { return }
         let dirty = match self.pois {
             some(p) => p.has_dirty(),
             none => false,
@@ -23194,7 +23198,7 @@ impl Level {
     /// unloads: its points of interest written where they changed since they last were, and no
     /// longer to be written with the rest (CAL-960).
     fn flush_pois(mut self, k: i64) {
-        if self.poi_checkpointed { return }
+        if self.poi_checkpointed or self.left_unsaved { return }
         if let p = self.pois {
             if not p.has_dirty() {
                 return
@@ -23465,6 +23469,14 @@ impl Level {
         }
         self.unsaved.remove(k)
         self.touched_tick = -1
+    }
+
+    /// Has nothing more of it saved, for one that closes without what changed in it since it was last
+    /// saved, as `unloadWorld` can have a world do (CAL-2839).
+    pub fn leave_unsaved(mut self) {
+        self.unsaved.clear()
+        self.preflush_unloaded.clear()
+        self.left_unsaved = true
     }
 
     /// Each unsaved chunk held decorated and no further handed to be saved, `drained`'s first step.
@@ -27330,7 +27342,7 @@ impl Level {
             // is (CAL-2884).
             let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k) and left <= 1
             let handed = w.handed
-            if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
+            if not self.chunks_checkpointed and not self.left_unsaved { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE, handed)
             }
@@ -34030,9 +34042,9 @@ impl Warding for Level {
     }
 
     // Whether the claims it holds this tick ask `op` of a hurt to an entity of the type `kind`
-    // (CAL-2186).
+    // (CAL-2186), or plugins hear of the push of one, which goes the same way (CAL-2835).
     fn combat_asks(self, kind: u32, op: u32) -> bool {
-        return self.combat_claims.asks(kind, op)
+        return self.combat_claims.asks(kind, op) or (op == COMBAT_KNOCKBACK and self.hears & HEARS_KNOCKBACK != 0)
     }
 
     // What the plugins' `damage` op answers through the caller the network lent it, none where
@@ -37636,6 +37648,18 @@ impl BlockLevel for Level {
         let said = self.asked_aside(WorkAsk.CauldronChange, x, y, z, fields)
         if said.cancelled { return none }
         return some(self.known_state(said.int("state", i32.wrap(state)), state))
+    }
+
+    fn let_event(mut self, event: String, x: f64, y: f64, z: f64, radius: i32, source: EventSource) -> i32? {
+        if not self.asks_now(WorkAsk.GameEvent) { return some(radius) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        fields.insert(String("event"), Tag.Str(event.copy()))
+        fields.insert(String("radius"), Tag.Int(radius))
+        if let who = source.uuid { fields.insert(String("actor"), who_tag(who)) }
+        let said = self.asked_aside(WorkAsk.GameEvent, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), fields)
+        if said.cancelled { return none }
+        return some(said.int("radius", radius).max(0).min(EVENT_REACH))
     }
 
     fn item_moving(mut self, move: ItemMove) -> MoveSaid {

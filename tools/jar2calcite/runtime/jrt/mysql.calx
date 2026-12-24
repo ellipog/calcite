@@ -1,22 +1,21 @@
 module jrt.mysql
 
-import jrt.addresses.{bytes_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.game.{plugin_of}
 import jrt.jobs.{NEVER, pause, until}
 import jrt.log_records.{log_as}
 import jrt.logging.{logger_name}
-import jrt.mysql_parts.{Asks, Part, split}
-import jrt.mysql_talk.{Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Secrecy, Talk}
+import jrt.mysql_parts.{Asks, Found, Part, split}
+import jrt.mysql_talk.{AUTO_COMMIT, Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Rows, Talk, Ways}
+import jrt.mysql_ways.{ALWAYS_COMES_BACK, STAYS_LOST, address_of, comes_back, is_on, makes_database, reach_of, secrecy_in, sent_ahead, set_up_with, setting, settings_of, tries_of, ways_of, zone_named}
 import jrt.properties
 import jrt.sql.{init_code_cause, sql_error}
-import jrt.throwable.{init_both}
+import jrt.throwable.{get_cause, init_both}
 import jrt.vm.{PLUGIN_LOGGER, Vm, Want}
-import jrt.waits.{TALK_FRAME, WAIT_FRAME}
-import std.url.{decode}
+import jrt.waits.{OPEN_FRAME, STOP_FRAME, TALK_FRAME, WAIT_FRAME}
 
 // MySQL's driver, by the names of the one Paper has. That one is under the GPL, so it can't be translated
 // into a plugin, and this isn't made from it: it's written from MySQL's documentation of the protocol and
@@ -36,10 +35,14 @@ const WHY: usize = 3
 /// What the client says of itself and its types, or null, for `jrt.mysql_rest`.
 pub const CLIENT: usize = 4
 pub const TYPES: usize = 5
+/// The statement whose question the server answers now, or null.
+pub const RUNS: usize = 6
 // Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
 // own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
 // something last went out and came in, whether something came that nobody has looked at yet, how long it waits
-// for the server to take it, and whether that has.
+// for the server to take it, and whether that has. Then whether it's lost and comes back with the next question,
+// whether it's being opened and what the settings want is asked by now, which losses it comes back from, the
+// isolation it was set to, and which of its servers it's with.
 const SOCKET: usize = 0
 const IS_CLOSED: usize = 1
 const COMMITS: usize = 2
@@ -51,6 +54,19 @@ const HEARD: usize = 7
 const HAS_NEWS: usize = 8
 const OPEN_LIMIT: usize = 9
 const IS_THERE: usize = 10
+const IS_LOST: usize = 11
+const IS_OPENING: usize = 12
+const SETS_UP: usize = 13
+const COMES_BACK: usize = 14
+const LEVEL: usize = 15
+const SERVER: usize = 16
+// When the time of the question it answers is up, or 0, and why the server was told to stop with it.
+const RUNS_UNTIL: usize = 17
+const STOPPED: usize = 18
+
+/// By the statement's own limit, or by `cancel`.
+const BY_LIMIT: i32 = 1
+pub const BY_CANCEL: i32 = 2
 
 /// What the server takes of a write at once.
 const MOST: usize = 1048576
@@ -64,137 +80,6 @@ const LINK_FAILED: str = "08S01"
 const NOT_MADE: str = "08001"
 const NOT_OPEN: str = "08003"
 const WRONG_USE: str = "S1009"
-
-const START: str = "jdbc:mysql:"
-
-// Addresses.
-
-/// What an address says: where the server is, the database, and the settings, which come before those in
-/// the `Properties`.
-struct Address {
-    host: String
-    port: i32
-    database: String
-    settings: List<(String, String)>
-}
-
-// `jdbc:mysql://host:port/database?key=value&key=value`, or none for an address that isn't MySQL's. Of
-// several servers it's the first.
-fn address_of(url: String) -> Address? {
-    if not url.starts_with(START) {
-        return none
-    }
-    var rest = url[START.len()..].copy()
-    for kind in ["loadbalance:", "replication:", "failover:"] {
-        rest = rest.trim_prefix(kind).copy()
-    }
-    if not rest.starts_with("//") {
-        return none
-    }
-    rest = rest[2..].copy()
-    var settings: List<(String, String)> = []
-    if let (before, query) = rest.split_once("?") {
-        for part in query.split("&") {
-            let (key, value) = part.split_once("=") ?? (part.copy(), String())
-            if not key.is_empty() {
-                settings.push((decode(key), decode(value)))
-            }
-        }
-        rest = before.copy()
-    }
-    let (servers, database) = rest.split_once("/") ?? (rest.copy(), String())
-    var place = servers[..servers.find(",") ?? servers.len()].copy()
-    if let at = place.find_last("@") {
-        let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
-        settings.push(("user", decode(user)))
-        settings.push(("password", decode(password)))
-        place = place[at + 1..].copy()
-    }
-    var host = place.copy()
-    var port = 3306
-    if place.starts_with("[") {
-        let end = place.find("]") else { return none }
-        host = place[1..end].copy()
-        place = place[end + 1..].copy()
-    }
-    if let (name, number) = place.split_once(":") {
-        let digits: String = if number.is_empty() { "3306" } else { number.copy() }
-        let given = i32.parse(digits) else return none
-        port = given
-        host = if name.is_empty() { host } else { name.copy() }
-    }
-    return some(Address { host: if host.is_empty() { "localhost" } else { host }, port: port, database: decode(database), settings: settings })
-}
-
-/// The address with its settings in a `Properties` that's the connection's own.
-fn settings_of(vm: mut Vm, address: Address, info: Ref) -> Ref ! Thrown {
-    let all = vm.new_object(PROPERTIES)
-    try properties.init(mut vm, all)
-    for (key, value) in address.settings {
-        let name = vm.new_text(key.copy())
-        let text = vm.new_text(value.copy())
-        _ = try properties.set_property(mut vm, all, name, text)
-    }
-    if info != NULL {
-        for (name, text) in try properties.texts_in(mut vm, info) {
-            _ = try properties.set_property(mut vm, all, name, text)
-        }
-    }
-    return all
-}
-
-pub fn setting(vm: mut Vm, info: Ref, key: str) -> String ! Thrown {
-    let name = vm.new_text(String(key))
-    let value = try properties.get_property(mut vm, info, name)
-    return if value == NULL { String() } else { try vm.text(value) }
-}
-
-fn is_on(text: String, other: bool) -> bool {
-    return match text.to_lower_root() {
-        "" => other,
-        "true" | "yes" => true,
-        _ => false,
-    }
-}
-
-/// What the settings say of encryption. `sslMode` goes before the older three, and `useSSL=false` before the
-/// other two of those.
-fn secrecy_in(vm: mut Vm, info: Ref) -> Secrecy ! Thrown {
-    let mode = try setting(mut vm, info, "sslMode")
-    if not mode.is_empty() {
-        return match mode.to_upper_root() {
-            "PREFERRED" => Secrecy.Unsaid,
-            "DISABLED" => Secrecy.Off,
-            _ => Secrecy.Needed("sslMode={mode}"),
-        }
-    }
-    let uses = try setting(mut vm, info, "useSSL")
-    if not is_on(uses, true) {
-        return Secrecy.Off
-    }
-    for name in ["requireSSL", "verifyServerCertificate"] {
-        if is_on(try setting(mut vm, info, name), false) {
-            return Secrecy.Needed("{name}=true")
-        }
-    }
-    return if uses.is_empty() { Secrecy.Unsaid } else { Secrecy.Wanted("useSSL={uses}") }
-}
-
-/// How far away an IP address is. One nobody knows is as far as can be.
-fn reach_of(address: String) -> Reach {
-    let b = bytes_of(address) else return Reach.Far
-    if b.len() == 4 {
-        if b[0] == 127 {
-            return Reach.Here
-        }
-        let is_private = b[0] == 10 or (b[0] == 172 and b[1] & 0xF0 == 16) or (b[0] == 192 and b[1] == 168) or (b[0] == 169 and b[1] == 254)
-        return if is_private { Reach.Near } else { Reach.Far }
-    }
-    if b[15] == 1 and b[..15].all(|x| x == 0) {
-        return Reach.Here
-    }
-    return if b[0] & 0xFE == 0xFC or (b[0] == 0xFE and b[1] & 0xC0 == 0x80) { Reach.Near } else { Reach.Far }
-}
 
 // The driver's own object has the addresses it has warned of.
 const WARNED_OF: usize = 0
@@ -270,7 +155,7 @@ pub fn is_compliant(_this: Ref) -> bool {
 pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     if let f = vm.back_to(TALK_FRAME) {
         let c = f.refs[0]
-        if let err(e) = log_in(mut vm, c) {
+        if let err(e) = open(mut vm, c) {
             fail vm.leave(e, TALK_FRAME, [c], [])
         }
         return c
@@ -284,7 +169,10 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     if let Needed(name) = secrecy {
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {name}", LINK_FAILED)
     }
+    let ways = try ways_of(mut vm, settings)
     let c = vm.new_object(MYSQL_CONNECTION)
+    let back = try comes_back(mut vm, settings, address.servers.len())
+    vm.put_i(c, COMES_BACK, back)
     let name = vm.new_text(address.database.copy())
     vm.put_r(c, ADDRESS, url)
     vm.put_r(c, INFO, settings)
@@ -294,41 +182,215 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     vm.put_l(c, LIMIT, limit)
     let open_limit = i64.parse(try setting(mut vm, settings, "connectTimeout")) ?? 0
     vm.put_l(c, OPEN_LIMIT, open_limit)
-    var seed: List<u8> = []
-    while seed.len() < 20 {
-        seed.push(u8.wrap(vm.host.random_bits() >> 24))
-    }
     let login = Login {
         user: try setting(mut vm, settings, "user"),
         password: try setting(mut vm, settings, "password"),
-        database: address.database.copy(),
+        database: String(),
         counts_changed: is_on(try setting(mut vm, settings, "useAffectedRows"), false),
         many_statements: is_on(try setting(mut vm, settings, "allowMultiQueries"), false),
         takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false),
         secrecy: secrecy,
-        seed: seed,
+        seed: [],
     }
     var talk = Talk.new(login)
-    talk.place = address.host.copy()
+    talk.ways = ways
     vm.set_data(c, Data.MySql(Box(Part.Line(talk))))
-    let socket = vm.host.socket_open(if address.host.contains(":") { "[{address.host}]:{address.port}" } else { "{address.host}:{address.port}" })
-    vm.put_l(c, SOCKET, socket)
-    if let err(e) = log_in(mut vm, c) {
+    if let err(e) = open(mut vm, c) {
         fail vm.leave(e, TALK_FRAME, [c], [])
     }
     return c
 }
 
-// Waits until the server has said yes, and sets the connection up.
+const DIALS: i64 = 0
+const TALKS: i64 = 1
+const RESTS: i64 = 2
+
+fn never(vm: mut Vm, _on: Ref, _n: i64) -> bool {
+    vm.touch()
+    return false
+}
+
+fn servers_of(vm: Vm, c: Ref) -> List<(String, i32)> {
+    let a = address_of(text_or_none(vm, vm.peek_r(c, ADDRESS))) else return []
+    return a.servers.copy()
+}
+
+// Opens it, for the first time or again: one server after the other, and all of them as often as the settings
+// say.
+//~ pausable
+fn open(vm: mut Vm, c: Ref) ! Thrown {
+    var tried: i64 = 0
+    var stage = DIALS
+    if let f = vm.back_to(OPEN_FRAME) {
+        tried = f.prims[0]
+        stage = f.prims[1]
+    }
+    vm.put_i(c, IS_OPENING, 1)
+    let count = i64.wrap(servers_of(vm, c).len())
+    let info = vm.peek_r(c, INFO)
+    let tries = try tries_of(mut vm, info, usize.wrap(count))
+    loop {
+        if stage == RESTS {
+            let ends = until(mut vm, tries.rest)
+            if let err(e) = pause(mut vm, Want { what: "the next try to reach a database", check: never, until: ends, outside: true, breaks: false }) {
+                fail vm.leave(e, OPEN_FRAME, [], [tried, stage])
+            }
+            stage = DIALS
+        }
+        if stage == DIALS {
+            if vm.peek_i(c, IS_CLOSED) != 0 {
+                vm.put_i(c, IS_OPENING, 0)
+                try is_open(mut vm, c)
+            }
+            try dial(mut vm, c, usize.wrap(tried % count))
+            stage = TALKS
+        }
+        let e = match log_in(mut vm, c) {
+            ok => {
+                vm.put_i(c, IS_OPENING, 0)
+                vm.put_i(c, IS_LOST, 0)
+                return
+            },
+            err(e) => e,
+        }
+        if e == Thrown.Waiting {
+            fail vm.leave(e, OPEN_FRAME, [], [tried, stage])
+        }
+        let thrown = vm.caught(e)
+        vm.host.socket_close(vm.peek_l(c, SOCKET))
+        tried += 1
+        let is_last = tried >= count * tries.rounds
+        if is_last or vm.peek_i(c, IS_CLOSED) != 0 or not try goes_away(vm, thrown, count > 1) {
+            vm.put_i(c, IS_OPENING, 0)
+            if not is_last or count > 1 or tries.rounds == 1 {
+                fail Thrown.Ex(thrown)
+            }
+            fail not_made(mut vm, tried, thrown)
+        }
+        stage = if tried % count == 0 { RESTS } else { DIALS }
+    }
+}
+
+// Whether another try can go better than one that failed like this. What the driver can't do it can't do again
+// either, and nor can it wait where there's no waiting. With other servers to go to, one's own no is the end.
+fn goes_away(vm: Vm, thrown: Ref, has_others: bool) -> bool ! Thrown {
+    let class = vm.class_at(thrown)
+    if class != MYSQL_COMMUNICATIONS_EXCEPTION {
+        return class != SQLNON_TRANSIENT_CONNECTION_EXCEPTION and not has_others
+    }
+    let inner = try get_cause(vm, try get_cause(vm, thrown))
+    return inner == NULL or vm.class_at(inner) != IOEXCEPTION
+}
+
+fn not_made(vm: mut Vm, tried: i64, last: Ref) -> Thrown {
+    let e = vm.new_object(SQLNON_TRANSIENT_CONNECTION_EXCEPTION)
+    let message = vm.new_text("Could not create connection to database server. Attempted reconnect {tried} times. Giving up.")
+    let state = vm.new_text(NOT_MADE)
+    init_code_cause(mut vm, e, message, state, 0, last)
+    return Thrown.Ex(e)
+}
+
+// Goes to one of its servers, with nothing left of what it said to another.
+fn dial(vm: mut Vm, c: Ref, at: usize) ! Thrown {
+    let (host, port) = servers_of(vm, c)[at].copy()
+    var seed: List<u8> = []
+    while seed.len() < 20 {
+        seed.push(u8.wrap(vm.host.random_bits() >> 24))
+    }
+    let database = text_or_none(vm, vm.peek_r(c, CATALOG))
+    let info = vm.peek_r(c, INFO)
+    let logs_in_to: String = if try makes_database(mut vm, info) { String() } else { database }
+    let ahead = try sent_ahead(mut vm, info)
+    var fresh: Talk? = none
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            fresh = some(t.again(host, logs_in_to, seed))
+        }
+    }
+    if let t = mut fresh {
+        t.ahead = ahead
+        vm.set_data(c, Data.MySql(Box(Part.Line(t.copy()))))
+    }
+    for n in [IS_THERE, HAS_NEWS, SETS_UP] {
+        vm.put_i(c, n, 0)
+    }
+    vm.put_l(c, HEARD, 0)
+    vm.put_l(c, SENT, 0)
+    vm.put_r(c, WHY, NULL)
+    vm.put_i(c, SERVER, i32.wrap(at))
+    let socket = vm.host.socket_open(if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" })
+    vm.put_l(c, SOCKET, socket)
+}
+
+// Waits until the server has said yes, and sets the connection up as the settings want it, and as it was before
+// it was lost.
 //~ pausable
 fn log_in(vm: mut Vm, c: Ref) ! Thrown {
+    if vm.peek_i(c, SETS_UP) == 0 {
+        try converse(mut vm, c)
+        try warn_of(mut vm, c)
+        for a in taken(mut vm, c) {
+            if let Failed(f) = a {
+                fail refused(mut vm, f)
+            }
+        }
+        let all = try wants(mut vm, c)
+        if all.is_empty() {
+            return
+        }
+        vm.put_i(c, SETS_UP, 1)
+        if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+            if let Line(t) = mut b.value {
+                t.ask_all(all)
+            }
+        }
+    }
     try converse(mut vm, c)
-    try warn_of(mut vm, c)
-    for a in taken(mut vm, c) {
+    let answers = taken(mut vm, c)
+    for a in answers {
         if let Failed(f) = a {
-            vm.host.socket_close(vm.peek_l(c, SOCKET))
-            vm.put_i(c, IS_CLOSED, 1)
             fail refused(mut vm, f)
+        }
+    }
+    if let Rows(r) = answers[answers.len() - 1] {
+        try take_zone(mut vm, c, r)
+    }
+}
+
+fn wants(vm: mut Vm, c: Ref) -> List<String> ! Thrown {
+    let info = vm.peek_r(c, INFO)
+    let database = text_or_none(vm, vm.peek_r(c, CATALOG))
+    var out: List<String> = []
+    if vm.peek_i(c, COMMITS) == 0 {
+        out.push("SET autocommit=0")
+    } else if status_of(vm, c) & AUTO_COMMIT == 0 {
+        out.push("SET autocommit=1")
+    }
+    if vm.peek_i(c, ONLY_READS) != 0 {
+        out.push(only_reads_text(true))
+    }
+    for (number, words) in LEVELS {
+        if number == vm.peek_i(c, LEVEL) {
+            out.push(level_text(words))
+        }
+    }
+    out.extend(try set_up_with(mut vm, info, database))
+    return out
+}
+
+// The zone of the server's clock is known now that it has said it.
+fn take_zone(vm: mut Vm, c: Ref, r: Rows) ! Thrown {
+    var found = Found.new(r.copy())
+    _ = found.go_to(1)
+    let its_own = found.text(0) ?? String()
+    let now = found.text(1) ?? String()
+    let said = if now == "SYSTEM" { its_own } else { now }
+    let name = try zone_named(mut vm, said) else {
+        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "The server time zone value '{said}' is unrecognized or represents more than one time zone. You must configure either the server or JDBC driver (via the 'connectionTimeZone' configuration property) to use a more specific time zone value if you want to utilize time zone support.", "01S00")
+    }
+    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = mut b.value {
+            t.ways.zone = name
         }
     }
 }
@@ -338,7 +400,13 @@ fn log_in(vm: mut Vm, c: Ref) ! Thrown {
 /// Asks the server `sql`, and gives its answers. The first that failed is thrown as an exception.
 //~ pausable
 pub fn ask(vm: mut Vm, c: Ref, sql: String) -> List<Answer> ! Thrown {
-    try answer(mut vm, c, Question.Statement(sql.copy()))
+    return try ask_for(mut vm, c, NULL, sql)
+}
+
+/// `ask` for a statement of the plugin's, which can have a limit and can be cancelled.
+//~ pausable
+pub fn ask_for(vm: mut Vm, c: Ref, s: Ref, sql: String) -> List<Answer> ! Thrown {
+    try answer(mut vm, c, s, Question.Statement(sql.copy()))
     let all = taken(mut vm, c)
     for a in all {
         if let Failed(f) = a {
@@ -351,8 +419,8 @@ pub fn ask(vm: mut Vm, c: Ref, sql: String) -> List<Answer> ! Thrown {
 /// Asks several statements at once, and gives how many rows each changed, or none where it failed, and
 /// the exception for the first that did.
 //~ pausable
-pub fn ask_all(vm: mut Vm, c: Ref, all: List<String>) -> (List<i64?>, List<Answer>, Ref) ! Thrown {
-    try answer(mut vm, c, Question.Several(all.copy()))
+pub fn ask_all(vm: mut Vm, c: Ref, s: Ref, all: List<String>) -> (List<i64?>, List<Answer>, Ref) ! Thrown {
+    try answer(mut vm, c, s, Question.Several(all.copy()))
     var why = NULL
     let (counts, failure) = counted(vm, c)
     if let f = failure {
@@ -378,14 +446,19 @@ enum Question {
     Database(String)
 }
 
-// Asks, once whoever else asks has their answer: a connection has one thing under way at a time.
+const WAITS_TURN: i64 = 0
+const OPENS: i64 = 1
+const HAS_ASKED: i64 = 2
+
+// Asks, once whoever else asks has their answer: a connection has one thing under way at a time. One that was
+// lost is opened again first, if the settings want that.
 //~ pausable
-fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
-    var has_asked = false
+fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
+    var stage = WAITS_TURN
     if let f = vm.back_to(TALK_FRAME) {
-        has_asked = f.prims[0] != 0
+        stage = f.prims[0]
     }
-    if not has_asked {
+    if stage == WAITS_TURN {
         // One that waited for its turn asks once it has that.
         if not vm.goes_into(WAIT_FRAME) {
             try is_open(mut vm, c)
@@ -393,8 +466,16 @@ fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
         let ends = until(mut vm, NEVER)
         match pause(mut vm, Want { what: BUSY, check: is_idle, on: c, until: ends, breaks: false }) {
             ok(_) => try is_open(mut vm, c),
-            err(e) => fail vm.leave(e, TALK_FRAME, [], [0]),
+            err(e) => fail vm.leave(e, TALK_FRAME, [], [stage]),
         }
+        stage = if vm.peek_i(c, IS_LOST) != 0 { OPENS } else { stage }
+    }
+    if stage == OPENS {
+        if let err(e) = open(mut vm, c) {
+            fail vm.leave(e, TALK_FRAME, [], [stage])
+        }
+    }
+    if stage != HAS_ASKED {
         if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
             if let Line(t) = mut b.value {
                 match what {
@@ -405,14 +486,85 @@ fn answer(vm: mut Vm, c: Ref, what: Question) ! Thrown {
                 }
             }
         }
+        let limit: i64 = if s == NULL { 0 } else { i64(vm.peek_i(s, QUERY_LIMIT)) }
+        let ends = if limit > 0 { vm.now_nanos() + limit * 1000000000 } else { 0 }
+        vm.put_r(c, RUNS, s)
+        vm.put_l(c, RUNS_UNTIL, ends)
     }
     if let err(e) = converse(mut vm, c) {
-        fail vm.leave(e, TALK_FRAME, [], [1])
+        if e != Thrown.Waiting {
+            _ = is_over(mut vm, c)
+        }
+        fail vm.leave(e, TALK_FRAME, [], [HAS_ASKED])
     }
+    let stopped = is_over(mut vm, c)
+    if stopped != 0 {
+        _ = taken(mut vm, c)
+        let words = vm.new_text(if stopped == BY_LIMIT { "Statement cancelled due to timeout or client request" } else { "Statement cancelled due to client request" })
+        let e = vm.new_object(if stopped == BY_LIMIT { MYSQL_TIMEOUT } else { MYSQL_CANCELLED })
+        init_code_cause(mut vm, e, words, NULL, 0, NULL)
+        fail Thrown.Ex(e)
+    }
+}
+
+// Nothing is under way any more. Gives why the server was told to stop with what was.
+fn is_over(vm: mut Vm, c: Ref) -> i32 {
+    let stopped = vm.peek_i(c, STOPPED)
+    vm.put_i(c, STOPPED, 0)
+    vm.put_l(c, RUNS_UNTIL, 0)
+    vm.put_r(c, RUNS, NULL)
+    return stopped
+}
+
+/// Has the server stop with a statement's question, which takes a connection of its own. Each statement of a batch
+/// has been sent by then, and only the one it's at ends.
+//~ pausable
+pub fn stop_asking(vm: mut Vm, c: Ref, s: Ref, why: i32) ! Thrown {
+    var other = NULL
+    if let f = vm.back_to(STOP_FRAME) {
+        other = f.refs[0]
+    }
+    if other == NULL {
+        let (url, info) = (vm.peek_r(c, ADDRESS), vm.peek_r(c, INFO))
+        match connect(mut vm, NULL, url, info) {
+            ok(made) => other = made,
+            err(e) => fail vm.leave(e, STOP_FRAME, [NULL], []),
+        }
+        // Meanwhile it may have ended on its own, and another one be under way.
+        if vm.peek_r(c, RUNS) != s {
+            hang_up(mut vm, other)
+            return
+        }
+        vm.put_i(c, STOPPED, why)
+    }
+    let sql = "KILL QUERY {number_of(vm, c)}"
+    if let err(e) = ask(mut vm, other, sql) {
+        if e != Thrown.Waiting {
+            hang_up(mut vm, other)
+        }
+        fail vm.leave(e, STOP_FRAME, [other], [])
+    }
+    hang_up(mut vm, other)
+}
+
+// The server's number for it.
+fn number_of(vm: Vm, c: Ref) -> u32 {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.id
+        }
+    }
+    return 0
 }
 
 fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
     vm.touch()
+    if vm.peek_i(c, IS_OPENING) != 0 {
+        return false
+    }
+    if vm.peek_i(c, IS_LOST) != 0 {
+        return true
+    }
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = b.value {
             return not t.is_busy()
@@ -432,9 +584,7 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
                 if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
                     if let Line(t) = mut b.value {
                         t.reach = reach_of(address)
-                        if not address.is_empty() {
-                            t.place = address.copy()
-                        }
+                        t.place = address.copy()
                     }
                 }
             },
@@ -498,6 +648,9 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
     // What came during a wait is in the `Talk` by now and may be all there was to wait for, so a
     // thread that goes on ends its wait before it looks at that.
     var goes_on = vm.goes_into(WAIT_FRAME)
+    if vm.goes_into(STOP_FRAME) {
+        try stop_in_time(mut vm, c)
+    }
     loop {
         if not goes_on {
             // One that was cut off here said goodbye to the server instead of what it was at.
@@ -519,8 +672,14 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
         goes_on = false
         let is_there = vm.peek_i(c, IS_THERE) != 0
         let limit = vm.peek_l(c, if is_there { LIMIT } else { OPEN_LIMIT })
-        let ends = until(mut vm, if limit > 0 { limit * 1000000 } else { NEVER })
+        let runs_until = vm.peek_l(c, RUNS_UNTIL)
+        let left = if runs_until != 0 { (runs_until - vm.now_nanos()).max(0) } else { NEVER }
+        let ends = until(mut vm, left.min(if limit > 0 { limit * 1000000 } else { NEVER }))
         if not try pause(mut vm, Want { what: "a database's answer", check: has_news, on: c, until: ends, outside: true, breaks: false }) {
+            if runs_until != 0 and runs_until <= vm.now_nanos() {
+                try stop_in_time(mut vm, c)
+                continue
+            }
             if ends > vm.now_nanos() {
                 fail lost(mut vm, c, IOEXCEPTION, "Calcite can't wait any longer for the database here, since the whole server stands still meanwhile. A scheduled task or another thread can")
             }
@@ -530,10 +689,19 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
     }
     let why = trouble(vm, c)
     if not why.is_empty() {
-        vm.host.socket_close(vm.peek_l(c, SOCKET))
-        vm.put_i(c, IS_CLOSED, 1)
+        gone(mut vm, c)
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, why, NOT_MADE)
     }
+}
+
+// The time of what it's asked is up. If the server can't be told, it's waited for all the same.
+//~ pausable
+fn stop_in_time(vm: mut Vm, c: Ref) ! Thrown {
+    let s = vm.peek_r(c, RUNS)
+    if let err(e) = stop_asking(mut vm, c, s, BY_LIMIT) {
+        _ = try vm.landed(e)
+    }
+    vm.put_l(c, RUNS_UNTIL, 0)
 }
 
 fn trouble(vm: Vm, c: Ref) -> String {
@@ -559,17 +727,28 @@ fn over(vm: mut Vm, c: Ref) -> Thrown {
         return lost(mut vm, c, EOFEXCEPTION, "Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost.")
     }
     if why.contains("resolve") {
-        let to = text_or_none(vm, vm.peek_r(c, ADDRESS))
-        return lost(mut vm, c, UNKNOWN_HOST_EXCEPTION, if let a = address_of(to) { a.host.copy() } else { why })
+        let (host, _) = servers_of(vm, c)[usize.wrap(vm.peek_i(c, SERVER))].copy()
+        return lost(mut vm, c, UNKNOWN_HOST_EXCEPTION, host)
     }
     // Of one that never opened, that's all the server says.
     return lost(mut vm, c, CONNECT_EXCEPTION, if why == "closed" { "Connection refused" } else { why })
 }
 
+// A connection that ended is closed, unless it comes back. While it's being opened it's `open` that knows what
+// becomes of it.
+fn gone(vm: mut Vm, c: Ref) {
+    vm.host.socket_close(vm.peek_l(c, SOCKET))
+    if vm.peek_i(c, IS_OPENING) != 0 {
+        return
+    }
+    let back = vm.peek_i(c, COMES_BACK)
+    let is_kept = back == ALWAYS_COMES_BACK or (back != STAYS_LOST and vm.peek_i(c, COMMITS) != 0)
+    vm.put_i(c, if is_kept { IS_LOST } else { IS_CLOSED }, 1)
+}
+
 // The connection is gone, with what it says of when it last did anything.
 fn lost(vm: mut Vm, c: Ref, class: i32, why: String) -> Thrown {
-    vm.host.socket_close(vm.peek_l(c, SOCKET))
-    vm.put_i(c, IS_CLOSED, 1)
+    gone(mut vm, c)
     let heard = vm.peek_l(c, HEARD)
     let since = vm.now_millis() - vm.peek_l(c, SENT)
     let words: String = if heard == 0 {
@@ -632,14 +811,28 @@ pub fn catalog_of(vm: Vm, c: Ref) -> Ref {
     return vm.peek_r(c, CATALOG)
 }
 
-/// Whether a backslash in a text means only itself on this server.
-pub fn has_plain_backslashes(vm: Vm, c: Ref) -> bool {
+fn status_of(vm: Vm, c: Ref) -> u16 {
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = b.value {
-            return t.status & PLAIN_BACKSLASHES != 0
+            return t.status
         }
     }
-    return false
+    return 0
+}
+
+/// Whether a backslash in a text means only itself on this server.
+pub fn has_plain_backslashes(vm: Vm, c: Ref) -> bool {
+    return status_of(vm, c) & PLAIN_BACKSLASHES != 0
+}
+
+/// How its settings want values written.
+pub fn ways_for(vm: Vm, c: Ref) -> Ways {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.ways.copy()
+        }
+    }
+    return Ways {}
 }
 
 fn version_of(vm: Vm, c: Ref) -> String {
@@ -673,6 +866,8 @@ pub fn statement_held(vm: mut Vm, this: Ref, kind: i32, changes: i32, _holds: i3
     return try statement_of(mut vm, this, kind, changes)
 }
 
+/// `Statement`'s number for how many seconds a question of its may take, or 0.
+pub const QUERY_LIMIT: usize = 2
 /// `Statement`'s number for whether its results go back too, which `jrt.mysql_results` reads.
 pub const KIND: usize = 5
 const FORWARD_ONLY: i32 = 1003
@@ -835,7 +1030,7 @@ pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
         vm.put_l(this, LIMIT, i64(seconds) * 1000)
     }
     var why: Thrown? = none
-    if let err(e) = answer(mut vm, this, Question.Ping) {
+    if let err(e) = answer(mut vm, this, NULL, Question.Ping) {
         why = some(e)
     }
     vm.put_l(this, LIMIT, limit)
@@ -844,6 +1039,8 @@ pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
         return true
     }
     _ = try vm.landed(e)
+    // Whoever asks makes another one then.
+    vm.put_i(this, IS_CLOSED, 1)
     return false
 }
 
@@ -857,9 +1054,17 @@ pub fn only_reads(vm: Vm, this: Ref) -> bool ! Thrown {
 pub fn set_only_reads(vm: mut Vm, this: Ref, v: bool) ! Thrown {
     try is_open(mut vm, this)
     if v != (vm.peek_i(this, ONLY_READS) != 0) {
-        _ = try ask(mut vm, this, "SET SESSION TRANSACTION READ {if v { "ONLY" } else { "WRITE" }}")
+        _ = try ask(mut vm, this, only_reads_text(v))
         vm.put_i(this, ONLY_READS, if v { 1 } else { 0 })
     }
+}
+
+fn only_reads_text(v: bool) -> String {
+    return "SET SESSION TRANSACTION READ {if v { "ONLY" } else { "WRITE" }}"
+}
+
+fn level_text(words: str) -> String {
+    return "SET SESSION TRANSACTION ISOLATION LEVEL {words}"
 }
 
 //@ com/mysql/cj/jdbc/ConnectionImpl.getCatalog()Ljava/lang/String;
@@ -875,7 +1080,7 @@ pub fn set_catalog(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
         fail sql_error(mut vm, SQLEXCEPTION, "Catalog can not be null", WRONG_USE)
     }
     let text = try vm.text(name)
-    try answer(mut vm, this, Question.Database(text))
+    try answer(mut vm, this, NULL, Question.Database(text))
     for a in taken(mut vm, this) {
         if let Failed(f) = a {
             fail refused(mut vm, f)
@@ -933,7 +1138,8 @@ pub fn set_isolation(vm: mut Vm, this: Ref, level: i32) ! Thrown {
     try is_open(mut vm, this)
     for (number, words) in LEVELS {
         if number == level {
-            _ = try ask(mut vm, this, "SET SESSION TRANSACTION ISOLATION LEVEL {words}")
+            _ = try ask(mut vm, this, level_text(words))
+            vm.put_i(this, LEVEL, level)
             return
         }
     }

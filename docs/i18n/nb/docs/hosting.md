@@ -118,6 +118,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `motd`, `server-icon.png` | Serverdataene |
 | `bug-report-link` | Serverlenkene |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Den gamle resource packen fjernes, og den nye tilbys. Avslår spilleren en påkrevd pakke, blir spilleren koblet fra, slik som ved innlogging |
+| Pakken laget av `assets/`-mappene til plugins, `plugin-resource-pack-assets` | Er innholdet endret, fjernes den gamle pakken, og den nye tilbys. Ellers beholder spillerne den de har |
 | `max-world-size`, world borderen | World borderen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |

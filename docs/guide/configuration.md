@@ -246,7 +246,7 @@ Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust 
 
 Plugins can give players resource packs in two ways. Players download both from the game's own port, so there's nothing to set up.
 
-**The pack made from plugins' `assets/` folders** is offered to every player who joins, separately from the server's `resource-pack`. A player can decline it. Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. A plugin reload replaces the pack if its contents change. Vanilla `/reload` doesn't rebuild it. To go without the pack, set `plugin-resource-pack-assets` to `false`.
+**The pack made from plugins' `assets/` folders** is offered to every player who joins, separately from the server's `resource-pack`. A player can decline it. Calcite merges `assets/` from enabled plugins' bundles or source folders. If two plugins supply the same path, the last loaded wins and Calcite logs the conflict. After a plugin reload or a hot restart, the players who are online get a new pack only if its contents changed. Vanilla `/reload` doesn't rebuild it. To go without the pack, set `plugin-resource-pack-assets` to `false`.
 
 **Packs a plugin publishes** while the server runs go to the players the plugin gives the address to. For plugin authors, see [Resource packs](../plugins/resource-packs.md).
 

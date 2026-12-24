@@ -1,0 +1,428 @@
+/// Checks the events of a whole world and of what's around its players (CAL-2839) on a live server,
+/// natively and on Wasmtime: a game rule and a clock that a command, a plugin or a night slept through
+/// changes, water that sinks once nothing feeds it, what sculk hears, the chunks a player is sent and
+/// leaves behind, and a chunk's entities that come and go. Each that can be is let be, stopped, and
+/// changed.
+module test.plugin_world_events
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, chunks_received, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+// What it does with a block's change goes by the block two below: red concrete cancels, and blue
+// concrete changes it.
+const LOOKOUT: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Text}
+import std.nbt.{Tag, encode_any, parse_snbt}
+
+@plugin(id: "lookout", api: "1.21")
+pub struct Lookout {
+    rule: Rule
+    skip: Skip
+    sink: Sink
+    murmur: Murmur
+    view: View
+    arrive: Arrive
+    change: Change
+}
+
+fn text(e: Event, name: str) -> String ! AbiError {
+    if let Tag.String(said) = e.fields.find(name) { return said.copy() }
+    fail AbiError { code: -1 }
+}
+
+fn field(e: Event, name: str) -> Tag {
+    if let v = e.fields.find(name) { return v.copy() }
+    return Tag.End
+}
+
+fn whoever(e: Event) -> str {
+    return if e.fields.contains("actor") { "somebody" } else { "nobody" }
+}
+
+// The number of fall damage stays, and the speed of random ticks is never more than 4.
+@on("rule_change")
+pub fn rule(ctx: GlobalCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let bad = AbiError { code: -1 }
+    let name = try text(e, "rule")
+    let was = e.get<i32>("was") else fail bad
+    let value = e.get<i32>("value") else fail bad
+    try ctx.log(LOG_LEVEL_INFO, "rule {name} {was} > {value} {try text(e, "reason")} by {whoever(e)}")
+    if name == "fall_damage" { try Event.cancel(ctx, true) }
+    if name == "random_tick_speed" and value > 4 { try e.set(ctx, "value", 4) }
+}
+
+// A clock doesn't jump by 77, and only half of 500.
+@on("time_skip")
+pub fn skip(ctx: GlobalCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let bad = AbiError { code: -1 }
+    let time = e.get<i64>("time") else fail bad
+    let amount = e.get<i64>("amount") else fail bad
+    try ctx.log(LOG_LEVEL_INFO, "skip {try text(e, "clock")} {time} + {amount} {try text(e, "reason")}")
+    if amount == 77 { try Event.cancel(ctx, true) }
+    if amount == 500 { try e.set(ctx, "amount", 250i64) }
+}
+
+fn marked(ctx: RegionCtx, e: Event, at: BlockPos) -> String ! AbiError {
+    let world = World { raw: e.get<u64>("world") ?? 0 }
+    let mark = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: at.x, y: at.y - 2, z: at.z }))
+    if mark == "minecraft:red_concrete" { try Event.cancel(ctx, true) }
+    return mark
+}
+
+@on("fluid_change")
+pub fn sink(ctx: RegionCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let bad = AbiError { code: -1 }
+    let at = e.get<BlockPos>("pos") else fail bad
+    let was = e.get<u32>("was") else fail bad
+    let to = e.get<u32>("state") else fail bad
+    if (try ctx.block_get(World { raw: e.get<u64>("world") ?? 0 }, at)) != was { fail bad }
+    try ctx.log(LOG_LEVEL_INFO, "sink {at.x},{at.y},{at.z} {try ctx.block_state_name(was)} > {try ctx.block_state_name(to)} by {e.get<i32>("cause") ?? -1}")
+    if (try marked(ctx, e, at)) == "minecraft:blue_concrete" { try e.set(ctx, "state", try ctx.block_state_resolve("minecraft:gold_block")) }
+}
+
+@on("game_event")
+pub fn murmur(ctx: RegionCtx, given: Event) ! AbiError {
+    var e = given.copy()
+    let bad = AbiError { code: -1 }
+    let name = try text(e, "event")
+    if name != "minecraft:block_activate" { return }
+    let at = e.get<BlockPos>("pos") else fail bad
+    let radius = e.get<i32>("radius") else fail bad
+    let Tag.List(exact) = field(e, "at") else fail bad
+    try ctx.log(LOG_LEVEL_INFO, "murmur {at.x},{at.y},{at.z} {exact.len()} heard {radius} by {whoever(e)}")
+    if (try marked(ctx, e, at)) == "minecraft:blue_concrete" { try e.set(ctx, "radius", 0) }
+}
+
+@on("chunk_view")
+pub fn view(ctx: RegionCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let Tag.Compound(all) = field(e, "chunks") else fail bad
+    let Tag.IntArray(places) = all.find("chunks") else fail bad
+    let sent = e.get<bool>("sent") else fail bad
+    for i in 0..places.len() / 2 {
+        try ctx.log(LOG_LEVEL_INFO, "{if sent { "sent" } else { "left" }} [{places[i * 2]} {places[i * 2 + 1]}]")
+    }
+}
+
+@on("chunk_entities")
+pub fn arrive(ctx: GlobalCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let x = e.get<i32>("x") else fail bad
+    let z = e.get<i32>("z") else fail bad
+    let came = e.get<bool>("loaded") else fail bad
+    let Tag.List(all) = field(e, "entities") else fail bad
+    if x == 60 { try ctx.log(LOG_LEVEL_INFO, "entities of {x} {z} {if came { "came" } else { "went" }}: {all.len()}") }
+}
+
+@command("change")
+pub fn change(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let ok(world) = ctx.world_by_name("minecraft:overworld") else fail Text.plain("no world.")
+    let ok(tag) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    var out: List<u8> = []
+    encode_any(tag, mut out)
+    if let err(e) = ctx.world_change(world, out) { fail Text.plain("refused {e.code}.") }
+    return Text.plain("changed.")
+}
+"#
+
+// The X each of the three places starts at, 4 east of the edge of a section.
+const LEFT: i32 = 4
+const STOPPED: i32 = 36
+const CHANGED: i32 = 68
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("lookout")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Adds what the plugin said since the last time to `lines`.
+fn listen(rig: mut Rig, lines: mut List<String>) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+}
+
+// Ticks till the plugin has said something that starts with `front`, and gives that line, or nothing.
+fn heard(rig: mut Rig, lines: mut List<String>, front: String, most: i32) -> String {
+    var i = 0
+    while i < most {
+        listen(mut rig, mut lines)
+        for line in lines { if line.starts_with(front) { return line.copy() } }
+        rig.tick_n(5)
+        i += 5
+    }
+    check(false, "nothing said of {front} in {most} ticks, only:\n{lines[..lines.len().min(40)].copy().join("\n")}")
+    return String()
+}
+
+fn says(rig: mut Rig, lines: mut List<String>, line: String) {
+    let said = heard(mut rig, mut lines, line.copy(), 40)
+    check(said.is_empty() or said == line, "it said {said} and not {line}")
+}
+
+fn answers(rig: mut Rig, question: str, reply: str) {
+    let said = answer(mut rig, String(question))
+    check(said.contains(reply), "{question} says {said} and not {reply}")
+}
+
+fn holds(rig: mut Rig, x: i32, y: i32, z: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} minecraft:{block}").contains("Test passed")
+}
+
+fn mark(rig: mut Rig, x: i32, y: i32, z: i32) {
+    if x >= CHANGED { rig.console("setblock {x} {y - 2} {z} minecraft:blue_concrete") }
+    else if x >= STOPPED { rig.console("setblock {x} {y - 2} {z} minecraft:red_concrete") }
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    var lines: List<String> = []
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule advance_weather false", "time set 6000"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode creative Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    // Farther than players keep chunks ticking on this server.
+    rig.console(String("forceload add 0 0 95 63"))
+    rig.tick_n(5)
+
+    chunks(mut rig, steve, mut lines)
+    rules(mut rig, mut lines)
+    clocks(mut rig, mut lines)
+    water(mut rig, mut lines)
+    sculk(mut rig, steve, mut lines)
+    entities(mut rig, mut lines)
+    night(mut rig, steve, mut lines)
+
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: game rules, clocks, water, sculk, chunks and their entities told of, stopped and changed")
+}
+
+// Ticks till the chunk `at` is sent to Steve, whose client says each time that it has those before it,
+// since only so many go out without that.
+fn comes(rig: mut Rig, steve: usize, lines: mut List<String>, at: str) {
+    for _ in 0..40 {
+        rig.send(steve, chunks_received())
+        rig.tick_n(5)
+        listen(mut rig, mut lines)
+        if lines.any(|l| l.starts_with("sent [{at}]")) { return }
+    }
+    check(false, "the chunk {at} wasn't told of as sent, only {lines.len()} others")
+}
+
+// The chunks round a player are sent, and those they leave are left behind.
+fn chunks(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    comes(mut rig, steve, mut lines, "0 0")
+    listen(mut rig, mut lines)
+    check(not lines.any(|l| l.starts_with("left ")), String("a chunk was left behind before Steve went anywhere"))
+    lines.clear()
+    rig.console(String("tp Steve 640.5 -60 0.5"))
+    rig.accept_pending(steve)
+    _ = heard(mut rig, mut lines, String("left [0 0]"), 40)
+    comes(mut rig, steve, mut lines, "40 0")
+    rig.console(String("tp Steve 0.5 -60 0.5"))
+    rig.accept_pending(steve)
+    lines.clear()
+    comes(mut rig, steve, mut lines, "0 0")
+}
+
+fn rules(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("gamerule keep_inventory true"))
+    says(mut rig, mut lines, String("rule keep_inventory 0 > 1 command by nobody"))
+    answers(mut rig, "gamerule keep_inventory", "true")
+    rig.console(String("gamerule fall_damage false"))
+    says(mut rig, mut lines, String("rule fall_damage 1 > 0 command by nobody"))
+    answers(mut rig, "gamerule fall_damage", "true")
+    rig.console(String("execute as Steve run gamerule random_tick_speed 90"))
+    says(mut rig, mut lines, String("rule random_tick_speed 3 > 90 command by somebody"))
+    answers(mut rig, "gamerule random_tick_speed", "4")
+    // One a plugin changes, and one it has already.
+    lines.clear()
+    answers(mut rig, "lookout:change \{act:rule,rule:keep_inventory,value:0\}", "changed")
+    says(mut rig, mut lines, String("rule keep_inventory 1 > 0 plugin by nobody"))
+    answers(mut rig, "gamerule keep_inventory", "false")
+    lines.clear()
+    answers(mut rig, "lookout:change \{act:rule,rule:keep_inventory,value:0\}", "changed")
+    rig.tick_n(3)
+    listen(mut rig, mut lines)
+    check(lines.is_empty(), "a rule that stays was told of: {lines.join("; ")}")
+    rig.console(String("gamerule random_tick_speed 0"))
+}
+
+fn clocks(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("time set 1000"))
+    says(mut rig, mut lines, String("skip minecraft:overworld 6000 + -5000 command"))
+    answers(mut rig, "time query time", "1000")
+    rig.console(String("time add 77"))
+    says(mut rig, mut lines, String("skip minecraft:overworld 1000 + 77 command"))
+    answers(mut rig, "time query time", "1000")
+    rig.console(String("time add 500"))
+    says(mut rig, mut lines, String("skip minecraft:overworld 1000 + 500 command"))
+    answers(mut rig, "time query time", "1250")
+    rig.console(String("time set noon"))
+    says(mut rig, mut lines, String("skip minecraft:overworld 1250 + 4750 command"))
+    answers(mut rig, "time query time", "6000")
+    answers(mut rig, "lookout:change \{act:time,time:9000L\}", "changed")
+    says(mut rig, mut lines, String("skip minecraft:overworld 6000 + 3000 plugin"))
+    answers(mut rig, "time query time", "9000")
+}
+
+// Water in a trench, whose source goes away.
+fn water(rig: mut Rig, lines: mut List<String>) {
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("fill {x} -60 19 {x + 4} -60 21 minecraft:stone")
+        rig.console("fill {x + 1} -60 20 {x + 3} -60 20 minecraft:air")
+        rig.console("setblock {x + 1} -60 20 minecraft:water")
+    }
+    rig.tick_n(40)
+    for x in [LEFT, STOPPED, CHANGED] {
+        check(holds(mut rig, x + 3, -60, 20, "water[level=2]"), "no water flowed at {x + 3}")
+        mark(mut rig, x + 2, -60, 20)
+    }
+    listen(mut rig, mut lines)
+    check(not lines.any(|l| l.starts_with("sink ")), String("water sank as it flowed"))
+    for x in [LEFT, STOPPED, CHANGED] { rig.console("setblock {x + 1} -60 20 minecraft:stone") }
+    for x in [LEFT, STOPPED, CHANGED] {
+        let sunk = heard(mut rig, mut lines, "sink {x + 2},-60,20 ", 60)
+        check(sunk.contains("minecraft:water[level=1] > ") and sunk.ends_with(" by 13"), sunk)
+    }
+    rig.tick_n(60)
+    check(holds(mut rig, LEFT + 2, -60, 20, "air") and holds(mut rig, LEFT + 3, -60, 20, "air"), String("the water the plugin let go is still there"))
+    check(holds(mut rig, STOPPED + 2, -60, 20, "water[level=1]") and holds(mut rig, STOPPED + 3, -60, 20, "water[level=2]"), String("the water the plugin kept is gone"))
+    check(holds(mut rig, CHANGED + 2, -60, 20, "gold_block"), String("the water the plugin had turn to gold didn't"))
+}
+
+// An empty dispenser clicks, 6 blocks from a sensor in the next section.
+fn sculk(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("setblock {x - 6} -60 40 minecraft:sculk_sensor")
+        mark(mut rig, x, -60, 40)
+        rig.console("setblock {x} -60 40 minecraft:dispenser[facing=up]")
+    }
+    rig.tick_n(60)
+    for x in [LEFT, STOPPED, CHANGED] { rig.console("setblock {x} -60 41 minecraft:redstone_block") }
+    var woke: List<i32> = []
+    for _ in 0..30 {
+        rig.tick()
+        for x in [LEFT, STOPPED, CHANGED] {
+            if not woke.contains(x) and holds(mut rig, x - 6, -60, 40, "sculk_sensor[sculk_sensor_phase=active]") { woke.push(x) }
+        }
+    }
+    for x in [LEFT, STOPPED, CHANGED] { says(mut rig, mut lines, "murmur {x},-60,40 3 heard 16 by nobody") }
+    check(woke == [LEFT], "the sensors at {woke} heard, and not only the first")
+
+    rig.console("setblock {LEFT} -60 44 minecraft:lever[face=floor,facing=north]")
+    rig.console("tp Steve {LEFT}.5 -60 46.5 180 0")
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    use(mut rig, steve, (LEFT, -60, 44), 1)
+    says(mut rig, mut lines, "murmur {LEFT},-60,44 3 heard 16 by somebody")
+}
+
+fn use(rig: mut Rig, steve: usize, at: (i32, i32, i32), sequence: i32) {
+    rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: at.0, y: at.1, z: at.2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(3)
+}
+
+fn entities(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("forceload add 960 960"))
+    says(mut rig, mut lines, String("entities of 60 60 came: 0"))
+    for x in [963, 966] { rig.console("summon minecraft:armor_stand {x}.5 -60 963.5") }
+    rig.tick_n(5)
+    rig.console(String("forceload remove 960 960"))
+    let went = heard(mut rig, mut lines, String("entities of 60 60 went"), 1200)
+    check(went.ends_with(": 2"), went)
+    lines.clear()
+    rig.console(String("forceload add 960 960"))
+    says(mut rig, mut lines, String("entities of 60 60 came: 2"))
+}
+
+// Steve sleeps, and the clock goes on to the morning.
+fn night(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    rig.console(String("time set 14000"))
+    rig.console(String("gamerule advance_time true"))
+    rig.console("setblock {LEFT} -60 50 minecraft:red_bed[facing=south,part=foot]")
+    rig.console("setblock {LEFT} -60 51 minecraft:red_bed[facing=south,part=head]")
+    rig.console("tp Steve {LEFT + 1}.5 -60 50.5 90 0")
+    rig.accept_pending(steve)
+    rig.tick_n(20)
+    lines.clear()
+    use(mut rig, steve, (LEFT, -60, 50), 2)
+    let slept = heard(mut rig, mut lines, String("skip minecraft:overworld 14"), 200)
+    check(slept.ends_with(" sleep"), slept)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WORLD_EVENTS_DIR") {
+        exercise(dir, variable("CALCITE_WORLD_EVENTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_WORLD_EVENTS_FIXTURES")
+    let publish = "CALCITE_BUILD_WORLD_EVENTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["lookout"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "lookout", String(LOOKOUT), "\"events\", \"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.21"), "building lookout needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_world_events").env("CALCITE_WORLD_EVENTS_DIR", dir.copy()).env("CALCITE_WORLD_EVENTS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

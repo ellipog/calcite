@@ -159,6 +159,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.21 起。 |
+| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.21 起。 |
+| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.21 起。 |
+| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.21 起。 |
+| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.21 起。 |
 
 ## player_chat
 
@@ -386,6 +391,13 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `kind` | `str` | 否 | 它的类型，例如 `minecraft:zombie`。1.21 起的宿主会发送。 可选。 |
 | `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。1.21 起的宿主会发送。 可选。 |
 | `at` | `vec3` | 否 | 它出现的位置。1.21 起的宿主会发送。 可选。 |
+| `placer` | [`handle:player`](README.md#handles) | 否 | 放置它的玩家，适用于由物品放置的实体：画、物品展示框、船、矿车、盔甲架、末地水晶或坐垫。1.21 起的宿主会发送。 可选。 |
+| `on` | `block_pos` | 否 | `placer` 放置时所对的方块。1.21 起的宿主会发送。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。1.21 起的宿主会发送。 可选。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。1.21 起的宿主会发送。 可选。 |
+| `stack` | `item` | 否 | `placer` 手持的物品。1.21 起的宿主会发送。 可选。 |
+| `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.21 起的宿主会发送。 可选。 |
+| `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -511,7 +523,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_target
 
-生物正在选择新目标。服务器目前还不会触发此事件。
+生物即将选定目标，或放弃现有目标。取消会让它保持原样，处理函数也可以给它换一个目标。猪灵、村民等依靠记忆行动的生物不会触发。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -521,6 +533,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
 | `target` | [`handle:entity`](README.md#handles) | 是 | 新目标；没有目标时省略。 可选。 |
+| `was` | [`handle:entity`](README.md#handles) | 否 | 现有目标；没有时省略。1.21 起的宿主会发送。 可选。 |
+| `why` | `str` | 否 | 原因：`closest_player`、`closest_entity`、`target_attacked_entity`、`target_attacked_nearby_entity`、`target_attacked_owner`、`owner_attacked_target`、`defend_village`、`collision` 或 `reinforcement_target`；放弃目标时为 `forgot_target` 或 `target_died`。1.21 起的宿主会发送。 可选。 |
 
 ## portal_use
 
@@ -1346,6 +1360,21 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `item` | `item` | 否 | 玩家吃的东西。 可选。 |
 | `why` | `str` | 否 | `eat`、`hunger` 或 `effect`。 |
 
+## entity_combust
+
+生物或玩家刚被点燃，还没开始燃烧。取消会恢复到之前的着火状态，通常是没有着火。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 85 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 着火者。 |
+| `seconds` | `f32` | 是 | 燃烧的秒数，尚未因盔甲缩短。 |
+| `by` | [`handle:entity`](README.md#handles) | 否 | 点燃它的实体，例如着火的僵尸、箭或闪电。 可选。 |
+| `why` | `str` | 否 | `entity`、`fire`、`lava` 或 `sun`。 |
+
 ## player_fish
 
 玩家抛出或收回钓鱼竿。取消抛竿后浮漂不会进入世界；取消其他情况会让浮漂留在原处。
@@ -1407,6 +1436,128 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 看不到它的玩家。 |
 | `uuid` | `str` | 否 | 被隐藏者的 UUID，小写并带连字符。 |
 | `hidden` | `bool` | 否 | 该玩家是否不再能看到它。 |
+
+## entity_interact
+
+玩家以外的实体站在方块上、处于方块中或在方块旁边，即将触发该方块。取消会让方块保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 90 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `how` | `str` | 否 | 所做的事：踩压力板（`plate`）、按木按钮（`button`）、触动绊线（`tripwire`）、压弯垂滴叶（`dripleaf`）、让矿石发光（`ore`）、开门（`door`）、踩坏耕地（`trample`）或踩到蛋（`egg`）。 |
+
+## entity_mount
+
+实体或玩家骑上另一个实体，或从上面下来。`asked` 为真时，取消可以阻止。否则它照样会发生，或已经发生。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 91 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 骑乘者。 |
+| `vehicle` | [`handle:entity`](README.md#handles) | 否 | 被骑乘的实体。 |
+| `on` | `bool` | 否 | 是否为骑上。 |
+| `asked` | `bool` | 否 | 取消是否能够阻止。 |
+
+## vehicle_damage
+
+船或矿车即将因攻击、弹射物或爆炸受到伤害。如果会因此损坏，事件会带着 `breaks` 再来一次，取消那一次可以让它保持完好。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 92 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 船或矿车。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
+| `amount` | `f32` | 是 | 伤害。`breaks` 为真时更改它没有作用。 |
+| `breaks` | `bool` | 否 | 是否即将损坏。 |
+
+## hanging_break
+
+画、物品展示框、拴绳结或坐垫即将损坏，或者展示框中的物品即将被打落。取消会让它保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 94 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 挂在那里的实体。 |
+| `cause` | `str` | 否 | 失去支撑时为 `physics`，位置被占时为 `obstruction`，此外有 `entity`、`explosion` 和 `default`。 |
+| `by` | [`handle:entity`](README.md#handles) | 否 | 使它损坏的实体。 可选。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 受到伤害时的伤害类型。 可选。 |
+| `item` | `bool` | 否 | 是否只打落展示框中的物品，展示框本身留下。 |
+
+## entity_leash
+
+实体的拴绳即将系到某处，或者脱落。由玩家操作时，取消可以阻止。否则它已经发生。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 96 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 被拴住的实体。 |
+| `holder` | [`handle:entity`](README.md#handles) | 否 | 拴绳所系的对象：玩家或栅栏上的绳结。拴绳脱落时省略。 可选。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 执行操作的玩家。 可选。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 玩家使用的手。 可选。 |
+| `why` | `str` | 否 | `tie`；脱落时为 `player`、`distance` 或 `holder_gone`。 |
+
+## entity_tame
+
+玩家驯服了生物。取消会让它保持野生，就像没有成功一样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 97 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `owner` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+
+## creeper_charge
+
+闪电即将使苦力怕充能。取消会让它保持原样，但它仍会受到伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 98 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 苦力怕。 |
+| `bolt` | [`handle:entity`](README.md#handles) | 否 | 闪电。 可选。 |
+
+## entity_knockback
+
+攻击或爆炸即将击退生物或玩家。取消会让其运动保持原样。没有产生变化的击退（例如被抵抗）以及盔甲架的击退不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 99 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 被击退者。 |
+| `by` | [`handle:entity`](README.md#handles) | 否 | 造成者：攻击者，或射出命中物的实体。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `by` 不同时提供，例如箭。 可选。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 所属攻击的伤害类型。 可选。 |
+| `why` | `str` | 否 | 任何攻击都有的击退为 `hurt`，疾跑或魔咒附加的为 `attack`，此外有 `sweep`、`shield`，箭自身的为 `projectile`，以及 `explosion`。 |
+| `strength` | `f64` | 否 | 强度，尚未计入抗性。 |
+| `push` | `vec3` | 是 | 对其运动的增量，单位为每 tick 方块数。 |
 
 ## client_payload
 
@@ -2007,8 +2158,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
 | `pos` | `block_pos` | 否 | 该发射器或投掷器。 |
-| `item` | `item` | 是 | 所抽中物品的一个。换成其他物品时改用该物品，并消耗一个所抽中的物品。 |
+| `item` | `item` | 是 | 所抽中物品的一个。换成作用相同的其他物品时改用该物品，并消耗一个所抽中的物品。换成作用不同的物品时则单独发射它：事件会为它再次触发，且不消耗任何物品。 |
 | `slot` | `i32` | 否 | 所在的槽位，0 到 8。 |
+| `count` | `i32` | 否 | 该槽位中的数量。 |
+| `behavior` | `str` | 否 | 对它的处理方式，例如 `minecraft:shoot_projectile` 或 `minecraft:drop_item`。 |
+| `to` | `block_pos` | 否 | 其前方的方块。 |
 | `dropper` | `bool` | 否 | 是否为投掷器。 |
 | `velocity` | `vec3` | 是 | 物品飞出的速度，仅在掉落时有。 可选。 |
 | `wearer` | `nbt` | 否 | 将穿上它的实体（仅在有时），为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
@@ -2096,6 +2250,133 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
 | `from` | `block_pos` | 否 | 点燃它的发射器（如果有）。 可选。 |
+
+## chunk_view
+
+向玩家发送了区块，或者玩家离开了一些区块，其客户端会忘掉它们。该事件在刻末触发，因此插件此时自行发送的内容会在这些区块之后到达。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 区块所在的世界。 |
+| `sent` | `bool` | 否 | 是否为发送；否则为离开。 |
+| `chunks` | `nbt` | 否 | `chunks`，每个区块两个整数：以区块为单位的 X 和 Z。 |
+
+## game_event
+
+发生了幽匿感测体、监守者和悦灵能听到的事情，例如脚步或放置方块。取消后它们都不会听到，而已发生的事情保持不变。该事件触发非常频繁，请尽量少做处理。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 所在的方块。 |
+| `at` | `vec3` | 否 | 确切位置。 |
+| `event` | `str` | 否 | 游戏事件，例如 `minecraft:step`。 |
+| `radius` | `i32` | 是 | 可被听到的距离，以方块为单位，最大为 128。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## rule_change
+
+命令、玩家或插件即将更改一条游戏规则。取消后规则保持不变。插件所做的更改在该刻结束后触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 更改者所在的世界。规则在所有世界中都会改变。 |
+| `rule` | `str` | 否 | 规则，例如 `keep_inventory`。 |
+| `was` | `i32` | 否 | 当前值。开关类规则为 1 或 0。 |
+| `value` | `i32` | 是 | 将变为的值。规则不允许的值会变为最接近的允许值。 |
+| `reason` | `str` | 否 | `command`、来自客户端规则界面的 `screen`，或 `plugin`。 |
+| `actor` | `nbt` | 否 | 更改它的玩家或实体，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## time_skip
+
+世界的时钟即将跳变，原因是命令、插件或所有人都睡过了夜晚。取消后时钟保持不变。插件所做的更改在该刻结束后触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家睡觉的世界、插件更改的世界，或命令执行者所在的世界。 |
+| `clock` | `str` | 否 | 时钟，例如 `minecraft:overworld`。 |
+| `reason` | `str` | 否 | `command`、`sleep` 或 `plugin`。 |
+| `time` | `i64` | 否 | 时钟当前的刻数。 |
+| `amount` | `i64` | 是 | 跳变的刻数，小于 0 时为倒退。 |
+
+## chunk_entities
+
+某个区块的实体进入了世界，或者即将被保存并随区块离开世界。它们可能在 `chunk_load` 之后若干刻才到达；没有实体的区块也会触发该事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `x` | `i32` | 否 | 区块的 X 坐标，以区块为单位。 |
+| `z` | `i32` | 否 | 区块的 Z 坐标，以区块为单位。 |
+| `loaded` | `bool` | 否 | 是否为进入；否则为离开。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | 否 | 其中的实体。 |
+
+## fluid_change
+
+不再有来源的水或熔岩即将降低或干涸。取消后其高度保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该流体。 |
+| `was` | `u32` | 否 | 其运行时方块状态 ID。 |
+| `state` | `u32` | 是 | 变化后的运行时方块状态 ID。 |
+| `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
+| `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
+| `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## world_load
+
+服务器运行期间打开了一个世界。打开它的调用结束后触发，打开它的插件也会收到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 该世界。 |
+| `name` | `str` | 否 | 它的 ID。 |
+| `plugin` | `str` | 否 | 打开它的插件的 ID。 |
+
+## world_unload
+
+服务器运行期间关闭了一个世界，它已不再存在。关闭它的调用结束后触发，关闭它的插件也会收到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它原来的句柄。 |
+| `name` | `str` | 否 | 它的 ID。 |
+| `plugin` | `str` | 否 | 关闭它的插件的 ID。 |
 
 ## lectern_take
 

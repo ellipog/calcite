@@ -118,6 +118,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `motd`, `server-icon.png` | The server's data |
 | `bug-report-link` | The server's links |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | The old pack taken away and the new one offered. Declining a required pack disconnects, as it does at login |
+| The pack made from plugins' `assets/` folders, `plugin-resource-pack-assets` | Where its contents changed, the old pack taken away and the new one offered. Otherwise players keep the one they have |
 | `max-world-size`, the world border | The world border |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Their chunks again, nearest first, as much data as when they join. With `hide-ores-decoys` on every hot restart does this, as each process places its own decoys |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
