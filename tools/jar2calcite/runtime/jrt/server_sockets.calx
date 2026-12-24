@@ -1,0 +1,455 @@
+module jrt.server_sockets
+
+import jrt.addresses.{any_address, ip_text, is_any, new_socket, socket_address, to_string as address_text}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BIND_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SERVER_SOCKET, SERVER_SOCKET_FACTORY_IMPL, SOCKET, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION}
+import jrt.jobs.{NEVER, pause, until}
+import jrt.sockets.{can_wait, joins}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{ACCEPT_FRAME, BIND_FRAME}
+
+// `java.net.ServerSocket`, over the server's own ports (D2950). The operator may say which ones a plugin can listen on,
+// and any other is refused as one the system keeps for itself is. Connections come between two ticks, so a thread that
+// waits for one goes on in a later tick. On the server's own it holds the server up, as in Java.
+
+const TOO_LONG: str = "Calcite can't wait any longer for a connection here, since the whole server stands still meanwhile. A scheduled task or another thread can"
+
+// A ServerSocket: the InetAddress it's bound to, or null, and its channel, or null. The server's number for its port, what it is and has been, how
+// long `accept` waits, the port, and the size of a buffer.
+const ADDRESS: usize = 0
+const CHANNEL: usize = 1
+const NUMBER: usize = 0
+const STATE: usize = 1
+const PATIENCE: usize = 2
+const PORT: usize = 3
+const IN_ROOM: usize = 4
+
+const IS_BOUND: i32 = 1
+const IS_CLOSED: i32 = 2
+const NO_REUSE: i32 = 4
+
+fn has(vm: Vm, this: Ref, bit: i32) -> bool {
+    return vm.peek_i(this, STATE) & bit != 0
+}
+
+fn put(vm: mut Vm, this: Ref, bit: i32, on: bool) {
+    let was = vm.peek_i(this, STATE)
+    vm.put_i(this, STATE, if on { was | bit } else { was & ~bit })
+}
+
+fn trouble(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(SOCKET_EXCEPTION, why)
+}
+
+fn wrong(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why)
+}
+
+fn open(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, IS_CLOSED) {
+        fail trouble(mut vm, String("Socket is closed"))
+    }
+}
+
+//@ java/net/ServerSocket.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    vm.put_i(this, IN_ROOM, 65536)
+    vm.put_i(this, PORT, -1)
+}
+
+//@ java/net/ServerSocket.<init>(I)V
+//~ pausable
+pub fn init_at(vm: mut Vm, this: Ref, port: i32) ! Thrown {
+    try init_in(mut vm, this, port, 50, NULL)
+}
+
+//@ java/net/ServerSocket.<init>(II)V
+//~ pausable
+pub fn init_with(vm: mut Vm, this: Ref, port: i32, backlog: i32) ! Thrown {
+    try init_in(mut vm, this, port, backlog, NULL)
+}
+
+//@ java/net/ServerSocket.<init>(IILjava/net/InetAddress;)V
+//~ pausable
+pub fn init_in(vm: mut Vm, this: Ref, port: i32, _backlog: i32, address: Ref) ! Thrown {
+    if not vm.goes_on() {
+        if port < 0 or port > 65535 {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Port value out of range: {port}")
+        }
+        init(mut vm, this)
+    }
+    if let err(e) = open_at(mut vm, this, address, port) {
+        if e != Thrown.Waiting {
+            put(mut vm, this, IS_CLOSED, true)
+        }
+        fail e
+    }
+}
+
+//@ java/net/ServerSocket.bind(Ljava/net/SocketAddress;)V
+//~ pausable
+pub fn bind(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try bind_with(mut vm, this, to, 50)
+}
+
+//@ java/net/ServerSocket.bind(Ljava/net/SocketAddress;I)V
+//~ pausable
+pub fn bind_with(vm: mut Vm, this: Ref, to: Ref, _backlog: i32) ! Thrown {
+    if not vm.goes_on() {
+        try open(mut vm, this)
+        if has(vm, this, IS_BOUND) {
+            fail trouble(mut vm, String("Already bound"))
+        }
+        if to != NULL and not vm.is_a(to, INET_SOCKET_ADDRESS) {
+            fail wrong(mut vm, "Unsupported address type")
+        }
+        if to != NULL and try socket_address(vm, to) == NULL {
+            fail trouble(mut vm, String("Unresolved address"))
+        }
+    }
+    let address = if to == NULL { NULL } else { try socket_address(vm, to) }
+    let port = if to == NULL { 0 } else { vm.peek_i(to, 0) }
+    try open_at(mut vm, this, address, port)
+}
+
+/// The address and port as the server takes them: `*` for every address, which Java's `0.0.0.0` and `::` are, and null.
+pub fn place(vm: mut Vm, address: Ref, port: i32) -> String ! Thrown {
+    if address == NULL or try is_any(mut vm, address) {
+        return "*:{port}"
+    }
+    let ip = (try ip_text(vm, address)) else fail trouble(mut vm, String("Unresolved address"))
+    return if ip.contains(":") { "[{ip}]:{port}" } else { "{ip}:{port}" }
+}
+
+fn is_answered(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    let state = vm.host.port_state(vm.peek_l(this, NUMBER))
+    return state.port >= 0 or not state.why.is_empty()
+}
+
+//~ pausable
+fn open_at(vm: mut Vm, this: Ref, address: Ref, port: i32) ! Thrown {
+    if vm.back_to(BIND_FRAME) == none {
+        let asked = try place(mut vm, address, port)
+        let given = vm.host.port_open(asked)
+        vm.put_l(this, NUMBER, given)
+    }
+    // While a new version of the plugin loads beside the old one, the server opens nothing yet. A port that then turns out
+    // to be taken fails the first `accept`.
+    let ends = until(mut vm, NEVER)
+    match pause(mut vm, Want { what: "opening a port", check: is_answered, on: this, until: ends, outside: true, breaks: false }) {
+        ok(_) => {},
+        err(e) => fail vm.leave(e, BIND_FRAME, [], []),
+    }
+    let number = vm.peek_l(this, NUMBER)
+    let state = vm.host.port_state(number)
+    if not state.why.is_empty() {
+        vm.host.port_close(number)
+        vm.put_l(this, NUMBER, 0)
+        fail vm.raise(BIND_EXCEPTION, state.why)
+    }
+    var at = address
+    if at == NULL {
+        at = any_address(mut vm)
+        let name = vm.new_text("0.0.0.0")
+        vm.put_r(at, 0, name)
+    }
+    vm.put_r(this, ADDRESS, at)
+    vm.put_i(this, PORT, if state.port > 0 { state.port } else { port })
+    put(mut vm, this, IS_BOUND, true)
+}
+
+fn has_caller(vm: mut Vm, this: Ref, _n: i64) -> bool {
+    if has(vm, this, IS_CLOSED) {
+        return true
+    }
+    let state = vm.host.port_state(vm.peek_l(this, NUMBER))
+    return state.waiting > 0 or not state.why.is_empty()
+}
+
+//@ java/net/ServerSocket.accept()Ljava/net/Socket;
+//~ pausable
+pub fn accept(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if vm.back_to(ACCEPT_FRAME) == none {
+        try open(mut vm, this)
+        if not has(vm, this, IS_BOUND) {
+            fail trouble(mut vm, String("Socket is not bound yet"))
+        }
+    }
+    let made = vm.new_object(SOCKET)
+    try take_in(mut vm, this, made)
+    return made
+}
+
+//@ java/net/ServerSocket.implAccept(Ljava/net/Socket;)V
+//~ pausable
+pub fn accept_as(vm: mut Vm, this: Ref, into: Ref) ! Thrown {
+    if vm.back_to(ACCEPT_FRAME) == none {
+        try vm.not_null(this)
+        try vm.not_null(into)
+    }
+    try take_in(mut vm, this, into)
+}
+
+//~ pausable
+fn take_in(vm: mut Vm, this: Ref, into: Ref) ! Thrown {
+    let patience = i64(vm.peek_i(this, PATIENCE))
+    let ends = until(mut vm, if patience == 0 { NEVER } else { patience * 1000000 })
+    var is_there = false
+    // A thread that waits for whoever may come mustn't have the server stand still when it's another one's turn to wait.
+    let stands = not can_wait(mut vm)
+    match pause(mut vm, Want { what: "a connection to a server socket", check: has_caller, on: this, until: ends, outside: stands, breaks: false }) {
+        ok(there) => is_there = there,
+        err(e) => fail vm.leave(e, ACCEPT_FRAME, [], []),
+    }
+    if has(vm, this, IS_CLOSED) {
+        fail trouble(mut vm, String("Socket closed"))
+    }
+    if not is_there {
+        if ends == NEVER {
+            fail vm.raise(IOEXCEPTION, TOO_LONG)
+        }
+        fail vm.raise(SOCKET_TIMEOUT_EXCEPTION, "Accept timed out")
+    }
+    if not try take_now(mut vm, this, into) {
+        fail trouble(mut vm, String("Socket closed"))
+    }
+}
+
+/// Makes `into` the first connection that nobody has taken in, if there's one.
+pub fn take_now(vm: mut Vm, this: Ref, into: Ref) -> bool ! Thrown {
+    let number = vm.peek_l(this, NUMBER)
+    let state = vm.host.port_state(number)
+    if state.port > 0 {
+        vm.put_i(this, PORT, state.port)
+    }
+    let caller = vm.host.port_take(number) else {
+        if state.why.is_empty() {
+            return false
+        }
+        fail trouble(mut vm, state.why)
+    }
+    let from = new_socket(mut vm, caller.address, caller.port)
+    let at = local_for(mut vm, this, caller.address)
+    joins(mut vm, into, caller.number, from, at)
+    return true
+}
+
+// For its ServerSocketChannel, `jrt.net_channels`.
+
+/// Whether there's somebody to take in, or something wrong with the port.
+pub fn is_acceptable(vm: mut Vm, this: Ref) -> bool {
+    return has(vm, this, IS_BOUND) and has_caller(mut vm, this, 0)
+}
+
+/// Waits until there is.
+//~ pausable
+pub fn await_caller(vm: mut Vm, this: Ref) ! Thrown {
+    let ends = until(mut vm, NEVER)
+    let stands = not can_wait(mut vm)
+    if not try pause(mut vm, Want { what: "a connection to a server channel", check: has_caller, on: this, until: ends, outside: stands, breaks: false }) {
+        fail vm.raise(IOEXCEPTION, TOO_LONG)
+    }
+}
+
+/// Says which ServerSocketChannel it's of.
+pub fn belongs_to(vm: mut Vm, this: Ref, to: Ref) {
+    vm.put_r(this, CHANNEL, to)
+}
+
+/// The address a connection from `from` came to. The server doesn't say which of the machine's it was, but from this
+/// machine it's the same one.
+pub fn local_for(vm: mut Vm, this: Ref, from: String) -> Ref {
+    let port = vm.peek_i(this, PORT)
+    if from.starts_with("127.") or from == "::1" {
+        return new_socket(mut vm, from, port)
+    }
+    let bound = match ip_text(vm, vm.peek_r(this, ADDRESS)) {
+        ok(text) => text ?? "0.0.0.0",
+        err(_) => "0.0.0.0",
+    }
+    return new_socket(mut vm, bound, port)
+}
+
+/// The server's number for its port, or 0 once it's closed.
+pub fn number_of(vm: Vm, this: Ref) -> i64 {
+    return if has(vm, this, IS_CLOSED) { 0 } else { vm.peek_l(this, NUMBER) }
+}
+
+//@ java/net/ServerSocket.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, IS_CLOSED) {
+        return
+    }
+    put(mut vm, this, IS_CLOSED, true)
+    let number = vm.peek_l(this, NUMBER)
+    if number != 0 {
+        vm.host.port_close(number)
+    }
+}
+
+// What it's bound to stays after it's closed, as the documentation says.
+
+//@ java/net/ServerSocket.isBound()Z
+pub fn is_bound(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return has(vm, this, IS_BOUND)
+}
+
+//@ java/net/ServerSocket.isClosed()Z
+pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return has(vm, this, IS_CLOSED)
+}
+
+//@ java/net/ServerSocket.getInetAddress()Ljava/net/InetAddress;
+pub fn bound_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ADDRESS)
+}
+
+//@ java/net/ServerSocket.getLocalPort()I
+pub fn port_of(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if not try is_bound(vm, this) {
+        return -1
+    }
+    // One opened as the plugin was reloaded has its port only now.
+    if vm.peek_i(this, PORT) == 0 {
+        let state = vm.host.port_state(vm.peek_l(this, NUMBER))
+        vm.put_i(this, PORT, state.port.max(0))
+    }
+    return vm.peek_i(this, PORT)
+}
+
+//@ java/net/ServerSocket.getLocalSocketAddress()Ljava/net/SocketAddress;
+pub fn bound_to(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try is_bound(vm, this) {
+        return NULL
+    }
+    let port = try port_of(mut vm, this)
+    let made = vm.new_object(INET_SOCKET_ADDRESS)
+    let address = vm.peek_r(this, ADDRESS)
+    vm.put_r(made, 1, address)
+    vm.put_i(made, 0, port)
+    return made
+}
+
+//@ java/net/ServerSocket.getChannel()Ljava/nio/channels/ServerSocketChannel;
+pub fn channel(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CHANNEL)
+}
+
+//@ java/net/ServerSocket.toString()Ljava/lang/String;
+pub fn to_string(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try is_bound(vm, this) {
+        return vm.new_text("ServerSocket[unbound]")
+    }
+    let address = vm.peek_r(this, ADDRESS)
+    let shown = try vm.text(try address_text(mut vm, address))
+    let port = try port_of(mut vm, this)
+    return vm.new_text("ServerSocket[addr={shown},localport={port}]")
+}
+
+// Its options. The server has its own for its ports, so they only come back as they were set.
+
+//@ java/net/ServerSocket.setSoTimeout(I)V
+pub fn set_patience(vm: mut Vm, this: Ref, millis: i32) ! Thrown {
+    try open(mut vm, this)
+    if millis < 0 {
+        fail wrong(mut vm, "timeout < 0")
+    }
+    vm.put_i(this, PATIENCE, millis)
+}
+
+//@ java/net/ServerSocket.getSoTimeout()I
+pub fn accept_timeout(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try open(mut vm, this)
+    return vm.peek_i(this, PATIENCE)
+}
+
+//@ java/net/ServerSocket.setReuseAddress(Z)V
+pub fn set_reuse(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try open(mut vm, this)
+    put(mut vm, this, NO_REUSE, not on)
+}
+
+//@ java/net/ServerSocket.getReuseAddress()Z
+pub fn reuse(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try open(mut vm, this)
+    return not has(vm, this, NO_REUSE)
+}
+
+//@ java/net/ServerSocket.setReceiveBufferSize(I)V
+pub fn set_in_room(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    if size <= 0 {
+        fail wrong(mut vm, "negative receive size")
+    }
+    try open(mut vm, this)
+    vm.put_i(this, IN_ROOM, size)
+}
+
+//@ java/net/ServerSocket.getReceiveBufferSize()I
+pub fn in_room(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try open(mut vm, this)
+    return vm.peek_i(this, IN_ROOM)
+}
+
+//@ java/net/ServerSocket.setPerformancePreferences(III)V
+pub fn set_preferences(vm: Vm, this: Ref, _time: i32, _latency: i32, _bandwidth: i32) ! Thrown {
+    // Java's own does nothing with them either.
+    try vm.not_null(this)
+}
+
+// `ServerSocketFactory`.
+
+//@ javax/net/ServerSocketFactory.<init>()V
+pub fn factory_init(_this: Ref) {
+}
+
+//@ javax/net/ServerSocketFactory.getDefault()Ljavax/net/ServerSocketFactory;
+pub fn default_factory(vm: mut Vm) -> Ref {
+    return vm.single(SERVER_SOCKET_FACTORY_IMPL)
+}
+
+//@ javax/net/ServerSocketFactory.createServerSocket()Ljava/net/ServerSocket;
+pub fn no_unbound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail trouble(mut vm, String("Unbound server sockets not implemented"))
+}
+
+//@ javax/net/DefaultServerSocketFactory.createServerSocket()Ljava/net/ServerSocket;
+pub fn create(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(SERVER_SOCKET)
+    init(mut vm, made)
+    return made
+}
+
+//@ javax/net/DefaultServerSocketFactory.createServerSocket(I)Ljava/net/ServerSocket;
+//~ pausable
+pub fn create_at(vm: mut Vm, this: Ref, port: i32) -> Ref ! Thrown {
+    return try create_in(mut vm, this, port, 50, NULL)
+}
+
+//@ javax/net/DefaultServerSocketFactory.createServerSocket(II)Ljava/net/ServerSocket;
+//~ pausable
+pub fn create_with(vm: mut Vm, this: Ref, port: i32, backlog: i32) -> Ref ! Thrown {
+    return try create_in(mut vm, this, port, backlog, NULL)
+}
+
+// The one it's making is in its frame.
+//@ javax/net/DefaultServerSocketFactory.createServerSocket(IILjava/net/InetAddress;)Ljava/net/ServerSocket;
+//~ pausable
+pub fn create_in(vm: mut Vm, this: Ref, port: i32, backlog: i32, at: Ref) -> Ref ! Thrown {
+    var made = NULL
+    if let f = vm.back_to(ACCEPT_FRAME) {
+        made = f.refs[0]
+    } else {
+        try vm.not_null(this)
+        made = vm.new_object(SERVER_SOCKET)
+    }
+    if let err(e) = init_in(mut vm, made, port, backlog, at) {
+        fail vm.leave(e, ACCEPT_FRAME, [made], [])
+    }
+    return made
+}

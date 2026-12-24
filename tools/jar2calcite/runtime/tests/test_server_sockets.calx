@@ -1,0 +1,304 @@
+// `ServerSocket` on the stand-in for a server: a port that's opened, taken or not allowed, who comes to it, on the server's
+// own thread, which holds the server up, and on one of the plugin's, which goes on in a later tick, and what's left once it's
+// closed.
+import code.{start}
+import jrt.addresses.{address_of, any_address, new_socket}
+import jrt.addresses
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{PACKAGE, SERVER_SOCKET, SOCKET_ADDRESS, THREAD}
+import jrt.jobs.{run_due}
+import jrt.object.{text_of}
+import jrt.outside.{SocketNews}
+import jrt.server_sockets as ports
+import jrt.sockets
+import jrt.threads.{thread_init_both, thread_run, thread_start}
+import jrt.vm.{MESSAGE, Vm}
+import std.memory.{Global}
+
+fn main() {
+    on_the_servers_thread()
+    what_it_says()
+    on_a_thread()
+    println("server_sockets: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn is(got: String, want: String, what: str) {
+    assert(got == want, "{what}\n got  {got}\n want {want}")
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+fn trouble(vm: mut Vm, e: Thrown) -> String {
+    let caught = vm.caught(e)
+    let message = vm.peek_r(caught, MESSAGE)
+    return "{vm.class_name(vm.class_at(caught))}: {if message == NULL { String("null") } else { vm.text(message)! }}"
+}
+
+// What each says where it can't.
+
+fn accepts(vm: mut Vm, s: Ref) -> String {
+    return if let err(e) = ports.accept(mut vm, s) { trouble(mut vm, e) } else { String("it went well") }
+}
+
+fn binds(vm: mut Vm, s: Ref, to: Ref) -> String {
+    return if let err(e) = ports.bind(mut vm, s, to) { trouble(mut vm, e) } else { String("it went well") }
+}
+
+fn begins(vm: mut Vm, port: i32) -> String {
+    let s = vm.new_object(SERVER_SOCKET)
+    return if let err(e) = ports.init_at(mut vm, s, port) { trouble(mut vm, e) } else { String("it went well") }
+}
+
+fn waits_for(vm: mut Vm, s: Ref, millis: i32) -> String {
+    return if let err(e) = ports.set_patience(mut vm, s, millis) { trouble(mut vm, e) } else { String("it went well") }
+}
+
+fn server_socket(vm: mut Vm) -> Ref {
+    let s = vm.new_object(SERVER_SOCKET)
+    ports.init(mut vm, s)
+    return s
+}
+
+fn read_text(vm: mut Vm, socket: Ref, most: i32) -> String {
+    let input = sockets.input_of(mut vm, socket)!
+    let empty: List<u8> = [0; 100]
+    let to = new_byte_array(mut vm, empty)
+    let n = sockets.read_part(mut vm, input, to, 0, most)!
+    if n < 0 {
+        return String("the end")
+    }
+    return String.from_utf8(byte_array(vm, to)![..usize.wrap(n)].copy()) ?? panic("no text")
+}
+
+fn write_text(vm: mut Vm, socket: Ref, said: str) {
+    let output = sockets.output_of(mut vm, socket)!
+    for b in String(said).to_bytes() {
+        sockets.write(mut vm, output, i32(b))!
+    }
+}
+
+// What a plugin does as it's enabled: the server stands still until the port is open, or somebody comes.
+fn on_the_servers_thread() {
+    var vm = start()
+    let from = vm.host.clock
+    let s = vm.new_object(SERVER_SOCKET)
+    ports.init_at(mut vm, s, 8080)!
+    is(vm.host.ports[0].address, "*:8080", "every address")
+    assert(vm.host.clock - from == vm.host.answers_after, "it took {vm.host.clock - from} ms")
+    is(shown(mut vm, s), "ServerSocket[addr=0.0.0.0/0.0.0.0,localport=8080]", "toString")
+    assert(ports.is_bound(vm, s)! and not ports.is_closed(vm, s)! and ports.port_of(mut vm, s)! == 8080)
+    let a1 = ports.bound_to(mut vm, s)!
+    is(shown(mut vm, a1), "0.0.0.0/0.0.0.0:8080", "getLocalSocketAddress of every address")
+    let a2 = ports.bound_address(vm, s)!
+    is(shown(mut vm, a2), "0.0.0.0/0.0.0.0", "getInetAddress")
+    is(binds(mut vm, s, NULL), "java.net.SocketException: Already bound", "bind twice")
+
+    // Two who are there, the second with something to say, and it's over for the first.
+    let first = vm.host.come_to(1, [SocketNews.Ended("closed")])
+    let second = vm.host.come_to(1, [SocketNews.Came("hello".to_bytes())])
+    let a = ports.accept(mut vm, s)!
+    let b = ports.accept(mut vm, s)!
+    is(shown(mut vm, a), "Socket[addr=/127.0.0.1,port={50000 + i32.wrap(first)},localport=8080]", "the first")
+    let a3 = sockets.remote(vm, b)!
+    is(shown(mut vm, a3), "/127.0.0.1:{50000 + i32.wrap(second)}", "getRemoteSocketAddress")
+    let a4 = sockets.local(mut vm, b)!
+    is(shown(mut vm, a4), "/127.0.0.1:8080", "getLocalSocketAddress")
+    assert(sockets.is_connected(vm, b)! and sockets.is_bound(vm, b)! and sockets.local_port(vm, b)! == 8080)
+    is(read_text(mut vm, a, 10), "the end", "one that was over already")
+    is(read_text(mut vm, b, 3), "hel", "what the second says")
+    write_text(mut vm, b, "good day")
+    is(String.from_utf8(vm.host.sockets[usize.wrap(second) - 1].sent.copy())!, "good day", "the answer")
+    is(read_text(mut vm, b, 10), "lo", "the rest")
+    sockets.close(mut vm, b)!
+    assert(vm.host.sockets[usize.wrap(second) - 1].closed)
+    let a5 = sockets.local_address(mut vm, b)!
+    is(shown(mut vm, a5), "/0.0.0.0", "a closed one's own address")
+
+    // Nobody comes in time.
+    ports.set_patience(mut vm, s, 700)!
+    let then = vm.host.clock
+    is(accepts(mut vm, s), "java.net.SocketTimeoutException: Accept timed out", "nobody")
+    assert(vm.host.clock - then == 700, "it took {vm.host.clock - then} ms")
+    // Nobody comes at all, and the server can't stand still any longer.
+    ports.set_patience(mut vm, s, 0)!
+    is(accepts(mut vm, s), "java.io.IOException: Calcite can't wait any longer for a connection here, since the whole server stands still meanwhile. A scheduled task or another thread can", "for ever")
+
+    // Closed, with one there that nobody took in. The other Sockets stay as they are.
+    let last = vm.host.come_to(1, [])
+    ports.close(mut vm, s)!
+    ports.close(mut vm, s)!
+    assert(vm.host.ports[0].closed and vm.host.sockets[usize.wrap(last) - 1].closed and not vm.host.sockets[usize.wrap(first) - 1].closed)
+    is(shown(mut vm, s), "ServerSocket[addr=0.0.0.0/0.0.0.0,localport=8080]", "toString once it's closed")
+    assert(ports.is_bound(vm, s)! and ports.is_closed(vm, s)! and ports.port_of(mut vm, s)! == 8080)
+    is(accepts(mut vm, s), "java.net.SocketException: Socket is closed", "accept once it's closed")
+    is(waits_for(mut vm, s, 1), "java.net.SocketException: Socket is closed", "setSoTimeout then")
+}
+
+fn what_it_says() {
+    var vm = start()
+    let s = server_socket(mut vm)
+    is(shown(mut vm, s), "ServerSocket[unbound]", "toString of a new one")
+    assert(ports.port_of(mut vm, s)! == -1 and ports.bound_address(vm, s)! == NULL and ports.bound_to(mut vm, s)! == NULL and not ports.is_bound(vm, s)!)
+    is(accepts(mut vm, s), "java.net.SocketException: Socket is not bound yet", "accept before bind")
+    is(waits_for(mut vm, s, -1), "java.lang.IllegalArgumentException: timeout < 0", "setSoTimeout")
+    if let err(e) = ports.set_in_room(mut vm, s, 0) { is(trouble(mut vm, e), "java.lang.IllegalArgumentException: negative receive size", "setReceiveBufferSize") } else { panic("no room") }
+    assert(ports.reuse(mut vm, s)! and ports.accept_timeout(mut vm, s)! == 0)
+    ports.set_reuse(mut vm, s, false)!
+    assert(not ports.reuse(mut vm, s)!)
+
+    // Where it's bound to: an address of its own, port 0, IPv6 and every address written out.
+    let home = address_of(mut vm, "127.0.0.1")
+    let six = address_of(mut vm, "::1")
+    let all_six = address_of(mut vm, "::")
+    let all = any_address(mut vm)
+    for (at, port, place, got) in [(home, 0, "127.0.0.1:0", 40000), (six, 81, "[0:0:0:0:0:0:0:1]:81", 81), (all_six, 82, "*:82", 82), (all, 83, "*:83", 83)] {
+        let one = server_socket(mut vm)
+        ports.init_in(mut vm, one, port, 5, at)!
+        is(vm.host.ports[vm.host.ports.len() - 1].address, place, "where")
+        assert(ports.port_of(mut vm, one)! == got, place)
+    }
+    let to = new_socket(mut vm, "127.0.0.1", 9000)
+    ports.bind(mut vm, s, to)!
+    is(shown(mut vm, s), "ServerSocket[addr=/127.0.0.1,localport=9000]", "bound to an address")
+
+    // One that isn't to be had: taken, or kept from the plugin.
+    vm.host.no_ports.insert("*:80", "Permission denied")
+    vm.host.no_ports.insert("*:25565", "Address already in use")
+    is(begins(mut vm, 80), "java.net.BindException: Permission denied", "port 80")
+    let taken = server_socket(mut vm)
+    let there = new_socket(mut vm, "0.0.0.0", 25565)
+    is(binds(mut vm, taken, there), "java.net.BindException: Address already in use", "the game's own")
+    // That one can be bound to another.
+    assert(not ports.is_bound(vm, taken)! and not ports.is_closed(vm, taken)!)
+    let other = new_socket(mut vm, "0.0.0.0", 25566)
+    ports.bind(mut vm, taken, other)!
+    assert(ports.port_of(mut vm, taken)! == 25566)
+
+    for (port, why) in [(-1, "-1"), (65536, "65536")] {
+        assert(begins(mut vm, port) == "java.lang.IllegalArgumentException: Port value out of range: {why}", "a port that's none")
+    }
+    let nowhere = vm.new_object(SERVER_SOCKET)
+    ports.init(mut vm, nowhere)
+    let host = t(mut vm, "nowhere.example")
+    let unresolved = addresses.unresolved(mut vm, host, 80)!
+    is(binds(mut vm, nowhere, unresolved), "java.net.SocketException: Unresolved address", "a name")
+    let odd = vm.new_object(SOCKET_ADDRESS)
+    is(binds(mut vm, nowhere, odd), "java.lang.IllegalArgumentException: Unsupported address type", "another address")
+
+    // The factory's.
+    let factory = ports.default_factory(mut vm)
+    let made = ports.create_in(mut vm, factory, 8123, 1, home)!
+    is(shown(mut vm, made), "ServerSocket[addr=/127.0.0.1,localport=8123]", "a factory's")
+    let a1 = ports.create(mut vm, factory)!
+    is(shown(mut vm, a1), "ServerSocket[unbound]", "a factory's, unbound")
+
+    // As the plugin is reloaded, the server says nothing of the port until the new version has taken over. The plugin goes on
+    // meanwhile, and hears of trouble as it waits for somebody.
+    vm.host.held_most = 0
+    let early = vm.new_object(SERVER_SOCKET)
+    ports.init_at(mut vm, early, 0)!
+    assert(ports.is_bound(vm, early)! and ports.port_of(mut vm, early)! == 0)
+    vm.host.clock += 50
+    assert(ports.port_of(mut vm, early)! > 0, "its port, once the server says")
+}
+
+// The thread that a web server or the like has: it takes one in after the other and gives each back what they say.
+const PORT: usize = 0
+const SOCKET_NOW: usize = 1
+const BUFFER: usize = 2
+
+fn job(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    var at: i64 = 0
+    if let f = vm.back_to(1) {
+        at = f.prims[0]
+    }
+    loop {
+        if let err(e) = step(mut vm, o, at) {
+            if e == Thrown.Waiting {
+                fail vm.leave(e, 1, [], [at])
+            }
+            tell(trouble(mut vm, e))
+            return
+        }
+        at = (at + 1) % 3
+    }
+}
+
+fn step(vm: mut Vm, o: Ref, at: i64) ! Thrown {
+    if at == 0 {
+        let s = vm.peek_r(o, PORT)
+        let got = try ports.accept(mut vm, s)
+        vm.put_r(o, SOCKET_NOW, got)
+        return
+    }
+    let socket = vm.peek_r(o, SOCKET_NOW)
+    if at == 1 {
+        let input = try sockets.input_of(mut vm, socket)
+        let buffer = vm.peek_r(o, BUFFER)
+        let n = try sockets.read_part(mut vm, input, buffer, 0, 100)
+        tell("{n} bytes")
+        let output = try sockets.output_of(mut vm, socket)
+        try sockets.write_part(mut vm, output, buffer, 0, n)
+        return
+    }
+    try sockets.close(mut vm, socket)
+}
+
+fn tell(line: String) {
+    var told = unsafe { Global<List<String>>.take() }!
+    told.push(line.copy())
+    unsafe { Global.put(told) }
+}
+
+fn on_a_thread() {
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 3
+    vm.hooks.run = job
+    vm.pausable = vm.hooks
+    unsafe { Global.put(List<String>()) }
+    let world = vm.new_object(PACKAGE)
+    let s = vm.new_object(SERVER_SOCKET)
+    ports.init_at(mut vm, s, 8080)!
+    vm.put_r(world, PORT, s)
+    let empty: List<u8> = [0; 100]
+    let buffer = new_byte_array(mut vm, empty)
+    vm.put_r(world, BUFFER, buffer)
+    let thread = vm.new_object(THREAD)
+    let name = t(mut vm, "web")
+    thread_init_both(mut vm, thread, world, name)!
+    thread_start(mut vm, thread)!
+    for i in 0..60 {
+        if i == 10 {
+            vm.host.held_most = 0
+            let a = vm.host.come_to(1, [])
+            let b = vm.host.come_to(1, [SocketNews.Came("second".to_bytes())])
+            assert(a == 1 and b == 2)
+        }
+        if i == 20 {
+            // The first says something only now, and the second has waited for that.
+            assert(vm.host.sockets[1].sent.is_empty())
+            vm.host.sockets[0].news.push(SocketNews.Came("one".to_bytes()))
+        }
+        if i == 40 {
+            ports.close(mut vm, s)!
+        }
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+    }
+    assert(vm.host.sockets[0].sent == "one".to_bytes() and vm.host.sockets[1].sent == "second".to_bytes())
+    assert(vm.host.sockets[0].closed and vm.host.sockets[1].closed)
+    let told = unsafe { Global<List<String>>.take() }!
+    is(told.join("\n"), "3 bytes\n6 bytes\njava.net.SocketException: Socket closed", "the thread")
+}

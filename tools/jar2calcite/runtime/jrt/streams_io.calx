@@ -2,7 +2,7 @@ module jrt.streams_io
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, charset_of, coding, decode, decode_as, decode_strict, encode_as, for_name, is_high, new_byte_array, signed, text_of_units, units_of, unsigned}
-import jrt.classes.{BUFFERED_INPUT_STREAM, BUFFERED_OUTPUT_STREAM, BUFFERED_READER, BUFFERED_WRITER, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, CHARSET_DECODER, CHARSET_ENCODER, CHAR_ARRAY_WRITER, DATA_OUTPUT_STREAM, DEFLATER_OUTPUT_STREAM, EOFEXCEPTION, FILE_INPUT_STREAM, FILE_OUTPUT_STREAM, FILE_READER, FILE_WRITER, FILTER_INPUT_STREAM, FIRST_PLUGIN_CLASS, GZIPINPUT_STREAM, GZIPOUTPUT_STREAM, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INFLATER_INPUT_STREAM, INPUT_STREAM_READER, IOEXCEPTION, LOG_STREAM, NULL_POINTER_EXCEPTION, OUTPUT_STREAM_WRITER, PIPED_INPUT_STREAM, PIPED_READER, PRINT_STREAM, PRINT_WRITER, READER, SOCKET_INPUT, STRING_READER, STRING_WRITER, UNCHECKED_IOEXCEPTION, UNSUPPORTED_ENCODING_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, UTFDATA_FORMAT_EXCEPTION, UTF_8, ZIP_EXCEPTION}
+import jrt.classes.{BUFFERED_INPUT_STREAM, BUFFERED_OUTPUT_STREAM, BUFFERED_READER, BUFFERED_WRITER, BYTE_ARRAY, BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, CHARSET_DECODER, CHARSET_ENCODER, CHAR_ARRAY_WRITER, DATA_OUTPUT_STREAM, DEFLATER_OUTPUT_STREAM, EOFEXCEPTION, FILE_INPUT_STREAM, FILE_OUTPUT_STREAM, FILE_READER, FILE_WRITER, FILTER_INPUT_STREAM, FIRST_PLUGIN_CLASS, GZIPINPUT_STREAM, GZIPOUTPUT_STREAM, HTTP_BODY_IN, HTTP_BODY_OUT, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INFLATER_INPUT_STREAM, INPUT_STREAM_READER, IOEXCEPTION, LOG_STREAM, NULL_POINTER_EXCEPTION, OUTPUT_STREAM_WRITER, PIPED_INPUT_STREAM, PIPED_READER, PORT_OUTPUT, PRINT_STREAM, PRINT_WRITER, READER, SOCKET_INPUT, STRING_READER, STRING_WRITER, UNCHECKED_IOEXCEPTION, UNSUPPORTED_ENCODING_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION, UTFDATA_FORMAT_EXCEPTION, UTF_8, ZIP_EXCEPTION}
 import jrt.buffers.{coder_charset, decode_whole, encode_whole}
 import jrt.chars.{append_to as add_units, from_units, give, shown as any_text, str_at, units_of as exact_units}
 import jrt.data.{Data}
@@ -14,7 +14,7 @@ import jrt.throwable.{init_cause, stack_text}
 import jrt.vm.{Vm}
 import jrt.inflate.{adler_on}
 import jrt.packing.{packing}
-import jrt.waits.{CHAR_FRAME, DRAIN_FRAME, EACH_BYTE_FRAME, FILL_FRAME, PART_FRAME, SKIP_FRAME, TRANSFER_FRAME, UTF_FRAME}
+import jrt.waits.{ANSWER_FRAME, CHAR_FRAME, DRAIN_FRAME, EACH_BYTE_FRAME, FILL_FRAME, PART_FRAME, SKIP_FRAME, TRANSFER_FRAME, UTF_FRAME}
 import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
 import std.zlib.{Error as ZlibError, Format, compress, crc32_range, decompress}
 
@@ -88,7 +88,7 @@ pub fn comes_in_parts(vm: Vm, stream: Ref) -> bool {
             return false
         }
         let class = vm.class_at(at)
-        if class >= FIRST_PLUGIN_CLASS or class == SOCKET_INPUT or class == PIPED_INPUT_STREAM or class == PIPED_READER {
+        if class >= FIRST_PLUGIN_CLASS or class == SOCKET_INPUT or class == HTTP_BODY_IN or class == PIPED_INPUT_STREAM or class == PIPED_READER {
             return true
         }
         if class == GZIPINPUT_STREAM or not (vm.is_a(at, FILTER_INPUT_STREAM) or vm.is_a(at, READER)) {
@@ -653,10 +653,41 @@ pub fn no_reset(vm: mut Vm, _this: Ref) ! Thrown {
     fail vm.raise(IOEXCEPTION, "mark/reset not supported")
 }
 
+// Whether a write to a stream waits for whoever is at its other end.
+fn waits_to_write(vm: Vm, to: Ref) -> bool {
+    let class = vm.class_at(to)
+    return class == PORT_OUTPUT or class == HTTP_BODY_OUT
+}
+
+// Everything in `from` at once, and then a write that can wait halfway.
+//~ pausable
+fn write_drained(vm: mut Vm, from: Ref, to: Ref) -> i64 ! Thrown {
+    var all = NULL
+    if let f = vm.back_to(ANSWER_FRAME) {
+        all = f.refs[0]
+    } else {
+        let bytes = try drain(mut vm, from)
+        all = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+    }
+    return try write_whole(mut vm, all, to)
+}
+
+//~ pausable
+fn write_whole(vm: mut Vm, all: Ref, to: Ref) -> i64 ! Thrown {
+    let n = try vm.array_length(all)
+    if let err(e) = (vm.pausable.write_bytes)(mut vm, to, all, 0, n) {
+        fail vm.leave(e, ANSWER_FRAME, [all], [])
+    }
+    return i64(n)
+}
+
 //@ java/io/InputStream.transferTo(Ljava/io/OutputStream;)J
 //~ pausable
 pub fn transfer(vm: mut Vm, this: Ref, to: Ref) -> i64 ! Thrown {
     try vm.not_null(to)
+    if waits_to_write(vm, to) and (vm.goes_into(ANSWER_FRAME) or not comes_in_parts(vm, this)) {
+        return try write_drained(mut vm, this, to)
+    }
     if not comes_in_parts(vm, this) {
         let bytes = try drain_slowly(mut vm, this)
         try put_bytes(mut vm, to, bytes)
@@ -2883,9 +2914,18 @@ pub fn copy_in(vm: mut Vm, from: Ref, path: Ref, options: Ref) -> i64 ! Thrown {
 }
 
 //@ java/nio/file/Files.copy(Ljava/nio/file/Path;Ljava/io/OutputStream;)J
+//~ pausable
 pub fn copy_out(vm: mut Vm, path: Ref, to: Ref) -> i64 ! Thrown {
     try vm.not_null(to)
+    if let f = vm.back_to(ANSWER_FRAME) {
+        return try write_whole(mut vm, f.refs[0], to)
+    }
     let from = try path_text(vm, path)
+    if waits_to_write(vm, to) {
+        let read = try read_file(mut vm, from)
+        let all = vm.new_with(BYTE_ARRAY, Data.Bytes(signed(read)))
+        return try write_whole(mut vm, all, to)
+    }
     let bytes = try read_file(mut vm, from)
     try put_bytes(mut vm, to, signed(bytes))
     return i64.wrap(bytes.len())
