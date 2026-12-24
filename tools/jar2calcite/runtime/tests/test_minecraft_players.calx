@@ -1,0 +1,338 @@
+// Who a player is to Mojang, the packets of the list of players, Minecraft's item stacks, and what an entity
+// and a block say by Minecraft's names, against the stand-in host.
+import code.{start}
+import jrt.authlib
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, new_data}
+import jrt.classes.{AUTHLIB_PROPERTY, CLIENTBOUND_PLAYER_INFO_REMOVE_PACKET, CLIENTBOUND_PLAYER_INFO_UPDATE_PACKET, CLIENTBOUND_SET_EQUIPMENT_PACKET, CRAFT_ITEM_STACK, GAME_PROFILE, ITEM_STACK, JAVA_PLUGIN, MINECRAFT_DIRECTION, MINECRAFT_EQUIPMENT_SLOT, MINECRAFT_GAME_TYPE, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, PLAYER_INFO_ACTION, PLAYER_INFO_ENTRY, PROPERTY_MAP}
+import jrt.entities.{loaded_ref}
+import jrt.entity_host.{put_entity}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.ids.{new_uuid, uuid_text}
+import jrt.items.{get_amount, set_amount}
+import jrt.minecraft_blocks as blocks
+import jrt.minecraft_entities as entities
+import jrt.minecraft_handles as handles
+import jrt.minecraft_items as items
+import jrt.minecraft_packets.{Reader, bytes_of}
+import jrt.minecraft_player_info as info
+import jrt.minecraft_registries as registries
+import jrt.minecraft_text as texts
+import jrt.minecraft_values as values
+import jrt.outside.{Place, Uuid}
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.slots.{new_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{MESSAGE, Vm}
+import std.nbt.{Tag}
+import std.panic.{isolate}
+
+const PLUGIN_YML: str = ##"
+    name: Players
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    var failed = 0
+    // Each by itself, so one run tells of all that fail.
+    for (name, part) in [
+        ("profiles", profiles),
+        ("an_npc_in_the_list", an_npc_in_the_list),
+        ("a_player_as_they_are", a_player_as_they_are),
+        ("items_and_their_bytes", items_and_their_bytes),
+        ("worn_by_an_npc", worn_by_an_npc),
+        ("what_an_entity_says", what_an_entity_says),
+    ] {
+        if let err(p) = isolate(part) {
+            println("{name}: {p}")
+            failed += 1
+        }
+    }
+    assert(failed == 0, "{failed} of its parts fail")
+    println("minecraft_players: all passed")
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+// Guava's multimap comes with a plugin's jar. Here a list of the properties stands for one.
+fn no_properties(vm: mut Vm) -> Ref ! Thrown {
+    return vm.new_list([])
+}
+
+fn one_property(vm: mut Vm, _key: Ref, property: Ref) -> Ref ! Thrown {
+    return vm.new_list([property])
+}
+
+fn the_same(vm: mut Vm, all: Ref) -> Ref ! Thrown {
+    let held = try vm.items(all)
+    return vm.new_list(held)
+}
+
+// The two halves of a pair, which an array of two is here.
+fn first(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    return try half(mut vm, pair, 0)
+}
+
+fn second(vm: mut Vm, pair: Ref) -> Ref ! Thrown {
+    return try half(mut vm, pair, 1)
+}
+
+fn half(vm: mut Vm, pair: Ref, which: i32) -> Ref ! Thrown {
+    let there = try vm.load_r(pair, which)
+    if there == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "half a pair")
+    }
+    return there
+}
+
+fn server() -> (Vm, Ref, Ref, Uuid) {
+    var vm = start()
+    vm.hooks.no_properties = no_properties
+    vm.hooks.one_property = one_property
+    vm.hooks.copied_multimap = the_same
+    vm.hooks.multimap_values = the_same
+    vm.hooks.pair_first = first
+    vm.hooks.pair_second = second
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let zombie = put_entity(mut vm.host, "minecraft:zombie", Place { world: "minecraft:overworld", x: 3.25, y: 64.0, z: -3.5, yaw: 95.0, pitch: 10.0 }, Tag.Compound(LinkedMap()))
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    let a = player_ref(mut vm, ann)
+    let z = loaded_ref(mut vm, zombie)
+    return (vm, a, z, ann)
+}
+
+fn text_of(vm: mut Vm, name: str) -> Ref {
+    return vm.new_text(String(name))
+}
+
+fn profiles() {
+    let (made, a, _, ann) = server()
+    var vm = made
+    let id = new_uuid(mut vm, 1, 2)
+    let bob = text_of(mut vm, "Bob")
+    let one = vm.new_object(GAME_PROFILE)
+    authlib.new_profile(mut vm, one, id, bob)!
+    assert(authlib.profile_id(vm, one)! == id and authlib.profile_name(vm, one)! == bob)
+    assert(authlib.properties_in(mut vm, one)!.is_empty())
+    let same_id = new_uuid(mut vm, 1, 2)
+    let same_name = text_of(mut vm, "Bob")
+    let other = vm.new_object(GAME_PROFILE)
+    authlib.new_profile(mut vm, other, same_id, same_name)!
+    assert(authlib.hash_code(mut vm, one)! == authlib.hash_code(mut vm, one)!)
+    let nobody = vm.new_object(GAME_PROFILE)
+    if let err(e) = authlib.new_profile(mut vm, nobody, NULL, bob) { assert(why(mut vm, e) == "java.lang.NullPointerException: Profile ID must not be null") } else { panic("a profile of nobody") }
+
+    // One with a skin of the plugin's.
+    let (key, value, by) = (text_of(mut vm, "textures"), text_of(mut vm, "abc"), text_of(mut vm, "xyz"))
+    let skin = vm.new_object(AUTHLIB_PROPERTY)
+    authlib.new_signed_property(mut vm, skin, key, value, by)
+    let held = vm.new_list([skin])
+    let map = vm.new_object(PROPERTY_MAP)
+    authlib.new_map(mut vm, map, held)!
+    let full = vm.new_object(GAME_PROFILE)
+    authlib.new_full_profile(mut vm, full, id, bob, map)!
+    assert(authlib.properties_in(mut vm, full)! == [(String("textures"), String("abc"), some(String("xyz")))])
+    let written = authlib.property_text(mut vm, skin)!
+    assert(vm.text(written)! == "Property[name=textures, value=abc, signature=xyz]")
+
+    // And a player's own.
+    vm.host.bags.set_skin(ann, some((String("v"), some(String("s")))))
+    let theirs = handles.handle_of(mut vm, a)!
+    let profile = info.get_game_profile(mut vm, theirs)!
+    let name = authlib.profile_name(vm, profile)!
+    assert(vm.text(name)! == "Ann")
+    assert(authlib.properties_in(mut vm, profile)! == [(String("textures"), String("v"), some(String("s")))])
+}
+
+// What a packet of the list of players says of the only one in it, field by field, as a client reads it.
+fn read_entry(bytes: List<u8>) -> String {
+    var r = Reader { bytes: bytes.copy() }
+    let bits = i32(r.byte())
+    assert(r.varint() == 1)
+    var all: List<String> = ["{r.long():x} {r.long():x}"]
+    for n in 0u32..8 {
+        if bits & (1i32 << n) == 0 { continue }
+        if n == 0 {
+            all.push("add {r.text()}")
+            for _ in 0..r.varint() {
+                let (key, value) = (r.text(), r.text())
+                let signed = if r.byte() != 0 { r.text() } else { String("unsigned") }
+                all.push("{key}={value}/{signed}")
+            }
+            continue
+        }
+        all.push(match n {
+            1 => "chat {r.byte()}",
+            2 => "mode {r.varint()}",
+            3 => "listed {r.byte()}",
+            4 => "ping {r.varint()}",
+            5 => "name {r.byte()}",
+            6 => "order {r.varint()}",
+            _ => "hat {r.byte()}",
+        })
+    }
+    let said = all.join(" ")
+    assert(not r.is_over and r.at == bytes.len(), "read {r.at} of {bytes.len()}: {said}")
+    return said
+}
+
+fn an_npc_in_the_list() {
+    let (made, _, _, _) = server()
+    var vm = made
+    let id = new_uuid(mut vm, 0x10, 0x20)
+    let name = text_of(mut vm, "Guide")
+    let profile = vm.new_object(GAME_PROFILE)
+    authlib.new_profile(mut vm, profile, id, name)!
+    let mode = known(mut vm, MINECRAFT_GAME_TYPE, "CREATIVE")
+    let entry = vm.new_object(PLAYER_INFO_ENTRY)
+    info.new_entry(mut vm, entry, id, profile, false, 42, mode, NULL, true, 7, NULL)
+    let (add, listed, ping) = (known(mut vm, PLAYER_INFO_ACTION, "ADD_PLAYER"), known(mut vm, PLAYER_INFO_ACTION, "UPDATE_LISTED"), known(mut vm, PLAYER_INFO_ACTION, "UPDATE_LATENCY"))
+    // However the set is ordered, the packet has them by their places.
+    let some_actions = vm.new_list([ping, listed, add])
+    let packet = vm.new_object(CLIENTBOUND_PLAYER_INFO_UPDATE_PACKET)
+    info.new_update(mut vm, packet, some_actions, entry)!
+    let (which, bytes) = bytes_of(mut vm, packet)!
+    assert(which == 72 and read_entry(bytes) == "10 20 add Guide listed 0 ping 42", "{which} {read_entry(bytes)}")
+
+    var every: List<Ref> = []
+    for n in ["ADD_PLAYER", "INITIALIZE_CHAT", "UPDATE_GAME_MODE", "UPDATE_LISTED", "UPDATE_LATENCY", "UPDATE_DISPLAY_NAME", "UPDATE_LIST_ORDER", "UPDATE_HAT"] {
+        every.push(known(mut vm, PLAYER_INFO_ACTION, n))
+    }
+    let all = vm.new_list(every)
+    let entries = vm.new_list([entry])
+    let whole = vm.new_object(CLIENTBOUND_PLAYER_INFO_UPDATE_PACKET)
+    info.new_updates(mut vm, whole, all, entries)!
+    let (_, more) = bytes_of(mut vm, whole)!
+    assert(read_entry(more) == "10 20 add Guide chat 0 mode 1 listed 0 ping 42 name 0 order 7 hat 1", read_entry(more))
+
+    let gone = vm.new_object(CLIENTBOUND_PLAYER_INFO_REMOVE_PACKET)
+    let ids = vm.new_list([id])
+    info.new_remove(mut vm, gone, ids)!
+    let (as_id, left) = bytes_of(mut vm, gone)!
+    assert(as_id == 71 and left == [1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 32])
+}
+
+fn a_player_as_they_are() {
+    let (made, a, _, ann) = server()
+    var vm = made
+    let player = handles.handle_of(mut vm, a)!
+    let action = known(mut vm, PLAYER_INFO_ACTION, "UPDATE_GAME_MODE")
+    let packet = vm.new_object(CLIENTBOUND_PLAYER_INFO_UPDATE_PACKET)
+    info.new_update_of(mut vm, packet, action, player)!
+    let (_, bytes) = bytes_of(mut vm, packet)!
+    assert(read_entry(bytes) == "{u64.wrap(ann.most):x} {u64.wrap(ann.least):x} mode 0", read_entry(bytes))
+    assert(info.get_chat_session(mut vm, player)! == NULL and info.get_list_name(mut vm, player)! == NULL)
+    assert(info.map_or_null(mut vm, NULL, NULL)! == NULL)
+    for (n, name) in ["SURVIVAL", "CREATIVE", "ADVENTURE", "SPECTATOR"].enumerate() {
+        let mode = known(mut vm, MINECRAFT_GAME_TYPE, name)
+        assert(info.game_type_id(vm, mode)! == i32.wrap(n) and info.game_type_by_id(mut vm, i32.wrap(n)) == mode)
+    }
+    let survival = known(mut vm, MINECRAFT_GAME_TYPE, "SURVIVAL")
+    assert(info.game_type_by_id(mut vm, 9) == survival)
+}
+
+fn items_and_their_bytes() {
+    var vm = start()
+    let sword = new_item(mut vm, Stack.new("minecraft:diamond_sword", 1))
+    let copy = items.from_bukkit(mut vm, sword)!
+    let mirror = items.mirror(vm, copy)!
+    assert(vm.class_at(mirror) == CRAFT_ITEM_STACK and items.mirror(vm, copy)! == mirror)
+    // What's done to the mirror is done to Minecraft's stack, and not to the one it was copied from.
+    set_amount(mut vm, mirror, 3)!
+    let back = items.to_bukkit(mut vm, copy)!
+    assert(vm.class_at(back) == ITEM_STACK and get_amount(vm, back)! == 3 and get_amount(vm, sword)! == 1)
+    let another = items.copy_of(mut vm, copy)!
+    set_amount(mut vm, mirror, 5)!
+    let theirs = items.mirror(vm, another)!
+    assert(get_amount(vm, theirs)! == 3)
+
+    // A name, and the one it had.
+    let custom_name = items.component_constant(mut vm, "CUSTOM_NAME")!
+    let words = text_of(mut vm, "\"Edge\"")
+    let edge = texts.from_json(mut vm, words)!
+    assert(items.set_component(mut vm, copy, custom_name, edge)! == NULL)
+    assert(stack_of(vm, mirror)!.part("custom_name") == some(Tag.String("Edge")))
+    let had = items.set_component(mut vm, copy, custom_name, NULL)!
+    assert(texts.text_tag(vm, had)! == Tag.String("Edge") and stack_of(vm, mirror)!.part("custom_name") == none)
+    let lore = items.component_constant(mut vm, "LORE")!
+    if let err(e) = items.set_component(mut vm, copy, lore, edge) { assert(why(mut vm, e) == "java.lang.UnsupportedOperationException: Calcite has no value for Minecraft's component minecraft:lore yet") } else { panic("lore of Minecraft's") }
+
+    // As a value that an entity shows, there and back.
+    let bytes = values.written(mut vm, values.ITEM_STACK, copy)!
+    let read = values.read(mut vm, values.ITEM_STACK, bytes)!
+    let held = items.mirror(vm, read)!
+    assert(stack_of(vm, held)!.id == "minecraft:diamond_sword" and get_amount(vm, held)! == 5)
+    let nothing = items.from_bukkit(mut vm, NULL)!
+    let none_there = values.written(mut vm, values.ITEM_STACK, nothing)!
+    assert(none_there == [0])
+    let empty = values.read(mut vm, values.ITEM_STACK, none_there)!
+    let inside = items.mirror(vm, empty)!
+    assert(stack_of(vm, inside)!.is_empty())
+}
+
+fn worn_by_an_npc() {
+    var vm = start()
+    vm.hooks.pair_first = first
+    vm.hooks.pair_second = second
+    let head = text_of(mut vm, "head")
+    let slot = items.slot_by_name(mut vm, head)!
+    assert(slot == known(mut vm, MINECRAFT_EQUIPMENT_SLOT, "HEAD"))
+    for wrong in ["HEAD", "hat"] {
+        let name = text_of(mut vm, wrong)
+        if let err(e) = items.slot_by_name(mut vm, name) { assert(why(mut vm, e) == "java.lang.IllegalArgumentException: Invalid slot '{wrong}'") } else { panic(wrong) }
+    }
+    let nothing = items.from_bukkit(mut vm, NULL)!
+    let hand = known(mut vm, MINECRAFT_EQUIPMENT_SLOT, "MAINHAND")
+    let (held, on_head) = (vm.new_array_of(OBJECT_ARRAY, [hand, nothing]), vm.new_array_of(OBJECT_ARRAY, [slot, nothing]))
+    let worn = vm.new_list([held, on_head])
+    let packet = vm.new_object(CLIENTBOUND_SET_EQUIPMENT_PACKET)
+    items.new_equipment(mut vm, packet, 300, worn)!
+    let (id, bytes) = bytes_of(mut vm, packet)!
+    // Entity 300, the main hand with another after it, and the head as the last.
+    assert(id == 105 and bytes == [172, 2, 128, 0, 5, 0], "{id} {bytes}")
+}
+
+fn what_an_entity_says() {
+    let (made, a, z, _) = server()
+    var vm = made
+    let zombie = handles.handle_of(mut vm, z)!
+    let player = handles.handle_of(mut vm, a)!
+    assert(entities.get_bukkit(vm, zombie)! == z and entities.get_bukkit(vm, player)! == a)
+    let id = entities.get_uuid(mut vm, zombie)!
+    assert(uuid_text(vm.get_l(id, 0)!, vm.get_l(id, 1)!).len() == 36)
+    let kind = entities.get_type(mut vm, zombie)!
+    assert(kind == registries.entity_type(mut vm, "ZOMBIE")!)
+    assert((entities.get_block_x(mut vm, zombie)!, entities.get_block_y(mut vm, zombie)!, entities.get_block_z(mut vm, zombie)!) == (3, 64, -4))
+    assert((entities.get_y_rot(mut vm, zombie)!, entities.get_x_rot(mut vm, zombie)!) == (95.0f32, 10.0f32))
+    let west = entities.get_direction(mut vm, zombie)!
+    assert(west == known(mut vm, MINECRAFT_DIRECTION, "WEST"), constant_name(vm, west)!)
+    let level = entities.get_level(mut vm, zombie)!
+    assert(entities.get_level(mut vm, player)! == level and entities.itself(vm, level)! == level)
+    assert(entities.level_entity(mut vm, level, id)! == zombie)
+    let players = entities.level_players(mut vm, level)!
+    assert(vm.items(players)! == [player])
+    let name = entities.scoreboard_name(mut vm, player)!
+    assert(vm.text(name)! == "Ann")
+    assert(not entities.is_removed(mut vm, zombie)! and not entities.is_passenger(mut vm, zombie)! and entities.vehicle(mut vm, zombie)! == NULL)
+
+    // Through blocks, which the server is told.
+    let before = vm.host.done.len()
+    entities.set_no_physics(mut vm, player, true)!
+    assert(vm.host.done[before..].any(|line| line.contains("no_physics")), "{vm.host.done[before..]}")
+
+    // A block's state by Bukkit's data, and how hard it is.
+    let stone = block_table(mut vm).value.parse("minecraft:stone")!
+    let data = new_data(mut vm, stone)
+    let state = blocks.state_in(mut vm, data)!
+    assert(blocks.destroy_time(mut vm, state, NULL, NULL)! == 1.0f32)
+}

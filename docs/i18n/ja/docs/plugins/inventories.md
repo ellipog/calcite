@@ -310,6 +310,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | `player_select_slot` | プレイヤーにホットバーの別のスロットを持たせます。 |
 | `player_cooldown`、`player_set_cooldown` | プレイヤーがアイテムをまた使えるようになるまでの時間。 |
 | `item_upgrade` | 古いバージョンのゲームが保存したアイテムを、このバージョンの形にしたもの。 |
+| `item_to_packet`、`item_from_packet` | クライアントへのパケットの中での形のアイテム。自分でパケットを読み書きするプラグインのためのもの。 |
 | `tag_entries` | すべての原木など、タグの中身。 |
 
 次のイベントは、メニューやアイテムに何かが起こる前に届き、ハンドラーで止めたり変えたりできます。

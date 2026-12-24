@@ -1,0 +1,278 @@
+module jrt.minecraft_values
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_box, bool_value, byte_box, byte_value, float_box, float_value, int_box, int_value, long_box, long_value}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, MINECRAFT_ARMADILLO_STATE, MINECRAFT_BLOCK_POS, MINECRAFT_BLOCK_STATE, MINECRAFT_COMPONENT, MINECRAFT_DIRECTION, MINECRAFT_HUMANOID_ARM, MINECRAFT_POSE, MINECRAFT_ROTATIONS, MINECRAFT_SNIFFER_STATE, OPTIONAL, OPTIONAL_INT, RAW_VALUE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{component_from_json}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_at}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_items.{item_bytes, item_from}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_places.{pos_from_long, pos_long}
+import jrt.minecraft_text.{minecraft_text, text_tag}
+import jrt.optionals.{empty, empty_int, of, of_int}
+import jrt.text_tags.{tag_json}
+import jrt.vm.{Vm}
+import std.nbt.{Tag, decode_any}
+
+// The values an entity has for its clients, each of one of the kinds below, as Java objects and as the
+// packet writes them. One of a kind that has no class here comes from the server as an object that only
+// holds its bytes, so a plugin can still take it from one entity to another and send it on.
+
+/// The kinds, by the number the packet has for each.
+pub const BYTE: i32 = 0
+pub const INT: i32 = 1
+pub const LONG: i32 = 2
+pub const FLOAT: i32 = 3
+pub const STRING: i32 = 4
+pub const COMPONENT: i32 = 5
+pub const OPTIONAL_COMPONENT: i32 = 6
+pub const ITEM_STACK: i32 = 7
+pub const BOOLEAN: i32 = 8
+pub const ROTATION: i32 = 9
+pub const BLOCK_POS: i32 = 10
+pub const OPTIONAL_BLOCK_POS: i32 = 11
+pub const DIRECTION: i32 = 12
+pub const BLOCK_STATE: i32 = 14
+pub const OPTIONAL_BLOCK_STATE: i32 = 15
+pub const OPTIONAL_UNSIGNED_INT: i32 = 19
+pub const POSE: i32 = 20
+pub const SNIFFER_STATE: i32 = 35
+pub const ARMADILLO_STATE: i32 = 36
+pub const VECTOR3: i32 = 39
+pub const QUATERNION: i32 = 40
+pub const HUMANOID_ARM: i32 = 42
+
+/// How many kinds there are.
+pub const KINDS: usize = 44
+
+/// Their names, in that order.
+const NAMES: str = "BYTE INT LONG FLOAT STRING COMPONENT OPTIONAL_COMPONENT ITEM_STACK BOOLEAN ROTATIONS BLOCK_POS OPTIONAL_BLOCK_POS DIRECTION OPTIONAL_LIVING_ENTITY_REFERENCE BLOCK_STATE OPTIONAL_BLOCK_STATE PARTICLE PARTICLES VILLAGER_DATA OPTIONAL_UNSIGNED_INT POSE CAT_VARIANT CAT_SOUND_VARIANT COW_VARIANT COW_SOUND_VARIANT WOLF_VARIANT WOLF_SOUND_VARIANT FROG_VARIANT PIG_VARIANT PIG_SOUND_VARIANT CHICKEN_VARIANT CHICKEN_SOUND_VARIANT ZOMBIE_NAUTILUS_VARIANT 33 34 SNIFFER_STATE ARMADILLO_STATE COPPER_GOLEM_STATE WEATHERING_COPPER_STATE VECTOR3 QUATERNION RESOLVABLE_PROFILE HUMANOID_ARM DYE_COLOR"
+
+pub fn kind_name(kind: i32) -> String {
+    for (n, name) in NAMES.split_whitespace().enumerate() {
+        if i32.wrap(n) == kind {
+            return name.copy()
+        }
+    }
+    return "{kind}"
+}
+
+/// The kind with that name, if there's one.
+pub fn kind_number(name: str) -> i32? {
+    for (n, one) in NAMES.split_whitespace().enumerate() {
+        if one == name {
+            return some(i32.wrap(n))
+        }
+    }
+    return none
+}
+
+// Fails unless the value is of the class its kind has, as Java does once it's written.
+fn need_class(vm: Vm, o: Ref, class: i32) ! Thrown {
+    try vm.not_null(o)
+    _ = try vm.cast(o, class)
+}
+
+/// What the packet writes of a value.
+pub fn written(vm: mut Vm, kind: i32, value: Ref) -> List<u8> ! Thrown {
+    try vm.not_null(value)
+    if vm.class_at(value) == RAW_VALUE {
+        let has = vm.peek_i(value, 0)
+        if has != kind {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "this value is a {kind_name(has)}, not a {kind_name(kind)}")
+        }
+        if let Bytes(b) = vm.objects[value.page()].value[value.slot()].data {
+            return b.map(|x| u8.wrap(x))
+        }
+    }
+    var body = Body {}
+    match kind {
+        BYTE => body.byte(i32(try byte_value(vm, value))),
+        INT => body.varint(try int_value(vm, value)),
+        LONG => body.varlong(u64.wrap(try long_value(vm, value))),
+        FLOAT => body.float(try float_value(vm, value)),
+        STRING => {
+            let text = try vm.text(value)
+            body.text(text)
+        },
+        COMPONENT => {
+            try need_class(vm, value, MINECRAFT_COMPONENT)
+            body.tag(try text_tag(vm, value))
+        },
+        OPTIONAL_COMPONENT => {
+            let held = try held_in(vm, value)
+            body.boolean(held != NULL)
+            if held != NULL {
+                try need_class(vm, held, MINECRAFT_COMPONENT)
+                body.tag(try text_tag(vm, held))
+            }
+        },
+        ITEM_STACK => body.plain(try item_bytes(mut vm, value)),
+        BOOLEAN => body.boolean(try bool_value(vm, value)),
+        ROTATION => {
+            try need_class(vm, value, MINECRAFT_ROTATIONS)
+            for n in 0usize..3 {
+                body.float(vm.peek_f(value, n))
+            }
+        },
+        BLOCK_POS => body.long(try packed(vm, value)),
+        OPTIONAL_BLOCK_POS => {
+            let held = try held_in(vm, value)
+            body.boolean(held != NULL)
+            if held != NULL {
+                body.long(try packed(vm, held))
+            }
+        },
+        DIRECTION => body.varint(try place_in(vm, value, MINECRAFT_DIRECTION)),
+        BLOCK_STATE => body.varint(try state_number(vm, value)),
+        OPTIONAL_BLOCK_STATE => {
+            let held = try held_in(vm, value)
+            body.varint(if held == NULL { 0 } else { try state_number(vm, held) })
+        },
+        OPTIONAL_UNSIGNED_INT => {
+            try need_class(vm, value, OPTIONAL_INT)
+            body.varint(if vm.peek_i(value, 0) == 0 { 0 } else { vm.peek_i(value, 1) + 1 })
+        },
+        POSE => body.varint(try place_in(vm, value, MINECRAFT_POSE)),
+        SNIFFER_STATE => body.varint(try place_in(vm, value, MINECRAFT_SNIFFER_STATE)),
+        ARMADILLO_STATE => body.varint(try place_in(vm, value, MINECRAFT_ARMADILLO_STATE)),
+        // JOML's, which comes along in the plugin.
+        VECTOR3 => {
+            for part in [vm.hooks.vector_x, vm.hooks.vector_y, vm.hooks.vector_z] {
+                body.float(try part(mut vm, value))
+            }
+        },
+        QUATERNION => {
+            for part in [vm.hooks.quaternion_x, vm.hooks.quaternion_y, vm.hooks.quaternion_z, vm.hooks.quaternion_w] {
+                body.float(try part(mut vm, value))
+            }
+        },
+        HUMANOID_ARM => body.varint(try place_in(vm, value, MINECRAFT_HUMANOID_ARM)),
+        _ => {
+            let class = vm.class_name(vm.class_at(value))
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a value of the kind {kind_name(kind)} made by a plugin, here a {class}, can't be sent to a player yet")
+        },
+    }
+    return body.so_far()
+}
+
+// What an `Optional` holds, or null.
+fn held_in(vm: Vm, o: Ref) -> Ref ! Thrown {
+    try need_class(vm, o, OPTIONAL)
+    return vm.peek_r(o, 0)
+}
+
+fn packed(vm: Vm, o: Ref) -> u64 ! Thrown {
+    try need_class(vm, o, MINECRAFT_BLOCK_POS)
+    return u64.wrap(try pos_long(vm, o))
+}
+
+fn place_in(vm: Vm, o: Ref, class: i32) -> i32 ! Thrown {
+    try need_class(vm, o, class)
+    return vm.peek_i(o, 0)
+}
+
+fn state_number(vm: Vm, o: Ref) -> i32 ! Thrown {
+    try need_class(vm, o, MINECRAFT_BLOCK_STATE)
+    return vm.peek_i(o, NUMBER)
+}
+
+/// The value the packet has as `bytes`.
+pub fn read(vm: mut Vm, kind: i32, bytes: List<u8>) -> Ref ! Thrown {
+    var r = Reader { bytes: bytes.copy() }
+    return match kind {
+        BYTE => byte_box(mut vm, i8.wrap(r.byte())),
+        INT => int_box(mut vm, r.varint()),
+        LONG => long_box(mut vm, i64.wrap(r.varlong())),
+        FLOAT => float_box(mut vm, r.float()),
+        STRING => vm.new_text(r.text()),
+        COMPONENT => try text_at(mut vm, bytes, 0),
+        OPTIONAL_COMPONENT => if r.byte() == 0 { empty(mut vm) } else {
+            let text = try text_at(mut vm, bytes, 1)
+            try of(mut vm, text)
+        },
+        ITEM_STACK => try item_from(mut vm, bytes),
+        BOOLEAN => bool_box(mut vm, r.byte() != 0),
+        ROTATION => new_rotations(mut vm, r.float(), r.float(), r.float()),
+        BLOCK_POS => pos_from_long(mut vm, i64.wrap(r.long())),
+        OPTIONAL_BLOCK_POS => if r.byte() == 0 { empty(mut vm) } else {
+            let at = pos_from_long(mut vm, i64.wrap(r.long()))
+            try of(mut vm, at)
+        },
+        DIRECTION => constant_at(mut vm, MINECRAFT_DIRECTION, r.varint()),
+        BLOCK_STATE => state_ref(mut vm, r.varint()),
+        OPTIONAL_BLOCK_STATE => match r.varint() {
+            0 => empty(mut vm),
+            n => {
+                let state = state_ref(mut vm, n)
+                try of(mut vm, state)
+            },
+        },
+        OPTIONAL_UNSIGNED_INT => match r.varint() {
+            0 => empty_int(mut vm),
+            n => of_int(mut vm, n - 1),
+        },
+        POSE => constant_at(mut vm, MINECRAFT_POSE, r.varint()),
+        SNIFFER_STATE => constant_at(mut vm, MINECRAFT_SNIFFER_STATE, r.varint()),
+        ARMADILLO_STATE => constant_at(mut vm, MINECRAFT_ARMADILLO_STATE, r.varint()),
+        HUMANOID_ARM => constant_at(mut vm, MINECRAFT_HUMANOID_ARM, r.varint()),
+        _ => {
+            let made = vm.new_object(RAW_VALUE)
+            vm.put_i(made, 0, kind)
+            vm.set_data(made, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+            made
+        },
+    }
+}
+
+fn text_at(vm: mut Vm, bytes: List<u8>, from: usize) -> Ref ! Thrown {
+    var at = from
+    let tag = if let ok(t) = decode_any(bytes, mut at) { t } else { Tag.String("") }
+    let held = try component_from_json(mut vm, tag_json(tag) ?? "\"\"")
+    return minecraft_text(mut vm, held)
+}
+
+fn new_rotations(vm: mut Vm, x: f32, y: f32, z: f32) -> Ref {
+    let made = vm.new_object(MINECRAFT_ROTATIONS)
+    init_rotations(mut vm, made, x, y, z)
+    return made
+}
+
+// An armor stand's part, turned around each axis, in degrees.
+
+//@ net/minecraft/core/Rotations.<init>(FFF)V
+pub fn init_rotations(vm: mut Vm, this: Ref, x: f32, y: f32, z: f32) {
+    for (n, v) in [x, y, z].enumerate() {
+        vm.put_f(this, n, v)
+    }
+}
+
+//@ net/minecraft/core/Rotations.equals(Ljava/lang/Object;)Z
+pub fn rotations_equal(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return other != NULL and vm.class_at(other) == MINECRAFT_ROTATIONS and [0usize, 1, 2].all(|n| vm.peek_l(this, n) == vm.peek_l(other, n))
+}
+
+//@ calcite/RawValue.toString()Ljava/lang/String;
+pub fn raw_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    return vm.new_text("a {kind_name(kind)} of the server's")
+}
+
+//@ calcite/RawValue.equals(Ljava/lang/Object;)Z
+pub fn raw_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.class_at(other) != RAW_VALUE or vm.peek_i(this, 0) != vm.peek_i(other, 0) {
+        return false
+    }
+    let Bytes(a) = vm.objects[this.page()].value[this.slot()].data else return false
+    let Bytes(b) = vm.objects[other.page()].value[other.slot()].data else return false
+    return a == b
+}
+
+//@ calcite/RawValue.hashCode()I
+pub fn raw_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}

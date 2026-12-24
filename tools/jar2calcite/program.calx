@@ -99,6 +99,8 @@ pub enum Target {
     Library(LibFn)
     /// The lambda's own code.
     Lambda(usize)
+    /// The same method of the object in this place of the one it's called on.
+    Around(i32)
     Nothing
 }
 
@@ -223,7 +225,7 @@ pub struct Program {
     pub nowhere: SortedMap<String, String> = SortedMap()
     /// Whether every exception is to say which methods it came through.
     pub has_traces: bool = false
-    /// The names of Bukkit's methods it calls.
+    /// The names of Bukkit's methods it calls, alone and after their class, as `update` and `Sign.update`.
     pub calls: Set<String> = Set()
     /// Whether it registers a listener by an event's class as it runs, so what it listens to can't be
     /// told from its handlers.
@@ -242,6 +244,8 @@ pub struct Program {
     pub waiting_entries: Set<String> = Set()
     /// Whether each of the library's hooks is one that something calls. The rest of `virtuals` always are.
     pub live: List<bool> = []
+    /// Those that something calls on a class nothing has named yet, so there's nothing of it to call.
+    unnamed: List<usize> = []
     /// The library's functions it gets to, by their nodes in `Lib.reach`, and those that bring it events.
     used: List<bool> = []
     brought: Set<String> = Set()
@@ -414,6 +418,7 @@ impl Program {
             } else if let next = self.queue.pop() {
                 try self.follow(next)
             } else {
+                self.wake_named()
                 // A new listener hears of more, and what brings that can call more of the plugin.
                 self.use_bringers()
                 if self.queue.is_empty() and self.lambda_queue.is_empty() {
@@ -986,9 +991,10 @@ impl Program {
         }
     }
 
-    /// Whether the plugin gets to the library's `module.function`.
+    /// Whether the plugin gets to the library's `module.function`. A name the library doesn't have is a mistake in
+    /// the converter, and an answer to it would hide that.
     pub fn uses(self, name: String) -> bool {
-        let node = self.lib.reach.place(name) else return false
+        let node = self.lib.reach.place(name) else panic("the library has no function {name}")
         return node < self.used.len() and self.used[node]
     }
 
@@ -1016,11 +1022,25 @@ impl Program {
         if self.live[v] {
             return
         }
-        self.live[v] = true
         if self.virtuals[v].is_exact {
+            self.live[v] = true
             self.reach_exact(v)
-        } else {
+        } else if self.class_ids.contains(self.virtuals[v].owner) {
+            self.live[v] = true
             self.reach_all(v)
+        } else if not self.unnamed.contains(v) {
+            // Looking for it would bring the whole library it's from along, for no object there can be.
+            self.unnamed.push(v)
+        }
+    }
+
+    // Wakes the hooks whose classes something has named since.
+    fn wake_named(mut self) {
+        for v in self.unnamed.copy() {
+            if self.class_ids.contains(self.virtuals[v].owner) {
+                self.unnamed.retain(|u| u != v)
+                self.wake(v)
+            }
         }
     }
 
@@ -1280,7 +1300,25 @@ impl Program {
                 return t
             }
         }
+        if let Library(k) = self.classes[usize.wrap(class)].origin {
+            let around = self.lib.classes[k].around
+            if around >= 0 and self.is_in_jar(class, name, desc) {
+                return Target.Around(around)
+            }
+        }
         return self.default_of(class, name, desc)
+    }
+
+    // Whether one of the interfaces a class has from a jar has the method.
+    fn is_in_jar(self, class: i32, name: String, desc: String) -> bool {
+        return self.classes[usize.wrap(class)].above.any(|up| match self.classes[usize.wrap(up)].origin {
+            Plugin(k) => if let m = self.files[k].find_method(name, desc) {
+                self.files[k].methods[m].flags & (ACC_PRIVATE | ACC_STATIC) == 0
+            } else {
+                false
+            },
+            _ => false,
+        })
     }
 
     // The default method a `class` gets from its interfaces: the one of those with it that no other
@@ -1768,6 +1806,21 @@ impl Program {
         return self.lib.classes[k].comes_with.is_empty() or self.lib.classes[k].comes_with.any(|w| self.came_up.contains(w))
     }
 
+    /// Whether nothing the plugin calls has to do with the class `name`. For one that isn't the library's,
+    /// that goes by the longest name after `with` in the class lists that it starts with.
+    pub fn is_left_out(self, name: String) -> bool {
+        if self.lib.by_name.contains(name) {
+            return not self.has_come_up(name)
+        }
+        var longest = String()
+        for w in self.to_come_up {
+            if name.starts_with(w) and w.len() > longest.len() {
+                longest = w.copy()
+            }
+        }
+        return not longest.is_empty() and not self.came_up.contains(longest)
+    }
+
     // Keeps which of the names in `LibClass.comes_with` a call has.
     fn note_types(mut self, owner: String, desc: String) {
         for w in self.to_come_up {
@@ -1789,6 +1842,7 @@ impl Program {
 
         if m.owner.starts_with("org/bukkit/") {
             self.calls.insert(m.name.copy())
+            self.calls.insert("{m.owner[(m.owner.find_last("/") ?? 0) + 1..]}.{m.name}")
         }
         if m.owner == "org/bukkit/plugin/PluginManager" and m.name == "registerEvent" {
             self.registers_by_class = true
@@ -2229,6 +2283,7 @@ pub fn same(a: Target, b: Target) -> bool {
         (Function(x), Function(y)) => x == y,
         (Library(x), Library(y)) => x.name == y.name and x.module_name == y.module_name and x.word == y.word,
         (Lambda(x), Lambda(y)) => x == y,
+        (Around(x), Around(y)) => x == y,
         _ => false,
     }
 }
@@ -2243,6 +2298,13 @@ pub fn is_library(o: Origin) -> bool {
 pub fn is_nothing(t: Target) -> bool {
     return match t {
         Nothing => true,
+        _ => false,
+    }
+}
+
+pub fn is_around(t: Target) -> bool {
+    return match t {
+        Around(_) => true,
         _ => false,
     }
 }
