@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 411u
+#define CALCITE_V1_FN_COUNT 413u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -1372,6 +1372,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, op) == 0, "CalciteV1AsyncW
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, waited_ms) == 8, "CalciteV1AsyncWait.waited_ms is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, end) == 12, "CalciteV1AsyncWait.end is at 12");
 
+/* What `data_folder_space` found, each in bytes. */
+typedef struct CalciteV1DataFolderSpace {
+    uint64_t total;
+    uint64_t free;
+    uint64_t usable;
+} CalciteV1DataFolderSpace;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DataFolderSpace) == 24, "CalciteV1DataFolderSpace is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, total) == 0, "CalciteV1DataFolderSpace.total is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, free) == 8, "CalciteV1DataFolderSpace.free is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, usable) == 16, "CalciteV1DataFolderSpace.usable is at 16");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1763,6 +1774,8 @@ typedef struct CalciteHostV1 {
     int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_result)(void* host, uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
     int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_space)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_set_modified)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3539,6 +3552,16 @@ CALCITE_V1_IMPORT("database_result") int32_t calcite_v1_database_result(uint64_t
  * plugin has a minute. A native plugin gets `unsupported`. (ID 410)
  */
 CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+/* Says how big the disk is that a file or folder is on, and how much of it is free. The data
+ * folder itself has an answer before it's there, and any other path returns `not_found` when
+ * nothing is at it. (ID 411)
+ */
+CALCITE_V1_IMPORT("data_folder_space") int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Sets when a file or folder was last changed, without changing what it holds. The paths are those
+ * `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for a
+ * read-only file. (ID 412)
+ */
+CALCITE_V1_IMPORT("data_folder_set_modified") int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

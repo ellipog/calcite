@@ -35,7 +35,7 @@
 module plugin.data_folder
 
 import plugin.abi_v1.{
-    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderStat, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED,
+    DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, DataFolderSpace, DataFolderStat, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED,
     STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED,
 }
 import plugin.async_io.{valid_relative}
@@ -43,10 +43,10 @@ import plugin.escape.{escaped}
 import plugin.sql_engine.{Engine, SqlAsk, Trouble}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
-import std.fs.{FsError, Kind, append, create_new, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename}
+import std.fs.{FsError, Kind, append, create_new, disk_usage, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename, set_modified}
 import std.env.{os}
 import std.lz4.{xxh32}
-import std.path.{join}
+import std.path.{join, parent_dir}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -114,6 +114,10 @@ pub enum Ask {
     Make(String)
     Remove(String)
     Rename(String, String)
+    /// How much room there is on the disk it's on.
+    Space(String)
+    /// When it was last changed, in milliseconds since 1970.
+    SetModified(String, i64)
     /// Something of its databases.
     Sql(SqlAsk)
 }
@@ -130,6 +134,8 @@ impl Ask {
             Ask.Make(p) => "{plugin} make {p}",
             Ask.Remove(p) => "{plugin} remove {p}",
             Ask.Rename(from, to) => "{plugin} rename {from}\n{to}",
+            Ask.Space(p) => "{plugin} space {p}",
+            Ask.SetModified(p, _) => "{plugin} set_modified {p}",
             Ask.Sql(ask) => "{plugin} sql {ask.key()}",
         }
     }
@@ -139,6 +145,8 @@ impl Ask {
         return match self {
             Ask.Write(_, data) => xxh32(data, 0),
             Ask.Append(_, data) => xxh32(data, 0),
+            // So a replay that sets another time is told apart from the recording.
+            Ask.SetModified(_, ms) => xxh32("{ms}".to_bytes(), 0),
             Ask.Sql(ask) => if let data = ask.brings() { xxh32(data, 0) } else { 0 },
             _ => 0,
         }
@@ -164,6 +172,8 @@ impl Ask {
             Ask.Make(p) => of.problem(p, true),
             Ask.Remove(p) => of.problem(p, false),
             Ask.Rename(from, to) => of.problem(from, false) ?? of.problem(to, false),
+            Ask.Space(p) => of.problem(p, true),
+            Ask.SetModified(p, _) => of.problem(p, false),
             Ask.Sql(ask) => if let p = ask.path() { of.problem(p, false) ?? of.problem("{p}{BESIDE[0]}", false) } else { none },
         }
     }
@@ -200,13 +210,23 @@ impl Folders {
     }
 }
 
+/// What `Space` found, from its answer's `data`, or none of one that failed.
+pub fn space_of(data: List<u8>) -> DataFolderSpace {
+    var r = Reader.new(data.copy())
+    let ok(total) = r.i64() else return DataFolderSpace {}
+    let ok(free) = r.i64() else return DataFolderSpace {}
+    let ok(usable) = r.i64() else return DataFolderSpace {}
+    return DataFolderSpace { total: u64.wrap(total), free: u64.wrap(free), usable: u64.wrap(usable) }
+}
+
 /// What a call came to.
 pub struct Answer {
     /// `STATUS_OK` or more, or why it failed.
     pub status: i32 = STATUS_OK
     /// Why it failed, in words.
     pub why: String = String()
-    /// What `Read` read, or the names `List` found with a zero byte between them.
+    /// What `Read` read, the names `List` found with a zero byte between them, or what `Space` found, for
+    /// `space_of`.
     pub data: List<u8> = []
     /// What `Stat` found.
     pub stat: DataFolderStat? = none
@@ -299,6 +319,9 @@ struct Held {
     bytes: usize = 0
     // The files whose contents were moved to where they are, and from what path on the disk.
     moved: Map<String, String> = Map<String, String>()
+    // When what's at these paths was last changed, by what the plugin set, in milliseconds since 1970. A
+    // folder's comes before those of what's in it, so they're set from the last on.
+    times: SortedMap<String, i64> = SortedMap<String, i64>()
 }
 
 // A file that's on the disk beside its place.
@@ -338,6 +361,9 @@ impl Held {
         self.bytes -= before
         if let Change.File(new, _) = change { self.bytes += new.len() }
         _ = self.moved.remove(path)
+        // Its own time is a new one, and so is its folder's, as on a disk.
+        _ = self.times.remove(path)
+        _ = self.times.remove(parent_of(path))
         self.changes.insert(path.copy(), change)
     }
 
@@ -390,6 +416,17 @@ impl View {
     }
 
     fn look(self, path: String) -> Look ! Failure {
+        let found = try self.look_without_times(path)
+        let held = self.held else return found
+        let set = held.times.get(path) else return found
+        return match found {
+            Look.File(size, _, writable) => Look.File(size, set, writable),
+            Look.Folder(_) => Look.Folder(set),
+            Look.Missing => found,
+        }
+    }
+
+    fn look_without_times(self, path: String) -> Look ! Failure {
         if let held = self.held {
             if let change = held.changes.find(path) {
                 return match change {
@@ -521,6 +558,55 @@ impl View {
         }
     }
 
+    // The room on the disk that what's at `path` is on, for `space_of`. What's only held isn't on a disk yet, but
+    // it's to be on the one its folder is on.
+    fn space(self, path: String) -> List<u8> ! Failure {
+        // A plugin's folder is made when it's first needed, and has an answer before that.
+        let itself = if self.named { not path.contains("/") } else { path.is_empty() }
+        if let Look.Missing = try self.look(path) {
+            if not itself { fail missing(path) }
+        }
+        var at = path.copy()
+        var place = self.at(at)
+        while let Look.Missing = try self.on_disk(at) {
+            if at.is_empty() or (self.named and not at.contains("/")) {
+                // The one it's to be made in, `plugins/`.
+                place = if self.named { self.root.copy() } else { parent_dir(self.root) ?? String(".") }
+                break
+            }
+            at = parent_of(at)
+            place = self.at(at)
+        }
+        let found = match unsafe { disk_usage(place) } {
+            ok(u) => u,
+            err(e) => fail failed(path, e),
+        }
+        // What the system keeps back is neither used nor there to fill.
+        var w = Writer.new()
+        for bytes in [found.total, found.total.saturating_sub(found.used), found.available] { w.i64(i64.wrap(bytes)) }
+        return w.into_bytes()
+    }
+
+    // Sets when what's at `path` was last changed. `look` has passed no link on the way, so what's changed is in
+    // the folder.
+    fn set_modified(mut self, path: String, ms: i64) ! Failure {
+        match try self.look(path) {
+            Look.Missing => fail missing(path),
+            Look.File(_, _, writable) => if not writable { fail denied(path, String("the file is read-only")) },
+            Look.Folder(_) => {},
+        }
+        if let held = mut self.held {
+            held.times.insert(path.copy(), ms)
+            return
+        }
+        try self.put_time(path, ms)
+    }
+
+    fn put_time(self, path: String, ms: i64) ! Failure {
+        if let Look.Missing = try self.on_disk(path) { fail missing(path) }
+        if let err(e) = set_modified(self.at(path), Timestamp { unix_ms: ms }) { fail failed(path, e) }
+    }
+
     fn names(self, path: String) -> List<String> ! Failure {
         match try self.look(path) {
             Look.Missing => fail missing(path),
@@ -638,6 +724,9 @@ impl View {
 
     // Moves what's at `from` to `to` in memory, everything in it too.
     fn carry(mut self, from: String, to: String) ! Failure {
+        // A time the plugin set goes along.
+        var set: i64? = none
+        if let held = self.held { set = held.times.get(from) }
         match try self.look(from) {
             Look.Missing => return,
             Look.File(_, changed, _) => {
@@ -652,6 +741,8 @@ impl View {
             },
         }
         try self.hold(from, Change.Gone)
+        let ms = set else return
+        if let held = mut self.held { held.times.insert(to.copy(), ms) }
     }
 
     // Where on the disk what the file at `path` holds is, if it was there before.
@@ -721,17 +812,23 @@ impl View {
     fn put_through(mut self, path: String) ! Failure {
         var change: Change? = none
         var moved = List<String>()
+        var set: i64? = none
         if let held = mut self.held {
             change = held.take(path)
+            if change != none { set = held.times.remove(path) }
             for (to, from) in held.moved {
                 if from == path { moved.push(to.copy()) }
             }
         }
         let mine = change else return
         if let err(e) = self.put_there(path, mine, moved) {
-            if let held = mut self.held { held.put(path, mine) }
+            if let held = mut self.held {
+                held.put(path, mine)
+                if let ms = set { held.times.insert(path.copy(), ms) }
+            }
             fail e
         }
+        if let ms = set { try self.put_time(path, ms) }
     }
 
     fn put_there(mut self, path: String, change: Change, moved: List<String>) ! Failure {
@@ -761,6 +858,20 @@ impl View {
     // each goes over what's there once that is where it was moved to.
     fn settle(mut self) -> List<Failure> {
         let held = self.held.take() else return []
+        var problems = self.settle_changes(held)
+        // Last, as writing in a folder changes when that was changed. One that isn't there is told of already.
+        var times = List<(String, i64)>()
+        for (path, ms) in held.times { times.push((path.copy(), ms)) }
+        times.reverse()
+        for (path, ms) in times {
+            if let err(e) = self.put_time(path, ms) {
+                if problems.is_empty() or e.status != STATUS_NOT_FOUND { problems.push(e) }
+            }
+        }
+        return problems
+    }
+
+    fn settle_changes(self, held: Held) -> List<Failure> {
         var run = Settling {}
         for (to, from) in held.moved { run.takers.insert(from.copy(), to.copy()) }
         var gone = List<String>()
@@ -1215,6 +1326,8 @@ impl DataFolders {
             Ask.Make(path) => return Answer { status: if try view.make(path) { 1 } else { 0 } },
             Ask.Remove(path) => try view.remove(path),
             Ask.Rename(from, to) => try view.rename(from, to),
+            Ask.Space(path) => return Answer { data: try view.space(path) },
+            Ask.SetModified(path, ms) => try view.set_modified(path, ms),
             Ask.Sql(sql) => return try self.sql(plugin, mut view, sql, unsafe { cx_clock_ns() } + time_ns, holds_ns),
         }
         return Answer {}

@@ -155,3 +155,40 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | Den nya sökvägen. |
 
 Returnerar 0 vid framgång.
+
+## data_folder_space
+
+Säger hur stor disken är som en fil eller mapp ligger på, och hur mycket av den som är ledigt. Själva datamappen har ett svar innan den finns, och varje annan sökväg ger `not_found` när det inte finns något där.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Sökvägen, eller tom för själva datamappen. |
+
+Resultat: [`layout:DataFolderSpace`](types.md#datafolderspace). Utrymmet på disken.
+
+## data_folder_set_modified
+
+Sätter när en fil eller mapp senast ändrades, utan att ändra innehållet. Sökvägarna är de som `data_folder_write` tar. Ger `not_found` när det inte finns något där, och `denied` för en skrivskyddad fil.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filen eller mappen. |
+| `modified` | `i64` | Tidpunkten, i millisekunder sedan 1970. |
+
+Returnerar 0 vid framgång.

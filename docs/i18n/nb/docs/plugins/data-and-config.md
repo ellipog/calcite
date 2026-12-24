@@ -148,8 +148,10 @@ Navnet er 1 til 64 bokstaver, sifre, `_`, `-` og `.`, skrevet slik mappen heter.
 | `data_folder_make(path)` | Lager en mappe og dem som mangler på veien. 1 hvis den ble laget, 0 hvis den var der. |
 | `data_folder_remove(path)` | Fjerner en fil eller en tom mappe. |
 | `data_folder_rename(from, to)` | Flytter en fil eller mappe. En fil erstatter en fil. |
+| `data_folder_space(path)` | En `DataFolderSpace`: hvor stor disken er, hvor mye av den som er ledig, og hvor mye serveren kan fylle. |
+| `data_folder_set_modified(path, modified)` | Setter når en fil eller mappe sist ble endret, i millisekunder siden 1970. |
 
-De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ til mappen, har `/` mellom navnene og er på høyst 512 byte. En tom sti er selve mappen, for `stat`, `list` og `make`. `write`, `append` og `rename` lager ikke mappen en fil skal ligge i. Når et kall mislykkes, sier `last_error` hvorfor, for eksempel `plugins/SetHome/homes.yml: not found`:
+De virker i en region, i den globale instansen og i `NetCtx`. En sti er relativ til mappen, har `/` mellom navnene og er på høyst 512 byte. En tom sti er selve mappen, for `stat`, `list`, `make` og `space`. `write`, `append` og `rename` lager ikke mappen en fil skal ligge i. Når et kall mislykkes, sier `last_error` hvorfor, for eksempel `plugins/SetHome/homes.yml: not found`:
 
 | Status | Når |
 | --- | --- |
