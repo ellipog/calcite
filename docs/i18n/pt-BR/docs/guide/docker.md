@@ -156,6 +156,8 @@ Cada painel tem seu próprio egg:
 
 Importe o egg na área de administração do painel (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import) e crie um servidor com ele. Os servidores rodam em `ghcr.io/ellipog/calcite-runtime:bookworm`, e a instalação baixa o Calcite do GitHub Releases.
 
+Um egg importado antes da 1.0 não conhece as versões estáveis, e uma instalação com `CALCITE_BUILD=release` falha. Importe antes o egg novo por cima dele.
+
 | Variável | Padrão | O que faz |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` instala a nightly mais recente da `main`. Uma versão do Minecraft para a qual o Calcite tem builds, como `26.3`, instala a build mais recente dessa versão. Com uma versão sem builds, a instalação falha e lista as versões que existem |

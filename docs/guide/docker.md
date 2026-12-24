@@ -156,6 +156,8 @@ Each panel has its own egg:
 
 Import it in the panel's admin area (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import), then create a server with it. Servers run in `ghcr.io/ellipog/calcite-runtime:bookworm`, and the install downloads Calcite from GitHub Releases.
 
+An egg imported before 1.0 doesn't know stable releases, and an install with `CALCITE_BUILD=release` fails. Import the new egg over it first.
+
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installs the newest nightly from `main`. A Minecraft version Calcite has builds for, such as `26.3`, installs that version's newest build. For a version with no builds, the install fails and lists the versions there are |

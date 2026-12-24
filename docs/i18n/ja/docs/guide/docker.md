@@ -156,6 +156,8 @@ docker compose down
 
 パネルの管理画面でインポートし（Pterodactyl: Nests、Import Egg、Pelican: Eggs、Import）、その egg でサーバーを作成します。サーバーは `ghcr.io/ellipog/calcite-runtime:bookworm` で動き、インストール時に GitHub Releases から Calcite をダウンロードします。
 
+1.0 より前にインポートした egg は安定版に対応しておらず、`CALCITE_BUILD=release` でのインストールは失敗します。先に新しい egg を上書きインポートしてください。
+
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`26.3` のように Calcite のビルドがある Minecraft バージョンを指定すると、そのバージョンの最新ビルドをインストールします。ビルドのないバージョンではインストールが失敗し、あるバージョンの一覧を表示します |

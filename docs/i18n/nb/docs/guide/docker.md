@@ -156,6 +156,8 @@ Hvert panel har sitt eget egg:
 
 Importer egget i administrasjonsdelen av panelet. I Pterodactyl velger du Nests → Import Egg. I Pelican velger du Eggs → Import. Opprett så en server med egget. Serveren kjører i `ghcr.io/ellipog/calcite-runtime:bookworm`, og installasjonsprogrammet henter Calcite fra GitHub Releases.
 
+Et egg som ble importert før 1.0, kjenner ikke til stabile utgivelser, og en installasjon med `CALCITE_BUILD=release` mislykkes. Importer det nye egget over det først.
+
 | Variabel | Standardverdi | Hva den gjør |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` installerer den nyeste nightly-versjonen fra `main`. Velger du en Minecraft-versjon som Calcite er bygd for, for eksempel `26.3`, får du den nyeste utgaven for den versjonen. Finnes det ingen, stopper installasjonen og viser hvilke versjoner du kan velge. |

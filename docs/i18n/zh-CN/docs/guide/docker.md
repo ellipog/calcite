@@ -156,6 +156,8 @@ docker compose down
 
 在面板的管理区导入（Pterodactyl：Nests、Import Egg；Pelican：Eggs、Import），然后用它创建服务器。服务器运行在 `ghcr.io/ellipog/calcite-runtime:bookworm` 中，安装时从 GitHub Releases 下载 Calcite。
 
+1.0 之前导入的 egg 不认识稳定版，用 `CALCITE_BUILD=release` 安装会失败。请先导入新的 egg 覆盖它。
+
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `MINECRAFT_VERSION` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写 Calcite 有构建的 Minecraft 版本（如 `26.3`）则安装该版本最新的构建。填写没有构建的版本时，安装会失败并列出现有的版本 |
