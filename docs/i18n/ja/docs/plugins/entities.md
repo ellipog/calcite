@@ -278,6 +278,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `get_ray` | 線が最初に当たるブロック。`at`、`block`、`face`。 | `from`、`to`、1 なら移動を妨げるものだけの `solid`、1 なら水源など源だけ、2 ならすべての液体の `fluids`。 |
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
+| `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
 
 ### 状態の語 {#states}

@@ -1,0 +1,645 @@
+/// Checks what plugins ask of loot tables, structure templates and maps (CAL-2839) on a live server,
+/// natively and on Wasmtime, and the events of blocks at work: the loot of a chest, a crafter, food on a
+/// campfire, a brewing stand that starts, a torch whose stone is gone, a note block and bells. Each event
+/// happens in three places: in one the plugin only looks, in one it cancels, and in one it changes what
+/// it may.
+module test.plugin_loot_and_maps
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundMapItemData, ClientboundSystemChat, MapDecorationShown, ServerboundUseItemOn}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+// What it does with an event goes by the block two below: red concrete cancels, and blue concrete
+// changes what the event lets a plugin change.
+const KEEPER: str = #"
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, RegionCtx, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Phrase, Text, to_bytes}
+import std.nbt.{Tag, decode_any, parse_snbt}
+
+@plugin(id: "keeper", api: "1.21")
+pub struct Keeper {
+    loot: Loot
+    crafter: Crafter
+    cook: Cook
+    destroy: Destroy
+    ring: Ring
+    ready: Ready
+    wanted: Wanted
+    roll: Roll
+    spread: Spread
+    template: Template
+    stamp: Stamp
+    chart: Chart
+    view: View
+    picture: Picture
+}
+
+fn code(e: AbiError) -> Text {
+    return Text.plain("refused {e.code}.")
+}
+
+fn compound(given: Phrase) -> List<u8> ! Text {
+    let ok(tag) = parse_snbt(given.text) else fail Text.plain("that isn't SNBT.")
+    return to_bytes(tag)
+}
+
+fn fields_of(bytes: List<u8>) -> LinkedMap<String, Tag> ! Text {
+    var at: usize = 0
+    let Tag.Compound(all) = decode_any(bytes, mut at)! else fail Text.plain("no compound.")
+    return all
+}
+
+fn overworld(ctx: ServerCtx) -> World ! Text {
+    return match ctx.world_by_name("minecraft:overworld") {
+        ok(w) => w,
+        err(e) => fail code(e),
+    }
+}
+
+fn text(e: Event, name: str) -> String {
+    if let Tag.String(said) = e.fields.find(name) { return said.copy() }
+    return String("-")
+}
+
+fn stacks(tag: Tag) -> String {
+    let Tag.List(all) = tag else return String("none")
+    var names: List<String> = []
+    for each in all { names.push(stack(each)) }
+    return names.join(" ")
+}
+
+fn stack(tag: Tag) -> String {
+    let Tag.Compound(of) = tag else return String("-")
+    let Tag.String(id) = of.find("id") else return String("-")
+    let count = if let n = of.find("count") { n.as_int() ?? 1 } else { 1 }
+    return "{count}x{id.trim_prefix("minecraft:")}"
+}
+
+fn field(e: Event, name: str) -> Tag {
+    return if let v = e.fields.find(name) { v.copy() } else { Tag.End }
+}
+
+fn one(id: str) -> Tag {
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    all.insert("id", Tag.String(String(id)))
+    all.insert("count", Tag.Int(1))
+    return Tag.Compound(all)
+}
+
+fn place(e: Event) -> BlockPos ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+    return at
+}
+
+// Logs it, cancels it where there's red concrete, and says whether it's to be changed.
+fn told(ctx: RegionCtx, what: str, e: Event, more: String) -> bool ! AbiError {
+    let at = try place(e)
+    let world = World { raw: e.get<u64>("world") ?? 0 }
+    try ctx.log(LOG_LEVEL_INFO, "{what} {at.x},{at.y},{at.z} {more}")
+    let mark = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: at.x, y: at.y - 2, z: at.z }))
+    if mark == "minecraft:red_concrete" { try Event.cancel(ctx, true) }
+    return mark == "minecraft:blue_concrete"
+}
+
+@on("loot_generate")
+pub fn loot(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "loot", e, "{text(e, "table")} of {stacks(field(e, "items"))} by {text(e, "source")}") {
+        try ctx.event_set_field("items", to_bytes(Tag.List([one("minecraft:gold_ingot")])))
+    }
+}
+
+@on("crafter_craft")
+pub fn crafter(ctx: RegionCtx, e: Event) ! AbiError {
+    if try told(ctx, "crafter", e, "{text(e, "recipe")} makes {stack(field(e, "result"))}") {
+        try ctx.event_set_field("result", to_bytes(one("minecraft:gold_ingot")))
+    }
+}
+
+@on("block_cook")
+pub fn cook(ctx: RegionCtx, e: Event) ! AbiError {
+    let ticks = e.get<i32>("ticks") ?? -1
+    let what = text(e, "what")
+    if try told(ctx, "cook", e, "{what} {stack(field(e, "item"))} to {stack(field(e, "result"))} by {text(e, "recipe")} in {e.get<i32>("slot") ?? -1} takes {ticks}") {
+        if what == "campfire" { try ctx.event_set_field("result", to_bytes(one("minecraft:gold_ingot"))) }
+        else { try ctx.event_set_field("ticks", to_bytes(Tag.Int(10))) }
+    }
+}
+
+@on("block_destroy")
+pub fn destroy(ctx: RegionCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let was = e.get<u32>("was") else fail bad
+    let becomes = e.get<u32>("state") else fail bad
+    let drops = e.get<bool>("drops") else fail bad
+    if try told(ctx, "destroy", e, "{try ctx.block_state_name(was)} to {try ctx.block_state_name(becomes)} drops {drops}") {
+        try ctx.event_set_field("drops", to_bytes(Tag.Byte(0)))
+    }
+}
+
+@on("block_ring")
+pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
+    let shown = if let Tag.List(all) = e.fields.find("entities") { i32.wrap(all.len()) } else { 0 }
+    if try told(ctx, "ring", e, "{text(e, "what")} {text(e, "instrument")} {e.get<i32>("note") ?? -1} shows {shown}") {
+        try ctx.event_set_field("note", to_bytes(Tag.Int(7)))
+    }
+}
+
+@on("map_ready")
+pub fn ready(ctx: ServerCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "ready {e.get<i32>("map") ?? -1}")
+}
+
+// Four pixels of its own and an icon, once for each player.
+@on("map_wanted")
+pub fn wanted(ctx: ServerCtx, e: Event) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let number = e.get<i32>("map") else fail bad
+    let who = e.get<u64>("player") else fail bad
+    if not (e.get<bool>("whole") ?? false) { return }
+    try ctx.log(LOG_LEVEL_INFO, "wanted {number}")
+    let ok(what) = parse_snbt("\{map:{number},scale:2,locked:0b,icons:[\{type:'minecraft:red_x',x:5,y:-6,rotation:3,name:'Here'\}],x:10,y:20,width:2,height:2,colors:[B;1b,2b,3b,-4b]\}") else fail bad
+    _ = try ctx.entity_act(Entity { raw: who }, "show_map", to_bytes(what))
+}
+
+// What a table gives in the middle of the world for a random's state, and that random's state after it.
+@command("roll")
+pub fn roll(ctx: ServerCtx, how: Phrase) -> Text ! Text {
+    let w = try overworld(ctx)
+    let all = match ctx.loot_look(w, try compound(how)) { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    let kind = if let Tag.String(t) = all.find("type") { t.copy() } else { String("-") }
+    let left = if let Tag.Long(n) = all.find("random") { "{n}" } else { String("-") }
+    return Text.plain("{kind} gives {stacks(if let t = all.find("items") { t.copy() } else { Tag.End })} and leaves {left}.")
+}
+
+// The slots a table's loot goes to.
+@command("spread")
+pub fn spread(ctx: ServerCtx, how: Phrase) -> Text ! Text {
+    let w = try overworld(ctx)
+    let all = match ctx.loot_look(w, try compound(how)) { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    let Tag.IntArray(slots) = all.find("slots") else fail Text.plain("no slots.")
+    let Tag.List(items) = all.find("items") else fail Text.plain("no items.")
+    let over = if let n = all.find("over") { n.as_int() ?? 0 } else { 0 }
+    var there = Set<i32>()
+    for s in slots { there.insert(s) }
+    return Text.plain("slots {slots.len() == items.len()} apart {there.len() == slots.len()} within {slots.all(|s| s >= 0 and s < 27)} over {over}.")
+}
+
+@command("template")
+pub fn template(ctx: ServerCtx, name: Greedy) -> Text ! Text {
+    let all = match ctx.template_read(name.text) { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    let size = if let t = all.find("size") { t.to_snbt() } else { String("-") }
+    return Text.plain("size {size} with palette {all.contains("palette") or all.contains("palettes")}.")
+}
+
+fn joined(tag: Tag) -> String {
+    let Tag.IntArray(all) = tag else return String("-")
+    var out: List<String> = []
+    for n in all { out.push("{n}") }
+    return out.join(",")
+}
+
+// What a stone and a torch beside it would set, by the names of the states.
+@command("stamp")
+pub fn stamp(ctx: ServerCtx, x: i32, y: i32, z: i32, turn: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let stone = match ctx.block_state_resolve("minecraft:stone") { ok(n) => i32.wrap(n), err(e) => fail code(e) }
+    let stairs = match ctx.block_state_resolve("minecraft:oak_stairs[facing=east]") { ok(n) => i32.wrap(n), err(e) => fail code(e) }
+    let ok(rest) = parse_snbt("\{pos:[I;{x},{y},{z}],rotation:'{turn.text}',mirror:'none',integrity:1.0f,seed:1L,with_entities:1b,data:[],entities:[]\}") else fail Text.plain("that isn't SNBT.")
+    let Tag.Compound(given) = rest else fail Text.plain("no compound.")
+    var all = given
+    all.insert("size", Tag.IntArray([3, 1, 1]))
+    all.insert("states", Tag.IntArray([stone, -1, stairs]))
+    let said = match ctx.template_look(w, to_bytes(Tag.Compound(all))) { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    let Tag.IntArray(states) = said.find("states") else fail Text.plain("no states.")
+    var names: List<String> = []
+    for s in states {
+        if s < 0 {
+            names.push("-")
+        } else {
+            let name = match ctx.block_state_name(u32.wrap(s)) { ok(n) => n, err(e) => fail code(e) }
+            names.push(name.trim_prefix("minecraft:").copy())
+        }
+    }
+    let placed = if let n = said.find("placed") { n.as_int() ?? 0 } else { 0 }
+    return Text.plain("placed {placed} from {joined(if let t = said.find("from") { t.copy() } else { Tag.End })} size {joined(if let t = said.find("size") { t.copy() } else { Tag.End })} of {names.join(" ")}.")
+}
+
+@command("chart")
+pub fn chart(ctx: ServerCtx, how: Phrase) -> Text ! Text {
+    let w = try overworld(ctx)
+    var all = try fields_of(try compound(how))
+    if all.contains("world") { all.insert("world", Tag.Long(i64.wrap(w.raw))) }
+    let said = match ctx.map_change(to_bytes(Tag.Compound(all))) { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    return Text.plain("map {if let n = said.find("map") { n.as_int() ?? -1 } else { -1 }}.")
+}
+
+@command("view")
+pub fn view(ctx: ServerCtx, number: i32) -> Text ! Text {
+    let all = match ctx.map_look(number, "view") { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    var parts: List<String> = []
+    for name in ["x", "z", "scale", "dimension", "tracking", "unlimited", "locked", "drawn"] {
+        if let t = all.find(name) { parts.push("{name} {t.to_snbt()}") }
+    }
+    return Text.plain("{parts.join(", ")}.")
+}
+
+@command("picture")
+pub fn picture(ctx: ServerCtx, number: i32) -> Text ! Text {
+    let all = match ctx.map_look(number, "picture") { ok(b) => try fields_of(b), err(e) => fail code(e) }
+    let Tag.ByteArray(colors) = all.find("colors") else fail Text.plain("no colors.")
+    let Tag.List(icons) = all.find("icons") else fail Text.plain("no icons.")
+    return Text.plain("{colors.len()} colors {icons.len()} icons.")
+}
+"#
+
+// The X each of the three places starts at.
+const LEFT: i32 = 2
+const STOPPED: i32 = 66
+const CHANGED: i32 = 130
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("keeper")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Adds what the plugin said since the last time to `lines`.
+fn listen(rig: mut Rig, lines: mut List<String>) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => lines.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+}
+
+// Ticks till the plugin has said something that starts with `part`, and gives that line, or nothing.
+fn heard(rig: mut Rig, lines: mut List<String>, part: String, most: i32) -> String {
+    var i = 0
+    while i < most {
+        listen(mut rig, mut lines)
+        for line in lines {
+            if line.starts_with(part) { return line.copy() }
+        }
+        rig.tick_n(2)
+        i += 2
+    }
+    check(false, "nothing said of {part} in {most} ticks, only:\n{lines[..lines.len().min(40)].copy().join("\n")}")
+    return String()
+}
+
+fn holds(rig: mut Rig, what: String) -> bool {
+    return answer(mut rig, "execute if {what}").contains("Test passed")
+}
+
+fn expect(rig: mut Rig, what: String, why_not: str) {
+    if holds(mut rig, what.copy()) { return }
+    var lines: List<String> = []
+    listen(mut rig, mut lines)
+    check(false, "not {what}: {why_not}\n{lines.join("\n")}")
+}
+
+fn marked(rig: mut Rig, x: i32, y: i32, z: i32) {
+    if x >= CHANGED { rig.console("setblock {x} {y - 2} {z} minecraft:blue_concrete") }
+    else if x >= STOPPED { rig.console("setblock {x} {y - 2} {z} minecraft:red_concrete") }
+}
+
+// What Steve is told after running `line`, its text alone.
+fn said(rig: mut Rig, at: usize, line: String) -> String {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    var reply: String? = none
+    for _ in 0..400 {
+        rig.tick()
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == "system_chat" {
+                    var r = Reader.new(body)
+                    reply = some(ClientboundSystemChat.read(mut r)!.content.to_json())
+                }
+            }
+        }
+        if reply != none { break }
+    }
+    let got = reply ?? "no answer to {line}"
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    rig.settle()
+    return got.replace("\\\"", "\"")
+}
+
+fn answers(rig: mut Rig, at: usize, line: String, want: String) {
+    let got = said(mut rig, at, line.copy())
+    check(got.contains(want), "{line}: {got}, not {want}")
+}
+
+fn exercise(dir: String, runtime: String) {
+    let wasm = runtime == "wasm"
+    var rig = started(dir, wasm)
+    var lines: List<String> = []
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule advance_weather false", "gamerule random_tick_speed 0", "time set noon"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode creative Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    // Farther than players keep chunks ticking on this server.
+    rig.console(String("forceload add 0 -48 143 15"))
+    rig.tick_n(5)
+
+    at_work(mut rig, mut lines)
+    broken(mut rig, mut lines)
+    bells(mut rig, mut lines)
+    by_steve(mut rig, steve, mut lines)
+    tables(mut rig, steve, wasm)
+    templates(mut rig, steve, wasm)
+    maps(mut rig, steve, wasm, mut lines)
+
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: loot, crafters, campfires, brewing stands, torches, note blocks, bells, templates and maps")
+}
+
+// A chest looked into, a crafter, a campfire whose food is done, and a brewing stand.
+fn at_work(rig: mut Rig, lines: mut List<String>) {
+    for x in [LEFT, STOPPED, CHANGED] {
+        for z in [-10, -14, -18, -22] { marked(mut rig, x, -60, z) }
+        rig.console("setblock {x} -60 -10 minecraft:chest\{LootTable:'minecraft:chests/simple_dungeon',LootTableSeed:5L\}")
+        rig.console("setblock {x} -60 -14 minecraft:crafter[orientation=up_north]\{Items:[\{Slot:0b,id:'minecraft:oak_log',count:1\}]\}")
+        rig.console("setblock {x} -60 -18 minecraft:campfire\{Items:[\{Slot:0b,id:'minecraft:beef',count:1\}],CookingTimes:[I;590,0,0,0],CookingTotalTimes:[I;600,0,0,0]\}")
+        rig.console("setblock {x} -60 -22 minecraft:brewing_stand\{Fuel:5b,Items:[\{Slot:0b,id:'minecraft:potion',count:1,components:\{'minecraft:potion_contents':\{potion:'minecraft:water'\}\}\},\{Slot:3b,id:'minecraft:nether_wart',count:1\}]\}")
+    }
+    rig.tick_n(2)
+    // Looking for something in it has its loot drawn.
+    for x in [LEFT, STOPPED, CHANGED] { _ = holds(mut rig, "items block {x} -60 -10 container.* minecraft:gold_ingot") }
+    for x in [LEFT, STOPPED, CHANGED] {
+        let drawn = heard(mut rig, mut lines, "loot {x},-60,-10 ", 10)
+        check(drawn.contains(" minecraft:chests/simple_dungeon of ") and drawn.ends_with(" by "), drawn)
+    }
+    expect(mut rig, "items block {LEFT} -60 -10 container.* *", "the loot the plugin left isn't there")
+    check(not holds(mut rig, "items block {STOPPED} -60 -10 container.* *"), String("a chest whose loot was cancelled has some"))
+    expect(mut rig, "items block {CHANGED} -60 -10 container.* minecraft:gold_ingot", "the plugin chose gold for the loot")
+
+    for x in [LEFT, STOPPED, CHANGED] { rig.console("setblock {x + 1} -60 -14 minecraft:redstone_block") }
+    for x in [LEFT, STOPPED, CHANGED] {
+        let made = heard(mut rig, mut lines, "crafter {x},-60,-14 ", 40)
+        check(made.ends_with(" minecraft:oak_planks makes 4xoak_planks"), made)
+    }
+    rig.tick_n(5)
+    check(not holds(mut rig, "items block {LEFT} -60 -14 container.0 *"), String("a crafter kept what it crafted from"))
+    expect(mut rig, "items block {STOPPED} -60 -14 container.0 minecraft:oak_log", "a crafter that was stopped lost what it had")
+    expect(mut rig, "entity @e[type=item,x={LEFT},y=-60,z=-14,distance=..5,nbt=\{Item:\{id:'minecraft:oak_planks',count:4\}\}]", "a crafter's planks aren't there")
+    expect(mut rig, "entity @e[type=item,x={CHANGED},y=-60,z=-14,distance=..5,nbt=\{Item:\{id:'minecraft:gold_ingot'\}\}]", "the plugin chose gold for the crafter")
+
+    for x in [LEFT, STOPPED, CHANGED] {
+        let done = heard(mut rig, mut lines, "cook {x},-60,-18 campfire ", 40)
+        check(done.contains(" campfire 1xbeef to 1xcooked_beef by minecraft:cooked_beef_from_campfire_cooking in 0 "), done)
+    }
+    rig.tick_n(5)
+    expect(mut rig, "entity @e[type=item,x={LEFT},y=-60,z=-18,distance=..5,nbt=\{Item:\{id:'minecraft:cooked_beef'\}\}]", "the beef a campfire cooked isn't there")
+    expect(mut rig, "data block {STOPPED} -60 -18 Items[0]", "the beef the plugin kept on the campfire isn't")
+    expect(mut rig, "entity @e[type=item,x={CHANGED},y=-60,z=-18,distance=..5,nbt=\{Item:\{id:'minecraft:gold_ingot'\}\}]", "the plugin chose gold for the beef")
+
+    for x in [LEFT, CHANGED] {
+        let starts = heard(mut rig, mut lines, "cook {x},-60,-22 brewing_start ", 10)
+        check(starts.contains(" 1xnether_wart ") and starts.ends_with(" in 3 takes 400"), starts)
+    }
+    let brewed = "container.0 minecraft:potion[minecraft:potion_contents=\{potion:'minecraft:awkward'\}]"
+    expect(mut rig, "items block {CHANGED} -60 -22 {brewed}", "the plugin had it brew in 10 ticks")
+    check(not holds(mut rig, "items block {LEFT} -60 -22 {brewed}"), String("it brewed in far less than 400 ticks"))
+    rig.console(String("kill @e[type=item]"))
+}
+
+// A torch whose stone goes.
+fn broken(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("setblock {x} -60 -26 minecraft:stone")
+        rig.console("setblock {x} -59 -26 minecraft:torch")
+        marked(mut rig, x, -59, -26)
+        rig.tick_n(2)
+        rig.console("setblock {x} -60 -26 minecraft:air")
+    }
+    for x in [LEFT, STOPPED, CHANGED] {
+        let gone = heard(mut rig, mut lines, "destroy {x},-59,-26 ", 20)
+        check(gone.ends_with(" minecraft:torch to minecraft:air drops true"), gone)
+    }
+    rig.tick_n(3)
+    expect(mut rig, "block {LEFT} -59 -26 minecraft:air", "a torch stands on nothing")
+    expect(mut rig, "block {STOPPED} -59 -26 minecraft:torch", "the plugin kept the torch")
+    expect(mut rig, "block {CHANGED} -59 -26 minecraft:air", "a torch stands on nothing")
+    expect(mut rig, "entity @e[type=item,x={LEFT},y=-59,z=-26,distance=..5,nbt=\{Item:\{id:'minecraft:torch'\}\}]", "the torch's item isn't there")
+    check(not holds(mut rig, "entity @e[type=item,x={CHANGED},y=-59,z=-26,distance=..5]"), String("a torch the plugin left no drops of dropped something"))
+    rig.console(String("kill @e[type=item]"))
+}
+
+// A note block and a bell that redstone reaches, and a bell with a raider near.
+fn bells(rig: mut Rig, lines: mut List<String>) {
+    lines.clear()
+    for x in [LEFT, STOPPED, CHANGED] {
+        for z in [-30, -34] { marked(mut rig, x, -60, z) }
+        rig.console("setblock {x} -60 -30 minecraft:note_block[note=3]")
+        rig.console("setblock {x} -60 -34 minecraft:bell[attachment=floor,facing=north]")
+    }
+    rig.console("summon minecraft:pillager {LEFT + 2}.5 -60 -36.5 \{NoAI:1b,PersistenceRequired:1b\}")
+    rig.tick_n(2)
+    for x in [LEFT, STOPPED, CHANGED] {
+        rig.console("setblock {x + 1} -60 -30 minecraft:redstone_block")
+        rig.console("setblock {x + 1} -60 -34 minecraft:redstone_block")
+    }
+    for x in [LEFT, STOPPED, CHANGED] {
+        let played = heard(mut rig, mut lines, "ring {x},-60,-30 ", 20)
+        // The concrete two below doesn't touch it: the grass right below decides.
+        check(played.contains(" note ") and played.ends_with(" 3 shows 0"), played)
+        let rung = heard(mut rig, mut lines, "ring {x},-60,-34 ", 20)
+        check(rung.contains(" bell - -1 shows 0"), rung)
+    }
+    let glowing = heard(mut rig, mut lines, "ring {LEFT},-60,-34 resonate ", 120)
+    check(glowing.ends_with(" shows 1"), glowing)
+    for line in lines {
+        check(not line.starts_with("ring {STOPPED},-60,-34 resonate"), "a bell that never rang shows raiders: {line}")
+    }
+    rig.console(String("kill @e[type=pillager]"))
+    rig.console("setblock {LEFT + 1} -60 -34 minecraft:air")
+}
+
+fn use_with(rig: mut Rig, steve: usize, item: str, at: (i32, i32, i32), sequence: i32) {
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:{item}")
+    rig.tick_n(3)
+    rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: at.0, y: at.1, z: at.2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(3)
+}
+
+// Loot a player opens a chest for, and food they put on a campfire.
+fn by_steve(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    rig.console("setblock 4 -60 4 minecraft:barrel\{LootTable:'minecraft:chests/spawn_bonus_chest'\}")
+    rig.console(String("setblock 4 -60 2 minecraft:campfire"))
+    rig.tick_n(2)
+    use_with(mut rig, steve, "porkchop", (4, -60, 2), 50)
+    let put = heard(mut rig, mut lines, String("cook 4,-60,2 campfire_start "), 20)
+    check(put.contains(" 1xporkchop ") and put.ends_with(" in 0 takes 600"), put)
+    use_with(mut rig, steve, "stick", (4, -60, 4), 51)
+    let opened = heard(mut rig, mut lines, String("loot 4,-60,4 "), 20)
+    check(opened.contains(" minecraft:chests/spawn_bonus_chest of ") and opened.ends_with(" by minecraft:player"), opened)
+}
+
+const REFUSED: str = "refused "
+
+// What tables give: the same for the same random, and nothing of a table there isn't.
+fn tables(rig: mut Rig, steve: usize, wasm: bool) {
+    let roll = String("keeper:roll \"\{table:'minecraft:chests/simple_dungeon',pos:[0.5d,-60.0d,0.5d],random:42L\}\"")
+    let first = said(mut rig, steve, roll.copy())
+    if not wasm {
+        check(first.contains(REFUSED), "a native plugin rolled a table: {first}")
+        return
+    }
+    check(first.contains("minecraft:chest gives ") and not first.contains("gives  and") and not first.contains("leaves 42"), first)
+    let again = said(mut rig, steve, roll)
+    check(first == again, "the same random gave {first} and then {again}")
+    answers(mut rig, steve, String("keeper:roll \"\{table:'minecraft:chests/simple_dungeon'\}\""), String("minecraft:chest gives none and leaves -"))
+    answers(mut rig, steve, String("keeper:roll \"\{table:'minecraft:chests/nothing_here',pos:[0.0d,0.0d,0.0d]\}\""), String(REFUSED))
+    var free = List<String>()
+    for _ in 0..27 { free.push(String("0b")) }
+    answers(mut rig, steve, "keeper:spread \"\{table:'minecraft:chests/simple_dungeon',pos:[0.5d,-60.0d,0.5d],random:42L,filled:[B;{free.join(",")}]\}\"", String("slots true apart true within true over 0"))
+}
+
+// The game's own templates as their files have them, and what a small one would set.
+fn templates(rig: mut Rig, steve: usize, wasm: bool) {
+    let read = said(mut rig, steve, String("keeper:template minecraft:igloo/top"))
+    if not wasm {
+        check(read.contains(REFUSED), "a native plugin read a template: {read}")
+        return
+    }
+    check(read.replace(" ", "").contains("size[7,5,8]withpalettetrue"), read)
+    answers(mut rig, steve, String("keeper:template minecraft:nothing/here"), String(REFUSED))
+    answers(mut rig, steve, String("keeper:stamp 8 -55 8 none"), String("placed 1 from 8,-55,8 size 3,1,1 of stone - oak_stairs[facing=east"))
+    answers(mut rig, steve, String("keeper:stamp 8 -55 8 180"), String("size 3,1,1 of oak_stairs[facing=west"))
+    answers(mut rig, steve, String("keeper:stamp 8 -55 8 clockwise_90"), String("size 1,1,3 of stone - oak_stairs[facing=south"))
+    check(holds(mut rig, String("block 8 -55 8 minecraft:air")), String("looking at a template set its blocks"))
+}
+
+// A map the plugin makes, changes and draws, which Steve is sent as it draws it.
+fn maps(rig: mut Rig, steve: usize, wasm: bool, lines: mut List<String>) {
+    lines.clear()
+    let made = said(mut rig, steve, String("keeper:chart \"\{act:'make',world:0L,x:100,z:-200,scale:3,tracking:1b,unlimited:0b\}\""))
+    if not wasm {
+        check(made.contains(REFUSED), "a native plugin made a map: {made}")
+        return
+    }
+    check(made.contains("map 0."), made)
+    _ = heard(mut rig, mut lines, String("ready 0"), 20)
+    // A map of scale 3 lies in a grid of 1024 blocks.
+    let view = said(mut rig, steve, String("keeper:view 0"))
+    check(view.contains("scale 3") and view.contains("dimension \"minecraft:overworld\"") and view.contains("tracking 1b, unlimited 0b, locked 0b") and not view.contains("drawn"), view)
+    answers(mut rig, steve, String("keeper:chart \"\{act:'set',map:0,x:7,z:-9,scale:1,locked:1b\}\""), String("map 0."))
+    answers(mut rig, steve, String("keeper:view 0"), String("x 7, z -9, scale 1, dimension \"minecraft:overworld\", tracking 1b, unlimited 0b, locked 1b"))
+    answers(mut rig, steve, String("keeper:picture 0"), String("16384 colors 0 icons"))
+    answers(mut rig, steve, String("keeper:view 7"), String(REFUSED))
+    answers(mut rig, steve, String("keeper:chart \"\{act:'set',map:7,x:7\}\""), String(REFUSED))
+
+    // Nobody draws it: Steve gets the server's own picture.
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:filled_map[minecraft:map_id=0]"))
+    rig.clients[steve].play_bytes = some([])
+    rig.tick_n(10)
+    check(shown(mut rig, steve).all(|m| m.scale == 1), String("a map nobody draws came with another's picture"))
+    answers(mut rig, steve, String("keeper:chart \"\{act:'draw',map:0,drawn:1b\}\""), String("map 0."))
+    answers(mut rig, steve, String("keeper:view 0"), String("drawn \"keeper\""))
+    _ = heard(mut rig, mut lines, String("wanted 0"), 40)
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:air"))
+    rig.tick_n(5)
+    rig.clients[steve].play_bytes = some([])
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:filled_map[minecraft:map_id=0]"))
+    answers(mut rig, steve, String("keeper:chart \"\{act:'draw',map:0,drawn:1b\}\""), String("map 0."))
+    rig.tick_n(10)
+    var right = false
+    let all = shown(mut rig, steve)
+    for m in all {
+        if m.scale != 2 or m.locked { continue }
+        let icons = m.decorations.shown.copy() ?? List<MapDecorationShown>()
+        right = right or (m.patch.x == 10 and m.patch.y == 20 and m.patch.width == 2 and m.patch.height == 2 and m.patch.colors == [1u8, 2u8, 3u8, 252u8] and icons.len() == 1)
+    }
+    check(right, "Steve wasn't sent the map as the plugin draws it, of {all.len()} pictures")
+    answers(mut rig, steve, String("keeper:chart \"\{act:'draw',map:0,drawn:0b\}\""), String("map 0."))
+    rig.clients[steve].play_bytes = some([])
+    rig.tick_n(20)
+    check(not shown(mut rig, steve).any(|m| m.scale == 2), String("the plugin still draws a map it let go of"))
+}
+
+// The maps a client was sent since its packets were last looked at.
+fn shown(rig: mut Rig, at: usize) -> List<ClientboundMapItemData> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<ClientboundMapItemData>()
+    if let packets = mut rig.clients[at].play_bytes {
+        for (id, body) in packets {
+            if names[usize.wrap(id)] != "map_item_data" { continue }
+            var r = Reader.new(body.copy())
+            out.push(ClientboundMapItemData.read(mut r)!)
+        }
+        packets.clear()
+    }
+    return out
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LOOT_AND_MAPS_DIR") {
+        exercise(dir, variable("CALCITE_LOOT_AND_MAPS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_LOOT_AND_MAPS_FIXTURES")
+    let publish = "CALCITE_BUILD_LOOT_AND_MAPS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["keeper"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"events\", \"commands\", \"world_write\", \"whole_world\"", runtime == "wasm", "1.21"), "building keeper needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_loot_and_maps").env("CALCITE_LOOT_AND_MAPS_DIR", dir.copy()).env("CALCITE_LOOT_AND_MAPS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

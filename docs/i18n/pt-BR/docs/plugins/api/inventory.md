@@ -428,7 +428,7 @@ Resultado: `i32`. O número, 0 se o menu não tiver nenhum ali.
 
 ## menu_set_property
 
-Muda um desses números. Em um menu que o guarda, como o custo de uma bigorna, a página de um atril ou os espaços de um fabricador, ele vale. Em outro só o jogador o vê, até o servidor enviar o seu.
+Muda um desses números. Em um menu que o guarda, como o custo de uma bigorna, a página de um atril, os efeitos de um sinalizador ou os espaços de um fabricador, ele vale. Em outro só o jogador o vê, até o servidor enviar o seu.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

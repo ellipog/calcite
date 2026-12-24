@@ -278,6 +278,7 @@ Och för en värld, med `world_act`:
 | --- | --- | --- |
 | `get_ray` | Det första blocket en linje träffar: `at`, `block` och `face`. | `from`, `to`, `solid`, 1 för bara det som är i vägen för rörelse, och `fluids`, 1 för källor och 2 för alla. |
 | `get_near` | `entities`, handtagen för det som är i en låda, och `boxes`, sex double-värden för vart och ett. | `box`, sex double-värden. |
+| `get_burn` | Hur många `ticks` ett föremål brinner som bränsle, 0 för ett som inte brinner. En masugn eller en rökugn förbrukar det snabbare. | `item`, föremålet. |
 | `get_saved` | En spelares sparade `data`, en statistiks `count`, eller när spelaren först kom, senast loggade in och senast sågs. Spelaren behöver inte vara ansluten. | `uuid`, och `kind` och `value`, eller `times`. |
 
 ### Tillstånd {#states}
