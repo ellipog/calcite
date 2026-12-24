@@ -64,7 +64,7 @@ import random.taped.{TapedRandom}
 import registry.names.{Names}
 import registry.songs.{JukeboxSong, Songs}
 import random.xoroshiro.{mix_stafford13}
-import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
+import server.chunk_jobs.{ChunkContext, ChunkFlush, ChunkGate, ChunkJobs, ChunkWorkerBarrier, Done, GenDiag, IoDiag, INIT_FINISH, INIT_GONE, INIT_LEFT, INIT_WANT, Loaded, Proto, SavedChunk, TakesChunks, VibrationPatch, Whole, checked_starts, decorated_saved, gen_thread, generated, has_pieces, held_structures, lit_as_saved, prepare, proto_of, report_io, saved_of, starts_of, whole_of, with_late_rest, with_read_light, with_structures}
 import server.chunks.{Chunks, Next}
 import server.layout.{Layout, Placed as PlacedPlayer, TicketAnchor}
 import server.light_service.{LIGHT_ASKS, LightAsk, LightBlock, LightBody, LightDone, LightProbe, LightRegistryFence, LightRouter, LightService, LightSetup, LightThread, RESET_STEP, SavedLight, ShardDone, bulk_light_shards, light_halo_shards, light_shard_of, reset_done, saves_in}
@@ -3390,9 +3390,7 @@ pub struct Level {
     // their holders came to be full, each to take the place of what's held as it comes.
     init_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     init_bodies: OpenHashSet<i64> = OpenHashSet<i64>()
-    // Those held as `close_decorated` handed them to be saved, each with its last hand-over, which
-    // `drained` tells the generator.
-    held_decorated: Map<i64, u64> = Map<i64, u64>()
+
     finish_asked: OpenHashSet<i64> = OpenHashSet<i64>()
     // In a replay, the chunks whose next read the recording's generator handed back decorated and
     // no further (CAL-901).
@@ -23298,8 +23296,12 @@ impl Level {
         self.touched_tick = -1
     }
 
-    /// Each unsaved chunk held decorated and no further handed to be saved, `drained`'s first step.
-    pub fn close_decorated(mut self) {
+    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
+    /// every decoration that changed what's held decorated and no further, `Done.Drained`
+    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
+    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
+    /// then the IO thread writes what it's been handed and closes the region files.
+    pub fn drained(mut self) {
         var keys = List<i64>()
         for k in self.unsaved {
             if self.init_bodies.contains(k) {
@@ -23313,26 +23315,13 @@ impl Level {
                 if s.init_only { held.push((k, s.handed)) }
             }
         }
-        for (k, handed) in held { self.held_decorated.insert(k, handed) }
+        held.sort()
         for k in keys {
             self.close_chunk(k)
         }
-    }
-
-    /// The generator, told the server's stopping, has no chunk out any more, and has handed over
-    /// every decoration that changed what's held decorated and no further, `Done.Drained`
-    /// (CAL-1066): each such chunk unsaved, as it was or as a decoration since changed it, is
-    /// handed to be saved, as `close_chunks` hands the rest, once light's given it its light, and
-    /// then the IO thread writes what it's been handed and closes the region files.
-    pub fn drained(mut self) {
-        self.close_decorated()
         self.columns.invalidate_rtick()
         self.post_lit.clear()
         self.finish_light()
-        var held = List<(i64, u64)>()
-        for (k, handed) in self.held_decorated { held.push((k, handed)) }
-        held.sort()
-        self.held_decorated.clear()
         var jobs = self.jobs.take() else return
         // The generator writes what it kept of any other it handed over, which never came to be
         // held (CAL-2884).
@@ -25968,7 +25957,7 @@ impl Level {
             if item.0 == k {
                 let r = with_late_rest(item.1.rest, pieces.value)
                 item.1.rest = r
-                if queued { again = some(item.1.copy()) }
+                if queued and not item.1.half_made() { again = some(item.1.copy()) }
             }
         }
         for shard in mut self.saving_per_shard {
@@ -25976,7 +25965,7 @@ impl Level {
                 if item.0 == k {
                     let r = with_late_rest(item.1.rest, pieces.value)
                     item.1.rest = r
-                    if queued { again = some(item.1.copy()) }
+                    if queued and not item.1.half_made() { again = some(item.1.copy()) }
                 }
             }
         }
@@ -27014,7 +27003,7 @@ impl Level {
     // Saves the chunk at `k` with the light light has for it, if it's lit, once light gives it,
     // as it `went` or as the server stops. A read of it waits for the save.
     fn save_lit(mut self, k: i64, whole: own Whole, went: bool) {
-        if self.chunks_checkpointed { self.queue_checkpoint(k, whole) }
+        if self.chunks_checkpointed and not whole.half_made() { self.queue_checkpoint(k, whole) }
         if not self.lighting {
             self.save_now(k, whole, none, false)
             return
@@ -27030,10 +27019,11 @@ impl Level {
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
-    // The chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to the
-    // storage provider that keeps the level. As it's handed over, not once light has given it its
+    // The finished chunk at `k`, saved as `whole`, in the rescue journal's next batch, the only way to
+    // the storage provider that keeps the level. As it's handed over, not once light has given it its
     // light, which a provider isn't given: the last batch may be taken before that, and a save that
-    // waited longer would go over a newer one (CAL-2917).
+    // waited longer would go over a newer one (CAL-2917). One held decorated and no further goes by
+    // the IO thread, which hands it to the journal in turn with the generator's saves of it (CAL-2890).
     fn queue_checkpoint(mut self, k: i64, whole: Whole) {
         if not self.journal_dirty.contains(k) {
             self.journal_dirty.insert(k)
@@ -27043,8 +27033,10 @@ impl Level {
     }
 
     // Keeps `whole`, the unloaded chunk at `k`, for the rescue journal's next batch. Where only the
-    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017).
+    // journal's batches take it to its store, what reads the chunk before then has it too (CAL-3017); one
+    // held decorated and no further goes by the IO thread there, `queue_checkpoint`.
     fn journal_gone(mut self, k: i64, whole: Whole) {
+        if self.chunks_checkpointed and whole.half_made() { return }
         self.journal_unloaded.insert(k, whole.copy())
         self.hold_unstored(k, whole, true, false)
     }
@@ -27078,9 +27070,9 @@ impl Level {
             // One held decorated and no further, let go of: its save is what's saved of it, which
             // the generator's told after it's handed over (CAL-901), once the last of its saves
             // is (CAL-2884).
-            let gone = (w.part_way != none or w.init_only) and not self.init_bodies.contains(k) and left <= 1
+            let gone = w.half_made() and not self.init_bodies.contains(k) and left <= 1
             let handed = w.handed
-            if not self.chunks_checkpointed { jobs.save_chunk(unpacked(k), w, light) }
+            if not self.chunks_checkpointed or w.half_made() { jobs.save_chunk(unpacked(k), w, light) }
             if gone {
                 jobs.init_only(unpacked(k), INIT_GONE, handed)
             }
@@ -27956,6 +27948,17 @@ impl Level {
         self.journaling = true
         self.chunks_checkpointed = true
         if let jobs = mut self.jobs { jobs.leave_late() }
+    }
+
+    /// What the saver tells this level's chunk IO thread what came of the chunks it handed over with.
+    pub fn saver_answers(self) -> ChunkGate? {
+        let jobs = self.jobs else return none
+        return some(jobs.saver_answers())
+    }
+
+    /// Has its chunk IO thread hand what it's to write to `taker`, the saver (CAL-2890).
+    pub fn hand_to_saver<T: TakesChunks + Send>(mut self, taker: own T) {
+        if let jobs = mut self.jobs { jobs.hand_to_saver(taker) }
     }
 
     pub fn chunk_save_point(mut self) {
