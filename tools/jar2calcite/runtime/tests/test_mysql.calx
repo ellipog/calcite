@@ -4,15 +4,17 @@ import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_decimal
 import jrt.charsets.{new_byte_array}
-import jrt.classes.{BIG_DECIMAL, MYSQL_DRIVER, MYSQL_SOURCE, PACKAGE, PROPERTIES, SQLEXCEPTION, THREAD, TIMESTAMP}
+import jrt.classes.{BIG_DECIMAL, MARIA_DRIVER, MARIA_SOURCE, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_SOURCE, PACKAGE, PROPERTIES, SQLEXCEPTION, THREAD, TIMESTAMP}
 import jrt.hashes.{HashKind}
 import jrt.host.{FakeSocket}
 import jrt.jobs.{run_due}
+import jrt.mariadb
 import jrt.mysql
 import jrt.mysql_asks as asks
 import jrt.mysql_calls as calls
 import jrt.mysql_facts as facts
 import jrt.mysql_lists as lists
+import jrt.mysql_more as more
 import jrt.mysql_binary.{Given, quoted, run_packet, text_row}
 import jrt.mysql_parts.{Run, changes_too, first_word, joined_rows, keys_given, routine_in, split}
 import jrt.mysql_rows as rows
@@ -85,6 +87,7 @@ fn on_the_servers_thread(vm: mut Vm) {
     unencrypted(mut vm, w)
     coming_back(mut vm, w)
     setting_up(mut vm, w)
+    by_marias_names(mut vm, w)
     at_the_server(mut vm, w)
 
     // The settings say how long it waits, or the server does.
@@ -465,6 +468,72 @@ fn routines() {
         let shown = if let r = found { "{r.name}|{r.database} {r.text} {r.places.map(|n| "{n}").join(" ")}" } else { String("none") }
         is(shown, want, sql)
     }
+}
+
+// MariaDB's driver, which is the same one with its own classes, addresses and settings.
+fn by_marias_names(vm: mut Vm, w: Ref) {
+    let driver = vm.new_object(MARIA_DRIVER)
+    for (url, takes) in [("jdbc:mariadb://a/b", true), ("jdbc:mariadb:sequential://a:1,b:2/c", true), ("jdbc:mariadb://address=(host=a)(port=1)(type=primary)/b", true), ("jdbc:mariadb:a", false), ("jdbc:mysql://a/b", false), ("jdbc:mysql://a/b?permitMysqlScheme", true), ("jdbc:sqlite:a", false)] {
+        let text = t(mut vm, url)
+        assert(mariadb.accepts(vm, driver, text)! == takes, url)
+    }
+    let known = info(mut vm, "me", "secret")
+    let other = t(mut vm, "jdbc:mysql://loud/homes")
+    assert(mariadb.connect(mut vm, driver, other, known)! == NULL, "an address of MySQL's")
+
+    // It never warns or refuses unless the settings ask for encryption, as this driver says nothing of it itself.
+    vm.host.held_most = 60000
+    let had = vm.host.done.len()
+    let cases: List<(str, str, String)> = [
+        ("nobody:1,loud/homes?noSuchSetting=1&autoReconnect=true", "nobody loud", ""),
+        ("tls.far/homes", "tls.far", ""), ("tls.docker/homes?useSSL=false", "tls.docker", ""), ("tls.far/homes?sslMode=disable", "tls.far", ""),
+        ("loud/homes?sslMode=trust", "", "{REFUSED} sslMode=trust 08S01 0"), ("loud/homes?useSsl=true", "", "{REFUSED} sslMode=verify-full 08S01 0"),
+        ("loud/homes?autoReconnect=true&connectTimeout=100", "loud", ""),
+    ]
+    for (address, dialled, want) in cases {
+        forget_dials()
+        let url = vm.new_text("jdbc:mariadb://{address}")
+        let came = match mariadb.connect(mut vm, driver, url, known) {
+            ok(_) => String(),
+            err(e) => shown_error(vm, vm.caught(e)),
+        }
+        assert(came == want, "{address}: {came}\nnot {want}")
+        is(dials().join(" "), dialled, address)
+    }
+    assert(not vm.host.done[had..].any(|l| l.starts_with("log ")), "no warning")
+
+    // A source, and what comes of its connection.
+    let source = vm.new_object(MARIA_SOURCE)
+    mariadb.source_init(mut vm, source)!
+    if let ok = mariadb.set_source_address(mut vm, source, other) {
+        panic("an address of MySQL's for the source")
+    }
+    let url = t(mut vm, "jdbc:mariadb://loud/homes")
+    mariadb.set_source_address(mut vm, source, url)!
+    let me = t(mut vm, "me")
+    let secret = t(mut vm, "secret")
+    mariadb.set_source_user(mut vm, source, me)!
+    mariadb.set_source_password(mut vm, source, secret)!
+    let from = heard()
+    let c = mariadb.source_connect(mut vm, source)!
+    let s = mysql.statement(mut vm, c)!
+    let sql = t(mut vm, "update homes set x = 1")
+    is("{asks.update(mut vm, s, sql)!}", "3", "a question")
+    is(heard_since(from), "  logs in to homes\n  hears update homes set x = 1", "what it hears")
+    let mark = t(mut vm, "select ?")
+    let p = served.prepare(mut vm, c, mark)!
+    let facts_of = mysql.facts(mut vm, c)!
+    let r = lists.super_tables(mut vm, facts_of, NULL, NULL, NULL)!
+    let clob = more.make_clob(mut vm, c)!
+    let columns = rows.get_facts(mut vm, r)!
+    let values = asks.parameter_facts(mut vm, p)!
+    let blob = mysql.new_blob(mut vm, c)!
+    var names: List<String> = []
+    for o in [c, s, p, r, columns, facts_of, values, blob, clob] {
+        names.push(vm.class_name(vm.class_at(o)).trim_prefix("org.mariadb.jdbc.").copy())
+    }
+    is(names.join(" "), "Connection Statement ClientPreparedStatement client.result.CompleteResult client.result.ResultSetMetaData DatabaseMetaData SimpleParameterMetaData MariaDbBlob MariaDbClob", "the classes")
+    assert(vm.is_a(c, MYSQL_CONNECTION) and w != NULL, "it's the other driver's kind")
 }
 
 fn heard() -> usize {
