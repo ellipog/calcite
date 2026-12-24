@@ -11,7 +11,8 @@ import plugin.wasm.{WasmConfig}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, exists, list, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, temp_dir, write as write_bytes}
+import std.nbt.{NbtFile, Tag}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
@@ -115,6 +116,11 @@ fn done(ctx: ServerCtx, what: Tag) -> String ! AbiError {
         _ = try ctx.chunk_load(world, 0, 0)
         return "{name} has {try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 3, y: 100, z: 3 }))} and {try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: 5, y: 100, z: 5 }))}, {try kind(ctx, world)}."
     }
+    if deed == "stem" {
+        var at = 0usize
+        let ok(seen) = decode_any(try ctx.world_look(world, "generator"), mut at) else fail bad
+        return "made as {seen.to_snbt()}."
+    }
     if deed == "seek" {
         let Tag.String(for_what) = m.find("what") else fail bad
         let found = try ctx.world_act(world, for_what, bytes(Tag.Compound(m.copy())))
@@ -168,6 +174,8 @@ pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
 const FLAT: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:dirt',height:2\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}\}"
 const HILLS: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:42L,structures:0b\}"
 
+// A world as a data pack's dimension: the overworld's shapes with one biome all over.
+const ONE_BIOME: str = "\{type:'minecraft:overworld',generator:\{type:'minecraft:noise',settings:'minecraft:overworld',biome_source:\{type:'minecraft:fixed',biome:'minecraft:desert'\}\}\}"
 const DEPTHS: str = "\{dimension_type:'minecraft:the_nether',generator:'minecraft:nether',seed:3L,structures:0b\}"
 const SANDS: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',seed:42L,biome:'minecraft:desert',structures:0b\}"
 const STATES: str = "\{dimension_type:'minecraft:overworld',generator:'minecraft:debug',seed:5L\}"
@@ -246,6 +254,7 @@ fn exercise(dir: String, runtime: String) {
     let brief = join(dir.copy(), "world/dimensions/founder/brief")
     if wasm {
         worlds(mut rig)
+        stems(mut rig, join(dir.copy(), "world/dimensions/founder"))
         passing(mut rig, brief)
     } else {
         rig.tick_n(2)
@@ -364,6 +373,54 @@ fn worlds(rig: mut Rig) {
     act(mut rig, "founder:flat", "act:open,settings:{FLAT}", String("was minecraft:gold_block now minecraft:gold_block."))
     answers(mut rig, String("execute in founder:flat if block 7 100 7 minecraft:emerald_block"), String("Test passed"))
     answers(mut rig, String("execute in founder:flat run worldborder get"), String("77 block"))
+}
+
+// Worlds made as a data pack's dimension is, whose folders are in `folder`.
+fn stems(rig: mut Rig, folder: String) {
+    let one = "act:open,settings:\{stem:{ONE_BIOME},seed:9L,structures:0b\}"
+    act(mut rig, "founder:none", "act:open,settings:\{stem:{ONE_BIOME}\}", refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:none", "act:open,settings:\{stem:{ONE_BIOME},seed:9L,like:'founder:first'\}", refused(STATUS_BAD_ARGUMENT))
+    act(mut rig, "founder:sand", one.copy(), String("opened same true came true on "))
+    act(mut rig, "founder:sand", String("act:seek,what:'get_biome',of:['minecraft:desert'],pos:[I;5,64,7],radius:200"), String("found:\"minecraft:desert\""))
+    act(mut rig, "founder:sand", String("act:seek,what:'get_biome',of:['minecraft:plains'],pos:[I;5,64,7],radius:200"), String("sees nothing."))
+    for part in ["biome:\"minecraft:desert\"", "settings:\"minecraft:overworld\"", "seed:9L", "structures:0b", "server:0b"] {
+        act(mut rig, "founder:sand", String("act:stem"), String(part))
+    }
+    act(mut rig, "minecraft:overworld", String("act:stem"), String("server:1b"))
+    // What it's made with is in its folder as vanilla has it, all of it there after a save.
+    let settings = join(folder.copy(), "sand/data/minecraft/world_gen_settings.dat")
+    act(mut rig, "founder:sand", String("act:seek,what:'save'"), String("sees 1b."))
+    check(exists(join(folder.copy(), "sand/region/r.0.0.mca")), String("a save left no chunks"))
+    act(mut rig, "founder:sand", String("act:close,save:1b"), String("closed, then -9."))
+    // What's changed there while it's closed counts, whatever else is asked.
+    if exists(settings.copy()) {
+        reseed(settings, 11)
+        act(mut rig, "founder:sand", one, String("came true on "))
+        act(mut rig, "founder:sand", String("act:stem"), String("seed:11L"))
+        answers(mut rig, String("execute in founder:sand run seed"), String("11"))
+        act(mut rig, "founder:sand", String("act:close,save:1b"), String("closed, then -9."))
+    } else {
+        check(false, String("a world has no world_gen_settings.dat"))
+    }
+    act(mut rig, "founder:debug", String("act:open,settings:\{stem:\{type:'minecraft:overworld',generator:\{type:'minecraft:debug'\}\},seed:0L\}"), String("opened same true came true on "))
+    answers(mut rig, String("execute in founder:debug run forceload add 0 0"), String("[0, 0]"))
+    rig.tick_n(3)
+    answers(mut rig, String("execute in founder:debug if block 0 60 0 minecraft:barrier"), String("Test passed"))
+    act(mut rig, "founder:debug", String("act:close,save:1b"), String("closed, then -9."))
+    rig.tick_n(3)
+    _ = listen(mut rig)
+}
+
+// Gives the world whose settings are at `path` another seed, as a plugin that makes it anew does.
+fn reseed(path: String, seed: i64) {
+    let file = NbtFile.decode(read(path.copy())!)!
+    let Compound(root) = file.root else panic("no compound")
+    let Compound(data) = root.find("data") else panic("no data")
+    var changed = data.copy()
+    changed.insert("seed", Tag.Long(seed))
+    var whole = root.copy()
+    whole.insert("data", Tag.Compound(changed))
+    write_bytes(path, NbtFile.new(Tag.Compound(whole)).encode())!
 }
 
 // A world that's gone when it closes, whose folder is at `folder`, and which is open as the server stops.

@@ -264,7 +264,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | `stop_sound` | Stopper lyder. | `sound` og `category`. |
 | `game_event` | En spillhendelse, for eksempel regn. | `event` og `param`. |
 
-`world_act` har én handling som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`. Uten `source` slipper hver blokk som ødelegges noe. Med en avgjør spillreglene for TNT eller for mobber.
+`world_act` har to handlinger som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`. Uten `source` slipper hver blokk som ødelegges noe. Med en avgjør spillreglene for TNT eller for mobber. Den andre, `save`, lagrer alle verdener slik `save-all flush` gjør, og filene er ferdig skrevet når kallet er over.
 
 ### Oppslag {#looks}
 

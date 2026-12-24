@@ -337,7 +337,7 @@ fn layer(block: str, height: i32) -> Tag {
 }
 
 // A flat world's settings: those given, or vanilla's own where they have no layers.
-fn flat_settings(vm: mut Vm, given: String) -> Tag ! Thrown {
+pub fn flat_settings(vm: mut Vm, given: String) -> Tag ! Thrown {
     if not given.is_empty() {
         match parse(given) {
             ok(read) => { if read.get("layers") != none { return tag_of(read) } },
@@ -349,6 +349,28 @@ fn flat_settings(vm: mut Vm, given: String) -> Tag ! Thrown {
     out.insert("biome", Tag.String(String("minecraft:plains")))
     out.insert("structure_overrides", Tag.List([Tag.String(String("minecraft:strongholds")), Tag.String(String("minecraft:villages"))]))
     return Tag.Compound(out)
+}
+
+fn fields(all: List<(str, Tag)>) -> Tag {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for (name, tag) in all { out.insert(String(name), tag.copy()) }
+    return Tag.Compound(out)
+}
+
+fn word(s: str) -> Tag {
+    return Tag.String(String(s))
+}
+
+// The type and generator of the world presets that have no noise settings of their own: plains everywhere,
+// and the debug world.
+fn seldom_stem(shape: String) -> Tag {
+    let plains = fields([("type", word("minecraft:fixed")), ("biome", word("minecraft:plains"))])
+    let generator = if shape == "DEBUG_ALL_BLOCK_STATES" {
+        fields([("type", word("minecraft:debug"))])
+    } else {
+        fields([("type", word("minecraft:noise")), ("settings", word("minecraft:overworld")), ("biome_source", plains)])
+    }
+    return fields([("type", word("minecraft:overworld")), ("generator", generator)])
 }
 
 // What the server makes a creator's world with.
@@ -376,8 +398,12 @@ fn settings_for(vm: mut Vm, creator: Ref) -> LinkedMap<String, Tag> ! Thrown {
         _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Illegal dimension ({kind})"),
     }
     var out: LinkedMap<String, Tag> = LinkedMap()
-    out.insert("dimension_type", Tag.String(String(dimension)))
-    out.insert("generator", Tag.String(String(generator)))
+    if generator.is_empty() {
+        out.insert("stem", seldom_stem(shape))
+    } else {
+        out.insert("dimension_type", Tag.String(String(dimension)))
+        out.insert("generator", Tag.String(String(generator)))
+    }
     out.insert("seed", Tag.Long(vm.peek_l(creator, SEED)))
     out.insert("structures", Tag.Byte(if vm.peek_i(creator, STRUCTURES) != 0 { 1 } else { 0 }))
     if kind == "NORMAL" and shape == "SINGLE_BIOME_SURFACE" { out.insert("biome", Tag.String(String("minecraft:plains"))) }
@@ -404,7 +430,27 @@ pub fn create_world(vm: mut Vm, _this: Ref, creator: Ref) -> Ref ! Thrown {
     if vm.host.loaded_worlds().any(|w| w.id == id) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot create a world with key {id} and name {name} one (or both) already match a world that exists")
     }
-    var settings = try settings_for(mut vm, creator)
+    let settings = try settings_for(mut vm, creator)
+    let world = try open_as(mut vm, creator, id, name, settings)
+    if world == NULL { return NULL }
+    try begin_world(mut vm, world, creator)
+    world_loaded(mut vm, world)
+    return world
+}
+
+/// A creator for the world `id`, which has a name of its own.
+pub fn creator_for(vm: mut Vm, id: String, name: String) -> Ref {
+    let (space, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    let made = vm.new_object(WORLD_CREATOR)
+    let key = new_key(mut vm, space, path)
+    new_creator(mut vm, made, name.copy(), key)
+    return made
+}
+
+/// Has the server open the world `id` with `asked`, and what the creator's generator says, and gives it, or
+/// null where the server can't. Nobody is told of it yet.
+pub fn open_as(vm: mut Vm, creator: Ref, id: String, name: String, asked: LinkedMap<String, Tag>) -> Ref ! Thrown {
+    var settings = asked.copy()
     let terrain = vm.own_terrain
     var provider = NULL
     if let own_ones = terrain { provider = try (own_ones.plan)(mut vm, creator, mut settings) }
@@ -421,21 +467,30 @@ pub fn create_world(vm: mut Vm, _this: Ref, creator: Ref) -> Ref ! Thrown {
     }
     if let made = mut vm.worlds_there { made.push(id.copy()) }
     let world = world_ref(mut vm, id)
-    name_world(mut vm, world, name)
+    name_world(mut vm, world, name.copy())
     // It may be another than the one of that name that a plugin deleted.
     find_uuid(mut vm, world, id)
     if let own_ones = terrain { try (own_ones.opened)(mut vm, creator, world, provider) }
+    return world
+}
+
+/// Tells the plugin's listeners of a world that was just opened, before anything is made in it, and sets where
+/// players spawn: where its creator says, if there's one, or its generator.
+pub fn begin_world(vm: mut Vm, world: Ref, creator: Ref) ! Thrown {
     say(mut vm, WORLD_INIT_EVENT, world)
-    let spawn = vm.peek_r(creator, SPAWN)
+    let spawn = if creator == NULL { NULL } else { vm.peek_r(creator, SPAWN) }
     if spawn != NULL {
         let to = try block_spot(vm, spawn)
         let (yaw, pitch) = (vm.peek_f(creator, FACING), vm.peek_f(creator, LEANING))
         _ = try put_spawn(mut vm, world, to, yaw, pitch)
-    } else if let own_ones = terrain {
+    } else if let own_ones = vm.own_terrain {
         try (own_ones.settle)(mut vm, world)
     }
+}
+
+/// Tells the plugin's listeners that a world is open.
+pub fn world_loaded(vm: mut Vm, world: Ref) {
     say(mut vm, WORLD_LOAD_EVENT, world)
-    return world
 }
 
 fn say(vm: mut Vm, class: i32, world: Ref) {

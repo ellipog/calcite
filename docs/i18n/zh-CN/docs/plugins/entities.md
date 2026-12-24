@@ -264,7 +264,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `stop_sound` | 停止声音。 | `sound` 和 `category`。 |
 | `game_event` | 游戏事件，例如下雨。 | `event` 和 `param`。 |
 
-`world_act` 只有一个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定。
+`world_act` 有两个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定。另一个 `save` 像 `save-all flush` 一样保存所有世界，调用返回时文件已经写完。
 
 ### 查询 {#looks}
 

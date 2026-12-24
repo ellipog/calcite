@@ -4848,9 +4848,9 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  * are listed in the entities guide. (ID 553)
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
-/* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
- * `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` and `get_saved`, which only
- * look. The entities guide lists what each needs. (ID 554)
+/* Does something in a world at once, as `entity_act` does to an entity: `explode` and `save`, and
+ * `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` and `get_saved`,
+ * which only look. The entities guide lists what each needs. (ID 554)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
@@ -4903,9 +4903,11 @@ CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, ui
  * added up, `visible`, `progress` and the UUIDs of the `players` who see it. `border` has `damage`
  * for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn` has `pos`,
  * `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the world was
- * given none. `spawn` also says with `first` whether players come to this world first. `chunks`
- * has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z <<
- * 32`. Returns `bad_argument` for another part. (ID 585)
+ * given none. `spawn` also says with `first` whether players come to this world first. `generator`
+ * has `stem`, the world's `type` and `generator` as a dimension in a data pack has them, `seed`,
+ * `structures`, and `server`, 1 for a world the server makes by itself. `chunks` has the chunks
+ * that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
+ * `bad_argument` for another part. (ID 585)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
@@ -4942,11 +4944,13 @@ CALCITE_V1_IMPORT("chunk_layer") int32_t calcite_v1_chunk_layer(uint64_t ctx, ui
 CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Opens a world while the call waits, and makes it where there's none of that name. It's there for
  * the rest of the call. One that was opened before keeps the settings it was made with, whatever
- * is given now. A new one gets its spawn where vanilla would put a new world's, unless the plugin
- * makes some of its terrain. Returns `conflict` where a world of that name is open, `io_error`
- * where it can't be made or read, with the reason in the log, and `wrong_phase` in the middle of
- * other work with the worlds, as in an event about a block that changes by itself. Native plugins,
- * recordings and replays get `unsupported`: `world_create` opens a world for those. (ID 591)
+ * is given now: those in its `data/minecraft/world_gen_settings.dat`, so what a plugin changed
+ * there while it was closed counts. A new one gets its spawn where vanilla would put a new
+ * world's, unless the plugin makes some of its terrain. Returns `conflict` where a world of that
+ * name is open, `io_error` where it can't be made or read, with the reason in the log, and
+ * `wrong_phase` in the middle of other work with the worlds, as in an event about a block that
+ * changes by itself. Native plugins, recordings and replays get `unsupported`: `world_create`
+ * opens a world for those. (ID 591)
  */
 CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 /* Closes a world that a plugin opened, while the call waits. With `whole_world` it closes the
