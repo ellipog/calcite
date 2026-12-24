@@ -40536,6 +40536,7 @@ impl Network {
             // Later callbacks already saw these accepted changes before any disabling fault.
             let projected = match change {
                 PlayerChange.Teleport(_, _) => true,
+                PlayerChange.MoveBy(_, _, _) => true,
                 PlayerChange.Mode(_, _) => true,
                 PlayerChange.Abilities(_, _) => true,
                 PlayerChange.Food(_, _) => true,
@@ -44334,17 +44335,18 @@ impl Network {
             let slot = self.plugin_teleport_slot(raw) else continue
             if self.connections[slot]!.value!.player.plugin_entity == target { self.plugin_handoff(raw, to, plugin: plugin) }
         }
-        var pending = List<(usize, u64, PluginLocation, u64, Fare?)>()
+        var pending = List<(usize, u64, PluginLocation, u64, Fare?, AbiVec3?)>()
         if let driver = mut self.driver.value {
             if driver.handoffs.is_empty() { return }
             pending = driver.handoffs.copy()
             driver.handoffs.clear()
         }
-        for (owner, raw, to, epoch, fare) in pending {
+        for (owner, raw, to, epoch, fare, by) in pending {
             if not self.plugin_enabled(owner) { continue }
             if fare != none and not self.travel_authorized(owner, epoch) { continue }
             let name = self.plugin_named(owner)
-            self.plugin_handoff(raw, to, if let f = fare { some((owner, epoch, f)) } else { none }, name)
+            let there = self.moved_by(raw, to, by) else continue
+            self.plugin_handoff(raw, there, if let f = fare { some((owner, epoch, f)) } else { none }, name, by)
         }
     }
 
@@ -44353,7 +44355,19 @@ impl Network {
         return driver.host.can_charge_travel(owner, epoch)
     }
 
-    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "") {
+    // Where `by` takes the player from where they are now, turned as they are, or `to` where
+    // there's no `by`. Nowhere if they aren't in the world it was asked for any more.
+    fn moved_by(self, raw: u64, to: PluginLocation, by: AbiVec3?) -> PluginLocation? {
+        let d = by else return some(to)
+        let slot = self.plugin_teleport_slot(raw) else return none
+        let held = self.connections[slot] else return none
+        let c = held.value else return none
+        // They went to another world while the move waited, and the distance was one in this one.
+        if self.plugin_world_handle(c.player.dim) != to.world { return none }
+        return some(PluginLocation { world: to.world, x: c.player.x + d.x, y: c.player.y + d.y, z: c.player.z + d.z, yaw: c.player.y_rot, pitch: c.player.x_rot })
+    }
+
+    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "", by: AbiVec3? = none) {
         let d = self.plugin_world_slot(to.world) else return
         let slot = self.plugin_teleport_slot(raw) else return
         let bounds = if let cx_cb_29251 = self.connections[slot] {
@@ -44377,14 +44391,18 @@ impl Network {
         }
         if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
-        self.plugin_teleport(raw, to, charge, plugin)
+        self.plugin_teleport(raw, to, charge, plugin, by)
     }
 
-    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "") {
+    // Moved by a distance, `by`, all of `Relative`'s bits are set, as `/tp ~1 ~ ~` has them, so the
+    // client adds it to its own place and keeps its turn and its motion (CAL-3224).
+    fn plugin_teleport(mut self, raw: u64, asked: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "", by: AbiVec3? = none) {
         let slot = self.plugin_teleport_slot(raw) else return
         if self.connections[slot]!.value!.player.waiting_for_respawn { return }
+        let to = self.moved_by(raw, asked, by) else return
         let d = self.plugin_world_slot(to.world) else return
-        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge, plugin: plugin) { return }
+        let relatives = if by != none { 511 } else { 0 }
+        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, relatives, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge, plugin: plugin) { return }
     }
 
     fn plugin_named(self, owner: usize) -> String {
@@ -44543,17 +44561,24 @@ impl Network {
                 let name = self.plugin_named(owner)
                 self.plugin_teleport(raw, to, plugin: name)
             },
+            PlayerChange.MoveBy(raw, by, to) => {
+                let name = self.plugin_named(owner)
+                self.plugin_teleport(raw, to, plugin: name, by: some(by))
+            },
+            PlayerChange.HandoffBy(raw, by, to) => {
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none, some(by))) }
+            },
             PlayerChange.TeleportCost(raw, to, epoch, fare) => {
                 if not self.travel_authorized(owner, epoch) { return }
                 let name = self.plugin_named(owner)
                 self.plugin_teleport(raw, to, some((owner, epoch, fare)), name)
             },
             PlayerChange.Handoff(raw, to) => {
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none)) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none, none)) }
             },
             PlayerChange.HandoffCost(raw, to, epoch, fare) => {
                 if not self.travel_authorized(owner, epoch) { return }
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, some(fare))) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, some(fare), none)) }
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
@@ -178731,6 +178756,31 @@ fn keep_all_respawn_drops_transient_gear_effects() {
     let Tag.List(kept) = saved["active_effects"] else panic("missing saved active_effects")
     assert(kept.len() == 1 and kept[0].to_snbt().contains("regeneration") and not kept[0].to_snbt().contains("speed"))
     server.put_conn(slot, c)
+}
+
+// A move by a distance counts from where the player is once it's made, and there's none for one who
+// went to another world while it waited for its chunks (CAL-3224).
+@test
+fn a_waiting_move_by_a_distance_is_only_for_its_world() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    let player = plugin_player(c)
+    c.player.y_rot = 30.0f32
+    server.put_conn(slot, c)
+    let by = AbiVec3 { x: 100.0, y: 1.0, z: -20.0 }
+    let world = server.plugin_world_handle(0)
+    // where that led when it was asked for, before the player walked on to x 8
+    let asked = PluginLocation { world: world, x: 105.0, y: 65.0, z: -12.0 }
+    assert(server.moved_by(player, asked, some(by)) == some(PluginLocation { world: world, x: 108.0, y: 65.0, z: -12.0, yaw: 30.0f32 }))
+    assert(server.moved_by(player, asked, none) == some(asked), "a teleport is to a place")
+    let elsewhere = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, x: 105.0, y: 65.0, z: -12.0 }
+    assert(server.moved_by(player, elsewhere, some(by)) == none, "the player is in another world by now")
+    server.plugin_teleport(player, elsewhere, by: some(by))
+    let cur = server.take_conn(slot)!
+    assert(cur.player.x == 8.0 and cur.player.y == 64.0 and cur.player.z == 8.0, "they stay where they are")
+    server.put_conn(slot, cur)
 }
 
 @test
