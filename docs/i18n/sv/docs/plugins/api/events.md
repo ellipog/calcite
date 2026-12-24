@@ -2007,8 +2007,11 @@ En dispenser eller dropper är på väg att göra något med ett föremål. Avbr
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `pos` | `block_pos` | nej | Dispensern eller droppern. |
-| `item` | `item` | ja | En av föremålet den drog. Sätts ett annat används det i stället, och en av det som drogs går åt. |
+| `item` | `item` | ja | En av föremålet den drog. Ett annat som gör samma sak används i stället, för en av det som drogs. Ett som gör något annat används för sig självt: händelsen utlöses igen för det, och inget går åt. |
 | `slot` | `i32` | nej | Platsen det ligger på, 0 till 8. |
+| `count` | `i32` | nej | Hur många av den som finns i platsen. |
+| `behavior` | `str` | nej | Vad som görs med den, till exempel `minecraft:shoot_projectile` eller `minecraft:drop_item`. |
+| `to` | `block_pos` | nej | Blocket framför den. |
 | `dropper` | `bool` | nej | Om det är en dropper. |
 | `velocity` | `vec3` | ja | Hur fort föremålet far, bara när det släpps. Valfritt. |
 | `wearer` | `nbt` | nej | Den som skulle ta på sig det, bara när någon gör det, som en compound med `uuid` i fyra heltal. Valfritt. |
@@ -2096,6 +2099,105 @@ Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar, eller bar
 | `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 | `from` | `block_pos` | nej | Dispensern som tände den, om en gjorde det. Valfritt. |
+
+## chunk_view
+
+En spelare fick chunkar skickade, eller lämnade några som klienten glömmer. Den kommer i slutet av ticken, så det som ett plugin då skickar självt kommer efter dem.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen som chunkarna är i. |
+| `sent` | `bool` | nej | Om de skickades, och inte lämnades. |
+| `chunks` | `nbt` | nej | `chunks`, två heltal för varje: dess X och dess Z, i chunkar. |
+
+## game_event
+
+Något hände som sculksensorer, wardens och allays kan höra, till exempel ett steg eller ett block som placeras. Avbryts det hör ingen av dem det, och det som hände förblir som det är. Det kommer mycket ofta, så gör lite i den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket det är i. |
+| `at` | `vec3` | nej | Var exakt. |
+| `event` | `str` | nej | Spelhändelsen, till exempel `minecraft:step`. |
+| `radius` | `i32` | ja | Hur långt det hörs, i block. Högst 128. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## rule_change
+
+Ett kommando, en spelare eller ett plugin är på väg att ändra en spelregel. Avbryts det förblir den som den är. Det som plugin ändrar utlöses när ticken är slut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen för den som ändrar den. Regeln ändras i alla världar. |
+| `rule` | `str` | nej | Regeln, till exempel `keep_inventory`. |
+| `was` | `i32` | nej | Vad den är nu. En av/på-regel är 1 eller 0. |
+| `value` | `i32` | ja | Vad den ska bli. Ett värde som regeln inte kan ha blir det närmaste den kan ha. |
+| `reason` | `str` | nej | `command`, `screen` för regelskärmen i en klient, eller `plugin`. |
+| `actor` | `nbt` | nej | Spelaren eller entiteten som ändrar den, som en compound med `uuid` i fyra heltal. Valfritt. |
+
+## time_skip
+
+En världs klocka är på väg att hoppa, på grund av ett kommando, ett plugin eller att alla sov. Avbryts det förblir klockan som den är. Det som plugin ändrar utlöses när ticken är slut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där spelarna sov eller som ett plugin ändrar, eller världen för den som körde kommandot. |
+| `clock` | `str` | nej | Klockan, till exempel `minecraft:overworld`. |
+| `reason` | `str` | nej | `command`, `sleep` eller `plugin`. |
+| `time` | `i64` | nej | De tick som klockan har nu. |
+| `amount` | `i64` | ja | Hur många tick den hoppar, bakåt när det är under 0. |
+
+## chunk_entities
+
+En chunks entiteter kom in i världen, eller är på väg att sparas och lämna den med sin chunk. De kan komma några tick efter `chunk_load`, och den utlöses även för en chunk utan några.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `x` | `i32` | nej | Chunkens X, i chunkar. |
+| `z` | `i32` | nej | Chunkens Z, i chunkar. |
+| `loaded` | `bool` | nej | Om de kom, och inte försvinner. |
+| `entities` | [`list:handle:entity`](README.md#handles) | nej | Entiteterna i den. |
+
+## fluid_change
+
+Vatten eller lava som inte fylls på längre är på väg att sjunka eller torka upp. Avbryts det förblir den så hög som den är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Vätskan. |
+| `was` | `u32` | nej | Dess körande blocktillstånds ID. |
+| `state` | `u32` | ja | Det körande blocktillståndets ID som den får. |
+| `cause` | `i32` | nej | Vad som gör det, med orsaksnumren i `world_guards_set`. |
+| `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
+| `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 
 ## lectern_take
 
