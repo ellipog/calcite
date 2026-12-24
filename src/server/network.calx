@@ -205,7 +205,7 @@ import server.layout.{Layout, Placed, TicketAnchor}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, DeferredWeatherHit, Dropped, EMPTY_TICKS, EdgeStats, ExpPending, FillRow, FullChange, Heard, Level, LevelEvent, LevelRegistryFence, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, WeatherReadiness, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateRequest, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
+import server.link.{AUTH_PROVIDER_DISABLED, AdoptionStep, FileRead, InPass, Input, Link, LocateAnswer, LocateCame, LocateRequest, LocateStage, ReplayPlugin, Report, StreamOutcome, WorldOpen, WorldOpenOutcome, pack_publication}
 import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
@@ -11172,6 +11172,11 @@ pub struct Network {
     // The `locate structure` searches answered whose worker hands back the chunks vanilla's search
     // reads after, each with its dimension (CAL-831).
     locate_reads: List<(usize, Receiver<Nearest>)> = List<(usize, Receiver<Nearest>)>()
+    // How long a `locate` search is waited for as its command runs, in nanoseconds, and whether what
+    // they come to is left where it is, for tests.
+    locate_wait: u64 = LOCATE_WAIT_NANOS
+    locates_held: bool = false
+    locates_let_in: (usize?, usize?) = (none, none)
     // The UUID and entity ID of the player throwing what's being added, out of the connections
     // as they throw it, its owner as those who see it are told (D579).
     thrower: ((i64, i64), i32)? = none
@@ -16707,6 +16712,10 @@ impl Network {
         } else {
             self.read_before_pause()
         }
+        // The saver takes it all at once, so that it finds the base after the files and writes them while
+        // the journal goes on (CAL-3049).
+        let held = not flush and self.journal_every > 0 and not (if let s = self.saving { s.is_held() } else { true })
+        if held { self.hold_saves() }
         self.save_players()
         self.rpc_notify("server/saving", none)
         var complete = true
@@ -16737,6 +16746,7 @@ impl Network {
             self.journal_now()
         }
         self.journal_base(complete)
+        if held { self.release_saves() }
         // A replay, which writes nothing, gives the answer the recording had (CAL-3007).
         let worked = if flush { self.saved_synced() } else { self.journal_takes(force) }
         let saved = self.link.flushed(worked)
@@ -18594,6 +18604,27 @@ impl Network {
     /// in yet (CAL-2838).
     pub fn chunk_asked_for_test(self, d: usize, x: i32, z: i32) -> bool {
         return self.levels[d].asked_read(ChunkPos { x: x, z: z })
+    }
+
+    /// For a test: a `locate` search is waited for as its command runs till it's answered, or, where
+    /// `held`, not at all, and no tick takes in what one comes to (CAL-3075).
+    pub fn hold_locates_for_test(mut self, held: bool) {
+        self.locate_wait = 60000000000
+        self.locates_held = held
+        self.locates_let_in = (none, none)
+    }
+
+    /// For a test: with the searches held, all but the one at `answer` of those to be answered, and all
+    /// but the one at `reads` of those whose chunks are to be read (CAL-3075).
+    pub fn let_locates_in_for_test(mut self, answer: usize?, reads: usize?) {
+        self.locates_held = true
+        self.locates_let_in = (answer, reads)
+    }
+
+    /// For a test: how many `locate` searches are to be answered, and how many are whose chunks are
+    /// still to be read (CAL-3075).
+    pub fn locates_waiting_for_test(self) -> (usize, usize) {
+        return (self.locating.len(), self.locate_reads.len())
     }
 
     pub fn registry_state_count_for_test(self, d: usize) -> u32 {
@@ -140921,9 +140952,10 @@ impl Network {
 
     // Searches for what `ask` is for in its dimension, and on in the next where none's placed
     // there (D600): on the generator's thread, waited for `LOCATE_WAIT_NANOS`, then kept for
-    // `locates_in`, the tick let go on, and 0 given. A result an `execute store` or a function
-    // takes, and a replay's, which has no such thread, are waited for. What's found is shown,
-    // and how far it is given.
+    // `locates_in`, the tick let go on, and 0 given. A replay takes what the recording got at each
+    // place (CAL-3075). A result an `execute store` or a function takes is waited for, and searched
+    // for here in a replay, which has no such thread, as is any in a log from before those answers
+    // were kept. What's found is shown, and how far it is given.
     fn search_locating(mut self, ask: own Locating) -> i32 ! Failure {
         var a = ask
         loop {
@@ -140951,36 +140983,39 @@ impl Network {
                     continue
                 }
             }
-            var got: Nearest? = none
+            var came: LocateCame? = none
             if a.source.callback == 0 {
                 let sought = self.sought(a)
+                var live: LocateCame? = none
                 if let reply = self.levels[a.dim].locate_later(sought, a.x, a.y, a.z, Reach.Anywhere) {
-                    var r = reply
-                    match unsafe { r.wait_for(LOCATE_WAIT_NANOS) } {
-                        some(found) => {
-                            self.reads_later(a.dim, a.source.dim, a.biome, r)
-                            // What it looked at of chunks' saved starts (CAL-1190).
-                            self.levels[a.dim].took_scans(found.scans.copy())
-                            got = some(found)
-                        },
-                        none => {
-                            a.reply = r
-                            self.locating.push(a)
-                            return 0
-                        },
+                    a.reply = reply
+                    live = some(LocateCame.Late)
+                    if not self.locates_held {
+                        if let found = unsafe { a.reply.wait_for(self.locate_wait) } { live = some(LocateCame.Found(found)) }
                     }
                 }
+                came = self.link.locate_came(LocateStage.Asked(a.dim), live)
             }
-            var found = Nearest.nothing()
-            if let quick = got {
-                found = quick
-            } else {
-                var lines = List<Entry>()
-                let sought = self.sought(a)
-                found = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, mut lines)
-                for e in lines {
-                    self.logs.push(e.copy())
-                }
+            let found = match came {
+                some(LocateCame.Late) => {
+                    self.locating.push(a)
+                    return 0
+                },
+                some(LocateCame.Found(answer)) => {
+                    self.reads_later(a.dim, a.source.dim, a.biome, a.reply.share())
+                    // What it looked at of chunks' saved starts (CAL-1190).
+                    self.levels[a.dim].took_located(answer.scans)
+                    answer
+                },
+                none => {
+                    var lines = List<Entry>()
+                    let sought = self.sought(a)
+                    let here = self.levels[a.dim].locate(sought, a.x, a.y, a.z, Reach.Anywhere, mut lines)
+                    for e in lines {
+                        self.logs.push(e.copy())
+                    }
+                    here
+                },
             }
             if let distance = try self.located(mut a, found) {
                 return distance
@@ -141004,17 +141039,22 @@ impl Network {
     // dimension, `located`. First, the chunks vanilla's searches read, for those whose reads
     // have come, read on the server's thread in their order, `getStructureGeneratingAt`'s
     // `getChunk` at `STRUCTURE_STARTS`, as an eye's are (CAL-831). Vanilla reads them as its
-    // command runs, which waits for the search; Calcite's answer doesn't wait for them.
+    // command runs, which waits for the search; Calcite's answer doesn't wait for them. A replay
+    // takes each in on the tick the recording did (CAL-3075).
     fn locates_in(mut self) {
         var r = 0usize
         while r < self.locate_reads.len() {
-            match self.locate_reads[r].1.next() {
-                some(after) => {
+            var live: LocateCame? = none
+            if not self.locates_held or self.locates_let_in.1 == some(r) {
+                if let after = self.locate_reads[r].1.next() { live = some(LocateCame.Found(after)) }
+            }
+            match self.link.locate_came(LocateStage.Reads(r), live) {
+                some(LocateCame.Found(after)) => {
                     let (d, _) = self.locate_reads.remove(r)
-                    self.levels[d].took_scans(after.scans.copy())
+                    self.levels[d].took_located(after.scans)
                     self.starts_read(d, after.reads)
                 },
-                none => r += 1,
+                _ => r += 1,
             }
         }
         var i = 0usize
@@ -141030,16 +141070,20 @@ impl Network {
                 }
                 got = self.poi_found(d, x, y, z, wanted)
             } else {
-                match self.locating[i].reply.next() {
-                    some(found) => {
+                var live: LocateCame? = none
+                if not self.locates_held or self.locates_let_in.0 == some(i) {
+                    if let found = self.locating[i].reply.next() { live = some(LocateCame.Found(found)) }
+                }
+                match self.link.locate_came(LocateStage.Answered(i), live) {
+                    some(LocateCame.Found(found)) => {
                         let back = self.locating[i].reply.share()
                         let (d, from, biome) = (self.locating[i].dim, self.locating[i].source.dim, self.locating[i].biome)
                         self.reads_later(d, from, biome, back)
                         // What it looked at of chunks' saved starts (CAL-1190).
-                        self.levels[d].took_scans(found.scans.copy())
+                        self.levels[d].took_located(found.scans)
                         got = found
                     },
-                    none => {
+                    _ => {
                         i += 1
                         continue
                     },
