@@ -36,6 +36,7 @@ If you installed as root on Linux, or use Docker, the copied files have to belon
 From Paper:
 
 - Paper's plugins, their data and Paper's own settings don't work in Calcite.
+- Paper can have different game rules in each dimension. Calcite uses the Overworld's in all of them.
 - Paper before 26.1 keeps the Nether and the End outside the world's folder. Before Calcite opens the world for the first time, copy `world_nether/DIM-1` and `world_the_end/DIM1` into the world's folder, as `DIM-1` and `DIM1`. Without them Calcite makes a new Nether and End.
 
 ### Back to vanilla or Paper

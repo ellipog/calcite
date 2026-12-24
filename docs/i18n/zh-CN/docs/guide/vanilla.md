@@ -36,6 +36,7 @@ Calcite 按原版格式读写区域文件、`level.dat`、玩家数据及其他�
 从 Paper 迁移时：
 
 - Paper 的插件、插件数据和 Paper 自己的设置在 Calcite 中不起作用。
+- Paper 的每个维度可以有不同的游戏规则。Calcite 在所有维度都使用主世界的游戏规则。
 - 26.1 之前的 Paper 把下界和末地存放在世界文件夹之外。请在 Calcite 首次打开该世界之前，把 `world_nether/DIM-1` 和 `world_the_end/DIM1` 复制到世界文件夹中，名称仍为 `DIM-1` 和 `DIM1`。没有它们，Calcite 会生成新的下界和末地。
 
 ### 迁回原版或 Paper {#back-to-vanilla-or-paper}

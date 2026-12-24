@@ -36,6 +36,7 @@ Hvis du installerte som root på Linux, eller bruker Docker, må de kopierte fil
 Fra Paper:
 
 - Paper-plugins, dataene deres og Papers egne innstillinger virker ikke i Calcite.
+- Paper kan ha ulike spillregler i hver dimensjon. Calcite bruker spillreglene fra Oververdenen i alle.
 - Paper før 26.1 har Nether og Enden utenfor verdensmappen. Før Calcite åpner verdenen for første gang, kopierer du `world_nether/DIM-1` og `world_the_end/DIM1` inn i verdensmappen, som `DIM-1` og `DIM1`. Uten dem lager Calcite et nytt Nether og en ny End.
 
 ### Tilbake til vanilla eller Paper {#back-to-vanilla-or-paper}
