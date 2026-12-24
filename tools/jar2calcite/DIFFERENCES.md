@@ -68,6 +68,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | What a hopper puts into a composter is told of twice, with the same item and levels. | It's told of once. | Nothing: it only keeps a plugin from counting it twice. |
 | Where a plugin unloads a world and its players are moved out before the call returns, every plugin gets their `PlayerTeleportEvent`. | Only the plugin that unloads the world gets it. | Asking the other plugins while one of them is in a call. |
 | A `StructuresLocateEvent` for a plugin's own search reaches every plugin. | It reaches only the plugin that searches. | The same. |
+| `setTicksPerAnimalSpawns(-1)` and those like it are read back as -1. | They're read back as what the world goes by then, 400 for animals and 1 for the rest. | Nothing: it's what the world does. |
+| A trial spawner's `setCooldownLength` and its configurations' `setRequiredPlayerRange` are lost with `update`: the block has 36000 and 14 again. | The block keeps what the plugin set. | Nothing: it only makes the calls work. |
 | The events of a plugin's own `setSize` and `setCenter` of a border, `setDifficulty`, `setSpawnLocation`, `setStorm` and `setThundering` come before the call returns. | They come once the plugin's own call from the server is over. | The same. |
 
 ## Entities
