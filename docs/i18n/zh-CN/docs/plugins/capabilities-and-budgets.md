@@ -43,7 +43,7 @@ deny = ["files"]
 | 原始网络钩子针对服务器发送的数据包的调用 | tick 预算，由插件在该 tick 中针对服务器发送的数据包的调用共享，与其他调用分开（[原始数据包](raw-packets.md#budget)） |
 | 其他插件对它的[服务](services.md#time)的调用 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
-| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
+| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"`、`"server_stopping"` 和 `"restart_handoff"` 处理函数 | 5 秒 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
@@ -65,6 +65,8 @@ heap-mb = 512
 为 Paper 编写的代码在运行时会让服务器等待，没有什么会终止它。因此，从 Java 转换来的插件会请求 `hold_tick`。这样服务器在一刻内最多等待它的调用 5 秒，而不是在 10 毫秒时终止，刻的截止时间也不会终止它们。如果按名称为该插件设置了 `tick-budget-ms`，则以它代替 5 秒。其他插件的预算保持不变。
 
 当这类插件在一刻内让服务器停顿 50 毫秒或更久时，日志会说明停顿了多久、发生在哪个处理函数中，每 10 秒最多一次。永不结束的调用会在 5 秒后被终止，远早于 `crash-hang-seconds` 重启服务器。这些插件在一刻内总共停顿满一秒后，它们在该刻的后续调用会被跳过，与预算用尽时相同。
+
+这类插件还可以像 Paper 的主线程那样，在一次调用中途用 [`async_wait`](async-io.md#the-calls) 等待网络、数据库或另一台服务器。在此期间整个服务器停住不动。这段时间不计入插件的预算。在一刻内，每个插件能等待的时间与其调用可用的时间相同，即 5 秒；所有插件连同它们等待的文件和区块合计 15 秒，`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时更短。服务器启动期间、第一刻之前，每个插件各有一分钟。
 
 `require-trusted-plugins=true` 时，`hold_tick` 需要你授予，或该插件受信任。没有它，插件仍会加载，但使用通常的 10 毫秒，控制台会警告它可能停止工作。
 

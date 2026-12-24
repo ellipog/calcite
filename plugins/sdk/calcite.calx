@@ -21,9 +21,9 @@ pub const ABI_VERSION: u32 = 0x10015
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count. IDs that
 /// are left out count too, and `fn_info` has none for them.
-pub const FN_COUNT: u32 = 410
+pub const FN_COUNT: u32 = 411
 /// How many events the ABI defines, those left out among them.
-pub const EVENT_COUNT: u32 = 164
+pub const EVENT_COUNT: u32 = 182
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 15
 
@@ -951,6 +951,14 @@ pub const SOUND_CATEGORY_AMBIENT: u32 = 8
 pub const SOUND_CATEGORY_VOICE: u32 = 9
 /// `SoundCategory.ui`: The interface.
 pub const SOUND_CATEGORY_UI: u32 = 10
+/// `AsyncWaitEnd.result`: One of the plugin's operations has a result, or a socket a message.
+pub const ASYNC_WAIT_END_RESULT: u32 = 0
+/// `AsyncWaitEnd.time_up`: Nothing came in the time asked for.
+pub const ASYNC_WAIT_END_TIME_UP: u32 = 1
+/// `AsyncWaitEnd.limit`: Nothing came in the time the server has for it.
+pub const ASYNC_WAIT_END_LIMIT: u32 = 2
+/// `AsyncWaitEnd.nothing`: No operation of the plugin's is under way, so nothing can come.
+pub const ASYNC_WAIT_END_NOTHING: u32 = 3
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply,
 /// and since 1.21 cancelling closes the connection without one.
@@ -1272,6 +1280,12 @@ pub const EVENT_PLAYER_RELEASE_ITEM: u32 = 108
 /// farmland or to break a turtle egg. Cancelling leaves the block as it is, and a plate they stay
 /// on is asked about again every tick. A step on tripwire isn't told of.
 pub const EVENT_PLAYER_STEP: u32 = 109
+/// The `restart_handoff` event. A hot restart is about to save the world and hand its players to
+/// the new process. `on_unload` comes after the last plugin's handler. What a handler changes is
+/// saved and carried over. Handlers run from the last plugin loaded to the first. If the restart
+/// fails, this process goes on, and a plugin granted `whole_world` gets `on_reload` with its own
+/// version.
+pub const EVENT_RESTART_HANDOFF: u32 = 112
 /// The `menu_drag` event. A player let go after dragging a stack over the slots of a menu, before
 /// it's put in them. One slot counts too.
 pub const EVENT_MENU_DRAG: u32 = 120
@@ -1367,6 +1381,12 @@ pub const EVENT_CAULDRON_CHANGE: u32 = 162
 /// The `tnt_prime` event. A block of TNT is about to be primed. Cancelling leaves the block, or
 /// only the TNT unprimed where the block is gone anyway.
 pub const EVENT_TNT_PRIME: u32 = 163
+/// The `lectern_take` event. A player is taking the book out of a lectern. Cancelling leaves it
+/// there.
+pub const EVENT_LECTERN_TAKE: u32 = 180
+/// The `book_edit` event. A player has written in a book or signed it, and the server is about to
+/// keep that. Cancelling leaves the book as it was.
+pub const EVENT_BOOK_EDIT: u32 = 181
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -4732,6 +4752,73 @@ impl DataFolderStat {
     }
 }
 
+/// The size of a `AsyncWait` record, in bytes.
+pub const ASYNC_WAIT_SIZE: usize = 16
+
+/// What `async_wait` came to.
+pub struct AsyncWait {
+    /// The operation, for `async_result`, or 0 where nothing came.
+    pub op: u64 = 0
+    /// How long the server was held up, in milliseconds, as recorded in the input log.
+    /// `server_now_millis` stays what it was.
+    pub waited_ms: u32 = 0
+    /// An `AsyncWaitEnd`.
+    pub end: u32 = 0
+}
+
+impl AsyncWait {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.op)
+        bytes.put_u32_le(mut out, self.waited_ms)
+        bytes.put_u32_le(mut out, self.end)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 16 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> AsyncWait {
+        return AsyncWait { op: bytes.u64_le(b, at + 0), waited_ms: bytes.u32_le(b, at + 8), end: bytes.u32_le(b, at + 12) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> AsyncWait? {
+        if b.len() != ASYNC_WAIT_SIZE {
+            return none
+        }
+        return some(AsyncWait.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<AsyncWait>? {
+        if b.len() % ASYNC_WAIT_SIZE != 0 {
+            return none
+        }
+        var out: List<AsyncWait> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(AsyncWait.read(b, at))
+            at += ASYNC_WAIT_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<AsyncWait>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * ASYNC_WAIT_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -7825,6 +7912,18 @@ fn do_database_result(token: u64, call: u32, wait: bool) -> List<u8> ! AbiError 
     return out
 }
 
+fn do_async_wait(token: u64, timeout_ms: u32) -> AsyncWait ! AbiError {
+    var out: List<u8> = []
+    let status = abi.async_wait(token, timeout_ms, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = AsyncWait.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -8465,7 +8564,9 @@ impl RegionCtx {
         try do_async_cancel(self.token, op)
     }
 
-    /// Sends a packet the plugin built to a connection.
+    /// Sends a packet the plugin built to a connection. In the server scope it goes out in order
+    /// with the messages, titles and menus of the same call, and from a region or the global
+    /// instance as the next tick starts.
     pub fn packet_send(self, connection: Connection, state: u32, packet: u32, data: List<u8>) ! AbiError {
         try do_packet_send(self.token, connection, state, packet, data)
     }
@@ -8618,10 +8719,10 @@ impl RegionCtx {
     /// every connection, those that connect later too, which also clears what was set for single
     /// connections. A clientbound interception starts on for every connection. Called while
     /// loading, only for every connection, it sets how the interception starts. In a net call it
-    /// applies to the packets sent after the call returns, and elsewhere from the start of the next
-    /// tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound
-    /// interceptions or a key that isn't a connection handle, and `stale_handle` for a connection
-    /// that has gone.
+    /// applies to the packets sent after the call returns, in the server scope to what's sent after
+    /// it in the call's order, and elsewhere from the start of the next tick. Returns `bad_handle`
+    /// for a subscription that isn't one of the plugin's clientbound interceptions or a key that
+    /// isn't a connection handle, and `stale_handle` for a connection that has gone.
     pub fn packet_intercept_for(self, subscription: Subscription, connection: u64, on: bool) ! AbiError {
         try do_packet_intercept_for(self.token, subscription, connection, on)
     }
@@ -8922,8 +9023,8 @@ impl RegionCtx {
     /// reload and a hot restart keep it; publish it again after an ordinary start. Publishing the
     /// same name again replaces the pack once the new one is ready, and leaves the old one up if it
     /// fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack
-    /// can be 64 MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a
-    /// path outside the folder or with 256 operations in flight.
+    /// can be 250 MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB
+    /// together. Returns `denied` for a path outside the folder or with 256 operations in flight.
     pub fn resource_pack_publish(self, name: String, source: u32, data: List<u8>, file_name: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_resource_pack_publish(self.token, name, source, data, file_name, callback)
     }
@@ -9855,7 +9956,9 @@ impl GlobalCtx {
         return try do_packet_intercept(self.token, state, direction, packet, priority)
     }
 
-    /// Sends a packet the plugin built to a connection.
+    /// Sends a packet the plugin built to a connection. In the server scope it goes out in order
+    /// with the messages, titles and menus of the same call, and from a region or the global
+    /// instance as the next tick starts.
     pub fn packet_send(self, connection: Connection, state: u32, packet: u32, data: List<u8>) ! AbiError {
         try do_packet_send(self.token, connection, state, packet, data)
     }
@@ -10033,10 +10136,10 @@ impl GlobalCtx {
     /// every connection, those that connect later too, which also clears what was set for single
     /// connections. A clientbound interception starts on for every connection. Called while
     /// loading, only for every connection, it sets how the interception starts. In a net call it
-    /// applies to the packets sent after the call returns, and elsewhere from the start of the next
-    /// tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound
-    /// interceptions or a key that isn't a connection handle, and `stale_handle` for a connection
-    /// that has gone.
+    /// applies to the packets sent after the call returns, in the server scope to what's sent after
+    /// it in the call's order, and elsewhere from the start of the next tick. Returns `bad_handle`
+    /// for a subscription that isn't one of the plugin's clientbound interceptions or a key that
+    /// isn't a connection handle, and `stale_handle` for a connection that has gone.
     pub fn packet_intercept_for(self, subscription: Subscription, connection: u64, on: bool) ! AbiError {
         try do_packet_intercept_for(self.token, subscription, connection, on)
     }
@@ -10362,8 +10465,8 @@ impl GlobalCtx {
     /// reload and a hot restart keep it; publish it again after an ordinary start. Publishing the
     /// same name again replaces the pack once the new one is ready, and leaves the old one up if it
     /// fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack
-    /// can be 64 MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a
-    /// path outside the folder or with 256 operations in flight.
+    /// can be 250 MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB
+    /// together. Returns `denied` for a path outside the folder or with 256 operations in flight.
     pub fn resource_pack_publish(self, name: String, source: u32, data: List<u8>, file_name: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_resource_pack_publish(self.token, name, source, data, file_name, callback)
     }
@@ -10779,6 +10882,18 @@ impl GlobalCtx {
     /// Gives the reply of a call that went on off the tick, once.
     pub fn database_result(self, call: u32, wait: bool) -> List<u8> ! AbiError {
         return try do_database_result(self.token, call, wait)
+    }
+
+    /// Holds the server up until one of the plugin's operations has a result or one of its sockets
+    /// a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or
+    /// a database on the main thread. `async_result` then gives the result, and the callback isn't
+    /// called for it. The next call gives the next one. The time doesn't count toward the plugin's
+    /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
+    /// seconds, and all plugins together 15 with their files and chunks, less where
+    /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
+        return try do_async_wait(self.token, timeout_ms)
     }
 }
 
@@ -11307,7 +11422,9 @@ impl NetCtx {
         try do_packet_cancel(self.token)
     }
 
-    /// Sends a packet the plugin built to a connection.
+    /// Sends a packet the plugin built to a connection. In the server scope it goes out in order
+    /// with the messages, titles and menus of the same call, and from a region or the global
+    /// instance as the next tick starts.
     pub fn packet_send(self, connection: Connection, state: u32, packet: u32, data: List<u8>) ! AbiError {
         try do_packet_send(self.token, connection, state, packet, data)
     }
@@ -11370,10 +11487,10 @@ impl NetCtx {
     /// every connection, those that connect later too, which also clears what was set for single
     /// connections. A clientbound interception starts on for every connection. Called while
     /// loading, only for every connection, it sets how the interception starts. In a net call it
-    /// applies to the packets sent after the call returns, and elsewhere from the start of the next
-    /// tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound
-    /// interceptions or a key that isn't a connection handle, and `stale_handle` for a connection
-    /// that has gone.
+    /// applies to the packets sent after the call returns, in the server scope to what's sent after
+    /// it in the call's order, and elsewhere from the start of the next tick. Returns `bad_handle`
+    /// for a subscription that isn't one of the plugin's clientbound interceptions or a key that
+    /// isn't a connection handle, and `stale_handle` for a connection that has gone.
     pub fn packet_intercept_for(self, subscription: Subscription, connection: u64, on: bool) ! AbiError {
         try do_packet_intercept_for(self.token, subscription, connection, on)
     }
@@ -12640,7 +12757,9 @@ impl ServerCtx {
         try do_async_cancel(self.token, op)
     }
 
-    /// Sends a packet the plugin built to a connection.
+    /// Sends a packet the plugin built to a connection. In the server scope it goes out in order
+    /// with the messages, titles and menus of the same call, and from a region or the global
+    /// instance as the next tick starts.
     pub fn packet_send(self, connection: Connection, state: u32, packet: u32, data: List<u8>) ! AbiError {
         try do_packet_send(self.token, connection, state, packet, data)
     }
@@ -12747,10 +12866,10 @@ impl ServerCtx {
     /// every connection, those that connect later too, which also clears what was set for single
     /// connections. A clientbound interception starts on for every connection. Called while
     /// loading, only for every connection, it sets how the interception starts. In a net call it
-    /// applies to the packets sent after the call returns, and elsewhere from the start of the next
-    /// tick. Returns `bad_handle` for a subscription that isn't one of the plugin's clientbound
-    /// interceptions or a key that isn't a connection handle, and `stale_handle` for a connection
-    /// that has gone.
+    /// applies to the packets sent after the call returns, in the server scope to what's sent after
+    /// it in the call's order, and elsewhere from the start of the next tick. Returns `bad_handle`
+    /// for a subscription that isn't one of the plugin's clientbound interceptions or a key that
+    /// isn't a connection handle, and `stale_handle` for a connection that has gone.
     pub fn packet_intercept_for(self, subscription: Subscription, connection: u64, on: bool) ! AbiError {
         try do_packet_intercept_for(self.token, subscription, connection, on)
     }
@@ -13213,8 +13332,8 @@ impl ServerCtx {
     /// reload and a hot restart keep it; publish it again after an ordinary start. Publishing the
     /// same name again replaces the pack once the new one is ready, and leaves the old one up if it
     /// fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack
-    /// can be 64 MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a
-    /// path outside the folder or with 256 operations in flight.
+    /// can be 250 MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB
+    /// together. Returns `denied` for a path outside the folder or with 256 operations in flight.
     pub fn resource_pack_publish(self, name: String, source: u32, data: List<u8>, file_name: String, callback: u32) -> AsyncOp ! AbiError {
         return try do_resource_pack_publish(self.token, name, source, data, file_name, callback)
     }
@@ -13850,8 +13969,9 @@ impl ServerCtx {
     /// What the call staged for entities before it is done first. It stays done if the call then
     /// fails, and sets off no plugin's events: the caller knows what it did. In an event's handler
     /// the server is in the middle of a step, so there it's done as the step ends, and the answer
-    /// is `{later: 1b}`. An act whose name starts with `get_` only looks, so it answers there too.
-    /// The acts are listed in the entities guide.
+    /// is `{later: 1b}`. What a native plugin asks for always waits like that. An act whose name
+    /// starts with `get_` only looks, so it answers there too. The acts are listed in the entities
+    /// guide.
     pub fn entity_act(self, entity: Entity, act: String, with: List<u8>) -> List<u8> ! AbiError {
         return try do_entity_act(self.token, entity, act, with)
     }
@@ -13922,7 +14042,8 @@ impl ServerCtx {
     /// What a feature, as a tree, would set at a place, without setting it. It comes out another
     /// way each time. Chunks around it that aren't loaded count as air. Returns what `block_get`
     /// does where it can't read the block, `not_found` for a feature there isn't, and
-    /// `budget_exceeded` for one with more blocks than fit.
+    /// `budget_exceeded` for one with more blocks than fit. Only WebAssembly plugins can ask: a
+    /// native plugin gets `unsupported`.
     pub fn feature_look(self, world: World, pos: BlockPos, feature: String) -> List<u8> ! AbiError {
         return try do_feature_look(self.token, world, pos, feature)
     }
@@ -13934,7 +14055,8 @@ impl ServerCtx {
     /// each block entity in turn. `viewers` has `players`, the handles of the players whose clients
     /// have it. `structures` has `structures`, a list of the structures that reach into it, each
     /// with its `id`, the chunk `x`, `z` it starts in, and `pieces`, the lowest and highest corner
-    /// of each piece, six numbers each. Returns `bad_argument` for another part.
+    /// of each piece, six numbers each. Returns `bad_argument` for another part. A native plugin
+    /// gets `unsupported` for the `state` of a chunk that isn't loaded.
     pub fn chunk_look(self, world: World, chunk_x: i32, chunk_z: i32, part: String) -> List<u8> ! AbiError {
         return try do_chunk_look(self.token, world, chunk_x, chunk_z, part)
     }
@@ -14003,5 +14125,17 @@ impl ServerCtx {
     /// Gives the reply of a call that went on off the tick, once.
     pub fn database_result(self, call: u32, wait: bool) -> List<u8> ! AbiError {
         return try do_database_result(self.token, call, wait)
+    }
+
+    /// Holds the server up until one of the plugin's operations has a result or one of its sockets
+    /// a message, or `timeout_ms` is over. Code written for Paper does this when it asks the web or
+    /// a database on the main thread. `async_result` then gives the result, and the callback isn't
+    /// called for it. The next call gives the next one. The time doesn't count toward the plugin's
+    /// budgets. In a tick, a plugin can wait as long as `hold_tick` lets it take over one, 5
+    /// seconds, and all plugins together 15 with their files and chunks, less where
+    /// `crash-hang-seconds` or `max-tick-time` comes to under 25 seconds. While the server starts,
+    /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
+    pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
+        return try do_async_wait(self.token, timeout_ms)
     }
 }

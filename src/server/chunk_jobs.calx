@@ -2136,7 +2136,7 @@ pub enum Ask {
     Batched(u64)
     /// The store has those of the batches up to the one numbered so, but for those of the chunks given.
     Stored(u64, List<ChunkPos>)
-    /// The journal has failed, so nothing takes them to the store any more.
+    /// A store has ended, so nothing takes them to the store any more.
     StoreLost
     // A save encoded, with the place it was asked in among saves, its save generation, and its
     // bytes (none if encoding failed).
@@ -3277,10 +3277,11 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
             s.gate_failed_from = 0
         },
         // What waited for the journal may go, written with the rest that may by the
-        // IO thread's loop (CAL-1750, CAL-1796).
+        // IO thread's loop (CAL-1750, CAL-1796). Batches that failed before are in it too
+        // (CAL-2891).
         Ask.Durable(t) => {
-            let allowed = if s.gate_failed_from > 0 and t >= s.gate_failed_from { s.gate_failed_from - 1 } else { t }
-            s.writes.advance(allowed, s.now_ns())
+            s.gate_failed_from = 0
+            s.writes.advance(t, s.now_ns())
             if s.encoding.is_empty() and not s.waiting_flushes.is_empty() {
                 s.drain_waiting_flushes()
             }
@@ -3604,6 +3605,7 @@ impl IoState {
             encoding: self.encoding.len(),
             oldest_write_ms: (self.writes.waited(self.now_ns()) ?? 0) / 1000000,
             sealed: self.sealed,
+            unstored: self.unstored.saves.len(),
         })
     }
 
@@ -10490,6 +10492,8 @@ pub struct IoDiag {
     pub encoding: usize = 0
     pub oldest_write_ms: u64 = 0
     pub sealed: bool = false
+    // How many saves are kept till the store has them (CAL-3017).
+    pub unstored: usize = 0
 }
 
 fn gen_seq_diag(s: GenState) -> GenSeqDiag {
@@ -10621,12 +10625,14 @@ impl ChunkGate {
         return ChunkGate { to: to }
     }
 
-    /// The journal's batches up to the game time `tick` are on the disk.
+    /// The journal's batches up to the game time `tick` are on the disk, those that failed before
+    /// among them.
     pub fn durable(mut self, tick: u64) {
         self.to.send(Ask.Durable(tick))
     }
 
-    /// A journal batch at or before `tick` failed to persist; latches gate failure.
+    /// A journal batch at or before `tick` failed to persist: nothing newer is written until
+    /// `durable` says it's on the disk after all.
     pub fn failed(mut self, tick: u64) {
         self.to.send(Ask.Failed(tick))
     }
@@ -10637,7 +10643,7 @@ impl ChunkGate {
         self.to.send(Ask.Stored(batch, refused))
     }
 
-    /// The journal has failed, so no batch takes anything to the store from here.
+    /// Nothing is saved to the store any more, as one that shares the journal has ended.
     pub fn store_lost(mut self) {
         self.to.send(Ask.StoreLost)
     }
@@ -11300,11 +11306,9 @@ impl ChunkJobs {
         self.start()
         self.start_gen()
         self.flush_pending_gen_time()
-        let held = self.to_gen.take() else return none
-        var g = held
+        let g = mut self.to_gen else return none
         var back = Receiver<PlaceBack>()
         g.send(GenIn.Place(PlaceAsk { job: job, reply: back.sender() }))
-        self.to_gen = some(g)
         return back.wait()
     }
 
@@ -12061,6 +12065,14 @@ impl ChunkJobs {
         let release = held.sender()
         self.to_asks.send(Ask.Stall(held))
         return some(release)
+    }
+
+    /// For a test: what the IO thread holds, if it's started (CAL-2891).
+    pub fn io_for_test(mut self) -> IoDiag? {
+        if self.storage != none { return none }
+        var reply = Receiver<IoDiag>()
+        self.to_asks.send(Ask.Diag(reply.sender()))
+        return reply.wait()
     }
 
     /// What the chunks are saved with, for the rescue journal (CAL-1040).

@@ -1,18 +1,22 @@
-/// `calcite --render WORLD`, which draws a saved world from above into a PNG and ends (CAL-2496):
+/// `calcite --render WORLD`, which draws a saved world into a PNG and ends, from above (CAL-2496) or
+/// cut through along a line and seen from the side (CAL-2497):
 ///
 /// ```
 /// calcite --render WORLD [--view blocks|biomes|heights] [--area X1,Z1,X2,Z2]
 ///         [--dimension ID] [--scale N] [--out FILE.png]
+/// calcite --render WORLD --slice X1,Z1,X2,Z2 [--y LOW,HIGH] [--view blocks|biomes] ...
 /// ```
 ///
-/// Without `--area` it's everything saved. It starts no server, opens no log and takes no lock.
+/// Without `--area` it's everything saved, and without `--y` all of the world's height. It starts no
+/// server, opens no log and takes no lock.
 module render.command
 
 import plugin.escape.{escaped, escaped_path}
-import render.map.{Area, MOST_PIXELS, MOST_SCALE, View, draw}
+import render.map.{Area, Drawn, MOST_PIXELS, MOST_SCALE, View, draw, fits}
+import render.slice.{Cut, Line, draw as draw_slice, heights as heights_along}
 import render.world.{World}
 import resources.identifier.{Identifier}
-import server.i18n.{Locale, pack_not_a_folder, render_bad_area, render_bad_dimension, render_bad_out, render_bad_scale, render_bad_view, render_cant_read, render_cant_write, render_done, render_failed, render_journal, render_newer, render_no_value, render_none_drawn, render_none_saved, render_too_large, render_unknown_option, render_unreadable}
+import server.i18n.{Locale, pack_not_a_folder, render_bad_area, render_bad_dimension, render_bad_out, render_bad_scale, render_bad_slice, render_bad_view, render_bad_y, render_cant_read, render_cant_write, render_done, render_failed, render_journal, render_newer, render_no_value, render_none_drawn, render_none_saved, render_not_together, render_only_with, render_slice_done, render_too_large, render_unknown_option, render_unreadable, render_y_outside}
 import std.fs.{FsError, exists, is_dir, real_path, remove_file, rename, write}
 import std.image.{Image}
 import std.path
@@ -28,6 +32,10 @@ pub struct Job {
     pub world: String
     pub view: View
     pub area: Area?
+    /// The line a slice is cut along, or none for a map.
+    pub slice: Line?
+    /// The lowest and the highest block of a slice, or none for all of the world's height.
+    pub heights: (i32, i32)?
     pub dimension: Identifier
     pub scale: i32
     /// The picture's file, or none for one named after what's in it, in the current folder.
@@ -47,10 +55,30 @@ impl Job {
             world: world.copy(),
             view: View.Blocks,
             area: none,
+            slice: none,
+            heights: none,
             dimension: Identifier { namespace: String("minecraft"), path: String("overworld") },
             scale: 1,
             out: none,
         }
+    }
+
+    /// Fails where what's asked for of a slice is a map's.
+    pub fn settled(self, loc: Locale) ! String {
+        if self.slice == none {
+            return
+        }
+        if self.area != none {
+            fail render_not_together(loc, "--area", "--slice")
+        }
+        if self.view == View.Heights {
+            fail render_not_together(loc, "--view heights", "--slice")
+        }
+    }
+
+    /// What a picture of `view`, as `--view` names it, is called in its file's name.
+    pub fn called(self, view: String) -> String {
+        return if self.slice == none { view.copy() } else { "{view}-slice" }
     }
 
     /// Reads `value` as what its option `name` says of the picture. Fails with why it can't be.
@@ -63,6 +91,15 @@ impl Job {
             "--area" => {
                 let area = area_of(value) else fail render_bad_area(loc, escaped(value))
                 self.area = some(area)
+            },
+            "--slice" => {
+                let at = numbers(value, 4, FARTHEST) else fail render_bad_slice(loc, escaped(value))
+                self.slice = some(Line { x1: at[0], z1: at[1], x2: at[2], z2: at[3] })
+            },
+            "--y" => {
+                let at = numbers(value, 1, i32.MAX) ?? numbers(value, 2, i32.MAX) else fail render_bad_y(loc, escaped(value))
+                let other = at[at.len() - 1]
+                self.heights = some((at[0].min(other), at[0].max(other)))
             },
             "--dimension" => {
                 self.dimension = match Identifier.parse(value) {
@@ -135,7 +172,7 @@ impl Words {
 
 /// The job `args` ask for, as `Words.new` takes them. Fails with why it can't be.
 pub fn read_job(loc: Locale, args: List<String>, rest: List<String>) -> Job ! String {
-    var words = try Words.new(loc, "--render", ["--view", "--area", "--dimension", "--scale", "--out"], args, rest)
+    var words = try Words.new(loc, "--render", ["--view", "--area", "--slice", "--y", "--dimension", "--scale", "--out"], args, rest)
     var job = Job.of(String())
     while let (name, value) = try words.next(loc) {
         if name == "--render" {
@@ -143,6 +180,10 @@ pub fn read_job(loc: Locale, args: List<String>, rest: List<String>) -> Job ! St
         } else {
             try job.set(loc, name, value)
         }
+    }
+    try job.settled(loc)
+    if job.slice == none and job.heights != none {
+        fail render_only_with(loc, "--y", ["--slice"])
     }
     return job
 }
@@ -172,15 +213,22 @@ fn drawn(loc: Locale, job: Job, lines: mut List<String>) ! String {
     }
     let (first, last) = world.bounds(regions) else fail render_none_saved(loc, dimension)
     let area = job.area ?? Area { x1: first.x * 16, z1: first.z * 16, x2: last.x * 16 + 15, z2: last.z * 16 + 15 }
-    if not area.fits(job.scale) {
+    var cut: Cut? = none
+    if let line = job.slice {
+        // Where no chunk along it is drawn there's no height, and nothing to draw.
+        let (low, high) = job.heights ?? heights_along(mut world, some(regions.copy()), line, job.scale) ?? (0, 0)
+        let slice = Cut { line: line, low: low, high: high }
+        try check_size(loc, slice, job.scale)
+        cut = some(slice)
+    } else if not area.fits(job.scale) {
         let (w, h) = area.pixels(job.scale)
-        fail render_too_large(loc, w, h, MOST_PIXELS, area.least_scale())
+        fail render_too_large(loc, "--area", w, h, MOST_PIXELS, area.least_scale())
     }
     let level = level_of(job.world)
     if journal_pending(job.world, inside) {
         lines.push(render_journal(loc))
     }
-    let map = draw(mut world, regions, job.view, area, job.scale)
+    let map = if let slice = cut { draw_slice(mut world, some(regions.copy()), job.view, slice, job.scale) } else { draw(mut world, regions, job.view, area, job.scale) }
     if map.unreadable > 0 {
         lines.push(render_unreadable(loc, map.unreadable))
     }
@@ -188,11 +236,42 @@ fn drawn(loc: Locale, job: Job, lines: mut List<String>) ! String {
         lines.push(render_newer(loc, map.newer))
     }
     if map.chunks == 0 {
+        if let slice = cut {
+            if let (low, high) = heights_along(mut world, some(regions.copy()), slice.line, job.scale) {
+                try check_heights(loc, slice, dimension, (low, high))
+            }
+        }
         fail render_none_drawn(loc)
     }
-    let file = job.out.copy() ?? free_name(".", level, job.dimension, word_of(job.view))
+    let file = job.out.copy() ?? free_name(".", level, job.dimension, job.called(word_of(job.view)))
     try save(loc, file, map.image)
-    lines.push(render_done(loc, map.chunks, dimension, (area.x1, area.z1), (area.x2, area.z2), escaped_path(file), map.image.width(), map.image.height()))
+    lines.push(done(loc, map, dimension, area, cut, file))
+}
+
+/// What's said of a picture drawn into `file`: a map of `area`, or the slice `cut`.
+pub fn done(loc: Locale, map: Drawn, dimension: String, area: Area, cut: Cut?, file: String) -> String {
+    let into = escaped_path(file)
+    let w = map.image.width()
+    let h = map.image.height()
+    if let c = cut {
+        return render_slice_done(loc, map.chunks, dimension, (c.line.x1, c.line.z1), (c.line.x2, c.line.z2), (c.low, c.high), into, w, h)
+    }
+    return render_done(loc, map.chunks, dimension, (area.x1, area.z1), (area.x2, area.z2), into, w, h)
+}
+
+/// Fails where a picture of `cut` at `scale` would be too large.
+pub fn check_size(loc: Locale, cut: Cut, scale: i32) ! String {
+    let (w, h) = cut.pixels(scale)
+    if not fits(w, h) {
+        fail render_too_large(loc, "--slice", w, h, MOST_PIXELS, cut.least_scale())
+    }
+}
+
+/// Fails where none of `cut` is between the lowest and highest block of `dimension`, `heights`.
+pub fn check_heights(loc: Locale, cut: Cut, dimension: String, heights: (i32, i32)) ! String {
+    if not cut.meets(heights.0, heights.1) {
+        fail render_y_outside(loc, dimension, heights)
+    }
 }
 
 /// Writes the picture to `file`, a PNG. Fails with why it can't.
@@ -307,17 +386,24 @@ pub fn view_named(name: String) -> View? {
 
 // `X1,Z1,X2,Z2`: two corners, whichever two, both in the area.
 fn area_of(text: String) -> Area? {
+    let at = numbers(text, 4, FARTHEST) else return none
+    return some(Area { x1: at[0].min(at[2]), z1: at[1].min(at[3]), x2: at[0].max(at[2]), z2: at[1].max(at[3]) })
+}
+
+// The `count` whole numbers in `text`, with commas between them, none of them farther from 0 than
+// `farthest`.
+fn numbers(text: String, count: usize, farthest: i32) -> List<i32>? {
     let parts = text.split(",")
-    if parts.len() != 4 {
+    if parts.len() != count {
         return none
     }
     var at = List<i32>()
     for p in parts {
         let n = i32.parse(p.trim()) else return none
-        if n < -FARTHEST or n > FARTHEST {
+        if n < -farthest or n > farthest {
             return none
         }
         at.push(n)
     }
-    return some(Area { x1: at[0].min(at[2]), z1: at[1].min(at[3]), x2: at[0].max(at[2]), z2: at[1].max(at[3]) })
+    return some(at)
 }

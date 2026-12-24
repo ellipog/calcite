@@ -758,6 +758,9 @@ En hot restart förde över en spelare till den här processen. Den kommer i st�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `how` | [`enum:Adoption`](types.md#adoption) | nej | Hur spelaren kom över. |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen. |
+| `address` | `str` | nej | Klientens adress, eller den vidarebefordrade bakom en proxy. |
+| `transferred` | `bool` | nej | Om den kom genom en överföring. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ En spelares steg är på väg att trycka ner en tryckplatta, trampa ner åkermar
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `pos` | `block_pos` | nej | Blocket. |
 
+## restart_handoff
+
+En hot restart är på väg att spara världen och lämna över spelarna till den nya processen. `on_unload` kommer efter att den sista pluginens hanterare är klar. Det en hanterare ändrar sparas och följer med. Hanterarna körs från den senast laddade pluginen till den första. Om omstarten misslyckas fortsätter den här processen, och en plugin som har fått `whole_world` får `on_reload` med sin egen version.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | nej | `core` |
+
 ## menu_drag
 
 En spelare släppte efter att ha dragit en stapel över platserna i en meny, innan den läggs i dem. En enda plats räknas också.
@@ -2085,3 +2096,33 @@ Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar, eller bar
 | `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 | `from` | `block_pos` | nej | Dispensern som tände den, om en gjorde det. Valfritt. |
+
+## lectern_take
+
+En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Läspulpeten. |
+| `item` | `item` | nej | Boken. |
+
+## book_edit
+
+En spelare har skrivit i en bok eller signerat den, och servern är på väg att spara det. Avbryts händelsen blir boken som den var.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen i snabbfältet där boken ligger, från 0, eller 40 för den andra handen. |
+| `before` | `item` | nej | Boken som den är. |
+| `after` | `item` | ja | Boken som den blir. |
+| `signing` | `bool` | nej | Om spelaren signerade den, vilket gör den till en skriven bok. |

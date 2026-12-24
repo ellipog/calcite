@@ -723,7 +723,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## feature_look
 
-Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. Sale distinto cada vez. Los chunks de alrededor que no están cargados cuentan como aire. Devuelve lo mismo que `block_get` donde no puede leer el bloque, `not_found` para una feature que no existe, y `budget_exceeded` para una con más bloques de los que caben.
+Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. Sale distinto cada vez. Los chunks de alrededor que no están cargados cuentan como aire. Devuelve lo mismo que `block_get` donde no puede leer el bloque, `not_found` para una feature que no existe, y `budget_exceeded` para una con más bloques de los que caben. Solo pueden preguntarlo los plugins WebAssembly: uno nativo recibe `unsupported`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -743,7 +743,7 @@ Resultado: `bytes`. Un compound NBT: `placed`, 1 si se colocaría ahí, y `block
 
 ## chunk_look
 
-Lee una parte de cómo está un chunk ahora mismo, sin cargarlo. `state` tiene `loaded`, `generated`, `forced`, `inhabited`, los ticks que los jugadores han estado cerca, `ticking`, cuánto de él hace ticks: 0 nada, 1 sus bloques, 2 también sus entidades, y `tickets`, los ID de los plugins que lo mantienen cargado. `contents` tiene `block_entities`, la X, la Y y la Z de cada entidad de bloque, una tras otra. `viewers` tiene `players`, los identificadores de los jugadores cuyos clientes lo tienen. `structures` tiene `structures`, una lista de las estructuras que llegan a él, cada una con su `id`, el chunk `x`, `z` en el que empieza y `pieces`, la esquina más baja y la más alta de cada pieza, seis números cada una. Devuelve `bad_argument` para otra parte.
+Lee una parte de cómo está un chunk ahora mismo, sin cargarlo. `state` tiene `loaded`, `generated`, `forced`, `inhabited`, los ticks que los jugadores han estado cerca, `ticking`, cuánto de él hace ticks: 0 nada, 1 sus bloques, 2 también sus entidades, y `tickets`, los ID de los plugins que lo mantienen cargado. `contents` tiene `block_entities`, la X, la Y y la Z de cada entidad de bloque, una tras otra. `viewers` tiene `players`, los identificadores de los jugadores cuyos clientes lo tienen. `structures` tiene `structures`, una lista de las estructuras que llegan a él, cada una con su `id`, el chunk `x`, `z` en el que empieza y `pieces`, la esquina más baja y la más alta de cada pieza, seis números cada una. Devuelve `bad_argument` para otra parte. Un plugin nativo recibe `unsupported` para el `state` de un chunk que no está cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
