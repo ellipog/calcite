@@ -1042,7 +1042,7 @@ Et skrivebeskyttet varsel til eieren av en meny som følges. De vanlige håndter
 | `button` | `i32` | nei | Museknappen eller tasten for hotbaren. Valgfritt. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. Valgfritt. |
 | `carried` | `item` | nei | Stabelen på markøren. Utelates hvis den er tom. Valgfritt. |
-| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde i samme rekkefølge som plassene i menyen. Det er bare gyldig under denne callbacken. Valgfritt. |
+| `inventory` | [`handle:inventory`](README.md#handles) | nei | Et skrivebeskyttet øyeblikksbilde i samme rekkefølge som plassene i menyen. Det er bare gyldig under denne callbacken. Ved `click` kommer plassene i menyen først, så spillerens. Ved `closed` er det bare menyens egne, og bare hvis spillere kunne flytte items i den. Valgfritt. |
 
 ## block_break_check
 

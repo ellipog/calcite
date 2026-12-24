@@ -258,6 +258,26 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 成功时返回 0。
 
+## inventory_set_virtual_interactive
+
+在打开菜单的调用中，允许玩家在已跟踪的虚拟菜单里移动物品。`put` 和 `take` 中每个槽位各占一位，最低位对应槽位 0：一个槽位可以放入物品、取出物品、两者皆可，或保持锁定、当作按钮，对箱子接受的任何点击方式都有效。没有设置任何位时，它是按钮菜单，与不调用此函数相同。`inventory_click` 仍在点击之前触发，并可取消点击。物品移动后，`virtual_menu` 发送 `click`，没有移动任何物品的点击也会发送；关闭时发送 `closed`，并带有槽位中的物品。这些物品属于插件，因此插件应在每次点击时保存它们：关闭菜单只会归还光标上的物品。菜单未被跟踪时返回 `conflict`，铁砧返回 `unsupported`，有超出最后一个槽位的位时返回 `bad_argument`，菜单属于其他插件或已经打开时返回 `denied`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` 返回的物品栏。 |
+| `put` | `u64` | 玩家可以放入物品的槽位。 |
+| `take` | `u64` | 玩家可以取出物品的槽位。 |
+
+成功时返回 0。
+
 ## item_parse
 
 读取以命令写法表示的物品，例如 `minecraft:stick[max_stack_size=5]`。其后的内容不会读取。

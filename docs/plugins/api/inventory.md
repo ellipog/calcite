@@ -258,6 +258,26 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 Returns 0 on success.
 
+## inventory_set_virtual_interactive
+
+Lets players move items in a tracked virtual menu, during the call that opens it. `put` and `take` each have a bit for every slot, the lowest for slot 0: a slot can take items in, give them out, do both, or stay locked as a button, by whatever click a chest takes. With no bit set, it's a menu of buttons, as without this call. `inventory_click` still comes before a click and can cancel it. `virtual_menu` then sends `click` once the items have moved, also for a click that moved nothing, and `closed` with what the slots held. Those items are the plugin's, so it saves them at each click: closing the menu gives back only what the cursor carries. `conflict` for a menu that isn't tracked, `unsupported` for an anvil, `bad_argument` for a bit past the last slot, and `denied` for another plugin's menu or one that's already open.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The inventory returned by `inventory_open_virtual`. |
+| `put` | `u64` | The slots players may put items into. |
+| `take` | `u64` | The slots players may take items out of. |
+
+Returns 0 on success.
+
 ## item_parse
 
 Reads an item written as in a command, such as `minecraft:stick[max_stack_size=5]`. What comes after it isn't read.

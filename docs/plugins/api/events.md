@@ -1042,7 +1042,7 @@ A read-only notification for the owner of a tracked menu. The usual `container_o
 | `button` | `i32` | no | The mouse button or hotbar key. Optional. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. Optional. |
 | `carried` | `item` | no | The stack on the cursor, left out if empty. Optional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot in menu slot order, valid only during this callback. Optional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | no | A read-only snapshot in menu slot order, valid only during this callback. With `click`, the menu's slots and then the player's. With `closed`, the menu's own, only if players could move items in it. Optional. |
 
 ## block_break_check
 

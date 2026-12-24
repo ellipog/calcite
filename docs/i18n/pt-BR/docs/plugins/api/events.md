@@ -1042,7 +1042,7 @@ Notificação somente leitura para o proprietário de um menu monitorado. Os man
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra rápida. Opcional. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. Opcional. |
 | `carried` | `item` | não | A pilha no cursor, omitida se vazia. Opcional. |
-| `inventory` | [`handle:inventory`](README.md#handles) | não | Um instantâneo somente leitura na ordem dos espaços do menu, válido apenas durante este callback. Opcional. |
+| `inventory` | [`handle:inventory`](README.md#handles) | não | Um instantâneo somente leitura na ordem dos espaços do menu, válido apenas durante este callback. Com `click`, os espaços do menu e depois os do jogador. Com `closed`, só os do menu, e apenas se os jogadores podiam mover itens nele. Opcional. |
 
 ## block_break_check
 

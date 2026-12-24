@@ -3440,6 +3440,14 @@ int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* 
     return t->player_move_by(t->host, ctx, player, by_ptr, by_len);
 }
 
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 425u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_set_virtual_interactive) + sizeof(t->inventory_set_virtual_interactive) || t->inventory_set_virtual_interactive == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->inventory_set_virtual_interactive(t->host, ctx, inventory, put, take);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

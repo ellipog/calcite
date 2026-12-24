@@ -1042,7 +1042,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `button` | `i32` | いいえ | マウスボタンまたはホットバーのキー。 省略できます。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | いいえ | クリックによる操作。 省略できます。 |
 | `carried` | `item` | いいえ | カーソル上のスタック。空なら省略される。 省略できます。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | メニューのスロット順に並んだ読み取り専用のスナップショットです。このコールバックの間だけ有効です。 省略できます。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | いいえ | メニューのスロット順に並んだ読み取り専用のスナップショットです。このコールバックの間だけ有効です。`click` ではメニューのスロットに続けてプレイヤーのスロットが入ります。`closed` ではメニュー自身のスロットだけで、プレイヤーがアイテムを動かせるメニューだった場合に限ります。 省略できます。 |
 
 ## block_break_check
 
