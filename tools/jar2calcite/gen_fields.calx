@@ -1,0 +1,125 @@
+module tools.jar2calcite.gen_fields
+
+import std.env.{args}
+import std.fs.{read_text, write}
+import tools.repo.{under}
+
+// Writes `runtime/fields.txt` from what a running Paper and Java 25 say of the public fields of their classes:
+// `calx tools/jar2calcite/gen_fields.calx FILE...`.
+//
+// A file has a line for each class that has some, or several with a part of them each, in the order that
+// `getDeclaredFields` gives them. Whatever is before the `+` in a line doesn't count, and neither does any other line:
+//
+//     + CLASS NAME|FLAGS|TYPE|GENERIC TYPE|ANNOTATIONS NAME|...
+//
+// The types are as `Class.getName` and `Type.getTypeName` give them, without spaces. `TYPE` is empty for the class itself,
+// and `GENERIC TYPE` where it says no more than the other.
+
+const OUT: str = "tools/jar2calcite/runtime/fields.txt"
+const HEAD: str = "# The public fields of the library's classes, in the order Java gives them, as a running Paper 26.4.1 and Java 25 say it.\n# `gen_fields.calx` writes this.\n# Each line has CLASS, then `=FLAGS|TYPE|GENERIC TYPE` and the names of the fields it's true of. The type is empty for the\n# class itself. `NAME!SINCE` is deprecated, and `NAME!!SINCE` will go.\n"
+
+// A type's name as bytecode has it. `Class.getName` gives an array in bytecode's words already.
+fn type_of(name: String) -> String {
+    if name.starts_with("[") {
+        return name.replace(".", "/")
+    }
+    return match name {
+        "int" => "I",
+        "long" => "J",
+        "byte" => "B",
+        "short" => "S",
+        "char" => "C",
+        "boolean" => "Z",
+        "float" => "F",
+        "double" => "D",
+        _ => "L{name.replace(".", "/")};",
+    }
+}
+
+// A generic type as a class file's signature has it, read from `text` at `at`.
+fn signature_at(text: String, at: mut usize) -> String {
+    for (word, sign) in [("?extends", "+"), ("?super", "-")] {
+        if text[at..].starts_with(word) {
+            at += word.len()
+            return "{sign}{signature_at(text, mut at)}"
+        }
+    }
+    let from = at
+    while at < text.len() and not (text.byte_at(at) == b'<' or text.byte_at(at) == b'>' or text.byte_at(at) == b',' or text.byte_at(at) == b'[') {
+        at += 1
+    }
+    let name = text[from..at].copy()
+    if name == "?" {
+        return "*"
+    }
+    var out = type_of(name)
+    if at < text.len() and text.byte_at(at) == b'<' {
+        var inside = String()
+        while at < text.len() and text.byte_at(at) != b'>' {
+            at += 1
+            inside.push_str(signature_at(text, mut at))
+        }
+        at += 1
+        out = "{out.trim_suffix(";")}<{inside}>;"
+    }
+    while text[at..].starts_with("[]") {
+        at += 2
+        out = "[{out}"
+    }
+    return out
+}
+
+// `!SINCE` or `!!SINCE` for a deprecated field, and nothing for any other.
+fn mark_of(notes: String) -> String ! Error {
+    let at = notes.find("@java.lang.Deprecated(") else return String()
+    let inside = notes[at..]
+    let from = inside.find("since=\"") else fail "no version in {notes}"
+    let since = inside[from + 7..]
+    let end = since.find("\"") else fail "no end of the version in {notes}"
+    return "{if inside.contains("forRemoval=true") { "!!" } else { "!" }}{since[..end]}"
+}
+
+fn main() ! Error {
+    var classes = SortedMap<String, List<String>>()
+    for file in args() {
+        let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+        for line in text.lines() {
+            let at = line.find("+ ") else continue
+            let words = line[at + 2..].split(" ")
+            if words.len() < 2 or not words[1].contains("|") {
+                continue
+            }
+            let class = words[0].replace(".", "/")
+            if not classes.contains(class) {
+                classes.insert(class.copy(), [])
+            }
+            for word in words[1..] {
+                classes[class].push(word.copy())
+            }
+        }
+    }
+    var out = String(HEAD)
+    var count: usize = 0
+    for (class, fields) in classes {
+        out.push_str(class)
+        var now = String()
+        for field in fields {
+            let parts = field.split("|")
+            if parts.len() != 5 {
+                fail "{class}: {field} has {parts.len()} parts"
+            }
+            var at: usize = 0
+            let whole = if parts[3].is_empty() { String() } else { signature_at(parts[3], mut at) }
+            let head = "{parts[1]}|{if parts[2].is_empty() { String() } else { type_of(parts[2]) }}|{whole}"
+            if head != now {
+                out.push_str(" ={head}")
+                now = head
+            }
+            out.push_str(" {parts[0]}{try mark_of(parts[4])}")
+            count += 1
+        }
+        out.push('\n')
+    }
+    try write(under(OUT), out.to_bytes())
+    println("{count} fields of {classes.len()} classes")
+}
