@@ -197,7 +197,7 @@ Estas son para cualquier entidad:
 | `pickup` | Muestra cómo recoge un objeto, que se queda donde está. | `entity`, el objeto, y `amount`. |
 | `shear` | Esquila a un mob, que suelta lo que soltaría. | |
 | `zombify` | Convierte a un aldeano en aldeano zombi. Responde su `uuid`. | |
-| `trades` | Cambia lo que vende un aldeano. Responde `added`, cuántos intercambios recibió. | `do`, que es `restock`, `demand` para solo calcular de nuevo los precios, `add` o `levels`, y `amount`, cuántos intercambios de su nivel o cuántos niveles sube. |
+| `trades` | Cambia lo que vende un aldeano. Responde `added`, cuántos intercambios recibió. | `do`, que es `restock`, `demand` para solo calcular de nuevo los precios, `add` o `levels`, y `amount`, cuántos intercambios de su nivel o cuántos niveles sube. `make` hace que un aldeano o un vendedor ambulante al que nadie ha preguntado aún cree ya lo que vende, y `added` es cuántos intercambios son. |
 | `memory` | Hace que el cerebro de un mob que lo tenga recuerde algo para siempre, o lo olvide. | `name`, como `minecraft:home`, y `value` como lo guardan los datos, o nada para olvidar. |
 | `goals_out` | Quita objetivos a un mob mientras esté cargado: los de un `name`, los que usan uno de los `controls`, o todos. | `name`, como en `get_goals`, y `controls`: 1 moverse, 2 mirar, 4 saltar y 8 su presa, sumados. |
 | `goal` | Guarda un sitio entre los objetivos de un mob para uno que ejecuta el propio plugin. Mientras quiere ejecutarse (`wants`) y tiene sus controles, ningún objetivo con un número de `priority` mayor los obtiene. | `id`, un número que elige el plugin, `priority`, `controls` y `wants`. `gone` deja el sitio. |

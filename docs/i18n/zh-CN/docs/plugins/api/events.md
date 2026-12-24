@@ -3347,6 +3347,37 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持有图腾的手。两只手都没有时省略。 可选。 |
 | `saves` | `bool` | 是 | 它是否存活，存活会消耗图腾。即使没有图腾，处理程序也可以救下它。 |
 
+## object_damage
+
+没有生命的实体即将受到伤害，例如掉落的物品、经验球或末地水晶。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物、盔甲架和玩家触发 `entity_damage`。取消则它不受伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受到伤害的实体。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
+| `amount` | `f32` | 是 | 伤害。末地水晶无论伤害多少都会消失。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
+
+## slime_pieces
+
+史莱姆、岩浆怪或硫磺立方体分裂出的更小个体已经生成，即将进入世界，在 `slime_split` 之后触发。处理器对它们的更改会随它们一起出现。取消则什么都不留下。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `body` | `nbt` | 否 | 分裂者原来的样子，形式与 `entity_body` 相同，但不含它穿戴的和正在做的一切。它已经不在了。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `pieces` | [`list:handle:entity`](README.md#handles) | 否 | 更小的个体。 |
+
 ## player_join_place
 
 正在加入的玩家进入游戏的位置，在那里的区块加载之前触发。玩家此时还不在线，但可以通过句柄获得其名称和 UUID。热重启保留下来的玩家不会触发。

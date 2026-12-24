@@ -3347,6 +3347,37 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the totem, left out where neither does. Optional. |
 | `saves` | `bool` | yes | Whether it lives, which uses the totem up. A handler can save it without one too. |
 
+## object_damage
+
+An entity that isn't alive, such as a dropped item, an experience orb or an end crystal, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs, armor stands and players fire `entity_damage`. Cancelling leaves it unhurt.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | What's hurt. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
+| `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
+| `amount` | `f32` | yes | The damage. An end crystal goes whatever it is. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
+
+## slime_pieces
+
+The smaller ones a slime, a magma cube or a sulfur cube splits into are made and about to come into the world, after `slime_split`. What a handler changes of them, they come with. Cancelling leaves none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `body` | `nbt` | no | What split, as `entity_body` has it, without everything it wore or did. It's gone already. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | no | The smaller ones. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.

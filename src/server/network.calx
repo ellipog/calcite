@@ -479,7 +479,7 @@ import world.guards.{Guards, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER}
 import plugin.abi_v1.{EVENT_CREEPER_CHARGE, EVENT_CUSTOM_CLICK, EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_COMBUST, EVENT_ENTITY_INTERACT, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_LEASH, EVENT_ENTITY_MOUNT}
 import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN, EVENT_ENTITY_TAME, EVENT_ENTITY_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS}
-import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
+import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_OBJECT_DAMAGE, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_PIECES, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
 import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_ENTITY_TRACK, EVENT_EQUIPMENT_CHANGE, EVENT_MOB_MOVE, EVENT_PIGLIN_BARTER, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_INPUT, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TRADE, EVENT_PLAYER_USE_UNKNOWN, EVENT_PORTAL_TOUCH, EVENT_SIGN_WRITTEN, EVENT_VEHICLE_MEET, EVENT_VEHICLE_MOVE, EVENT_VEHICLE_TICK, EVENT_XP_BOTTLE}
@@ -46930,7 +46930,7 @@ impl Network {
                 let (back, _) = if held.list.is_stand(id) {
                     self.shoot_stand(held, d, id, dmg, stand_by, false, false)
                 } else if held.list.is_crystal(id) {
-                    self.shoot_crystal(held, d, id, dmg)
+                    self.shoot_crystal(held, d, id, dmg, amount)
                 } else if let (dragon, part) = held.list.part_of(id) {
                     let (all, hurt, _) = self.shoot_mob(held, d, dragon, dmg, amount, none, none, false, false, some(part))
                     (all, hurt)
@@ -47896,7 +47896,8 @@ impl Network {
     }
 
     // What a villager sells, as a plugin has it change: restocked, its prices worked out anew, so many
-    // trades of its level more, or so many levels up, each with its trades.
+    // trades of its level more, or so many levels up, each with its trades; or, of a wandering trader too,
+    // made where nobody has asked for them yet, `getOffers`.
     fn plugin_trades(mut self, d: usize, id: i32, m: JavaHashMap<String, Tag>) -> LiveAnswer {
         let refused = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no villager")
         let way = text_field(m, "do") ?? String("")
@@ -47908,9 +47909,12 @@ impl Network {
         }
         var mob = lent
         var added = 0
-        let sells = mob.species == VILLAGER
+        let sells = mob.species == VILLAGER or (way == "make" and mob.species == WANDERING_TRADER)
         if sells {
-            if (way == "add" or way == "levels") and mob.offers().is_empty() { self.make_offers(d, mut mob) }
+            if (way == "add" or way == "levels" or way == "make") and mob.offers().is_empty() {
+                self.make_offers(d, mut mob)
+                if way == "make" { added = i32.wrap(mob.offers().len()) }
+            }
             match way {
                 "restock" => mob.restock(self.levels[d].game_time, 0),
                 "demand" => mob.update_demand(),
@@ -65253,6 +65257,7 @@ impl Network {
             es.list.asks_targets = self.dry == none and self.plugins_listen(EVENT_ENTITY_TARGET)
             es.list.asks_burns = self.dry == none and self.plugins_listen(EVENT_ENTITY_COMBUST)
             es.list.asks_ends = self.dry == none and self.plugins_listen(EVENT_ITEM_DESPAWN)
+            es.list.asks_breaks = self.dry == none and self.plugins_listen(EVENT_HANGING_BREAK)
             es.list.asks_merges = self.dry == none and self.plugins_listen(EVENT_ITEM_MERGE)
             es.list.asks_air = self.dry == none and self.plugins_listen(EVENT_ENTITY_AIR)
             es.list.asks_jumps = self.dry == none and self.plugins_listen(EVENT_ENTITY_MOVED)
@@ -69560,6 +69565,22 @@ impl Network {
         if not knot { return self.moved_hanging(es, d, id) }
         let (asked, may) = self.hanging_let(es, d, id, "physics", -1, -1, -1, false)
         return if may { self.knot_gone(asked, d, id, EventSource {}) } else { asked }
+    }
+
+    // The leash knot `id` of the level `d` whose fence is gone, `discard`, its removal sent before its
+    // sound's heard, `dropItem`, where plugins let it (CAL-2835). One that stays is looked at again.
+    fn check_knot(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        if not es.list.is_knot(id) { return es }
+        let (asked, may) = self.hanging_let(es, d, id, "physics", -1, -1, -1, false)
+        var all = asked
+        if not may { return all }
+        var k = all.list.lend_knot(id) else return all
+        let heard = k.untie()
+        all.list.give_back_knot(k)
+        all = self.gone_now(all, d, id)
+        self.put_entities(d, all)
+        if let s = heard { self.play_item_sound(d, s) }
+        return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Knotted`, in a function of its own, so its locals aren't in a debug
@@ -74178,7 +74199,7 @@ impl Network {
         var hurt = false
         if s.hurts {
             if all.list.is_crystal(s.target) {
-                let (back, did) = self.shoot_crystal(all, d, s.target, source)
+                let (back, did) = self.shoot_crystal(all, d, s.target, source, damage)
                 all = back
                 hurt = did
             } else if all.list.is_boat(s.target) or all.list.is_cart(s.target) {
@@ -75740,7 +75761,7 @@ impl Network {
             // An end crystal, which isn't living, so it takes no knockback, effects or arrow, and
             // the fire the arrow sets it, which it's immune to, it puts out at once, or goes
             // (D591).
-            let (back, was) = self.shoot_crystal(all, d, h.target, source)
+            let (back, was) = self.shoot_crystal(all, d, h.target, source, amount)
             all = back
             hurt = was
         } else if at_vehicle {
@@ -81223,7 +81244,7 @@ impl Network {
             return all
         }
         if all.list.is_crystal(id) {
-            let (back, _) = self.shoot_crystal(all, d, id, source)
+            let (back, _) = self.shoot_crystal(all, d, id, source, amount)
             return back
         }
         let (back, _) = self.shoot_vehicle(all, d, id, source, amount, false, false, owner, 0.0)
@@ -84973,7 +84994,7 @@ impl Network {
         }
         if all.list.is_crystal(target) {
             // An end crystal, broken and detonated in `onHitEntity` (CAL-1419).
-            let (back, crystal_hurt) = self.shoot_crystal(all, d, target, source)
+            let (back, crystal_hurt) = self.shoot_crystal(all, d, target, source, amount)
             let alive = back.list.is_crystal(target)
             let do_post = not plain and (after_hit == 3 or (crystal_hurt and (after_hit == 1 or (after_hit == 2 and alive))))
             if do_post {
@@ -85830,9 +85851,11 @@ impl Network {
     // who see it at once, after what was heard before, `remove(KILLED)`, then the rest of its
     // destruction, `crystal_destroyed`, with the entities back in the level. The level's entities,
     // and whether it was hurt.
-    fn shoot_crystal(mut self, es: own LevelEntities, d: usize, target: i32, source: Damage) -> (LevelEntities, bool) {
-        var all = es
-        if self.placed_guarded(all.list, d, target, source) { return (all, false) }
+    fn shoot_crystal(mut self, es: own LevelEntities, d: usize, target: i32, source: Damage, amount: f32) -> (LevelEntities, bool) {
+        if self.placed_guarded(es.list, d, target, source) { return (es, false) }
+        let (asked, left) = self.object_let(es, d, target, source, amount)
+        var all = asked
+        if left == none { return (all, false) }
         let lent = all.list.lend_crystal(target) else return (all, false)
         var c = lent
         let lf = self.living_facts.take() else {
@@ -86726,13 +86749,17 @@ impl Network {
         if damages(e) and not b.spared {
             if b.kind == 1 {
                 if not (source.mob_cause() and not self.world.mob_griefing) {
+                    let (asked, left) = self.object_let(all, d, b.id, source, damage_amount(e, b.dist_sqr, b.exposure))
+                    all = asked
+                    // A hit plugins cancelled never came, so it doesn't push either (CAL-2822).
+                    let dealt = left else return all
                     let by = self.cause_source(d, all.list, source)
                     var gone = false
                     var events = List<((f64, f64, f64), EventSource)>()
                     var spills = List<((f64, f64, f64), List<Tag>)>()
                     if let lf = self.living_facts {
                         if let items = self.items {
-                            if let res = all.list.hurt_item_in_place(b.id, lf.damage, items, source.kind, damage_amount(e, b.dist_sqr, b.exposure), source.creative, by, 0) {
+                            if let res = all.list.hurt_item_in_place(b.id, lf.damage, items, source.kind, dealt, source.creative, by, 0) {
                                 gone = res.0
                                 events = res.1
                                 spills = res.2
@@ -86842,12 +86869,16 @@ impl Network {
             if source.mob_cause() and not self.world.mob_griefing {
                 return all
             }
+            let (asked, left) = self.object_let(all, d, id, source, amount)
+            all = asked
+            self.hit_cancelled = left == none
+            let hurts = left else return all
             let by = self.cause_source(d, all.list, source)
             var item = all.list.lend(id) else return all
             var gone = false
             if let lf = self.living_facts {
                 if let items = self.items {
-                    _ = item.hurt(lf.damage, items, source.kind, amount, source.creative, by, 0)
+                    _ = item.hurt(lf.damage, items, source.kind, hurts, source.creative, by, 0)
                     gone = item.body.removed
                 }
             }
@@ -86868,6 +86899,12 @@ impl Network {
         if kind == CARTS or kind == BOATS {
             let (asked, left) = self.vehicle_let(all, d, id, source, amount)
             all = asked
+            let most = left else return all
+            dealt = most
+        } else if kind == 2 {
+            let (asked, left) = self.object_let(all, d, id, source, amount)
+            all = asked
+            self.hit_cancelled = left == none
             let most = left else return all
             dealt = most
         }
@@ -86953,7 +86990,7 @@ impl Network {
             var orb = all.list.lend_orb(id) else return all
             var gone = false
             if let lf = self.living_facts {
-                _ = orb.hurt(lf.damage, source.kind, amount, source.creative)
+                _ = orb.hurt(lf.damage, source.kind, dealt, source.creative)
                 gone = orb.body.removed
             }
             all.list.give_back_orb(orb)
@@ -86984,7 +87021,7 @@ impl Network {
             return back
         }
         if kind == 128 {
-            let (back, _) = self.shoot_crystal(all, d, id, source)
+            let (back, _) = self.shoot_crystal(all, d, id, source, amount)
             return back
         }
         if kind == 16 or kind == 32 {
@@ -90664,28 +90701,47 @@ impl Network {
         }
         let team = self.mob_team_name(s.uuid)
         let count = usize.wrap(self.split_let(d, s))
-        for i in 0..count {
-            let (px, y, pz, yaw) = s.places[i % s.places.len()]
-            // Those that plugins added stand on behind the others, as `remove` places any number.
-            let is_more = i >= s.places.len()
-            let x = if is_more { s.places[i % 2].0 } else { px }
-            let z = if is_more { s.places[0].2 + f64(i32.wrap(i / 2)) * (s.places[1].0 - s.places[0].0) } else { pz }
-            let id = self.take_entity_id()
-            let seed = self.entity_seed(id)
-            let facts = self.mob_facts.take() else return
-            var cube = Mob.made(lf, facts, s.species, s.kind, id, seed, x, y, z)
-            self.mob_facts = some(facts)
-            cube.convert_from(lf, s.common)
-            self.converted_heard(d, mut cube, true)
-            cube.set_slime_size(s.size, true)
-            cube.living.snap_to(x, y, z, yaw, 0.0f32)
-            if s.species == SULFUR_CUBE {
-                let start_age = cube.baby_start_age()
-                cube.set_age(start_age)
+        if count == 0 or self.dry != none or not self.plugins_listen(EVENT_SLIME_PIECES) {
+            for i in 0..count {
+                let cube = self.split_cube(d, s, lf, i, team.copy()) else return
+                self.add_mob_as(d, cube, "slime_split")
             }
-            cube.team = self.convert_team(team.copy(), s.uuid, cube.living.body.uuid)
+            return
+        }
+        var made = List<Mob>()
+        for i in 0..count {
+            let cube = self.split_cube(d, s, lf, i, team.copy()) else return
+            made.push(cube)
+        }
+        var left = self.pieces_let(d, s, made)
+        while not left.is_empty() {
+            let cube = left.remove(0)
             self.add_mob_as(d, cube, "slime_split")
         }
+    }
+
+    // The `i`th of those smaller cubes, on the slime's team `team`.
+    fn split_cube(mut self, d: usize, s: Split, lf: LivingFacts, i: usize, team: String?) -> Mob? {
+        let (px, y, pz, yaw) = s.places[i % s.places.len()]
+        // Those that plugins added stand on behind the others, as `remove` places any number.
+        let is_more = i >= s.places.len()
+        let x = if is_more { s.places[i % 2].0 } else { px }
+        let z = if is_more { s.places[0].2 + f64(i32.wrap(i / 2)) * (s.places[1].0 - s.places[0].0) } else { pz }
+        let id = self.take_entity_id()
+        let seed = self.entity_seed(id)
+        let facts = self.mob_facts.take() else return none
+        var cube = Mob.made(lf, facts, s.species, s.kind, id, seed, x, y, z)
+        self.mob_facts = some(facts)
+        cube.convert_from(lf, s.common)
+        self.converted_heard(d, mut cube, true)
+        cube.set_slime_size(s.size, true)
+        cube.living.snap_to(x, y, z, yaw, 0.0f32)
+        if s.species == SULFUR_CUBE {
+            let start_age = cube.baby_start_age()
+            cube.set_age(start_age)
+        }
+        cube.team = self.convert_team(team, s.uuid, cube.living.body.uuid)
+        return some(cube)
     }
 
     // `DyeColor.getMixedColor` of the colours `a` and `b`, by their IDs (CAL-158): the colour of
@@ -101780,10 +101836,21 @@ impl Network {
     fn split_let(mut self, d: usize, s: Split) -> i32 {
         let count = i32.wrap(s.places.len())
         if count == 0 or self.dry != none or not self.plugins_listen(EVENT_SLIME_SPLIT) { return count }
+        let (told, (bx, bz)) = self.split_fields(d, s)
+        var fields = told
+        fields.insert(String("count"), Tag.Int(count))
+        let outcome = self.located_region_event(d, EVENT_SLIME_SPLIT, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)])
+        if outcome.cancelled { return 0 }
+        return if let Tag.Int(n) = outcome.field("count") ?? Tag.End { n.max(0).min(1024) } else { count }
+    }
+
+    // What plugins hear of the slime that died as `s` in the level `d`, and its block's x and z.
+    fn split_fields(self, d: usize, s: Split) -> (JavaHashMap<String, Tag>, (i32, i32)) {
+        let n = f64(i32.wrap(s.places.len()))
         var (x, z) = (0.0, 0.0)
         for (px, _, pz, _) in s.places {
-            x += px / f64(count)
-            z += pz / f64(count)
+            x += px / n
+            z += pz / n
         }
         let y = s.places[0].1 - 0.5
         var body = s.common.extras.copy()
@@ -101791,14 +101858,42 @@ impl Network {
         body.insert(String("UUID"), uuid_tag(s.uuid))
         body.insert(String("Pos"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
         body.insert(String("Size"), Tag.Int(s.size * 2 - 1))
-        let (bx, bz) = (mth_floor(x), mth_floor(z))
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("body"), Tag.Compound(body))
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
-        fields.insert(String("count"), Tag.Int(count))
-        let outcome = self.located_region_event(d, EVENT_SLIME_SPLIT, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)])
-        if outcome.cancelled { return 0 }
-        return if let Tag.Int(n) = outcome.field("count") ?? Tag.End { n.max(0).min(1024) } else { count }
+        return (fields, (mth_floor(x), mth_floor(z)))
+    }
+
+    // The smaller ones `made` of the slime that died as `s` in the level `d`, as plugins leave them,
+    // `slime_pieces` (CAL-2835). They're among the level's entities as they hear of it, as `spawn_let` has it.
+    fn pieces_let(mut self, d: usize, s: Split, made: own List<Mob>) -> List<Mob> {
+        var ids = List<i32>()
+        var handles = List<Tag>()
+        var es = self.take_entities_keep_compact(d)
+        var all = made
+        while not all.is_empty() {
+            let m = all.remove(0)
+            ids.push(m.living.body.id)
+            handles.push(Tag.Long(i64.wrap(mob_handle(m.living.body.id))))
+            es.list.expect(Entity.Mob(Box(some(m))))
+        }
+        self.put_entities(d, es)
+        let (told, (bx, bz)) = self.split_fields(d, s)
+        var fields = told
+        fields.insert(String("pieces"), Tag.List(handles))
+        let cancelled = self.located_region_event(d, EVENT_SLIME_PIECES, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)]).cancelled
+        es = self.take_entities_keep_compact(d)
+        var out = List<Mob>()
+        for id in ids {
+            if not cancelled {
+                if let kept = es.list.as_left(id) {
+                    if let Entity.Mob(boxed) = kept { out.push(boxed.value.copy() ?? panic("empty mob")) }
+                }
+            }
+            es.list.refuse(id)
+        }
+        self.put_entities(d, es)
+        return out
     }
 
     // Whether plugins let the player `con` swap what they hold in `hand` with what the armor stand `id` of
@@ -102027,6 +102122,16 @@ impl Network {
     // before it breaks: the damage it left, none where it's cancelled.
     fn vehicle_told(mut self, d: usize, id: i32, place: (f64, f64, f64), source: Damage, amount: f32, breaks: bool) -> f32? {
         let (x, z) = (i32.saturate(place.0.floor()), i32.saturate(place.2.floor()))
+        var fields = self.hurt_fields(id, source, amount)
+        fields.insert(String("breaks"), Tag.Byte(if breaks { 1i8 } else { 0i8 }))
+        let outcome = self.located_region_event(d, EVENT_VEHICLE_DAMAGE, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        if outcome.cancelled { return none }
+        if let Tag.Float(left) = outcome.field("amount") ?? Tag.End { return some(left) }
+        return some(amount)
+    }
+
+    // What plugins hear of the entity `id`, about to be hurt by `amount` of `source`.
+    fn hurt_fields(mut self, id: i32, source: Damage, amount: f32) -> JavaHashMap<String, Tag> {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
         fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(source.kind)).raw)))
@@ -102035,11 +102140,49 @@ impl Network {
         }
         note_direct(mut fields, source.direct, source.cause)
         fields.insert(String("amount"), Tag.Float(amount))
-        fields.insert(String("breaks"), Tag.Byte(if breaks { 1i8 } else { 0i8 }))
-        let outcome = self.located_region_event(d, EVENT_VEHICLE_DAMAGE, fields, x, z, none, 0, [(x >> 4, z >> 4)])
-        if outcome.cancelled { return none }
-        if let Tag.Float(left) = outcome.field("amount") ?? Tag.End { return some(left) }
-        return some(amount)
+        return fields
+    }
+
+    // Plugins' `object_damage` for the item, the orb or the end crystal `id` of the level `d`, about to be
+    // hurt by `amount` of `source`: how much it's hurt, or none where one of them cancelled that or took it
+    // away (CAL-2835).
+    fn object_let(mut self, es: own LevelEntities, d: usize, id: i32, source: Damage, amount: f32) -> (LevelEntities, f32?) {
+        let all = es
+        let whole: f32? = some(amount)
+        if self.dry != none or not self.plugins_listen(EVENT_OBJECT_DAMAGE) { return (all, whole) }
+        let place = all.list.place(id) else return (all, whole)
+        let lf = self.living_facts.take() else return (all, whole)
+        let hurts = if let items = self.items { all.list.object_hurts(id, lf.damage, items, source.kind, source.creative) } else { false }
+        self.living_facts = some(lf)
+        if not hurts { return (all, whole) }
+        self.put_entities(d, all)
+        let (x, z) = (i32.saturate(place.0.floor()), i32.saturate(place.2.floor()))
+        let fields = self.hurt_fields(id, source, amount)
+        let outcome = self.located_region_event(d, EVENT_OBJECT_DAMAGE, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        let back = self.take_entities(d)
+        if outcome.cancelled or back.list.place(id) == none { return (back, none) }
+        if let Tag.Float(left) = outcome.field("amount") ?? Tag.End { return (back, some(left.max(0.0f32))) }
+        return (back, whole)
+    }
+
+    // Whether plugins let the player `con` hurt the end crystal `c` by `amount` of `source`. It's lent out of
+    // the level `d`'s entities, and among them as they hear of it (CAL-2835).
+    fn crystal_let(mut self, con: mut Connection, d: usize, c: mut EndCrystal, source: Damage, amount: f32) -> bool {
+        if not self.plugins_listen(EVENT_OBJECT_DAMAGE) { return true }
+        let id = c.body.id
+        var es = self.take_entities(d)
+        es.list.give_back_crystal(c.copy())
+        let lent = self.lend_player(con)
+        let (asked, left) = self.object_let(es, d, id, source, amount)
+        self.take_lent(mut con, lent)
+        es = asked
+        let now = es.list.lend_crystal(id)
+        self.put_entities(d, es)
+        if let back = now {
+            c = back
+            return left != none
+        }
+        return false
     }
 
     // Plugins' `entity_target` for the mob `id` of the level `d`: whom it's to have now, or none where it
@@ -107340,7 +107483,7 @@ impl Network {
     // it.
     fn check_hanging(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
         var all = es
-        let lent = all.list.lend_hanging(id) else return all
+        let lent = all.list.lend_hanging(id) else return self.check_knot(all, d, id)
         if lent.body.removed {
             all.list.give_back_hanging(lent)
             return all
@@ -129728,7 +129871,7 @@ impl Network {
             return
         }
         self.put_entities(d, es)
-        let gone = self.hurt_crystal(mut con, d, mut c, s.source)
+        let gone = if self.crystal_let(mut con, d, mut c, s.source, s.base + s.magic) { self.hurt_crystal(mut con, d, mut c, s.source) } else { none }
         s.hurt = match gone {
             some(_) => true,
             none => false,
@@ -151439,7 +151582,7 @@ impl Network {
                     hurt = h
                 } else if es.list.is_crystal(id) {
                     // An end crystal, `EndCrystal.hurtServer` (CAL-498).
-                    let (back, h) = self.shoot_crystal(es, d, id, dmg)
+                    let (back, h) = self.shoot_crystal(es, d, id, dmg, amount)
                     self.put_entities(d, back)
                     hurt = h
                 } else if es.list.is_mob(id) {
@@ -151550,12 +151693,15 @@ impl Network {
             if source.mob_cause() and not self.world.mob_griefing {
                 return (all, false)
             }
+            let (asked, left) = self.object_let(all, d, id, source, amount)
+            all = asked
+            let dealt = left else return (all, false)
             let by = self.cause_source(d, all.list, source)
             var item = all.list.lend(id) else return (all, false)
             var hurt = false
             if let lf = self.living_facts {
                 if let items = self.items {
-                    hurt = item.hurt(lf.damage, items, source.kind, amount, source.creative, by, 0)
+                    hurt = item.hurt(lf.damage, items, source.kind, dealt, source.creative, by, 0)
                 }
             }
             let gone = item.body.removed
@@ -151573,10 +151719,13 @@ impl Network {
             return (if gone { self.gone_now(all, d, id) } else { all }, hurt)
         }
         if all.list.is_orb(id) {
+            let (asked, left) = self.object_let(all, d, id, source, amount)
+            all = asked
+            let dealt = left else return (all, false)
             var orb = all.list.lend_orb(id) else return (all, false)
             var hurt = false
             if let lf = self.living_facts {
-                hurt = orb.hurt(lf.damage, source.kind, amount, source.creative)
+                hurt = orb.hurt(lf.damage, source.kind, dealt, source.creative)
             }
             let gone = orb.body.removed
             all.list.give_back_orb(orb)
@@ -168930,7 +169079,7 @@ impl Network {
         if all.list.is_crystal(target) or all.list.is_cart(target) or all.list.is_boat(target) or all.list.is_unliving_target(target) {
             let seen = if remote and weapon != none { unliving_seen(mut all.list, target, self.enchant_asks_in(d)) } else { none }
             let (back, hurt) = if all.list.is_crystal(target) {
-                self.shoot_crystal(all, d, target, source)
+                self.shoot_crystal(all, d, target, source, amount)
             } else if all.list.is_cart(target) or all.list.is_boat(target) {
                 self.shoot_vehicle(all, d, target, source, amount, false, false, source.player ?? source.mob ?? source.cause_uuid, 0.0)
             } else {
@@ -169612,7 +169761,7 @@ impl Network {
         if s.hurts {
             es = self.take_entities(d)
             if is_crystal {
-                let (back, did) = self.shoot_crystal(es, d, id, source)
+                let (back, did) = self.shoot_crystal(es, d, id, source, base + magic)
                 es = back
                 hurt = did
             } else if vehicle {

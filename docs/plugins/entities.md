@@ -197,7 +197,7 @@ These are for any entity:
 | `pickup` | Shows it picking up an item, which stays where it is. | `entity`, the item, and `amount`. |
 | `shear` | Shears a mob, which drops what it would. | |
 | `zombify` | Turns a villager into a zombie villager. Answers its `uuid`. | |
-| `trades` | Changes what a villager sells. Answers `added`, how many trades it got. | `do`, which is `restock`, `demand` to only work out its prices anew, `add` or `levels`, and `amount`, how many trades of its level or how many levels up. |
+| `trades` | Changes what a villager sells. Answers `added`, how many trades it got. | `do`, which is `restock`, `demand` to only work out its prices anew, `add` or `levels`, and `amount`, how many trades of its level or how many levels up. `make` has a villager or a wandering trader that nobody has asked yet make what it sells now, and `added` is how many trades that is. |
 | `memory` | Has the brain of a mob that has one remember something for good, or forget it. | `name`, such as `minecraft:home`, and `value` as saves have it, or none to forget. |
 | `goals_out` | Takes goals out of a mob for as long as it's loaded: those of a `name`, those that take one of the `controls`, or all. | `name`, as `get_goals` has it, and `controls`: 1 moving, 2 looking, 4 jumping and 8 its target, added up. |
 | `goal` | Keeps a place among a mob's goals for one the plugin runs itself. While it `wants` to run and has its controls, no goal of a greater `priority` number gets them. | `id`, a number the plugin picks, `priority`, `controls` and `wants`. `gone` gives the place up. |

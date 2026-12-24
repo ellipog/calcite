@@ -3347,6 +3347,37 @@ Una criatura está a punto de morir, salvo que la salve un tótem de la inmortal
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene el tótem. Falta si no lo lleva en ninguna. Opcional. |
 | `saves` | `bool` | sí | Si sobrevive, lo que gasta el tótem. Un manejador también puede salvarla sin tener uno. |
 
+## object_damage
+
+Una entidad que no está viva, como un objeto en el suelo, un orbe de experiencia o un cristal del End, está a punto de recibir daño. Las barcas y vagonetas disparan `vehicle_damage`, lo que cuelga dispara `hanging_break`, y los mobs, soportes para armaduras y jugadores disparan `entity_damage`. Cancelar la deja sin daño.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | Lo que recibe el daño. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
+| `attacker` | [`handle:entity`](README.md#handles) | no | Quien lo causó. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Opcional. |
+| `amount` | `f32` | sí | El daño. Un cristal del End desaparece sea cual sea. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
+
+## slime_pieces
+
+Los más pequeños en los que se divide un slime, un cubo de magma o un cubo de azufre ya están hechos y a punto de llegar al mundo, después de `slime_split`. Lo que un manejador cambie de ellos, lo traen al llegar. Cancelar hace que no quede ninguno.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `body` | `nbt` | no | Lo que se dividió, tal como lo da `entity_body`, sin todo lo que llevaba o hacía. Ya no está. |
+| `world` | [`handle:world`](README.md#handles) | no | Su mundo. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | no | Los más pequeños. |
+
 ## player_join_place
 
 Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.

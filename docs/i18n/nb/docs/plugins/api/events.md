@@ -3347,6 +3347,37 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder totemet. Mangler hvis ingen av dem gjør det. Valgfritt. |
 | `saves` | `bool` | ja | Om den overlever, noe som bruker opp totemet. En håndterer kan også redde den uten et totem. |
 
+## object_damage
+
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller en endekrystall, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober, rustningsstativer og spillere utløser `entity_damage`. Avbryter du, blir den ikke skadet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Det som blir skadet. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
+| `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
+| `amount` | `f32` | ja | Skaden. En endekrystall forsvinner uansett hvor stor den er. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
+
+## slime_pieces
+
+De mindre som en slim, en magmakube eller en svovelkube deler seg i, er laget og skal til å komme inn i verdenen, etter `slime_split`. Det en håndterer endrer på dem, kommer de med. Avbryter du, blir det ingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nei | Hva den som delte seg var, slik `entity_body` har det, uten alt den hadde på seg eller gjorde. Den er borte allerede. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | nei | De mindre. |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.

@@ -3347,6 +3347,37 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller i totemen. Saknas om ingen av dem gör det. Valfritt. |
 | `saves` | `bool` | ja | Om den överlever, vilket förbrukar totemen. En hanterare kan rädda den även utan en. |
 
+## object_damage
+
+En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula eller en ändkristall, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar, rustningsställ och spelare utlöser `entity_damage`. Avbryts den skadas den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Det som skadas. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
+| `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
+| `amount` | `f32` | ja | Skadan. En ändkristall försvinner hur stor den än är. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
+
+## slime_pieces
+
+De mindre som ett slem, en magmakub eller en svavelkub delar sig i är skapade och ska just komma in i världen, efter `slime_split`. Det en hanterare ändrar på dem kommer de med. Att avbryta gör att det inte blir några.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nej | Vad den som delade sig var, så som `entity_body` har det, utan allt den bar eller gjorde. Den är redan borta. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | nej | De mindre. |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.

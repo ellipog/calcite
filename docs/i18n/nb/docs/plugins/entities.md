@@ -197,7 +197,7 @@ Disse er for alle entiteter:
 | `pickup` | Viser at den plukker opp en gjenstand, som blir der den er. | `entity`, gjenstanden, og `amount`. |
 | `shear` | Klipper en mob, som slipper det den ville sluppet. | |
 | `zombify` | Gjør en landsbyboer til en zombielandsbyboer. Svarer med `uuid`-en. | |
-| `trades` | Endrer det en landsbyboer selger. Svarer med `added`, hvor mange handler den fikk. | `do`, som er `restock`, `demand` for bare å regne ut prisene på nytt, `add` eller `levels`, og `amount`, hvor mange handler av nivået eller hvor mange nivåer opp. |
+| `trades` | Endrer det en landsbyboer selger. Svarer med `added`, hvor mange handler den fikk. | `do`, som er `restock`, `demand` for bare å regne ut prisene på nytt, `add` eller `levels`, og `amount`, hvor mange handler av nivået eller hvor mange nivåer opp. `make` får en landsbyboer eller en vandrende handelsmann som ingen har spurt ennå, til å lage det den selger nå, og `added` er hvor mange handler det ble. |
 | `memory` | Får hjernen til en mob som har en, til å huske noe for godt, eller glemme det. | `name`, som `minecraft:home`, og `value` slik lagrede data har det, eller ingenting for å glemme. |
 | `goals_out` | Tar mål ut av en mob så lenge den er lastet inn: de med et `name`, de som tar en av `controls`, eller alle. | `name`, slik `get_goals` har det, og `controls`: 1 bevege seg, 2 se, 4 hoppe og 8 hvem den er ute etter, lagt sammen. |
 | `goal` | Holder av en plass blant målene til en mob for et mål pluginen kjører selv. Så lenge det vil kjøre (`wants`) og har kontrollene sine, får ingen mål med et høyere `priority`-tall dem. | `id`, et tall pluginen velger, `priority`, `controls` og `wants`. `gone` gir fra seg plassen. |
