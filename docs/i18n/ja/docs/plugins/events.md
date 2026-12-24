@@ -217,7 +217,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_join"` | いいえ | `player`, `message`*? |
 | `"hot_restart_adopt"` | いいえ | `player`, `how`, `connection`, `address`, `transferred` |
 | `"player_quit"` | いいえ | `player`, `message`*?, `kicked`? |
-| `"player_kick"` | はい | `player`, `reason`*, `by_plugin`, `leave_message`*? |
+| `"player_kick"` | はい | `player`, `reason`*, `by_plugin`, `leave_message`*?, `cause`? |
 | `"player_transfer"` | はい | `player`, `host`*, `port`* |
 | `"player_move"` | はい | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | はい | `player`, `from`, `to`, `cause` |

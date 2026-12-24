@@ -101,7 +101,8 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
 | `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.21. |
-| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet, med bare navnet. Etter `/kick` brukes det bare hvis en håndterer endrer det. Utelates det, får ingen beskjed. Siden 1.21. Valgfritt. |
+| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin med `whole_world` er lastet, er navnet i den uten noe å klikke på, som på Paper. Utelates det, får ingen beskjed. Siden 1.21. Valgfritt. |
+| `cause` | `str` | nei | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban` eller `flying`, når serveren kaster ut noen som svever for lenge. De to siste kommer bare mens en plugin med `whole_world` er lastet. Siden 1.21. Valgfritt. |
 
 ## player_move_block
 
