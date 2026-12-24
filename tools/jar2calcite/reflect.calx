@@ -134,8 +134,9 @@ fn own_gaps(p: Program, names: List<String>) -> usize {
 fn with_reflection(start: own Program, server: Names) -> Program ! String {
     var p = start
     var names = server.copy()
-    let library = library_members(p.lib)
-    let hooked = hooked_members(p.lib)
+    let library = Shared(library_members(p.lib))
+    let of_class = Shared(by_class(library.value))
+    let hooked = Shared(hooked_members(p.lib))
     for round in 0..MOST_ROUNDS {
         let before = size_of(p.reflected, p)
         p.reflected.notes.clear()
@@ -149,7 +150,7 @@ fn with_reflection(start: own Program, server: Names) -> Program ! String {
         if is_open and names.look_in_vanilla() {
             f = follow(mut p, names)
         }
-        var k = Keeper { flow: f, library: library.copy(), hooked: hooked.copy(), whole: names.whole.copy() }
+        var k = Keeper { flow: f, library: library.copy(), of_class: of_class.copy(), hooked: hooked.copy(), whole: names.whole.copy() }
         k.decide(mut p)
         try p.follow_all()
         if size_of(p.reflected, p) == before {
@@ -220,6 +221,29 @@ fn library_members(lib: Lib) -> Map<String, List<(String, String)>> {
     return out
 }
 
+// The same by their class, for whoever wants all of one's.
+fn by_class(library: Map<String, List<(String, String)>>) -> Map<String, List<(String, String)>> {
+    var names: List<String> = []
+    for (name, _) in library {
+        if not name.starts_with("<") and not name.ends_with("=") {
+            names.push(name.copy())
+        }
+    }
+    names.sort()
+    var out: Map<String, List<(String, String)>> = Map()
+    for name in names {
+        var all = library[name].copy()
+        all.sort()
+        for (owner, desc) in all {
+            if not out.contains(owner) {
+                out.insert(owner.copy(), [])
+            }
+            out[owner].push((name.copy(), desc.copy()))
+        }
+    }
+    return out
+}
+
 /// The classes at a place: those the plugin names or finds, and those of its objects.
 struct Who {
     /// The plugin's, and the library's with those that aren't here.
@@ -255,9 +279,11 @@ struct Bound {
 
 struct Keeper {
     flow: Flow
-    library: Map<String, List<(String, String)>>
-    /// The same for the methods only the plugin's own classes and lambdas have.
-    hooked: Map<String, List<(String, String)>>
+    library: Shared<Map<String, List<(String, String)>>>
+    /// The names and types of the same by their class, in order, without constructors and what sets a field.
+    of_class: Shared<Map<String, List<(String, String)>>>
+    /// What `library` is, for the methods only the plugin's own classes and lambdas have.
+    hooked: Shared<Map<String, List<(String, String)>>>
     /// `Names.whole`.
     whole: Map<String, List<String>>
     can_run: bool = false
@@ -1217,7 +1243,7 @@ impl Keeper {
         var names = wanted.names.copy()
         var fitting: List<String> = []
         if who.others.len() <= FEW and who.kin.is_empty() {
-            for (name, _) in self.library {
+            for (name, _) in self.library.value {
                 if not wanted.known.contains(name) and wanted.ends.any(|e| e.0.len() + e.1.len() > 2 and has_ends(name, e.0, e.1)) {
                     fitting.push(name.copy())
                 }
@@ -1227,7 +1253,7 @@ impl Keeper {
         names.extend(fitting)
         for (n, name) in names.enumerate() {
             var is_there = false
-            if let all = self.library.find(name) {
+            if let all = self.library.value.find(name) {
                 for (owner, desc) in all.copy() {
                     if not desc.starts_with(kind) {
                         continue
@@ -1251,7 +1277,7 @@ impl Keeper {
                 continue
             }
             if kind != ":" {
-                if let all = self.hooked.find(name) {
+                if let all = self.hooked.value.find(name) {
                     for (owner, desc) in all.copy() {
                         let id = p.class_ids.get(owner) else continue
                         if not who.others.any(|c| p.is_a(c, id)) {
@@ -1359,15 +1385,7 @@ impl Keeper {
     fn keep_all_of(self, p: mut Program, c: i32, kind: str) {
         let named = name_of(p, c)
         keep_bits(mut p, c, if kind == ":" { FIELDS } else { METHODS })
-        var has: List<(String, String)> = []
-        for (name, all) in self.library {
-            for (owner, desc) in all {
-                if owner == named and desc.starts_with(kind) and not name.starts_with("<") and not name.ends_with("=") {
-                    has.push((name.copy(), desc.copy()))
-                }
-            }
-        }
-        has.sort()
+        let has: List<(String, String)> = if let all = self.of_class.value.find(named) { all.filter(|x| x.1.starts_with(kind)) } else { [] }
         for (name, desc) in has {
             if kind == ":" {
                 // Going over the fields alone brings no class along that has to come up by itself.
@@ -1454,7 +1472,7 @@ impl Keeper {
         self.keep_library(mut p, who, wanted, counts, "(", METHODS, where_at)
         // An object of the plugin's can have what the library's classes above it do.
         for name in wanted.names {
-            let all = self.library.find(name) else continue
+            let all = self.library.value.find(name) else continue
             for (owner, desc) in all.copy() {
                 let id = p.class_ids.get(owner) else continue
                 if not desc.starts_with("(") or plugin_file(p, id) != none or not who.plugins.any(|c| p.is_a(c, id)) or not takes_one_of(desc, counts) {
@@ -1512,7 +1530,7 @@ impl Keeper {
         for c in who.plugins {
             self.keep_own_constructors(mut p, c, counts, not who.is_many)
         }
-        let all = self.library.find("<init>") else return
+        let all = self.library.value.find("<init>") else return
         for (owner, desc) in all.copy() {
             let id = p.class_ids.get(owner) else continue
             // Of the classes of any object that can get here, those are meant that something found by name.
@@ -1610,7 +1628,7 @@ impl Keeper {
     // The constructors that one of the library's classes has itself.
     fn keep_makers(self, p: mut Program, class: i32) {
         let named = name_of(p, class)
-        let all = self.library.find("<init>") else return
+        let all = self.library.value.find("<init>") else return
         for (owner, desc) in all.copy() {
             if owner == named {
                 keep_bits(mut p, class, CONSTRUCTORS)
