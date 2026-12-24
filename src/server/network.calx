@@ -70,6 +70,7 @@ import plugin.capabilities.{Budgets}
 import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot, TypedLine}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
+import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.mining_views.{CAUSE_DIG, CAUSE_EDIT, CAUSE_NEAR, CAUSE_RAY, CAUSE_REFRESH, VisibilityLease, VisibilitySnapshot, PresentationCause, MiningViews, RepairTally, Presentation, VIEW_ABORT, VIEW_MINED, VIEW_START, VIEW_STOP}
@@ -128,7 +129,7 @@ import server.hiding.{Everyone, Hiding, Sifted, names_someone}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
-import plugin.abi_v1.{EVENT_BREW_FUEL, EVENT_CREATIVE_SLOT, EVENT_ENCHANT_ITEM, EVENT_ENCHANT_OFFERS, EVENT_FURNACE_BURN, EVENT_FURNACE_EXTRACT, EVENT_FURNACE_SMELT, EVENT_FURNACE_START, EVENT_HOPPER_PICKUP, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_ITEM_MOVE, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS, EVENT_TRADE_SELECT}
+import plugin.abi_v1.{EVENT_BREW_FUEL, EVENT_CONTAINER_CLOSING, EVENT_CREATIVE_SLOT, EVENT_ENCHANT_ITEM, EVENT_ENCHANT_OFFERS, EVENT_FURNACE_BURN, EVENT_FURNACE_EXTRACT, EVENT_FURNACE_SMELT, EVENT_FURNACE_START, EVENT_HOPPER_PICKUP, EVENT_INVENTORY_CLOSE, EVENT_ITEM_BREAK, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_ITEM_MOVE, EVENT_MENU_DRAG, EVENT_MENU_RESULT, EVENT_SWAP_HANDS, EVENT_TRADE_SELECT}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ACCESS_LIST_BANS, ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, ACCESS_LIST_WHITELIST, ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_BUCKET_USE, EVENT_CLIENT_CHANNELS, EVENT_CLIENT_OPTIONS, EVENT_CLIENT_PAYLOAD, EVENT_COMMANDS_SENT, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -980,6 +981,8 @@ struct Connection {
     menu_number: i64 = 0
     menu_asked: i64 = 0
     close_reason: str = ""
+    // Whether plugins have heard that the menu that's open is closing (D2933).
+    menu_told: bool = false
     // The number the client has of a menu a plugin closed without telling it, until it shows another or
     // closes it, 0 for none (D2932).
     menu_left: i32 = 0
@@ -11152,6 +11155,8 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // The player whose menu is closing, while plugins hear of it: one who's leaving still has it (D2933).
+    closing_menu: u64 = 0
     // Whether a plugin is being asked what a menu makes, so what it does meanwhile doesn't ask again.
     asking_result: bool = false
     // Plugins' own containers somebody has open (CAL-2835), and how many menus the server numbered.
@@ -13274,6 +13279,17 @@ impl Network {
         return self.link.recording() or self.link.replaying()
     }
 
+    /// Has a plugin's database copied for a backup, while the plugin may be writing to it. `ask.back`
+    /// hears how that went.
+    pub fn copy_plugin_database(mut self, ask: own CopyAsk) {
+        if let d = mut self.driver.value {
+            d.host.copy_database(ask)
+        } else {
+            var to = ask.back
+            to.send(CopyEnd.NotOpen)
+        }
+    }
+
     /// Sets what `plugin` completes. A recording doesn't hold it, so it isn't set in one.
     pub fn give_plugin_names(mut self, names: own StoreNames) {
         if not self.taped() { self.plugin_names = names }
@@ -14461,7 +14477,7 @@ impl Network {
         var present = List<Uuid>()
         var sessions = List<(Uuid, u64)>()
         let quits = self.plugins_listen(EVENT_PLAYER_QUIT)
-        let closes = self.plugins_listen(EVENT_CONTAINER_CLOSE)
+        let closes = self.hears_closing()
         for c in self.connections {
             let cx_fb_8250 = c else continue
             let con = cx_fb_8250.value else panic("empty conn")
@@ -19594,6 +19610,8 @@ impl Network {
         if self.stopping() or self.stop_queued() or self.restart_in_progress() or self.link.replaying() or not self.downloads.is_empty() {
             return false
         }
+        // What a command asked of the updater is handed on at the loop's next turn.
+        if not self.hot.update_asked.is_empty() or not self.hot.upgrade_asked.is_empty() { return false }
         if self.players_online() > 0 or not self.pregens.is_empty() or self.tick_rate.sprinting() {
             return false
         }
@@ -41669,6 +41687,11 @@ impl Network {
 
     fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
         if self.halted or con.player.join_refused { return some(message) }
+        // What a plugin takes out of the menu they have open isn't saved with them.
+        if self.asks_closing(con) {
+            _ = self.tell_closing(mut con)
+            journal_fresh = false
+        }
         let closing = self.closing_slots(con)
         if closing == none and not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
         let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message), closing, JavaHashMap<String, Tag>())
@@ -41727,7 +41750,14 @@ impl Network {
                     if let ok(input) = frame_event(told.copy()) { _ = d.host.dispatch_inventory_event(EVENT_CONTAINER_CLOSE, input, Shared(contents.copy()), false) }
                     d.host.clear_region()
                 }
-                if event == EVENT_HOT_RESTART_ADOPT {
+                if event == EVENT_CONTAINER_CLOSING {
+                    d.host.bindings.region_player = leaving
+                    d.host.bindings.region = player.region
+                    d.host.bindings.region_world = player.info.world
+                    d.host.client = leaving
+                    if let ok(input) = frame_event(told.copy()) { _ = d.host.dispatch_fields(EVENT_CONTAINER_CLOSING, SCOPE_REGION, input, none) }
+                    d.host.clear_region()
+                } else if event == EVENT_HOT_RESTART_ADOPT {
                     adopt_event(mut d.host, player, con.player.adoption ?? ADOPTION_KEPT, con)
                 } else if event != EVENT_CONTAINER_CLOSE {
                     said = player_message(mut d.host, event, player, said.take())
@@ -42778,7 +42808,7 @@ impl Network {
 
     // The menu the player `raw` has open, as plugins see it (CAL-2835), none for one who isn't here.
     fn plugin_menu(mut self, raw: u64) -> MenuView? {
-        let slot = self.plugin_slot(raw) else return none
+        let slot = self.menu_slot(raw) else return none
         var found: (usize, i64, Opening, usize)? = none
         var typed: String? = none
         var sold = List<Tag>()
@@ -42939,8 +42969,13 @@ impl Network {
         return fields
     }
 
+    // Where the player `raw` is, for what's in their menu: also one who's leaving, while it closes (D2933).
+    fn menu_slot(self, raw: u64) -> usize? {
+        return self.plugin_slot(raw, if self.closing_menu == raw { some(raw) } else { none })
+    }
+
     fn plugin_menu_property(self, raw: u64, which: i32) -> i32 {
-        let slot = self.plugin_slot(raw) else return 0
+        let slot = self.menu_slot(raw) else return 0
         let cx_menu_3 = self.connections[slot] else return 0
         let c = cx_menu_3.value else return 0
         let open = c.player.container else return 0
@@ -42969,13 +43004,13 @@ impl Network {
             BagKey.Player(_) => none,
             BagKey.Container(owner, epoch, id) => if let c = self.plugin_containers.find((owner, epoch, id)) { some(c.slots.copy()) } else { none },
             BagKey.Ender(raw) => {
-                let slot = self.plugin_slot(raw) else return none
+                let slot = self.menu_slot(raw) else return none
                 let cx_menu_5 = self.connections[slot] else return none
                 let c = cx_menu_5.value else return none
                 some(c.player.ender.items.copy())
             },
             BagKey.Menu(raw) => {
-                let slot = self.plugin_slot(raw) else return none
+                let slot = self.menu_slot(raw) else return none
                 let cx_menu_6 = self.connections[slot] else return none
                 let c = cx_menu_6.value else return none
                 let slots = self.container_slots(c)
@@ -43506,13 +43541,13 @@ impl Network {
                 }
             },
             BagKey.Ender(raw) => {
-                let slot = self.plugin_slot(raw) else return
+                let slot = self.menu_slot(raw) else return
                 var c = self.take_conn(slot) else return
                 if at < c.player.ender.items.len() { c.player.ender.set(at, stack.copy()) }
                 self.put_conn(slot, c)
             },
             BagKey.Menu(raw) => {
-                let slot = self.plugin_slot(raw) else return
+                let slot = self.menu_slot(raw) else return
                 var c = self.take_conn(slot) else return
                 self.set_menu_slot(mut c, at, stack)
                 self.put_conn(slot, c)
@@ -44270,7 +44305,7 @@ impl Network {
     fn publish_plugin_services(mut self, world: PluginSnapshot, closing: own List<(Uuid, u64)> = []) {
         var quitting = closing
         let quits = self.plugins_listen(EVENT_PLAYER_QUIT)
-        let closes = self.plugins_listen(EVENT_CONTAINER_CLOSE)
+        let closes = self.hears_closing()
         if quits or closes or self.plugins_listen(EVENT_PLAYER_JOIN) or self.plugins_listen(EVENT_HOT_RESTART_ADOPT) {
             for slot in self.connections {
                 let cx_fb_28732 = slot else continue
@@ -47495,7 +47530,7 @@ impl Network {
         if what == "get_ready" {
             // Whether what a call did to players can be done in the middle of it: not where a plugin
             // would hear of it, and not outside the tick and commands, where it needs a frame of its own.
-            let is_heard = self.hooks.has(EVENT_PLAYER_TELEPORT) or self.hooks.has(EVENT_PLAYER_CHANGE_WORLD) or self.hooks.has(EVENT_CONTAINER_CLOSE) or self.hooks.has(EVENT_PLAYER_GAME_MODE)
+            let is_heard = self.hooks.has(EVENT_PLAYER_TELEPORT) or self.hooks.has(EVENT_PLAYER_CHANGE_WORLD) or self.hooks.has(EVENT_CONTAINER_CLOSE) or self.hooks.has(EVENT_CONTAINER_CLOSING) or self.hooks.has(EVENT_PLAYER_GAME_MODE)
             let is_ready = not is_heard and not self.loading_for_plugin and self.dry == none and self.pass_allowed() and (self.in_tick_now() or self.in_task_now())
             return LiveAnswer.Done(Tag.Byte(if is_ready { 1 } else { 0 }))
         }
@@ -55123,7 +55158,7 @@ impl Network {
     // Closing a tracked screen can move its viewer even without a container_close listener.
     fn menu_close_callbacks(self, con: Connection) -> bool {
         let open = con.player.container else return false
-        return open.tracked != none or self.plugins_listen(EVENT_CONTAINER_CLOSE)
+        return open.tracked != none or self.hears_closing()
     }
 
     // `Player.openMenu` of the container `o` opens (CAL-144): `menu_opening`, then `open_made`.
@@ -55234,7 +55269,9 @@ impl Network {
             let outcome = self.container_open_event(mut con, pos, inventory.copy(), live, some(o.copy()))
             if outcome.cancelled { return OpenResult.PluginCancelled }
             retitled = outcome_title(outcome)
-            if not self.open_still_reachable(con, d, o, clicked ?? pos) { return OpenResult.PluginCancelled }
+            // One a plugin opens to stay is open wherever its place is (CAL-2839).
+            let from: (i32, i32, i32)? = if o.free { none } else { clicked ?? pos }
+            if not self.open_still_reachable(con, d, o, from) { return OpenResult.PluginCancelled }
             if not outcome.container_slots.is_empty() {
                 for i in 0..o.parts.len() {
                     let p = o.parts[i]
@@ -58108,12 +58145,66 @@ impl Network {
     // `closeContainer`: the client told its menu's closed, `ClientboundContainerClosePacket`,
     // then `doCloseContainer` (CAL-144).
     fn close_and_tell(mut self, con: mut Connection) {
+        if not self.tell_closing(mut con) { return }
         let id = match con.player.container {
             some(open) => open.id,
             none => 0,
         }
         self.send(mut con, ClientboundContainerClose { container_id: id }, State.Play)
         self.close_menu(mut con)
+    }
+
+    // Whether a plugin hears of a menu that closes, before or after it has.
+    fn hears_closing(self) -> bool {
+        return self.plugins_listen(EVENT_CONTAINER_CLOSE) or self.plugins_listen(EVENT_CONTAINER_CLOSING)
+    }
+
+    // Whether plugins are still to hear that the menu the player has open is closing.
+    fn asks_closing(self, con: Connection) -> bool {
+        return con.player.container != none and not con.menu_told and self.plugins_listen(EVENT_CONTAINER_CLOSING)
+    }
+
+    // `container_closing` of the menu the player has open, once for each, with everything still in it and on
+    // the cursor (D2933). What its handlers put in inventories is done at once, since what's left in the menu
+    // goes back to the player next. What else they do to menus is done when this one is gone. False where it
+    // went meanwhile, as when they send the player to another world.
+    fn tell_closing(mut self, con: mut Connection) -> bool {
+        if not self.asks_closing(con) { return true }
+        let number = con.menu_number
+        let raw = plugin_player(con)
+        let going = con.closing or con.gone
+        con.menu_told = true
+        let (applying, outer) = (self.applying_menus, self.closing_menu)
+        self.applying_menus = true
+        self.closing_menu = raw
+        let before = if let d = self.driver.value { d.host.menu_ops.len() } else { 0 }
+        let fields = self.closed_fields(con)
+        if going {
+            _ = self.closing_message(mut con, EVENT_CONTAINER_CLOSING, none, none, fields)
+        } else {
+            _ = self.client_player_event(mut con, EVENT_CONTAINER_CLOSING, fields)
+        }
+        var puts = List<MenuOp>()
+        if let d = mut self.driver.value { puts = d.host.take_puts(before, raw) }
+        if not puts.is_empty() and self.lend_player(con) {
+            for op in puts { self.apply_menu_op(op) }
+            self.take_lent(mut con, true)
+        }
+        self.closing_menu = outer
+        self.applying_menus = applying
+        if going { self.after_closing(mut con) }
+        return con.player.container != none and con.menu_number == number
+    }
+
+    // What the handlers of `container_closing` did to menus that waited for the one that closed (D2933).
+    fn after_closing(mut self, con: mut Connection) {
+        if self.applying_menus { return }
+        let waits = if let d = self.driver.value { not d.host.menu_ops.is_empty() or not d.host.virtual_inventory_opens.is_empty() } else { false }
+        if not waits or not self.lend_player(con) { return }
+        let leaving: u64? = if con.closing or con.gone { some(plugin_player(con)) } else { none }
+        let slots = self.by_joining()
+        self.apply_player_changes([], slots, leaving)
+        self.take_lent(mut con, true)
     }
 
     // The container side alone, before removed returns its inputs or discards the menu.
@@ -58150,9 +58241,12 @@ impl Network {
     }
 
     fn close_container(mut self, con: mut Connection) {
+        if not self.tell_closing(mut con) { return }
+        let told = con.menu_told
         let closing = self.closing_slots(con)
         let closed = if closing == none { JavaHashMap<String, Tag>() } else { self.closed_fields(con) }
         con.close_reason = ""
+        con.menu_told = false
         let bag: OpenBag? = if let open = con.player.container { open.opening.bag } else { none }
         self.remove_container(mut con)
         if let contents = closing {
@@ -58165,6 +58259,7 @@ impl Network {
                 self.take_lent(mut con, true)
             }
         }
+        if told { self.after_closing(mut con) }
         // What the plugin was told of last is what it has (CAL-2835).
         if let OpenBag.Container(owner, epoch, id) = bag ?? OpenBag.Player(0, 0) { self.drop_unwatched((owner, epoch, id), con) }
     }
@@ -169301,7 +169396,7 @@ impl Network {
         }
         // A client that's told of a closed menu after its death would close the screen that says so. So where a
         // plugin may close it, both wait until it has (CAL-2835).
-        if con.player.container != none and self.plugins_listen(EVENT_PLAYER_DEATH) and self.plugins_listen(EVENT_CONTAINER_CLOSE) {
+        if con.player.container != none and self.plugins_listen(EVENT_PLAYER_DEATH) and self.hears_closing() {
             con.death_waits = some(Shared((message, victim)))
         } else {
             self.tell_death(mut con, message, victim)
@@ -171926,10 +172021,16 @@ impl Network {
                 let message = self.left_message(p)
                 if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
             }
-        } else if let contents = self.closing_slots(con) {
+        } else {
             // A management kick removes the menu here. The later quit has no screen left.
-            _ = self.closing_message(mut con, EVENT_CONTAINER_CLOSE, none, some(contents), JavaHashMap<String, Tag>())
-            fresh = false
+            if self.asks_closing(con) {
+                _ = self.tell_closing(mut con)
+                fresh = false
+            }
+            if let contents = self.closing_slots(con) {
+                _ = self.closing_message(mut con, EVENT_CONTAINER_CLOSE, none, some(contents), JavaHashMap<String, Tag>())
+                fresh = false
+            }
         }
         if woken {
             self.stop_sleep_in_bed(mut con, true, false)

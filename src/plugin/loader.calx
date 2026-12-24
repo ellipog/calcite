@@ -83,6 +83,7 @@ import world.mob.{species_named}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
 import plugin.data_folder.{TICK_WAIT_NS}
+import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, backstop_ns, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -120,7 +121,7 @@ import plugin.spawning.{RAID_CHAIN, SPAWNING_OPS, spawning_handler, spawning_rou
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS}
 import plugin.loot.{LOOT_OPS}
 import plugin.live_recipes.{RecipeOp}
-import plugin.menus.{MenuOp}
+import plugin.menus.{BagKey, MenuOp}
 import world.living.{WORKER_COMBAT_OPS}
 import plugin.hooks.{ActiveHooks}
 import std.toml.{Toml}
@@ -7496,6 +7497,17 @@ impl PluginHost {
         self.publish_changes(true)
     }
 
+    /// Has a plugin's database copied for a backup, by whoever may have it open. `ask.back` hears
+    /// how that went.
+    pub fn copy_database(mut self, ask: own CopyAsk) {
+        if let s = mut self.services {
+            s.value.io.copy_database(ask)
+        } else {
+            var to = ask.back
+            to.send(CopyEnd.NotOpen)
+        }
+    }
+
     pub fn shutdown(mut self) {
         self.run_unloads(true)
         // Recording or replaying, what's not settled by the last tick stays out of the log, as
@@ -8051,6 +8063,37 @@ impl PluginHost {
         let now = self.menu_ops[..n].copy()
         self.menu_ops = self.menu_ops[n..].copy()
         self.menus_taken += u64(n)
+        return now
+    }
+
+    /// What calls put in inventories since there were `from` of these, for the server to do while the menu of
+    /// the player `raw` closes (D2933). What's put in that menu after a call that opens or closes one is for
+    /// another, and waits. The places of those taken stay, as they count for the ones after them.
+    pub fn take_puts(mut self, from: usize, raw: u64) -> List<MenuOp> {
+        var now = List<MenuOp>()
+        var here = true
+        for n in from.min(self.menu_ops.len())..self.menu_ops.len() {
+            let taken = match self.menu_ops[n] {
+                MenuOp.Open(o) => {
+                    if o.player == raw { here = false }
+                    false
+                },
+                MenuOp.Close(who) => {
+                    if who == raw { here = false }
+                    false
+                },
+                MenuOp.Leave(who) => {
+                    if who == raw { here = false }
+                    false
+                },
+                MenuOp.Put(bag, _, _) => here or bag != BagKey.Menu(raw),
+                _ => false,
+            }
+            if taken {
+                now.push(self.menu_ops[n].copy())
+                self.menu_ops[n] = MenuOp.Put(BagKey.Player(0), 0, none)
+            }
+        }
         return now
     }
 

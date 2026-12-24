@@ -2955,6 +2955,20 @@ What a slot of a player's own inventory holds changed, whatever changed it. The 
 | `item` | `item` | no | What it holds now. Left out if it's empty. Optional. |
 | `triggers` | `bool` | yes | Whether advancements that look at the inventory hear of it. |
 
+## container_closing
+
+The menu a player has open is about to close, with everything still in its slots and on the cursor. What a handler takes out of it isn't given back to the player.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `info` | `nbt` | no | What `menu_info` says of the menu. |
+| `reason` | `str` | no | Why it closes, as in `container_close`. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.

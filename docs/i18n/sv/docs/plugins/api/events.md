@@ -2955,6 +2955,20 @@ Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad
 | `item` | `item` | nej | Det platsen innehåller nu. Utelämnas om den är tom. Valfritt. |
 | `triggers` | `bool` | ja | Om framsteg som tittar på inventariet får veta det. |
 
+## container_closing
+
+Menyn en spelare har öppen är på väg att stängas, med allt kvar på platserna och på muspekaren. Det en hanterare tar ut ur den får spelaren inte tillbaka.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `info` | `nbt` | nej | Det `menu_info` säger om menyn. |
+| `reason` | `str` | nej | Varför den stängs, som i `container_close`. |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.
