@@ -34,7 +34,7 @@ module server.proxy
 import protocol.codec.{Decoder, Encoder}
 import protocol.common.{ClientInformation, ClientboundDisconnect, ClientboundKeepAlive, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundFinishConfiguration}
-import protocol.frame.{FrameReader, MAX_FRAME}
+import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.legacy.{Legacy, classify}
 import protocol.login.{ClientboundLoginDisconnect, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
@@ -48,7 +48,7 @@ import server.pack_feed.{Allowance, Body, Fed, Feed, read_file_body, read_part_b
 import server.i18n.{Locale, crash_held, crash_loop, crash_rejoin, log_proxy_holding, log_proxy_holding_one, log_proxy_resumed, log_proxy_translated}
 import std.bytes.{find_byte, from_hex, hex, put_u32_be, set_u32_be, u32_be}
 import std.crypto.{random_bytes}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Event, Net, close_socket}
 import std.time.{Instant}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -1016,6 +1016,11 @@ impl Proxy {
             ok(p) => p,
             err(e) => fail "{e}",
         }
+        return try Proxy.behind(net, bound)
+    }
+
+    // The gate behind `bound`, which `net` listens on, with a new local socket.
+    fn behind(net: Net, bound: u16) -> Proxy ! String {
         let name = "calcite-gate-{hex(random_bytes(12))}"
         match net.listen_local(name.copy()) {
             ok => {},
@@ -1025,6 +1030,58 @@ impl Proxy {
             },
         }
         return Proxy { net: net, port: bound, local: name, rejoin_message: String("The server restarted. Join again."), began: unsafe { Instant.now() } }
+    }
+
+    /// The gate of a server that slept, taken over from the process that waited in its place
+    /// (`server.doze`): it listens on the socket `listener`, already open, and answers the server list
+    /// with the packet `status`, framed as it was sent, till a server's up.
+    pub fn woken(net: Net, listener: i64, status: List<u8>) -> Proxy ! String {
+        let bound = match net.adopt_listener(listener) {
+            ok(p) => p,
+            err(e) => {
+                close_socket(listener)
+                fail "{e}"
+            },
+        }
+        var gate = try Proxy.behind(net, bound)
+        gate.keep_status(status)
+        gate.asleep = true
+        return gate
+    }
+
+    /// Takes on a client's connection from the process that waited: one that hasn't said what it came
+    /// for, or came to play, as if it had just connected, all it sent still there to read, or one that
+    /// asked for the server list, which has had its handshake read.
+    pub fn take_on(mut self, socket: i64, listing: bool) {
+        let c = match self.net.adopt(socket) {
+            ok(c) => c,
+            err(_) => {
+                close_socket(socket)
+                return
+            },
+        }
+        self.accepted(c)
+        if listing {
+            if let g = mut self.gated[c.slot()] {
+                g.inbound.state = State.Status
+                g.stage = Stage.Answering
+            }
+        }
+    }
+
+    /// The status it answers the server list with while no server's up, as the packet it sends, framed,
+    /// or nothing where it has none.
+    pub fn status_frame(self) -> List<u8> {
+        let json = self.status.copy() else return List<u8>()
+        return match frame(packet_bytes(ClientboundStatusResponse { json: json }, State.Status)) {
+            ok(bytes) => bytes,
+            err(_) => List<u8>(),
+        }
+    }
+
+    /// Whether it has no connection at all, nor one it closed that's still sending.
+    pub fn idle(self) -> bool {
+        return self.ending.is_empty() and not self.has_connections()
     }
 
     /// Whether `e` was the gate's, handled.

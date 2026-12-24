@@ -35,7 +35,9 @@
 ///   empty with `deep-sleep` on, isn't started again yet: the gate keeps the port and answers the
 ///   server list with that status, and the server's started for the first client that comes to
 ///   play, for something typed into the console, or for SIGUSR2. SIGTERM, SIGINT and SIGHUP end it
-///   with status 0, as the server stopped.
+///   with status 0, as the server stopped. On Linux, once the gate has no connection left, this
+///   process waits in a few pages of memory (`server.doze`), and is started again in its own place
+///   when any of that happens.
 /// - **The hang guard.** A server with players in play, or one a stop was typed to, that hasn't
 ///   said `beat` for `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump,
 ///   then SIGKILL two seconds later, and crashed: its report is "Watching Server", as the
@@ -67,6 +69,7 @@ import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, Stat
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time, frames_in}
+import server.doze.{Kept, Why, Woken, can_doze, doze, hold_signals}
 import server.stuck.{HangAnswer, doing}
 import server.i18n.{Locale, crash_loop, log_supervisor_asleep, log_supervisor_woken_console, log_supervisor_woken_join, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stop_typed, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_ending_asleep, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_hung_stop_typed, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
@@ -126,6 +129,7 @@ pub const ALLOC_IDLE_MS: u64 = 2000
 pub const ALLOC_CLOSE_MS: u64 = 500
 
 extern "C" fn cx_alloc_idle()
+extern "C" fn cx_clock_ns() -> u64
 
 /// What allocator-trim step `TrimSchedule.step` selects for one poll iteration.
 pub enum TrimAction {
@@ -340,8 +344,9 @@ fn supervisor_locale(config: CalciteConfig) -> (Locale, bool) {
 }
 
 /// Runs the supervisor, which starts `program` with the command line `all` this program was
-/// started with, till the server stops, or it's told to end while parked. It never returns.
-pub fn supervise(program: String, all: List<String>) -> never {
+/// started with, till the server stops, or it's told to end while parked. With `woken` it's the
+/// supervisor of a server that slept, which goes on from there. It never returns.
+pub fn supervise(program: String, all: List<String>, woken: own Woken?) -> never {
     handle()
     handle([Signal.User1, Signal.User2])
     let net = match Net.new() {
@@ -370,22 +375,23 @@ pub fn supervise(program: String, all: List<String>) -> never {
         l.subreaper()
     }
     var s = Supervisor { program: program.copy(), arguments: all.copy(), net: net, out: out, config: config.copy(), libc: libc }
+    if let w = woken {
+        s.wake(w)
+        s.run()
+    }
     s.pid_file()
     // The gate (CAL-1041): the port is this process's, and so is every client's connection, which
     // a crash then takes no one's with it. Not while the server records its inputs, which
     // can't be played back from what came through a gate.
     if config.crash_keep_players and not config.record_inputs {
-        let (host, port) = s.address()
-        match Proxy.open(net, host.copy(), port) {
-            ok(p) => {
-                s.say(Level.Info, "Players connect through the supervisor on port {p.port}, so a crash doesn't disconnect them")
-                s.proxy = some(p)
-                s.host = host
-            },
-            err(e) => s.say(Level.Warn, "The gate can't listen on port {port} ({e}), so players aren't kept through a crash: the server listens itself"),
-        }
+        s.gate_open()
     }
     s.run()
+}
+
+// The clock crashes are timed by, in ms, which goes on from one start of the program to the next.
+fn clock_ms() -> u64 {
+    return unsafe { cx_clock_ns() } / 1000000
 }
 
 /// The supervisor's state: the server it runs, and the crashes it has seen.
@@ -458,8 +464,8 @@ struct Supervisor {
     probe_late: bool = false
     // How processes ended, as the system told it.
     statuses: List<(u32, Status)> = List<(u32, Status)>()
-    // The crashes counted toward the guard: when, and their reports.
-    crashes: List<(Instant, String)> = List<(Instant, String)>()
+    // The crashes counted toward the guard: when, by `clock_ms`, and their reports.
+    crashes: List<(u64, String)> = List<(u64, String)>()
     after_crash: bool = false
     // The gate, where it holds the players' connections, and the address it listens on.
     proxy: Proxy? = none
@@ -581,11 +587,11 @@ impl Supervisor {
                 self.gate_drain()
                 exit(1)
             }
-            let now = unsafe { Instant.now() }
+            let now = clock_ms()
             let window = u64.wrap(self.config.crash_loop_minutes) * 60000
-            var kept = List<(Instant, String)>()
+            var kept = List<(u64, String)>()
             for (at, path) in self.crashes {
-                if now.nanos_since(at) / 1000000 < window {
+                if now - at.min(now) < window {
                     kept.push((at, path.copy()))
                 }
             }
@@ -1444,6 +1450,19 @@ impl Supervisor {
         return (props.server_ip.copy(), port)
     }
 
+    // Opens the gate on the server's port. Without it the server listens itself.
+    fn gate_open(mut self) {
+        let (host, port) = self.address()
+        match Proxy.open(self.net, host.copy(), port) {
+            ok(p) => {
+                self.say(Level.Info, "Players connect through the supervisor on port {p.port}, so a crash doesn't disconnect them")
+                self.proxy = some(p)
+                self.host = host
+            },
+            err(e) => self.say(Level.Warn, "The gate can't listen on port {port} ({e}), so players aren't kept through a crash: the server listens itself"),
+        }
+    }
+
     // The gate's event, where there's a gate (CAL-1041).
     fn gate_event(mut self, e: Event) -> bool {
         var g = self.proxy.take() else return false
@@ -1686,36 +1705,29 @@ impl Supervisor {
         self.say(Level.Info, log_supervisor_asleep(loc))
         unsafe { cx_alloc_idle() }
         var events = List<Event>()
+        var dozes = can_doze()
         // Looks before it waits: somebody may have come while the server saved.
         loop {
             self.gate_tick()
             self.reap_all()
-            while let s = take() {
-                if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
-                    self.say(Level.Info, log_supervisor_ending_asleep(loc, "{s}"))
-                    self.gate_drain()
-                    exit(0)
-                }
-                if s == Signal.User2 {
-                    self.say(Level.Info, log_supervisor_sigusr2_restart(loc))
-                    return
-                }
-            }
-            var joining = false
+            var idle = false
             if let p = self.proxy {
-                joining = p.joining()
+                idle = dozes and p.idle()
             }
-            if joining {
-                self.say(Level.Info, log_supervisor_woken_join(loc))
-                return
+            if idle {
+                // From here on a signal is this process's next start's to hear.
+                hold_signals(true)
             }
-            // Left for the server to read, which reads the console itself.
-            var typed = false
-            if let l = self.libc {
-                typed = l.input_waits()
+            let wanted = self.wanted()
+            if idle {
+                if not wanted {
+                    self.doze()
+                    // It couldn't, so it waits here.
+                    dozes = false
+                }
+                hold_signals(false)
             }
-            if typed {
-                self.say(Level.Info, log_supervisor_woken_console(loc))
+            if wanted {
                 return
             }
             self.net.poll(SLEEP_LOOK_MS, mut events)
@@ -1723,6 +1735,85 @@ impl Supervisor {
                 _ = self.gate_event(e)
             }
         }
+    }
+
+    // Whether a server that sleeps is to be started again, and logs why. Told to end, it ends.
+    fn wanted(mut self) -> bool {
+        while let s = take() {
+            if s == Signal.User1 {
+                continue
+            }
+            self.woken_by(Why.Signal(signal_number(s)))
+            return true
+        }
+        var joining = false
+        if let p = self.proxy {
+            joining = p.joining()
+        }
+        // Left for the server to read, which reads the console itself.
+        var typed = false
+        if let l = self.libc {
+            typed = l.input_waits()
+        }
+        if joining {
+            self.woken_by(Why.Join)
+        } else if typed {
+            self.woken_by(Why.Input)
+        }
+        return joining or typed
+    }
+
+    // Logs why the server's started again, or ends, told to by a signal.
+    fn woken_by(mut self, why: Why) {
+        let loc = self.out.locale()
+        match why {
+            Why.Join => self.say(Level.Info, log_supervisor_woken_join(loc)),
+            Why.Input => self.say(Level.Info, log_supervisor_woken_console(loc)),
+            Why.Signal(n) => {
+                if n == signal_number(Signal.User2) {
+                    self.say(Level.Info, log_supervisor_sigusr2_restart(loc))
+                    return
+                }
+                let named = if n == signal_number(Signal.Interrupt) { Signal.Interrupt } else if n == signal_number(Signal.Hangup) { Signal.Hangup } else { Signal.Terminate }
+                self.say(Level.Info, log_supervisor_ending_asleep(loc, "{named}"))
+                self.gate_drain()
+                exit(0)
+            },
+            Why.Lost => {},
+        }
+    }
+
+    // Leaves the waiting to `server.doze`, which puts this program in its own place and comes back to
+    // `wake`. It returns only if it can't.
+    fn doze(mut self) {
+        self.out.flush()
+        let p = self.proxy else return
+        let listener = self.net.listen_socket(p.port) else return
+        doze(listener, p.status_frame(), Kept { program: self.program.copy(), host: self.host.copy(), crashes: self.crashes.copy() })
+    }
+
+    // This process again after it waited in `server.doze`: it takes back what it kept, the port and the
+    // clients that came.
+    fn wake(mut self, w: own Woken) {
+        match Kept.from_bytes(w.kept) {
+            ok(kept) => {
+                self.program = kept.program
+                self.host = kept.host
+                self.crashes = kept.crashes
+            },
+            err(_) => {},
+        }
+        match Proxy.woken(self.net, w.listener, w.status) {
+            ok(gate) => {
+                var p = gate
+                for (socket, listing) in w.clients {
+                    p.take_on(socket, listing)
+                }
+                self.proxy = some(p)
+            },
+            err(_) => self.gate_open(),
+        }
+        self.woken_by(w.why)
     }
 
     // Left stopped after too many crashes: `crash-loop-TIME.txt` written, and the server's port
@@ -2106,6 +2197,17 @@ fn core_dumping(pid: u32) -> bool {
     return match read_text("/proc/{pid}/status") {
         ok(some(t)) => t.contains("CoreDumping:\t1"),
         _ => false,
+    }
+}
+
+// A signal's number on Linux, as `Why.Signal` has it.
+fn signal_number(s: Signal) -> i32 {
+    return match s {
+        Hangup => 1,
+        Interrupt => 2,
+        User1 => 10,
+        User2 => 12,
+        Terminate => 15,
     }
 }
 

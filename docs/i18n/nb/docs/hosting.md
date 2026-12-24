@@ -536,7 +536,7 @@ Som Java hever Calcite grensen for åpne filer så langt systemet tillater. Er d
 
 ## Dvale {#deep-sleep}
 
-Med `deep-sleep=true` i `calcite.properties` slår serveren seg av når ingen er pålogget, og starter igjen når noen logger på. Det er av som standard. Det er laget for maskiner som kjører mange servere: I en ny verden brukte en server som bare sto på pause (`pause-when-empty-seconds`), 120 MB minne, mens en i dvale brukte 11 MB. Ingen av dem brukte målbar prosessortid.
+Med `deep-sleep=true` i `calcite.properties` slår serveren seg av når ingen er pålogget, og starter igjen når noen logger på. Det er av som standard. Det er laget for maskiner som kjører mange servere: I en ny verden brukte en server som bare sto på pause (`pause-when-empty-seconds`), 120 MB minne, mens en i dvale på Linux brukte under 0,1 MB. På Linux bruker en server i dvale ingen prosessortid før noen kobler til. På macOS, eller der systemet ikke tillater `execveat` eller `memfd_create`, blir hele supervisoren værende i minnet, og det tar omtrent 11 MB på Linux.
 
 Når ingen har vært pålogget på `deep-sleep-after-seconds` sekunder, lagrer serveren og stopper, akkurat som med `stop`. [Supervisoren](#when-the-server-crashes) kjører videre med samme prosess-ID, så et hostingpanel eller en container ser fortsatt serveren som i gang. Mens serveren er i dvale, gjør supervisoren dette:
 

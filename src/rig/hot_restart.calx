@@ -4244,7 +4244,8 @@ pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
 
 // Waits till the server's asleep, having said so since its line `from`: its process has ended, the
 // supervisor's the only one left, and the server list is answered as before with nobody on. Asking
-// for that, or only connecting, doesn't wake it. Gives how many lines the server had said by then.
+// for that, or only connecting, doesn't wake it. On Linux the supervisor has next to no memory then.
+// Gives how many lines the server had said by then.
 fn slept_since(check: mut Check, from: usize, why: str) -> usize {
     check.expect_since(from, "The server is asleep")
     let lines = check.lines.len()
@@ -4260,10 +4261,52 @@ fn slept_since(check: mut Check, from: usize, why: str) -> usize {
     if let pid = first_child(check.server.id()) {
         check.abort("{why}: asleep, the server's process {pid} is still there")
     }
+    if os() == "linux" {
+        dozes(mut check, why)
+    }
     if check.lines.len() != lines or check.server.ended() {
         check.abort("{why}: it didn't stay asleep")
     }
     return lines
+}
+
+// The most memory a supervisor whose server sleeps may have on Linux, in kB: it has some 80, and one
+// that waits with the whole program in memory some 11000 (`server.doze`).
+const DOZE_KB: i64 = 512
+
+// Once the last connection has gone, the supervisor of a server that sleeps has next to no memory, and
+// with nobody there it doesn't run at all.
+fn dozes(check: mut Check, why: str) {
+    let pid = check.server.id()
+    let began = check.now()
+    var kb = i64.MAX
+    while kb > DOZE_KB {
+        if check.now() - began > 5000 {
+            check.abort("{why}: asleep, the supervisor has {kb} kB of memory")
+        }
+        check.pump(50)
+        kb = proc_number("/proc/{pid}/smaps_rollup", "Rss:")
+    }
+    let ran = proc_number("/proc/{pid}/status", "voluntary_ctxt_switches:")
+    check.pump(1500)
+    let after = proc_number("/proc/{pid}/status", "voluntary_ctxt_switches:")
+    if after != ran {
+        check.abort("{why}: asleep with nobody there, the supervisor ran {after - ran} times in 1.5 s")
+    }
+}
+
+// The number on the line of `file` that begins with `name`.
+fn proc_number(file: String, name: str) -> i64 {
+    let text = match read_text(file) {
+        ok(some(t)) => t,
+        _ => return i64.MAX,
+    }
+    for line in text.lines() {
+        if line.starts_with(name) {
+            return i64.parse(line.replace(name, "").replace("kB", "").trim()) ?? i64.MAX
+        }
+    }
+    return i64.MAX
 }
 
 // `deep-sleep` (D2662): the server's process ends once nobody's been on for `deep-sleep-after-seconds`,

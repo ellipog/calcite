@@ -536,7 +536,7 @@ As Java does, Calcite raises its limit on open files as far as the system lets i
 
 ## Deep sleep
 
-With `deep-sleep=true` in `calcite.properties`, the server shuts down while nobody is online and starts again when somebody joins. It's off by default. It's meant for machines that run many servers: on a new world, a server that was only paused (`pause-when-empty-seconds`) kept about 120 MB of memory, and one asleep about 11 MB. Neither used any measurable processor time.
+With `deep-sleep=true` in `calcite.properties`, the server shuts down while nobody is online and starts again when somebody joins. It's off by default. It's meant for machines that run many servers: on a new world, a server that was only paused (`pause-when-empty-seconds`) kept about 120 MB of memory, and one asleep on Linux under 0.1 MB. A server asleep on Linux uses no processor time at all until somebody connects. On macOS, or where the system forbids `execveat` or `memfd_create`, the whole supervisor stays in memory, which takes about 11 MB on Linux.
 
 Once nobody has been online for `deep-sleep-after-seconds`, the server saves and stops, as `stop` does. The [supervisor](#when-the-server-crashes) keeps running with the same process ID, so a hosting panel or a container still sees the server as running. While the server is asleep, the supervisor:
 

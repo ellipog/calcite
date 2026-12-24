@@ -536,7 +536,7 @@ calcite --check-world <folder>
 
 ## 深度休眠 {#deep-sleep}
 
-在 `calcite.properties` 中设置 `deep-sleep=true` 后，服务端会在无人在线时关闭，并在有玩家加入时重新启动。该功能默认关闭，适合在一台机器上运行许多服务端的场景：在新建的世界中，仅暂停（`pause-when-empty-seconds`）的服务端仍占用 120 MB 内存，休眠时只占用 11 MB。两者的处理器占用都低到测不出来。
+在 `calcite.properties` 中设置 `deep-sleep=true` 后，服务端会在无人在线时关闭，并在有玩家加入时重新启动。该功能默认关闭，适合在一台机器上运行许多服务端的场景：在新建的世界中，仅暂停（`pause-when-empty-seconds`）的服务端仍占用 120 MB 内存，而在 Linux 上休眠时占用不到 0.1 MB。在 Linux 上，休眠中的服务端在有人连接之前完全不占用处理器。在 macOS 上，或系统禁止 `execveat` 或 `memfd_create` 时，整个守护进程会留在内存中，在 Linux 上约占 11 MB。
 
 无人在线达到 `deep-sleep-after-seconds` 秒后，服务端会像执行 `stop` 一样存盘并停止。[守护进程](#when-the-server-crashes)继续以相同的进程 ID 运行，因此主机面板或容器仍会认为服务端正在运行。服务端休眠期间，守护进程会：
 
