@@ -9,9 +9,13 @@
 /// - `each_step`: every state a crash can leave between the folder before a step and after it: a new
 ///   file cut off, whole, and in place, before the first batch in it and after, then each file that
 ///   goes, one at a time.
-/// - `as_they_come`: many random steps with nothing waited for, so merges are under way at some. With
-///   some seeds the full saves' files are written while the journal goes on (CAL-3049, D2647).
-/// - `files_beside`: so in order, with each of those files either old or new after a crash, in any mix.
+/// `cal_3004_random` and `cal_3004_beside` run some of the parts, as all of them together take GitHub's Windows
+/// machine longer than one test may.
+///
+/// - `as_they_come`, in `cal_3004_random`: many random steps with nothing waited for, so merges are under way
+///   at some. With some seeds the full saves' files are written while the journal goes on (CAL-3049, D2647).
+/// - `files_beside`, in `cal_3004_beside` as are those up to `newer_stays`: so in order, with each of those
+///   files either old or new after a crash, in any mix.
 /// - `full_beside`: meanwhile a full journal goes on in new files and merges none.
 /// - `merge_beside`: a merge that was under way as they began to be written ends before, meanwhile, just
 ///   as they're written, or after, and a file always names the `level.dat` that's in the world.
@@ -57,8 +61,9 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
-import std.bytes.{u32_le}
-import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir, remove_dir_all, remove_file, rename, set_mode, temp_dir, write, write_parts}
+import std.bytes.{hex, u32_le}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write, write_parts}
+import std.hash.{sha256}
 import std.path.{file_name}
 import std.thread.{Task, sleep}
 import std.time.{Instant}
@@ -246,6 +251,8 @@ impl Server {
     fn start(dir: String, max_bytes: u64 = 3000, merge_from: u64 = 0) -> Server {
         make_dir_all("{dir}/world/players/data")!
         make_dir_all("{dir}/world/data/minecraft")!
+        // What `known` has seen.
+        make_dir_all("{dir}/checked")!
         var begun = Held {}
         for key in [LEVEL, PLAYER, SCORES] {
             write("{dir}/world/{key}", file_bytes(String(key), 0))!
@@ -482,6 +489,7 @@ impl Server {
     // The next start with the world's `level.dat` at the number `level`, and all else as it is: a
     // backup's, which is refused, or one the journal knows.
     fn with_level(self, what: String, files: List<(String, List<u8>)>, level: i32, backup: bool) {
+        if self.known(files, "{level} {backup}") { return }
         let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, with {self.numbers()} and level.dat at {level}"
         match self.restart(files, some(level)) {
             Recovery.Refused(why) => assert(backup and why.contains("isn't one the journal saw"), "{state}: refused: {why}"),
@@ -564,12 +572,40 @@ impl Server {
         return recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-23_20-00-00"), none, mut lines)
     }
 
+    // Whether a next start was checked with all of this before, `files` in the rescue folder and the world as it
+    // is, and with `how`. Many steps change nothing of what a crash finds, and Windows takes long over each start.
+    fn known(self, files: List<(String, List<u8>)>, how: String) -> bool {
+        var all = "{how} {self.replacing} {self.beside}".to_bytes()
+        for (name, bytes) in files {
+            all.extend(name.to_bytes())
+            all.extend(sha256(bytes))
+        }
+        if let (_, bytes) = self.stays { all.extend(sha256(bytes)) }
+        for key in [LEVEL, PLAYER, SCORES] { all.extend(sha256(read("{self.dir}/world/{key}")!)) }
+        if let ok(regions) = list("{self.dir}/world/entities") {
+            for name in regions {
+                all.extend(name.to_bytes())
+                all.extend(sha256(read("{self.dir}/world/entities/{name}")!))
+            }
+        }
+        let mark = "{self.dir}/checked/{hex(sha256(all))}"
+        if not exists(mark) {
+            write(mark, List<u8>())!
+            return false
+        }
+        let again = "{self.dir}/again"
+        let size = if exists(again) { metadata(again)!.size } else { 0 }
+        write_parts(again, [(size, [1u8])], false)!
+        return true
+    }
+
     // The next start after a crash that left `files` in the rescue folder: the world must hold `want`.
     fn crash(self, what: String, files: List<(String, List<u8>)>, want: Held) {
         let case = "{self.dir}/crash"
         var had = List<String>()
         for (name, bytes) in files { had.push("{name} ({bytes.len()})") }
         for mix in self.mixes() {
+            if self.known(files, "{mix} {want.files} {want.chunks}") { continue }
             let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, then a crash with {had.join(", ")}, and {mix} of {self.beside} in the world"
             match self.restart(files, none, mix) {
                 Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
@@ -643,6 +679,16 @@ impl Server {
     }
 }
 
+/// Says how many next starts were checked in the folders in `dir`, and how many weren't, as `Server.known` had
+/// seen them. If nearly all were seen before, it doesn't tell enough of them apart.
+pub fn count_starts(dir: String) {
+    var (checked, again) = (0, 0u64)
+    for e in walk(dir)! {
+        if file_name(e.path.copy()) == some(String("again")) { again += metadata(e.path)!.size } else if e.path.replace("\\", "/").contains("/checked/") { checked += 1 }
+    }
+    println("{checked} next starts checked, and {again} left out that were the same as one of them")
+}
+
 fn each_step(dir: String) {
     var s = Server.start(dir)
     s.every = true
@@ -663,7 +709,7 @@ fn each_step(dir: String) {
     s.close()
 }
 
-fn as_they_come(dir: String, seed: u64, beside: bool) {
+pub fn as_they_come(dir: String, seed: u64, beside: bool) {
     // With every other seed the journal is written again where it holds little.
     var s = Server.start(dir, merge_from: if seed % 2 == 0 { 1500 } else { 0 })
     var r = seed
@@ -698,7 +744,7 @@ fn as_they_come(dir: String, seed: u64, beside: bool) {
 
 // Full saves whose files are written while the journal goes on. A crash finds each of them as it was or
 // as it's written, in any mix, as the threads that write them end in any order.
-fn files_beside(dir: String) {
+pub fn files_beside(dir: String) {
     var s = Server.start(dir)
     s.every = true
     for round in 0..4 {
@@ -726,7 +772,7 @@ fn files_beside(dir: String) {
 // The number of its files.
 fn count(s: Server) -> usize { return journal_files(s.folder(), String("journal")).len() }
 
-fn full_beside(dir: String) {
+pub fn full_beside(dir: String) {
     var s = Server.start(dir)
     s.until("2 3")
     s.batch([LEVEL], [1])
@@ -745,14 +791,14 @@ fn full_beside(dir: String) {
 }
 
 // When a merge that was under way as a full save's files began to be written ends.
-enum Moment {
+pub enum Moment {
     Before
     Meanwhile
     AtTheEnd
     After
 }
 
-fn merge_beside(dir: String, moment: Moment) {
+pub fn merge_beside(dir: String, moment: Moment) {
     var s = Server.start(dir)
     s.until("2 3")
     // The world's `level.dat` is one that a file to be merged has.
@@ -793,7 +839,7 @@ fn merge_beside(dir: String, moment: Moment) {
     s.close()
 }
 
-fn files_fail(dir: String) {
+pub fn files_fail(dir: String) {
     let all: List<List<str>> = [[LEVEL], [PLAYER], [SCORES], [LEVEL, PLAYER, SCORES]]
     for failed in all {
         var s = Server.start("{dir}/{failed.len()}-{failed[0].replace("/", "-")}")
@@ -824,7 +870,7 @@ fn files_fail(dir: String) {
     }
 }
 
-fn prune_too_far(dir: String) {
+pub fn prune_too_far(dir: String) {
     var s = Server.start(dir)
     s.every = true
     s.batch([PLAYER], [1, 2, 3])
@@ -844,7 +890,7 @@ fn prune_too_far(dir: String) {
     s.close()
 }
 
-fn newer_stays(dir: String) {
+pub fn newer_stays(dir: String) {
     var s = Server.start(dir)
     s.until("2 3")
     assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
@@ -1552,17 +1598,6 @@ fn bad_file(dir: String) {
 pub fn main() {
     let dir = temp_dir()!
     each_step("{dir}/each")
-    for seed in 1u64..5 { as_they_come("{dir}/come-{seed}", seed, false) }
-    for seed in 5u64..11 { as_they_come("{dir}/come-{seed}", seed, true) }
-    files_beside("{dir}/beside")
-    full_beside("{dir}/full-beside")
-    merge_beside("{dir}/merge-before", Moment.Before)
-    merge_beside("{dir}/merge-meanwhile", Moment.Meanwhile)
-    merge_beside("{dir}/merge-end", Moment.AtTheEnd)
-    merge_beside("{dir}/merge-after", Moment.After)
-    files_fail("{dir}/files-fail")
-    prune_too_far("{dir}/too-far")
-    newer_stays("{dir}/newer")
     refused_beside("{dir}/refused-batch", Refusal.Batch)
     refused_beside("{dir}/refused-last", Refusal.LastBatch)
     refused_beside("{dir}/refused-full", Refusal.FullFile)
@@ -1590,6 +1625,7 @@ pub fn main() {
     provider("{dir}/provider-beside", true)
     read_while_written("{dir}/read")
     bad_file("{dir}/bad")
+    count_starts(dir)
     remove_dir_all(dir)!
     println("ok")
 }
