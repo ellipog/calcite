@@ -254,7 +254,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 
 方块、物品和实体交互使用客户端预算。取消方块或实体交互会跳过原本的操作。在 `"player_interact_entity"` 处理函数中，`entity_snapshot` 可以读取被点击的实体。
 
-客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，可选设 `cooldown_ticks`（0 到 72000）。物品会保留，沿用原冷却组。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
+客户端可以用任一只手发送 `"player_use_item"`，即使刚才与方块或实体的交互没有生效，因此不一定是对空气使用。检查 `hand`、`item` 和 `sneaking`。要替换原行为，将 `handled` 设为 true，物品会保留。无论是否设置 `handled`，都可以设 `cooldown_ticks`（0 到 72000），为物品的原冷却组开始冷却。冷却从使用开始时计算，并取代物品自身的冷却。取消优先，且不开始冷却。空手、旁观模式或冷却中不会触发此事件。SDK 的[物品技能](inventories.md#item-abilities)会做这些检查。
 
 `"player_swing"` 在服务器处理前报告客户端的挥手请求，给出主手、手中物品（如果有）和服务器记录的潜行状态。它不能取消。`"player_slot_change"` 可以拒绝切换快捷栏槽位，服务器会重发原槽位，且不会中断正在使用的物品。槽位为 0 到 8。
 

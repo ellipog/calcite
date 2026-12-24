@@ -1,0 +1,150 @@
+/// Checks where it rains near the edge between two biomes, which each block has its own of since 26.4, and which
+/// chunk is asked for to find out (CAL-3053). And that a player on flat ground asks for the same chunks as they
+/// walk and stand over the edges of chunks, by the quick way as by the whole one. `quick_ticks` has what falls,
+/// lies and hops in the rain.
+module test.cal_3053
+
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import registry.registries.{Registries}
+import rig.registries.{load_vanilla}
+import std.crypto.{RsaKey}
+import test.cal_2849.{flat_level, make_level}
+import test.support.hostile.{answer, load_vanilla_data, one_player, packet, stopped, Vanilla}
+import world.chunk.{BlockStates}
+import world.chunk_reads.{READ_BIOMES}
+import world.pos.{ChunkPos}
+import world.random_ticks.{TickPlace}
+import worldgen.facts.{Facts}
+import worldgen.temperature.{Temperatures}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic("cal_3053: {what}")
+    }
+}
+
+// A biome with rain up to x 7 of the chunk at 0, 0, and one without it from there on, over the edge to the next
+// chunk too. Fire, farmland and lightning ask by `raining_at`, and what's alive or falls by `rains_on`.
+fn rain_by_block(f: Facts, r: Registries) {
+    var level = make_level(f, r, 3053, false)
+    level.climate = some(Shared(Temperatures.of([0.8f32, 0.8f32], [false, false], [true, false])))
+    level.place = TickPlace { raining: true }
+    let all = [true, true].to_list()
+    check(level.fill_biomes(ChunkPos { x: 0, z: 0 }, (8, -64, 0), (15, 319, 15), 1u32, all.copy()) == 8 * 384 * 16, String("half the chunk doesn't get the other biome"))
+    check(level.fill_biomes(ChunkPos { x: 1, z: 1 }, (16, -64, 16), (31, 319, 31), 1u32, all) == 16 * 384 * 16, String("the chunk at 1, 1 doesn't get the other biome"))
+    var wet = 0
+    for x in 0..32 {
+        for z in 0..32 {
+            for y in [-60, -58, -45] {
+                let home = ChunkPos { x: x >> 4, z: z >> 4 }
+                let dry = (home.x == 0 and home.z == 0 and x >= 8) or (home.x == 1 and home.z == 1)
+                level.clear_reads()
+                let rains = match level.raining_at(x, y, z) {
+                    ok(v) => v,
+                    err(e) => panic("rain at {x}, {y}, {z}: {e.message}"),
+                }
+                check(rains == not dry, "it rains at {x}, {y}, {z}: {rains}")
+                check(level.rains_on(x, y, z) == rains, "it rains on what's at {x}, {y}, {z}: {not rains}")
+                let slots = level.read_slots()
+                for i in 0usize..4 {
+                    check(slots[4 + i] != READ_BIOMES or slots[i] == home.pack(), "the biome at {x}, {y}, {z} is asked of another chunk")
+                }
+                check(slots.contains(home.pack()), "no chunk is asked for the biome at {x}, {y}, {z}")
+                wet += if rains { 1 } else { 0 }
+            }
+        }
+    }
+    check(wet == 3 * (32 * 32 - 128 - 256), "it rains at {wet} blocks")
+    println("ok rain by block")
+}
+
+// The ground is known at once for a whole tick only where all its chunks are among the 4 last asked for, or
+// it's all in one.
+fn flat_at_once(f: Facts, r: Registries) {
+    let level = flat_level(f, r, 3053)
+    for (held, x, z, known) in [(0, 8, 8, true), (0, 15, 8, false), (1, 15, 8, false), (2, 15, 8, true), (3, 15, 15, false), (4, 15, 15, true), (4, 31, 15, false)] {
+        level.clear_reads()
+        for (i, (cx, cz)) in [(0, 0), (1, 0), (0, 1), (1, 1)].enumerate() {
+            if i32.wrap(i64.wrap(i)) < held {
+                _ = level.collision_state(cx * 16, -60, cz * 16)
+            }
+        }
+        let before = level.asked_chunks_snapshot()
+        check((level.flat_about_surface(x - 1, z - 1, x + 1, z + 1) != none) == known, "with {held} chunks asked for, the ground about {x}, {z} is known: {not known}")
+        check((known and held == 0) or level.asked_chunks_snapshot() == before, "with {held} chunks asked for, a look about {x}, {z} asks for more")
+    }
+    println("ok flat at once")
+}
+
+// What the chunk cache held and the tickets that reads left about the spawn, tick by tick, as a player walks over
+// the corner of four chunks and back along their edges, standing still for a while now and then. An effect has
+// every tick and move made the whole way.
+fn walked(v: Vanilla, whole: bool) -> List<String> {
+    let (made, alice) = one_player(v, RsaKey.generate(1024), "cal3053-{whole}", String("Alice"), disable_spawns: true)
+    var rig = made
+    for rule in ["spawn_mobs false", "advance_time false", "advance_weather false", "random_tick_speed 0"] {
+        rig.console("gamerule {rule}")
+    }
+    if whole {
+        rig.console(String("effect give Alice minecraft:luck infinite"))
+    }
+    var x = 12.5
+    var z = 13.1
+    rig.console("tp Alice {x} -60 {z}")
+    rig.tick()
+    rig.accept_pending(alice)
+    rig.tick_n(60)
+    var out = List<String>()
+    for (dx, dz, steps) in [(0.21, 0.17, 30), (-0.19, 0.0, 24), (0.0, -0.21, 20), (0.2, 0.19, 24), (0.0, -0.2, 20), (-0.13, 0.21, 20)] {
+        for step in 0..steps {
+            // 5 steps, then 3 ticks still.
+            if step % 8 < 5 {
+                x += dx
+                z += dz
+                rig.send(alice, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: z, flags: 1u8 }, State.Play))
+            }
+            // Without it the next move is a second one in the same tick, which ends the connection.
+            rig.send(alice, packet(ServerboundClientTickEnd {}, State.Play))
+            rig.tick_n(1)
+            var line = "at {x}, {z}: "
+            for cx in -1..=2 {
+                for cz in -1..=2 {
+                    let (slots, levels) = rig.server.chunk_reads_for_test(0, ChunkPos { x: cx, z: cz })
+                    if cx == -1 and cz == -1 {
+                        line.push_str("{slots}")
+                    }
+                    if not levels.is_empty() {
+                        line.push_str(" {cx},{cz} {levels}")
+                    }
+                }
+            }
+            out.push(line)
+        }
+        let there = answer(mut rig, "execute if entity @a[x={x},y=-60,z={z},distance=..0.01]")
+        check(there.contains("Test passed"), "Alice isn't at {x}, {z} after {out.len()} ticks: {answer(mut rig, String("data get entity Alice Pos"))}")
+    }
+    stopped(mut rig)
+    return out
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 2)) {
+        ok(made) => made,
+        err(e) => panic("facts: {e}"),
+    }
+    rain_by_block(f, r)
+    flat_at_once(f, r)
+    let v = load_vanilla_data()
+    let want = walked(v, true)
+    let got = walked(v, false)
+    for (i, line) in got.enumerate() {
+        check(line == want[i], "tick {i} of a player's walk:\n{line}\nand made the whole way\n{want[i]}")
+    }
+    println("ok walked, {got.len()} ticks")
+    println("ok")
+}

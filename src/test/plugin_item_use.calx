@@ -60,7 +60,7 @@ pub fn observed(ctx: RegionCtx, e: Event) ! AbiError {
     let err(readonly) = ctx.event_set_field("action", to_bytes(Tag.String(String("other")))) else fail AbiError { code: -19 }
     assert(readonly.code == STATUS_DENIED)
     if action == "projectile_release" or action == "fishing_cast" or action == "fishing_empty" {
-        assert(target > 0 and (try ctx.player_name(player)) == "Alex")
+        assert(target > 0 and (try ctx.player_name(player)) == (if item == "minecraft:ender_pearl" { "Steve" } else { "Alex" }))
     }
     let repairs = [
         Trigger { event: e.id, filters: [Filter.Sneaking(false)] },
@@ -201,6 +201,27 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
     assert(e.fields["handled"] == Tag.Byte(0) and e.fields["cooldown_ticks"] == Tag.Int(0))
     try ctx.log(LOG_LEVEL_INFO, "{name} {hand} {id}")
     if name == "Alex" { return }
+    let plain: i32 = match id {
+        "minecraft:feather" => 30,
+        "minecraft:ender_pearl" => if stack.contains("count") and stack["count"] == Tag.Int(3) { 50 } else { 0 },
+        "minecraft:goat_horn" => 25,
+        "minecraft:golden_apple" => if stack.contains("count") and stack["count"] == Tag.Int(3) { 60 } else { -1 },
+        "minecraft:paper" | "minecraft:clay_ball" | "minecraft:clock" => 35,
+        _ => 0,
+    }
+    if plain != 0 {
+        // Left to the server, with a cooldown of the plugin's or, below 0, none asked for.
+        if plain > 0 { try ctx.event_set_field("cooldown_ticks", to_bytes(Tag.Int(plain))) }
+        if id == "minecraft:paper" { try Event.cancel(ctx, true) }
+        if id == "minecraft:clay_ball" {
+            try ctx.inventory_set(try ctx.player_inventory(p), 0, to_bytes(parse_snbt("\{id:'minecraft:brick',count:1\}")!))
+        }
+        if id == "minecraft:clock" {
+            let menu = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3")
+            _ = try ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String(String("Clock"))))
+        }
+        return
+    }
     if id == "minecraft:compass" {
         let menu = try ctx.id_resolve(REGISTRY_MENU, "minecraft:generic_9x3")
         _ = try ctx.inventory_open_virtual(p, menu, to_bytes(Tag.String(String("Gear"))))
@@ -298,6 +319,86 @@ fn launched(rig: Rig, slot: usize) -> i32 {
         }
     }
     panic("no projectile on client")
+}
+
+// Uses the plugin asks a cooldown for and leaves to the server: each is done as usual, and its
+// client's told of one cooldown, the plugin's, never the item's own as well. Each cooldown is
+// over before the next use, as its end is told too. The pearl's entity ID.
+fn unhandled(rig: mut Rig, steve: usize) -> i32 {
+    rig.console("item replace entity Steve weapon.offhand with minecraft:stick")
+    // Nothing happens as it's used, but it has a cooldown now.
+    hold(mut rig, "feather")
+    request(mut rig, steve, 0, 200, [(String("minecraft:feather"), 30)], repeat: true)
+    check(mut rig, "if items entity Steve weapon.mainhand minecraft:feather")
+    rig.tick_n(30)
+    // Thrown, with the plugin's cooldown in place of the pearl's 20 ticks.
+    hold(mut rig, "ender_pearl 3")
+    request(mut rig, steve, 0, 202, [(String("minecraft:ender_pearl"), 50)])
+    let left = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:ender_pearl")
+    assert(left == "Test passed. Count: 2", "threw a pearl: {left}")
+    let pearl = launched(rig, steve)
+    rig.console("kill @e[type=minecraft:ender_pearl]")
+    assert(cooldowns_after(mut rig, steve, 55) == [(String("minecraft:ender_pearl"), 0)], "the pearl's cooldown ends once")
+    // Blown, with the plugin's in place of its instrument's, and let go of.
+    hold(mut rig, "goat_horn[minecraft:instrument=\"minecraft:ponder_goat_horn\"]")
+    request(mut rig, steve, 0, 203, [(String("minecraft:goat_horn"), 25)])
+    let blowing = rig.server.player_use_remaining(String("Steve")) ?? 0
+    assert(blowing > 100, "the horn is blown, {blowing} ticks left")
+    rig.send(steve, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 204 }, State.Play))
+    assert(cooldowns_after(mut rig, steve, 30) == [(String("minecraft:goat_horn"), 0)], "the horn's cooldown ends once")
+    // Eaten over 10 ticks: the plugin's cooldown runs from the start, and the end starts none, not
+    // even for a client that uses the other hand meanwhile, which vanilla's doesn't.
+    hold(mut rig, "golden_apple[minecraft:use_cooldown=\{seconds:1.0f\},minecraft:consumable=\{consume_seconds:0.5f\}] 3")
+    request(mut rig, steve, 0, 205, [(String("minecraft:golden_apple"), 60)])
+    request(mut rig, steve, 1, 210, [])
+    assert(cooldowns_after(mut rig, steve, 20).is_empty(), "the apple's own cooldown came too")
+    let apples = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:golden_apple")
+    assert(apples == "Test passed. Count: 2", "ate an apple: {apples}")
+    // The next one, which the plugin asks none for, has its own as it's eaten.
+    rig.tick_n(45)
+    request(mut rig, steve, 0, 206, [])
+    let eaten = cooldowns_after(mut rig, steve, 12)
+    assert(eaten == [(String("minecraft:golden_apple"), 20)], "the apple's own cooldown: {eaten}")
+    rig.tick_n(25)
+    // No cooldown for a use that's cancelled, nor for what the plugin put there instead.
+    hold(mut rig, "paper")
+    request(mut rig, steve, 0, 207, [])
+    hold(mut rig, "clay_ball")
+    request(mut rig, steve, 0, 208, [])
+    check(mut rig, "if items entity Steve weapon.mainhand minecraft:brick")
+    // A menu the plugin opened stops the use, and its cooldown still starts.
+    hold(mut rig, "clock[minecraft:use_cooldown=\{seconds:1.0f\}]")
+    request(mut rig, steve, 0, 209, [(String("minecraft:clock"), 35)])
+    var opened = 0
+    for (pid, bytes) in rig.clients[steve].play_bytes.copy()! {
+        if pid == ClientboundOpenScreen.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            opened = ClientboundOpenScreen.read(mut r)!.container_id
+        }
+    }
+    assert(opened != 0, "the clock opened a menu")
+    rig.send(steve, packet(ServerboundContainerClose { container_id: opened }, State.Play))
+    rig.tick_n(40)
+    return pearl
+}
+
+fn hold(rig: mut Rig, item: str) {
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:{item}")
+    rig.tick_n(3)
+}
+
+fn cooldowns_after(rig: mut Rig, slot: usize, ticks: i32) -> List<(String, i32)> {
+    rig.clients[slot].play_bytes = some([])
+    rig.tick_n(ticks)
+    var sent = List<(String, i32)>()
+    for (pid, bytes) in rig.clients[slot].play_bytes.copy()! {
+        if pid == ClientboundCooldown.id(State.Play) {
+            var r = Reader.new(bytes.copy())
+            let msg = ClientboundCooldown.read(mut r)!
+            sent.push((msg.group.to_string(), msg.duration))
+        }
+    }
+    return sent
 }
 
 fn scene(rig: mut Rig, active: bool) -> List<String> {
@@ -514,6 +615,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         rig.send(steve, packet(ServerboundContainerClose { container_id: opened }, State.Play))
         rig.tick_n(42)
     }
+    let pearl = if active { unhandled(mut rig, steve) } else { -1 }
     if active {
         rig.console("item replace entity Steve weapon.mainhand with minecraft:blaze_rod")
         rig.console("item replace entity Steve weapon.offhand with minecraft:blaze_rod")
@@ -593,6 +695,9 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("Steve 0 minecraft:snowball"), String("Steve 1 minecraft:snowball"),
         String("Steve 0 minecraft:ender_pearl"), String("Steve 1 minecraft:ender_pearl"), String("Steve 0 minecraft:snowball"),
         String("Steve 0 minecraft:bow"), String("Steve 0 minecraft:compass"), String("Steve 1 minecraft:compass"),
+        String("Steve 0 minecraft:feather"), String("Steve 0 minecraft:ender_pearl"), "action projectile_release {pearl} minecraft:ender_pearl",
+        String("Steve 0 minecraft:goat_horn"), String("Steve 0 minecraft:golden_apple"), String("Steve 1 minecraft:stick"), String("Steve 0 minecraft:golden_apple"),
+        String("Steve 0 minecraft:paper"), String("Steve 0 minecraft:clay_ball"), String("Steve 0 minecraft:clock"),
         String("action sprint_start -1 -"), String("action sprint_stop -1 -"), String("action sneak_start -1 -"),
         String("block"), String("gated"), String("entity"), String("swing"), String("shift offhand"), String("action sneak_stop -1 -"), String("action plate_press -1 -"), String("action jump -1 -"),
         "action mount {cart} -", String("action sneak_start -1 -"), "action dismount {cart} -", String("action sneak_stop -1 -"),
@@ -623,14 +728,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 54 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 64 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 54usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 64usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!

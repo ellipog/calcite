@@ -1036,7 +1036,7 @@ Before a player uses a held stack outside a targeted block or entity interaction
 | `item` | `item` | no | The held stack. |
 | `sneaking` | `bool` | no | Whether the server sees the player sneaking. |
 | `handled` | `bool` | yes | Set true to replace normal use. The server keeps the item and applies only the requested cooldown. |
-| `cooldown_ticks` | `i32` | yes | For a handled use, 0 for no cooldown or 1 to 72000 ticks for the stack's normal cooldown group. |
+| `cooldown_ticks` | `i32` | yes | 1 to 72000 to start a cooldown of that many ticks for the stack's normal group, handled or not. It starts with the use and replaces the item's own cooldown. 0 starts none, and a normal use keeps the item's own. |
 
 ## player_crafted
 

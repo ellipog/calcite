@@ -272,7 +272,40 @@ fn ref_equal(a: f64, b: f64) -> bool {
     return (a - b).abs() < 1.0e-5
 }
 
-fn ref_move_by(body: mut Body, f: Facts, m: MovementStates, t: BodyFacts, blocks: TestWorld, dx: f64, dy: f64, dz: f64, with_fall: bool) {
+// 26.4's `applyEffectsFromBlocks` once what it's inside has acted on it: the moves' rise summed,
+// then `updateFallDistanceAndCheckFallDamage`, whose landing is the block's `fallOn`, farmland's
+// draw or a honey block's slide and event 54, then `HIT_GROUND` of the block it stands on.
+fn ref_fall(body: mut Body, f: Facts, t: BodyFacts, blocks: TestWorld, moves: List<Movement>, acted: mut List<Acted>, acted_after: mut List<usize>, sounds: mut List<EntitySound>) {
+    if not body.owned {
+        return
+    }
+    let (ex, ey, ez) = body.on_pos(f, t, blocks, 0.2f32)
+    let effect = blocks.collision_state(ex, ey, ez) ?? 0
+    var dy = 0.0
+    for mv in moves {
+        dy = dy + (mv.to.1 - mv.from.1)
+    }
+    let fell = body.fall_check(dy) else return
+    if f.is_a(f.block(effect), String("FarmlandBlock")) {
+        acted.push(Acted.FarmlandFall(fell))
+        acted_after.push(sounds.len())
+    } else if f.is_a(f.block(effect), String("HoneyBlock")) {
+        if not body.extras.contains("Silent") {
+            sounds.push(EntitySound { sound: String("block.honey_block.slide"), x: body.x, y: body.y, z: body.z, volume: 1.0f32, pitch: 1.0f32, source: body.sound_source })
+        }
+        acted.push(Acted.Event(54i8))
+        acted_after.push(sounds.len())
+    }
+    var landed_on = effect
+    if let (bx, by, bz) = body.support {
+        landed_on = blocks.collision_state(bx, by, bz) ?? 0
+    }
+    let by_it = EventSource { id: body.id, uuid: some(body.uuid), dampens: body.dampens }
+    acted.push(Acted.GameEventBy((String("minecraft:hit_ground"), (body.x, body.y, body.z), some(landed_on), by_it, true)))
+    acted_after.push(sounds.len())
+}
+
+fn ref_move_by(body: mut Body, f: Facts, m: MovementStates, t: BodyFacts, blocks: TestWorld, dx: f64, dy: f64, dz: f64) {
     body.hit_ground = none
     body.bounced_on = none
     body.honey_fell = false
@@ -321,21 +354,6 @@ fn ref_move_by(body: mut Body, f: Facts, m: MovementStates, t: BodyFacts, blocks
     }
     let (ex, ey, ez) = body.on_pos(f, t, blocks, 0.2f32)
     let effect = blocks.collision_state(ex, ey, ez) ?? 0
-    if with_fall {
-        if let fell = body.fall_check(pos_dy) {
-            body.fell_on = some((fell, effect))
-            var landed_on = effect
-            if let (bx, by, bz) = body.support {
-                landed_on = blocks.collision_state(bx, by, bz) ?? 0
-            }
-            body.hit_ground = some(landed_on)
-            if f.is_a(f.block(effect), String("FarmBlock")) {
-                body.farmland_fall = some((fell, ex, ey, ez))
-            } else if f.is_a(f.block(effect), String("HoneyBlock")) {
-                body.honey_fell = true
-            }
-        }
-    }
     if body.removed {
         return
     }
@@ -480,6 +498,7 @@ fn ref_tnt_blocks_act(p: mut PrimedTnt, f: Facts, t: BodyFacts, blocks: TestWorl
             _ => {},
         }
     }
+    ref_fall(mut p.body, f, t, blocks, moves, mut p.acted, mut p.acted_after, mut sounds)
     let rained = p.body.in_rain(blocks)
     let freezing = p.body.extras.contains("TicksFrozen")
     p.body.after_inside(true, was, freezing, rained, mut sounds)
@@ -514,7 +533,7 @@ fn ref_tnt_tick(p: mut PrimedTnt, f: Facts, m: MovementStates, t: BodyFacts, blo
     }
     p.body.vy = p.body.vy - p.body.gravity_now()
     let (vx, vy, vz) = (p.body.vx, p.body.vy, p.body.vz)
-    ref_move_by(mut p.body, f, m, t, blocks, vx, vy, vz, true)
+    ref_move_by(mut p.body, f, m, t, blocks, vx, vy, vz)
     for (a, heard) in p.body.moved_acts(f, t, blocks, false, mut sounds) {
         p.acted.push(a.copy())
         p.acted_after.push(heard)
@@ -546,7 +565,7 @@ fn ref_tnt_tick(p: mut PrimedTnt, f: Facts, m: MovementStates, t: BodyFacts, blo
         }
         for (event, at) in p.body.take_posted() {
             let made_by = EventSource { id: p.body.id, uuid: some(p.body.uuid) }
-            p.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by)))
+            p.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by, true)))
             p.acted_after.push(sounds.len())
         }
     }
@@ -730,23 +749,7 @@ fn ref_item_blocks_act(it: mut ItemEntity, f: Facts, t: BodyFacts, types: Damage
             },
         }
     }
-    if it.body.owned {
-        var move_dy = 0.0
-        for mv in moves {
-            move_dy = move_dy + (mv.to.1 - mv.from.1)
-        }
-        it.body.check_fall_now(f, t, blocks, move_dy)
-        if let (a, heard) = it.body.honey_fall_act(mut sounds) {
-            it.acted.push(a)
-            it.acted_after.push(heard)
-        }
-        if let st = it.body.hit_ground.take() {
-            let by = it.body.event_source(none)
-            let at = (it.body.x, it.body.y, it.body.z)
-            it.acted.push(Acted.GameEventBy((String("minecraft:hit_ground"), at, some(st), by)))
-            it.acted_after.push(sounds.len())
-        }
-    }
+    ref_fall(mut it.body, f, t, blocks, moves, mut it.acted, mut it.acted_after, mut sounds)
     let rained = it.body.in_rain(blocks)
     let freezing = it.body.extras.contains("TicksFrozen")
     it.body.after_inside(immune, was, freezing, rained, mut sounds)
@@ -781,7 +784,7 @@ fn ref_item_tick(it: mut ItemEntity, f: Facts, m: MovementStates, t: BodyFacts, 
     _ = it.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
     for (event, at) in it.body.take_posted() {
         let made_by = EventSource { id: it.body.id, uuid: some(it.body.uuid), dampens: it.body.dampens }
-        it.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by)))
+        it.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by, true)))
         it.acted_after.push(sounds.len())
     }
     if it.body.fire > 0 {
@@ -848,7 +851,7 @@ fn ref_item_tick(it: mut ItemEntity, f: Facts, m: MovementStates, t: BodyFacts, 
         ref_item_blocks_act(mut it, f, t, types, items, blocks, moves, mut sounds)
     } else {
         let (vx, vy, vz) = (it.body.vx, it.body.vy, it.body.vz)
-        ref_move_by(mut it.body, f, m, t, blocks, vx, vy, vz, false)
+        ref_move_by(mut it.body, f, m, t, blocks, vx, vy, vz)
         for (a, heard) in it.body.moved_acts(f, t, blocks, false, mut sounds) {
             it.acted.push(a.copy())
             it.acted_after.push(heard)
@@ -880,7 +883,7 @@ fn ref_item_tick(it: mut ItemEntity, f: Facts, m: MovementStates, t: BodyFacts, 
     let any = it.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
     for (event, at) in it.body.take_posted() {
         let made_by = EventSource { id: it.body.id, uuid: some(it.body.uuid), dampens: it.body.dampens }
-        it.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by)))
+        it.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by, true)))
         it.acted_after.push(sounds.len())
     }
     it.body.needs_sync = it.body.needs_sync or any
@@ -1028,7 +1031,7 @@ fn acted_tag(a: Acted) -> String {
         Acted.Pressed((x, y, z)) => "Press({x},{y},{z})",
         Acted.Missing(s) => "Miss({len_str(s)})",
         Acted.Event(v) => "Event({v})",
-        Acted.GameEventBy((name, (x, y, z), st, src)) => "GE({len_str(name)},{x.to_bits()},{y.to_bits()},{z.to_bits()},{st},{event_source_tag(src)})",
+        Acted.GameEventBy((name, (x, y, z), st, src, asked)) => "GE({len_str(name)},{x.to_bits()},{y.to_bits()},{z.to_bits()},{st},{event_source_tag(src)},{asked})",
         Acted.GameEventByRider((name, (x, y, z))) => "GER({len_str(name)},{x.to_bits()},{y.to_bits()},{z.to_bits()})",
         Acted.Travel(tr) => "Travel({portal_process_tag(tr.portal)},{tr.x.to_bits()},{tr.y.to_bits()},{tr.z.to_bits()},{tr.width.to_bits()},{tr.height.to_bits()},{tr.fall.to_bits()},{tr.y_rot.to_bits()},{tr.x_rot.to_bits()},{tr.vx.to_bits()},{tr.vy.to_bits()},{tr.vz.to_bits()},{tr.goes},{tag_canonical(tr.saved)},{i32_list_tag(tr.riders)},{tr.centred},{tr.walks_on_snow},{tr.falling_block},{tr.stands_on_lava})",
         Acted.Gateway(((x, y, z), (cx, cy, cz))) => "GW({x},{y},{z},{cx},{cy},{cz})",
@@ -1072,6 +1075,7 @@ fn acted_tag(a: Acted) -> String {
         Acted.Rail((x, y, z)) => "Rail({x},{y},{z})",
         Acted.Crits((x, y, z)) => "Crits({x.to_bits()},{y.to_bits()},{z.to_bits()})",
         Acted.PassedFall((dist, mult, stal)) => "PassedFall({dist.to_bits()},{mult.to_bits()},{stal})",
+        Acted.FarmlandFall(fell) => "FarmlandFall({fell.to_bits()})",
     }
 }
 
@@ -1081,7 +1085,7 @@ fn test_acted_serializer_negative_controls() {
     let careful_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((3i64, 4i64)), spectator: false, player: false, careful: true, dampens: false, responsible: some((5i64, 6i64)), living: false, consumed: false, removed: false }
     let owner_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((9i64, 4i64)), spectator: false, player: false, careful: false, dampens: false, responsible: some((5i64, 6i64)), living: false, consumed: false, removed: false }
     let resp_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((3i64, 4i64)), spectator: false, player: false, careful: false, dampens: false, responsible: none, living: false, consumed: false, removed: false }
-    check(acted_tag(Acted.GameEventBy((String("step"), (1.0, 2.0, 3.0), none, base_src))) != acted_tag(Acted.GameEventBy((String("step"), (1.0, 2.0, 3.0), none, damp_src))), "negative control: EventSource.dampens must affect GameEventBy tag")
+    check(acted_tag(Acted.GameEventBy((String("step"), (1.0, 2.0, 3.0), none, base_src, true))) != acted_tag(Acted.GameEventBy((String("step"), (1.0, 2.0, 3.0), none, damp_src, true))), "negative control: EventSource.dampens must affect GameEventBy tag")
     check(acted_tag(Acted.SensorStep(((1, 2, 3), (1.0, 2.0, 3.0), base_src))) != acted_tag(Acted.SensorStep(((1, 2, 3), (1.0, 2.0, 3.0), careful_src))), "negative control: EventSource.careful must affect SensorStep tag")
     check(acted_tag(Acted.Plate(((1, 2, 3), base_src))) != acted_tag(Acted.Plate(((1, 2, 3), owner_src))), "negative control: EventSource.owner must affect Plate tag")
     check(acted_tag(Acted.Plate(((1, 2, 3), base_src))) != acted_tag(Acted.Plate(((1, 2, 3), resp_src))), "negative control: EventSource.responsible must affect Plate tag")
@@ -1665,6 +1669,11 @@ pub fn main() {
     check_tnt_scenario("tnt_honey", f, m, t, w_honey, 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, 80, false, false, 60)
     check_tnt_scenario("tnt_honey_silent", f, m, t, w_honey, 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, 80, false, true, 60)
     check_item_scenario("item_honey", f, m, t, types, w_honey, "minecraft:stone", 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, false, false, 0, 60)
+
+    // And farmland, which draws as each lands on it (CAL-3046).
+    let w_farm = TestWorld { floor_y: 0, floor_state: state_of(f, "minecraft:farmland") }
+    check_tnt_scenario("tnt_farmland", f, m, t, w_farm, 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, 80, false, false, 60)
+    check_item_scenario("item_farmland", f, m, t, types, w_farm, "minecraft:stone", 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, false, false, 0, 60)
 
     // 8. Still & flowing water
     var w_water = TestWorld { floor_y: 0, floor_state: stone }

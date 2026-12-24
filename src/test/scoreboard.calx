@@ -5,10 +5,12 @@
 /// formats as they're sent, and as they're read with the registries (CAL-1025).
 module test.scoreboard
 
+import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import rig.registries.{load_vanilla}
 import server.log.{Entry}
+import world.lent_world.{LentBoard}
 import world.scoreboard.{Change, Objective, RULE_ALWAYS, RULE_NEVER, RULE_OTHER_TEAMS, RULE_OWN_TEAM, Scoreboard, color_rgb, custom_criteria, format_on_wire, read_only, slot_name, team_pushes}
 
 fn check(got: String, want: String) {
@@ -131,7 +133,8 @@ fn rules() {
     check("{board.allied(String("Bot"), String("Mate"))} {board.allied(String("Bot"), String("Eve"))} {board.allied(String("Zed"), String("Zed"))}", "true false false")
     let mob = String("00000000-0000-0001-0000-000000000002")
     _ = board.add_for(String("killedByTeam.red"), String("00000000-0000-0003-0000-000000000004"), none, 1)
-    check("{board.uuid_holders()}", "[(3, 4), (1, 2)]")
+    let uuids = board.uuid_holders()
+    check("{uuids.len()} {uuids.contains((3, 4))} {uuids.contains((1, 2))}", "2 true true")
     let (scores, left) = board.entity_removed(mob.copy())
     check("{scores} {left}", "false some(red)")
     check("{board.team(mob.copy()) == none} {board.teams[String("red")].players.len()}", "true 2")
@@ -201,6 +204,7 @@ pub fn main() {
     unread()
     formats_read()
     orphans()
+    lends()
     println("ok")
 }
 
@@ -280,4 +284,150 @@ fn formats_read() {
     check(snbt(s.scores["p"]["a"].format), String("none"))
     check(snbt(s.scores["q"]["a"].format), String("none"))
     check(snbt(s.scores["r"]["a"].format), String(#"{type:"minecraft:fixed",value:"x"}"#))
+}
+
+// A cheap random, a step of a linear congruential generator.
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self, n: u64) -> u64 {
+        self.s = self.s * 6364136223846793005u64 + 1442695040888963407u64
+        return (self.s >> 33) % n
+    }
+}
+
+// The loot reads `lent` where `board` has them: the same score of each objective and the same team
+// for every one of `people`, and the same UUIDs as every name read again.
+fn agrees(board: Scoreboard, lent: LentBoard, people: List<String>, step: i32) {
+    var uuids = Set<(i64, i64)>()
+    for name in people {
+        for objective in ["a", "b", "c"] {
+            let want = board.score_value(name.copy(), String(objective))
+            let got = lent.score(name, String(objective))
+            if got != want {
+                panic("step {step}: {name}'s score of {objective} is lent as {got}, not {want}")
+            }
+        }
+        let team = board.team_name(name.copy())
+        if lent.team(name) != team {
+            panic("step {step}: {name}'s team is lent as {lent.team(name)}, not {team}")
+        }
+        if let u = Uuid.parse(name.copy()) {
+            if board.scores.contains(name) or board.team_of.contains(name) {
+                uuids.insert((u.most, u.least))
+            }
+        }
+        let full = board.team(name.copy())
+        let alone = board.team_alone(name.copy())
+        if (full == none) != (alone == none) {
+            panic("step {step}: {name}'s team is there one way only")
+        }
+        if let f = full {
+            let t = alone!
+            if t.name != f.name or t.color != f.color or t.serial != f.serial or t.friendly_fire != f.friendly_fire or not t.players.is_empty() {
+                panic("step {step}: {name}'s team {f.name} isn't the same without its players")
+            }
+        }
+    }
+    let kept = board.uuid_holders()
+    if kept.len() != uuids.len() {
+        panic("step {step}: {kept.len()} UUIDs kept, not {uuids.len()}")
+    }
+    for u in uuids {
+        if not kept.contains(u) or not board.holds_uuid(u) {
+            panic("step {step}: the UUID {u} isn't kept")
+        }
+    }
+}
+
+// The scoreboard as it's lent the levels' loot, made again only for the holders changed since, is
+// what it is lent whole after any changes, with the UUIDs kept as they come and go, a UUID by two
+// names among them, and after an older copy is put back, as a dry run puts it.
+fn lends() {
+    var people = List<String>()
+    for i in 0..40 {
+        people.push(if i % 2 == 0 { "#h{i}" } else { Uuid.new(7, i64(i)).to_string() })
+    }
+    // Two names of one UUID.
+    people.push(String("0-0-0-0-9"))
+    people.push(String("00000000-0000-0000-0000-000000000009"))
+    var board = Scoreboard.fresh()
+    for objective in ["a", "b", "c"] {
+        board.create(Objective { name: String(objective), criteria: String("dummy"), display_name: Tag.Str(String(objective)) })
+    }
+    board.add_team(String("red"))
+    board.add_team(String("blue"))
+    var dice = Dice { s: 42 }
+    var lent = board.lend(none, 0)
+    var at = board.stamp()
+    var older: (Scoreboard, Shared<LentBoard>, u64)? = none
+    for step in 0..6000 {
+        let name = people[usize.wrap(dice.next(u64(people.len())))].copy()
+        let objective = String(["a", "b", "c"][usize.wrap(dice.next(3))])
+        match dice.next(24) {
+            0 => _ = board.reset_all(name),
+            1 => _ = board.reset_one(name, objective),
+            2 => _ = board.entity_removed(name),
+            3 => _ = board.leave_team(name),
+            4 => _ = board.join_team(name, String("red")),
+            5 => _ = board.join_team(name, String("blue")),
+            6 => {
+                if dice.next(8) == 0 {
+                    board.remove_team(String("red"))
+                    board.add_team(String("red"))
+                }
+            },
+            7 => {
+                if dice.next(8) == 0 {
+                    _ = board.remove(String("c"))
+                    board.create(Objective { name: String("c"), criteria: String("dummy"), display_name: Tag.Str(String("c")) })
+                }
+            },
+            8 => _ = board.add_for(String("dummy"), name, none, 1),
+            9 => {
+                // Past `MOST_CHANGED`, more changes than are kept by name.
+                if dice.next(16) == 0 {
+                    for k in 0usize..1100 {
+                        _ = board.touch(people[k % people.len()].copy(), objective.copy())
+                    }
+                }
+            },
+            10 => {
+                if older == none {
+                    older = some((board.copy(), lent.copy(), at))
+                }
+            },
+            11 => {
+                if let (b, l, a) = older.take() {
+                    let read = board.uuid_stamp()
+                    board = b
+                    board.uuids_after(read)
+                    if board.uuid_stamp() <= read {
+                        panic("what was read of the scoreboard replaced would be kept")
+                    }
+                    lent = l
+                    at = a
+                }
+            },
+            _ => {
+                let fresh = board.touch(name.copy(), objective.copy())
+                _ = board.set_value(name, objective, i32.wrap(i64.wrap(dice.next(100))), none, fresh)
+            },
+        }
+        if dice.next(3) == 0 {
+            lent = board.lend(some(lent.copy()), at)
+            at = board.stamp()
+            agrees(board, lent.value, people, step)
+        }
+    }
+    // What was lent another time than last is lent whole.
+    var apart = board.copy()
+    agrees(board, apart.lend(some(lent.copy()), 1).value, people, -1)
+    // Nothing changed, it's what was lent.
+    lent = board.lend(some(lent.copy()), at)
+    agrees(board, lent.value, people, -2)
+    let again = board.lend(some(lent.copy()), at)
+    agrees(board, again.value, people, -3)
 }
