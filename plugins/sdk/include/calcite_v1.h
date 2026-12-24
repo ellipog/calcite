@@ -3378,10 +3378,11 @@ CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, ui
  * without one, `game_time`, `fixed` where the day stands still, and `bright` where the sky is
  * light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the
  * `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a
- * flag as a byte. `settings` has `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`,
- * `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which
- * is 1 where it can rain. `border` has `damage` for each block past `buffer`, `warning_distance`
- * and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its
+ * flag as a byte. `settings` has `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`,
+ * `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`,
+ * `flat`, `structures`, which is 1 where structures are made, and `weather`, which is 1 where it
+ * can rain. `border` has `damage` for each block past `buffer`, `warning_distance` and
+ * `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its
  * generator would have it at, where the world was given none. `chunks` has the chunks that are
  * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
  * `bad_argument` for another part. (ID 385)
