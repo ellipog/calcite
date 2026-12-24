@@ -4781,7 +4781,8 @@ CALCITE_V1_IMPORT("block_facts") int32_t calcite_v1_block_facts(uint64_t ctx, ui
 CALCITE_V1_IMPORT("block_look") int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
 /* Does something to a block as the game does it, when the step that made the call ends, in turn
  * with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something
- * else than what's here. (ID 583)
+ * else than what's here. Without `console`, `data` returns `denied` for the blocks
+ * `block_entity_nbt_merge` does. (ID 583)
  */
 CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
 /* What a block would drop if it were broken, without breaking it. What's left to chance is drawn

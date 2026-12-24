@@ -376,7 +376,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 ## block_act
 
-ゲームと同じやり方でブロックに何かをします。呼び出したステップが終わるときに、その呼び出しが置くブロックと順番どおりに行われます。`block_set` と同じ値を返し、ここにないものには `bad_argument` を返します。
+ゲームと同じやり方でブロックに何かをします。呼び出したステップが終わるときに、その呼び出しが置くブロックと順番どおりに行われます。`block_set` と同じ値を返し、ここにないものには `bad_argument` を返します。`console` がない場合、`data` は `block_entity_nbt_merge` と同じブロックに対して `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

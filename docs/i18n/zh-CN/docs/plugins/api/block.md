@@ -376,7 +376,7 @@ int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_p
 
 ## block_act
 
-像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。返回值与 `block_set` 相同，对此处没有的内容返回 `bad_argument`。
+像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。返回值与 `block_set` 相同，对此处没有的内容返回 `bad_argument`。没有 `console` 时，`data` 对与 `block_entity_nbt_merge` 相同的方块返回 `denied`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
