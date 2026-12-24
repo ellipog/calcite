@@ -2355,6 +2355,34 @@ Vatten eller lava som inte fylls på längre är på väg att sjunka eller torka
 | `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 
+## world_load
+
+En värld öppnades medan servern kör. Händelsen utlöses när anropet som öppnade den är över, även för pluginen som gjorde det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `name` | `str` | nej | Dess id. |
+| `plugin` | `str` | nej | Id för pluginen som öppnade den. |
+
+## world_unload
+
+En värld stängdes medan servern kör, och finns inte längre. Händelsen utlöses när anropet som stängde den är över, även för pluginen som gjorde det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Handtaget den hade. |
+| `name` | `str` | nej | Dess id. |
+| `plugin` | `str` | nej | Id för pluginen som stängde den. |
+
 ## lectern_take
 
 En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.

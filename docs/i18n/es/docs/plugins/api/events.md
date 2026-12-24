@@ -2355,6 +2355,34 @@ Agua o lava que ya no recibe más está a punto de bajar o secarse. Cancelarlo l
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 
+## world_load
+
+Se abrió un mundo mientras el servidor funciona. Se dispara cuando termina la llamada que lo abrió, también para el plugin que lo hizo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `name` | `str` | no | Su ID. |
+| `plugin` | `str` | no | El ID del plugin que lo abrió. |
+
+## world_unload
+
+Se cerró un mundo mientras el servidor funciona, y ya no existe. Se dispara cuando termina la llamada que lo cerró, también para el plugin que lo hizo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El identificador que tenía. |
+| `name` | `str` | no | Su ID. |
+| `plugin` | `str` | no | El ID del plugin que lo cerró. |
+
 ## lectern_take
 
 Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
