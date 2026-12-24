@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | The chunk's Z coordinate. |
 
 Returns 0 on success.
+
+## connection_resend_light
+
+Sends a translated client the light of some sections of a chunk it has once more, for one that's shown another block in the place of one it doesn't know. A client works out the light around a block that changes by itself, from the block it's shown, so a lamp shown as one that gives no light stays dark. After a successful call the client is sent a `light_update` with the sky and block light of those sections, once the light engine has taken in everything that changed before the call, most often in the next tick. It reaches the plugin as a frame like any other. Calls for the same chunk before then are sent as one, with every section from the lowest to the highest asked for. Nothing is sent for a chunk the client doesn't have, or one more than 33 from the player on either axis. Returns `bad_argument` if `highest_section` is below `lowest_section`, `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.22 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `chunk_x` | `i32` | The chunk's X coordinate, the block X divided by 16 and rounded down. |
+| `chunk_z` | `i32` | The chunk's Z coordinate. |
+| `lowest_section` | `i32` | The lowest section's Y coordinate, the block Y divided by 16 and rounded down. The one below the world has light too, and what's further down is left out. |
+| `highest_section` | `i32` | The highest section's Y coordinate. The one above the world has light too, and what's further up is left out. |
+
+Returns 0 on success.

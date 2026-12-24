@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | 区块的 Z 坐标。 |
 
 成功时返回 0。
+
+## connection_resend_light
+
+将转译客户端已有区块中部分区段的光照再发送一次，用于以其他方块代替其不认识的方块来显示的客户端。客户端会根据所显示的方块自行计算发生变化的方块周围的光照，因此显示为不发光方块的灯会一直是暗的。调用成功后，一旦光照引擎处理完调用之前的所有变化，多数情况下在下一刻，客户端就会收到一个 `light_update`，其中包含这些区段的天空光照和方块光照。它像其他包一样作为帧到达插件。在此之前对同一区块的多次调用会合并为一次发送，包含所请求的最低区段到最高区段之间的所有区段。对于客户端没有的区块，或在任一轴上距玩家超过 33 的区块，不会发送任何内容。`highest_section` 低于 `lowest_section` 时返回 `bad_argument`，在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.22 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+| `chunk_x` | `i32` | 区块的 X 坐标，即方块 X 除以 16 并向下取整。 |
+| `chunk_z` | `i32` | 区块的 Z 坐标。 |
+| `lowest_section` | `i32` | 最低区段的 Y 坐标，即方块 Y 除以 16 并向下取整。世界正下方的区段也有光照，更低的部分会被略去。 |
+| `highest_section` | `i32` | 最高区段的 Y 坐标。世界正上方的区段也有光照，更高的部分会被略去。 |
+
+成功时返回 0。

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 22u
 #define CALCITE_V1_ABI_VERSION 0x10016u
-#define CALCITE_V1_FN_COUNT 423u
+#define CALCITE_V1_FN_COUNT 424u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2243,6 +2243,7 @@ typedef struct CalciteHostV1 {
     int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
     int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*connection_resend_light)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4168,6 +4169,20 @@ CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, 
  * `stale_handle` for another connection. (ID 422)
  */
 CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+/* Sends a translated client the light of some sections of a chunk it has once more, for one that's
+ * shown another block in the place of one it doesn't know. A client works out the light around a
+ * block that changes by itself, from the block it's shown, so a lamp shown as one that gives no
+ * light stays dark. After a successful call the client is sent a `light_update` with the sky and
+ * block light of those sections, once the light engine has taken in everything that changed before
+ * the call, most often in the next tick. It reaches the plugin as a frame like any other. Calls
+ * for the same chunk before then are sent as one, with every section from the lowest to the
+ * highest asked for. Nothing is sent for a chunk the client doesn't have, or one more than 33 from
+ * the player on either axis. Returns `bad_argument` if `highest_section` is below
+ * `lowest_section`, `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection
+ * with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and
+ * auth-provider calls, and `stale_handle` for another connection. (ID 423)
+ */
+CALCITE_V1_IMPORT("connection_resend_light") int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

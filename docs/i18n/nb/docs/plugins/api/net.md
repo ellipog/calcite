@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | Chunkens Z-koordinat. |
 
 Returnerer 0 når kallet lykkes.
+
+## connection_resend_light
+
+Sender en oversatt klient lyset i noen seksjoner av en chunk den har, én gang til, for en som får se en annen blokk i stedet for en den ikke kjenner. En klient regner selv ut lyset rundt en blokk som endrer seg, ut fra blokken den får se, så en lampe som vises som en blokk uten lys, forblir mørk. Etter et vellykket kall får klienten en `light_update` med himmellyset og blokklyset i de seksjonene, så snart lysmotoren har tatt med alt som endret seg før kallet, som oftest i neste tick. Den når pluginen som en frame som alle andre. Kall for samme chunk før det sendes som ett, med alle seksjonene fra den laveste til den høyeste det ble spurt om. Ingenting sendes for en chunk klienten ikke har, eller en mer enn 33 fra spilleren langs en av aksene. Gir `bad_argument` hvis `highest_section` er lavere enn `lowest_section`, `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke tok tilkoblingen med `connection_translate`, `wrong_phase` utenfor play og ved `closed`, `accepted` og autentiseringsleverandørkall, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.22 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blokkens X delt på 16 og rundet ned. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+| `lowest_section` | `i32` | Y-koordinaten til den laveste seksjonen, blokkens Y delt på 16 og rundet ned. Den rett under verdenen har også lys, og det som ligger lenger nede, utelates. |
+| `highest_section` | `i32` | Y-koordinaten til den høyeste seksjonen. Den rett over verdenen har også lys, og det som ligger lenger oppe, utelates. |
+
+Returnerer 0 når kallet lykkes.

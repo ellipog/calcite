@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | Chunkens Z-koordinat. |
 
 Returnerar 0 vid framgång.
+
+## connection_resend_light
+
+Skickar en översatt klient ljuset i några sektioner av en chunk den har en gång till, för en som får se ett annat block i stället för ett den inte känner till. En klient räknar själv ut ljuset runt ett block som ändras, utifrån blocket den får se, så en lampa som visas som ett block utan ljus förblir mörk. Efter ett lyckat anrop får klienten en `light_update` med himmelsljuset och blockljuset i de sektionerna, så snart ljusmotorn har tagit med allt som ändrades före anropet, oftast i nästa tick. Den når pluginet som en frame som alla andra. Anrop för samma chunk dessförinnan skickas som ett, med alla sektioner från den lägsta till den högsta som efterfrågades. Inget skickas för en chunk som klienten inte har, eller en mer än 33 från spelaren längs någon av axlarna. Ger `bad_argument` om `highest_section` är lägre än `lowest_section`, `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.22 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blockets X delat med 16 och avrundat nedåt. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+| `lowest_section` | `i32` | Den lägsta sektionens Y-koordinat, blockets Y delat med 16 och avrundat nedåt. Den precis under världen har också ljus, och det som ligger längre ned utelämnas. |
+| `highest_section` | `i32` | Den högsta sektionens Y-koordinat. Den precis ovanför världen har också ljus, och det som ligger längre upp utelämnas. |
+
+Returnerar 0 vid framgång.

@@ -1,10 +1,11 @@
 /// Checks `connection_resend`: the client is sent its inventory once more at once, and every chunk it
 /// has, nearest first, with what they hold by then, while it keeps them. So what changes in them is sent
-/// meanwhile, and no entity in them is taken away. And `connection_resend_chunk`, which does it for one chunk.
+/// meanwhile, and no entity in them is taken away. And `connection_resend_chunk`, which does it for one chunk,
+/// and `connection_resend_light`, for the light of some sections of one.
 module test.resend
 
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundBlockUpdate}
+import protocol.play.{ClientboundBlockUpdate, ClientboundLightUpdate}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import std.crypto.{RsaKey}
@@ -92,6 +93,44 @@ pub fn main() {
     for (p, _) in alone {
         assert(names[usize.wrap(p)] != "remove_entities" and names[usize.wrap(p)] != "forget_level_chunk", "the client lost something with one chunk: {names[usize.wrap(p)]}")
     }
+
+    // The light alone, with the lamp put down in the same tick, for a client that has the chunk and so isn't told of light otherwise.
+    rig.clients[c].play_bytes = some([])
+    rig.console("setblock 22 -58 22 glowstone")
+    rig.tick_n(5)
+    assert(lights(kept(mut rig, c)).is_empty(), "the client was sent light without a plugin asking for it")
+    rig.clients[c].play_bytes = some([])
+    rig.console("setblock 26 -58 26 glowstone")
+    rig.server.resend_light_for_test(id, one, -4, -4)
+    rig.server.resend_light_for_test(id, one, -4, -3)
+    rig.server.resend_light_for_test(id, ChunkPos { x: 60, z: 60 }, -4, -3)
+    rig.tick_n(5)
+    let lit = kept(mut rig, c)
+    let light = lights(lit)
+    assert(light.len() == 1 and light[0].x == 1 and light[0].z == 1, "asked twice for the light of one chunk, the client was sent {light.len()} light updates")
+    assert(chunks(lit).is_empty() and inventories(lit) == 0, "a chunk or the inventory was sent with the light")
+    // The first section of light is the one below the world, so the world's lowest two are the second and the third.
+    let l = light[0].light
+    assert(l.block_mask == [2u8] and l.empty_block_mask == [4u8], "sections with block light {l.block_mask}, without {l.empty_block_mask}")
+    assert(l.sky.len() == 2 and l.sky_mask == [6u8], "sections with sky light {l.sky_mask}")
+    for (x, z, level) in [(26, 26, 15), (27, 26, 14), (22, 22, 15), (24, 24, 11)] {
+        assert(level_at(l.block[0].data, x, -58, z) == level, "block light {level_at(l.block[0].data, x, -58, z)} at {x}, {z}, not {level}")
+    }
+    rig.clients[c].play_bytes = some([])
+    rig.tick_n(20)
+    assert(lights(kept(mut rig, c)).is_empty(), "the light was sent once more by itself")
+
+    // A lamp that changes every tick doesn't put it off.
+    rig.clients[c].play_bytes = some([])
+    for i in 0..10 {
+        rig.console(if i % 2 == 0 { "setblock 26 -58 26 air" } else { "setblock 26 -58 26 glowstone" })
+        rig.server.resend_light_for_test(id, one, -4, -4)
+        rig.tick()
+    }
+    rig.tick_n(5)
+    let often = lights(kept(mut rig, c))
+    assert(often.len() >= 3 and often.len() <= 10, "a lamp changed in each of ten ticks, and its light was sent {often.len()} times")
+    assert(level_at(often[often.len() - 1].light.block[0].data, 26, -58, 26) == 15, "the last light that was sent is an older one")
     stopped(mut rig)
     println("ok")
 }
@@ -140,6 +179,25 @@ fn block(packets: List<(i32, List<u8>)>, x: i32, y: i32, z: i32) -> u32 {
         }
     }
     panic("chunk {at.x}, {at.z} wasn't sent")
+}
+
+// The light `packets` have by itself.
+fn lights(packets: List<(i32, List<u8>)>) -> List<ClientboundLightUpdate> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<ClientboundLightUpdate>()
+    for (p, bytes) in packets {
+        if names[usize.wrap(p)] == "light_update" {
+            var r = Reader.new(bytes.copy())
+            out.push(ClientboundLightUpdate.read(mut r)!)
+        }
+    }
+    return out
+}
+
+// The light at `x`, `y` and `z` in a section's `data`, a nibble a block.
+fn level_at(data: List<u8>, x: i32, y: i32, z: i32) -> i32 {
+    let at = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+    return (i32(data[usize.wrap(at >> 1)]) >> (4 * (at & 1))) & 15
 }
 
 // How many of `packets` hold all of the player's inventory.

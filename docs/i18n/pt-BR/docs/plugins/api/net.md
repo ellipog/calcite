@@ -625,3 +625,25 @@ int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, in
 | `chunk_z` | `i32` | A coordenada Z do chunk. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_resend_light
+
+Envia mais uma vez a um cliente traduzido a luz de algumas seções de um chunk que ele já tem, para um que vê outro bloco no lugar de um que não conhece. Um cliente calcula sozinho a luz em volta de um bloco que muda, a partir do bloco que lhe é mostrado, então uma lâmpada mostrada como um bloco sem luz continua apagada. Depois de uma chamada bem-sucedida, o cliente recebe um `light_update` com a luz do céu e a dos blocos dessas seções, assim que o motor de luz tiver levado em conta tudo o que mudou antes da chamada, quase sempre no tick seguinte. Ele chega ao plugin como um frame igual a qualquer outro. As chamadas para o mesmo chunk feitas até lá são enviadas como uma só, com todas as seções da mais baixa à mais alta que foram pedidas. Nada é enviado para um chunk que o cliente não tem, nem para um a mais de 33 do jogador em qualquer um dos eixos. Retorna `bad_argument` se `highest_section` estiver abaixo de `lowest_section`, `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora de play e em chamadas `closed`, `accepted` e de provedor de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.22 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z, int32_t lowest_section, int32_t highest_section);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `chunk_x` | `i32` | A coordenada X do chunk, o X do bloco dividido por 16 e arredondado para baixo. |
+| `chunk_z` | `i32` | A coordenada Z do chunk. |
+| `lowest_section` | `i32` | A coordenada Y da seção mais baixa, o Y do bloco dividido por 16 e arredondado para baixo. A que fica logo abaixo do mundo também tem luz, e o que está mais abaixo é deixado de fora. |
+| `highest_section` | `i32` | A coordenada Y da seção mais alta. A que fica logo acima do mundo também tem luz, e o que está mais acima é deixado de fora. |
+
+Retorna 0 se a operação for bem-sucedida.
