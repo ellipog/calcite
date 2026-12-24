@@ -605,3 +605,23 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `folder` | `str` | The folder in each namespace, such as `mymod/gem_type`. |
 
 Returns 0 on success.
+
+## connection_resend_chunk
+
+Sends a translated client one chunk it has once more, for one that's better off with the chunk than with what changed in it. A game up to 1.13.2 works out the light for each block of a `section_blocks_update` by itself, for example, and stands still for a large floor high above the ground. After a successful call the chunk goes before those `connection_resend` queued, in the room the chunks the client's still to get leave, most often in the next tick. It's a `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a frame like any other. The client keeps the chunk meanwhile, so what changes and moves in it is sent as before. A chunk that's already waiting goes once. Nothing is sent for one the client doesn't have, or one more than 33 from the player on either axis. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.22 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `chunk_x` | `i32` | The chunk's X coordinate, the block X divided by 16 and rounded down. |
+| `chunk_z` | `i32` | The chunk's Z coordinate. |
+
+Returns 0 on success.

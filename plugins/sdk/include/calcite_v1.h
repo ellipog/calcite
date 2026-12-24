@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 22u
 #define CALCITE_V1_ABI_VERSION 0x10016u
-#define CALCITE_V1_FN_COUNT 422u
+#define CALCITE_V1_FN_COUNT 423u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2242,6 +2242,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
     int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+    int32_t (*connection_resend_chunk)(void* host, uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4153,6 +4154,20 @@ CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(ui
  * needn't be loaded. (ID 421)
  */
 CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+/* Sends a translated client one chunk it has once more, for one that's better off with the chunk
+ * than with what changed in it. A game up to 1.13.2 works out the light for each block of a
+ * `section_blocks_update` by itself, for example, and stands still for a large floor high above
+ * the ground. After a successful call the chunk goes before those `connection_resend` queued, in
+ * the room the chunks the client's still to get leave, most often in the next tick. It's a
+ * `level_chunk_with_light` with what the chunk holds when it's sent, and reaches the plugin as a
+ * frame like any other. The client keeps the chunk meanwhile, so what changes and moves in it is
+ * sent as before. A chunk that's already waiting goes once. Nothing is sent for one the client
+ * doesn't have, or one more than 33 from the player on either axis. Returns `denied` in
+ * `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and
+ * `stale_handle` for another connection. (ID 422)
+ */
+CALCITE_V1_IMPORT("connection_resend_chunk") int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

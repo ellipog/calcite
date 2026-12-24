@@ -605,3 +605,23 @@ int32_t calcite_v1_pack_registry_send(uint64_t ctx, uint64_t connection, const u
 | `folder` | `str` | Mappen i varje namnrymd, till exempel `mymod/gem_type`. |
 
 Returnerar 0 vid framgång.
+
+## connection_resend_chunk
+
+Skickar en översatt klient en enda chunk den har en gång till, för en som är bättre betjänt av chunken än av det som ändrades i den. Ett spel till och med 1.13.2 räknar till exempel ut ljuset för varje block i en `section_blocks_update` självt, och står stilla när det kommer ett stort golv högt över marken. Efter ett lyckat anrop går chunken före dem som `connection_resend` har köat, på den plats som de chunkar klienten ännu inte har fått lämnar, oftast i nästa tick. Den är en `level_chunk_with_light` med det chunken innehåller när den skickas, och når pluginet som en frame som alla andra. Klienten behåller chunken under tiden, så det som ändras och rör sig i den skickas som förut. En chunk som redan väntar går en gång. Inget skickas för en som klienten inte har, eller en mer än 33 från spelaren längs någon av axlarna. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.22 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `chunk_x` | `i32` | Chunkens X-koordinat, blockets X delat med 16 och avrundat nedåt. |
+| `chunk_z` | `i32` | Chunkens Z-koordinat. |
+
+Returnerar 0 vid framgång.
