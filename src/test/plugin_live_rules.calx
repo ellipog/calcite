@@ -1,0 +1,196 @@
+/// Checks a command that a live instance runs, scores, statistics and texts, the numbers of
+/// entities it reads and sets, that it's asked about its blocks as a command puts them down and as
+/// a chunk is sent, and what a definition's `absorbs`, `no_flow` and `plain_rail` say (CAL-2676).
+module test.plugin_live_rules
+
+import std.env.{variable}
+import test.support.hostile.{Rig, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+
+const CODE: str = #"
+// The first of the pipe's states, once it's looked.
+struct Probe {
+    pipe: u32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "wheel", nbt("\{blocks:['probe:wheel']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "wheel", nbt("\{template:'minecraft:stone',block_entity:'probe:wheel',callbacks:['projectile'],absorbs:['minecraft:egg'],no_flow:'x'\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "rim", nbt("\{template:'minecraft:stone',no_flow:[0,-1,0]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "pipe", nbt("\{template:'minecraft:stone',callbacks:['shape'],properties:\{joined:['false','true'],turned:['false','true']\},default:\{joined:'false',turned:'false'\}\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "rail", nbt("\{template:'minecraft:powered_rail',plain_rail:1b,properties:\{shape:['north_south','east_west'],waterlogged:['false','true']\},default:\{shape:'north_south',waterlogged:'false'\}\}"))
+    _ = try ctx.command_register(nbt("\{path:['turn'],args:[],optional_from:-1,scope:'live'\}"))
+}
+
+fn blocks(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32, to_x: i32, to_z: i32) -> List<u32> ! AbiError {
+    let bytes = try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: to_x, max_y: y, max_z: to_z })
+    var out = List<u32>()
+    var i = 0usize
+    while i < bytes.len() {
+        out.push(u32_le(bytes, i))
+        i += 4
+    }
+    return out
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == 0 {
+            say(ctx, "a command, worlds {(try ctx.live_worlds()).len() / 8}")
+            try ctx.command_reply(nbt("\{text:'turned'\}"), false)
+        } else if what == LIVE_CALL_BLOCK_FIT {
+            say(ctx, "fit {i32.wrap(u32_le(input, 8))} {i32.wrap(u32_le(input, 12))} {i32.wrap(u32_le(input, 16))} {i32.wrap(u32_le(input, 20) - self.pipe)}")
+            // Joined and turned, whatever it was.
+            var out = List<u8>()
+            put_u32_le(mut out, self.pipe + 3)
+            _ = abi.invocation_output(ctx.token, out)
+        } else if what == LIVE_CALL_CHUNK_WATCH {
+            say(ctx, "watch {i32.wrap(u32_le(input, 16))} with {(input.len() - 24) / 16}")
+        } else if what == LIVE_CALL_PROJECTILE_HIT {
+            let n = usize(u32_le(input, 68))
+            say(ctx, "hit {i32.wrap(u32_le(input, 24))} side {u32_le(input, 40)} {String.from_utf8(input[72..72 + n].copy())!} {input.len() > 72 + n}")
+        }
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            say(ctx, "add {try ctx.live_objective_add("turns", "dummy", nbt("\{text:'Turns'\}"))} {try ctx.live_objective_add("turns", "dummy", [])}")
+            try ctx.live_score_set("turns", "Steve", 7)
+            try ctx.live_score_set("turns", "Wheel", -2)
+            let got = try ctx.live_scores("turns")
+            let title = usize(u32_le(got, 0))
+            var held: List<String> = [text(got[4..4 + title].copy())]
+            var i = 4 + title
+            while i < got.len() {
+                let len = usize(u32_le(got, i))
+                held.push("{String.from_utf8(got[i + 4..i + 4 + len].copy())!} {i32.wrap(u32_le(got, i + 4 + len))}")
+                i += 8 + len
+            }
+            say(ctx, "{held}")
+            if let err(e) = ctx.live_scores("none") { say(ctx, "no objective: {e.name()}") }
+            if let err(e) = ctx.live_objective_add("odd", "nothing", []) { say(ctx, "no criterion: {e.name()}") }
+            _ = try ctx.live_objective_add("hearts", "health", [])
+            if let err(e) = ctx.live_score_set("hearts", "Steve", 1) { say(ctx, "read only: {e.name()}") }
+        } else if n == 1 {
+            say(ctx, text(try ctx.live_text_resolve(world, nbt("\{score:\{name:'Steve',objective:'turns'\}\}"), 0, -60, 0)))
+            say(ctx, text(try ctx.live_text_resolve(world, nbt("\{selector:'@p'\}"), 0, -60, 0)))
+            if let err(e) = ctx.live_text_resolve(world, nbt("\{selector:'@@'\}"), 0, -60, 0) { say(ctx, "no selector: {e.name()}") }
+        } else if n == 2 {
+            let before = try ctx.live_player_stat_value(player, "minecraft:used", "minecraft:stick")
+            try ctx.live_player_stat_add(player, "minecraft:used", "minecraft:stick", 5)
+            say(ctx, "used {before} {try ctx.live_player_stat_value(player, "used", "stick")}")
+            if let err(e) = ctx.live_player_stat_value(player, "used", "nothing") { say(ctx, "no stat: {e.name()}") }
+        } else if n == 3 {
+            for e in try ctx.live_entities(world, Aabb { min_x: 19.0, min_y: -61.0, min_z: -1.0, max_x: 22.0, max_y: -55.0, max_z: 2.0 }, LIVE_ENTITIES_LIVING) {
+                let pig = Entity { raw: e.entity }
+                try ctx.live_entity_set(pig, LIVE_FIELD_STEP_HEIGHT, 1.0)
+                try ctx.live_entity_set(pig, LIVE_FIELD_NO_ACTION_TIME, 20.0)
+                let now = try ctx.live_entity(pig)
+                say(ctx, "pig {e.step_base} {now.step_base} {now.step_height} idle {now.no_action_time} walks {now.xxa} {now.zza}")
+            }
+            let me = Entity { raw: (try ctx.live_player(player)).entity }
+            try ctx.live_entity_set(me, LIVE_FIELD_FLOAT_TICKS, 0.0)
+            try ctx.live_entity_set(me, LIVE_FIELD_NO_ACTION_TIME, 0.0)
+            try ctx.live_entity_set(me, LIVE_FIELD_GLIDING, 1.0)
+            say(ctx, "glides {text(try ctx.live_entity_read(me)).contains("FallFlying:1b")}")
+            try ctx.live_entity_set(me, LIVE_FIELD_GLIDING, 0.0)
+            if let err(e) = ctx.live_entity_set(me, 40, 0.0) { say(ctx, "field 40: {e.name()}") }
+        } else if n == 4 {
+            let first = self.pipe
+            say(ctx, "pipes {(try blocks(ctx, world, 6, -60, 9, 9, 9)).map(|s| i32.wrap(s - first))}")
+        } else if n == 8 {
+            self.pipe = (try blocks(ctx, world, 5, -60, 9, 5, 9))[0]
+        } else if n == 5 {
+            // Beside the water along X and along Z.
+            for y in [-58i32, -54] {
+                let along = try blocks(ctx, world, 29, y, 30, 31, 30)
+                let across = try blocks(ctx, world, 30, y, 29, 30, 31)
+                say(ctx, "water {along[0] != 0} {along[2] != 0}, {across[0] != 0} {across[2] != 0}")
+            }
+        } else if n == 6 {
+            let rails = try blocks(ctx, world, 36, -60, 9, 37, 9)
+            say(ctx, "rails {rails[0] != 0} {rails[1] != 0}")
+        } else if n == 7 {
+            say(ctx, "chickens {(try ctx.live_entities(world, Aabb { min_x: 40.0, min_y: -61.0, min_z: 0.0, max_x: 48.0, max_y: -50.0, max_z: 20.0 }, LIVE_ENTITIES_LIVING)).len()}")
+        }
+    }
+}
+"#
+
+fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
+    for c in commands { rig.console(String(c)) }
+    rig.tick_n(ticks)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_RULES") == none {
+        let built = live_fixture("rules", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"commands\"") else return
+        run_child("plugin_live_rules", "CALCITE_LIVE_RULES", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_RULES")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    run(mut rig, ["turn"], 1)
+    got.push("command {lines(mut rig)}")
+    run(mut rig, ["summon pig 20.5 -60 0.5 \{NoAI:1b\}"], 2)
+    for n in 0..4 { got.push("{n}: {step(mut rig, steve, n)}") }
+
+    // One put down as it's told, then others which are fitted but for what the command names.
+    run(mut rig, ["setblock 5 -60 9 probe:pipe strict"], 1)
+    got.push("strict {lines(mut rig)} {step(mut rig, steve, 8)}")
+    run(mut rig, ["setblock 6 -60 9 probe:pipe", "setblock 7 -60 9 probe:pipe[turned=false]", "fill 8 -60 9 9 -60 9 probe:pipe[joined=false]"], 1)
+    got.push("fitted {lines(mut rig)}")
+    got.push("4: {step(mut rig, steve, 4)}")
+
+    // Water over a wheel flows off along Z only, over a rim of it as well.
+    run(mut rig, ["setblock 30 -59 30 probe:wheel", "setblock 30 -58 30 water", "setblock 30 -56 30 probe:wheel", "setblock 30 -55 30 probe:rim", "setblock 30 -54 30 water"], 30)
+    got.push("5: {step(mut rig, steve, 5)}")
+
+    // A signal beside a rail doesn't power it, and it goes with the block under it.
+    run(mut rig, ["fill 36 -61 9 37 -61 9 stone", "setblock 36 -60 9 probe:rail", "setblock 37 -60 9 probe:rail", "setblock 36 -60 10 redstone_block", "setblock 37 -61 9 air"], 2)
+    got.push("6: {step(mut rig, steve, 6)}")
+
+    // Eggs, a snowball and a splash potion thrown down at a wheel, and one beside it.
+    run(mut rig, ["setblock 44 -60 9 probe:wheel"], 1)
+    _ = lines(mut rig)
+    for _ in 0..40 { rig.console(String("summon egg 44.5 -58 9.5 \{Motion:[0.0,-1.0,0.0]\}")) }
+    rig.tick_n(4)
+    let hits = lines(mut rig)
+    got.push("eggs {hits.len()} {if hits.is_empty() { String() } else { hits[0].copy() }}")
+    got.push("7: {step(mut rig, steve, 7)}")
+    run(mut rig, ["summon splash_potion 46.5 -58 9.5 \{Motion:[0.0,-1.0,0.0],Item:\{id:'minecraft:splash_potion',count:1,components:\{'minecraft:potion_contents':\{potion:'minecraft:water'\}\}\}\}"], 5)
+    got.push("potion {lines(mut rig)}")
+
+    // Someone who comes near is sent the chunks of the wheels.
+    let alex = rig.join(String("Alex"))
+    rig.accept_pending(alex)
+    rig.tick_n(20)
+    let watched = lines(mut rig)
+    got.push("watched {watched.len()} {if watched.is_empty() { String() } else { watched[0].copy() }}")
+    stopped(mut rig)
+    went(got, [
+        "command [a command, worlds 3]",
+        "0: [add true false, [\"Turns\", Wheel -2, Steve 7], no objective: not_found, no criterion: not_found, read only: conflict]",
+        "1: [\"7\", \{click_event:\{action:\"suggest_command\",command:\"/tell Steve \"\},hover_event:\{action:\"show_entity\",id:\"minecraft:player\",name:\"Steve\",uuid:[I;1445453208,-423740383,-1196889821,1142437441]\},insertion:\"Steve\",text:\"Steve\"\}, no selector: bad_argument]",
+        "2: [used 0 5, no stat: not_found]",
+        "3: [pig 0.6 1.0 1.0 idle 20 walks 0.0 0.0, glides true, field 40: bad_argument]",
+        "strict [] []",
+        "fitted [fit 6 -60 9 0, fit 7 -60 9 0, fit 8 -60 9 0, fit 9 -60 9 0]",
+        "4: [pipes [3, 2, 1, 1]]",
+        "5: [water false false, true true, water false false, true true]",
+        "6: [rails true false]",
+        "eggs 40 hit 44 side 1 minecraft:egg true",
+        "7: [chickens 0]",
+        "potion [hit 46 side 1 minecraft:splash_potion true]",
+        "watched 2 watch 1 with 2",
+    ])
+}

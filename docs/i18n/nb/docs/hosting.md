@@ -122,6 +122,7 @@ En innstilling som er endret før omstarten, eller en ny versjon, kan bety at de
 | `max-world-size`, world borderen | World borderen |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Chunkene sine på nytt, de nærmeste først, like mye data som når de kommer inn. Med `hide-ores-decoys` på skjer dette ved hver hot restart, fordi hver prosess legger ut sin egen falske malm |
 | Tagger, oppskrifter og advancements, fra datapacks eller en ny versjon | Taggene, oppskriftene, oppskriftsboken og advancementene |
+| Kanalene pluginer registrerer | Den nye listen |
 | Alt annet i spillet | Tab-listen, tiden, været, spawnpunktet, tick-raten, helsen, erfaringen, effektene, attributtene, boss bars, kommandoene og inventaret sendes på nytt |
 
 Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen starter: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`. Det samme gjelder lytterne `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*` og `status-heartbeat-interval`, og alle innstillinger i calcite.properties som de andre tabellene i denne delen ikke nevner. `crash-guard` og `crash-keep-players` leses bare når du selv starter prosessen, så en omstart endrer dem ikke.
@@ -149,6 +150,8 @@ Disse innstillingene sendes ikke til klientene og gjelder fra den nye prosessen 
 | Dimensjonene, for eksempel med en datapack som legger til eller fjerner en |
 | Registrene, for eksempel med en datapack som endrer en malerivariant, et biom eller en dimensjonstype, eller en ny versjon med andre registre |
 | Feature flags som er slått på, for eksempel med en feature pack |
+| Blokkene, gjenstandene, entitetene og annet som pluginer registrerer, for eksempel når en plugin legges til, fjernes eller oppdateres |
+| Et register fra en datapack som en plugin sender til klienter med moden sin |
 | `level-name`, en annen verden |
 | Noe den gamle versjonen fortalte klientene, som denne versjonen ikke kjenner til |
 
@@ -448,6 +451,7 @@ Noen panics stopper bare den ene tingen de skjedde i, og serveren fortsetter. De
 | Koding av pakker til en spiller | Tilkoblingen til spilleren lukkes |
 | Tolking av en kommando | Avsenderen får «An unexpected error occurred while trying to execute that command» |
 | Lysberegning for chunker | Lysberegningen for dimensjonen starter på nytt og lyser opp alle innlastede chunker på nytt. Fram til da beholder chunkene lyset de hadde. Chunker som lagres i mellomtiden, lagres uten lys og får lys igjen neste gang de lastes inn. |
+| Spørre pluginer om et treff eller en helbredelse under en plugins [live-kall](plugins/live-instance.md) | Treffet eller helbredelsen fortsetter som om ingen plugin var spurt |
 
 Hver av dem skriver en rapport til `crash-reports/contained-<time>-<where>.txt`, eller til `debug/` for en chunk, og logger hvor den ligger. Mer enn 20 av dem på ett minutt på samme sted regnes som et krasj, eller mer enn 3 i lysberegningen. En panic noe annet sted er et krasj.
 

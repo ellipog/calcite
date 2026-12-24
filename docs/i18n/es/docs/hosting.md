@@ -122,6 +122,7 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `max-world-size`, el borde del mundo | El borde del mundo |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sus chunks otra vez, primero los más cercanos: tantos datos como al entrar. Con `hide-ores-decoys` activado pasa en cada reinicio en caliente, porque cada proceso coloca sus propias menas falsas |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |
+| Los canales que registran los plugins | La lista nueva |
 | Cualquier otra cosa en partida | Se vuelven a enviar la lista de jugadores, la hora, el clima, el punto de aparición, la frecuencia de ticks, la salud, la experiencia, los efectos, los atributos, las barras de jefe, los comandos y el inventario |
 
 Estos ajustes no notifican nada a los clientes y se aplican desde el arranque del proceso nuevo: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; los listeners `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; y todos los ajustes de calcite.properties que las demás tablas de esta sección no nombran. `crash-guard` y `crash-keep-players` solo se leen cuando arranca el proceso que iniciaste, así que un reinicio no los cambia.
@@ -149,6 +150,8 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | Las dimensiones, por ejemplo un datapack que añade o quita una |
 | Los registros, por ejemplo un datapack que cambia una variante de cuadro, un bioma o un tipo de dimensión, o una compilación nueva con otros registros |
 | Las funciones habilitadas, como un paquete de características |
+| Los bloques, objetos, entidades y demás que registran los plugins, por ejemplo al añadir, quitar o actualizar un plugin |
+| Un registro de un datapack que un plugin envía a los clientes con su mod |
 | `level-name`, otro mundo |
 | Algo que la compilación anterior envió a los clientes y esta compilación no conoce |
 
@@ -448,6 +451,7 @@ Algunos pánicos solo afectan a la operación concreta en curso, y el servidor s
 | Al codificar paquetes para un jugador | Se cierra la conexión de ese jugador |
 | Al analizar un comando | Quien lo envió recibe "An unexpected error occurred while trying to execute that command" |
 | Al iluminar chunks | La iluminación de la dimensión se reinicia e ilumina de nuevo cada chunk cargado; mientras tanto los chunks conservan la luz que tenían. Los chunks guardados en ese intervalo se guardan sin iluminar y se iluminan al volver a cargarse. |
+| Consultar a los plugins sobre un golpe o una curación durante la [llamada live](plugins/live-instance.md) de un plugin | El golpe o la curación sigue como si no se hubiera consultado a ningún plugin |
 
 Cada caso escribe un informe en `crash-reports/contained-<time>-<where>.txt`, o en `debug/` para un chunk, y registra su ubicación. Más de 20 en un minuto en un mismo sitio cuentan como fallo completo, o más de 3 en iluminación. Un pánico en cualquier otro lugar es un fallo completo.
 

@@ -1,0 +1,205 @@
+/// Checks what blocks do to a plugin's own entity as its live instance asks for it (CAL-2676), its
+/// head and its next update; what's dispensed without a dispenser; and that a click with an empty
+/// hand uses nothing a plugin puts into it as it's asked.
+module test.plugin_live_effects
+
+import protocol.play.{ServerboundUseItemOn}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{packet, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+import world.pos.{BlockPos}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_CALL_ENTITY_UNLOAD, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_ON_GROUND, LIVE_MOVER_SELF, LiveEntityCall, Location, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, Vec3"
+
+const CODE: str = #"
+struct Probe {
+    first: u64 = 0
+    traveller: u64 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:0.8f,height:0.8f,update_interval:20\}"))
+}
+
+fn block(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> String ! AbiError {
+    return try ctx.block_state_name(u32_le(try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z }), 0))
+}
+
+fn item(ctx: LiveCtx, name: str) -> u32 {
+    return u32.wrap(ctx.id_resolve(REGISTRY_ITEM, name)!.raw)
+}
+
+fn crate_at(ctx: LiveCtx, world: World, x: f64, z: f64) -> Entity ! AbiError {
+    return try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate"), Location { x: x, y: -60.0, z: z, yaw: 0.0f32, pitch: 0.0f32 }, [])
+}
+
+// The name of the entry numbered `id` where `another` is.
+fn named(ctx: LiveCtx, registry: u32, another: str, id: u32) -> String ! AbiError {
+    let there = (try ctx.id_resolve(registry, another)).raw
+    return try ctx.id_name(RegistryEntry { raw: (there & ~0xffffffffu64) | u64(id) })
+}
+
+// What blocks do to `e`, by name.
+fn met(ctx: LiveCtx, e: Entity, alive: bool) -> String ! AbiError {
+    let bytes = try ctx.live_entity_block_effects(e, alive)
+    var out = List<String>()
+    var at: usize = 0
+    while at < bytes.len() {
+        out.push("{try named(ctx, REGISTRY_DAMAGE_TYPE, "cactus", u32_le(bytes, at))} {f32.from_bits(u32_le(bytes, at + 4))}")
+        at += 8
+    }
+    return "{out}"
+}
+
+fn found(ctx: LiveCtx, world: World, x: f64, z: f64, what: u32) -> usize ! AbiError {
+    return (try ctx.live_entities(world, Aabb { min_x: x - 1.5, min_y: -61.0, min_z: z - 1.5, max_x: x + 1.5, max_y: -57.0, max_z: z + 1.5 }, what)).len()
+}
+
+fn dispense(ctx: LiveCtx, world: World, x: i32, held: str, many: i32) -> String ! AbiError {
+    let state = try ctx.block_state_resolve("minecraft:dispenser[facing=east,triggered=false]")
+    let left = try ctx.live_dispense(world, x, -60, 12, state, stack(item(ctx, held), many, ""))
+    if left.is_empty() { return "{held}: empty" }
+    return "{held}: {try named(ctx, REGISTRY_ITEM, held, u32_le(left, 0))} x{u32_le(left, 4)}{if left.len() > 8 { " {text(left[8..].copy())}" } else { String() }}"
+}
+
+impl Probe {
+    fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_USE_BLOCK {
+            let use = BlockUseCall.read(input, 0)
+            say(ctx, "holds something {use.flags & 2 != 0}")
+            try ctx.live_player_stack_set(Player { raw: use.player }, 0, stack(item(ctx, "stone"), 5, ""))
+        } else if self.traveller != 0 and what == LIVE_CALL_ENTITY_SAVE {
+            say(ctx, "asked what to keep")
+        } else if self.traveller != 0 and (what == LIVE_CALL_ENTITY_LOAD or what == LIVE_CALL_ENTITY_UNLOAD) {
+            let c = LiveEntityCall.read(input, 0)
+            let w = try ctx.live_world(World { raw: c.world })
+            say(ctx, "{if what == LIVE_CALL_ENTITY_LOAD { "came to" } else { "left" }} a world with a ceiling {w.flags & 8 != 0}")
+        }
+        return false
+    }
+
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            let e = try crate_at(ctx, world, 5.5, 5.5)
+            self.first = e.raw
+            say(ctx, "made")
+        } else if n == 1 {
+            let e = Entity { raw: self.first }
+            say(ctx, "head {(try ctx.live_entity(e)).head_yaw}")
+            try ctx.live_entity_set(e, LIVE_FIELD_HEAD_YAW, 90.0)
+            try ctx.live_entity_set(e, LIVE_FIELD_BODY_YAW, 45.0)
+            _ = try ctx.live_entity_move(e, LIVE_MOVER_SELF, Vec3 { x: 0.25, y: 0.0, z: 0.0 })
+            try ctx.live_entity_set(e, LIVE_FIELD_NEEDS_SYNC, 1.0)
+            try ctx.live_entity_set(Entity { raw: (try ctx.live_player(player)).entity }, LIVE_FIELD_NEEDS_SYNC, 1.0)
+            say(ctx, "head {(try ctx.live_entity(e)).head_yaw}")
+        } else if n == 2 {
+            let plate = try crate_at(ctx, world, 10.5, 6.5)
+            say(ctx, "stone plate {try met(ctx, plate, false)} {try block(ctx, world, 10, -60, 6)}")
+            say(ctx, "alive {try met(ctx, plate, true)} {try block(ctx, world, 10, -60, 6)}")
+            let web = try crate_at(ctx, world, 12.5, 6.5)
+            say(ctx, "web {try met(ctx, web, false)} {(try ctx.live_entity_move(web, LIVE_MOVER_SELF, Vec3 { x: 0.0, y: 0.0, z: 0.4 })).z:.2}")
+            let burning = try crate_at(ctx, world, 14.5, 6.5)
+            say(ctx, "fire {try met(ctx, burning, false)} ticks {text(try ctx.live_entity_read(burning)).contains("Fire:160s")} burns {(try ctx.live_entity(burning)).flags & 8}")
+            try ctx.live_entity_set(burning, LIVE_FIELD_FIRE_TICKS, 0.0)
+            try ctx.live_entity_set(burning, LIVE_FIELD_FIRE_IMMUNE, 1.0)
+            say(ctx, "immune {try met(ctx, burning, true)} {(try ctx.live_entity(burning)).flags & 131072}")
+            say(ctx, "cactus {try met(ctx, try crate_at(ctx, world, 16.5, 6.5), false)}")
+            let bush = try crate_at(ctx, world, 18.5, 6.5)
+            _ = try ctx.live_entity_move(bush, LIVE_MOVER_SELF, Vec3 { x: 0.0, y: 0.0, z: 0.1 })
+            say(ctx, "berries {try met(ctx, bush, false)}, alive {try met(ctx, bush, true)}")
+            let hot = try crate_at(ctx, world, 20.5, 6.5)
+            try ctx.live_entity_set(hot, LIVE_FIELD_ON_GROUND, 1.0)
+            say(ctx, "magma {try met(ctx, hot, false)}, alive {try met(ctx, hot, true)}")
+            if let err(e) = ctx.live_entity_block_effects(Entity { raw: (try ctx.live_player(player)).entity }, true) { say(ctx, "a player: {e.name()}") }
+        } else if n == 3 {
+            say(ctx, "still {try block(ctx, world, 10, -60, 6)}")
+        } else if n == 4 {
+            say(ctx, try dispense(ctx, world, 10, "flint_and_steel", 1))
+            say(ctx, "{try block(ctx, world, 11, -60, 12)}")
+            let before = try found(ctx, world, 15.5, 12.5, LIVE_ENTITIES_OTHERS)
+            say(ctx, try dispense(ctx, world, 14, "arrow", 2))
+            say(ctx, "arrows {(try found(ctx, world, 15.5, 12.5, LIVE_ENTITIES_OTHERS)) - before}")
+            say(ctx, try dispense(ctx, world, 18, "shears", 1))
+            say(ctx, "wool {(try found(ctx, world, 19.5, 12.5, LIVE_ENTITIES_ITEMS)) > 0}")
+            say(ctx, try dispense(ctx, world, 22, "glass_bottle", 2))
+            say(ctx, "{try block(ctx, world, 23, -60, 12)} honey out {try found(ctx, world, 22.5, 12.5, LIVE_ENTITIES_ITEMS)}")
+            say(ctx, try dispense(ctx, world, 26, "water_bucket", 1))
+            say(ctx, "{try block(ctx, world, 27, -60, 12)}")
+            say(ctx, try dispense(ctx, world, 30, "iron_helmet", 1))
+            say(ctx, try dispense(ctx, world, 34, "brush", 1))
+            if let err(e) = ctx.live_dispense(world, 10, -60, 12, 1, stack(item(ctx, "stone"), 1, "")) { say(ctx, "from stone: {e.name()}") }
+            if let err(e) = ctx.live_dispense(world, 40000, -60, 12, 1, stack(item(ctx, "stone"), 1, "")) { say(ctx, "far: {e.name()}") }
+        } else if n == 5 {
+            say(ctx, "on it {try block(ctx, world, 3, -59, 6)}")
+        } else if n == 6 {
+            let e = try crate_at(ctx, world, 6.5, 10.5)
+            self.traveller = e.raw
+            say(ctx, "in the portal {try met(ctx, e, true)} living {try found(ctx, world, 6.5, 10.5, LIVE_ENTITIES_LIVING)}")
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_EFFECTS") == none {
+        let built = live_fixture("effects", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_effects", "CALCITE_LIVE_EFFECTS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_EFFECTS")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    for command in [
+        "gamerule random_tick_speed 0", "setblock 10 -60 6 stone_pressure_plate", "setblock 12 -60 6 cobweb", "setblock 14 -61 6 netherrack", "setblock 14 -60 6 fire", "setblock 16 -61 6 sand",
+        "setblock 16 -60 6 cactus", "setblock 18 -60 6 sweet_berry_bush[age=3]", "setblock 20 -61 6 magma_block", "summon sheep 19.5 -60 12.5 \{NoAI:1b,Silent:1b\}",
+        "setblock 23 -60 12 bee_nest[honey_level=5]", "summon zombie 31.5 -60 12.5 \{NoAI:1b,Silent:1b\}", "summon armadillo 35.5 -60 12.5 \{NoAI:1b,Silent:1b\}", "setblock 3 -60 6 chiseled_stone_bricks",
+    ] {
+        rig.console(String(command))
+    }
+    rig.tick_n(2)
+    rig.clients[steve].listening = true
+    for n in 0..5 {
+        _ = hears(mut rig, steve)
+        let said = step(mut rig, steve, n)
+        let kinds: List<String> = ["rotate_head", "move_entity_pos", "entity_position_sync"]
+        let heard = hears(mut rig, steve).filter(|name| kinds.contains(name))
+        got.push("{n}: {said} {if n == 1 { heard } else { [] }}")
+    }
+
+    // The first click comes with an empty hand, the second with what the first was given.
+    for sequence in [40, 41] {
+        rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 3, y: -60, z: 6 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+        rig.tick_n(1)
+        got.push("click {lines(mut rig)} {step(mut rig, steve, 5)}")
+    }
+
+    // Through a portal.
+    rig.console(String("fill 5 -61 10 8 -57 10 obsidian"))
+    rig.console(String("fill 6 -60 10 7 -58 10 nether_portal[axis=x] strict"))
+    got.push("6: {step(mut rig, steve, 6)}")
+    var went_through = List<String>()
+    for _ in 0..10 {
+        rig.tick_n(1)
+        went_through.extend(lines(mut rig))
+    }
+    got.push("through {went_through}")
+    stopped(mut rig)
+    went(got, [
+        "0: [made] []",
+        "1: [head 0.0, head 90.0] [move_entity_pos, rotate_head]",
+        "2: [stone plate [] minecraft:stone_pressure_plate[powered=false], alive [] minecraft:stone_pressure_plate[powered=true], web [] 0.10, fire [minecraft:in_fire 1.0] ticks true burns 8, immune [] 131072, cactus [minecraft:cactus 1.0], berries [], alive [minecraft:sweet_berry_bush 1.0], magma [], alive [minecraft:hot_floor 1.0], a player: bad_argument] []",
+        "3: [still minecraft:stone_pressure_plate[powered=true]] []",
+        "4: [flint_and_steel: minecraft:flint_and_steel x1 \{\"minecraft:damage\":1\}, minecraft:fire[age=0,east=false,north=false,south=false,up=false,west=false], arrow: minecraft:arrow x1, arrows 1, shears: minecraft:shears x1 \{\"minecraft:damage\":1\}, wool true, glass_bottle: minecraft:glass_bottle x1, minecraft:bee_nest[facing=north,honey_level=0] honey out 1, water_bucket: minecraft:bucket x1, minecraft:water[level=0], iron_helmet: empty, brush: minecraft:brush x1 \{\"minecraft:damage\":16\}, from stone: bad_argument, far: not_found] []",
+        "click [holds something false] [on it minecraft:air]",
+        "click [holds something true] [on it minecraft:stone]",
+        "6: [in the portal [] living 0, came to a world with a ceiling false, asked what to keep, left a world with a ceiling false, came to a world with a ceiling true]",
+        "through []",
+    ])
+}

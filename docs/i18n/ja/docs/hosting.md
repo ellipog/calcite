@@ -122,6 +122,7 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | `max-world-size`, ワールドボーダー | ワールドボーダー |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | 描画距離内のチャンクを近い順に再送信。データ量は参加時と同程度。`hide-ores-decoys` が有効なら、偽の鉱石の位置がプロセスごとに異なるため、ホットリスタートのたびに再送信 |
 | データパックや新ビルドによるタグ、レシピ、進捗 | タグ、レシピ、レシピブック、進捗 |
+| プラグインが登録するチャンネル | 新しい一覧 |
 | その他のゲーム内状態 | タブリスト、時刻、天候、スポーン地点、ティックレート、体力、経験値、ステータス効果、属性、ボスバー、コマンド、インベントリを再送信 |
 
 以下の設定はクライアントへの通知を必要とせず、新プロセスの起動時点から適用されます：`allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`、各種リスナー（`enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`）、および `calcite.properties` の設定のうち、このセクションのほかの表に出ていないものすべて。`crash-guard` と `crash-keep-players` は最初に起動したプロセスの起動時にのみ読み込まれるため、再起動しても変わりません。
@@ -149,6 +150,8 @@ D2268 以前は凍結後に新プロセスを起動していたため、同じ 7
 | ディメンション（データパックによる追加・削除など） |
 | レジストリ（データパックによる絵画・バイオーム・ディメンションタイプの変更や、新ビルドのレジストリ変更） |
 | 有効な機能フラグ（フィーチャーパックなど） |
+| プラグインが登録するブロック、アイテム、エンティティなど（プラグインの追加、削除、更新など） |
+| プラグインが自分の MOD を入れたクライアントに送る、データパックのレジストリ |
 | `level-name`（別のワールドへの切り替え） |
 | 旧ビルドがクライアントに伝えた項目のうち、このビルドが知らないもの |
 
@@ -448,6 +451,7 @@ calcite --check-world <folder>
 | プレイヤー向けパケットのエンコード | そのプレイヤーの接続を閉じます |
 | コマンドのパース | 送信者に「An unexpected error occurred while trying to execute that command」を返します |
 | チャンクのライティング | そのディメンションのライティングを再初期化し、全ロード済みチャンクを再計算します。完了までは既存の明るさを維持し、その間に保存されたチャンクは未計算のまま保存されて次回読み込み時に再計算されます |
+| プラグインの [live 呼び出し](plugins/live-instance.md)中に、ダメージや回復をほかのプラグインに確認する | どのプラグインにも確認しなかったものとして、ダメージや回復がそのまま続きます |
 
 いずれも `crash-reports/contained-<time>-<where>.txt`（チャンクの場合は `debug/`）にレポートを書き出して場所をログに出力します。1 分間に同じ箇所で 20 回超（ライティングは 3 回超）発生した場合はクラッシュ扱いになります。上記以外の場所でのパニックはすべてクラッシュになります。
 

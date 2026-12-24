@@ -5,7 +5,7 @@ description: Como encontrar e criar mundos, mudar as bordas e as regras deles, l
 
 # Mundos e blocos
 
-Um plugin identifica um mundo por um handle `World`, um para cada dimensão carregada. As chamadas de bloco recebem um mundo e um `BlockPos` na região que faz a chamada, e os blocos são IDs de runtime de estados de bloco, como em [Geração de mundo](worldgen.md).
+Um plugin identifica um mundo por um handle `World`, um para cada dimensão carregada. As chamadas de bloco recebem um mundo e um `BlockPos` na região que faz a chamada, e os blocos são IDs de runtime de estados de bloco, como em [Geração de mundo](worldgen.md). Para máquinas cujas mudanças dependem umas das outras dentro de um tick, um plugin nativo pode ter uma [instância live](live-instance.md), que altera blocos em qualquer mundo na hora.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `world_create(name, settings)` | Cria um mundo no namespace do plugin, ou abre o que já está salvo com esse nome. Retorna um handle que começa pendente. | `denied` para o namespace de outro plugin. `bad_argument` para um nome com mais de 255 bytes ou que não pode ser uma pasta, ou settings com uma chave faltando ou do tipo errado. `conflict` para um mundo que está carregado ou a caminho. `unsupported` para um `source` com outro `storage`. `wrong_phase` durante o carregamento ou em uma chamada de serviço. |
+| `world_create(name, settings)` | Cria um mundo no namespace do plugin, ou abre o que já está salvo com esse nome. Retorna um handle que começa pendente. | `denied` para o namespace de outro plugin. `bad_argument` para um nome com mais de 255 bytes ou que não pode ser uma pasta, ou settings com uma chave faltando ou do tipo errado. `conflict` para um mundo que está carregado ou a caminho. `unsupported` para um `source` com outro `storage`. `wrong_phase` durante o carregamento, em uma chamada de serviço ou em um manipulador de eventos que roda durante uma [chamada live](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` ou `WORLD_OPEN_STATE_FAILED`, conforme o último limite de tick. O motivo de uma falha fica no log do servidor. Um mundo que não está pronto não pode ser encontrado pelo nome. | `stale_handle` para um handle que não é um desses ou um mundo que não existe mais. |
 | `world_unload(world, save)` | Salva e descarrega um mundo que o plugin criou. `save` precisa ser true. Falha com `pending` até terminar: chame de novo em ticks posteriores. | `conflict` enquanto há um jogador no mundo ou ele ainda está carregando ou salvando chunks. Ninguém é movido, então teletransporte os jogadores para fora e chame de novo. `bad_argument` quando `save` é false. `denied` para o mundo de outro plugin. `io_error` quando não foi possível salvá-lo. |
 | `world_snapshot(world)` | Salva e descarrega o mundo, e depois guarda uma cópia dele, no lugar da anterior. | Como `world_unload`, e veja abaixo. |
