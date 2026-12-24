@@ -3475,6 +3475,41 @@ fn a_message_skipped_for_time_comes_the_next_tick() {
 }
 
 @test
+fn many_small_messages_are_spread_over_ticks_with_no_fault() {
+    var rx = Receiver<u64>()
+    var host = mail_host("spread-mail", rx.sender())
+    host.use_set_clock()
+    // 300 of 0.13 ms are 39 ms, on a budget of 10.
+    assert(host.set_call_time("mail", 130000, 0))
+    for channel in 0u32..300 { host.mail.push_last(letter(channel)) }
+    var got = List<u64>()
+    for tick in 1i64..6 {
+        host.new_tick()
+        host.global_services(tick, tick, 0, Snapshot {})
+        let now = all_got(mut rx)
+        assert(now.len() == (if tick < 5 { 70usize } else { 20 }), "tick {tick} hands over {now.len()}")
+        got.extend(now)
+    }
+    assert(got.len() == 300)
+    for (i, channel) in got.enumerate() { assert(channel == u64(i), "{channel} came as number {i}") }
+    assert(host.plugins[0].guard.faults == 0, "{host.plugins[0].guard.faults} faults")
+    // One that takes nearly all of the budget still comes each tick, and one past it is a fault.
+    assert(host.set_call_time("mail", 9500000, 0))
+    for channel in 0u32..2 { host.mail.push_last(letter(channel)) }
+    for tick in 6i64..8 {
+        host.new_tick()
+        host.global_services(tick, tick, 0, Snapshot {})
+        assert(all_got(mut rx).len() == 1, "one a tick")
+    }
+    assert(host.plugins[0].guard.faults == 0)
+    assert(host.set_call_time("mail", 10500000, 0))
+    host.mail.push_last(letter(1))
+    host.new_tick()
+    host.global_services(8, 8, 0, Snapshot {})
+    assert(host.plugins[0].guard.faults == 1, "a slow handler is still a fault")
+}
+
+@test
 fn messages_waiting_for_time_are_bounded() {
     var rx = Receiver<u64>()
     var host = mail_host("much-mail", rx.sender())
@@ -8777,7 +8812,14 @@ impl PluginHost {
             return
         }
         let scope = if d.message.target == Target.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
+        // Many small messages in a tick aren't one slow handler: after the tick's first, the rest
+        // wait once a tenth of the budget is left, before one of them takes the plugin over it. The
+        // call's record has it as one skipped, so a replay skips the same.
+        let waited = self.plugins[i].guard.waits
+        if self.plugins[i].guard.mailed and not self.plugins[i].guard.tick_below_percent(90) { self.plugins[i].guard.waits = true }
         let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        self.plugins[i].guard.waits = waited
+        if out.ran { self.plugins[i].guard.mailed = true }
         self.clear_region()
         if self.out_of_time(i, out) { self.hold(d) }
     }
