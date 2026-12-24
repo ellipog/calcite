@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_BOOK_EDIT, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -27113,7 +27113,8 @@ impl Network {
                     // Their health is among those values as it is, so what it's scaled to comes after.
                     if con.health_scale != none { self.sync_health(mut con, true) }
                 },
-                Sent.Velocity(x, y, z) => {
+                Sent.Velocity(_, _, _) => {
+                    let (x, y, z) = self.told_motion(mut con) else continue
                     let packet = encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) })
                     self.send_to_viewers(tr, packet)
                     self.send_bytes(mut con, packet)
@@ -45420,7 +45421,9 @@ impl Network {
                 c.player.sync_velocity = false
                 c.player.impulse_grace = c.player.impulse_grace.max(10)
                 let id = c.player.entity_id
-                self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) }, State.Play)
+                if let (tx, ty, tz) = self.told_motion(mut c) {
+                    self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(tx, ty, tz) }, State.Play)
+                }
             },
             MobOrder.Heal(amount) => {
                 let (max_health, _) = player_maxes(c.player.attributes)
@@ -121929,8 +121932,11 @@ impl Network {
         }
         if target.player.sync_velocity {
             let me = target.player.entity_id
-            let (vx, vy, vz) = (target.player.vx, target.player.vy, target.player.vz)
-            self.send(mut target, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+            let lent = self.plugins_listen(EVENT_PLAYER_VELOCITY) and self.lend_player(con)
+            if let (vx, vy, vz) = self.told_motion(mut target) {
+                self.send(mut target, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+            }
+            self.take_lent(mut con, lent)
             target.player.sync_velocity = false
             let (ox, oy, oz) = old
             target.player.vx = ox
@@ -159869,7 +159875,8 @@ impl Network {
     // their shoulders let go, `removeEntitiesOnShoulder`, and their living flag 4 set; where
     // they're on the ground, moved 1.2 up, `move(SELF)`, `lift`; then the sound heard from them by
     // all, among the players' sounds.
-    fn riptide(mut self, con: mut Connection, strength: f32, stack: own Tag, sound: own String) {
+    // Plugins hear of it first (`player_riptide`, CAL-2835). Whether they're off.
+    fn riptide(mut self, con: mut Connection, strength: f32, stack: own Tag, sound: own String) -> bool {
         let d = con.player.dim
         let (y_rot, x_rot) = (con.player.y_rot, con.player.x_rot)
         let (sy, cy) = (table_sin(f64(y_rot * 0.017453292f32)), table_cos(f64(y_rot * 0.017453292f32)))
@@ -159881,6 +159888,13 @@ impl Network {
         xd = xd * (strength / dist)
         yd = yd * (strength / dist)
         zd = zd * (strength / dist)
+        if self.plugins_listen(EVENT_PLAYER_RIPTIDE) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("item"), stack.copy())
+            fields.insert(String("velocity"), Tag.List([Tag.Double(f64(xd)), Tag.Double(f64(yd)), Tag.Double(f64(zd))]))
+            let outcome = self.client_player_event(mut con, EVENT_PLAYER_RIPTIDE, fields)
+            if outcome.cancelled or con.closing or con.gone or con.player.removed or con.player.dim != d { return false }
+        }
         player_push(mut con, f64(xd), f64(yd), f64(zd))
         con.player.spin_ticks = 20
         con.player.spin_damage = 8.0f32
@@ -159897,6 +159911,7 @@ impl Network {
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         self.levels[d].play_from_entity(sound, con.player.entity_id, x, y, z, PLAYERS_SOURCE, 1.0f32, 1.0f32, -1)
         self.send_level_events_with(d, mut con)
+        return true
     }
 
     // The server's own move of the player `dy` up, `move(MoverType.SELF)` (CAL-214), as
@@ -160061,8 +160076,7 @@ impl Network {
         self.wear_unbroken(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
         let worn = held_in(con, hand) else return
         if riptide > 0.0f32 {
-            self.riptide(mut con, riptide, worn.copy(), sound)
-            if self.hooks.has(EVENT_PLAYER_ACTION) {
+            if self.riptide(mut con, riptide, worn.copy(), sound) and self.hooks.has(EVENT_PLAYER_ACTION) {
                 self.record_player_action(mut con, "riptide", item: stack_item(some(held.copy())))
             }
             self.after_use(mut con, hand, held)
@@ -165824,8 +165838,11 @@ impl Network {
                 }
                 if target.player.sync_velocity {
                     let tid = target.player.entity_id
-                    let (vx, vy, vz) = (target.player.vx, target.player.vy, target.player.vz)
-                    self.send(mut target, ClientboundSetEntityMotion { entity_id: tid, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                    let lent = self.plugins_listen(EVENT_PLAYER_VELOCITY) and self.lend_player(con)
+                    if let (vx, vy, vz) = self.told_motion(mut target) {
+                        self.send(mut target, ClientboundSetEntityMotion { entity_id: tid, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                    }
+                    self.take_lent(mut con, lent)
                     target.player.sync_velocity = false
                     let (ox, oy, oz) = old
                     target.player.vx = ox
@@ -167097,6 +167114,30 @@ impl Network {
         let k = self.player_knock_way(mut con, strength, xd, zd, kind)
         let answer = self.player_knock_asked(mut con, source, k, striker)
         player_knocked(mut con, k, answer)
+    }
+
+    // The player's motion as their client is about to be told of it, `player_velocity` (CAL-2835): how a
+    // plugin left it, or none where one keeps it from them.
+    fn told_motion(mut self, con: mut Connection) -> (f64, f64, f64)? {
+        let had = (con.player.vx, con.player.vy, con.player.vz)
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_VELOCITY) { return some(had) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("velocity"), Tag.List([Tag.Double(had.0), Tag.Double(had.1), Tag.Double(had.2)]))
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_VELOCITY, fields)
+        if outcome.cancelled or con.closing or con.gone { return none }
+        if outcome.changed("velocity") {
+            if let Tag.List(now) = outcome.field("velocity") ?? Tag.End {
+                if now.len() == 3 {
+                    let (x, y, z) = (now[0].number_double() ?? had.0, now[1].number_double() ?? had.1, now[2].number_double() ?? had.2)
+                    if x.is_finite() and y.is_finite() and z.is_finite() {
+                        con.player.vx = x
+                        con.player.vy = y
+                        con.player.vz = z
+                    }
+                }
+            }
+        }
+        return some((con.player.vx, con.player.vy, con.player.vz))
     }
 
     // `push_player` of `target` by the player `con`, who's out of the connections too, and is lent back

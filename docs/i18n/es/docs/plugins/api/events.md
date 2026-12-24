@@ -2513,3 +2513,30 @@ El servidor está a punto de rechazar un movimiento de un jugador y devolverlo a
 | `reason` | `str` | no | Por qué: `too_quickly`, `wrongly` si el servidor acaba en otro sitio que el cliente, o `into_block`. |
 | `allowed` | `bool` | sí | Ponlo en true para aceptar el movimiento de todos modos. |
 | `logged` | `bool` | sí | Si el servidor registra su aviso. No tiene ninguno para `into_block`. |
+
+## player_velocity
+
+El servidor está a punto de decirle al cliente de un jugador cómo se mueve, como tras un golpe, una explosión o un empujón de un plugin. Si se cancela, su cliente no se entera y sigue como estaba.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `velocity` | `vec3` | sí | Su movimiento, en bloques por tick. |
+
+## player_riptide
+
+Un jugador suelta un tridente con Propulsión acuática y está a punto de salir impulsado. Su cliente ya ha empezado por su cuenta, así que cancelarlo solo lo evita en el servidor.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `item` | `item` | no | El tridente. |
+| `velocity` | `vec3` | no | Lo que se suma a su movimiento, en bloques por tick. |

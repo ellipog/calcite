@@ -2,14 +2,17 @@
 /// comes before it happens, says what it's of, and can be refused where Bukkit's can.
 module test.plugin_java_doings
 
-import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundUseItemOn}
+import protocol.play.{ClientboundSetEntityMotion, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundUseItemOn}
 import protocol.state.{State}
+import protocol.wire.{Reader}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import test.support.hostile.{answer_fast, load_nether, packet, use_item}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{RELEASE_USE_ITEM}
+import world.item_tracker.{lp_vec3_bytes}
 import world.pos.{BlockPos}
 
 const PLUGIN: str = #"
@@ -77,6 +80,22 @@ on PlayerPortalEvent
   if e.getPlayer().getScoreboardTags().contains("other")
     e.setTo(new Location(e.getTo().getWorld(), 40.0, 70.0, 40.0))
   end
+on PlayerVelocityEvent
+  log "moves", e.getVelocity().getX(), e.getVelocity().getY()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("other")
+    e.setVelocity(new Vector(0.5, 0.25, 0.0))
+  end
+on PlayerRiptideEvent
+  log "riptide", e.getItem().getType(), e.getVelocity().length()
+  if e.getPlayer().getScoreboardTags().contains("refuse")
+    e.setCancelled(true)
+  end
+command fling
+  Player p = sender as Player
+  p.setVelocity(new Vector(0.0, 0.5, 0.0))
 on PlayerRespawnEvent
   log "back", e.isBedSpawn(), e.isAnchorSpawn(), e.isMissingRespawnBlock(), e.getRespawnReason(), e.getRespawnFlags()
   if e.isMissingRespawnBlock()
@@ -345,6 +364,52 @@ fn portals(s: mut Server, ann: usize) {
     s.want(fine_20, said_20)
 }
 
+/// The plugin throws her up: her client is told so, told something else, or not told at all.
+fn flings(s: mut Server, ann: usize) {
+    for (tag, wanted) in [("none", some((0.0, 0.5, 0.0))), ("other", some((0.5, 0.25, 0.0))), ("refuse", none)] {
+        settle(mut s, ann, tag)
+        var told = List<List<u8>>()
+        for (name, body) in s.packets_of(ann, "fling") {
+            if name != "set_entity_motion" { continue }
+            var r = Reader.new(body.copy())
+            told.push(ClientboundSetEntityMotion.read(mut r)!.motion.copy())
+        }
+        logged(mut s, ["moves 0.0 0.5"], "thrown up, {tag}")
+        if let (x, y, z) = wanted {
+            s.want(told == [lp_vec3_bytes(x, y, z)], "{tag}: what her client is told: {told}")
+        } else {
+            s.want(told.is_empty(), "{tag}: her client is told: {told}")
+        }
+    }
+}
+
+/// A trident with Riptide let go in water: it's heard as she's off, and she stays where a plugin says no.
+fn riptides(s: mut Server, ann: usize) {
+    for (tag, goes_off) in [("none", true), ("refuse", false)] {
+        settle(mut s, ann, tag)
+        s.rig.console("fill 0 100 0 0 102 0 water")
+        s.rig.console("item replace entity Ann weapon.mainhand with trident[enchantments=\{riptide:1\}]")
+        s.rig.tick_n(2)
+        s.rig.send(ann, use_item(1, -90.0f32, 0.0f32))
+        s.rig.tick_n(12)
+        s.listen()
+        s.log.clear()
+        _ = s.sent(ann)
+        s.rig.send(ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+        s.rig.tick()
+        let names = s.sent(ann).map(|p| p.0.copy())
+        s.want(names.contains("sound_entity") == goes_off, "{tag}: whether she's off: {names}")
+        s.listen()
+        let heard = s.log.any(|l| l.contains("riptide TRIDENT"))
+        let said = "{tag}: the riptide is told of: {s.log}"
+        s.want(heard, said)
+        s.rig.console("fill 0 100 0 0 102 0 air")
+        s.rig.tick_n(25)
+        s.listen()
+        s.log.clear()
+    }
+}
+
 /// She comes back at the bed she slept in,
 /// and where the plugin says once that's gone.
 fn returns(s: mut Server, ann: usize) {
@@ -401,6 +466,8 @@ pub fn main() {
     nights(mut s, ann)
     returns(mut s, ann)
     dresses(mut s, ann)
+    flings(mut s, ann)
+    riptides(mut s, ann)
     portals(mut s, ann)
 
     s.stop()

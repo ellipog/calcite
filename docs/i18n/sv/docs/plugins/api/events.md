@@ -2513,3 +2513,30 @@ Servern är på väg att neka en spelares rörelse och skicka tillbaka spelaren.
 | `reason` | `str` | nej | Varför: `too_quickly`, `wrongly` när servern hamnar någon annanstans än klienten, eller `into_block`. |
 | `allowed` | `bool` | ja | Sätt den till true för att godta rörelsen ändå. |
 | `logged` | `bool` | ja | Om servern loggar sin varning. Den har ingen för `into_block`. |
+
+## player_velocity
+
+Servern är på väg att tala om för spelarens klient hur spelaren rör sig, till exempel efter ett slag, en explosion eller en knuff från en plugin. Avbryts händelsen får klienten inte veta det och fortsätter som förut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `velocity` | `vec3` | ja | Rörelsen, i block per tick. |
+
+## player_riptide
+
+En spelare släpper en treudd med Strömdrag och är på väg att kastas iväg. Klienten har redan börjat på egen hand, så avbryts händelsen är det bara servern som låter bli.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | nej | Treudden. |
+| `velocity` | `vec3` | nej | Det som läggs till rörelsen, i block per tick. |

@@ -2513,3 +2513,30 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `reason` | `str` | 否 | 原因：`too_quickly`、服务器得出的位置与客户端不同时为 `wrongly`，或 `into_block`。 |
 | `allowed` | `bool` | 是 | 设为 true 则仍然接受这次移动。 |
 | `logged` | `bool` | 是 | 服务器是否记录警告。`into_block` 没有警告。 |
+
+## player_velocity
+
+服务器即将告知玩家的客户端其运动状态，例如在受击、爆炸或被插件推动之后。取消后客户端不会收到通知，会保持原来的运动。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `velocity` | `vec3` | 是 | 玩家的运动，单位为每 tick 方块数。 |
+
+## player_riptide
+
+玩家松开了带有激流附魔的三叉戟，即将被抛出。其客户端已经自行开始，因此取消只会阻止服务器端的动作。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 否 | 三叉戟。 |
+| `velocity` | `vec3` | 否 | 加到其运动上的量，单位为每 tick 方块数。 |

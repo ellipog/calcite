@@ -2513,3 +2513,30 @@ Serveren er i ferd med å avvise en spillers bevegelse og sende spilleren tilbak
 | `reason` | `str` | nei | Hvorfor: `too_quickly`, `wrongly` når serveren ender et annet sted enn klienten, eller `into_block`. |
 | `allowed` | `bool` | ja | Sett den til true for å godta bevegelsen likevel. |
 | `logged` | `bool` | ja | Om serveren logger advarselen sin. Den har ingen for `into_block`. |
+
+## player_velocity
+
+Serveren er i ferd med å fortelle spillerens klient hvordan spilleren beveger seg, for eksempel etter et slag, en eksplosjon eller et dytt fra en plugin. Avbrytes hendelsen, får klienten ikke vite det og fortsetter som før.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `velocity` | `vec3` | ja | Bevegelsen, i blokker per tick. |
+
+## player_riptide
+
+En spiller slipper en trefork med Strømdrag og er i ferd med å bli kastet av gårde. Klienten har allerede begynt på egen hånd, så avbrytes hendelsen, er det bare serveren som lar være.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | nei | Treforken. |
+| `velocity` | `vec3` | nei | Det som legges til bevegelsen, i blokker per tick. |

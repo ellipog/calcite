@@ -2513,3 +2513,30 @@ The server is about to refuse a player's move and send them back.
 | `reason` | `str` | no | Why: `too_quickly`, `wrongly` where the server ends up somewhere else than the client, or `into_block`. |
 | `allowed` | `bool` | yes | Set true to take the move after all. |
 | `logged` | `bool` | yes | Whether the server logs its warning. It has none for `into_block`. |
+
+## player_velocity
+
+The server is about to tell a player's client how they're moving, as after a hit, a blast or a plugin's push. Cancelling keeps it from their client, which goes on as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 190 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `velocity` | `vec3` | yes | Their motion, in blocks a tick. |
+
+## player_riptide
+
+A player lets go of a trident with Riptide and is about to be thrown along. Their client has begun it by itself, so cancelling only keeps the server from it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 191 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | no | The trident. |
+| `velocity` | `vec3` | no | What's added to their motion, in blocks a tick. |
