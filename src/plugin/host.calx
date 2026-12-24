@@ -2189,8 +2189,9 @@ impl WorldChange {
         }
     }
 
-    // What the part `part` of a world says once this is done to it (CAL-2839).
-    fn tell(self, part: String, fields: mut JavaHashMap<String, Tag>) {
+    // What the part `part` of a world says once this is done to it, `made` whether a plugin made the world
+    // (CAL-2839).
+    fn tell(self, part: String, made: bool, fields: mut JavaHashMap<String, Tag>) {
         match self {
             WorldChange.Pvp(on) => if part == "settings" or part == "rules" { put_flag(mut fields, "pvp", some(on)) },
             WorldChange.Spawning(on) => if part == "settings" {
@@ -2217,6 +2218,8 @@ impl WorldChange {
             WorldChange.Rule(name, value) => if part == "rules" {
                 let number = rule_is_number(name.copy()) ?? true
                 fields.insert(name.copy(), if number { Tag.Int(value) } else { Tag.Byte(if value != 0 { 1 } else { 0 }) })
+            } else if part == "settings" and made and rule_of_world(name) {
+                put_flag(mut fields, if name == "pvp" { "pvp" } else { "spawning" }, some(value != 0))
             },
             WorldChange.Spawn(at, yaw, pitch, first) => if part == "spawn" {
                 if first { put_flag(mut fields, "first", some(true)) }
@@ -2272,10 +2275,13 @@ impl WorldChange {
         }
     }
 
-    // Whether it's done to all of the worlds, where it's asked of the world with the handle `raw`.
-    fn is_everywhere(self, raw: u64) -> bool {
+    // Whether the world with the handle `to` has it too, where it's asked of the one with the handle `from`.
+    // The server's own PvP and mob spawning rules reach the worlds that plugins made only where they have none
+    // of their own, which only the server knows, so a call reads those as they were.
+    fn reaches(self, from: u64, to: u64) -> bool {
+        if from == to { return true }
         return match self {
-            WorldChange.Rule(name, _) => not (rule_of_world(name) and is_made(raw)),
+            WorldChange.Rule(name, _) => not rule_of_world(name) or not (is_made(from) or is_made(to)),
             WorldChange.Ticks(_) => true,
             _ => false,
         }
@@ -3094,8 +3100,10 @@ pub struct Bindings {
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
-    /// Those closed whose `world_unload` plugins haven't had yet, which still answer with their name.
+    /// Those closed whose `world_unload` plugins haven't had yet. They still answer with their name while
+    /// plugins are told of them, `tells_worlds`, and to a call that has the whole world.
     pub closed_worlds: List<(u64, String)> = []
+    pub tells_worlds: bool = false
     pub owners: Shared<Owners>? = none
     // Net callbacks keep the tick's view even while a join sees the newly placed player.
     pub net_players: Shared<List<OnlinePlayer>>? = none
@@ -4521,12 +4529,14 @@ impl CoreHost {
         return status
     }
 
-    // The name of a world that's closed, where its `world_unload` is still to come.
+    // The name of a world that's closed, where its `world_unload` is still to come and this call may have it.
     fn closed_world(self, world: AbiHandle) -> String? {
         let s = unsafe { state_at(self.state) }
         var name: String? = none
         if let b = s.value.bindings {
-            for (raw, called) in b.closed_worlds { if raw == world.raw { name = some(called.copy()) } }
+            if b.whole or b.tells_worlds {
+                for (raw, called) in b.closed_worlds { if raw == world.raw { name = some(called.copy()) } }
+            }
         }
         unsafe { _ = s.into_ptr() }
         return name
@@ -4849,7 +4859,7 @@ impl CoreHost {
         let (lent, dim) = try self.lent_world(world)
         let found = lent.world_part(dim, part) else fail STATUS_BAD_ARGUMENT
         var fields = found
-        for change in self.changes_to(world) { change.tell(part, mut fields) }
+        for change in self.changes_to(world) { change.tell(part, is_made(world.raw), mut fields) }
         return fields
     }
 
@@ -4860,14 +4870,14 @@ impl CoreHost {
         if let b = s.value.bindings {
             if let before = b.world_changes {
                 for (raw, change) in before.value {
-                    if raw == world.raw or change.is_everywhere(raw) { out.push(change.copy()) }
+                    if change.reaches(raw, world.raw) { out.push(change.copy()) }
                 }
             }
         }
         if s.value.effects != 0 {
             let e = s.value.changes()
             for (raw, change) in e.value.world_changes {
-                if raw == world.raw or change.is_everywhere(raw) { out.push(change.copy()) }
+                if change.reaches(raw, world.raw) { out.push(change.copy()) }
             }
             unsafe { _ = e.into_ptr() }
         }
@@ -13328,6 +13338,15 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn guards_logins(mut self, ctx: CtxToken, name: String, on: bool) -> i32 {
+        _ = ctx
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.guard_logins(token, name, on)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
     fn permission_nodes(mut self, ctx: CtxToken, seen: u64, out: mut List<u8>) -> i32 {
         _ = ctx
         let (at, _) = self.services() else return STATUS_UNSUPPORTED
@@ -13786,6 +13805,15 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.async_sql(token, sql, params, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_hash(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        if self.sensing() or not self.async_allowed(ctx) { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_hash(token, request, callback, mut out)
         unsafe { _ = h.into_ptr() }
         return status
     }

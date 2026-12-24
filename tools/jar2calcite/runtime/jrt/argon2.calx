@@ -3,7 +3,9 @@ module jrt.argon2
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{byte_array, new_byte_array}
 import jrt.classes.{ILLEGAL_STATE_EXCEPTION, OUT_OF_MEMORY_ERROR}
+import jrt.jobs.{hashed_outside}
 import jrt.vm.{Vm}
+import jrt.waits.{HashWork}
 import std.bytes.{base64, from_base64}
 import std.hash.{Blake2b, blake2b}
 
@@ -19,6 +21,8 @@ const ID: u32 = 2
 /// The first version is what a saved hash without one is. It writes over the blocks of the pass before, where the
 /// next one mixes them in.
 const FIRST: u32 = 0x10
+// How much of a hash is worked out here, in KiB over all its passes: about 10 ms. The server works a longer one out.
+const SHORT: u64 = 2048
 const NOW: u32 = 0x13
 
 /// 64-bit words in a block, which is a KiB.
@@ -152,12 +156,8 @@ fn bytes_of(b: Block) -> List<u8> {
     return out
 }
 
-/// What a password comes to, `len` bytes. All of `cost` has to be in range.
-fn hashed(cost: Cost, password: List<u8>, salt: List<u8>, len: usize) -> List<u8> {
-    return tagged(cost, password, salt, [], [], len)
-}
-
-/// The same with a key that isn't stored and more that's tied to it, which the RFC's examples have.
+/// What a password comes to, `len` bytes, with a key that isn't stored and more that's tied to it, which the RFC's
+/// examples have. All of the cost has to be in range.
 pub fn tag_of(kind: u32, version: u32, memory: u32, passes: u32, lanes: u32, password: List<u8>, salt: List<u8>, secret: List<u8>, more: List<u8>, len: usize) -> List<u8> {
     return tagged(Cost { kind: kind, version: version, memory: memory, passes: passes, lanes: lanes }, password, salt, secret, more, len)
 }
@@ -249,6 +249,19 @@ fn fill(memory: mut List<u64>, cost: Cost, pass: u32, slice: usize, lane: usize,
     }
 }
 
+// The same, by the server beside the tick where it can. The first version is only in old hashes, and the server doesn't
+// have it.
+//~ pausable
+fn worked_out(vm: mut Vm, cost: Cost, password: List<u8>, salt: List<u8>, secret: List<u8>, more: List<u8>, len: usize) -> List<u8> ! Thrown {
+    if cost.version == NOW and u64(cost.memory) * u64(cost.passes) > SHORT {
+        let ask = HashWork { algorithm: name_of(cost.kind), password: password.copy(), salt: salt.copy(), rounds: cost.passes, len: len, memory: cost.memory, lanes: cost.lanes, secret: secret.copy(), more: more.copy() }
+        if let out = try hashed_outside(mut vm, ask) {
+            return out
+        }
+    }
+    return tagged(cost, password, salt, secret, more, len)
+}
+
 // What the C library says of what it can't do, with its number, or `none`.
 fn refused(cost: Cost, salt: usize, len: i32) -> (str, i32)? {
     if len < 4 {
@@ -297,6 +310,7 @@ fn name_of(kind: u32) -> str {
     }
 }
 
+//~ pausable
 fn made(vm: mut Vm, cost: Cost, password: Ref, salt: Ref, len: i32) -> List<u8> ! Thrown {
     let secret = try byte_array(vm, password)
     let with = try byte_array(vm, salt)
@@ -306,10 +320,11 @@ fn made(vm: mut Vm, cost: Cost, password: Ref, salt: Ref, len: i32) -> List<u8> 
     if is_too_much(mut vm, cost) {
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Memory allocation error (-22)")
     }
-    return hashed(cost, secret, with, usize.wrap(len))
+    return try worked_out(mut vm, cost, secret, with, [], [], usize.wrap(len))
 }
 
 //@ calcite/Argon2.hash(IIII[B[BI)[B
+//~ pausable
 pub fn hash(vm: mut Vm, kind: i32, passes: i32, memory: i32, lanes: i32, password: Ref, salt: Ref, len: i32) -> Ref ! Thrown {
     let cost = Cost { kind: kind_of(kind), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
     let tag = try made(mut vm, cost, password, salt, len)
@@ -319,6 +334,7 @@ pub fn hash(vm: mut Vm, kind: i32, passes: i32, memory: i32, lanes: i32, passwor
 /// What Bouncy Castle's generator puts out, which has checked the rest as it was made ready. Its kinds have the C
 /// library's numbers, and it takes a salt of any length and nothing for any of the texts.
 //@ calcite/Argon2.tag(IIIII[B[B[B[BI)[B
+//~ pausable
 pub fn generated(vm: mut Vm, kind: i32, version: i32, memory: i32, passes: i32, lanes: i32, password: Ref, salt: Ref, secret: Ref, more: Ref, len: i32) -> Ref ! Thrown {
     if len < 4 {
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "output length less than 4")
@@ -328,7 +344,8 @@ pub fn generated(vm: mut Vm, kind: i32, version: i32, memory: i32, passes: i32, 
         fail vm.raise(OUT_OF_MEMORY_ERROR, "Java heap space")
     }
     let made_of = [try given(vm, password), try given(vm, salt), try given(vm, secret), try given(vm, more)]
-    return new_byte_array(mut vm, tagged(cost, made_of[0], made_of[1], made_of[2], made_of[3], usize.wrap(len)))
+    let out = try worked_out(mut vm, cost, made_of[0], made_of[1], made_of[2], made_of[3], usize.wrap(len))
+    return new_byte_array(mut vm, out)
 }
 
 fn given(vm: Vm, bytes: Ref) -> List<u8> ! Thrown {
@@ -337,6 +354,7 @@ fn given(vm: Vm, bytes: Ref) -> List<u8> ! Thrown {
 
 /// The hash as it's saved, with all it takes to check a password by it.
 //@ calcite/Argon2.text(IIII[B[BI)Ljava/lang/String;
+//~ pausable
 pub fn text(vm: mut Vm, kind: i32, passes: i32, memory: i32, lanes: i32, password: Ref, salt: Ref, len: i32) -> Ref ! Thrown {
     let cost = Cost { kind: kind_of(kind), memory: u32.wrap(memory), passes: u32.wrap(passes), lanes: u32.wrap(lanes) }
     let tag = try made(mut vm, cost, password, salt, len)
@@ -383,13 +401,14 @@ fn number(part: String, word: str) -> u32? {
 
 /// Whether a password is the one that was hashed.
 //@ calcite/Argon2.check(ILjava/lang/String;[B)Z
+//~ pausable
 pub fn check(vm: mut Vm, kind: i32, saved: Ref, password: Ref) -> bool ! Thrown {
     let secret = try byte_array(vm, password)
     let (cost, salt, tag) = read_saved(try vm.text(saved), kind_of(kind)) else return false
     if refused(cost, salt.len(), i32.wrap(tag.len())) != none or is_too_much(mut vm, cost) {
         return false
     }
-    let now = hashed(cost, secret, salt, tag.len())
+    let now = try worked_out(mut vm, cost, secret, salt, [], [], tag.len())
     var other: u8 = 0
     for i in 0..tag.len() {
         other |= tag[i] ^ now[i]

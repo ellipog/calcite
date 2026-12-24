@@ -239,3 +239,22 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | `name` | `str` | Delens namn, högst 256 byte. Ett anrop kan namnge 256 delar. |
 
 Returnerar 0 vid framgång.
+
+## guards_logins
+
+Säger att pluginen kontrollerar vilka som får spela, som en som ber spelarna om ett lösenord gör, eller att den inte gör det längre. När en plugin som har sagt det går av, på grund av sina fel eller för att den säger det själv, får loggen och operatörerna veta att inloggningar inte kontrolleras, eller vilken annan plugin som fortfarande gör det. En ny version säger det igen när den läses in.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.26 | global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Vad raderna kallar den, för en plugin som består av flera, högst 256 byte. Tomt för pluginens ID. |
+| `on` | `bool` | Om den kontrollerar dem. |
+
+Returnerar 0 vid framgång.

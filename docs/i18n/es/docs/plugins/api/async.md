@@ -227,3 +227,22 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 ```
 
 Devuelve la cantidad. El tiempo que queda, en microsegundos.
+
+## async_hash
+
+Calcula el hash de una contraseña fuera del tick, ya que guardarla y comprobarla debe tardar: con Argon2, BCrypt o PBKDF2. Se ejecutan unos pocos hashes a la vez, con 256 MiB de memoria entre todos, y los demás esperan su turno. `bad_argument` para una petición que no se puede leer o que pide más de lo que puede costar un hash. En el ámbito net, solo pueden iniciarlo el callback de inicio de sesión del proveedor de autenticación y las llamadas `frame` de login de un plugin traductor (salvo `closed` y `accepted`).
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.26 | region, global, net, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `request` | `bytes` | Un compound NBT: `algorithm`, uno de `argon2d`, `argon2i`, `argon2id`, `bcrypt`, `pbkdf2_sha1`, `pbkdf2_sha256`, `pbkdf2_sha384` y `pbkdf2_sha512`, `password` y `salt`, arrays de bytes, `rounds`, cuántas veces, y `length`, cuántos bytes dar, 32 si se omite. Argon2 tiene además `memory` en KiB, 65536 si se omite, `lanes`, 1 si se omite, y los arrays de bytes `secret` y `data`. |
+| `callback` | `u32` | El número de callback que recibe el `on_call` del plugin al terminar. `async_result` tiene entonces los bytes del hash en `data`. |
+
+Resultado: [`handle:async_op`](README.md#handles). La operación.
