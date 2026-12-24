@@ -208,7 +208,7 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 ## brew_mix_add
 
-在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，按添加顺序进行，并且不在配方列表中。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 时返回 `conflict`，不是混合方式时返回 `bad_argument`。
+在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，最后添加的最先检查。它们不在配方列表中，但 `recipe_read` 和 `recipe_remove` 接受它们的 ID。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 的混合方式或配方时返回 `conflict`，不是混合方式时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

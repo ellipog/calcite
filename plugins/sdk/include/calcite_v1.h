@@ -3732,9 +3732,10 @@ CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, 
  */
 CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
- * each bottle it takes into the result. Mixes come before recipes, in the order they were added,
- * and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of
- * plugins. `conflict` if there's a mix with its ID, and `bad_argument` if it isn't a mix. (ID 500)
+ * each bottle it takes into the result. Mixes come before recipes, the last one added first. They
+ * aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there
+ * until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix or a
+ * recipe with its ID, and `bad_argument` if it isn't a mix. (ID 500)
  */
 CALCITE_V1_IMPORT("brew_mix_add") int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
 /* Takes a mix away again. `not_found` if there's no such mix. (ID 501) */

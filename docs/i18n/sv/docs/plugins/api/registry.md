@@ -208,7 +208,7 @@ Resultat: `bytes`. En NBT-sammansättning med `recipe`, receptets ID, `result`, 
 
 ## brew_mix_add
 
-Lägger till en blandning för bryggställ medan servern körs. Den använder en av ingrediensen och gör varje flaska den tar till resultatet. Blandningar kommer före recept, i den ordning de lades till, och finns inte i listan över recept. Den finns kvar till en omstart, `brew_mix_remove` eller en omladdning av pluginerna. `conflict` om det finns en blandning med samma ID, och `bad_argument` om det inte är en blandning.
+Lägger till en blandning för bryggställ medan servern körs. Den använder en av ingrediensen och gör varje flaska den tar till resultatet. Blandningar kommer före recept, den senast tillagda först. De finns inte i listan över recept, men `recipe_read` och `recipe_remove` tar deras ID:n. Den finns kvar till en omstart, `brew_mix_remove` eller en omladdning av pluginerna. `conflict` om det finns en blandning eller ett recept med samma ID, och `bad_argument` om det inte är en blandning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
