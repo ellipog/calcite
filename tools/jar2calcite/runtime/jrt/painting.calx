@@ -1,8 +1,8 @@
 module jrt.painting
 
 import jrt.images.{mixed}
-import jrt.geometry.{CLOSE, CURVE, GO, LINE, LONG_CURVE, Path, QUARTER, Step}
-import std.math.{atan2, cos, sin}
+import jrt.geometry.{CLOSE, CURVE, GO, LINE, LONG_CURVE, Matrix, Path, QUARTER, Step, undone}
+
 
 // Drawing by itself, with nothing of the machine in it: which pixels a shape covers and how much of each, the outline a
 // pen leaves along a path, and how one color goes over another. `jrt.drawing` has the pictures.
@@ -49,6 +49,7 @@ pub enum Cut {
     Exact
     Halves
     Rough
+    Pens
 }
 
 /// Where two lines meet, and whether that's within a curve, where there's no corner to see.
@@ -84,14 +85,12 @@ pub fn corners(p: Path, cut: Cut) -> List<(List<Spot>, bool)> {
             x = a[2]
             y = a[3]
         } else if s.kind == LONG_CURVE {
-            let far = (x - 2.0 * a[0] + a[2]).abs() + (y - 2.0 * a[1] + a[3]).abs()
-            let next = (a[0] - 2.0 * a[2] + a[4]).abs() + (a[1] - 2.0 * a[3] + a[5]).abs()
-            let n = pieces(6.0 * far.max(next), cut)
-            for i in 1..n + 1 {
-                let t = f64(i) / f64(n)
+            let bend_x = (6.0 * (x - 2.0 * a[0] + a[2]), 6.0 * (a[0] - 2.0 * a[2] + a[4]))
+            let bend_y = (6.0 * (y - 2.0 * a[1] + a[3]), 6.0 * (a[1] - 2.0 * a[3] + a[5]))
+            for t in steps_along(bend_x, bend_y, cut) {
                 let u = 1.0 - t
                 let (one, two, three, four) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
-                now.push(Spot { x: one * x + two * a[0] + three * a[2] + four * a[4], y: one * y + two * a[1] + three * a[3] + four * a[5], within: i < n })
+                now.push(Spot { x: one * x + two * a[0] + three * a[2] + four * a[4], y: one * y + two * a[1] + three * a[3] + four * a[5], within: t < 1.0 })
             }
             x = a[4]
             y = a[5]
@@ -111,6 +110,51 @@ fn long_as(x: f64, y: f64) -> f64 {
     return (x * x + y * y).sqrt()
 }
 
+// Where along a long curve its lines end, from the first one's to 1. `bend_x` and `bend_y` are its second derivatives at
+// both ends, which go evenly from the one to the other.
+fn steps_along(bend_x: (f64, f64), bend_y: (f64, f64), cut: Cut) -> List<f64> {
+    var out: List<f64> = []
+    let most = (bend_x.0.abs() + bend_y.0.abs()).max(bend_x.1.abs() + bend_y.1.abs())
+    if cut == Cut.Near or cut == Cut.Exact {
+        let n = pieces(most, cut)
+        for i in 1..n + 1 { out.push(f64(i) / f64(n)) }
+        return out
+    }
+    // Java takes steps of an eighth, larger ones where little bends and smaller ones where much does, by a recording of
+    // its pictures. One is made larger only where an even number of them is left.
+    let most_left = if cut == Cut.Halves { MUCH } else if cut == Cut.Pens { MUCH_PENS } else { MUCH_ROUGH }
+    let least_left = if cut == Cut.Pens { LITTLE_PENS } else { LITTLE }
+    var (left, size, t) = (8, 0.125, 0.0)
+    while left > 0 {
+        while left % 2 == 0 and bent(bend_x, bend_y, t, size) < least_left {
+            size *= 2.0
+            left /= 2
+        }
+        while bent(bend_x, bend_y, t, size) > most_left and size > 0.001 {
+            size /= 2.0
+            left *= 2
+        }
+        left -= 1
+        t = if left == 0 { 1.0 } else { t + size }
+        out.push(t)
+    }
+    return out
+}
+
+// How much of the bend is left in a step from `t`, by what it is at its end.
+fn bent(bend_x: (f64, f64), bend_y: (f64, f64), t: f64, size: f64) -> f64 {
+    let at = t + size
+    return ((bend_x.0 + (bend_x.1 - bend_x.0) * at).abs() + (bend_y.0 + (bend_y.1 - bend_y.0) * at).abs()) * size * size
+}
+
+// How little of it has the steps made larger, and how much of it smaller. What isn't smooth is cut into fewer.
+const LITTLE: f64 = 0.24
+const MUCH_ROUGH: f64 = 5.0
+const LITTLE_PENS: f64 = 2.0
+const MUCH_PENS: f64 = 10.0
+
+const MUCH: f64 = 1.0
+
 // How many lines make up a curve that bends by `bend`, the most its second derivative gets, across and down together. A
 // line is at most an eighth of that, over the square of how many there are, away from the curve.
 fn pieces(bend: f64, cut: Cut) -> i32 {
@@ -120,12 +164,19 @@ fn pieces(bend: f64, cut: Cut) -> i32 {
         Near => { return i32.saturate((bend * 8.0).sqrt().ceil()).max(1).min(256) }
         Exact => { return i32.saturate((bend * 1250.0).sqrt().ceil()).max(1).min(2048) }
         Halves => 1.0,
-        Rough => 8.0,
+        Rough | Pens => 1.0,
     }
     var n = 1
     while n < 1024 and bend > left * f64(n * n) { n *= 2 }
     return n
 }
+
+// Without smoothing Java goes by a grid of its own, so what's nearly on a pixel's middle is on it.
+fn on_grid(s: Spot, each: i32) -> Spot {
+    return if each > 1 { s } else { Spot { x: (s.x * GRID + 0.5).floor() / GRID, y: (s.y * GRID + 0.5).floor() / GRID } }
+}
+
+const GRID: f64 = 65536.0
 
 // Where the lines around a path cross each row, `each` rows to a pixel, sorted.
 fn crossings(p: Path, limits: Limits, each: i32, cut: Cut) -> List<(i32, f64, i32)> {
@@ -133,7 +184,7 @@ fn crossings(p: Path, limits: Limits, each: i32, cut: Cut) -> List<(i32, f64, i3
     let (first, last) = (i64(limits.top) * i64(each), i64(limits.bottom) * i64(each))
     for (part, _) in corners(p, cut) {
         for i in 0..part.len() {
-            let (a, b) = (part[i], part[(i + 1) % part.len()])
+            let (a, b) = (on_grid(part[i], each), on_grid(part[(i + 1) % part.len()], each))
             let e = if a.y < b.y { Edge { x: a.x, y: a.y, to_x: b.x, to_y: b.y, way: 1 } } else { Edge { x: b.x, y: b.y, to_x: a.x, to_y: a.y, way: -1 } }
             if not (e.to_y > e.y) {
                 continue
@@ -224,25 +275,31 @@ fn add_span(sums: mut List<i32>, start: usize, from: f64, to: f64, w: i32, smoot
     }
 }
 
-/// The pixels a thin path goes through where it isn't smooth, each once.
-pub fn thin_path(p: Path, limits: Limits) -> List<(i32, i32)> {
+/// The pixels a thin path goes through where it isn't smooth, sorted by rows and each once. A `plain` one is lines from
+/// pixel to pixel. Of any other each line has one for every column whose middle it passes where it goes further across,
+/// and one for every row where it goes further down.
+pub fn thin_path(p: Path, limits: Limits, plain: bool) -> List<(i32, i32)> {
     var out: List<(i32, i32)> = []
-    var (x, y, from_x, from_y) = (0.0, 0.0, 0.0, 0.0)
-    for s in p.steps {
-        let last = s.count()
-        let (to_x, to_y) = if last == 0 { (from_x, from_y) } else { (s.at[2 * last - 2], s.at[2 * last - 1]) }
-        if s.kind == GO {
-            from_x = to_x
-            from_y = to_y
-        } else if last < 2 {
-            thin_line(floored(x), floored(y), floored(to_x), floored(to_y), limits, mut out)
-        } else {
-            for (c, r) in thin_curve(Path { steps: [Step { kind: GO, at: [x, y, 0.0, 0.0, 0.0, 0.0] }, s] }, limits) {
-                if c >= limits.left and c < limits.right and r >= limits.top and r < limits.bottom { out.push((c, r)) }
+    for (part, closed) in corners(p, Cut.Rough) {
+        // A line from between two pixels is on the one it begins in, and a rectangle's corner from three quarters on on the next.
+        let more = if closed { QUARTER_IN } else { 0.0 }
+        var last = (0, 0)
+        for i in 0..part.len() {
+            if i + 1 == part.len() and not closed {
+                break
+            }
+            let (a, b) = (part[i], part[(i + 1) % part.len()])
+            if plain {
+                thin_line(floored(a.x + more), floored(a.y + more), floored(b.x + more), floored(b.y + more), limits, mut out)
+            } else {
+                let ends = passed(a, b, limits, mut out) else continue
+                // Within a curve there's no gap: the pixel the two lines meet in is drawn if they leave one.
+                if a.within and ((ends.0.0 - last.0).abs() > 1 or (ends.0.1 - last.1).abs() > 1) {
+                    thin_line(floored(a.x), floored(a.y), floored(a.x), floored(a.y), limits, mut out)
+                }
+                last = ends.1
             }
         }
-        x = to_x
-        y = to_y
     }
     out.sort_by(|a, b| if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
     var once: List<(i32, i32)> = []
@@ -256,47 +313,60 @@ fn floored(v: f64) -> i32 {
     return i32.saturate(v.floor())
 }
 
-// One pixel for each column where a curve goes further across, and one for each row where it goes further down, from
-// one end to the other. Those just past the limits are among them, but none far away.
-fn thin_curve(p: Path, limits: Limits) -> List<(i32, i32)> {
-    var all: List<(i32, i32)> = []
-    for (part, _) in corners(p, Cut.Exact) {
-        all.push((floored(part[0].x), floored(part[0].y)))
-        for i in 1..part.len() {
-            let (a, b) = (part[i - 1], part[i])
-            let across = (b.x - a.x).abs() >= (b.y - a.y).abs()
-            // By how far along, and how far to the side.
-            let (from, to, low, high) = if across { ((a.x, a.y), (b.x, b.y), limits.left, limits.right) } else { ((a.y, a.x), (b.y, b.x), limits.top, limits.bottom) }
-            let (start, end) = if from.0 <= to.0 { (from, to) } else { (to, from) }
-            let slope = if end.0 > start.0 { (end.1 - start.1) / (end.0 - start.0) } else { 0.0 }
-            let (first, last) = (floored((start.0 - 0.5).ceil()).max(low - 1), floored((end.0 - 0.5).ceil()).min(high + 1))
-            for step in first..last {
-                let at = if from.0 <= to.0 { step } else { first + last - 1 - step }
-                let side = floored(start.1 + (f64(at) + 0.5 - start.0) * slope)
-                all.push(if across { (at, side) } else { (side, at) })
-            }
-        }
-        let end = part[part.len() - 1]
-        all.push((floored(end.x), floored(end.y)))
+// Draws a line of a thin path, and gives its first and its last pixel, or none if it has none.
+fn passed(a: Spot, b: Spot, limits: Limits, out: mut List<(i32, i32)>) -> ((i32, i32), (i32, i32))? {
+    let across = (b.x - a.x).abs() >= (b.y - a.y).abs()
+    // By how far along, and how far to the side.
+    let (from, to, low, high) = if across { ((a.x, a.y), (b.x, b.y), limits.left, limits.right) } else { ((a.y, a.x), (b.y, b.x), limits.top, limits.bottom) }
+    let (start, end) = if from.0 <= to.0 { (from, to) } else { (to, from) }
+    let slope = if end.0 > start.0 { (end.1 - start.1) / (end.0 - start.0) } else { 0.0 }
+    var (first, last) = (floored((start.0 - 0.5).ceil()), floored(end.0 + 0.5) - 1)
+    if last < first or last < low or first >= high {
+        return none
     }
-    // Where it goes from the one to the other there's no pixel in the corner between two that touch already.
-    var out: List<(i32, i32)> = []
-    for i in 0..all.len() {
-        let (x, y) = all[i]
-        if out.is_empty() or i + 1 == all.len() {
-            out.push(all[i])
-            continue
-        }
-        let (had, next) = (out[out.len() - 1], all[i + 1])
-        let is_corner = (next.0 - had.0).abs() == 1 and (next.1 - had.1).abs() == 1 and (x == had.0 or y == had.1) and (x == next.0 or y == next.1)
-        if had != all[i] and not is_corner { out.push(all[i]) }
+    // Of one that's far too long only what's near.
+    if i64(last) - i64(first) > 100000 {
+        first = first.max(low - 1)
+        last = last.min(high)
     }
-    return out
+    let one = floored(start.1 + (f64(first) + 0.5 - start.0) * slope)
+    let two = floored(start.1 + (f64(last) + 0.5 - start.0) * slope)
+    // From where the line begins.
+    let ends = if from.0 <= to.0 { ((first, one), (last, two)) } else { ((last, two), (first, one)) }
+    let ((x, y), (to_x, to_y)) = if across { ends } else { ((ends.0.1, ends.0.0), (ends.1.1, ends.1.0)) }
+    thin_line(x, y, to_x, to_y, limits, mut out)
+    return some(((x, y), (to_x, to_y)))
 }
 
-/// A path whose lines and curves end in the middles of pixels, as Java moves smooth lines unless it's told to be exact.
-/// The points in between of a curve go where the end next to them goes.
-pub fn on_middles(p: Path) -> Path {
+/// The pixels of a line from one to another, both too: one for each step along the way it goes further. Where it's right
+/// between two, it's the one nearer to its end.
+fn thin_line(x: i32, y: i32, to_x: i32, to_y: i32, limits: Limits, out: mut List<(i32, i32)>) {
+    let (across, down) = (i64(to_x) - i64(x), i64(to_y) - i64(y))
+    let steps = across.abs().max(down.abs())
+    // One that's far too long is no line anybody sees.
+    if steps > 1000000 {
+        return
+    }
+    for i in 0..steps + 1 {
+        let (at_x, at_y) = (i64(x) + stepped(across, i, steps), i64(y) + stepped(down, i, steps))
+        if at_x >= i64(limits.left) and at_x < i64(limits.right) and at_y >= i64(limits.top) and at_y < i64(limits.bottom) {
+            out.push((i32.wrap(at_x), i32.wrap(at_y)))
+        }
+    }
+}
+
+// How far `all` has come after `i` of so many steps, to the nearest and up on a tie.
+fn stepped(all: i64, i: i64, steps: i64) -> i64 {
+    if steps == 0 {
+        return 0
+    }
+    let far = (2 * all.abs() * i + steps) / (2 * steps)
+    return if all < 0 { -far } else { far }
+}
+
+// A path whose lines and curves end `to` past a whole number: the nearest below, once `more` is added. Java moves what it
+// draws there unless it's told to be exact. The points in between of a curve go where the end next to them goes.
+fn moved_to(p: Path, more: f64, to: f64) -> Path {
     var out = Path { by_turns: p.by_turns }
     // How far the end before was moved, and where the part began.
     var (by_x, by_y, start_x, start_y) = (0.0, 0.0, 0.0, 0.0)
@@ -310,7 +380,7 @@ pub fn on_middles(p: Path) -> Path {
         }
         var at = s.at
         let (x, y) = (at[2 * last - 2], at[2 * last - 1])
-        let (its_x, its_y) = (x.floor() + 0.5 - x, y.floor() + 0.5 - y)
+        let (its_x, its_y) = ((x + more).floor() + to - x, (y + more).floor() + to - y)
         for i in 0..last {
             // A curve of one point between its ends has it moved by half of each.
             let (more_x, more_y) = if i + 1 == last or i == 1 { (its_x, its_y) } else if last == 2 { ((by_x + its_x) / 2.0, (by_y + its_y) / 2.0) } else { (by_x, by_y) }
@@ -326,33 +396,6 @@ pub fn on_middles(p: Path) -> Path {
         out.steps.push(Step { kind: s.kind, at })
     }
     return out
-}
-
-/// The pixels a thin line goes through, both ends too: one for each step along the way it goes further.
-fn thin_line(x: i32, y: i32, to_x: i32, to_y: i32, limits: Limits, out: mut List<(i32, i32)>) {
-    let (across, down) = ((i64(to_x) - i64(x)).abs(), (i64(to_y) - i64(y)).abs())
-    let (step_x, step_y) = (if to_x < x { -1 } else { 1 }, if to_y < y { -1 } else { 1 })
-    let steps = across.max(down)
-    // One that's far too long is cut to what can be seen of it by the steps it's worth.
-    if steps > 1000000 {
-        return
-    }
-    var (at_x, at_y) = (x, y)
-    var off = across - down
-    for _ in 0..steps + 1 {
-        if at_x >= limits.left and at_x < limits.right and at_y >= limits.top and at_y < limits.bottom {
-            out.push((at_x, at_y))
-        }
-        let twice = 2 * off
-        if twice > -down {
-            off -= down
-            at_x += step_x
-        }
-        if twice < across {
-            off += across
-            at_y += step_y
-        }
-    }
 }
 
 /// A pen: how wide it is, how it ends and turns corners, by `BasicStroke`'s numbers, and its dashes.
@@ -373,22 +416,142 @@ const MITER: i32 = 0
 pub fn stroked(p: Path, pen: Pen, cut: Cut) -> Path {
     var out = Path()
     let half = pen.wide / 2.0
-    for (part, closed) in corners(p, cut) {
-        var points: List<Spot> = []
-        for c in part {
-            if points.is_empty() or not is_at(points[points.len() - 1], c) { points.push(c) }
-        }
-        if closed and points.len() > 1 and is_at(points[0], points[points.len() - 1]) {
-            _ = points.pop()
-        }
-        if pen.dashes.is_empty() {
-            stroke_one(points, closed, half, pen, mut out)
-        } else {
+    if not pen.dashes.is_empty() {
+        for (part, closed) in corners(p, cut) {
+            var points = different(part)
             if closed and not points.is_empty() { points.push(points[0]) }
-            for dash in dashed(points, pen) { stroke_one(dash, false, half, pen, mut out) }
+            for dash in dashed(points, pen) { draw_along(legs_through(dash, false), dash[0], false, half, pen, mut out) }
+        }
+        return out
+    }
+    var legs: List<Leg> = []
+    var (at, start) = ((0.0, 0.0), (0.0, 0.0))
+    var is_open = false
+    for s in p.steps {
+        let last = s.count()
+        if s.kind == GO {
+            if is_open { draw_along(legs, Spot { x: start.0, y: start.1 }, false, half, pen, mut out) }
+            legs = []
+            at = (s.at[0], s.at[1])
+            start = at
+            is_open = false
+            continue
+        }
+        let to = if last == 0 { start } else { (s.at[2 * last - 2], s.at[2 * last - 1]) }
+        let (one, two) = match last {
+            // A curve with one point between its ends is one with two that are two thirds of the way there.
+            2 => (between(at, (s.at[0], s.at[1]), 2.0 / 3.0), between(to, (s.at[0], s.at[1]), 2.0 / 3.0)),
+            3 => ((s.at[0], s.at[1]), (s.at[2], s.at[3])),
+            _ => (at, to),
+        }
+        if last > 1 { add_curve(at, one, two, to, 0, half, mut legs) } else if at != to { legs.push(Leg { from: at, one: at, two: to, to, is_curve: false }) }
+        at = to
+        is_open = s.kind != CLOSE
+        if s.kind == CLOSE {
+            draw_along(legs, Spot { x: start.0, y: start.1 }, true, half, pen, mut out)
+            legs = []
         }
     }
+    if is_open { draw_along(legs, Spot { x: start.0, y: start.1 }, false, half, pen, mut out) }
     return out
+}
+
+// A line or a curve of a path, and whether it begins within a curve, where there's no corner to see.
+struct Leg {
+    from: (f64, f64)
+    one: (f64, f64)
+    two: (f64, f64)
+    to: (f64, f64)
+    is_curve: bool
+    within: bool = false
+}
+
+fn between(a: (f64, f64), b: (f64, f64), much: f64) -> (f64, f64) {
+    return (a.0 + (b.0 - a.0) * much, a.1 + (b.1 - a.1) * much)
+}
+
+fn different(part: List<Spot>) -> List<Spot> {
+    var out: List<Spot> = []
+    for c in part {
+        if out.is_empty() or not is_at(out[out.len() - 1], c) { out.push(c) }
+    }
+    if out.len() > 1 and is_at(out[0], out[out.len() - 1]) { _ = out.pop() }
+    return out
+}
+
+fn legs_through(points: List<Spot>, within: bool) -> List<Leg> {
+    var out: List<Leg> = []
+    for i in 1..points.len() {
+        let (a, b) = ((points[i - 1].x, points[i - 1].y), (points[i].x, points[i].y))
+        if a != b { out.push(Leg { from: a, one: a, two: b, to: b, is_curve: false, within: points[i - 1].within or (within and i > 1) }) }
+    }
+    return out
+}
+
+// The way from one place to the next that isn't the same, as long as the pen is wide halfway.
+fn heading(all: List<(f64, f64)>, half: f64) -> (f64, f64) {
+    for i in 1..all.len() {
+        let (x, y) = (all[i].0 - all[0].0, all[i].1 - all[0].1)
+        let long = long_as(x, y)
+        if long > 1e-9 { return (x / long * half, y / long * half) }
+    }
+    return (half, 0.0)
+}
+
+// Takes a curve apart until each part turns no further than a corner of a rectangle does, and one way only. A part that
+// bends more tightly than the pen is wide goes by lines.
+fn add_curve(a: (f64, f64), one: (f64, f64), two: (f64, f64), b: (f64, f64), deep: i32, half: f64, legs: mut List<Leg>) {
+    let (first, last) = (heading([a, one, two, b], 1.0), heading([b, two, one, a], -1.0))
+    let straight = first.0 * last.0 + first.1 * last.1
+    let turn = first.0 * last.1 - first.1 * last.0
+    let (side_one, side_two) = (side_of(a, b, one), side_of(a, b, two))
+    if deep < 6 and (straight < -1e-6 or side_one * side_two < -1e-9 or (turn * side_one > 1e-9 and straight < 0.999)) {
+        let (p, q, r) = (between(a, one, 0.5), between(one, two, 0.5), between(two, b, 0.5))
+        let (s, t) = (between(p, q, 0.5), between(q, r, 0.5))
+        let middle = between(s, t, 0.5)
+        let n = legs.len()
+        add_curve(a, p, s, middle, deep + 1, half, mut legs)
+        let m = legs.len()
+        add_curve(middle, t, r, b, deep + 1, half, mut legs)
+        if m > n and legs.len() > m { legs[m].within = true }
+        return
+    }
+    if a == b and one == a and two == a {
+        return
+    }
+    let inner = beside(a, one, two, b, if side_one + side_two > 0.0 { -half } else { half })
+    let (x, y) = (inner.3.0 - inner.0.0, inner.3.1 - inner.0.1)
+    if x * (b.0 - a.0) + y * (b.1 - a.1) > 0.0 {
+        legs.push(Leg { from: a, one, two, to: b, is_curve: true })
+        return
+    }
+    var p = Path()
+    p.go(a.0, a.1)
+    p.long_curve(one.0, one.1, two.0, two.1, b.0, b.1)
+    for (part, _) in corners(p, Cut.Near) { legs.extend(legs_through(part, true)) }
+}
+
+// On which side of a line a point is, by the sign.
+fn side_of(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
+    return (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+}
+
+// A curve that runs beside another, `far` to the side: its ends and its middle straight out from the other's, and the
+// points between along the same ways.
+fn beside(a: (f64, f64), one: (f64, f64), two: (f64, f64), b: (f64, f64), far: f64) -> ((f64, f64), (f64, f64), (f64, f64), (f64, f64)) {
+    let (first, last) = (heading([a, one, two, b], 1.0), heading([b, two, one, a], -1.0))
+    let (p, q) = ((a.0 - first.1 * far, a.1 + first.0 * far), (b.0 - last.1 * far, b.1 + last.0 * far))
+    let across = heading([(a.0 + one.0, a.1 + one.1), (two.0 + b.0, two.1 + b.1)], 1.0)
+    let middle = ((a.0 + 3.0 * (one.0 + two.0) + b.0) / 8.0 - across.1 * far, (a.1 + 3.0 * (one.1 + two.1) + b.1) / 8.0 + across.0 * far)
+    let need = ((8.0 * middle.0 - 4.0 * (p.0 + q.0)) / 3.0, (8.0 * middle.1 - 4.0 * (p.1 + q.1)) / 3.0)
+    let turn = first.1 * last.0 - first.0 * last.1
+    if turn.abs() < 1e-6 {
+        // Nearly straight: its points go as far as the ends next to them.
+        return (p, (one.0 - first.1 * far, one.1 + first.0 * far), (two.0 - last.1 * far, two.1 + last.0 * far), q)
+    }
+    let s = (last.0 * need.1 - need.0 * last.1) / turn
+    let u = (first.0 * need.1 - need.0 * first.1) / turn
+    return (p, (p.0 + s * first.0, p.1 + s * first.1), (q.0 - u * last.0, q.1 - u * last.1), q)
 }
 
 fn is_at(a: Spot, b: Spot) -> bool {
@@ -396,12 +559,7 @@ fn is_at(a: Spot, b: Spot) -> bool {
 }
 
 fn piece(points: List<(f64, f64)>, out: mut Path) {
-    // Twice what's inside: above or below 0 by the way it goes around.
-    var inside = 0.0
-    for i in 0..points.len() {
-        let (a, b) = (points[i], points[(i + 1) % points.len()])
-        inside += a.0 * b.1 - b.0 * a.1
-    }
+    let inside = twice_inside(points)
     for i in 0..points.len() {
         let c = if inside >= 0.0 { points[i] } else { points[points.len() - 1 - i] }
         if i == 0 { out.go(c.0, c.1) } else { out.line(c.0, c.1) }
@@ -423,53 +581,88 @@ fn disc(x: f64, y: f64, along: (f64, f64), out: mut Path) {
     out.close()
 }
 
-fn stroke_one(points: List<Spot>, closed: bool, half: f64, pen: Pen, out: mut Path) {
-    if points.is_empty() {
-        return
+// Goes along the legs of a part that hangs together, which begins at `start`.
+fn draw_along(parts: List<Leg>, start: Spot, closed: bool, half: f64, pen: Pen, out: mut Path) {
+    var legs = parts.copy()
+    if closed and not legs.is_empty() {
+        let (from, to) = (legs[legs.len() - 1].to, (start.x, start.y))
+        if from != to { legs.push(Leg { from, one: from, two: to, to, is_curve: false }) }
     }
-    if points.len() == 1 {
-        let (x, y) = (points[0].x, points[0].y)
+    if legs.is_empty() {
+        let (x, y) = (start.x, start.y)
         if pen.end == ROUND { disc(x, y, (half, 0.0), mut out) }
         if pen.end == SQUARE { piece([(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half)], mut out) }
         return
     }
-    let n = points.len()
-    let count = if closed { n } else { n - 1 }
-    for i in 0..count {
-        let (from, to) = (points[i], points[(i + 1) % n])
-        var (a, b) = ((from.x, from.y), (to.x, to.y))
-        let long = long_as(b.0 - a.0, b.1 - a.1)
-        let (along_x, along_y) = ((b.0 - a.0) / long * half, (b.1 - a.1) / long * half)
-        if not closed and pen.end == SQUARE {
-            if i == 0 { a = (a.0 - along_x, a.1 - along_y) }
-            if i == count - 1 { b = (b.0 + along_x, b.1 + along_y) }
+    let n = legs.len()
+    for i in 0..n {
+        let g = legs[i]
+        let first = heading([g.from, g.one, g.two, g.to], half)
+        let last = heading([g.to, g.two, g.one, g.from], -half)
+        if g.is_curve {
+            curve_piece(g, half, mut out)
+        } else {
+            piece([(g.from.0 - first.1, g.from.1 + first.0), (g.to.0 - first.1, g.to.1 + first.0), (g.to.0 + first.1, g.to.1 - first.0), (g.from.0 + first.1, g.from.1 - first.0)], mut out)
         }
-        piece([(a.0 - along_y, a.1 + along_x), (b.0 - along_y, b.1 + along_x), (b.0 + along_y, b.1 - along_x), (a.0 + along_y, a.1 - along_x)], mut out)
-        if closed or i + 1 < count { turned_corner(from, to, points[(i + 2) % n], half, pen, mut out) }
-        if not closed and pen.end == ROUND {
-            if i == 0 { disc(a.0, a.1, (along_x, along_y), mut out) }
-            if i == count - 1 { disc(b.0, b.1, (along_x, along_y), mut out) }
+        if not closed and i == 0 { ended(g.from, (-first.0, -first.1), pen, mut out) }
+        if closed or i + 1 < n {
+            let next = legs[(i + 1) % n]
+            turned_corner(g.to, last, heading([next.from, next.one, next.two, next.to], half), next.within, half, pen, mut out)
+        } else {
+            ended(g.to, last, pen, mut out)
         }
     }
 }
 
-// What's between two lines that meet at `at`, on the outer side.
-fn turned_corner(from: Spot, spot: Spot, to: Spot, half: f64, pen: Pen, out: mut Path) {
-    let at = (spot.x, spot.y)
-    let into = atan2(at.1 - from.y, at.0 - from.x)
-    let away = atan2(to.y - at.1, to.x - at.0)
-    // Within a curve it's a pointed one, whatever the pen has.
-    if pen.join == ROUND and not spot.within {
-        disc(at.0, at.1, (half * cos(into), half * sin(into)), mut out)
+// The end of a line that goes `along`, as far as the pen is wide halfway.
+fn ended(at: (f64, f64), along: (f64, f64), pen: Pen, out: mut Path) {
+    let (a, b) = along
+    if pen.end == ROUND { disc(at.0, at.1, along, mut out) }
+    if pen.end == SQUARE { piece([(at.0 - b, at.1 + a), (at.0 - b + a, at.1 + a + b), (at.0 + b + a, at.1 - a + b), (at.0 + b, at.1 - a)], mut out) }
+}
+
+// What's between a curve moved to either side.
+fn curve_piece(g: Leg, half: f64, out: mut Path) {
+    let one = beside(g.from, g.one, g.two, g.to, half)
+    let two = beside(g.from, g.one, g.two, g.to, -half)
+    let inside = twice_inside([one.0, one.1, one.2, one.3, two.3, two.2, two.1, two.0])
+    let (a, b) = if inside >= 0.0 { (one, two) } else { (two, one) }
+    out.go(a.0.0, a.0.1)
+    out.long_curve(a.1.0, a.1.1, a.2.0, a.2.1, a.3.0, a.3.1)
+    out.line(b.3.0, b.3.1)
+    out.long_curve(b.2.0, b.2.1, b.1.0, b.1.1, b.0.0, b.0.1)
+    out.close()
+}
+
+// Twice what's inside: above or below 0 by the way it goes around.
+fn twice_inside(points: List<(f64, f64)>) -> f64 {
+    var inside = 0.0
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()])
+        inside += a.0 * b.1 - b.0 * a.1
+    }
+    return inside
+}
+
+// What's between two lines that meet at `at`, on the outer side. They go `last` and `next`, as far as the pen is wide
+// halfway.
+fn turned_corner(at: (f64, f64), last: (f64, f64), next: (f64, f64), within: bool, half: f64, pen: Pen, out: mut Path) {
+    let turn = (last.0 * next.1 - last.1 * next.0) / (half * half)
+    let straight = (last.0 * next.0 + last.1 * next.1) / (half * half)
+    if turn.abs() < 1e-9 and straight > 0.0 {
         return
     }
-    let turn = sin(away - into)
+    // Within a curve it's a pointed one, whatever the pen has.
+    if pen.join == ROUND and not within {
+        disc(at.0, at.1, last, mut out)
+        return
+    }
     let side = if turn > 0.0 { -1.0 } else { 1.0 }
-    let first = (at.0 - side * half * sin(into), at.1 + side * half * cos(into))
-    let second = (at.0 - side * half * sin(away), at.1 + side * half * cos(away))
-    let bend = cos((away - into) / 2.0).abs()
+    let first = (at.0 - side * last.1, at.1 + side * last.0)
+    let second = (at.0 - side * next.1, at.1 + side * next.0)
+    let bend = ((1.0 + straight).max(0.0) / 2.0).sqrt()
     // How far the tip of a pointed one is, by how wide the pen is.
-    if (pen.join == MITER or spot.within) and bend > 1e-9 and 1.0 / bend <= (if spot.within { 2.0 } else { pen.most }) {
+    if (pen.join == MITER or within) and bend > 1e-9 and 1.0 / bend <= (if within { 2.0 } else { pen.most }) {
         let (x, y) = ((first.0 + second.0) / 2.0 - at.0, (first.1 + second.1) / 2.0 - at.1)
         let far = long_as(x, y)
         if far > 1e-9 {
@@ -518,6 +711,101 @@ fn dashed(points: List<Spot>, pen: Pen) -> List<List<Spot>> {
     return out
 }
 
+// What's drawn, by the shape and how it's to be drawn.
+
+// Where Java puts a shape's corners among the pixels, as its recorded pictures have them: on their middles for smooth
+// lines and for ovals and what's made of them, and a quarter in for every other that isn't smooth.
+const MIDDLE: Matrix = [1.0, 0.0, 0.0, 1.0, 0.5, 0.5]
+const QUARTER_IN: f64 = 0.25
+
+// Whether `m` moves things and leaves them as they are.
+fn only_moves(m: Matrix) -> bool {
+    return m[0] == 1.0 and m[1] == 0.0 and m[2] == 0.0 and m[3] == 1.0
+}
+
+// A plain shape is moved by whole pixels.
+fn plainly(m: Matrix) -> Matrix {
+    return if only_moves(m) { [1.0, 0.0, 0.0, 1.0, (m[4] + 0.5).floor(), (m[5] + 0.5).floor()] } else { m }
+}
+
+// The left, the top, the right and the bottom of a path that's an upright rectangle.
+fn upright(p: Path) -> (f64, f64, f64, f64)? {
+    if p.steps.len() != 5 or p.steps[4].kind != CLOSE or p.steps[1..4].any(|s| s.kind != LINE) {
+        return none
+    }
+    let (a, b, c, d) = (p.steps[0].at, p.steps[1].at, p.steps[2].at, p.steps[3].at)
+    let is_so = (a[1] == b[1] and b[0] == c[0] and c[1] == d[1] and d[0] == a[0]) or (a[0] == b[0] and b[1] == c[1] and c[0] == d[0] and d[1] == a[1])
+    return if is_so { some((a[0].min(c[0]), a[1].min(c[1]), a[0].max(c[0]), a[1].max(c[1]))) } else { none }
+}
+
+// A smooth rectangle, which has as much of each pixel as it's over: Java works that out exactly, and has a color as solid
+// as 256 parts of it, the last of them left out.
+fn boxed(r: (f64, f64, f64, f64), limits: Limits) -> Cover? {
+    let (x, y) = (floored(r.0).max(limits.left), floored(r.1).max(limits.top))
+    let (right, bottom) = (floored(r.2.ceil()).min(limits.right), floored(r.3.ceil()).min(limits.bottom))
+    if x >= right or y >= bottom {
+        return none
+    }
+    var much = List<u8>()
+    for row in y..bottom {
+        let high = (f64(row) + 1.0).min(r.3) - f64(row).max(r.1)
+        for column in x..right {
+            let wide = (f64(column) + 1.0).min(r.2) - f64(column).max(r.0)
+            much.push(u8.wrap(i32.saturate((wide * high * 256.0 - 1e-6).ceil() - 1.0).max(0).min(255)))
+        }
+    }
+    return some(Cover { x, y, w: right - x, h: bottom - y, much })
+}
+
+/// The pixels a filled shape covers, whose numbers go through `m`. `is_plain` is for a rectangle and for `fillPolygon`, and
+/// `exact` for `VALUE_STROKE_PURE`.
+pub fn filled(p: Path, m: Matrix, limits: Limits, smooth: bool, exact: bool, is_plain: bool) -> Cover? {
+    let there = p.turned(if is_plain and not smooth and not exact { plainly(m) } else { m })
+    if smooth {
+        return if let r = upright(there) { boxed(r, limits) } else { covered(there, limits, true, Cut.Halves) }
+    }
+    return covered(if exact { there } else if is_plain { moved_to(there, QUARTER_IN, QUARTER_IN) } else { there.turned(MIDDLE) }, limits, false, Cut.Rough)
+}
+
+/// The pixels a Graphics is limited to by a shape that's on the image's own pixels. It isn't moved, but cut roughly.
+pub fn clipped(p: Path, limits: Limits) -> Cover? {
+    return covered(p, limits, false, Cut.Pens)
+}
+
+/// The pixels a pen covers along a shape: a thin one goes from pixel to pixel, and any other leaves a shape of its own.
+/// Unless it's to be `exact`, Java moves lines so that they look alike wherever they are.
+pub fn drawn(p: Path, m: Matrix, pen: Pen, limits: Limits, smooth: bool, exact: bool, is_plain: bool) -> Cover? {
+    let grown_by = (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+    if not smooth and pen.dashes.is_empty() and pen.wide * grown_by <= 1.0 {
+        if is_plain and not exact and m[1] == 0.0 and m[2] == 0.0 {
+            return cover_of(thin_path(p.turned(plainly(m)), limits, true))
+        }
+        return cover_of(thin_path(if exact { p.turned(m) } else { p.turned(m).turned(MIDDLE) }, limits, false))
+    }
+    let there = p.turned(m)
+    let back = undone(m) else return none
+    let line = if exact { there } else if smooth { moved_to(there, 0.0, 0.5) } else { moved_to(there, QUARTER_IN, QUARTER_IN) }
+    let cut = if smooth { Cut.Halves } else { Cut.Pens }
+    return covered(stroked(line.turned(back), pen, cut).turned(m), limits, smooth, cut)
+}
+
+// Whole pixels, sorted by rows.
+fn cover_of(all: List<(i32, i32)>) -> Cover? {
+    if all.is_empty() {
+        return none
+    }
+    var (left, right) = (all[0].0, all[0].0)
+    for (x, _) in all {
+        left = left.min(x)
+        right = right.max(x)
+    }
+    let (top, w, h) = (all[0].1, right - left + 1, all[all.len() - 1].1 - all[0].1 + 1)
+    var much = List<u8>()
+    for _ in 0..w * h { much.push(0) }
+    for (x, y) in all { much[usize.wrap((y - top) * w + x - left)] = 255 }
+    return some(Cover { x: left, y: top, w, h, much })
+}
+
 // Colors.
 
 /// What's drawn with: a color, or one that goes over into another, by how far along a pixel is.
@@ -537,17 +825,18 @@ impl Ink {
         if self.is_even {
             return self.color
         }
-        var t = self.start + f64(x) * self.right + f64(y) * self.below
-        if self.again {
-            t = t.abs()
-            t -= 2.0 * (t / 2.0).floor()
-            if t > 1.0 { t = 2.0 - t }
-        }
-        t = t.max(0.0).min(1.0)
+        // Java goes from the one to the other in 256 steps, and in as many back, and each step's color is rounded down.
+        // What's right on a step's edge is still the one before, as its sums come out a hair short.
+        let at = (self.start + f64(x) * self.right + f64(y) * self.below) * 256.0
+        let far = (at - 1e-6).floor()
+        let step = if self.again {
+            let round = i32.saturate(far - 512.0 * (far / 512.0).floor())
+            round.min(512 - round)
+        } else if at >= 256.0 { 256 } else { i32.saturate(far).max(0) }
         var out = 0
         for shift in [24u32, 16, 8, 0] {
-            let (a, b) = (f64((self.color >> shift) & 0xff), f64((self.to >> shift) & 0xff))
-            out = (out << 8) | i32.saturate(a + (b - a) * t + 0.5)
+            let (a, b) = ((self.color >> shift) & 0xff, (self.to >> shift) & 0xff)
+            out = (out << 8) | ((a * (256 - step) + b * step) >> 8)
         }
         return out
     }
