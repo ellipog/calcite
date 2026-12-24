@@ -336,6 +336,7 @@ These events come before something happens in a menu or to an item, and a handle
 | --- | --- |
 | `recipe_add`, `recipe_remove` | Adds a recipe, written as in a data pack, or takes any away. |
 | `recipe_reset` | Back to the data packs' own. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Adds a mix for brewing stands, takes one away, or takes all of them away. A mix can ask the plugin about each stack, with the event `brew_mix`. |
 | `recipe_names`, `recipe_read` | Every recipe's ID, and one of them. |
 | `recipe_match` | What a grid of items makes. |
 | `recipe_book_read`, `recipe_book_change` | The recipes a player knows. |
