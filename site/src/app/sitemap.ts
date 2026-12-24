@@ -5,8 +5,9 @@ import { PLUGIN_DOCS, SITE } from '@/lib/site';
 import { catalogue } from '@/lib/store/api';
 import { STORE_INDEXED, storePages } from '@/lib/store/seo';
 
-// The Store's pages come from the directory, so the sitemap is made again at most once an hour.
-export const revalidate = 3600;
+// Made on each visit: the directory can't be reached while the image is built, so a sitemap made
+// then would lack the Store's projects and creators.
+export const dynamic = 'force-dynamic';
 
 const abs = (p: string) => SITE.url + (p === '/' ? '' : p);
 const priority = (p: string) => (p === '/' ? 1 : p.startsWith('/docs/') || p.startsWith('/plugins/') ? 0.6 : 0.8);
