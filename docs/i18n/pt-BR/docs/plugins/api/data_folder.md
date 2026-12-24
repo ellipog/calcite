@@ -192,3 +192,39 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 | `modified` | `i64` | O momento, em milissegundos desde 1970. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_folder_stat
+
+Diz se um caminho na pasta do mundo do servidor é um arquivo ou uma pasta, o tamanho e quando foi alterado pela última vez. É para um plugin que procura mundos, como fazem os do Bukkit: `dimensions/minecraft/the_nether` é a pasta do Nether. Um mundo aberto tem suas pastas `region`, `entities`, `poi` e `data` mesmo antes de algo ser salvo nelas, e um mundo fechado que um plugin criou também tem. Fora de `dimensions`, só informa o que está diretamente na pasta. O conteúdo dos arquivos não é informado. Retorna `not_found` quando não há nada lá.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `path` | `str` | O caminho, ou vazio para a própria pasta do mundo. |
+
+Resultado: [`layout:DataFolderStat`](types.md#datafolderstat). O que há no caminho.
+
+## world_folder_list
+
+Lista os nomes em uma pasta dentro da pasta do mundo do servidor, ordenados pelos bytes, pelas regras de `world_folder_stat`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `path` | `str` | A pasta, ou vazio para a própria pasta do mundo. |
+
+Resultado: `str`. Os nomes separados por um byte zero, vazio para uma pasta vazia.
