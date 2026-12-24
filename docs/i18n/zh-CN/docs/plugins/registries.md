@@ -337,4 +337,37 @@ impl Part for Recipes {
 
 在内存中保存状态并每刻运行的方块和实体，见 [live 实例](live-instance.md)。
 
+## 插件自己的数据包 {#a-data-pack-of-its-own}
+
+插件还可以在加载时创建数据包，其中可以包含数据包能有的任何内容：魔咒、伤害类型、标签、配方、战利品表等，命名空间不限。它在世界的数据包和插件的 `data` 文件夹之后读取。`/datapack list` 将其显示为 `plugin/<id>/made`。每次加载插件时都会重新创建，因此它可以随插件的设置而变化。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_file(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_file(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+在标签中，其他数据包的内容会保留，除非文件中有 `"replace": true`。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `data_pack_file(path, contents)` | 将文件放入数据包，或替换之前为该路径提供的文件。JSON 必须是有效的 JSON。服务器读取数据包时会检查其内容。 | 没有 `registries` 时返回 `missing_capability`。函数、结构、世界生成、试炼刷怪笼和函数标签可以执行命令，没有 `console` 时返回 `denied`。加载之后返回 `wrong_phase`。数据包不能有的路径、不是 JSON 的文本或过大的数据包返回 `bad_argument`，原因见 `last_error`。 |
+| `data_pack_read(folder)` | 给出 `tags/item` 这类文件夹及其子文件夹中的 JSON 文件：一个 NBT 复合标签，每个文件的 ID 对应一个列表，依次为各数据包中的该文件，最低的数据包在前。其中包括 Minecraft 的数据包、世界的数据包，以及在此插件之前加载的插件的数据包。 | 没有 `registries` 时返回 `missing_capability`。加载之后返回 `wrong_phase`。数据包不能有的文件夹返回 `bad_argument`。 |
+
+如果服务器启动时无法读取该数据包，服务器会记录原因，停用该插件，并在没有它的情况下启动。服务器运行期间，只有提供的文件相同时才能重新加载插件，否则需要重启。
+
 参考文档（英文）：[registry](../../../../../docs/plugins/api/registry.md)。

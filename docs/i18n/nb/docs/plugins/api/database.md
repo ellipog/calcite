@@ -15,7 +15,7 @@ SQLite-databaser i pluginens datamappe, styrt ett kall om gangen slik SQLites eg
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 600 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 600 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ Lukker en database og fjerner setningene dens. En transaksjon som står åpen, r
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 601 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 601 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Kjører alle setningene i en tekst, uten å gi radene deres.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 602 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 602 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ Kompilerer den første setningen i en tekst.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 603 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 603 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Kjører en setning til den er ferdig eller har gitt nok rader. Koden i svaret er
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 604 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 604 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ Lar en setning gå tilbake til starten og gi fra seg låsene sine, eller fjerner
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 605 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 605 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Endrer en innstilling for tilkoblingen til en database.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 606 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 606 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ Sier hvor kolonnene i radene til en setning kommer fra.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 607 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 607 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ Kopierer en database til en fil i datamappen, eller en slik fil over databasen, 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 608 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 608 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Gir svaret på et kall som fortsatte utenfor ticken, én gang.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 609 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 609 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);

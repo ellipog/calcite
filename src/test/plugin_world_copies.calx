@@ -1,0 +1,346 @@
+/// Checks deleting and copying whole worlds while a plugin's call waits (CAL-2839) on a live server with
+/// its rescue journal on: a copy of an open world has what the same call set in it, one that's deleted is
+/// made anew, what's refused says why, and a crash at any step leaves the world whole or gone for good. The
+/// server's own Nether and End close and open again as they were. A native plugin can't, and is told so. `world_folder_copies` checks the files.
+module test.plugin_world_copies
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, is_dir, is_file, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.thread.{Task}
+import storage.players.{PlayerFiles}
+import storage.region.{stored_in, unpack}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import storage.world_templates.{recover_world}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_in, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+import world.pos.{ChunkPos}
+
+const ID: str = "copier"
+const CAPABILITIES: str = "\"events\", \"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\""
+
+const COPIER: str = #"
+import calcite.{AbiError, BlockPos, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Text}
+import std.nbt.{Tag, encode_any, parse_snbt}
+
+@plugin(id: "copier", api: "1.24")
+pub struct Copier {
+    act: Act
+}
+
+fn text(m: LinkedMap<String, Tag>, name: str) -> String ! AbiError {
+    if let Tag.String(said) = m.find(name) { return said.copy() }
+    fail AbiError { code: -100 }
+}
+
+const HIGH: BlockPos = BlockPos { x: 3, y: 100, z: 3 }
+
+fn done(ctx: ServerCtx, what: Tag) -> String ! AbiError {
+    let Tag.Compound(m) = what else fail AbiError { code: -100 }
+    let deed = try text(m, "act")
+    let name = try text(m, "name")
+    if deed == "open" {
+        let ok(settings) = parse_snbt("\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}\}") else fail AbiError { code: -101 }
+        var out: List<u8> = []
+        encode_any(settings, mut out)
+        let world = try ctx.world_open(name.copy(), out)
+        _ = try ctx.chunk_load(world, 0, 0)
+        return "opened with {try ctx.block_state_name(try ctx.block_get(world, HIGH))}."
+    }
+    if deed == "remove" {
+        try ctx.world_remove(name)
+        return "removed."
+    }
+    if deed == "clone" {
+        // What the call set in it before goes with the copy.
+        if let Tag.String(block) = m.find("sets") {
+            let world = try ctx.world_by_name(name.copy())
+            _ = try ctx.chunk_load(world, 0, 0)
+            try ctx.block_set(world, HIGH, try ctx.block_state_resolve(block.copy()), 3)
+        }
+        try ctx.world_clone(name, try text(m, "to"))
+        return "copied."
+    }
+    let world = try ctx.world_by_name(name.copy())
+    try ctx.world_close(world, true)
+    return "closed."
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let ok(tag) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    match done(ctx, tag) {
+        ok(said) => { return Text.plain(said) },
+        err(e) => { fail Text.plain("refused {e.code}. {if let ok(why) = ctx.last_error() { why } else { String() }}") },
+    }
+}
+"#
+
+const FIRST: str = "dimensions/copier/first"
+
+fn started(root: String, plugins: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: plugins.copy(), cache: join(root.copy(), "cache"), reports: join(root.copy(), "reports"), universe: join(root.copy(), "universe"), trusted: [String(ID)] }
+    settings.budgets.tick_ms = 5000
+    settings.configure_dynamic_worlds()
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    let world = "{root}/world"
+    var server = open_server_in(v, Link.live(net), world.copy(), true, true, none, none, -1, false, none, none, laid_out: true)
+    make_dir_all("{world}/players/data")!
+    make_dir_all("{root}/rescue")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    server.server_started()
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // For the journals' headers to know the world by, as the rig writes none.
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: "{root}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("w0rld"), started_ms: 0, prefix: String("journal") }, 2)
+    rig.tick_n(5)
+    return rig
+}
+
+fn act(rig: mut Rig, name: str, how: str, reply: String) {
+    let said = answer(mut rig, "copier:act \{name:'{name}',{how}\}")
+    assert(said.contains(reply), "{name}, {how}: it said {said} and not {reply}")
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() { if let Notice.Faulted(f) = n { panic("a plugin fault in {f.handler}: {f.message}") } }
+}
+
+fn refused(status: i32, reason: str) -> String {
+    return "refused {status}. {reason}"
+}
+
+// Whether the first chunk of the world in `folder` has the block `name` on the disk.
+fn has(folder: String, name: str) -> bool {
+    let file = "{folder}/region/r.0.0.mca"
+    if not is_file(file.copy()) { return false }
+    var lines = List<Entry>()
+    let stored = stored_in(read(file)!, 0) else return false
+    let bytes = unpack(ChunkPos { x: 0, z: 0 }, stored, mut lines)! else return false
+    let want = String(name).to_bytes()
+    for i in 0..bytes.len() - want.len() { if bytes[i..i + want.len()] == want[..] { return true } }
+    return false
+}
+
+fn killed(root: String, name: String) {
+    let copied = "{root}/killed/{name}"
+    make_dir_all(copied.copy())!
+    copy_dir_all("{root}/world", "{copied}/world")!
+    copy_dir_all("{root}/rescue", "{copied}/rescue")!
+}
+
+// What a start after the kill `name` has of the world `id`, once the journal's recovered.
+fn restarted(root: String, name: String, id: String = "copier:first") -> String {
+    let folder = "dimensions/{id.replace(":", "/")}"
+    let copied = "{root}/killed/{name}"
+    let world = "{copied}/world"
+    var lines = List<Entry>()
+    let result = recover("{copied}/rescue", world.copy(), "world", "crash", none, mut lines)
+    let Recovery.Done(_) = result else panic("{name}: {result}, {lines}")
+    recover_world(world.copy(), id, "{world}/{folder}")!
+    if not is_dir("{world}/{folder}") { return String("gone") }
+    return String(if has("{world}/{folder}", "diamond_block") { "whole" } else { "not whole" })
+}
+
+fn tested(rig: mut Rig, name: str, block: str) {
+    let said = answer(mut rig, "execute in {name} if block 3 100 3 {block}")
+    assert(said.contains("Test passed"), "{name} has no {block}: {said}")
+}
+
+// Keeps the chunk at 0, 0 of the world `name` loaded, with nobody in there.
+fn keeps(rig: mut Rig, name: str) {
+    rig.console("execute in {name} run forceload add 0 0")
+    for _ in 0..200 {
+        rig.tick()
+        if answer(mut rig, "execute in {name} if loaded 3 100 3").contains("Test passed") { return }
+    }
+    panic("the chunk at 0, 0 of {name} never came")
+}
+
+// The Nether and the End, which the server started with.
+fn servers_own(rig: mut Rig, root: String) {
+    let nether = "{root}/world/dimensions/minecraft/the_nether"
+    act(mut rig, "minecraft:overworld", "act:close", refused(STATUS_DENIED, ""))
+    keeps(mut rig, "minecraft:the_nether")
+    rig.console(String("execute in minecraft:the_nether run setblock 3 100 3 minecraft:gold_block"))
+    rig.tick_n(5)
+    tested(mut rig, "minecraft:the_nether", "minecraft:gold_block")
+    act(mut rig, "minecraft:the_nether", "act:remove", refused(STATUS_CONFLICT, "a world of that name is open or on its way"))
+    act(mut rig, "minecraft:the_nether", "act:close", String("closed."))
+    assert(has(nether.copy(), "gold_block") and rig.server.fight_for_test("minecraft:the_nether") == none)
+    let gone = answer(mut rig, String("execute in minecraft:the_nether if block 3 100 3 minecraft:gold_block"))
+    assert(gone.contains("Unknown dimension"), gone)
+    rig.tick_n(5)
+
+    // It opens as it was, whatever the plugin says of it: a world that's 256 blocks high.
+    act(mut rig, "minecraft:the_nether", "act:open", String("opened with minecraft:gold_block."))
+    keeps(mut rig, "minecraft:the_nether")
+    let high = answer(mut rig, String("execute in minecraft:the_nether run setblock 3 300 3 minecraft:stone"))
+    assert(high.contains("out of this world"), high)
+    // The journal has what's changed in it since, and nothing of before.
+    rig.console(String("execute in minecraft:the_nether run setblock 3 100 3 minecraft:diamond_block"))
+    rig.tick_n(6)
+    while rig.server.saves_away() > 0 { rig.wait_step() }
+    killed(root, String("nether"))
+    let left = restarted(root, String("nether"), "minecraft:the_nether")
+    assert(left == "whole", "killed with the Nether open again, it is {left}")
+
+    // Deleted, it comes back new, and a kill after that brings nothing of the old one back.
+    act(mut rig, "minecraft:the_nether", "act:close", String("closed."))
+    act(mut rig, "minecraft:the_nether", "act:remove", String("removed."))
+    assert(not exists(nether.copy()))
+    killed(root, String("no nether"))
+    let none_left = restarted(root, String("no nether"), "minecraft:the_nether")
+    assert(none_left == "gone", "killed after the Nether was deleted, it is {none_left}")
+    act(mut rig, "minecraft:the_nether", "act:open", String("opened with minecraft:air."))
+    rig.tick_n(5)
+
+    assert(rig.server.fight_for_test("minecraft:the_end") == some(true))
+    act(mut rig, "minecraft:the_end", "act:close", String("closed."))
+    rig.tick_n(5)
+    act(mut rig, "minecraft:the_end", "act:open", String("opened with minecraft:air."))
+    rig.tick_n(5)
+    assert(rig.server.fight_for_test("minecraft:the_end") == some(true), "the End came back without its dragon fight")
+}
+
+// Keeps what a kill at each step would leave, while the call that deletes a world waits.
+struct Killer {
+    root: String
+    reached: Receiver<u8>
+    go: Sender<bool>
+    ended: Sender<bool>
+}
+
+impl Task for Killer {
+    fn run(own self) {
+        var killer = self
+        for step in [1u8, 2u8, 3u8] {
+            let at = killer.reached.wait()
+            assert(at == some(step), "step {step} is {at}")
+            killed(killer.root, "{step}")
+            killer.go.send(true)
+        }
+        killer.ended.send(true)
+    }
+}
+
+fn exercise(dir: String, wasm: bool) {
+    let root = join(dir, "run")
+    var rig = started(root, join(dir, "plugins"), wasm)
+    if not wasm {
+        act(mut rig, "copier:first", "act:remove", refused(STATUS_UNSUPPORTED, "a native plugin opens worlds with world_create"))
+        act(mut rig, "copier:first", "act:clone,to:'copier:other'", refused(STATUS_UNSUPPORTED, "a native plugin opens worlds with world_create"))
+        stopped(mut rig)
+        return
+    }
+    let world = "{root}/world"
+    _ = rig.join(String("Steve"))
+    act(mut rig, "copier:first", "act:open", String("opened with minecraft:air."))
+    keeps(mut rig, "copier:first")
+
+    // A copy of an open world has what the call that made it had set there, and the world goes on.
+    act(mut rig, "copier:first", "act:clone,to:'copier:twin',sets:'minecraft:diamond_block'", String("copied."))
+    assert(has("{world}/dimensions/copier/twin", "diamond_block") and not exists("{world}/dimensions/copier/~calcite-clone"))
+    act(mut rig, "copier:twin", "act:open", String("opened with minecraft:diamond_block."))
+    keeps(mut rig, "copier:twin")
+    rig.console(String("execute in copier:first run setblock 3 100 3 minecraft:gold_block"))
+    rig.tick_n(2)
+    let is_apart = answer(mut rig, String("execute in copier:twin if block 3 100 3 minecraft:diamond_block"))
+    assert(is_apart.contains("Test passed"), is_apart)
+
+    // The server's own, with a player in it, and where the copy is, a world.
+    act(mut rig, "minecraft:overworld", "act:clone,to:'copier:home'", String("copied."))
+    act(mut rig, "copier:home", "act:open", String("opened with minecraft:air."))
+    rig.tick_n(2)
+    let still = answer(mut rig, String("execute as Steve at @s if dimension minecraft:overworld"))
+    assert(still.contains("Test passed"), still)
+
+    act(mut rig, "copier:first", "act:clone,to:'copier:twin'", refused(STATUS_CONFLICT, "a world of that name is open or on its way"))
+    act(mut rig, "copier:first", "act:clone,to:'copier:first'", refused(STATUS_BAD_ARGUMENT, ""))
+    act(mut rig, "copier:first", "act:clone,to:'minecraft:the_end'", refused(STATUS_CONFLICT, "a world of that name is open or on its way"))
+    act(mut rig, "copier:nowhere", "act:clone,to:'copier:other'", refused(STATUS_NOT_FOUND, "there's no such world"))
+    act(mut rig, "copier:first", "act:remove", refused(STATUS_CONFLICT, "a world of that name is open or on its way"))
+    act(mut rig, "minecraft:overworld", "act:remove", refused(STATUS_DENIED, "it's the server's own"))
+    act(mut rig, "copier:nowhere", "act:remove", refused(STATUS_NOT_FOUND, "there's no such world"))
+
+    // A closed one's copied from its files.
+    act(mut rig, "copier:twin", "act:close", String("closed."))
+    act(mut rig, "copier:twin", "act:clone,to:'copier:deep/third'", String("copied."))
+    act(mut rig, "copier:twin", "act:clone,to:'copier:deep/third'", refused(STATUS_CONFLICT, ""))
+    act(mut rig, "copier:twin", "act:remove", String("removed."))
+    act(mut rig, "copier:deep/third", "act:open", String("opened with minecraft:diamond_block."))
+    act(mut rig, "copier:deep", "act:remove", refused(STATUS_CONFLICT, "another world is in "))
+    rig.tick_n(2)
+
+    // Deleted, with the journal still holding what was saved of it: it's whole at each step till it's gone.
+    rig.console(String("execute in copier:first run setblock 3 100 3 minecraft:diamond_block"))
+    rig.tick_n(5)
+    act(mut rig, "copier:first", "act:close", String("closed."))
+    rig.tick_n(5)
+    while rig.server.saves_away() > 0 { rig.wait_step() }
+    let (reached, go) = rig.server.step_world_lifecycle_for_test()
+    var ended = Receiver<bool>()
+    let killer = unsafe { Thread.spawn(Killer { root: root.copy(), reached: reached, go: go, ended: ended.sender() }) }
+    act(mut rig, "copier:first", "act:remove", String("removed."))
+    assert(ended.wait() == some(true), "it wasn't stopped at each step")
+    killer.join()
+    assert(not exists("{world}/{FIRST}"))
+    killed(root, String("after"))
+    for step in 1..4 {
+        let left = restarted(root, "{step}")
+        assert(left == "whole", "killed at step {step}, the world is {left}")
+    }
+    let left = restarted(root, String("after"))
+    assert(left == "gone", "killed after it was deleted, the world is {left}")
+
+    // Made anew under its name.
+    act(mut rig, "copier:first", "act:open", String("opened with minecraft:air."))
+    rig.tick_n(5)
+    servers_own(mut rig, root)
+    stopped(mut rig)
+    println("worlds copied, deleted and made anew, the server's own too")
+}
+
+pub fn main() {
+    // A native library stays loaded till its process exits, so each run is a child of its own.
+    if let dir = variable("CALCITE_WORLD_COPIES_DIR") {
+        exercise(dir, true)
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_COPIES_NATIVE") {
+        exercise(dir, false)
+        return
+    }
+    let prebuilt = variable("CALCITE_WORLD_COPIES_FIXTURES")
+    let publish = "CALCITE_BUILD_WORLD_COPIES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(COPIER), CAPABILITIES, runtime == "wasm", "1.24"), "building copier needs calx")
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_world_copies", if runtime == "wasm" { "CALCITE_WORLD_COPIES_DIR" } else { "CALCITE_WORLD_COPIES_NATIVE" }, dir.copy(), true)
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+    }
+    println("ok")
+}

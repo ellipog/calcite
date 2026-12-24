@@ -162,7 +162,7 @@ Sier hvor stor disken en fil eller mappe ligger på, er, og hvor mye av den som 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 611 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Setter når en fil eller mappe sist ble endret, uten å endre innholdet. Stiene 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+| 612 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -192,3 +192,39 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 | `modified` | `i64` | Tidspunktet, i millisekunder siden 1970. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_folder_stat
+
+Sier om en sti i serverens verdensmappe er en fil eller en mappe, hvor stor den er, og når den sist ble endret. Det er for en plugin som leter etter verdener, slik Bukkits gjør: `dimensions/minecraft/the_nether` er mappen til Nether. En åpen verden har mappene `region`, `entities`, `poi` og `data` også før noe er lagret i dem, og det har også en lukket verden som en plugin laget. Utenfor `dimensions` forteller den bare om det som ligger rett i mappen. Innholdet i filer gis ikke. Gir `not_found` når ingenting er der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Stien, eller tomt for selve verdensmappen. |
+
+Resultat: [`layout:DataFolderStat`](types.md#datafolderstat). Det som er der.
+
+## world_folder_list
+
+Lister navnene i en mappe i serverens verdensmappe, sortert etter bytene, etter reglene for `world_folder_stat`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.24 | region, global, net, server, live | `data_folder` | `data_folder` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Mappen, eller tomt for selve verdensmappen. |
+
+Resultat: `str`. Navnene med en nullbyte mellom seg, tomt for en tom mappe.

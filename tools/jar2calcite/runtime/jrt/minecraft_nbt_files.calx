@@ -1,0 +1,87 @@
+module jrt.minecraft_nbt_files
+
+import jrt.arguments.{syntax_error}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, IOEXCEPTION, NBT_ACCOUNTER, NBT_COMPOUND, ZIP_EXCEPTION}
+import jrt.data.{Data}
+import jrt.deflate.{gzip}
+import jrt.items.{tag_component}
+import jrt.minecraft_nbt.{new_tag, put, tag_in}
+import jrt.nbt_spaced.{laid_out}
+import jrt.streams_io.{drain}
+import jrt.vm.{Vm}
+import std.nbt.{Compression, NbtFile, Tag, parse_snbt}
+
+// NBT in files and as text.
+
+/// What counts how large a tag gets as it's read. The one there is here never stops anything.
+//@ net/minecraft/nbt/NbtAccounter.unlimitedHeap()Lnet/minecraft/nbt/NbtAccounter;
+pub fn no_limit(vm: mut Vm) -> Ref {
+    return vm.single(NBT_ACCOUNTER)
+}
+
+/// The compound in a stream that gzip packed.
+//@ net/minecraft/nbt/NbtIo.readCompressed(Ljava/io/InputStream;Lnet/minecraft/nbt/NbtAccounter;)Lnet/minecraft/nbt/CompoundTag;
+pub fn read_compressed(vm: mut Vm, stream: Ref, _limit: Ref) -> Ref ! Thrown {
+    let bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
+    if bytes.len() < 2 or bytes[0] != 0x1F or bytes[1] != 0x8B {
+        fail vm.raise(ZIP_EXCEPTION, "Not in GZIP format")
+    }
+    let root = match NbtFile.decode(bytes) {
+        ok(file) => file.root.copy(),
+        err(e) => fail vm.raise(IOEXCEPTION, "{e}"),
+    }
+    if let Compound(_) = root {
+        return try new_tag(mut vm, root)
+    }
+    fail vm.raise(IOEXCEPTION, "Root tag must be a named compound tag")
+}
+
+/// Writes a compound into a stream, packed with gzip, and closes it.
+//@ net/minecraft/nbt/NbtIo.writeCompressed(Lnet/minecraft/nbt/CompoundTag;Ljava/io/OutputStream;)V
+pub fn write_compressed(vm: mut Vm, tag: Ref, stream: Ref) ! Thrown {
+    try vm.not_null(stream)
+    var file = NbtFile.new(try tag_in(vm, try vm.cast(tag, NBT_COMPOUND)))
+    file.compression = Compression.None
+    let packed = gzip(file.encode())
+    let length = i32.wrap(packed.len())
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(packed.map(|b| i8.wrap(b))))
+    try (vm.hooks.write_bytes)(mut vm, stream, array, 0, length)
+    try (vm.hooks.close)(mut vm, stream)
+}
+
+/// The compound that's written in a text, with nothing behind it.
+//@ net/minecraft/nbt/TagParser.parseCompoundFully(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;
+pub fn parse_compound(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let written = try vm.text(text)
+    var why = String("Expected a compound tag")
+    match parse_snbt(written) {
+        ok(tag) => {
+            if let Compound(_) = tag {
+                return try new_tag(mut vm, tag)
+            }
+        },
+        err(e) => why = "{e}",
+    }
+    // ASSUMED: the words, and that it says no place.
+    let shown = tag_component(mut vm, some(Tag.String(why)))
+    fail syntax_error(mut vm, shown, NULL, -1)
+}
+
+/// A tag as text over several lines, as structures are saved for people to read.
+//@ net/minecraft/nbt/SnbtPrinterTagVisitor.<init>()V
+pub fn new_printer(_vm: Vm, _this: Ref) {}
+
+//@ net/minecraft/nbt/SnbtPrinterTagVisitor.visit(Lnet/minecraft/nbt/Tag;)Ljava/lang/String;
+pub fn print_tag(vm: mut Vm, _this: Ref, tag: Ref) -> Ref ! Thrown {
+    let its = try tag_in(vm, tag)
+    return vm.new_text(laid_out(its))
+}
+
+/// Puts what the codec makes of a value at `key`.
+//@ net/minecraft/nbt/CompoundTag.store(Ljava/lang/String;Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)V
+pub fn store(vm: mut Vm, this: Ref, key: Ref, codec: Ref, ops: Ref, value: Ref) ! Thrown {
+    let result = try (vm.hooks.encode_start)(mut vm, codec, ops, value)
+    let made = try (vm.hooks.result_or_throw)(mut vm, result)
+    _ = try put(mut vm, this, key, made)
+}
