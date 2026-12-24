@@ -1,0 +1,193 @@
+// The first packet of play and the settings in `server.properties`, as plugins that turn off signed chat
+// change them, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_LOGIN_PACKET, OBJECT}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_logins as logins
+import jrt.minecraft_packets.{Body, PLAY, body_in, bytes_of, packet_from}
+import jrt.minecraft_server.{the_server}
+import jrt.minecraft_settings as settings
+import jrt.packet_ids as packets
+import jrt.properties
+import jrt.component.{each}
+import jrt.vm.{MESSAGE, Vm}
+import std.nbt.{Tag}
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("what_a_login_says", what_a_login_says),
+        ("another_in_its_place", another_in_its_place),
+        ("a_setting_of_the_server", a_setting_of_the_server),
+        ("settings_it_leaves", settings_it_leaves),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            failed += 1
+            println("{name}: {f}")
+        }
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_logins: all passed")
+}
+
+fn want(faults: mut List<String>, is: bool, what: String) {
+    if not is {
+        faults.push(what.copy())
+    }
+}
+
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+// What the server sends of the world: its type, its ID, a seed, the game mode now and before, whether it's
+// for debugging or flat, no place of death, a wait and the height of the sea.
+fn world() -> Body {
+    var body = Body {}
+    body.varint(0)
+    body.text("minecraft:overworld")
+    body.long(0x1122334455667788)
+    body.byte(0)
+    body.byte(-1)
+    body.boolean(false)
+    body.boolean(true)
+    body.boolean(false)
+    body.varint(3)
+    body.varint(63)
+    return body
+}
+
+fn login(secure: bool) -> List<u8> {
+    var body = Body {}
+    body.int(-70_000)
+    body.boolean(true)
+    body.varint(2)
+    body.text("minecraft:overworld")
+    body.text("minecraft:the_nether")
+    body.varint(300)
+    body.varint(12)
+    body.varint(7)
+    body.boolean(false)
+    body.boolean(true)
+    body.boolean(false)
+    body.plain(world().so_far())
+    body.boolean(true)
+    body.boolean(secure)
+    return body.so_far()
+}
+
+fn what_a_login_says(faults: mut List<String>) {
+    var vm = start()
+    let packet = packet_from(mut vm, false, PLAY, packets.CLIENTBOUND_LOGIN, login(true))
+    want(mut faults, vm.class_at(packet) == CLIENTBOUND_LOGIN_PACKET, "it's a {vm.class_name(vm.class_of(packet)!)}")
+    let numbers = (logins.player_id(vm, packet)!, logins.max_players(vm, packet)!, logins.chunk_radius(vm, packet)!, logins.simulation_distance(vm, packet)!)
+    want(mut faults, numbers == (-70_000, 300, 12, 7), "its numbers: {numbers}")
+    want(mut faults, logins.is_hardcore(vm, packet)! and logins.shows_death_screen(vm, packet)! and logins.is_online_mode(vm, packet)! and logins.enforces_secure_chat(vm, packet)!, "what's on")
+    want(mut faults, not logins.has_reduced_debug(vm, packet)! and not logins.has_limited_crafting(vm, packet)!, "what's off")
+    var ids: List<String> = []
+    let keys = logins.levels(mut vm, packet)!
+    for key in each(mut vm, keys)! {
+        ids.push(id_in(vm, vm.peek_r(key, 1))!)
+    }
+    ids.sort()
+    want(mut faults, ids == [String("minecraft:overworld"), String("minecraft:the_nether")], "its worlds: {ids}")
+    let of_world = logins.spawn_info(mut vm, packet)!
+    want(mut faults, body_in(vm, of_world)! == world().so_far(), "what it says of the world")
+}
+
+// One like it that says secure chat isn't enforced, which is what these plugins send instead.
+fn another_in_its_place(faults: mut List<String>) {
+    var vm = start()
+    let packet = packet_from(mut vm, false, PLAY, packets.CLIENTBOUND_LOGIN, login(true))
+    let made = vm.new_object(CLIENTBOUND_LOGIN_PACKET)
+    let keys = logins.levels(mut vm, packet)!
+    let of_world = logins.spawn_info(mut vm, packet)!
+    let player = logins.player_id(vm, packet)!
+    logins.new_login(mut vm, made, player, true, keys, 300, 12, 7, false, true, false, of_world, true, false)!
+    let (id, body) = bytes_of(mut vm, made)!
+    want(mut faults, id == packets.CLIENTBOUND_LOGIN, "its ID: {id}")
+    // The worlds are a set, so they may come the other way round.
+    let whole = login(false)
+    want(mut faults, body.len() == whole.len(), "it has {body.len()} bytes and not {whole.len()}")
+    want(mut faults, body[..6] == whole[..6] and body[47..] == whole[47..], "it's not the same but for its worlds")
+    if let err(e) = logins.new_login(mut vm, made, 1, true, NULL, 300, 12, 7, false, true, false, of_world, true, false) {
+        want(mut faults, why(mut vm, e).starts_with("java.lang.NullPointerException"), "without worlds")
+    } else {
+        faults.push("a login without worlds")
+    }
+}
+
+// What a plugin does to it: a table of its own, over what's in the file, with one setting in it.
+fn without_secure_chat(vm: mut Vm, _change: Ref, before: Ref) -> Ref ! Thrown {
+    let had = try settings.table_of(vm, before)
+    let class = vm.class_at(had)
+    let table = vm.new_object(class)
+    try properties.init_defaults(mut vm, table, had)
+    let key = vm.new_text("enforce-secure-profile")
+    let value = vm.new_text("false")
+    _ = try properties.set_property(mut vm, table, key, value)
+    return try settings.reload(mut vm, before, NULL, table, NULL)
+}
+
+fn a_setting_of_the_server(faults: mut List<String>) {
+    var vm = start()
+    vm.host.set_setting("enforce-secure-profile", Tag.Byte(1))
+    vm.host.set_setting("max-players", Tag.Int(20))
+    vm.host.set_setting("motd", Tag.String("A: b = c"))
+    vm.host.set_setting("velocity", Tag.Byte(0))
+    vm.host.done.clear()
+    vm.hooks.apply = without_secure_chat
+    let server = the_server(mut vm)
+    let all = settings.settings(mut vm, server)
+    let change = vm.new_object(OBJECT)
+    let after = settings.update(mut vm, all, change)!
+    want(mut faults, after == all, "it gives itself")
+    want(mut faults, vm.host.done == [String("set enforce-secure-profile 0")], "what it did: {vm.host.done}")
+    // Once more there's nothing to change.
+    vm.host.done.clear()
+    _ = settings.update(mut vm, all, change)!
+    want(mut faults, vm.host.done.is_empty(), "what it did the second time: {vm.host.done}")
+}
+
+// A number, one that can't be read, and a name the server hasn't got, which it's told of and says so.
+fn other_settings(vm: mut Vm, _change: Ref, before: Ref) -> Ref ! Thrown {
+    let table = try settings.table_of(vm, before)
+    for (name, to) in [("max-players", "50"), ("view-distance", "far"), ("some-plugins-own", "yes")] {
+        let key = vm.new_text(String(name))
+        let value = vm.new_text(String(to))
+        _ = try properties.set_property(mut vm, table, key, value)
+    }
+    return before
+}
+
+fn nothing(vm: mut Vm, _change: Ref, _before: Ref) -> Ref ! Thrown {
+    _ = vm.new_text("made and let go of")
+    return NULL
+}
+
+fn settings_it_leaves(faults: mut List<String>) {
+    var vm = start()
+    vm.host.set_setting("max-players", Tag.Int(20))
+    vm.host.set_setting("view-distance", Tag.Int(10))
+    vm.host.done.clear()
+    vm.hooks.apply = other_settings
+    let server = the_server(mut vm)
+    let all = settings.settings(mut vm, server)
+    let change = vm.new_object(OBJECT)
+    _ = settings.update(mut vm, all, change)!
+    var done = vm.host.done.copy()
+    done.sort()
+    want(mut faults, done == [String("set max-players 50"), String("set some-plugins-own yes")], "what it did: {done}")
+    vm.hooks.apply = nothing
+    if let err(e) = settings.update(mut vm, all, change) {
+        want(mut faults, why(mut vm, e).starts_with("java.lang.NullPointerException"), "a function that gives nothing")
+    } else {
+        faults.push("a function that gives nothing changes nothing")
+    }
+}
