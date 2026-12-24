@@ -24,10 +24,14 @@ import tools.repo.{root}
 const HELP: str = #"
 Makes a plugin of the calls that call_every.calx made.
 
-  calx run --release tools/jar2calcite/call_paper.calx -- RUN FACTS OUT [--only WORD]
+  calx run --release tools/jar2calcite/call_paper.calx -- RUN FACTS OUT [--bad | --pairs] [--only WORD]
       RUN is the folder call_every.calx was run in, and FACTS what every/facts.calx made of the Javadoc.
       Writes OUT/Every.jar, OUT/plan.txt with a line for each call, and OUT/left_out.txt with those that
       aren't in it, and why. --only is for the calls with WORD in their name.
+      --bad makes the same calls with a null and with values that are wrong in the place of each value, and --pairs
+      gives each method that sets something a value and asks for it: of the object, of its clone, of what comes back
+      from a configuration or an item's bytes, and of the object once its clone was given another. For those, the
+      harness has to have run with --pairs.
 
   calx run --release tools/jar2calcite/call_paper.calx -- --compare PLAN PAPER OURS OUT
       Compares the two servers' answers.txt, and writes to OUT what differs, by the cause that most methods share.
@@ -80,8 +84,14 @@ fn main() {
         println(HELP.trim())
         return
     }
-    let only = if given.len() == 5 and given[3] == "--only" { given[4].copy() } else { String() }
-    match make(given[0], given[1], given[2], only) {
+    var only = String()
+    var which = Which.Good
+    for (i, w) in given.enumerate() {
+        if w == "--only" and i + 1 < given.len() { only = given[i + 1].copy() }
+        if w == "--bad" { which = Which.Bad }
+        if w == "--pairs" { which = Which.Pairs }
+    }
+    match make(given[0], given[1], given[2], which, only) {
         ok(told) => println(told),
         err(e) => {
             eprintln("call_paper: {e}")
@@ -99,7 +109,15 @@ fn against(given: List<String>) -> String ! Error {
     return try compare(given[1], given[2], given[3], try read(path.join(root(), DIFFERS)), given[4])
 }
 
-fn make(run: String, facts: String, out: String, only: String) -> String ! Error {
+/// Which calls the plugin makes.
+enum Which {
+    /// Those that worked, or were refused.
+    Good
+    Bad
+    Pairs
+}
+
+fn make(run: String, facts: String, out: String, which: Which, only: String) -> String ! Error {
     var w = Writer {
         lib: try read_library(path.join(root(), "tools/jar2calcite/runtime")),
         facts: try read_facts(facts),
@@ -110,8 +128,11 @@ fn make(run: String, facts: String, out: String, only: String) -> String ! Error
         let p = line.split("\t")
         if p[0] == "P" {
             w.pool.push((p[1].copy(), try as_json(p[4])))
-        } else if p[0] == "C" {
+        } else if p[0] == "C" and which != Which.Pairs {
             calls.push((p[1].copy(), p[2].copy(), try as_json(p[2])))
+        } else if p[0] == "D" and which == Which.Pairs {
+            let other = if p[6].is_empty() { Json.Null } else { try as_json(p[6]) }
+            calls.push((p[1].copy(), p[2..].copy().join(" "), Json.Array([Json.Str(String("pair")), Json.Str(word(try as_json(p[2]), 1)), try as_json(p[2]), try as_json(p[3]), Json.Str(p[4].copy()), Json.Str(p[5].copy()), other])))
         }
     }
     for _ in w.pool { w.made.push(Made.NotYet) }
@@ -126,8 +147,9 @@ fn make(run: String, facts: String, out: String, only: String) -> String ! Error
         if not only.is_empty() and not key.contains(only) { continue }
         // Constants are asked further down.
         let how = if let x = w.hows.find(key) { x.copy() } else { String() }
-        if how == "any" or how == "field" or seen.contains("{place} {text}") { continue }
-        seen.insert("{place} {text}")
+        let once = if which == Which.Bad { "{place} {key}" } else { "{place} {text}" }
+        if how == "any" or how == "field" or seen.contains(once) { continue }
+        seen.insert(once)
         let real = w.real(key, place) else {
             count(mut left, "no class of Paper's or Java's has it\t{key}")
             continue
@@ -140,10 +162,14 @@ fn make(run: String, facts: String, out: String, only: String) -> String ! Error
             count(mut left, "{why}\t{real.owner}.{real.name}")
             continue
         }
-        groups[at].push((place.copy(), text.copy(), key, call.copy()))
+        if which == Which.Bad {
+            for bad in with_wrong(call, real.desc) { groups[at].push((place.copy(), "{bad}", key.copy(), bad.copy())) }
+        } else {
+            groups[at].push((place.copy(), text.copy(), if which == Which.Pairs { "{key} then {asked_of(call)}" } else { key }, call.copy()))
+        }
     }
     for (owner, name, desc) in fields {
-        if not only.is_empty() and not "{owner}.{name}".contains(only) { continue }
+        if which != Which.Good or (not only.is_empty() and not "{owner}.{name}".contains(only)) { continue }
         let at: usize = if JAVA.any(|x| owner.starts_with(x)) { 7 } else { 6 }
         groups[at].push(("", "", "{owner}.{name} {desc}", Json.Null))
     }
@@ -157,7 +183,7 @@ fn make(run: String, facts: String, out: String, only: String) -> String ! Error
                 plan.push("{plan.len()}\t{name}\t{key}\t\t")
                 continue
             }
-            match w.call(plan.len(), place, call) {
+            match w.write_one(plan.len(), place, call, which) {
                 ok => plan.push("{plan.len()}\t{name}\t{key}\t{place}\t{text}"),
                 err(why) => count(mut left, "{why}\t{key}"),
             }
@@ -178,6 +204,60 @@ fn make(run: String, facts: String, out: String, only: String) -> String ! Error
     lines.sort_by(|a, b| (usize.parse(b.split("\t")[0]) ?? 0).cmp(usize.parse(a.split("\t")[0]) ?? 0))
     try write(path.join(out, "left_out.txt"), "{lines.join("\n")}\n".to_bytes())
     return "{plan.len()} calls: {told.join(", ")}. {total} left out."
+}
+
+// The name of the method that asks for what a pair sets.
+fn asked_of(pair: Json) -> String {
+    let key = word(pair.at(3) ?? Json.Null, 1)
+    let cut = key.find("(") ?? key.len()
+    return key[(key[..cut].find_last(".") ?? 0) + 1..].copy()
+}
+
+// The call with a null in the place of each object it takes, and with what's wrong in the place of each value.
+fn with_wrong(call: Json, desc: String) -> List<Json> {
+    let ok(sig) = signature(desc) else return []
+    var out: List<Json> = []
+    let (takes, in_numbers) = (items(call, 4), items(call, 5))
+    var (at, n): (usize, usize) = (0, 0)
+    for p in sig.params {
+        var others: List<Json> = []
+        if p.len() == 1 {
+            let wrong: List<str> = match p.byte_at(0) {
+                b'I' | b'S' => ["-1", "1000"],
+                b'J' => ["-1", "1000000"],
+                b'B' => ["-1"],
+                b'C' => ["0"],
+                // -1 and what isn't a number.
+                b'F' => ["3212836864", "2143289344"],
+                b'D' => ["-4616189618054758400", "9221120237041090560"],
+                _ => [],
+            }
+            for x in wrong { out.push(put(call, 5, put(Json.Array(in_numbers.copy()), n, Json.Str(String(x))))) }
+            n += 1
+            continue
+        }
+        if takes[at] != Json.Null { others.push(Json.Null) }
+        let five = Json.Array([Json.Str(String("int")), Json.Str(String("5"))])
+        match p {
+            "Ljava/lang/String;" | "Ljava/lang/CharSequence;" => {
+                for x in ["", "No such one!"] { others.push(Json.Array([Json.Str(String("text")), Json.Str(String(x))])) }
+            },
+            "Ljava/util/List;" | "Ljava/util/Collection;" | "Ljava/lang/Iterable;" => others.push(Json.Array([Json.Str(String("list")), five, Json.Null])),
+            "Ljava/util/Set;" => others.push(Json.Array([Json.Str(String("set")), Json.Array([Json.Str(String("list")), five, Json.Null])])),
+            "Ljava/util/Map;" => others.push(Json.Array([Json.Str(String("map")), five.copy(), five])),
+            _ => if p.starts_with("[L") { others.push(Json.Array([Json.Str(String("array")), Json.Str(p.copy()), Json.Null])) },
+        }
+        for x in others { out.push(put(call, 4, put(Json.Array(takes.copy()), at, x))) }
+        at += 1
+    }
+    return out
+}
+
+// `e` with another value in the place `i`.
+fn put(e: Json, i: usize, value: Json) -> Json {
+    var all = items_after(e, 0)
+    all[i] = value.copy()
+    return Json.Array(all)
 }
 
 fn count(m: mut Map<String, usize>, key: String) {
@@ -403,6 +483,10 @@ impl Writer {
             "plugin" => ("getstatic ask/Main.me Lask/Main;\n", "ask/Main"),
             "spawned" => ("{try self.push(e.at(1) ?? Json.Null, "org/bukkit/entity/EntityType", stands)}invokestatic ask/Make.entity (Lorg/bukkit/entity/EntityType;)Lorg/bukkit/entity/Entity;\n", "org/bukkit/entity/Entity"),
             "written" => ("invokestatic ask/Make.written ()Ljava/io/InputStream;\n", "java/io/InputStream"),
+            // What a pair is about, and what comes back from where that was saved.
+            "local" => ("aload_0\n", String()),
+            "saved" => ("aload_0\ninvokestatic ask/Make.saved (Ljava/lang/Object;)Ljava/lang/Object;\n", String()),
+            "from bytes" => ("{try self.push(e.at(1) ?? Json.Null, "org/bukkit/inventory/ItemStack", stands)}aload_0\ninvokestatic ask/Make.from_bytes (Lorg/bukkit/inventory/ItemStack;Ljava/lang/Object;)Ljava/lang/Object;\n", String()),
             "do" => {
                 let (call, result) = try self.called(e, "", false)
                 ("{call}{boxed(result)}", if result.starts_with("L") { result[1..result.len() - 1].copy() } else if result.starts_with("[") { result.copy() } else { String() })
@@ -502,11 +586,65 @@ impl Writer {
         return (text, result)
     }
 
+    fn write_one(mut self, n: usize, place: String, e: Json, which: Which) ! String {
+        if which == Which.Pairs { try self.pair(n, place, e) } else { try self.call(n, place, e) }
+    }
+
     /// Writes the call with the number `n`.
     fn call(mut self, n: usize, place: String, e: Json) ! String {
         let (text, result) = try self.called(e, place, true)
         let gives = if result == "V" { String("invokestatic ask/Say.done ()V\n") } else { "{boxed(result)}invokestatic ask/Say.gave (Ljava/lang/Object;)V\n" }
         self.calls.push(call_method(n, "{text}{gives}"))
+    }
+
+    /// Writes what sets a value and asks for it, `["pair", NAME, SET, GET, BUILD, CLONE, SET ANOTHER]`. The object is
+    /// the method's first variable.
+    fn pair(mut self, n: usize, place: String, e: Json) ! String {
+        let local = Json.Array([Json.Str(String("local"))])
+        let (set, get, other) = (e.at(2) ?? Json.Null, e.at(3) ?? Json.Null, e.at(6) ?? Json.Null)
+        let (build, clone) = (word(e, 4), word(e, 5))
+        let on = set.at(3) ?? Json.Null
+        let (sets, result) = try self.called(put(set, 3, local), place, false)
+        var text = "{try self.push(on, "", items(set, 6))}astore_0\ninvokestatic ask/Say.ready ()V\n{sets}"
+        text.push_str(match if result == "V" { b'V' } else { result.byte_at(0) } {
+            b'V' => "",
+            b'J' | b'D' => "pop2\n",
+            // One that can't change gives another.
+            b'L' | b'[' => "aload_0\ninvokestatic ask/Make.same (Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;\nastore_0\n",
+            _ => "pop\n",
+        })
+        if not build.is_empty() {
+            let built = Json.Array([Json.Str(String("do")), Json.Str(build), Json.Str(String()), local, Json.Array([]), Json.Array([]), Json.Array([])])
+            text.push_str(part("built", try self.asks(put(get, 3, built), "")))
+            self.calls.push(call_method(n, "{text}invokestatic ask/Say.after ()V\n"))
+            return
+        }
+        text.push_str(part("get", try self.asks(put(get, 3, local), place)))
+        if not clone.is_empty() {
+            let twin = Json.Array([Json.Str(String("do")), Json.Str(clone), Json.Str(String()), local.copy(), Json.Array([]), Json.Array([]), Json.Array([])])
+            text.push_str(part("clone", try self.asks(put(get, 3, twin), place)))
+            if other != Json.Null {
+                let (again, its_result) = try self.called(put(other, 3, twin), place, false)
+                let rest: str = if its_result == "V" { "" } else if its_result == "J" or its_result == "D" { "pop2\n" } else { "pop\n" }
+                text.push_str(part("still", "{again}{rest}{try self.asks(put(get, 3, local), place)}"))
+            }
+        }
+        if above(self.lib, place).any(|up| up == "org/bukkit/configuration/serialization/ConfigurationSerializable") {
+            text.push_str(part("saved", try self.asks(put(get, 3, Json.Array([Json.Str(String("saved"))])), place)))
+        }
+        if word(on, 0) == "pool" {
+            let made = self.pool[usize.wrap(whole_number(on, 1))].1.copy()
+            if word(made, 1).starts_with("org/bukkit/inventory/ItemStack.getItemMeta()") {
+                text.push_str(part("bytes", try self.asks(put(get, 3, Json.Array([Json.Str(String("from bytes")), made.at(3) ?? Json.Null])), place)))
+            }
+        }
+        self.calls.push(call_method(n, "{text}invokestatic ask/Say.after ()V\n"))
+    }
+
+    // A call that leaves what it gives as an object.
+    fn asks(mut self, e: Json, place: String) -> String ! String {
+        let (text, result) = try self.called(e, place, false)
+        return "{text}{boxed(result)}"
     }
 
     /// Writes what asks a constant all it says of itself. `key` is its name and its type.
@@ -658,6 +796,11 @@ fn switch<F: Fn(usize) -> String>(low: usize, many: usize, what: F, frame: str) 
         arms.push_str("label L{i}\n{frame}{what(i)}\nreturn\n")
     }
     return "tableswitch {low} none{names}\n{arms}label none\n{frame}return\n"
+}
+
+// One of a pair's answers, or what was thrown instead. `text` leaves an object.
+fn part(name: str, text: String) -> String {
+    return "label {name}1\nldc_w text \"{name}\n{text}invokestatic ask/Say.part (Ljava/lang/String;Ljava/lang/Object;)V\nlabel {name}2\ngoto {name}4\nlabel {name}3\ncatch {name}1 {name}2 {name}3 java/lang/Throwable\nframe Ljava/lang/Object; stack Ljava/lang/Throwable;\nastore_1\nldc_w text \"{name}\naload_1\ninvokestatic ask/Say.part_threw (Ljava/lang/String;Ljava/lang/Throwable;)V\nlabel {name}4\nframe Ljava/lang/Object;\n"
 }
 
 fn call_method(n: usize, text: String) -> String {
