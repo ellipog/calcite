@@ -1,0 +1,464 @@
+module jrt.painting
+
+import jrt.images.{mixed}
+import jrt.geometry.{CLOSE, CURVE, GO, LINE, LONG_CURVE, Path}
+import std.math.{atan2, cos, sin}
+
+// Drawing by itself, with nothing of the machine in it: which pixels a shape covers and how much of each, the outline a
+// pen leaves along a path, and how one color goes over another. `jrt.drawing` has the pictures.
+
+/// How much of each pixel of a rectangle is covered, from 0 to 255, row by row.
+pub struct Cover {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub much: List<u8>
+}
+
+/// The pixels there are to draw on: from the first corner up to, but not with, the second.
+pub struct Limits {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+impl Limits {
+    pub fn is_empty(self) -> bool {
+        return self.left >= self.right or self.top >= self.bottom
+    }
+
+    pub fn within(self, other: Limits) -> Limits {
+        return Limits { left: self.left.max(other.left), top: self.top.max(other.top), right: self.right.min(other.right), bottom: self.bottom.min(other.bottom) }
+    }
+}
+
+struct Edge {
+    x: f64
+    y: f64
+    to_x: f64
+    to_y: f64
+    way: i32
+}
+
+/// The corners of each part of a path, its curves as lines, and whether the part goes back to where it began.
+pub fn corners(p: Path) -> List<(List<(f64, f64)>, bool)> {
+    var out: List<(List<(f64, f64)>, bool)> = []
+    var now: List<(f64, f64)> = []
+    var (x, y) = (0.0, 0.0)
+    for s in p.steps {
+        let a = s.at
+        if s.kind == GO {
+            if now.len() > 1 { out.push((now, false)) }
+            now = [(a[0], a[1])]
+            x = a[0]
+            y = a[1]
+        } else if s.kind == LINE {
+            now.push((a[0], a[1]))
+            x = a[0]
+            y = a[1]
+        } else if s.kind == CURVE {
+            let far = (x - 2.0 * a[0] + a[2]).abs() + (y - 2.0 * a[1] + a[3]).abs()
+            let n = pieces(far)
+            for i in 1..n + 1 {
+                let t = f64(i) / f64(n)
+                let u = 1.0 - t
+                now.push((u * u * x + 2.0 * u * t * a[0] + t * t * a[2], u * u * y + 2.0 * u * t * a[1] + t * t * a[3]))
+            }
+            x = a[2]
+            y = a[3]
+        } else if s.kind == LONG_CURVE {
+            let far = (x - 2.0 * a[0] + a[2]).abs() + (y - 2.0 * a[1] + a[3]).abs() + (a[0] - 2.0 * a[2] + a[4]).abs() + (a[1] - 2.0 * a[3] + a[5]).abs()
+            let n = pieces(far * 1.5)
+            for i in 1..n + 1 {
+                let t = f64(i) / f64(n)
+                let u = 1.0 - t
+                let (one, two, three, four) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                now.push((one * x + two * a[0] + three * a[2] + four * a[4], one * y + two * a[1] + three * a[3] + four * a[5]))
+            }
+            x = a[4]
+            y = a[5]
+        } else if s.kind == CLOSE and not now.is_empty() {
+            let start = now[0]
+            out.push((now, true))
+            now = [start]
+            x = start.0
+            y = start.1
+        }
+    }
+    if now.len() > 1 { out.push((now, false)) }
+    return out
+}
+
+// How many lines make up a curve, so that none is further than a sixty-fourth of a pixel from it.
+fn pieces(far: f64) -> i32 {
+    return i32.saturate((far * 8.0).sqrt().ceil()).max(1).min(256)
+}
+
+// Where the lines around a path cross each row, `each` rows to a pixel, sorted.
+fn crossings(p: Path, limits: Limits, each: i32) -> List<(i32, f64, i32)> {
+    var out: List<(i32, f64, i32)> = []
+    let (first, last) = (i64(limits.top) * i64(each), i64(limits.bottom) * i64(each))
+    for (part, _) in corners(p) {
+        for i in 0..part.len() {
+            let (x, y) = part[i]
+            let (to_x, to_y) = part[(i + 1) % part.len()]
+            let e = if y < to_y { Edge { x, y, to_x, to_y, way: 1 } } else { Edge { x: to_x, y: to_y, to_x: x, to_y: y, way: -1 } }
+            if not (e.to_y > e.y) {
+                continue
+            }
+            // The rows whose middles are from its upper end up to its lower one.
+            let from = i64.saturate((e.y * f64(each) - 0.5).ceil()).max(first)
+            let to = i64.saturate((e.to_y * f64(each) - 0.5).ceil()).min(last)
+            let slope = (e.to_x - e.x) / (e.to_y - e.y)
+            for row in from..to {
+                let at = (f64.nearest(row) + 0.5) / f64(each)
+                out.push((i32.wrap(row), e.x + (at - e.y) * slope, e.way))
+            }
+        }
+    }
+    out.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.total_cmp(b.1) })
+    return out
+}
+
+/// Which pixels a path covers. Without `smooth` it's those whose middle is inside, and with it each has as much as is
+/// inside of eight lines across it.
+pub fn covered(p: Path, limits: Limits, smooth: bool) -> Cover? {
+    if limits.is_empty() {
+        return none
+    }
+    let each = if smooth { 8 } else { 1 }
+    let all = crossings(p, limits, each)
+    if all.is_empty() {
+        return none
+    }
+    let top = all[0].0.floor_div(each)
+    let bottom = all[all.len() - 1].0.floor_div(each) + 1
+    var (least, most) = (all[0].1, all[0].1)
+    for (_, x, _) in all {
+        least = least.min(x)
+        most = most.max(x)
+    }
+    let left = i32.saturate(least.floor()).max(limits.left)
+    let right = i32.saturate(most.ceil()).min(limits.right)
+    if left >= right {
+        return none
+    }
+    let (w, h) = (right - left, bottom - top)
+    var sums = List<f32>()
+    let count = usize.wrap(w) * usize.wrap(h)
+    sums.reserve(count)
+    for _ in 0..count { sums.push(0.0) }
+    var i: usize = 0
+    while i < all.len() {
+        let row = all[i].0
+        var turns = 0
+        var began = 0.0
+        while i < all.len() and all[i].0 == row {
+            let (_, x, way) = all[i]
+            let was_in = if p.by_turns { turns != 0 } else { turns & 1 != 0 }
+            turns += if p.by_turns { way } else { 1 }
+            let is_in = if p.by_turns { turns != 0 } else { turns & 1 != 0 }
+            if is_in and not was_in { began = x }
+            if was_in and not is_in {
+                let start = usize.wrap(row.floor_div(each) - top) * usize.wrap(w)
+                add_span(mut sums, start, began - f64(left), x - f64(left), w, smooth)
+            }
+            i += 1
+        }
+    }
+    var much = List<u8>()
+    much.reserve(sums.len())
+    for s in sums {
+        much.push(if smooth { u8.wrap(i32.saturate(f64(s) * 255.0 / 8.0 + 0.5).min(255)) } else if s > 0.0 { 255 } else { 0 })
+    }
+    return some(Cover { x: left, y: top, w, h, much })
+}
+
+// Adds what's from `from` to `to` in a row of pixels: all of a pixel or none, or as much of it as that is.
+fn add_span(sums: mut List<f32>, start: usize, from: f64, to: f64, w: i32, smooth: bool) {
+    if not smooth {
+        let first = i32.saturate((from - 0.5).ceil()).max(0)
+        let last = i32.saturate((to - 0.5).ceil()).min(w)
+        for x in first..last { sums[start + usize.wrap(x)] = 1.0 }
+        return
+    }
+    let (a, b) = (from.max(0.0), to.min(f64(w)))
+    if a >= b {
+        return
+    }
+    let first = i32.saturate(a.floor())
+    for x in first..i32.saturate(b.ceil()).min(w) {
+        let part = (f64(x) + 1.0).min(b) - f64(x).max(a)
+        sums[start + usize.wrap(x)] += f32.nearest(part)
+    }
+}
+
+/// The pixels a thin line goes through, both ends too: one for each step along the way it goes further.
+pub fn thin_line(x: i32, y: i32, to_x: i32, to_y: i32, limits: Limits, out: mut List<(i32, i32)>) {
+    let (across, down) = ((i64(to_x) - i64(x)).abs(), (i64(to_y) - i64(y)).abs())
+    let (step_x, step_y) = (if to_x < x { -1 } else { 1 }, if to_y < y { -1 } else { 1 })
+    let steps = across.max(down)
+    // One that's far too long is cut to what can be seen of it by the steps it's worth.
+    if steps > 1000000 {
+        return
+    }
+    var (at_x, at_y) = (x, y)
+    var off = across - down
+    for _ in 0..steps + 1 {
+        if at_x >= limits.left and at_x < limits.right and at_y >= limits.top and at_y < limits.bottom {
+            out.push((at_x, at_y))
+        }
+        let twice = 2 * off
+        if twice > -down {
+            off -= down
+            at_x += step_x
+        }
+        if twice < across {
+            off += across
+            at_y += step_y
+        }
+    }
+}
+
+/// A pen: how wide it is, how it ends and turns corners, by `BasicStroke`'s numbers, and its dashes.
+pub struct Pen {
+    pub wide: f64
+    pub end: i32 = 2
+    pub join: i32 = 0
+    pub most: f64 = 10.0
+    pub dashes: List<f64> = []
+    pub phase: f64 = 0.0
+}
+
+const ROUND: i32 = 1
+const SQUARE: i32 = 2
+const MITER: i32 = 0
+
+/// The outline a pen leaves along a path. Its pieces lie over each other, and all go around the same way.
+pub fn stroked(p: Path, pen: Pen) -> Path {
+    var out = Path()
+    let half = pen.wide / 2.0
+    for (part, closed) in corners(p) {
+        var points: List<(f64, f64)> = []
+        for c in part {
+            if points.is_empty() or points[points.len() - 1] != c { points.push(c) }
+        }
+        if closed and points.len() > 1 and points[0] == points[points.len() - 1] {
+            _ = points.pop()
+        }
+        if pen.dashes.is_empty() {
+            stroke_one(points, closed, half, pen, mut out)
+        } else {
+            if closed and not points.is_empty() { points.push(points[0]) }
+            for dash in dashed(points, pen) { stroke_one(dash, false, half, pen, mut out) }
+        }
+    }
+    return out
+}
+
+fn piece(points: List<(f64, f64)>, out: mut Path) {
+    // Twice what's inside: above or below 0 by the way it goes around.
+    var inside = 0.0
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()])
+        inside += a.0 * b.1 - b.0 * a.1
+    }
+    for i in 0..points.len() {
+        let c = if inside >= 0.0 { points[i] } else { points[points.len() - 1 - i] }
+        if i == 0 { out.go(c.0, c.1) } else { out.line(c.0, c.1) }
+    }
+    out.close()
+}
+
+fn disc(x: f64, y: f64, half: f64, out: mut Path) {
+    var points: List<(f64, f64)> = []
+    let n = i32.saturate(half.sqrt() * 8.0).max(8).min(128)
+    for i in 0..n {
+        let a = 6.283185307179586 * f64(i) / f64(n)
+        points.push((x + half * cos(a), y + half * sin(a)))
+    }
+    piece(points, mut out)
+}
+
+fn stroke_one(points: List<(f64, f64)>, closed: bool, half: f64, pen: Pen, out: mut Path) {
+    if points.is_empty() {
+        return
+    }
+    if points.len() == 1 {
+        let (x, y) = points[0]
+        if pen.end == ROUND { disc(x, y, half, mut out) }
+        if pen.end == SQUARE { piece([(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half)], mut out) }
+        return
+    }
+    let n = points.len()
+    let count = if closed { n } else { n - 1 }
+    for i in 0..count {
+        var (a, b) = (points[i], points[(i + 1) % n])
+        let long = ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+        let (along_x, along_y) = ((b.0 - a.0) / long * half, (b.1 - a.1) / long * half)
+        if not closed and pen.end == SQUARE {
+            if i == 0 { a = (a.0 - along_x, a.1 - along_y) }
+            if i == count - 1 { b = (b.0 + along_x, b.1 + along_y) }
+        }
+        piece([(a.0 - along_y, a.1 + along_x), (b.0 - along_y, b.1 + along_x), (b.0 + along_y, b.1 - along_x), (a.0 + along_y, a.1 - along_x)], mut out)
+        if closed or i + 1 < count { turned_corner(points[i], points[(i + 1) % n], points[(i + 2) % n], half, pen, mut out) }
+    }
+    if not closed and pen.end == ROUND {
+        disc(points[0].0, points[0].1, half, mut out)
+        disc(points[n - 1].0, points[n - 1].1, half, mut out)
+    }
+}
+
+// What's between two lines that meet at `at`, on the outer side.
+fn turned_corner(from: (f64, f64), at: (f64, f64), to: (f64, f64), half: f64, pen: Pen, out: mut Path) {
+    if pen.join == ROUND {
+        disc(at.0, at.1, half, mut out)
+        return
+    }
+    let into = atan2(at.1 - from.1, at.0 - from.0)
+    let away = atan2(to.1 - at.1, to.0 - at.0)
+    let turn = sin(away - into)
+    let side = if turn > 0.0 { -1.0 } else { 1.0 }
+    let first = (at.0 - side * half * sin(into), at.1 + side * half * cos(into))
+    let second = (at.0 - side * half * sin(away), at.1 + side * half * cos(away))
+    let bend = cos((away - into) / 2.0).abs()
+    // How far the tip of a pointed one is, by how wide the pen is.
+    if pen.join == MITER and bend > 1e-9 and 1.0 / bend <= pen.most {
+        let (x, y) = ((first.0 + second.0) / 2.0 - at.0, (first.1 + second.1) / 2.0 - at.1)
+        let far = (x * x + y * y).sqrt()
+        if far > 1e-9 {
+            let long = half / bend / far
+            piece([at, first, (at.0 + x * long, at.1 + y * long), second], mut out)
+            return
+        }
+    }
+    piece([at, first, second], mut out)
+}
+
+fn dashed(points: List<(f64, f64)>, pen: Pen) -> List<List<(f64, f64)>> {
+    var out: List<List<(f64, f64)>> = []
+    var whole = 0.0
+    for d in pen.dashes { whole += d }
+    if not (whole > 0.0) or points.is_empty() {
+        return [points.copy()]
+    }
+    var which: usize = 0
+    var left = pen.phase
+    while left >= pen.dashes[which % pen.dashes.len()] {
+        left -= pen.dashes[which % pen.dashes.len()]
+        which += 1
+        if which > 100000 { return [points.copy()] }
+    }
+    left = pen.dashes[which % pen.dashes.len()] - left
+    var now: List<(f64, f64)> = [points[0]]
+    for i in 1..points.len() {
+        var a = points[i - 1]
+        let b = points[i]
+        var long = ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+        while long > left {
+            a = (a.0 + (b.0 - a.0) * left / long, a.1 + (b.1 - a.1) * left / long)
+            long -= left
+            now.push(a)
+            if which % 2 == 0 { out.push(now) }
+            if out.len() > 100000 { return out }
+            now = [a]
+            which += 1
+            left = pen.dashes[which % pen.dashes.len()].max(1e-6)
+        }
+        left -= long
+        now.push(b)
+    }
+    if which % 2 == 0 and now.len() > 1 { out.push(now) }
+    return out
+}
+
+// Colors.
+
+/// `AlphaComposite.SRC_OVER`, which is what a picture has unless it's told otherwise.
+pub const OVER: i32 = 3
+
+/// `over` put on `under` by one of `AlphaComposite`'s rules, where `much` of the pixel is covered.
+pub fn combined(rule: i32, over: i32, under: i32, much: i32) -> i32 {
+    if much == 0 {
+        return under
+    }
+    if rule == OVER {
+        return mixed(if much == 255 { over } else { faded(over, much) }, under)
+    }
+    let a = f64((over >> 24) & 0xff) / 255.0
+    let b = f64((under >> 24) & 0xff) / 255.0
+    let (mine, its) = match rule {
+        1 => (0.0, 0.0),
+        2 => (1.0, 0.0),
+        4 => (1.0 - b, 1.0),
+        5 => (b, 0.0),
+        6 => (0.0, a),
+        7 => (1.0 - b, 0.0),
+        8 => (0.0, 1.0 - a),
+        9 => (0.0, 1.0),
+        10 => (b, 1.0 - a),
+        11 => (1.0 - b, a),
+        _ => (1.0 - b, 1.0 - a),
+    }
+    let part = f64(much) / 255.0
+    let (from_over, from_under) = (a * mine * part, b * its * part + b * (1.0 - part))
+    let solid = from_over + from_under
+    if solid <= 0.0 {
+        return 0
+    }
+    var out = i32.saturate(solid * 255.0 + 0.5).min(255)
+    for shift in [16u32, 8, 0] {
+        let v = (f64((over >> shift) & 0xff) * from_over + f64((under >> shift) & 0xff) * from_under) / solid
+        out = (out << 8) | i32.saturate(v + 0.5).min(255)
+    }
+    return out
+}
+
+/// A color as solid as `much` of 255 leaves it.
+pub fn faded(color: i32, much: i32) -> i32 {
+    let a = (((color >> 24) & 0xff) * much + 127) / 255
+    return (a << 24) | (color & 0xffffff)
+}
+
+/// Pictures' pixels between each other: 0 for the nearest, 1 for the four around a place, and 2 for the sixteen.
+pub fn sampled(pixels: List<i32>, w: i32, h: i32, x: f64, y: f64, how: i32) -> i32 {
+    if how == 0 {
+        let (column, row) = (i32.saturate(x.floor()).max(0).min(w - 1), i32.saturate(y.floor()).max(0).min(h - 1))
+        return pixels[usize.wrap(row) * usize.wrap(w) + usize.wrap(column)]
+    }
+    let (left, top) = ((x - 0.5).floor(), (y - 0.5).floor())
+    let (off_x, off_y) = (x - 0.5 - left, y - 0.5 - top)
+    let (first, last) = if how == 1 { (0, 1) } else { (-1, 2) }
+    var (solid, red, green, blue) = (0.0, 0.0, 0.0, 0.0)
+    for j in first..last + 1 {
+        let share_y = if how == 1 { if j == 0 { 1.0 - off_y } else { off_y } } else { cubic(f64(j) - off_y) }
+        let row = (i32.saturate(top) + j).max(0).min(h - 1)
+        for i in first..last + 1 {
+            let share = share_y * (if how == 1 { if i == 0 { 1.0 - off_x } else { off_x } } else { cubic(f64(i) - off_x) })
+            let column = (i32.saturate(left) + i).max(0).min(w - 1)
+            let v = pixels[usize.wrap(row) * usize.wrap(w) + usize.wrap(column)]
+            let a = f64((v >> 24) & 0xff) * share
+            solid += a
+            red += a * f64((v >> 16) & 0xff)
+            green += a * f64((v >> 8) & 0xff)
+            blue += a * f64(v & 0xff)
+        }
+    }
+    if solid <= 0.0 {
+        return 0
+    }
+    var out = i32.saturate(solid + 0.5).min(255)
+    for v in [red, green, blue] { out = (out << 8) | i32.saturate((v / solid).max(0.0) + 0.5).min(255) }
+    return out
+}
+
+// Keys' curve through four points, by how far one is.
+fn cubic(far: f64) -> f64 {
+    let d = far.abs()
+    if d < 1.0 {
+        return (1.5 * d - 2.5) * d * d + 1.0
+    }
+    return if d < 2.0 { ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0 } else { 0.0 }
+}
