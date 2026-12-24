@@ -3,8 +3,10 @@
 import code.{start}
 import jrt.annotations
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.arrays.{to_text as numbers_shown}
 import jrt.boxes
-import jrt.classes.{CLASS_ARRAY, CRAFT_PLAYER, EVENT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, INVOCATION_TARGET_EXCEPTION, ITERATOR, LIST, OBJECT, OBJECT_ARRAY, PLAYER_EVENT, PLAYER_JOIN_EVENT, PLAYER_QUIT_EVENT, RUNNABLE, STRING, SUPPLIER}
+import jrt.buffers
+import jrt.classes.{BYTE_ARRAY, CLASS_ARRAY, CRAFT_PLAYER, EVENT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INTEGER, INVOCATION_HANDLER, INVOCATION_TARGET_EXCEPTION, ITERATOR, LIST, OBJECT, OBJECT_ARRAY, PLAYER_EVENT, PLAYER_JOIN_EVENT, PLAYER_QUIT_EVENT, RUNNABLE, STRING, SUPPLIER}
 import jrt.dynamic
 import jrt.executors
 import jrt.generics
@@ -13,7 +15,8 @@ import jrt.guava_types
 import jrt.handles
 import jrt.members
 import jrt.meta.{notes_in, read_class, value_in}
-import jrt.mirrors.{elements, flag_words, unbox, widen}
+import jrt.more_handles
+import jrt.mirrors.{box_value, elements, flag_words, unbox, widen}
 import jrt.object.{box_double, box_int, box_long, text_of}
 import jrt.proxies
 import jrt.reflect_arrays
@@ -180,6 +183,39 @@ fn run(vm: mut Vm, code: i32, on: Ref, refs: List<Ref>, numbers: List<i64>) -> R
             _ = try reflection.cast(mut vm, string, zero)
             return NULL
         },
+    }
+}
+
+// `MethodHandles.byteArrayViewVarHandle`, as JDK 25 has it. H2 reads and writes its numbers so.
+fn numbers_in_bytes(vm: mut Vm) {
+    let big = buffers.byte_order(mut vm, "BIG_ENDIAN")
+    let little = buffers.byte_order(mut vm, "LITTLE_ENDIAN")
+    let bytes = vm.new_bytes(BYTE_ARRAY, 10)!
+    for (class, order, kind, value, want) in [
+        ("[I", big, b'I', 0x01020304i64, "[0, 1, 2, 3, 4, 0, 0, 0, 0, 0]"), ("[J", little, b'J', -2, "[0, -2, -1, -1, -1, -1, -1, -1, -1, 0]"), ("[S", big, b'S', -2, "[0, -1, -2, 0, 0, 0, 0, 0, 0, 0]"),
+        ("[C", big, b'C', 0x78, "[0, 0, 120, 0, 0, 0, 0, 0, 0, 0]"), ("[F", big, b'F', 0x3FC00000, "[0, 63, -64, 0, 0, 0, 0, 0, 0, 0]"),
+    ] {
+        for i in 0..10i32 { vm.store_b(bytes, i, 0)! }
+        let number = vm.class_named(class)
+        let of = vm.class_object(number)
+        let handle = more_handles.view_of_array(mut vm, of, order)!
+        let at = box_int(mut vm, 1)
+        let put = box_value(mut vm, kind, value)
+        _ = handles.call_var_handle(mut vm, handle, "set", [bytes, at, put])!
+        let now = numbers_shown(mut vm, bytes)
+        says(mut vm, now, want, class)
+        let got = handles.call_var_handle(mut vm, handle, "get", [bytes, at])!
+        assert(unbox(vm, got, kind) == some(value), "get {class}")
+        for (wrong, name, why) in [(9, "get", "java.lang.ArrayIndexOutOfBoundsException: Index 9 out of bounds"), (-1, "get", "java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds"), (0, "getVolatile", "java.lang.UnsupportedOperationException: getVolatile")] {
+            let there = box_int(mut vm, wrong)
+            if let err(e) = handles.call_var_handle(mut vm, handle, name, [bytes, there]) {
+                let caught = vm.caught(e)
+                let said = vm.text(throwable.describe(mut vm, caught)!)!
+                assert(said.starts_with(why), "{class} at {wrong}: {said}")
+            } else {
+                panic("{name} at {wrong} went through")
+            }
+        }
     }
 }
 
@@ -471,6 +507,7 @@ fn handle_kinds(vm: mut Vm, home: i32) {
     let did = handles.call_var_handle(mut vm, v, "compareAndSet", [on, ten, twenty])!
     let had = handles.call_var_handle(mut vm, v, "getAndAdd", [on, one])!
     assert(unbox(vm, did, b'Z') == some(1) and unbox(vm, had, b'I') == some(20) and vm.peek_i(on, 0) == 21, "compareAndSet and getAndAdd")
+    numbers_in_bytes(mut vm)
     let anything = vm.class_object(OBJECT)
     let string = vm.class_object(STRING)
     let ignored = vm.new_array_of(CLASS_ARRAY, [string])
@@ -532,6 +569,24 @@ fn functions(vm: mut Vm) {
     let first = proxies.new_proxy(mut vm, NULL, two, made)!
     let second = proxies.new_proxy(mut vm, NULL, two, made)!
     assert(first != second and vm.class_at(first) == vm.class_at(second) and vm.is_a(first, ITERATOR) and vm.is_a(first, OBJECT), "proxies of the same interfaces share a class")
+    // The old way to one: the class, and its only constructor.
+    let class = proxies.proxy_class(mut vm, NULL, two)!
+    let its_number = vm.class_at(first)
+    let same_class = vm.class_object(its_number)
+    assert(proxies.is_proxy_class(vm, class)! and class == same_class, "getProxyClass")
+    let takes = vm.class_object(INVOCATION_HANDLER)
+    let taken = vm.new_array_of(CLASS_ARRAY, [takes])
+    let maker_of = reflection.get_constructor(mut vm, class, taken)!
+    let handler = dynamic.new_dynamic(mut vm, [INVOCATION_HANDLER], dynamic.A_PROXY)
+    let given = vm.new_array_of(OBJECT_ARRAY, [handler])
+    let third = members.new_instance(mut vm, maker_of, given)!
+    assert(vm.class_at(third) == vm.class_at(first), "one its constructor makes")
+    let none_given = vm.new_array_of(OBJECT_ARRAY, [NULL])
+    if let err(e) = members.new_instance(mut vm, maker_of, none_given) {
+        threw(mut vm, e, "java.lang.reflect.InvocationTargetException")
+    } else {
+        panic("a proxy without a handler")
+    }
 }
 
 fn arrays(vm: mut Vm) {

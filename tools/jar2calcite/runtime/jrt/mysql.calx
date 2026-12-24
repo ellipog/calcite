@@ -1,7 +1,7 @@
 module jrt.mysql
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MARIA_CONNECTION, MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.game.{plugin_of}
@@ -9,13 +9,12 @@ import jrt.jobs.{NEVER, pause, until}
 import jrt.log_records.{log_as}
 import jrt.logging.{logger_name}
 import jrt.mysql_binary.{Given}
-import jrt.mariadb_ways.{maria_address_of}
+import jrt.mariadb_ways.{AUTO, ISOLATION, level_named, maria_address_of}
+import jrt.mysql_errors.{NOBODY_USED_IT, maria_class, mysql_class, mysql_state}
 import jrt.mysql_kin.{is_maria, new_kin}
 import jrt.mysql_parts.{Asks, Found, Part, Run}
-
 import jrt.mysql_talk.{AUTO_COMMIT, Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Rows, Talk, Ways}
 import jrt.mysql_ways.{ALWAYS_COMES_BACK, Address, STAYS_LOST, address_of, comes_back, is_on, makes_database, reach_of, secrecy_in, sent_ahead, set_up_with, setting, settings_of, tries_of, ways_of, zone_named}
-import jrt.properties
 import jrt.sql.{init_code_cause, sql_error}
 import jrt.throwable.{get_cause, init_both}
 import jrt.vm.{PLUGIN_LOGGER, Vm, Want}
@@ -190,7 +189,8 @@ pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: 
     if let Needed(name) = secrecy {
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {name}", LINK_FAILED)
     }
-    let ways = try ways_of(mut vm, settings)
+    var ways = try ways_of(mut vm, settings)
+    ways.kinds.is_maria = class == MARIA_CONNECTION
     let c = vm.new_object(class)
     let back = try comes_back(mut vm, settings, address.servers.len())
     vm.put_i(c, COMES_BACK, back)
@@ -199,6 +199,12 @@ pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: 
     vm.put_r(c, INFO, settings)
     vm.put_r(c, CATALOG, name)
     vm.put_i(c, COMMITS, 1)
+    if ways.kinds.is_maria {
+        let commits = try setting(mut vm, settings, AUTO)
+        vm.put_i(c, COMMITS, if commits == "0" or commits.to_lower_root() == "false" { 0 } else { 1 })
+        let level = level_named(try setting(mut vm, settings, ISOLATION))
+        vm.put_i(c, LEVEL, level)
+    }
     let limit = i64.parse(try setting(mut vm, settings, "socketTimeout")) ?? 0
     vm.put_l(c, LIMIT, limit)
     let open_limit = i64.parse(try setting(mut vm, settings, "connectTimeout")) ?? 0
@@ -297,10 +303,15 @@ fn open(vm: mut Vm, c: Ref) ! Thrown {
 // either, and nor can it wait where there's no waiting. With other servers to go to, one's own no is the end.
 fn goes_away(vm: Vm, thrown: Ref, has_others: bool) -> bool ! Thrown {
     let class = vm.class_at(thrown)
-    if class != MYSQL_COMMUNICATIONS_EXCEPTION {
-        return class != SQLNON_TRANSIENT_CONNECTION_EXCEPTION and not has_others
+    let cause = try get_cause(vm, thrown)
+    if class == SQLNON_TRANSIENT_CONNECTION_EXCEPTION {
+        // One that MariaDB's driver lost has one.
+        return cause != NULL and vm.class_at(cause) != IOEXCEPTION
     }
-    let inner = try get_cause(vm, try get_cause(vm, thrown))
+    if class != MYSQL_COMMUNICATIONS_EXCEPTION {
+        return not has_others
+    }
+    let inner = try get_cause(vm, cause)
     return inner == NULL or vm.class_at(inner) != IOEXCEPTION
 }
 
@@ -760,18 +771,21 @@ fn text_or_none(vm: Vm, o: Ref) -> String {
 // The connection has ended, by the server's side or another thread's.
 fn over(vm: mut Vm, c: Ref) -> Thrown {
     let why = text_or_none(vm, vm.peek_r(c, WHY))
+    let maria = is_maria(vm, c)
     if why == CUT_OFF {
         return lost(mut vm, c, SOCKET_EXCEPTION, why)
     }
     if vm.peek_i(c, IS_THERE) != 0 {
-        return lost(mut vm, c, EOFEXCEPTION, "Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost.")
+        let words = if maria { "unexpected end of stream, read 0 bytes from 4 (socket was closed by server)" } else { "Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost." }
+        return lost(mut vm, c, EOFEXCEPTION, words)
     }
     if why.contains("resolve") {
         let (host, _) = servers_of(vm, c)[usize.wrap(vm.peek_i(c, SERVER))].copy()
         return lost(mut vm, c, UNKNOWN_HOST_EXCEPTION, host)
     }
     // Of one that never opened, that's all the server says.
-    return lost(mut vm, c, CONNECT_EXCEPTION, if why == "closed" { "Connection refused" } else { why })
+    let words: String = if why == "closed" { "Connection refused" } else { why }
+    return lost(mut vm, c, CONNECT_EXCEPTION, if maria { "{words} (connect failed)" } else { words })
 }
 
 // A connection that ended is closed by the next question, as Paper's is, unless it comes back. While it's being
@@ -783,13 +797,16 @@ fn gone(vm: mut Vm, c: Ref) {
     }
     let back = vm.peek_i(c, COMES_BACK)
     let is_kept = back == ALWAYS_COMES_BACK or (back != STAYS_LOST and vm.peek_i(c, COMMITS) != 0)
-    let is_cut = vm.peek_i(c, IS_CUT) != 0
+    let is_cut = vm.peek_i(c, IS_CUT) != 0 or is_maria(vm, c)
     vm.put_i(c, if is_kept { IS_LOST } else if is_cut { IS_CLOSED } else { IS_CUT }, 1)
 }
 
 // The connection is gone, with what it says of when it last did anything.
 fn lost(vm: mut Vm, c: Ref, class: i32, why: String) -> Thrown {
     gone(mut vm, c)
+    if is_maria(vm, c) {
+        return lost_by_maria(mut vm, c, class, why)
+    }
     let heard = vm.peek_l(c, HEARD)
     let since = vm.now_millis() - vm.peek_l(c, SENT)
     let words: String = if heard == 0 {
@@ -811,6 +828,21 @@ fn lost(vm: mut Vm, c: Ref, class: i32, why: String) -> Thrown {
     return Thrown.Ex(outer)
 }
 
+// MariaDB's driver leaves out the port that every server has.
+fn lost_by_maria(vm: mut Vm, c: Ref, class: i32, why: String) -> Thrown {
+    let was_there = vm.peek_i(c, IS_THERE) != 0
+    let raised = vm.raise(class, why)
+    let cause = vm.caught(raised)
+    let (host, port) = servers_of(vm, c)[usize.wrap(vm.peek_i(c, SERVER))].copy()
+    let place: String = if port == 3306 { host } else { "{host}:{port}" }
+    let words: String = if was_there { "(conn={number_of(vm, c)}) Socket error" } else { "Socket fail to connect to {place}. {why}" }
+    let e = vm.new_object(SQLNON_TRANSIENT_CONNECTION_EXCEPTION)
+    let message = vm.new_text(words)
+    let state = vm.new_text("08000")
+    init_code_cause(mut vm, e, message, state, if was_there { -1 } else { 0 }, cause)
+    return Thrown.Ex(e)
+}
+
 // A number with a comma at its thousands.
 fn grouped(n: i64) -> String {
     let digits = "{n}"
@@ -824,31 +856,34 @@ fn grouped(n: i64) -> String {
     return out
 }
 
-// The exception for what the server refused, of the class its SQL state says.
+/// What MariaDB's driver says of a wrong use of a connection, or of what came of it. It names the connection.
+pub fn misused(vm: mut Vm, c: Ref, class: i32, words: String, state: str) -> Thrown {
+    let number = if c == NULL { 0u32 } else { number_of(vm, c) }
+    return said_of(mut vm, class, "(conn={number}) {words}", String(state), -1, NULL)
+}
+
+// The exception for what the server refused.
 fn refused(vm: mut Vm, c: Ref, f: Failure) -> Thrown {
-    var words = f.words.copy()
-    var class = SQLEXCEPTION
-    if f.code == 1205 or f.state.starts_with("40") {
-        class = MYSQL_ROLLED_BACK
-    } else if f.state.starts_with("08") {
-        class = SQLNON_TRANSIENT_CONNECTION_EXCEPTION
-    } else if f.state.starts_with("22") {
-        class = MYSQL_TRUNCATION
-        words = "Data truncation: {words}"
-    } else if f.state.starts_with("23") {
-        class = SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION
-    } else if f.state.starts_with("42") {
-        class = SQLSYNTAX_ERROR_EXCEPTION
-    } else if f.state == "70100" {
-        class = MYSQL_INTERRUPTED
-    }
     if is_maria(vm, c) {
-        words = "(conn={number_of(vm, c)}) {f.words}"
+        let words = "(conn={number_of(vm, c)}) {f.words}"
+        return said_of(mut vm, maria_class(f.code, f.state), words, f.state, f.code, NULL)
     }
+    if f.code == NOBODY_USED_IT {
+        let inner = vm.new_object(CJ_COMMUNICATIONS_EXCEPTION)
+        let message = vm.new_text(f.words.copy())
+        init_both(mut vm, inner, message, NULL)
+        return said_of(mut vm, MYSQL_COMMUNICATIONS_EXCEPTION, f.words, LINK_FAILED, 0, inner)
+    }
+    let state = mysql_state(f.code, f.state)
+    let class = mysql_class(state)
+    return said_of(mut vm, class, if class == MYSQL_TRUNCATION { "Data truncation: {f.words}" } else { f.words.copy() }, state, f.code, NULL)
+}
+
+fn said_of(vm: mut Vm, class: i32, words: String, state: String, code: i32, cause: Ref) -> Thrown {
     let e = vm.new_object(class)
-    let message = vm.new_text(words)
-    let state = vm.new_text(f.state.copy())
-    init_code_cause(mut vm, e, message, state, f.code, NULL)
+    let message = vm.new_text(words.copy())
+    let its_state = vm.new_text(state.copy())
+    init_code_cause(mut vm, e, message, its_state, code, cause)
     return Thrown.Ex(e)
 }
 
@@ -859,6 +894,10 @@ fn refused(vm: mut Vm, c: Ref, f: Failure) -> Thrown {
 pub fn is_open(vm: mut Vm, c: Ref) ! Thrown {
     try vm.not_null(c)
     if vm.peek_i(c, IS_CLOSED) != 0 and not vm.goes_on() {
+        if is_maria(vm, c) {
+            let words = "(conn={number_of(vm, c)}) Connection is closed"
+            fail said_of(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, words, "08000", 1220, NULL)
+        }
         let words = vm.new_text("No operations allowed after connection closed.")
         let inner = vm.new_object(CJ_CLOSED_EXCEPTION)
         let why = vm.peek_r(c, CLOSED_BY)
@@ -1067,6 +1106,12 @@ pub fn is_closed(vm: Vm, this: Ref) -> bool ! Thrown {
 //~ pausable
 pub fn is_valid(vm: mut Vm, this: Ref, seconds: i32) -> bool ! Thrown {
     try vm.not_null(this)
+    if seconds < 0 and not vm.goes_on() {
+        if is_maria(vm, this) {
+            fail misused(mut vm, this, SQLSYNTAX_ERROR_EXCEPTION, "the value supplied for timeout is negative", "42000")
+        }
+        return false
+    }
     if not vm.goes_on() and vm.peek_i(this, IS_CLOSED) != 0 {
         return false
     }
@@ -1188,13 +1233,17 @@ pub fn set_isolation(vm: mut Vm, this: Ref, level: i32) ! Thrown {
             return
         }
     }
+    if is_maria(vm, this) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Unsupported transaction isolation level", "")
+    }
     fail sql_error(mut vm, SQLEXCEPTION, "Unsupported transaction isolation level '{level}'", "S1C00")
 }
 
-/// Results stay open past a commit.
+/// Results stay open past a commit. MySQL's driver says they don't, but only here.
 //@ com/mysql/cj/jdbc/ConnectionImpl.getHoldability()I
-pub fn get_holds(_this: Ref) -> i32 {
-    return 2
+pub fn get_holds(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return if is_maria(vm, this) { 1 } else { 2 }
 }
 
 //@ com/mysql/cj/jdbc/ConnectionImpl.setHoldability(I)V
@@ -1374,119 +1423,4 @@ pub fn can(_this: Ref) -> bool {
 //@ com/mysql/cj/jdbc/DatabaseMetaData.supportsNamedParameters()Z
 pub fn cannot(_this: Ref) -> bool {
     return false
-}
-
-// `MysqlDataSource`'s references: its address, or its server, its database, its user and its password.
-const SOURCE_ADDRESS: usize = 0
-const SOURCE_SERVER: usize = 1
-const SOURCE_DATABASE: usize = 2
-const SOURCE_USER: usize = 3
-const SOURCE_PASSWORD: usize = 4
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.<init>()V
-pub fn source_init(vm: mut Vm, this: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_i(this, 0, 3306)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.setURL(Ljava/lang/String;)V
-//@ com/mysql/cj/jdbc/MysqlDataSource.setUrl(Ljava/lang/String;)V
-pub fn set_source_address(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_r(this, SOURCE_ADDRESS, v)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.setServerName(Ljava/lang/String;)V
-pub fn set_source_server(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_r(this, SOURCE_SERVER, v)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.setDatabaseName(Ljava/lang/String;)V
-pub fn set_source_database(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_r(this, SOURCE_DATABASE, v)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.setUser(Ljava/lang/String;)V
-pub fn set_source_user(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_r(this, SOURCE_USER, v)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.setPassword(Ljava/lang/String;)V
-pub fn set_source_password(vm: mut Vm, this: Ref, v: Ref) ! Thrown {
-    try vm.not_null(this)
-    vm.put_r(this, SOURCE_PASSWORD, v)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.setPort(I)V
-//@ com/mysql/cj/jdbc/MysqlDataSource.setPortNumber(I)V
-pub fn set_source_port(vm: mut Vm, this: Ref, v: i32) ! Thrown {
-    try vm.not_null(this)
-    vm.put_i(this, 0, v)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.getUser()Ljava/lang/String;
-pub fn get_source_user(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, SOURCE_USER)
-}
-
-fn source_address(vm: mut Vm, s: Ref) -> Ref ! Thrown {
-    let given = try vm.get_r(s, SOURCE_ADDRESS)
-    if given != NULL {
-        return given
-    }
-    let server = vm.peek_r(s, SOURCE_SERVER)
-    let database = vm.peek_r(s, SOURCE_DATABASE)
-    let its_server: String = if server == NULL { "localhost" } else { try vm.text(server) }
-    let its_database: String = if database == NULL { "" } else { try vm.text(database) }
-    let port = vm.peek_i(s, 0)
-    return vm.new_text("jdbc:mysql://{its_server}:{port}/{its_database}")
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.getURL()Ljava/lang/String;
-//@ com/mysql/cj/jdbc/MysqlDataSource.getUrl()Ljava/lang/String;
-pub fn get_source_address(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    return try source_address(mut vm, this)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.getConnection()Ljava/sql/Connection;
-//~ pausable
-pub fn source_connect(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let user = try vm.get_r(this, SOURCE_USER)
-    let password = vm.peek_r(this, SOURCE_PASSWORD)
-    return try source_connect_as(mut vm, this, user, password)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.getConnection(Ljava/lang/String;Ljava/lang/String;)Ljava/sql/Connection;
-//~ pausable
-pub fn source_connect_as(vm: mut Vm, this: Ref, user: Ref, password: Ref) -> Ref ! Thrown {
-    // `connect` keeps the connection it began with once it has to wait.
-    let info = vm.new_object(PROPERTIES)
-    try properties.init(mut vm, info)
-    for (key, value) in [("user", user), ("password", password)] {
-        if value != NULL {
-            let name = vm.new_text(String(key))
-            _ = try properties.set_property(mut vm, info, name, value)
-        }
-    }
-    let address = try source_address(mut vm, this)
-    let c = try connect(mut vm, this, address, info)
-    if c == NULL {
-        fail sql_error(mut vm, SQLEXCEPTION, "Cannot create connection to an address that isn't MySQL's", "08001")
-    }
-    return c
-}
-
-/// How long it may take to connect is the server's to say.
-//@ com/mysql/cj/jdbc/MysqlDataSource.setLoginTimeout(I)V
-pub fn set_source_limit(vm: Vm, this: Ref, _seconds: i32) ! Thrown {
-    try vm.not_null(this)
-}
-
-//@ com/mysql/cj/jdbc/MysqlDataSource.getLoginTimeout()I
-pub fn get_source_limit(vm: Vm, this: Ref) -> i32 ! Thrown {
-    try vm.not_null(this)
-    return 0
 }
