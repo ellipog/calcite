@@ -52,6 +52,7 @@ import world.variants.{MobFacts}
 import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
 import worldgen.beardifier.{Beardifier}
+import worldgen.carried.{Carried}
 import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
 import worldgen.generator.{BLOCK_SHIFT, CenterEvent, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
 import worldgen.interval.{Thrown}
@@ -59,8 +60,8 @@ import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, load_start, piece_changed, with_late_pieces}
 import nbt.tag.{Tag}
-import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references, read_back, references_read}
-import worldgen.region.{BlockEntity, PoiChange, RegionChunk}
+import worldgen.references.{ChunkBitset, Refs, StartMap, beardifier_for, chunk_key, create_references, read_back, references_read}
+import worldgen.region.{PoiChange, RegionChunk}
 import worldgen.structures.{RING_REACH, RingSearch, Rings, StructureState, Structures, UNKNOWN_RING}
 import worldgen.template.{Template, TemplateAsk}
 import pack.data.{Data}
@@ -531,16 +532,6 @@ impl Order for CenterRank {
     }
 }
 
-// What a scheduler started again carries on with of a chunk the one before it parked, as the
-// `ProtoChunk` it stands for kept it (CAL-1322): its block entities as they were, made real or
-// not, and what was put in and taken out of its maps, `map_log` and `pending_log`, which the
-// order they go in reads. Its blocks and the rest are read back from what was saved.
-pub struct Carried {
-    block_entities: List<BlockEntity>
-    map_log: List<(i32, i32, i32, bool)>
-    pending_log: List<(i32, i32, i32, bool)>
-}
-
 /// Cold chunks evicted by `Scheduler.evict_cold`, to be parked to disk by the caller (D1684).
 pub struct Evicted {
     pub biomes: List<(i32, i32, List<i32>, Tag)> = List<(i32, i32, List<i32>, Tag)>()
@@ -597,7 +588,7 @@ pub struct Scheduler {
     // The chunks whose starts this run parked to disk (`parked_starts`, `parked_biomes`, `parked`,
     // `evict_cold`), carried across `renewed()`, so reloading them preserves in-memory jigsaw
     // expanded bounding boxes instead of recomputing them as disk-loaded saves.
-    pub parked_start_keys: Set<i64> = Set<i64>()
+    pub parked_start_keys: ChunkBitset = ChunkBitset()
     // The starts each chunk saved at `minecraft:structure_starts` or after has, as a look read
     // them, its own in place of those made fresh (CAL-271), until its block's starts are made.
     saved_starts: Map<i64, List<Start>> = Map<i64, List<Start>>()
@@ -1500,8 +1491,8 @@ impl Scheduler {
             // the scheduler started again to carry on with as its terrain's read again, as a parked
             // chunk stands for a `ProtoChunk` vanilla keeps whole (CAL-1322). Chunks with none
             // need no entry (CAL-593).
-            if not made.block_entities.is_empty() or not made.map_log.is_empty() or not made.pending_log.is_empty() {
-                self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
+            if let kept = Carried.of(made) {
+                self.carried.insert(k, kept)
             }
             let n = node(DECORATE, x, z)
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
@@ -1526,8 +1517,8 @@ impl Scheduler {
                 let biomes = self.held_biomes.remove(k) ?? self.biomes.remove(k) else continue
                 let x = i32.wrap(k)
                 let z = i32.wrap(k >> 32)
-                if not made.block_entities.is_empty() or not made.map_log.is_empty() or not made.pending_log.is_empty() {
-                    self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
+                if let kept = Carried.of(made) {
+                    self.carried.insert(k, kept)
                 }
                 let refs = self.release_refs(x, z) ?? self.made_refs(x, z)
                 let has_starts = self.starts.chunks.contains(k)
@@ -2163,8 +2154,8 @@ impl Scheduler {
                     return
                 }
                 self.set_proto_undecorated(k, false)
-                if not made.block_entities.is_empty() or not made.map_log.is_empty() or not made.pending_log.is_empty() {
-                    self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
+                if let kept = Carried.of(made) {
+                    self.carried.insert(k, kept)
                 }
                 let dnode = node(DECORATE, x, z)
                 let decorated = seed == SAVED_DECORATED or (self.nodes.contains(dnode) and self.nodes[dnode].state == DONE)
@@ -3070,10 +3061,7 @@ impl Scheduler {
                 if let c = self.carried.remove(key) {
                     let seed = self.seeds.get(key) ?? SAVED_NOTHING
                     if seed == SAVED_TERRAIN or seed == SAVED_DECORATED {
-                        let Carried { block_entities: block_entities, map_log: map_log, pending_log: pending_log } = c
-                        read.block_entities = block_entities
-                        read.map_log = map_log
-                        read.pending_log = pending_log
+                        c.give(mut read)
                     }
                 }
                 self.starts_to_park.remove(key)
