@@ -1,0 +1,504 @@
+module jrt.agreements
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{held, new_big, random_bits}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BAD_KEY_EXCEPTION, DHKEY_FACTORY, DHKEY_PAIR_GENERATOR, DHPARAMETER_SPEC, DHPRIVATE_KEY_IMPL, DHPRIVATE_KEY_SPEC, DHPUBLIC_KEY_IMPL, DHPUBLIC_KEY_SPEC, ECPRIVATE_KEY_IMPL, ECPUBLIC_KEY_IMPL, ILLEGAL_STATE_EXCEPTION, INVALID_ALGORITHM_PARAMETER_EXCEPTION, INVALID_KEY_SPEC_EXCEPTION, INVALID_PARAMETER_EXCEPTION, KEY_AGREEMENT, KEY_PAIR, NO_SUCH_ALGORITHM_EXCEPTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION, PKCS8_ENCODED_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, SHORT_BUFFER_EXCEPTION, X509_ENCODED_KEY_SPEC}
+import jrt.curves
+import jrt.curve_keys.{curve_of, point_of}
+import jrt.der.{Der, sequence, tagged}
+import jrt.providers.{own_provider}
+import jrt.reflection.{is_assignable_from}
+import jrt.rsa.{integer}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+
+// Two sides that agree on a secret over a line anybody can read: `KeyAgreement`, over an elliptic curve and by
+// Diffie-Hellman, and the keys of the second. SSH and a few protocols of its age begin with one of them.
+
+// refs of a DHPublicKey, a DHPrivateKey and the specs of both: the key's number, the prime and the number it starts from. A
+// DHParameterSpec has only the last two. prims: how many bits a secret number has, or 0 where nobody said.
+const NUMBER: usize = 0
+const PRIME: usize = 1
+const START: usize = 2
+
+fn bad_key(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(BAD_KEY_EXCEPTION, why)
+}
+
+// `DHParameterSpec` and the specs of keys.
+
+//@ javax/crypto/spec/DHParameterSpec.<init>(Ljava/math/BigInteger;Ljava/math/BigInteger;)V
+pub fn params_init(vm: mut Vm, this: Ref, p: Ref, g: Ref) ! Thrown {
+    try params_init_sized(mut vm, this, p, g, 0)
+}
+
+//@ javax/crypto/spec/DHParameterSpec.<init>(Ljava/math/BigInteger;Ljava/math/BigInteger;I)V
+pub fn params_init_sized(vm: mut Vm, this: Ref, p: Ref, g: Ref, l: i32) ! Thrown {
+    try vm.set_r(this, 0, p)
+    vm.put_r(this, 1, g)
+    vm.put_i(this, 0, l)
+}
+
+//@ javax/crypto/spec/DHParameterSpec.getL()I
+pub fn params_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ javax/crypto/spec/DHPublicKeySpec.<init>(Ljava/math/BigInteger;Ljava/math/BigInteger;Ljava/math/BigInteger;)V
+//@ javax/crypto/spec/DHPrivateKeySpec.<init>(Ljava/math/BigInteger;Ljava/math/BigInteger;Ljava/math/BigInteger;)V
+pub fn key_spec_init(vm: mut Vm, this: Ref, n: Ref, p: Ref, g: Ref) ! Thrown {
+    try vm.set_r(this, NUMBER, n)
+    vm.put_r(this, PRIME, p)
+    vm.put_r(this, START, g)
+}
+
+// Keys.
+
+fn new_key(vm: mut Vm, class: i32, n: Ref, p: Ref, g: Ref, bits: i32) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, NUMBER, n)
+    vm.put_r(o, PRIME, p)
+    vm.put_r(o, START, g)
+    vm.put_i(o, 0, bits)
+    return o
+}
+
+//@ javax/crypto/interfaces/DHPublicKey.getY()Ljava/math/BigInteger;
+//@ javax/crypto/interfaces/DHPrivateKey.getX()Ljava/math/BigInteger;
+pub fn number(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NUMBER)
+}
+
+//@ javax/crypto/interfaces/DHKey.getParams()Ljavax/crypto/spec/DHParameterSpec;
+pub fn params(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let p = try vm.get_r(this, PRIME)
+    let g = vm.peek_r(this, START)
+    let l = vm.peek_i(this, 0)
+    let o = vm.new_object(DHPARAMETER_SPEC)
+    try params_init_sized(mut vm, o, p, g, l)
+    return o
+}
+
+//@ com/sun/crypto/provider/DHPublicKey.getAlgorithm()Ljava/lang/String;
+//@ com/sun/crypto/provider/DHPrivateKey.getAlgorithm()Ljava/lang/String;
+pub fn algorithm(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("DH")
+}
+
+//@ com/sun/crypto/provider/DHPublicKey.getFormat()Ljava/lang/String;
+pub fn public_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("X.509")
+}
+
+//@ com/sun/crypto/provider/DHPrivateKey.getFormat()Ljava/lang/String;
+pub fn private_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("PKCS#8")
+}
+
+/// The name of PKCS #3's keys in DER, 1.2.840.113549.1.3.1.
+const DH_ID: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x03, 0x01]
+
+/// A key's bytes, X.509's for a public one and PKCS #8's for a private one.
+pub fn encoded(vm: Vm, key: Ref) -> List<u8> ! Thrown {
+    let mine = integer(try held(vm, try vm.get_r(key, NUMBER)))
+    var its = [integer(try held(vm, vm.peek_r(key, PRIME))), integer(try held(vm, vm.peek_r(key, START)))].to_list()
+    let bits = vm.peek_i(key, 0)
+    if bits > 0 { its.push(integer(BigInt.from(i64(bits)))) }
+    let kind = sequence([tagged(6, DH_ID.to_list()), sequence(its)])
+    if vm.is_a(key, DHPUBLIC_KEY_IMPL) {
+        var inside: List<u8> = [0]
+        inside.extend(mine)
+        return sequence([kind, tagged(3, inside)])
+    }
+    return sequence([integer(BigInt.zero()), kind, tagged(4, mine)])
+}
+
+//@ com/sun/crypto/provider/DHPublicKey.getEncoded()[B
+//@ com/sun/crypto/provider/DHPrivateKey.getEncoded()[B
+pub fn get_encoded(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try encoded(vm, this)
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ com/sun/crypto/provider/DHPublicKey.equals(Ljava/lang/Object;)Z
+//@ com/sun/crypto/provider/DHPrivateKey.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, try vm.class_of(this)) and (try encoded(vm, this)) == (try encoded(vm, other))
+}
+
+//@ com/sun/crypto/provider/DHPublicKey.hashCode()I
+//@ com/sun/crypto/provider/DHPrivateKey.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var hash = 1
+    for b in try encoded(vm, this) { hash = hash * 31 + i32(i8.wrap(b)) }
+    return hash
+}
+
+// The key in bytes that `encoded` gives, or none if it's another one.
+fn read_key(vm: mut Vm, der: List<u8>, is_public: bool) -> Ref? {
+    var whole = Der { bytes: der.copy() }
+    var info = whole.next(0x30) else return none
+    if not is_public and info.integer() == none { return none }
+    var kind = info.next(0x30) else return none
+    let id = kind.next(6) else return none
+    if id.bytes != DH_ID.to_list() { return none }
+    var its = kind.next(0x30) else return none
+    let p = its.integer() else return none
+    let g = its.integer() else return none
+    let bits = if let n = its.integer() { i32.try_from(n.to_i64() ?? 0) ?? 0 } else { 0 }
+    let text = info.next(if is_public { 3 } else { 4 }) else return none
+    var inside = Der { bytes: if is_public { text.bytes[1usize.min(text.bytes.len())..].copy() } else { text.bytes.copy() } }
+    let n = inside.integer() else return none
+    let (a, b, c) = (new_big(mut vm, n), new_big(mut vm, p), new_big(mut vm, g))
+    return some(new_key(mut vm, if is_public { DHPUBLIC_KEY_IMPL } else { DHPRIVATE_KEY_IMPL }, a, b, c, bits))
+}
+
+// `KeyPairGenerator`. refs past its own: the prime and the number it starts from. prims past its own: as for a key.
+
+const GIVEN_PRIME: usize = 1
+const GIVEN_START: usize = 2
+const GIVEN_BITS: usize = 1
+const USUAL_BITS: i32 = 3072
+/// How many bits of a secret number are enough for the primes here, where nobody says it.
+const SECRET_BITS: i32 = 512
+
+/// One for the name the plugin asked for.
+pub fn new_generator(vm: mut Vm, name: Ref) -> Ref {
+    let o = vm.new_object(DHKEY_PAIR_GENERATOR)
+    vm.put_r(o, 0, name)
+    vm.put_i(o, 0, USUAL_BITS)
+    return o
+}
+
+/// The prime of RFC 7919 with so many bits, or none for a size it has none of. It's worked out from the number `e`, as the
+/// RFC says of each: `2^b - 2^(b-64) + (floor(2^(b-130) e) + x) 2^64 - 1`.
+pub fn known_prime(bits: i32) -> BigInt? {
+    let more: i64 = match bits {
+        2048 => 560316,
+        3072 => 2625351,
+        4096 => 5736041,
+        6144 => 15705020,
+        8192 => 10965728,
+        _ => return none,
+    }
+    let one = BigInt.from(1)
+    let b = u64.wrap(bits)
+    // e is the sum of 1/n!, counted with 64 bits to spare.
+    var term = one.shl(b - 130 + 64)
+    var e = BigInt.zero()
+    var n: i64 = 1
+    while not term.is_zero() {
+        e = e + term
+        term = term / BigInt.from(n)
+        n += 1
+    }
+    return some(one.shl(b) - one.shl(b - 64) + (e.shr(64) + BigInt.from(more)).shl(64) - one)
+}
+
+//@ com/sun/crypto/provider/DHKeyPairGenerator.initialize(I)V
+pub fn generator_init(vm: mut Vm, this: Ref, bits: i32) ! Thrown {
+    try vm.not_null(this)
+    if known_prime(bits) == none {
+        fail vm.raise(INVALID_PARAMETER_EXCEPTION, "DH key size must be 2048, 3072, 4096, 6144 or 8192 bits here, or be given with a DHParameterSpec. The specific key size {bits} is not supported")
+    }
+    vm.put_i(this, 0, bits)
+    vm.put_r(this, GIVEN_PRIME, NULL)
+}
+
+//@ com/sun/crypto/provider/DHKeyPairGenerator.initialize(ILjava/security/SecureRandom;)V
+pub fn generator_init_random(vm: mut Vm, this: Ref, bits: i32, _random: Ref) ! Thrown {
+    try generator_init(mut vm, this, bits)
+}
+
+//@ com/sun/crypto/provider/DHKeyPairGenerator.initialize(Ljava/security/spec/AlgorithmParameterSpec;)V
+pub fn generator_init_spec(vm: mut Vm, this: Ref, spec: Ref) ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(spec, DHPARAMETER_SPEC) {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Inappropriate parameter type")
+    }
+    let (p, g, l) = (vm.peek_r(spec, 0), vm.peek_r(spec, 1), vm.peek_i(spec, 0))
+    let prime = try held(vm, p)
+    let start = try held(vm, g)
+    if prime.bit_len() < 512 or prime.bit_len() > 8192 {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Prime size must be between 512 and 8192 bits, not {prime.bit_len()}")
+    }
+    if start <= BigInt.from(1) or start >= prime - 1 or prime.is_negative() {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "The generator isn't between 1 and the prime")
+    }
+    if l < 0 or u64.wrap(l) >= prime.bit_len() {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Exponent size must be less than modulus size")
+    }
+    vm.put_r(this, GIVEN_PRIME, p)
+    vm.put_r(this, GIVEN_START, g)
+    vm.put_i(this, GIVEN_BITS, l)
+}
+
+//@ com/sun/crypto/provider/DHKeyPairGenerator.initialize(Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V
+pub fn generator_init_spec_random(vm: mut Vm, this: Ref, spec: Ref, _random: Ref) ! Thrown {
+    try generator_init_spec(mut vm, this, spec)
+}
+
+//@ com/sun/crypto/provider/DHKeyPairGenerator.generateKeyPair()Ljava/security/KeyPair;
+//@ com/sun/crypto/provider/DHKeyPairGenerator.genKeyPair()Ljava/security/KeyPair;
+pub fn generate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var p = try vm.get_r(this, GIVEN_PRIME)
+    var g = vm.peek_r(this, GIVEN_START)
+    var l = vm.peek_i(this, GIVEN_BITS)
+    if p == NULL {
+        let prime = known_prime(vm.peek_i(this, 0)) ?? BigInt.zero()
+        p = new_big(mut vm, prime)
+        g = new_big(mut vm, BigInt.from(2))
+        l = 0
+    }
+    let prime = try held(vm, p)
+    let start = try held(vm, g)
+    let bits = if l > 0 { l } else { SECRET_BITS.min(i32.wrap(prime.bit_len()) - 1) }
+    let random = vm.new_object(SECURE_RANDOM)
+    loop {
+        // PKCS #3 has the highest of its bits set.
+        let x = (try random_bits(mut vm, random, bits - 1)) + BigInt.from(1).shl(u64.wrap(bits - 1))
+        if x <= BigInt.from(1) or x >= prime - 1 { continue }
+        let y = start.mod_pow(x, prime)
+        let (a, b) = (new_big(mut vm, y), new_big(mut vm, x))
+        let open = new_key(mut vm, DHPUBLIC_KEY_IMPL, a, p, g, l)
+        let secret = new_key(mut vm, DHPRIVATE_KEY_IMPL, b, p, g, l)
+        let o = vm.new_object(KEY_PAIR)
+        vm.put_r(o, 0, open)
+        vm.put_r(o, 1, secret)
+        return o
+    }
+}
+
+// `KeyFactory`. refs: the name it was asked for by.
+
+pub fn new_factory(vm: mut Vm, name: Ref) -> Ref {
+    let o = vm.new_object(DHKEY_FACTORY)
+    vm.put_r(o, 0, name)
+    return o
+}
+
+// The key that a spec has the numbers of, or whose bytes it is.
+fn made_from(vm: mut Vm, spec: Ref, is_public: bool) -> Ref ! Thrown {
+    if vm.is_a(spec, if is_public { DHPUBLIC_KEY_SPEC } else { DHPRIVATE_KEY_SPEC }) {
+        let (n, p, g) = (vm.peek_r(spec, NUMBER), vm.peek_r(spec, PRIME), vm.peek_r(spec, START))
+        for o in [n, p, g] { try vm.not_null(o) }
+        return new_key(mut vm, if is_public { DHPUBLIC_KEY_IMPL } else { DHPRIVATE_KEY_IMPL }, n, p, g, 0)
+    }
+    if vm.is_a(spec, if is_public { X509_ENCODED_KEY_SPEC } else { PKCS8_ENCODED_KEY_SPEC }) {
+        let der = try byte_array(vm, vm.peek_r(spec, 0))
+        let key = read_key(mut vm, der, is_public) else fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Inappropriate key specification")
+        return key
+    }
+    fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Inappropriate key specification")
+}
+
+//@ com/sun/crypto/provider/DHKeyFactory.generatePublic(Ljava/security/spec/KeySpec;)Ljava/security/PublicKey;
+pub fn factory_public(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try made_from(mut vm, spec, true)
+}
+
+//@ com/sun/crypto/provider/DHKeyFactory.generatePrivate(Ljava/security/spec/KeySpec;)Ljava/security/PrivateKey;
+pub fn factory_private(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try made_from(mut vm, spec, false)
+}
+
+//@ com/sun/crypto/provider/DHKeyFactory.getKeySpec(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;
+pub fn factory_spec(vm: mut Vm, this: Ref, key: Ref, kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(kind)
+    let is_public = vm.is_a(key, DHPUBLIC_KEY_IMPL)
+    if is_public or vm.is_a(key, DHPRIVATE_KEY_IMPL) {
+        for class in (if is_public { [DHPUBLIC_KEY_SPEC, X509_ENCODED_KEY_SPEC] } else { [DHPRIVATE_KEY_SPEC, PKCS8_ENCODED_KEY_SPEC] }) {
+            let its = vm.class_object(class)
+            if not try is_assignable_from(vm, kind, its) { continue }
+            let o = vm.new_object(class)
+            if class == X509_ENCODED_KEY_SPEC or class == PKCS8_ENCODED_KEY_SPEC {
+                let bytes = try get_encoded(mut vm, key)
+                vm.put_r(o, 0, bytes)
+            } else {
+                let (n, p, g) = (vm.peek_r(key, NUMBER), vm.peek_r(key, PRIME), vm.peek_r(key, START))
+                try key_spec_init(mut vm, o, n, p, g)
+            }
+            return o
+        }
+    }
+    fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Inappropriate key specification")
+}
+
+//@ com/sun/crypto/provider/DHKeyFactory.translateKey(Ljava/security/Key;)Ljava/security/Key;
+pub fn factory_translated(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(key, DHPUBLIC_KEY_IMPL) and not vm.is_a(key, DHPRIVATE_KEY_IMPL) {
+        fail bad_key(mut vm, "Wrong algorithm type")
+    }
+    return key
+}
+
+// `KeyAgreement`. refs: its name, its own key, and what the two agree on once the other one's key is there, a byte[].
+
+const OWN_KEY: usize = 1
+const SECRET: usize = 2
+
+//@ javax/crypto/KeyAgreement.getInstance(Ljava/lang/String;)Ljavax/crypto/KeyAgreement;
+pub fn agreement_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null algorithm name")
+    }
+    let text = try vm.text(name)
+    match text.to_upper_root() {
+        "ECDH" | "DH" | "DIFFIEHELLMAN" => {},
+        "XDH" | "X25519" | "X448" => fail vm.raise(NO_SUCH_METHOD_ERROR, "javax.crypto.KeyAgreement of {text}, which the library doesn't have"),
+        _ => fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "Algorithm {text} not available"),
+    }
+    let o = vm.new_object(KEY_AGREEMENT)
+    vm.put_r(o, 0, name)
+    return o
+}
+
+//@ javax/crypto/KeyAgreement.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyAgreement;
+//@ javax/crypto/KeyAgreement.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljavax/crypto/KeyAgreement;
+pub fn agreement_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try agreement_named(mut vm, name)
+}
+
+//@ javax/crypto/KeyAgreement.getAlgorithm()Ljava/lang/String;
+pub fn agreement_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn is_on_curve(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.text(try vm.get_r(this, 0))).to_upper_root() == "ECDH"
+}
+
+//@ javax/crypto/KeyAgreement.init(Ljava/security/Key;)V
+pub fn agreement_init(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    let wanted = if try is_on_curve(vm, this) { ECPRIVATE_KEY_IMPL } else { DHPRIVATE_KEY_IMPL }
+    if not vm.is_a(key, wanted) {
+        fail bad_key(mut vm, if key == NULL { "No installed provider supports this key: (null)" } else { "No installed provider supports this key: another kind of key" })
+    }
+    vm.put_r(this, OWN_KEY, key)
+    vm.put_r(this, SECRET, NULL)
+}
+
+//@ javax/crypto/KeyAgreement.init(Ljava/security/Key;Ljava/security/SecureRandom;)V
+pub fn agreement_init_random(vm: mut Vm, this: Ref, key: Ref, _random: Ref) ! Thrown {
+    try agreement_init(mut vm, this, key)
+}
+
+//@ javax/crypto/KeyAgreement.init(Ljava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V
+pub fn agreement_init_spec(vm: mut Vm, this: Ref, key: Ref, spec: Ref) ! Thrown {
+    // Everything an own key needs is in it, and neither kind takes more.
+    if spec != NULL and not vm.is_a(spec, DHPARAMETER_SPEC) {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Parameters not supported")
+    }
+    try agreement_init(mut vm, this, key)
+}
+
+//@ javax/crypto/KeyAgreement.init(Ljava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V
+pub fn agreement_init_spec_random(vm: mut Vm, this: Ref, key: Ref, spec: Ref, _random: Ref) ! Thrown {
+    try agreement_init_spec(mut vm, this, key, spec)
+}
+
+//@ javax/crypto/KeyAgreement.doPhase(Ljava/security/Key;Z)Ljava/security/Key;
+pub fn agreement_phase(vm: mut Vm, this: Ref, key: Ref, is_last: bool) -> Ref ! Thrown {
+    let mine = try vm.get_r(this, OWN_KEY)
+    if mine == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Not initialized")
+    }
+    if vm.peek_r(this, SECRET) != NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Phase already executed")
+    }
+    var bytes: List<u8> = []
+    if try is_on_curve(vm, this) {
+        if not is_last {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Only two party agreement supported, lastPhase must be true")
+        }
+        if not vm.is_a(key, ECPUBLIC_KEY_IMPL) {
+            fail bad_key(mut vm, "Key must be a PublicKey with algorithm EC")
+        }
+        if curve_of(vm, mine) != curve_of(vm, key) {
+            fail bad_key(mut vm, "Incompatible parameters")
+        }
+        let at = try point_of(vm, key)
+        let secret = try held(vm, vm.peek_r(mine, 0))
+        let shared = curves.agreed(curve_of(vm, mine), secret, at) else fail bad_key(mut vm, "Point is not on the curve")
+        bytes = shared
+    } else {
+        if not vm.is_a(key, DHPUBLIC_KEY_IMPL) {
+            fail bad_key(mut vm, "Diffie-Hellman public key expected")
+        }
+        let (p, g) = (try held(vm, vm.peek_r(mine, PRIME)), try held(vm, vm.peek_r(mine, START)))
+        if (try held(vm, vm.peek_r(key, PRIME))) != p or (try held(vm, vm.peek_r(key, START))) != g {
+            fail bad_key(mut vm, "Incompatible parameters")
+        }
+        // The numbers at both ends give the same secret whatever the own key is.
+        let y = try held(vm, vm.peek_r(key, NUMBER))
+        if y <= BigInt.from(1) or y >= p - 1 {
+            fail bad_key(mut vm, "Diffie-Hellman public key is {if y <= BigInt.from(1) { "too small" } else { "too large" }}")
+        }
+        let shared = y.mod_pow(try held(vm, vm.peek_r(mine, NUMBER)), p)
+        if not is_last {
+            // With three or more, each hands on what it has so far.
+            let n = new_big(mut vm, shared)
+            let (a, b) = (vm.peek_r(mine, PRIME), vm.peek_r(mine, START))
+            return new_key(mut vm, DHPUBLIC_KEY_IMPL, n, a, b, 0)
+        }
+        bytes = curves.sized(shared, usize.wrap((p.bit_len() + 7) / 8))
+    }
+    let kept = new_byte_array(mut vm, bytes)
+    vm.put_r(this, SECRET, kept)
+    return NULL
+}
+
+// The secret, after which the agreement is as it was before the other one's key.
+fn taken(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+    let mine = try vm.get_r(this, OWN_KEY)
+    let secret = vm.peek_r(this, SECRET)
+    if mine == NULL or secret == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, if mine == NULL { "Not initialized" } else { "Key agreement has not been completed yet" })
+    }
+    vm.put_r(this, SECRET, NULL)
+    return try byte_array(vm, secret)
+}
+
+//@ javax/crypto/KeyAgreement.generateSecret()[B
+pub fn agreement_secret(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, this)
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ javax/crypto/KeyAgreement.generateSecret([BI)I
+pub fn agreement_secret_into(vm: mut Vm, this: Ref, to: Ref, at: i32) -> i32 ! Thrown {
+    let room = try vm.array_length(to)
+    let had = try vm.get_r(this, SECRET)
+    let n = if had == NULL { 0 } else { try vm.array_length(had) }
+    if at < 0 or n > room - at {
+        fail vm.raise(SHORT_BUFFER_EXCEPTION, "Buffer too short for shared secret")
+    }
+    for (i, b) in (try taken(mut vm, this)).enumerate() { try vm.store_b(to, at + i32.wrap(i), i32(b)) }
+    return n
+}
+
+//@ javax/crypto/KeyAgreement.generateSecret(Ljava/lang/String;)Ljavax/crypto/SecretKey;
+pub fn agreement_key(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "null algorithm")
+    }
+    let text = try vm.text(name)
+    // Java makes no other key of it since 8u161: a cipher's needs more than the first bytes of such a secret.
+    if text != "TlsPremasterSecret" and text.to_upper_root() != "GENERIC" {
+        fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "Unsupported secret key algorithm: {text}")
+    }
+    let bytes = try agreement_secret(mut vm, this)
+    let o = vm.new_object(SECRET_KEY_SPEC)
+    vm.put_r(o, 0, name)
+    vm.put_r(o, 1, bytes)
+    return o
+}

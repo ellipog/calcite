@@ -1,9 +1,11 @@
 module jrt.messages
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.chars.{append_to, units_of}
-import jrt.classes.{CHOICE_FORMAT, DATE, DATE_FORMAT, DECIMAL_FORMAT, DOUBLE_ARRAY, FORMAT_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, MESSAGE_FORMAT, NO_SUCH_METHOD_ERROR, NUMBER, NUMBER_FORMAT, NUMBER_FORMAT_EXCEPTION, OBJECT_ARRAY, PARSE_EXCEPTION, PARSE_POSITION, SIMPLE_DATE_FORMAT, STRING_ARRAY}
+import jrt.chars.{append_to, from_units, str_at, units_of}
+import jrt.classes.{CHOICE_FORMAT, DATE, DATE_FORMAT, DECIMAL_FORMAT, DOUBLE_ARRAY, FORMAT_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, MESSAGE_FORMAT, NUMBER, NUMBER_FORMAT, NUMBER_FORMAT_EXCEPTION, OBJECT_ARRAY, PARSE_EXCEPTION, PARSE_POSITION, SIMPLE_DATE_FORMAT, STRING_ARRAY}
 import jrt.data.{Data, Str}
+import jrt.formats.{ERROR_INDEX, INDEX, format as format_object}
+import jrt.lang.{clone as cloned}
 import jrt.locales.{default_locale}
 import jrt.number_format
 import jrt.object.{box_double, text_of}
@@ -129,8 +131,8 @@ pub fn choice_init_arrays(vm: mut Vm, this: Ref, limits: Ref, texts: Ref) ! Thro
     if (try vm.array_length(limits)) != (try vm.array_length(texts)) {
         fail illegal(mut vm, "Input arrays must be of the same length.")
     }
-    let xs = vm.new_like(DOUBLE_ARRAY, limits)
-    let ys = vm.new_like(STRING_ARRAY, texts)
+    let xs = try cloned(mut vm, limits)
+    let ys = try cloned(mut vm, texts)
     vm.put_r(this, LIMITS, xs)
     vm.put_r(this, CHOICES, ys)
 }
@@ -489,7 +491,7 @@ pub fn to_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
 //@ java/text/MessageFormat.getFormats()[Ljava/text/Format;
 pub fn get_formats(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let had = try vm.get_r(this, FORMATS)
-    return vm.new_like(FORMAT_ARRAY, had)
+    return try cloned(mut vm, had)
 }
 
 //@ java/text/MessageFormat.setFormat(ILjava/text/Format;)V
@@ -515,7 +517,26 @@ pub fn set_format_of(vm: mut Vm, this: Ref, argument: i32, by: Ref) ! Thrown {
     }
 }
 
-// An argument by a `Format` of the library's.
+/// The first of them take the place of as many of the pattern's, in its order.
+//@ java/text/MessageFormat.setFormats([Ljava/text/Format;)V
+pub fn set_formats(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let had = try vm.get_r(this, FORMATS)
+    for i in 0..(try vm.array_length(to)).min(try vm.array_length(had)) {
+        let by = try vm.load_r(to, i)
+        try vm.store_r(had, i, by)
+    }
+}
+
+//@ java/text/MessageFormat.setFormatsByArgumentIndex([Ljava/text/Format;)V
+pub fn set_formats_of(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    for i in 0..try vm.array_length(to) {
+        let by = try vm.load_r(to, i)
+        try set_format_of(mut vm, this, i, by)
+    }
+}
+
+// An argument by a `Format`.
 fn formatted(vm: mut Vm, by: Ref, o: Ref) -> String ! Thrown {
     let made = if vm.is_a(by, MESSAGE_FORMAT) {
         try format_any(mut vm, by, o)
@@ -526,8 +547,8 @@ fn formatted(vm: mut Vm, by: Ref, o: Ref) -> String ! Thrown {
     } else if vm.is_a(by, DATE_FORMAT) {
         try old_formats.format_any(mut vm, by, o)
     } else {
-        let name = vm.class_name(try vm.class_of(by))
-        fail vm.raise(NO_SUCH_METHOD_ERROR, "java.text.MessageFormat with a {name}")
+        // A plugin's own.
+        try format_object(mut vm, by, o)
     }
     return try vm.text(made)
 }
@@ -640,8 +661,8 @@ pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
     return (try vm.text(try vm.get_r(this, PATTERN))).java_hash()
 }
 
-// Reading a text back by its pattern: each argument is what's between the texts around it.
-fn read_back(vm: mut Vm, this: Ref, text: String) -> List<Ref>? ! Thrown {
+// Reading a text back by its pattern: each argument is what's between the texts around it. With how much of it was read.
+fn read_back(vm: mut Vm, this: Ref, text: String) -> (List<Ref>, usize)? ! Thrown {
     let texts = try vm.get_r(this, TEXTS)
     let formats = vm.peek_r(this, FORMATS)
     let numbers = numbers_of(vm, this)
@@ -667,8 +688,10 @@ fn read_back(vm: mut Vm, this: Ref, text: String) -> List<Ref>? ! Thrown {
                 try old_formats.parse_at(mut vm, by, t, position)
             } else if vm.is_a(by, CHOICE_FORMAT) {
                 if try choice_at(vm, by, t, 0) == none { NULL } else { try choice_parse_at(mut vm, by, t, position) }
-            } else {
+            } else if vm.is_a(by, NUMBER_FORMAT) {
                 try number_format.parse_at(mut vm, by, t, position)
+            } else {
+                try (vm.hooks.parse_at)(mut vm, by, t, position)
             }
             if found == NULL {
                 return none
@@ -681,7 +704,26 @@ fn read_back(vm: mut Vm, this: Ref, text: String) -> List<Ref>? ! Thrown {
         out[usize.wrap(n)] = if by == NULL and part == "\{{n}\}" { NULL } else { found }
         at += end + next.len()
     }
-    return some(out)
+    return some((out, at))
+}
+
+/// The arguments of the text from the position on, which moves behind them, or null and where it went wrong.
+//@ java/text/MessageFormat.parse(Ljava/lang/String;Ljava/text/ParsePosition;)[Ljava/lang/Object;
+//@ java/text/MessageFormat.parseObject(Ljava/lang/String;Ljava/text/ParsePosition;)Ljava/lang/Object;
+pub fn parse_from(vm: mut Vm, this: Ref, s: Ref, position: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let from = try vm.get_i(position, INDEX)
+    if s == NULL { return vm.new_array_of(OBJECT_ARRAY, []) }
+    let units = units_of(try str_at(vm, s))
+    if from >= 0 and usize.wrap(from) <= units.len() {
+        let text = from_units(units[usize.wrap(from)..].copy()).text
+        if let (args, end) = try read_back(mut vm, this, text) {
+            vm.put_i(position, INDEX, from + i32.wrap(text[..end].utf16_len()))
+            return vm.new_array_of(OBJECT_ARRAY, args)
+        }
+    }
+    vm.put_i(position, ERROR_INDEX, from)
+    return NULL
 }
 
 //@ java/text/MessageFormat.parse(Ljava/lang/String;)[Ljava/lang/Object;
@@ -689,6 +731,6 @@ pub fn parse(vm: mut Vm, this: Ref, s: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let text = try vm.text(s)
     let found = try read_back(mut vm, this, text)
-    let args = found else fail vm.raise(PARSE_EXCEPTION, "MessageFormat parse error!")
+    let (args, _) = found else fail vm.raise(PARSE_EXCEPTION, "MessageFormat parse error!")
     return vm.new_array_of(OBJECT_ARRAY, args)
 }
