@@ -3445,6 +3445,21 @@ An armor stand is about to break or be killed. It still has what it wears. Cance
 | `xp` | `i32` | yes | The experience it leaves, 0 unless a handler sets it. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
+## block_fall
+
+A block is about to fall: sand, gravel, an anvil, scaffolding, a stalactite and the like. The falling block that comes of it isn't there yet, and `entity_spawn` tells of it. Cancelling leaves the block as it is, until something beside it changes. `entity_change_block` tells of it landing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 238 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | The runtime block-state ID that falls. |
+| `left` | `u32` | no | The runtime block-state ID it leaves behind, air or water. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.
