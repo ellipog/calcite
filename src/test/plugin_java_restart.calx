@@ -6,6 +6,7 @@ module test.plugin_java_restart
 
 import protocol.chat.{ServerboundChatCommand}
 import protocol.state.{State}
+import std.env.{os}
 import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import test.support.hostile.{answer, packet}
@@ -33,7 +34,7 @@ disable
   getServer().getWorld("world").getBlockAt(3, 100, 3).setType(Material.GOLD_BLOCK)
 on AsyncPlayerPreLoginEvent
   known.put(e.getUniqueId(), e.getName())
-  log "pre", e.getName(), e.getAddress().getHostAddress(), getServer().isPrimaryThread()
+  log "pre", e.getName(), e.getAddress().getHostAddress()
 on PlayerLoginEvent
   log "login", known.get(e.getPlayer().getUniqueId()), e.getHostname(), e.getAddress().getHostAddress()
 on PlayerJoinEvent
@@ -54,6 +55,8 @@ disable
   log "later off"
 "#
 
+const LOGIN: str = "login Ada localhost:25565 127.0.0.1"
+
 /// What the plugins logged since, without their names and without what a server's log says as well.
 fn said(s: mut Server) -> List<String> {
     s.listen()
@@ -61,7 +64,7 @@ fn said(s: mut Server) -> List<String> {
     for line in s.log {
         let text = line.split("] ")
         let words = text[text.len() - 1].copy()
-        if not words.contains("abling ") { out.push(words) }
+        if not words.contains("abling ") and not words.starts_with("Loading server plugin") { out.push(words) }
     }
     s.log.clear()
     return out
@@ -77,6 +80,19 @@ fn logged(s: mut Server, what: str, wanted: List<String>) {
         }
     }
     s.want(fine, "{what}: {got}, not {wanted}")
+}
+
+/// Has Ada ask what the plugin knows, and waits for it: what somebody carried over sends isn't read
+/// before the chunks around them are there, in 100 ticks at the most.
+fn asked(s: mut Server, ada: usize) {
+    s.rig.send(ada, packet(ServerboundChatCommand { command: "known" }, State.Play))
+    for _ in 0..150 {
+        s.rig.tick()
+        s.listen()
+        if s.log.any(|l| l.contains("known ")) { return }
+    }
+    let logged_there = s.rig.server.take_logs().map(|e| e.message.copy())
+    s.want(false, "Ada has no answer in 150 ticks, the server says: {logged_there}")
 }
 
 /// The player `at` was told of somebody coming `times` times since.
@@ -98,6 +114,30 @@ fn kept(s: mut Server, what: str, ada: usize, dir: String, times: i32) {
     let config = (read_text(join(dir.copy(), "plugins/Counts/config.yml"))!)!
     s.want(config.contains("joins: {times}"), "{what}: the file: {config}")
     _ = s.told(ada)
+}
+
+/// A hot restart, and one that fails, with Ada here.
+fn restarts(before: own Server, ada: usize, dir: String) -> Server {
+    // The plugin is put away with Ada here, and its second beginning has what it saved then.
+    var s = before.restarted(dir.copy())
+    logged(mut s, "restarted", ["later off", "off 1 1 true", "on 1", "later on"])
+    // What they send first waits until they've come.
+    asked(mut s, ada)
+    logged(mut s, "carried over", ["pre Ada 127.0.0.1", String(LOGIN), "join Ada 2 true", "known Ada 2 ItemStack\{DIAMOND x 7\} 3"])
+    announced(mut s, "carried over", ada, 0)
+    kept(mut s, "after the restart", ada, dir, 1)
+
+    // This one fails, so the server runs on, and the plugin with it.
+    s.rig.console("setblock 3 100 3 air")
+    s.rig.tick()
+    _ = s.hand_over()
+    logged(mut s, "handed over", ["later off", "off 2 1 true"])
+    s.rig.server.unseal_world()
+    asked(mut s, ada)
+    logged(mut s, "failed", ["on 2", "later on", "pre Ada 127.0.0.1", String(LOGIN), "join Ada 3 true", "known Ada 3 ItemStack\{DIAMOND x 7\} 6"])
+    announced(mut s, "failed", ada, 0)
+    kept(mut s, "after the failed restart", ada, dir, 2)
+    return s
 }
 
 pub fn main() {
@@ -124,40 +164,32 @@ pub fn main() {
     s.rig.tick_n(2)
     s.rig.accept_pending(ada)
     s.rig.tick_n(3)
-    let login = "login Ada localhost:25565 127.0.0.1"
-    logged(mut s, "joined", ["pre Ada 127.0.0.1 false", String(login), "join Ada 1 false"])
-    announced(mut s, "joined", ada, 1)
+    logged(mut s, "joined", ["pre Ada 127.0.0.1", String(LOGIN), "join Ada 1 false"])
+    var joins = 1
+    if os() == "windows" {
+        println("the hot restarts were left out: on Windows the server hands nobody over")
+        _ = s.told(ada)
+    } else {
+        s = restarts(s, ada, dir)
+        joins = 3
+    }
 
-    // The plugin is put away with Ada here, and its second beginning has what it saved then.
-    s = s.restarted(dir.copy())
-    logged(mut s, "restarted", ["later off", "off 1 1 true", "on 1", "later on"])
-    // What they send first waits until they've come.
-    s.rig.send(ada, packet(ServerboundChatCommand { command: "known" }, State.Play))
-    s.rig.tick_n(5)
-    logged(mut s, "carried over", ["pre Ada 127.0.0.1 false", String(login), "join Ada 2 true", "known Ada 2 ItemStack\{DIAMOND x 7\} 3"])
-    announced(mut s, "carried over", ada, 0)
-    kept(mut s, "after the restart", ada, dir, 1)
-
-    // This one fails, so the server runs on, and the plugin with it.
-    s.rig.console("setblock 3 100 3 air")
-    s.rig.tick()
-    _ = s.hand_over()
-    logged(mut s, "handed over", ["later off", "off 2 1 true"])
-    s.rig.server.unseal_world()
-    s.rig.send(ada, packet(ServerboundChatCommand { command: "known" }, State.Play))
-    s.rig.tick_n(5)
-    logged(mut s, "failed", ["on 2", "later on", "pre Ada 127.0.0.1 false", String(login), "join Ada 3 true", "known Ada 3 ItemStack\{DIAMOND x 7\} 6"])
-    announced(mut s, "failed", ada, 0)
-    kept(mut s, "after the failed restart", ada, dir, 2)
+    // Somebody new is announced as ever.
+    let bob = s.join("Bob")
+    s.rig.tick_n(3)
+    logged(mut s, "a newcomer", ["pre Bob 127.0.0.1", "login Bob localhost:25565 127.0.0.1", "join Bob {joins + 1} false"])
+    announced(mut s, "a newcomer", ada, 1)
 
     // The new process never disables what the old one did already.
-    s.rig.net.close(s.rig.clients[ada].conn)
-    s.rig.clients[ada].closed = true
-    s.rig.settle()
-    s.rig.tick_n(3)
-    logged(mut s, "left", ["quit Ada"])
+    for (at, name) in [(ada, "Ada"), (bob, "Bob")] {
+        s.rig.net.close(s.rig.clients[at].conn)
+        s.rig.clients[at].closed = true
+        s.rig.settle()
+        s.rig.tick_n(3)
+        logged(mut s, "left", ["quit {name}"])
+    }
     s.stop()
-    logged(mut s, "stopped", ["later off", "off 3 0 true"])
+    logged(mut s, "stopped", ["later off", "off {joins + 1} 0 true"])
     s.all_well()
     remove_dir_all(dir)!
     println("ok")

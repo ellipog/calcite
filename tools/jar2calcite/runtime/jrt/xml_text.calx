@@ -1,0 +1,664 @@
+module jrt.xml_text
+
+// XML by its own rules, with nothing of the machine in it: a document's pieces one after the other, and
+// where it stops being one. What's wrong is said in the words of Xerces, which Java's own parser is.
+// Nothing outside the document is ever read, whatever it names: no file, no address.
+
+/// A part of a document. A tag's attributes are in the order they're written in.
+pub enum Piece {
+    /// A start tag, and whether it's an end tag as well.
+    Start(String, List<(String, String)>, bool)
+    End(String)
+    Words(String)
+    Cdata(String)
+    Comment(String)
+    Instruction(String, String)
+    Doctype(Doctype)
+}
+
+pub struct Doctype {
+    pub name: String
+    pub public_id: String? = none
+    pub system_id: String? = none
+    pub inside: String? = none
+}
+
+/// Why text isn't XML, and how far the reader was, both from 1.
+pub struct Problem {
+    pub words: String
+    pub line: i32
+    pub column: i32
+}
+
+pub struct Reader {
+    pub version: String? = none
+    pub encoding: String? = none
+    pub standalone: bool = false
+    /// Whether a DOCTYPE ends it, as plugins ask for that read what others send them.
+    pub no_doctype: bool = false
+    b: List<u8>
+    at: usize = 0
+    // Where what isn't an entity's goes on, and at what line and column.
+    from: usize = 0
+    line: i32 = 1
+    column: i32 = 1
+    began: bool = false
+    has_root: bool = false
+    open: List<String> = []
+    // What the DOCTYPE says a name stands for, or none for what's outside the document.
+    entities: Map<String, String?> = Map()
+    // Those being read, each with how many bytes come after it.
+    inside: List<(String, usize)> = []
+    expanded: usize = 0
+    expanded_bytes: usize = 0
+}
+
+// How often an entity can stand for its text in one document, and how much that can come to.
+const MOST_EXPANDED: usize = 2500
+const MOST_EXPANDED_BYTES: usize = 100000
+
+/// Whether a name can start with this, or go on with it. Everything past ASCII can be in one.
+fn starts_name(c: u8) -> bool {
+    return c >= 0x80 or c == b'_' or c == b':' or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
+}
+
+fn goes_on_name(c: u8) -> bool {
+    return starts_name(c) or c == b'-' or c == b'.' or (c >= b'0' and c <= b'9')
+}
+
+pub fn is_name(name: String) -> bool {
+    let b = name.to_bytes()
+    return not b.is_empty() and starts_name(b[0]) and b.all(|c| goes_on_name(c))
+}
+
+pub fn is_space(c: u8) -> bool {
+    return c == b' ' or c == b'\n' or c == b'\t' or c == b'\r'
+}
+
+fn allowed(n: u32) -> bool {
+    return n == 9 or n == 10 or n == 13 or (n >= 32 and n < 0xD800) or (n >= 0xE000 and n < 0xFFFE) or (n >= 0x10000 and n < 0x110000)
+}
+
+fn put_rune(out: mut List<u8>, n: u32) {
+    if n < 0x80 {
+        out.push(u8.wrap(n))
+    } else if n < 0x800 {
+        out.push(u8.wrap(0xC0 | (n >> 6)))
+        out.push(u8.wrap(0x80 | (n & 63)))
+    } else if n < 0x10000 {
+        out.push(u8.wrap(0xE0 | (n >> 12)))
+        out.push(u8.wrap(0x80 | (n >> 6 & 63)))
+        out.push(u8.wrap(0x80 | (n & 63)))
+    } else {
+        out.push(u8.wrap(0xF0 | (n >> 18)))
+        out.push(u8.wrap(0x80 | (n >> 12 & 63)))
+        out.push(u8.wrap(0x80 | (n >> 6 & 63)))
+        out.push(u8.wrap(0x80 | (n & 63)))
+    }
+}
+
+fn plain_entity(name: String) -> u8? {
+    return match name {
+        "lt" => some(b'<'),
+        "gt" => some(b'>'),
+        "amp" => some(b'&'),
+        "quot" => some(b'"'),
+        "apos" => some(b'\''),
+        _ => none,
+    }
+}
+
+fn text(bytes: own List<u8>) -> String {
+    return String.from_utf8(bytes) ?? String()
+}
+
+impl Reader {
+    pub fn new(given: String) -> Reader {
+        let whole = if given.contains("\r") { given.replace("\r\n", "\n").replace("\r", "\n") } else { given.copy() }
+        return Reader { b: whole.to_bytes() }
+    }
+
+    // The line and the column it's at. In an entity, that's behind its name.
+    fn place(self) -> (i32, i32) {
+        var line = self.line
+        var column = self.column
+        for i in self.from..self.at.min(self.b.len()) {
+            if self.b[i] == b'\n' {
+                line += 1
+                column = 1
+            } else if self.b[i] & 0xC0 != 0x80 {
+                column += 1
+            }
+        }
+        return (line, column)
+    }
+
+    pub fn wrong(self, words: own String) -> Problem {
+        let (line, column) = self.place()
+        return Problem { words: words, line: line, column: column }
+    }
+
+    fn sees(self, what: str) -> bool {
+        let w = what.to_bytes()
+        return self.at + w.len() <= self.b.len() and self.b[self.at..self.at + w.len()] == w
+    }
+
+    fn now(self) -> u8 {
+        return if self.at < self.b.len() { self.b[self.at] } else { 0 }
+    }
+
+    fn skip_space(mut self) -> bool {
+        let from = self.at
+        while self.at < self.b.len() and is_space(self.b[self.at]) {
+            self.at += 1
+        }
+        return self.at > from
+    }
+
+    // The name here, which is empty if there's none.
+    fn name(mut self) -> String {
+        let from = self.at
+        if self.at < self.b.len() and starts_name(self.b[self.at]) {
+            while self.at < self.b.len() and goes_on_name(self.b[self.at]) {
+                self.at += 1
+            }
+        }
+        return text(self.b[from..self.at].copy())
+    }
+
+    // Up to `end`, and past it. None if it never comes.
+    fn until(mut self, end: str) -> String? {
+        let w = end.to_bytes()
+        var i = self.at
+        while i + w.len() <= self.b.len() {
+            if self.b[i] == w[0] and self.b[i..i + w.len()] == w {
+                let found = text(self.b[self.at..i].copy())
+                self.at = i + w.len()
+                return some(found)
+            }
+            i += 1
+        }
+        self.at = self.b.len()
+        return none
+    }
+
+    fn check_runes(self, words: String, place: String) ! Problem {
+        for r in words.runes() {
+            if not allowed(u32(r)) {
+                fail self.wrong("An invalid XML character (Unicode: 0x{u32(r):x}) was found in {place}.")
+            }
+        }
+    }
+
+    // `name = "value"` of a declaration, where only spaces and quotes matter.
+    fn told(mut self, name: str) -> String? {
+        let from = self.at
+        _ = self.skip_space()
+        if self.sees(name) {
+            self.at += name.len()
+            _ = self.skip_space()
+            if self.now() == b'=' {
+                self.at += 1
+                _ = self.skip_space()
+                let quote = self.now()
+                if quote == b'"' or quote == b'\'' {
+                    self.at += 1
+                    return self.until(if quote == b'"' { "\"" } else { "'" })
+                }
+            }
+        }
+        self.at = from
+        return none
+    }
+
+    fn declaration(mut self) ! Problem {
+        self.at += 5
+        let version = self.told("version") else {
+            fail self.wrong("The version is required in the XML declaration.")
+        }
+        if version != "1.0" and version != "1.1" {
+            fail self.wrong("XML version \"{version}\" is not supported, only XML 1.0 is supported.")
+        }
+        self.version = some(version)
+        self.encoding = self.told("encoding")
+        if let how = self.told("standalone") {
+            if how != "yes" and how != "no" {
+                fail self.wrong("The standalone document declaration value must be \"yes\" or \"no\", not \"{how}\".")
+            }
+            self.standalone = how == "yes"
+        }
+        _ = self.skip_space()
+        if not self.sees("?>") {
+            fail self.wrong("The XML declaration must end with \"?>\".")
+        }
+        self.at += 2
+    }
+
+    /// The next piece, or none at the end. What's only spaces outside the root isn't one.
+    pub fn next(mut self) -> Piece? ! Problem {
+        if not self.began {
+            self.began = true
+            if self.sees("<?xml") and self.at + 5 < self.b.len() and is_space(self.b[self.at + 5]) {
+                try self.declaration()
+            }
+        }
+        if self.open.is_empty() {
+            _ = self.skip_space()
+            if self.at >= self.b.len() {
+                if not self.has_root {
+                    fail self.wrong("Premature end of file.")
+                }
+                return none
+            }
+            if self.now() != b'<' {
+                fail self.wrong(if self.has_root { "Content is not allowed in trailing section." } else { "Content is not allowed in prolog." })
+            }
+        } else if self.at >= self.b.len() {
+            fail self.wrong("XML document structures must start and end within the same entity.")
+        } else if self.now() != b'<' {
+            let words = try self.words()
+            // An entity can stand for nothing at all.
+            return if words.is_empty() { try self.next() } else { some(Piece.Words(words)) }
+        }
+        return some(try self.markup())
+    }
+
+    fn markup(mut self) -> Piece ! Problem {
+        if self.sees("<!--") {
+            self.at += 4
+            let words = self.until("--") else {
+                fail self.wrong("XML document structures must start and end within the same entity.")
+            }
+            if self.now() != b'>' {
+                fail self.wrong("The string \"--\" is not permitted within comments.")
+            }
+            self.at += 1
+            try self.check_runes(words, "the comment")
+            return Piece.Comment(words)
+        }
+        if self.sees("<![CDATA[") and not self.open.is_empty() {
+            self.at += 9
+            let words = self.until("]]>") else {
+                fail self.wrong("XML document structures must start and end within the same entity.")
+            }
+            try self.check_runes(words, "the CDATA section")
+            return Piece.Cdata(words)
+        }
+        if self.sees("<?") {
+            self.at += 2
+            let target = self.name()
+            if target.is_empty() {
+                fail self.wrong("The processing instruction must begin with the name of the target.")
+            }
+            if target.to_lower_root() == "xml" {
+                fail self.wrong("The processing instruction target matching \"[xX][mM][lL]\" is not allowed.")
+            }
+            let spaced = self.skip_space()
+            let words = self.until("?>") else {
+                fail self.wrong("XML document structures must start and end within the same entity.")
+            }
+            if not spaced and not words.is_empty() {
+                fail self.wrong("White space is required between the processing instruction target and data.")
+            }
+            try self.check_runes(words, "the processing instruction")
+            return Piece.Instruction(target, words)
+        }
+        if self.sees("<!DOCTYPE") and self.open.is_empty() and not self.has_root {
+            return Piece.Doctype(try self.doctype())
+        }
+        if self.sees("</") {
+            return Piece.End(try self.end_tag())
+        }
+        return try self.start_tag()
+    }
+
+    fn end_tag(mut self) -> String ! Problem {
+        self.at += 2
+        let name = self.name()
+        if self.open.is_empty() {
+            fail self.wrong("The markup in the document {if self.has_root { "following" } else { "preceding" }} the root element must be well-formed.")
+        }
+        let last = self.open[self.open.len() - 1].copy()
+        if name != last {
+            fail self.wrong("The element type \"{last}\" must be terminated by the matching end-tag \"</{last}>\".")
+        }
+        _ = self.skip_space()
+        if self.now() != b'>' {
+            fail self.wrong("The end-tag for element type \"{name}\" must end with a '>' delimiter.")
+        }
+        self.at += 1
+        _ = self.open.pop()
+        return name
+    }
+
+    fn start_tag(mut self) -> Piece ! Problem {
+        self.at += 1
+        let name = self.name()
+        if self.open.is_empty() and self.has_root {
+            fail self.wrong("The markup in the document following the root element must be well-formed.")
+        }
+        if name.is_empty() {
+            fail self.wrong(if self.has_root { "The content of elements must consist of well-formed character data or markup." } else { "The markup in the document preceding the root element must be well-formed." })
+        }
+        self.has_root = true
+        var attributes: List<(String, String)> = []
+        loop {
+            let spaced = self.skip_space()
+            if self.sees("/>") {
+                self.at += 2
+                return Piece.Start(name, attributes, true)
+            }
+            if self.now() == b'>' {
+                self.at += 1
+                self.open.push(name.copy())
+                return Piece.Start(name, attributes, false)
+            }
+            if self.at >= self.b.len() {
+                fail self.wrong("XML document structures must start and end within the same entity.")
+            }
+            let of = if spaced { self.name() } else { String() }
+            if of.is_empty() {
+                fail self.wrong("Element type \"{name}\" must be followed by either attribute specifications, \">\" or \"/>\".")
+            }
+            _ = self.skip_space()
+            if self.now() != b'=' {
+                fail self.wrong("Attribute name \"{of}\" associated with an element type \"{name}\" must be followed by the ' = ' character.")
+            }
+            self.at += 1
+            _ = self.skip_space()
+            let quote = self.now()
+            if quote != b'"' and quote != b'\'' {
+                fail self.wrong("Open quote is expected for attribute \"{of}\" associated with an  element type  \"{name}\".")
+            }
+            self.at += 1
+            let value = try self.value(name, of, quote)
+            if attributes.any(|a| a.0 == of) {
+                fail self.wrong("Attribute \"{of}\" was already specified for element \"{name}\".")
+            }
+            attributes.push((of, value))
+        }
+    }
+
+    // An attribute's value, past its first quote. The quote that ends it isn't one an entity stands for.
+    fn value(mut self, element: String, of: String, quote: u8) -> String ! Problem {
+        let depth = self.within()
+        var out: List<u8> = []
+        while self.at < self.b.len() {
+            let c = self.b[self.at]
+            if c == quote and self.within() == depth {
+                self.at += 1
+                let words = text(out)
+                try self.check_runes(words, "the value of attribute \"{of}\" and element is \"{element}\"")
+                return words
+            }
+            if c == b'<' {
+                fail self.wrong("The value of attribute \"{of}\" associated with an element type \"{element}\" must not contain the '<' character.")
+            }
+            if c == b'&' {
+                try self.reference(mut out)
+                continue
+            }
+            out.push(if is_space(c) { b' ' } else { c })
+            self.at += 1
+        }
+        fail self.wrong("XML document structures must start and end within the same entity.")
+    }
+
+    // Text up to the next tag, with what its entities stand for.
+    fn words(mut self) -> String ! Problem {
+        var out: List<u8> = []
+        while self.at < self.b.len() and self.b[self.at] != b'<' {
+            if self.b[self.at] == b'&' {
+                try self.reference(mut out)
+                continue
+            }
+            if self.b[self.at] == b']' and self.sees("]]>") {
+                fail self.wrong("The character sequence \"]]>\" must not appear in content unless used to mark the end of a CDATA section.")
+            }
+            out.push(self.b[self.at])
+            self.at += 1
+        }
+        let all = text(out)
+        try self.check_runes(all, "the element content of the document")
+        return all
+    }
+
+    // How many entities the reader is in.
+    fn within(mut self) -> usize {
+        let left = self.b.len() - self.at
+        while not self.inside.is_empty() and left <= self.inside[self.inside.len() - 1].1 {
+            _ = self.inside.pop()
+        }
+        return self.inside.len()
+    }
+
+    // `&name;` and `&#10;`. What a declared one stands for is read next, in its place.
+    fn reference(mut self, out: mut List<u8>) ! Problem {
+        // Those it's in, as its own end can be the end of theirs.
+        _ = self.within()
+        self.at += 1
+        if self.now() == b'#' {
+            self.at += 1
+            put_rune(mut out, try self.number())
+            return
+        }
+        let name = self.name()
+        if name.is_empty() {
+            fail self.wrong("The entity name must immediately follow the '&' in the entity reference.")
+        }
+        if self.now() != b';' {
+            fail self.wrong("The reference to entity \"{name}\" must end with the ';' delimiter.")
+        }
+        self.at += 1
+        if let c = plain_entity(name) {
+            out.push(c)
+            return
+        }
+        if not self.entities.contains(name) {
+            fail self.wrong("The entity \"{name}\" was referenced, but not declared.")
+        }
+        let given = self.entities[name].copy() else {
+            fail self.wrong("The entity \"{name}\" is outside the document, and Calcite doesn't read those.")
+        }
+        if self.inside.any(|i| i.0 == name) {
+            var path = self.inside.map(|i| i.0.copy())
+            path.push(name.copy())
+            fail self.wrong("Recursive entity reference \"{name}\". (Reference path: {path.join(" -> ")}),")
+        }
+        self.expanded += 1
+        self.expanded_bytes += given.len()
+        if self.expanded > MOST_EXPANDED {
+            fail self.wrong("JAXP00010001: The parser has encountered more than \"{MOST_EXPANDED}\" entity expansions in this document; this is the limit imposed by the JDK.")
+        }
+        if self.expanded_bytes > MOST_EXPANDED_BYTES {
+            fail self.wrong("JAXP00010004: The accumulated size of entities is \"{self.expanded_bytes}\" that exceeded the \"{MOST_EXPANDED_BYTES}\" limit set by \"default\".")
+        }
+        self.inside.push((name, self.b.len() - self.at))
+        // What's before it has been read, so it isn't kept.
+        let (line, column) = self.place()
+        self.from = given.len() + self.from.max(self.at) - self.at
+        self.line = line
+        self.column = column
+        var rest = given.to_bytes()
+        rest.extend(self.b[self.at..])
+        self.b = rest
+        self.at = 0
+    }
+
+    fn number(mut self) -> u32 ! Problem {
+        let radix: u32 = if self.now() == b'x' { 16 } else { 10 }
+        if radix == 16 {
+            self.at += 1
+        }
+        var n: u32 = 0
+        var digits = 0
+        loop {
+            let c = self.now()
+            var d: u32 = 99
+            if c >= b'0' and c <= b'9' {
+                d = u32(c - b'0')
+            } else if c >= b'a' and c <= b'f' {
+                d = u32(c - b'a') + 10
+            } else if c >= b'A' and c <= b'F' {
+                d = u32(c - b'A') + 10
+            }
+            if d >= radix {
+                break
+            }
+            n = (n * radix + d).min(0x110000)
+            digits += 1
+            self.at += 1
+        }
+        if digits == 0 {
+            fail self.wrong(if radix == 16 { "A hexadecimal representation must immediately follow the \"&#x\" in a character reference." } else { "A decimal representation must immediately follow the \"&#\" in a character reference." })
+        }
+        if self.now() != b';' {
+            fail self.wrong("The character reference must end with the ';' delimiter.")
+        }
+        self.at += 1
+        if not allowed(n) {
+            fail self.wrong("Character reference \"&#{if radix == 16 { "x{n:x}" } else { "{n}" }}\" is an invalid XML character.")
+        }
+        return n
+    }
+
+    // A quoted text of the DOCTYPE's.
+    fn quoted(mut self) -> String ! Problem {
+        _ = self.skip_space()
+        let quote = self.now()
+        if quote == b'"' or quote == b'\'' {
+            self.at += 1
+            if let words = self.until(if quote == b'"' { "\"" } else { "'" }) {
+                return words
+            }
+        }
+        fail self.wrong("The document type declaration for root element type must end with '>'.")
+    }
+
+    fn doctype(mut self) -> Doctype ! Problem {
+        if self.no_doctype {
+            fail self.wrong("DOCTYPE is disallowed when the feature \"http://apache.org/xml/features/disallow-doctype-decl\" set to true.")
+        }
+        self.at += 9
+        _ = self.skip_space()
+        let name = self.name()
+        if name.is_empty() {
+            fail self.wrong("The root element type must appear after \"<!DOCTYPE\" in the document type declaration.")
+        }
+        var out = Doctype { name: name.copy() }
+        _ = self.skip_space()
+        if self.sees("PUBLIC") {
+            self.at += 6
+            out.public_id = some(try self.quoted())
+            out.system_id = some(try self.quoted())
+        } else if self.sees("SYSTEM") {
+            self.at += 6
+            out.system_id = some(try self.quoted())
+        }
+        _ = self.skip_space()
+        if self.now() == b'[' {
+            self.at += 1
+            let from = self.at
+            try self.subset()
+            out.inside = some(text(self.b[from..self.at].copy()))
+            self.at += 1
+            _ = self.skip_space()
+        }
+        if self.now() != b'>' {
+            fail self.wrong("The document type declaration for root element type \"{name}\" must end with '>'.")
+        }
+        self.at += 1
+        return out
+    }
+
+    // What's between the brackets. Of all that it can say only the entities matter here.
+    fn subset(mut self) ! Problem {
+        loop {
+            _ = self.skip_space()
+            if self.at >= self.b.len() {
+                fail self.wrong("XML document structures must start and end within the same entity.")
+            }
+            if self.now() == b']' {
+                return
+            }
+            if self.now() == b'%' {
+                self.at += 1
+                _ = self.until(";")
+            } else if self.sees("<!--") {
+                self.at += 4
+                _ = self.until("-->")
+            } else if self.sees("<?") {
+                _ = self.until("?>")
+            } else if self.sees("<!ENTITY") {
+                self.at += 8
+                try self.entity()
+            } else if self.sees("<!") {
+                // A `>` can be in quotes.
+                while self.at < self.b.len() and self.now() != b'>' {
+                    if self.now() == b'"' or self.now() == b'\'' {
+                        _ = try self.quoted()
+                    } else {
+                        self.at += 1
+                    }
+                }
+                self.at += 1
+            } else {
+                fail self.wrong("The markup declarations contained or pointed to by the document type declaration must be well-formed.")
+            }
+        }
+    }
+
+    fn entity(mut self) ! Problem {
+        _ = self.skip_space()
+        // Those with a `%` are for the DOCTYPE itself.
+        let is_own = self.now() == b'%'
+        if is_own {
+            self.at += 1
+            _ = self.skip_space()
+        }
+        let name = self.name()
+        if name.is_empty() {
+            fail self.wrong("The name of the entity is required in the entity declaration.")
+        }
+        _ = self.skip_space()
+        var stands_for: String? = none
+        if self.sees("SYSTEM") {
+            self.at += 6
+            _ = try self.quoted()
+        } else if self.sees("PUBLIC") {
+            self.at += 6
+            _ = try self.quoted()
+            _ = try self.quoted()
+        } else {
+            stands_for = some(try self.entity_text())
+        }
+        while self.at < self.b.len() and self.now() != b'>' {
+            self.at += 1
+        }
+        self.at += 1
+        // The first one with a name counts.
+        if not is_own and not self.entities.contains(name) {
+            self.entities.insert(name, stands_for)
+        }
+    }
+
+    // What an entity stands for. Its numbers are characters from the start, and its names stay for later.
+    fn entity_text(mut self) -> String ! Problem {
+        let given = (try self.quoted()).to_bytes()
+        var inner = Reader { b: given }
+        var out: List<u8> = []
+        while inner.at < inner.b.len() {
+            if inner.sees("&#") {
+                inner.at += 2
+                match inner.number() {
+                    ok(n) => put_rune(mut out, n),
+                    err(p) => fail self.wrong(p.words),
+                }
+            } else {
+                out.push(inner.b[inner.at])
+                inner.at += 1
+            }
+        }
+        return text(out)
+    }
+}

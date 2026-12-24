@@ -7,7 +7,8 @@ import code.{start}
 import jrt.atomics
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.blocking
-import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_TASK, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
+import jrt.cleaners
+import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_TASK, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
 import jrt.data.{Data}
 import jrt.forks
 import jrt.futures
@@ -15,6 +16,7 @@ import jrt.jobs
 import jrt.locks
 import jrt.object.{box_int, text_of}
 import jrt.pools
+import jrt.scoped
 import jrt.threads
 import jrt.timers
 import jrt.times.{time_unit}
@@ -62,6 +64,8 @@ fn main() {
     splitting(mut vm)
     callers(mut vm)
     garbage(mut vm)
+    scopes(mut vm)
+    cleaning(mut vm)
     println("threads: all passed")
 }
 
@@ -94,6 +98,10 @@ fn run(vm: mut Vm, o: Ref) ! Thrown {
     }
     if vm.is_a(o, THREAD) {
         try threads.thread_run(mut vm, o)
+        return
+    }
+    if vm.is_a(o, CLEANER_IMPL) {
+        try cleaners.run(mut vm, o)
         return
     }
     if vm.is_a(o, POOL_WORKER) {
@@ -142,6 +150,25 @@ fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
         try threads.thread_sleep(mut vm, 100)
         let shown = "called by {vm.caller}"
         note(mut vm, shown)
+        return NULL
+    }
+    let about = vm.peek_r(o, 1)
+    if name == "bind" {
+        // A carrier, and what it runs.
+        let inner = try vm.load_r(about, 1)
+        let carrier = try vm.load_r(about, 0)
+        try scoped.run_bound(mut vm, carrier, inner)
+        return NULL
+    }
+    if name == "bound" {
+        // It says what a `ScopedValue` is bound to, waits, and says it again.
+        if not vm.goes_on() {
+            let has = try vm.text(try scoped.get(mut vm, about))
+            note(mut vm, "has {has}")
+        }
+        try threads.thread_sleep(mut vm, 100)
+        let has = try vm.text(try scoped.get(mut vm, about))
+        note(mut vm, "still has {has}")
         return NULL
     }
     note(mut vm, name)
@@ -768,6 +795,81 @@ fn garbage(vm: mut Vm) {
     is(tick(mut vm), "Server thread: kept")
     vm.collect()
     assert(vm.live_count() == before, "and lets them go once they've run")
+}
+
+fn word(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+// What a thread binds is its own, also after it stopped in the middle, and it's gone once `run` is over.
+fn scopes(vm: mut Vm) {
+    vm.host.clock = vm.now_millis()
+    let user = scoped.new_scoped(mut vm)
+    let level = scoped.new_scoped(mut vm)
+    let (ann, bob, three) = (word(mut vm, "Ann"), word(mut vm, "Bob"), word(mut vm, "3"))
+    let first = scoped.bind(mut vm, user, ann)!
+    let both = scoped.bind_more(mut vm, first, level, three)!
+    let last = scoped.bind_more(mut vm, both, user, bob)!
+    assert(scoped.carried(mut vm, both, user)! == ann and scoped.carried(mut vm, last, user)! == bob and scoped.carried(mut vm, last, level)! == three, "a carrier has those of the one it was made from, and the last one given counts")
+    if let err(e) = scoped.carried(mut vm, first, level) { threw(mut vm, e, "java.util.NoSuchElementException") } else { panic("this carrier hasn't it") }
+    if let err(e) = scoped.get(mut vm, user) { threw(mut vm, e, "java.util.NoSuchElementException") } else { panic("it isn't bound") }
+    assert(not scoped.is_bound(vm, user)! and scoped.get_or(vm, user, three)! == three, "nor outside of `run`")
+    var started: List<Ref> = []
+    for (name, carrier) in [("A", first), ("B", last)] {
+        let inner = waiter(mut vm, "bound", user)
+        let pair = vm.new_array_of(OBJECT_ARRAY, [carrier, inner])
+        let outer = waiter(mut vm, "bind", pair)
+        started.push(begin(mut vm, name, outer))
+    }
+    is(tick(mut vm), "A: has Ann|B: has Bob")
+    assert(not scoped.is_bound(vm, user)!, "nor on another thread")
+    is(tick(mut vm), "A: still has Ann|B: still has Bob")
+    // One within the other, and then the first again.
+    let inner = work(mut vm, "throw it")
+    let pair = vm.new_array_of(OBJECT_ARRAY, [last, inner])
+    let outer = waiter(mut vm, "bind", pair)
+    if let err(e) = scoped.run_bound(mut vm, first, outer) { threw(mut vm, e, "java.lang.RuntimeException: throw it") } else { panic("it threw") }
+    assert(not scoped.is_bound(vm, user)!, "and it's gone where that throws")
+    is(done(mut vm), "Server thread: throw it")
+}
+
+// A cleaner's thread does what it was given once the object is gone, and `clean` does it at once, only one
+// of them and only one time.
+fn cleaning(vm: mut Vm) {
+    vm.collect()
+    let before = vm.live_count()
+    let cleaner = cleaners.create(mut vm)!
+    vm.keep(cleaner)
+    var kept: List<Ref> = []
+    for name in ["one", "two", "throw three", "four"] {
+        let o = work(mut vm, name)
+        vm.keep(o)
+        let after = work(mut vm, name)
+        let cleanable = cleaners.register(mut vm, cleaner, o, after)!
+        vm.keep(cleanable)
+        kept.push(o)
+        kept.push(cleanable)
+    }
+    vm.collect()
+    is("{tick(mut vm)}{tick(mut vm)}", "")
+    cleaners.clean(mut vm, kept[3])!
+    cleaners.clean(mut vm, kept[3])!
+    is(done(mut vm), "Server thread: two")
+    for i in 0usize..6 { vm.release(kept[i]) }
+    vm.collect()
+    is(tick(mut vm), "Cleaner-0: one|Cleaner-0: throw three")
+    cleaners.clean(mut vm, kept[1])!
+    is(tick(mut vm), "")
+    // Its thread ends once nobody has the cleaner and all is done.
+    vm.release(cleaner)
+    vm.collect()
+    is(tick(mut vm), "")
+    for i in 6usize..8 { vm.release(kept[i]) }
+    vm.collect()
+    is(tick(mut vm), "Cleaner-0: four")
+    vm.collect()
+    // The one there's only one of, which counts the threads, stays.
+    assert(vm.live_count() == before + 1, "{vm.live_count()} objects are left of {before}")
 }
 
 // Whose code calls the library is each thread's own, also where one runs in the middle of another's call.

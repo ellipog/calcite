@@ -10,7 +10,10 @@
 /// thread hands it a snapshot every second, and every save goes into the journal before its
 /// file. What's been handed over by the time the saver looks is one batch, with one sync, then
 /// each save's file is written, so the journal is never older than the world's files. A full
-/// save that reached the disk starts a new journal file, and a clean stop removes them all.
+/// save that reached the disk starts a new journal file, and a clean stop removes them all. The
+/// files of a full save are many, so threads of their own write them while the journal goes on
+/// (CAL-3049): one full save's at a time, and what comes with files after it waits for them, once
+/// it's in the journal.
 ///
 /// What the disk refuses waits in memory and is tried again (CAL-2891). A batch that didn't reach
 /// the journal goes in the next one that does, and the files of its saves are written after that. A
@@ -173,6 +176,11 @@ enum Ask {
     FailJournalSyncs(u32, u32, u64?)
     // For tests: what the disk refused and the saver keeps.
     Kept(Sender<Kept>)
+    // For tests: what the next full save's files wait for, where they're written beside the journal.
+    PauseFiles(Receiver<bool>)
+    // One of the threads writing a full save's files beside the journal is done (CAL-3049). Not
+    // counted among the saves handed over.
+    Written
 }
 
 /// What a saver keeps in memory of what the disk refused: how many records wait for the journal, how
@@ -290,6 +298,17 @@ impl Owed {
         self.tried = some(unsafe { Instant.now() })
     }
 
+    // When what waits is tried next, after a batch: with `again` what waited before it was tried, and
+    // with `first` the journal began to lack something.
+    fn after_batch(mut self, again: bool, first: bool) {
+        if not self.any() {
+            self.tried = none
+            self.wait = 0
+        } else if again or first or self.tried == none {
+            self.put_off(first)
+        }
+    }
+
     // Keeps `entries`, a batch the journal doesn't have, in the place of what waits of the same
     // records. Past the most, a chunk is left to its saves, as an empty record says: whether one was.
     fn keep(mut self, entries: own List<(String, u64, List<u8>)>) -> bool {
@@ -329,15 +348,12 @@ impl Owed {
         return if let waits = self.files.find(key) { waits.told } else { false }
     }
 
-    // Where `level.dat` waits, it's the newest handed over that does, which `batch` may have. A recovery
-    // refuses a world whose `level.dat` the journal doesn't know: it knows the one there was as its newest
-    // file started, those recorded since, and the last one from before that. By the time an older one can
-    // be written it may be in no record, and a crash after that would lose the whole journal.
-    fn newer_level(mut self, batch: List<(String, u64, List<u8>)>) {
-        if not self.files.contains(LEVEL) { return }
-        for (key, _, bytes) in batch {
-            if key == LEVEL_RECORD { self.files[LEVEL].bytes = bytes.copy() }
-        }
+    // Where `level.dat` waits, it's the newest handed over that does, now `bytes`. A recovery refuses a
+    // world whose `level.dat` the journal doesn't know: it knows the one there was as its newest file
+    // started, those recorded since, and the last one from before that. By the time an older one can be
+    // written it may be in no record, and a crash after that would lose the whole journal.
+    fn newer_level(mut self, bytes: List<u8>) {
+        if self.files.contains(LEVEL) { self.files[LEVEL].bytes = bytes.copy() }
     }
 
     // The journal has everything it was handed.
@@ -347,6 +363,15 @@ impl Owed {
         self.entity_seq = 0
         self.told_no_room = false
     }
+}
+
+// The newest `level.dat` that `batch` has, none where it has none.
+fn newest_level(batch: List<(String, u64, List<u8>)>) -> List<u8>? {
+    for i in 0..batch.len() {
+        let (key, _, bytes) = batch[batch.len() - 1 - i]
+        if key == LEVEL_RECORD { return some(bytes.copy()) }
+    }
+    return none
 }
 
 // Why a file couldn't be written, as what its write logged says.
@@ -375,6 +400,31 @@ fn name_of(save: Save) -> Save {
     }
 }
 
+// How far a batch lets the gates be told, once the files handed over before it are written: its newest
+// tick and entity batch, the first of each, and whether the journal has it.
+struct Reached {
+    tick: u64
+    first_tick: u64
+    entity_seq: u64
+    first_entity_seq: u64
+    ok: bool
+}
+
+// A full save's files, which threads of their own write while the journal goes on (CAL-3049): the
+// save's number, what names each file, and what its batch logged. Then what waits for them, in the
+// order it was handed over: the batches since, for the gates, its own first, and the answers.
+struct Aside {
+    gen: u64
+    files: Writing
+    names: List<(String, Save)?>
+    lines: List<Entry>
+    reached: List<Reached>
+    answers: List<List<Entry>> = List<List<Entry>>()
+    // The newest `level.dat` handed over since, for `Owed.newer_level` should its own turn out not to be
+    // written. None where none was.
+    level: List<u8>? = none
+}
+
 // The saver: it writes what it's handed, in order, then sends back what each save logged and
 // wakes the poll.
 struct Saver {
@@ -383,9 +433,13 @@ struct Saver {
     coalesce: bool
     asks: Receiver<Ask>
     done: Sender<Told>
+    // How many of what was handed over the journal is done with, whether answered yet or not.
+    taken: Sender<u64>
     journal_durable: Sender<u64>
     waker: Waker
     journal: Journal? = none
+    aside: Aside? = none
+    pause: Receiver<bool>? = none
     // The journal's folder, and how each region folder's chunks are saved (CAL-1040).
     rescue: String = String()
     contexts: Map<String, ChunkContext> = Map<String, ChunkContext>()
@@ -514,13 +568,28 @@ impl Saver {
 
     // What the disk refused, tried again with nothing handed over since.
     fn retry(mut self) {
+        self.land()
         _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>(), now: true)
         // No batch may follow to take what the stores keep in memory till the journal can be written.
         self.journal_aside(false)
-        if self.notes.is_empty() { return }
-        let lines = self.notes.copy()
+        self.tell_notes()
+    }
+
+    // What it logged by itself, with nothing handed over to send it with.
+    fn tell_notes(mut self) {
+        let lines = self.take_notes()
+        if not lines.is_empty() { self.tell(false, lines) }
+    }
+
+    // What it logged since the last reply, and the journal.
+    fn take_notes(mut self) -> List<Entry> {
+        var out = self.notes.copy()
         self.notes.clear()
-        self.tell(false, lines)
+        if let journal = mut self.journal {
+            out.extend(journal.notes)
+            journal.notes.clear()
+        }
+        return out
     }
 
     fn tell(mut self, of_save: bool, lines: own List<Entry>) {
@@ -596,6 +665,8 @@ impl Saver {
         var first_tick: u64 = 0
         var entity_seq: u64 = 0
         var first_entity_seq: u64 = 0
+        // Whether something in it was no request, so nothing may be sent back for the group.
+        var by_itself = false
         while let ask = asks.pop_first() {
             match ask {
                 Ask.Live(save, t) => {
@@ -650,8 +721,14 @@ impl Saver {
                         asks.push_first(Ask.Live(s, t))
                     }
                 },
+                Ask.Written => {
+                    self.landed()
+                    by_itself = true
+                },
+                Ask.PauseFiles(pause) => self.pause = some(pause),
                 Ask.Open(setup, live) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -682,7 +759,7 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Base(gen) => {
-                    _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    let aside = self.flush_aside(gen, tick, first_tick, entity_seq, first_entity_seq, entries, held)
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -692,6 +769,10 @@ impl Saver {
                     var lines = List<Entry>()
                     if gen > self.bases {
                         self.bases = gen
+                    }
+                    if aside {
+                        self.reply(lines)
+                        continue
                     }
                     if let j = self.journal.take() {
                         var journal = j
@@ -705,7 +786,12 @@ impl Saver {
                     self.reply(lines)
                 },
                 Ask.Barrier(to) => {
-                    let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    var flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    if self.aside != none {
+                        self.land()
+                        // What couldn't be written of a full save's files is tried again now too.
+                        if self.owed.any() { flushed_ok = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>(), now: true) }
+                    }
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -718,6 +804,7 @@ impl Saver {
                 },
                 Ask.BeginFlush => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -728,6 +815,7 @@ impl Saver {
                 },
                 Ask.FlushStatus(to) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -743,6 +831,7 @@ impl Saver {
                 },
                 Ask.SettleProviders(most) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -755,6 +844,7 @@ impl Saver {
                 },
                 Ask.PassJournal => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -778,6 +868,7 @@ impl Saver {
                 },
                 Ask.Waiting(key, to) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -789,6 +880,7 @@ impl Saver {
                 },
                 Ask.FlushGates(limit, senders) => {
                     let flushed_ok = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -875,6 +967,7 @@ impl Saver {
                 Ask.RetireProvider(key) => {
                     // What was handed over for it before this goes to it first.
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -895,6 +988,10 @@ impl Saver {
                 },
                 Ask.Prune(gen, to) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+                    // It comes right after a base, so it waits for the base's files only where it must.
+                    var beside = self.providers.is_empty()
+                    if let journal = self.journal { beside = beside and journal.prunes_beside(gen) }
+                    if not beside { self.land() }
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -909,6 +1006,7 @@ impl Saver {
                     if let held_back = kept {
                         if let j = self.journal.take() {
                             var journal = j
+                            let whole = journal.may_prune(gen)
                             if journal.active() {
                                 journal.prune(gen, mut lines, held_back)
                             }
@@ -917,7 +1015,7 @@ impl Saver {
                             match journal.left_behind() {
                                 ok(left) => {
                                     if journal.active() and left.is_empty() {
-                                        only_its_own = true
+                                        only_its_own = whole
                                     } else if not left.is_empty() {
                                         lines.push(Entry.warn(log_rescue_prune_left(self.locale, left[0].copy())))
                                     }
@@ -956,6 +1054,7 @@ impl Saver {
                 },
                 Ask.StopGate(stop_tick) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -969,6 +1068,7 @@ impl Saver {
                 },
                 Ask.Clean(keep) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
+                    self.land()
                     entries = []
                     held = Deque<(Ask, bool, usize?)>()
                     tick = 0
@@ -1014,6 +1114,7 @@ impl Saver {
             }
         }
         _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held)
+        if by_itself { self.tell_notes() }
     }
 
     // Tells each level's chunk IO thread the journal's batches are on the disk up to `tick`, once
@@ -1078,13 +1179,22 @@ impl Saver {
     //
     // What the disk refused before goes with it once it's time to try again, or with `now` (CAL-2891).
     // Till then this batch waits with it. What's returned is whether the journal has it all.
-    fn flush(mut self, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool, usize?)>, force: bool = false, now: bool = false) -> bool {
+    //
+    // While a full save's files are being written beside the journal, a batch goes in it all the same.
+    // Then any files of its own wait for those, and with none, only the gates and the answers do. With
+    // `gen`, the number of the full save whose base comes next, the files are written so where they can
+    // be, `Aside`, and not waited for (CAL-3049).
+    fn flush(mut self, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool, usize?)>, force: bool = false, now: bool = false, gen: u64? = none) -> bool {
+        let again = now or self.owed.left() == some(0)
+        // Another try at a file must come after the one it's having. A journal that needs another file
+        // waits as well, as that names the world's `level.dat`.
+        let starts = if let journal = self.journal { journal.starts_next() } else { false }
+        if (starts and not self.owed.journal) or (again and self.owed.any()) { self.land() }
         var journal_lines = self.provider_failure.copy()
         self.provider_failure = []
         if not journal_lines.is_empty() { self.ended = true }
         let entry_count = entries.len()
         if tick > self.last_tick { self.last_tick = tick }
-        let again = now or self.owed.left() == some(0)
         let owed_before = self.owed.journal
         // Whether the journal has this batch and all before it.
         var has_it = self.journal != none and not self.journal_over() and (again or not owed_before)
@@ -1141,18 +1251,26 @@ impl Saver {
             newest_seq = entity_seq.max(self.owed.entity_seq)
             self.owed.caught_up()
         }
+        var waits = gen != none
+        for (ask, _, _) in held {
+            if let Ask.Live(_, _) = ask { waits = true }
+        }
+        if waits { self.land() }
         var waiting = held
         var journaled = List<bool>()
         // Each file to write, by its key, with what names it.
         var names = List<(String, Save)?>()
         var saves = Deque<(usize, Save, List<u8>?, bool)>()
+        // What's written as `level.dat` is the newest, also where the batch has one from before that.
+        let newest = newest_level(batch)
         while let (ask, j, ei) = waiting.pop_first() {
             var name: (String, Save)? = none
             if let Ask.Live(save, _) = ask {
                 let key = file_key(save)
                 let anew = self.owed.files.contains(key)
                 if let own_at = ei {
-                    let bytes = batch[own_from + own_at].2.copy()
+                    var bytes = batch[own_from + own_at].2.copy()
+                    if key == LEVEL { bytes = newest.copy() ?? bytes }
                     if owes {
                         let said = self.owed.said(key)
                         self.owed.files.insert(key, Unwritten { save: name_of(save), bytes: bytes, told: said })
@@ -1168,7 +1286,24 @@ impl Saver {
             names.push(name)
             journaled.push(j)
         }
-        if not over { self.owed.newer_level(batch) }
+        if has_it or not over {
+            if let bytes = newest {
+                self.owed.newer_level(bytes)
+                if let aside = mut self.aside { aside.level = some(bytes) }
+            }
+        }
+        let reached = Reached { tick: newest_tick, first_tick: if first_tick > 0 { first_tick } else { tick }, entity_seq: newest_seq, first_entity_seq: if first_entity_seq > 0 { first_entity_seq } else { entity_seq }, ok: not owes and not self.ended }
+        if let number = gen {
+            // Only where nothing waits that the disk refused before: that's written first.
+            if reached.ok and self.has_all() and not saves.is_empty() and self.begin_base(number) {
+                self.owed.after_batch(again, false)
+                self.taken.send(u64(names.len()))
+                let files = start_writers(self.players, self.world, self.locale, saves, names.len(), some(self.asks.sender()), self.pause.take())
+                self.aside = some(Aside { gen: number, files: files, names: names, lines: journal_lines, reached: [reached] })
+                self.tell_readers(entity_seq)
+                return true
+            }
+        }
         // Then the files that weren't written before, where none of these is newer.
         let retried = if not self.owed.journal and (again or owed_before) { self.owed_files(names, journaled.len(), mut saves) } else { List<String>() }
         var logged = List<List<Entry>?>()
@@ -1180,16 +1315,7 @@ impl Saver {
         if not saves.is_empty() {
             write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
         }
-        for i in 0..names.len() {
-            let (key, save) = names[i] else continue
-            let bytes = refused[i].take() else {
-                _ = self.owed.files.remove(key)
-                continue
-            }
-            let said = self.owed.said(key)
-            logged[i] = some(self.file_refused(key, said, logged[i].take() ?? List<Entry>()))
-            self.owed.files.insert(key.copy(), Unwritten { save: save.copy(), bytes: bytes, told: true })
-        }
+        self.take_files(names, mut logged, mut refused)
         for i in 0..retried.len() {
             if refused[journaled.len() + i] == none {
                 _ = self.owed.files.remove(retried[i])
@@ -1199,6 +1325,10 @@ impl Saver {
             self.owed.files[retried[i]].told = true
             journal_lines.extend(self.file_refused(retried[i], said, logged[journaled.len() + i].take() ?? List<Entry>()))
         }
+        let level = retried.contains(LEVEL) or names.any(|name| if let (key, _) = name { key == LEVEL } else { false })
+        if level and not self.owed.files.contains(LEVEL) {
+            if let journal = mut self.journal { journal.level_written() }
+        }
         if self.owed.told_file and not self.owed.files_wait() {
             self.owed.told_file = false
             journal_lines.push(Entry.info(log_files_written_again(self.locale)))
@@ -1207,22 +1337,8 @@ impl Saver {
             self.owed.told_no_room = true
             journal_lines.push(Entry.warn(log_rescue_no_room(self.locale)))
         }
-        if not self.owed.any() {
-            self.owed.tried = none
-            self.owed.wait = 0
-        } else if again or self.owed.tried == none or (owes and not owed_before) {
-            self.owed.put_off(owes and not owed_before)
-        }
-        if not owes and not self.ended {
-            if newest_seq > 0 {
-                self.journal_durable.send(newest_seq)
-                self.tell_entity_gates(newest_seq)
-            }
-            if newest_tick > 0 { self.tell_gates(newest_tick) }
-        } else {
-            self.fail_gates(if first_tick > 0 { first_tick } else { tick })
-            self.fail_entity_gates(if first_entity_seq > 0 { first_entity_seq } else { entity_seq })
-        }
+        self.owed.after_batch(again, owes and not owed_before)
+        self.reach(reached)
         self.tell_readers(entity_seq)
         for i in 0..journaled.len() {
             var lines = List<Entry>()
@@ -1241,6 +1357,40 @@ impl Saver {
             self.trim_idle()
         }
         return not owes and not over
+    }
+
+    // Tells the gates how far the journal is, with the batch `r` in it and the files before it written, or
+    // that it isn't. While a full save's files are being written it waits for them.
+    fn reach(mut self, r: Reached) {
+        if let aside = mut self.aside {
+            aside.reached.push(r)
+            return
+        }
+        if r.ok {
+            if r.entity_seq > 0 {
+                self.journal_durable.send(r.entity_seq)
+                self.tell_entity_gates(r.entity_seq)
+            }
+            if r.tick > 0 { self.tell_gates(r.tick) }
+        } else {
+            self.fail_gates(r.first_tick)
+            self.fail_entity_gates(r.first_entity_seq)
+        }
+    }
+
+    // What came of the files `names` has, by their places: one that couldn't be written waits, and what
+    // the log is to say of it is put in the place of what its write logged (CAL-2891).
+    fn take_files(mut self, names: List<(String, Save)?>, logged: mut List<List<Entry>?>, refused: mut List<List<u8>?>) {
+        for i in 0..names.len() {
+            let (key, save) = names[i] else continue
+            let bytes = refused[i].take() else {
+                _ = self.owed.files.remove(key)
+                continue
+            }
+            let said = self.owed.said(key)
+            logged[i] = some(self.file_refused(key, said, logged[i].take() ?? List<Entry>()))
+            self.owed.files.insert(key.copy(), Unwritten { save: save.copy(), bytes: bytes, told: true })
+        }
     }
 
     // What the log says of the file `key` that can't be written, whose write logged `lines`: nothing
@@ -1351,15 +1501,64 @@ impl Saver {
         }
     }
 
-    // What was logged since the last reply goes before `lines`.
-    fn reply(mut self, lines: own List<Entry>) {
-        var out = self.notes.copy()
-        self.notes.clear()
-        if let journal = mut self.journal {
-            out.extend(journal.notes)
-            journal.notes.clear()
+    // `flush` of what a full save handed over before its base, numbered `gen`. Returns whether the
+    // files are written beside the journal, which has then begun the base; where not, they're written.
+    fn flush_aside(mut self, gen: u64, tick: u64, first_tick: u64, entity_seq: u64, first_entity_seq: u64, entries: own List<(String, u64, List<u8>)>, held: own Deque<(Ask, bool, usize?)>) -> bool {
+        _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, gen: some(gen))
+        return if let aside = self.aside { aside.gen == gen } else { false }
+    }
+
+    fn begin_base(mut self, gen: u64) -> bool {
+        if let journal = mut self.journal { return journal.begin_base(gen) }
+        return false
+    }
+
+    // Waits for a full save's files being written beside the journal, if there are any.
+    fn land(mut self) {
+        if let aside = mut self.aside { aside.files.wait() }
+        self.landed()
+    }
+
+    // Once a full save's files are all done with, the second step of its base, and all that waited for
+    // them: the gates, and the answers in the order things were handed over. A file that couldn't be
+    // written is tried again as any other is, and none of their records are let go of till a later full
+    // save finds nothing waiting (CAL-2891).
+    fn landed(mut self) {
+        var aside = self.aside.take() else return
+        if not aside.files.done() {
+            self.aside = some(aside)
+            return
         }
+        aside.files.wait()
+        self.take_files(aside.names, mut aside.files.logged, mut aside.files.refused)
+        if let newest = aside.level.take() { self.owed.newer_level(newest) }
+        self.owed.after_batch(false, false)
+        let saved = self.has_all()
+        var lines = List<Entry>()
+        if let journal = mut self.journal { journal.end_base(saved, mut lines) }
+        for r in aside.reached { self.reach(r) }
+        for i in 0..aside.names.len() {
+            var said = aside.files.logged[i].take() ?? List<Entry>()
+            said.extend(aside.lines)
+            aside.lines = []
+            self.tell(true, said)
+        }
+        aside.answers.reverse()
+        while let said = aside.answers.pop() { self.tell(true, said) }
+        self.notes.extend(lines)
+        if aside.names.len() >= 32 and self.flush_trim_due() { self.trim_idle() }
+    }
+
+    // What was logged since the last reply goes before `lines`. While a full save's files are being
+    // written it waits for them.
+    fn reply(mut self, lines: own List<Entry>) {
+        var out = self.take_notes()
         out.extend(lines)
+        self.taken.send(1)
+        if let aside = mut self.aside {
+            aside.answers.push(out)
+            return
+        }
         self.tell(true, out)
     }
 
@@ -1933,6 +2132,16 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
         }
         return
     }
+    var files = start_writers(players, world, loc, left, logged.len(), none, none)
+    files.wait()
+    logged = files.logged
+    refused = files.refused
+}
+
+// Starts the threads that write `saves` as `write_all` says, of `slots` places. Each says so to `done`,
+// if it's given, as it ends. With `pause` one thread writes them all, once that says so.
+fn start_writers(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<(usize, Save, List<u8>?, bool)>, slots: usize, done: own Sender<Ask>?, pause: own Receiver<bool>?) -> Writing {
+    var left = saves
     var key_to_lane = Map<String, usize>()
     var lanes = List<Deque<(usize, Save, List<u8>?, bool)>>()
     while let (at, save, pre, anew) = left.pop_first() {
@@ -1948,20 +2157,8 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
             },
         }
     }
-    if lanes.len() <= 1 {
-        var failed = false
-        for i in 0..lanes.len() {
-            while let (at, save, pre, anew) = lanes[i].pop_first() {
-                // One to the same file is written though it reads the same, once one before it failed.
-                let (lines, kept) = write_one(players, world, loc, save, pre, anew or failed)
-                failed = failed or kept != none
-                logged[at] = some(lines)
-                refused[at] = kept
-            }
-        }
-        return
-    }
-    let threads = if lanes.len() < WRITERS { lanes.len() } else { WRITERS }
+    var threads = if lanes.len() < WRITERS { lanes.len() } else { WRITERS }
+    if pause != none { threads = 1 }
     var shares = List<Deque<(usize, Save, List<u8>?, bool)>>()
     for _ in 0..threads {
         shares.push(Deque<(usize, Save, List<u8>?, bool)>())
@@ -1971,22 +2168,50 @@ fn write_all(players: PlayerFiles, world: String, loc: Locale, saves: own Deque<
             shares[i % threads].push_last(s)
         }
     }
-    var back = Receiver<(usize, List<Entry>, List<u8>?)>()
-    var handles = List<Thread>()
-    var count: usize = 0
+    var out = Writing { back: Receiver<(usize, List<Entry>, List<u8>?)>() }
+    for _ in 0..slots {
+        out.logged.push(none)
+        out.refused.push(none)
+    }
+    var waits = pause
     while let share = shares.pop() {
-        count += share.len()
-        handles.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), locale: loc, saves: share, back: back.sender() }) })
+        out.left += share.len()
+        out.threads.push(unsafe { Thread.spawn(Writer { players: players.copy(), world: world.copy(), locale: loc, saves: share, back: out.back.sender(), done: done.copy(), pause: waits.take() }) })
     }
-    var got: usize = 0
-    while got < count {
-        let (at, lines, kept) = back.wait() else break
-        logged[at] = some(lines)
-        refused[at] = kept
-        got += 1
+    return out
+}
+
+// The threads writing a group's files, how many files they have left, and what's come of the others:
+// what each save logged, and what was to go in a file that couldn't be written, by its place.
+struct Writing {
+    back: Receiver<(usize, List<Entry>, List<u8>?)>
+    threads: List<Thread> = List<Thread>()
+    left: usize = 0
+    logged: List<List<Entry>?> = List<List<Entry>?>()
+    refused: List<List<u8>?> = List<List<u8>?>()
+}
+
+impl Writing {
+    // Whether the threads are done with every file, by what they've said.
+    fn done(mut self) -> bool {
+        while let (at, lines, kept) = self.back.next() { self.take_in(at, lines, kept) }
+        return self.left == 0
     }
-    while let h = handles.pop() {
-        h.join()
+
+    // Waits till every file is written and the threads have ended.
+    fn wait(mut self) {
+        while self.left > 0 {
+            let (at, lines, kept) = self.back.wait() else break
+            self.take_in(at, lines, kept)
+        }
+        self.left = 0
+        while let h = self.threads.pop() { h.join() }
+    }
+
+    fn take_in(mut self, at: usize, lines: own List<Entry>, kept: own List<u8>?) {
+        self.logged[at] = some(lines)
+        self.refused[at] = kept
+        self.left -= 1
     }
 }
 
@@ -1998,17 +2223,24 @@ struct Writer {
     locale: Locale
     saves: Deque<(usize, Save, List<u8>?, bool)>
     back: Sender<(usize, List<Entry>, List<u8>?)>
+    done: Sender<Ask>?
+    pause: Receiver<bool>?
 }
 
 impl Task for Writer {
     fn run(own self) {
         thread_name("Save writer")
         var me = self
+        if let p = mut me.pause { _ = p.wait() }
         var failed = false
         while let (at, save, pre, anew) = me.saves.pop_first() {
             let (lines, kept) = write_one(me.players, me.world, me.locale, save, pre, anew or failed)
             failed = failed or kept != none
             me.back.send((at, lines, kept))
+        }
+        if let tell = me.done.take() {
+            var done = tell
+            done.send(Ask.Written)
         }
     }
 }
@@ -2083,6 +2315,9 @@ fn save_legacy_progress_path(save: Save) -> String? {
 pub struct Saving {
     to: Sender<Ask>
     done: Receiver<Told>
+    // What the journal is done with, `Saver.taken`, and how many of what was handed over that is.
+    taken: Receiver<u64>
+    journaled: u64 = 0
     // Whether the journal lacked something it was handed, and whether a file waited to be written, as
     // the saver last said.
     late: bool = false
@@ -2126,11 +2361,12 @@ impl Saving {
         let to = asks.sender()
         let done = Receiver<Told>()
         let back = done.sender()
+        let taken = Receiver<u64>()
         let journal_durable = Receiver<u64>()
         let jd_tx = journal_durable.sender()
         let folder = world.copy()
-        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, journal_durable: jd_tx, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
-        return Saving { to: to, done: done, journal_durable: journal_durable, held: Deque<List<Entry>>(), pending: 0, world: folder }
+        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, taken: taken.sender(), journal_durable: jd_tx, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
+        return Saving { to: to, done: done, taken: taken, journal_durable: journal_durable, held: Deque<List<Entry>>(), pending: 0, world: folder }
     }
 
     /// Highest atomic batch sequence confirmed durably written to the rescue journal since the
@@ -2162,6 +2398,9 @@ impl Saving {
             self.to.send(Ask.Hold)
         }
     }
+
+    /// Whether it waits for `release`.
+    pub fn is_held(self) -> bool { return self.holding }
 
     /// Hands over what was held since `hold`, as one.
     pub fn release(mut self) {
@@ -2201,10 +2440,11 @@ impl Saving {
         self.journaling = true
     }
 
-    /// Whether the saver is held or already has 2 or more pending batches queued, so the
-    /// server should defer additional chunk snapshots until it can make progress.
+    /// Whether the saver is held or has 2 or more of what was handed over that the journal isn't done
+    /// with, as of the last `take_done`, so the server should defer additional chunk snapshots until
+    /// it can make progress. A full save's files being written beside the journal don't count.
     pub fn busy(self) -> bool {
-        return self.holding or self.pending >= 2usize
+        return self.holding or self.issued >= self.journaled + 2
     }
 
     /// One indivisible request: journal `saves` and `live` together, then write only
@@ -2516,6 +2756,7 @@ impl Saving {
     /// empty list for one that logged nothing, with what the saver logged by itself between them. With
     /// `quiet`, only up to the first with a line, which is kept with those after it for the next ask.
     pub fn take_done(mut self, quiet: bool = false) -> Deque<List<Entry>> {
+        while let n = self.taken.next() { self.journaled += n }
         self.drain_done()
         if self.held.is_empty() {
             return Deque<List<Entry>>()
@@ -2566,6 +2807,15 @@ impl Saving {
         var reply = Receiver<Kept>()
         self.to.send(Ask.Kept(reply.sender()))
         return reply.wait()!
+    }
+
+    /// Has the next full save's files wait, where they're written beside the journal, till something's
+    /// sent or the sender's gone (for tests).
+    pub fn pause_files(mut self) -> Sender<bool> {
+        let pause = Receiver<bool>()
+        let go = pause.sender()
+        self.to.send(Ask.PauseFiles(pause))
+        return go
     }
 
     /// Resets the per-flush live write failure tracker before a forced flush begins.
