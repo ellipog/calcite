@@ -40,6 +40,7 @@ En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnge
 | Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow), och anrop för det en klient har skickat | 5 s, eller en femtedel av `crash-hang-seconds` eller `max-tick-time` om det är mindre |
 | Ett anrop för något som en klient skickade, som en `"player_move"`-hanterare, eller en hanteringsklients anrop av en plugins [RPC-metod](services.md#management-rpc-methods) | Tickbudgeten för varje anrop, där varje klients anrop hålls till en andel av ytterligare en tickbudget ([flöden](events.md#floods)) |
 | Ett steg i världsgenereringen | Världsgenereringsbudgeten, 500 ms som standard, för varje chunksteg |
+| Ett anrop till en lagringsplugin om världen den har | Världsgenereringsbudgeten för varje anrop, och minst 10 s i verklig tid ([vad en budget mäter](#what-a-budget-measures)) |
 | En rå nätverkskroks anrop för ett paket som servern skickar | Tickbudgeten, delad av pluginens anrop för paket som servern skickar i ticken, skild från dess andra anrop ([råa paket](raw-packets.md#budget)) |
 | En annan plugins anrop av en av dess [tjänster](services.md#time), eller dess hanterare av en [annan plugins händelse](events.md#a-plugins-own-events) | Tickbudgeten för varje anrop, skild från dess egna anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms |
 | Ett `"mob_ai"`-[lager](providers.md#wraps) som lagret före det skickar ett anrop vidare till | Det som återstår av pluginens tickbudget, som för dess andra anrop i ticken, och inte mer än vad dess anropare har kvar minus 1 ms. Dess tid debiteras inte anroparen. |
@@ -72,6 +73,8 @@ Med `require-trusted-plugins=true` krävs att du beviljar `hold_tick`, eller att
 ### Vad en budget mäter {#what-a-budget-measures}
 
 En budget räknar processortiden som pluginens tråd lägger på anropet, värdfunktionerna den anropar inräknade. Tid som tråden väntar på att få köra, som när maskinen är överbelastad eller swappar, räknas inte. Ett anrop som tar mer än fyra gånger sin budget i verklig tid, och minst 50 ms, är över budget oavsett processortid, så ett anrop som sover eller väntar på ett lås eller I/O kan ändå inte hålla upp ticken. På Linux och Windows räknas inte den tid som maskinen höll tillbaka tråden in i den verkliga tiden, som när alla processorer är upptagna eller en containers CPU-gräns är förbrukad. På Windows räknas den in om tråden också sov eller väntade på något ungefär samtidigt, och på macOS räknas den alltid in, eftersom de inte säger hur länge det var. En översättarram har minst 1 sekund i verklig tid, eftersom varje ram över budget kopplar från en spelare. Tid i [datamappens](data-and-config.md#the-data-folder) anrop räknas inte mot någon av gränserna.
+
+Ett anrop till en lagringsplugin om världen den har får minst 10 sekunder i verklig tid, eftersom det väntar på disken. De första `plugin-fault-window-seconds` sekunderna efter en krasch i pluginen är gränsen fyra gånger budgeten igen, så en plugin som hänger varje gång håller inte upp `save-all flush` länge.
 
 ### Hur ett anrop stoppas {#how-a-call-is-stopped}
 

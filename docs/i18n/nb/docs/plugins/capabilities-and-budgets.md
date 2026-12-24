@@ -40,6 +40,7 @@ En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsoll
 | De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow), og kall for det en klient har sendt | 5 s, eller en femdel av `crash-hang-seconds` eller `max-tick-time` hvis det er mindre |
 | Kall utløst av noe en klient har sendt, som en håndterer for `"player_move"`, eller når en administrasjonsklient kaller en [RPC-metode](services.md#management-rpc-methods) i en plugin | Hvert kall får et tick-budsjett. I tillegg må kallene fra hver klient holde seg innenfor sin andel av ett ekstra tick-budsjett (se [store mengder kall](events.md#floods)). |
 | Et trinn i verdensgenereringen | Hvert trinn for hver chunk får budsjettet for verdensgenerering, normalt 500 ms. |
+| Et kall til en lagringsplugin om verdenen den har | Hvert kall får budsjettet for verdensgenerering, og minst 10 s i faktisk tid (se [hva budsjettet måler](#what-a-budget-measures)). |
 | En nettverkskrok for en råpakke serveren sender | Pluginens kall for utgående pakker i samme tick deler et eget tick-budsjett uavhengig av andre kall (se [råpakker](raw-packets.md#budget)). |
 | En annen plugin kaller en av [tjenestene](services.md#time), eller pluginen håndterer en [hendelse fra en annen plugin](events.md#a-plugins-own-events) | Hvert kall får et eget tick-budsjett uavhengig av pluginens egne kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. |
 | Et `"mob_ai"`-[lag](providers.md#wraps) som får et kall videresendt fra forrige lag | Det som er igjen av pluginens tick-budsjett som for andre kall i ticken, men høyst tiden som gjenstår for den som kaller, minus 1 ms. Tiden belastes ikke den som kaller. |
@@ -72,6 +73,8 @@ Med `require-trusted-plugins=true` må du gi `hold_tick`, eller pluginen må væ
 ### Hva budsjettet måler {#what-a-budget-measures}
 
 Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjoner den kaller hos hosten. Ventetid før tråden får kjøre, for eksempel ved overbelastning eller veksling til disk, teller ikke. Tar kallet mer enn fire ganger budsjettet i faktisk tid og minst 50 ms, regnes det likevel som en overskridelse uansett CPU-tid. Slik kan heller ikke kall som sover eller venter på en lås eller I/O, holde igjen ticken. På Linux og Windows regnes ikke tiden maskinen holder tråden igjen, med i den faktiske tiden, for eksempel når alle prosessorene er opptatt eller CPU-grensen til en container er brukt opp. På Windows regnes den med hvis tråden også sov eller ventet på noe omtrent samtidig, og på macOS regnes den alltid med, fordi de ikke oppgir hvor lenge det varte. En ramme i en protokolloversetter har minst 1 sekund i faktisk tid, fordi hver ramme over budsjettet kobler fra en spiller. Tid brukt i kallene til [datamappen](data-and-config.md#the-data-folder) teller ikke mot noen av grensene.
+
+Et kall til en lagringsplugin om verdenen den har, får minst 10 sekunder i faktisk tid, siden det venter på disken. De første `plugin-fault-window-seconds` sekundene etter en feil i pluginen er grensen fire ganger budsjettet igjen, så en plugin som henger hver gang, ikke holder igjen `save-all flush` lenge.
 
 ### Slik stoppes et kall {#how-a-call-is-stopped}
 
