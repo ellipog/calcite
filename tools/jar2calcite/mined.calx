@@ -17,6 +17,9 @@ import tools.jar2calcite.maven.{Artifact, artifact}
 /// The most this takes from one plugin, and the most statements it goes through for it.
 const MOST_WANTED: usize = 200
 const MOST_STATEMENTS: usize = 2000000
+/// The most repositories, and the most classes of a loader of Paper's that are looked at.
+const MOST_PLACES: usize = 40
+const MOST_OF_A_LOADER: usize = 100
 /// The most texts it keeps with one value.
 const MOST_SAID: usize = 400
 /// The most a file with a list of libraries may have.
@@ -24,6 +27,9 @@ const MOST_LIST: usize = 1048576
 
 /// What a repository's address has among its words.
 const REPOSITORY_WORDS: [str; 19] = ["maven", "maven2", "mvn", "m2", "repo", "repo1", "repo2", "repos", "repository", "repositories", "nexus", "artifactory", "artifacts", "libraries", "libs", "jitpack", "releases", "snapshots", "packages"]
+
+/// The groups of one word that libraries have which plugins use. Any other word before a `:` is something else.
+const ONE_WORD: [str; 36] = ["antlr", "aopalliance", "args4j", "asm", "cglib", "commons-beanutils", "commons-cli", "commons-codec", "commons-collections", "commons-configuration", "commons-daemon", "commons-dbcp", "commons-dbutils", "commons-digester", "commons-fileupload", "commons-io", "commons-lang", "commons-logging", "commons-net", "commons-pool", "commons-validator", "dom4j", "javassist", "jaxen", "jdom", "jline", "joda-time", "junit", "log4j", "mysql", "ognl", "oro", "postgresql", "xalan", "xerces", "xpp3"]
 
 /// A library that's named, and what's said of it.
 pub struct Wanted {
@@ -105,6 +111,9 @@ struct Miner {
     looked_at: Set<String> = Set()
     places: Map<String, usize>
     statements: usize = 0
+    /// The packages that a file says are renamed, and which libraries are named in files.
+    file_renames: List<(String, String)> = []
+    in_files: Set<String> = Set()
 }
 
 /// What the classes and the files name. `files` are the ones that could be a list, by their names.
@@ -129,7 +138,56 @@ pub fn mine(classes: List<ClassFile>, files: List<(String, List<u8>)>) -> Mined 
             m.read_file(name, bytes)
         }
     }
+    if not m.file_renames.is_empty() {
+        let renames = m.file_renames.copy()
+        for i in 0..m.out.libraries.len() {
+            if m.in_files.contains(m.out.libraries[i].artifact.shown()) {
+                m.out.libraries[i].renames.extend(renames)
+            }
+        }
+    }
     return m.out.copy()
+}
+
+/// What the loader of a plugin for Paper has Paper get: `class` is the loader. Its lists are in the files it names.
+/// Every address in it is a repository's, as it's for nothing else.
+pub fn mine_loader(classes: List<ClassFile>, class: ClassFile, files: List<(String, List<u8>)>) -> Mined {
+    // Its own classes, and those it calls.
+    var its: List<ClassFile> = [class.copy()]
+    var names = Set<String>()
+    names.insert(class.name.copy())
+    var i: usize = 0
+    while i < its.len() and its.len() < MOST_OF_A_LOADER {
+        let consts = its[i].consts.copy()
+        i += 1
+        for k in consts.value {
+            let Class(at) = k else continue
+            let Utf8(name) = consts.value[at] else continue
+            if names.contains(name) {
+                continue
+            }
+            names.insert(name.copy())
+            if let c = classes.find(|x| x.name == name) {
+                its.push(c.copy())
+            }
+        }
+    }
+    var texts: List<String> = []
+    for c in its {
+        for k in c.consts.value {
+            if let Utf8(s) = k {
+                texts.push(s.copy())
+            }
+        }
+    }
+    var out = mine(its, files.filter(|f| texts.any(|t| t.len() > 3 and (t == f.0 or t.trim_prefix("/") == f.0))))
+    for t in texts {
+        let base = t.trim_suffix("/")
+        if base.starts_with("https://") and base.len() < 200 and is_address(base) and not out.repositories.any(|r| r == base) and out.repositories.len() < MOST_PLACES {
+            out.repositories.push(base.copy())
+        }
+    }
+    return out
 }
 
 // Whether a class has texts that could be a library's name and version.
@@ -166,6 +224,10 @@ fn is_part(text: String) -> bool {
     return not text.is_empty() and text.to_bytes().all(|b| (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-')
 }
 
+fn is_package(text: String) -> bool {
+    return text.len() <= 200 and text.split(".").all(|p| is_part(p))
+}
+
 fn is_group(text: String) -> bool {
     let parts = text.split(".")
     if parts.len() < 2 or parts.len() > 10 or text.len() > 100 or not parts.all(|p| is_part(p)) or text.byte_at(0) < b'a' or text.byte_at(0) > b'z' {
@@ -196,7 +258,7 @@ fn is_version(text: String) -> bool {
 /// The library `text` names, if it's one with a version: `GROUP:NAME:VERSION`.
 fn named_in(text: String) -> Artifact? {
     let parts = plain(text).split(":")
-    if parts.len() < 3 or parts.len() > 5 or not is_group(parts[0]) or not is_name(parts[1]) or not is_version(parts[parts.len() - 1]) {
+    if parts.len() < 3 or parts.len() > 5 or not (is_group(parts[0]) or ONE_WORD.any(|g| parts[0] == g)) or not is_name(parts[1]) or not is_version(parts[parts.len() - 1]) {
         return none
     }
     return if let ok(a) = artifact(plain(text)) { some(a) } else { none }
@@ -210,10 +272,15 @@ pub fn is_sum(text: String) -> bool {
     return (text.len() == 64 or text.len() == 40 or text.len() == 32) and text.to_bytes().all(|b| (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F') or (b >= b'0' and b <= b'9'))
 }
 
+// Whether an address has nothing in it that a repository's hasn't.
+fn is_address(text: String) -> bool {
+    return not [" ", "?", "#", "%", "@", "\\", "\n", "\u{1}"].any(|c| text.contains(c))
+}
+
 /// The start of a repository's address, if that's what `text` is, or what it's put together from.
 fn repository(given: String) -> String? {
     let text = given[..given.find("\u{1}") ?? given.len()].copy()
-    if not text.starts_with("https://") or text.len() > 200 or [" ", "?", "#", "%", "@", "\\", "\n"].any(|c| text.contains(c)) {
+    if not text.starts_with("https://") or text.len() > 200 or not is_address(text) {
         return none
     }
     let all = text.to_lower_root()
@@ -246,7 +313,7 @@ impl Miner {
 
     fn repository_in(mut self, text: String) {
         if let base = repository(text) {
-            if not self.out.repositories.contains(base) and self.out.repositories.len() < 40 {
+            if not self.out.repositories.contains(base) and self.out.repositories.len() < MOST_PLACES {
                 self.out.repositories.push(base)
             }
         }
@@ -473,29 +540,48 @@ impl Miner {
         }
     }
 
-    // A list of libraries in a file: JSON with their parts, as slimjar has it, or texts with their names.
+    // A list of libraries in a file: JSON with their names or the parts of those, as slimjar has it, or texts with
+    // their names. The packages that are renamed are in it as slimjar has them, or in a file of their own, `OLD:NEW`
+    // on a line each, as zapper has it.
     fn read_file(mut self, name: String, bytes: List<u8>) {
         let text = String.from_utf8(bytes.copy()) else return
         if name.ends_with(".json") {
             if let ok(doc) = parse_json(text) {
-                if text.contains("artifactId") {
-                    self.read_json(doc, 0)
-                    return
-                }
+                self.read_json(doc, 0)
+                return
             }
         }
+        let is_renames = name.ends_with("relocations.txt")
         for line in text.lines() {
             if line.len() > 500 or not line.contains(":") {
                 continue
             }
-            for word in line.split_whitespace() {
-                let said = word.trim_prefix("\"").trim_prefix("'").trim_suffix(",").trim_suffix("\"").trim_suffix("'")
-                if let a = named_in(said) {
-                    self.want(Wanted { artifact: a, sums: [], renames: [], beside: 1 })
+            if is_renames {
+                if let (from, to) = plain(line.trim()).split_once(":") {
+                    self.renamed(from, to)
                 }
-                self.repository_in(said)
+                continue
+            }
+            for word in line.split_whitespace() {
+                self.read_word(word.trim_prefix("\"").trim_prefix("'").trim_suffix(",").trim_suffix("\"").trim_suffix("'"))
             }
         }
+    }
+
+    // A file says that a package is renamed.
+    fn renamed(mut self, from: String, to: String) {
+        if from != to and is_package(from) and is_package(to) and self.file_renames.len() < MOST_WANTED {
+            self.file_renames.push((from.copy(), to.copy()))
+        }
+    }
+
+    // What a file says in one word: a library or a repository.
+    fn read_word(mut self, said: String) {
+        if let a = named_in(said) {
+            self.in_files.insert(a.shown())
+            self.want(Wanted { artifact: a, sums: [], renames: [], beside: 1 })
+        }
+        self.repository_in(said)
     }
 
     fn read_json(mut self, doc: Json, deep: i32) {
@@ -509,17 +595,13 @@ impl Miner {
                 }
             },
             Object(all) => {
-                if let a = named_in("{text_at(doc, "groupId")}:{text_at(doc, "artifactId")}:{text_at(doc, "version")}") {
-                    self.want(Wanted { artifact: a, sums: [], renames: [], beside: 1 })
-                }
+                self.read_word("{text_at(doc, "groupId")}:{text_at(doc, "artifactId")}:{text_at(doc, "version")}")
+                self.renamed(plain(text_at(doc, "originalPackagePattern")), plain(text_at(doc, "relocatedPackagePattern")))
                 for (_, x) in all {
-                    if let Str(s) = x {
-                        self.repository_in(s)
-                    } else {
-                        self.read_json(x, deep + 1)
-                    }
+                    self.read_json(x, deep + 1)
                 }
             },
+            Str(s) => self.read_word(s),
             _ => {},
         }
     }
@@ -558,6 +640,20 @@ fn takes(desc: String) -> usize {
         n += 1
     }
     return n
+}
+
+@test
+fn lists_in_files_are_read() {
+    let slim = "\{\"repositories\": [\{\"url\": \"https://repo.example.org/releases/\"\}], \"dependencies\": [\{\"groupId\": \"com.zaxxer\", \"artifactId\": \"HikariCP\", \"version\": \"5.1.0\", \"transitive\": [\{\"groupId\": \"org.slf4j\", \"artifactId\": \"slf4j-api\", \"version\": \"2.0.9\"\}]\}], \"relocations\": [\{\"originalPackagePattern\": \"com.zaxxer.hikari\", \"relocatedPackagePattern\": \"a.lib.hikari\"\}]\}"
+    let paper = "\{\"repositories\":\{\"MavenRepo\":\"https://repo.other.example/public\"\},\"dependencies\":[\"commons-io:commons-io:2.16.1\",\"com.google.code.gson:gson:2.10.1\"]\}"
+    let words = "- org.jetbrains:annotations:26.0.2\nmessage: 12:30:45\n# a.b:c\n"
+    let files = [("slimjar.json", slim), ("paper-libraries.json", paper), ("libs.yml", words), ("zapper/relocations.txt", "com\{\}google\{\}gson:a.lib.gson\nnot a rule\n")].to_list().map(|f| (String(f.0), f.1.to_bytes()))
+    let got = mine([], files)
+    let names = got.libraries.map(|l| l.artifact.shown())
+    assert(names == ["com.zaxxer:HikariCP:5.1.0", "org.slf4j:slf4j-api:2.0.9", "commons-io:commons-io:2.16.1", "com.google.code.gson:gson:2.10.1", "org.jetbrains:annotations:26.0.2"], "{names}")
+    assert(got.repositories == ["https://repo.example.org/releases", "https://repo.other.example/public"], "{got.repositories}")
+    let renames = got.libraries[0].renames.map(|r| "{r.0} {r.1}")
+    assert(renames == ["com.zaxxer.hikari a.lib.hikari", "com.google.gson a.lib.gson"], "{renames}")
 }
 
 fn shown_known(k: Known) -> String? {
