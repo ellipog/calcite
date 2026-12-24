@@ -92,15 +92,15 @@ const WRONG_USE: str = "S1009"
 // The driver's own object has the addresses it has warned of.
 const WARNED_OF: usize = 0
 
-// Says once for each address in a private network that a connection there isn't encrypted.
+// Says once for each address in a private network that nobody checks whose certificate a connection there has.
 fn warn_of(vm: mut Vm, c: Ref) ! Thrown {
     var place = String()
     var words = String()
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
         if let Line(t) = b.value {
-            if t.is_bare and t.reach == Reach.Near {
+            if t.is_unchecked and t.reach == Reach.Near {
                 place = t.place.copy()
-                words = t.bare_words()
+                words = t.unchecked_words()
             }
         }
     }
@@ -186,10 +186,7 @@ pub fn connect_on(vm: mut Vm) -> Ref? ! Thrown {
 /// Opens a connection of a class, with the settings by MySQL's names.
 //~ pausable
 pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: Ref) -> Ref ! Thrown {
-    let secrecy = try secrecy_in(mut vm, settings)
-    if let Needed(name) = secrecy {
-        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {name}", LINK_FAILED)
-    }
+    let (secrecy, checks) = try secrecy_in(mut vm, settings, class == MARIA_CONNECTION)
     var ways = try ways_of(mut vm, settings)
     ways.kinds.is_maria = class == MARIA_CONNECTION
     let c = vm.new_object(class)
@@ -218,6 +215,7 @@ pub fn connect_to(vm: mut Vm, class: i32, url: Ref, address: Address, settings: 
         many_statements: is_on(try setting(mut vm, settings, "allowMultiQueries"), false),
         takes_key: is_on(try setting(mut vm, settings, "allowPublicKeyRetrieval"), false),
         secrecy: secrecy,
+        checks: checks,
         seed: [],
     }
     var talk = Talk.new(login)
@@ -638,8 +636,14 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
                     }
                 }
             },
-            // MySQL speaks in the clear first, so nothing here asks for one under TLS.
-            Secured(_, _, _, _) => vm.put_i(c, IS_THERE, 1),
+            // It began in the clear, and goes on under TLS from here.
+            Secured(_, _, _, unchecked) => {
+                if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                    if let Line(t) = mut b.value {
+                        t.secured(unchecked.is_empty())
+                    }
+                }
+            },
             Came(bytes) => {
                 let now = vm.now_millis()
                 vm.put_l(c, HEARD, now)
@@ -650,12 +654,35 @@ fn has_news(vm: mut Vm, c: Ref, _n: i64) -> bool {
                 }
             },
             Ended(why) => {
+                if why.contains("TLS handshake") or why.contains("before TLS began") {
+                    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+                        if let Line(t) = mut b.value {
+                            t.unsecured()
+                        }
+                    }
+                }
                 let text = vm.new_text(why.copy())
                 vm.put_r(c, WHY, text)
             },
         }
     }
     return vm.peek_i(c, HAS_NEWS) != 0
+}
+
+// Has the connection go on under TLS. What comes of that is news like any other.
+fn encrypt(vm: mut Vm, c: Ref) ! Thrown {
+    let socket = vm.peek_l(c, SOCKET)
+    var host = String()
+    var checks = true
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            host = t.host.copy()
+            checks = t.checks()
+        }
+    }
+    if not vm.host.socket_start_tls(socket, host, String(), not checks) {
+        fail over(mut vm, c)
+    }
 }
 
 fn send(vm: mut Vm, c: Ref, bytes: List<u8>) ! Thrown {
@@ -713,6 +740,10 @@ fn converse(vm: mut Vm, c: Ref) ! Thrown {
                 Done => break,
                 Send(bytes) => {
                     try send(mut vm, c, bytes)
+                    continue
+                },
+                Encrypt => {
+                    try encrypt(mut vm, c)
                     continue
                 },
                 More => {},

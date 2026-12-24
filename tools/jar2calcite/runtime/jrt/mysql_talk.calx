@@ -359,12 +359,16 @@ pub enum Move {
     /// The server has to say more first.
     More
     Send(List<u8>)
+    /// The connection goes on under TLS from here, and `secured` is told once it's there.
+    Encrypt
 }
 
 enum Stage {
     Idle
-    /// It hasn't said who it is, it has and waits for a yes, and it has asked for the server's key.
+    /// It hasn't said who it is, it has asked to go on under TLS and waits for that, it has said who it is and waits
+    /// for a yes, and it has asked for the server's key.
     Greeting
+    Switching
     Login
     Key
     /// A question was sent, its columns come, and then its rows.
@@ -377,9 +381,9 @@ enum Stage {
     Heads
 }
 
-/// What the settings say of encryption, which this can't do yet.
+/// What the settings say of encryption.
 pub enum Secrecy {
-    /// Nothing, so the driver on Paper encrypts where the server can.
+    /// Nothing, so it's encrypted where the server can.
     Unsaid
     /// Not to.
     Off
@@ -402,6 +406,9 @@ pub struct Login {
     /// between the two could swap for their own.
     pub takes_key: bool = false
     pub secrecy: Secrecy
+    /// Whether the settings ask for a check of the server's certificate. Without, it's checked all the same but on this
+    /// machine and in a private network (D2595).
+    pub checks: bool = false
     /// 20 random bytes, for a password that goes under the server's key.
     pub seed: List<u8>
 }
@@ -420,9 +427,10 @@ pub struct Talk {
     pub host: String = ""
     pub place: String = ""
     pub reach: Reach = Reach.Far
-    /// Whether the driver on Paper would have encrypted this. On Paper the password goes through TLS without a
-    /// look at whose certificate it is, so the server's own key is no worse.
-    pub is_bare: bool = false
+    /// Whether it's under TLS, and whether nobody checked whose certificate that is.
+    is_secured: bool = false
+    pub is_unchecked: bool = false
+    has_switched: bool = false
     pub ways: Ways = Ways {}
     challenge: List<u8> = []
     plugin: String = ""
@@ -617,6 +625,18 @@ impl Talk {
                 self.stage = Stage.Idle
                 return Move.Done
             }
+            if self.stage == Stage.Switching {
+                // The server says nothing until TLS has begun, so whatever is there isn't the server's.
+                if self.got.len() > self.at {
+                    self.broken = "The database at {self.host} sent more than was asked before the encryption began, which anybody on the way could have done"
+                    continue
+                }
+                if not self.has_switched {
+                    self.has_switched = true
+                    return Move.Encrypt
+                }
+                return Move.More
+            }
             let packet = self.next_packet() else return Move.More
             self.hear(packet)
         }
@@ -785,6 +805,8 @@ impl Talk {
             return
         }
         match self.stage {
+            // `go_on` says what's wrong with a packet that comes before TLS does.
+            Switching => {},
             Greeting => self.greeted(packet),
             Login => self.logging_in(first, packet),
             Key => self.got_key(packet),
@@ -916,23 +938,14 @@ impl Talk {
             self.broken = "the server is older than MySQL 4.1"
             return
         }
-        if can & HAS_TLS != 0 {
-            match self.login.secrecy.copy() {
-                Off => {},
-                // One that's needed is refused before there's a connection.
-                Needed(_) => {},
-                Wanted(setting) => {
-                    self.broken = "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {setting}"
-                    return
-                },
-                Unsaid => {
-                    if self.reach == Reach.Far {
-                        self.broken = self.bare_words()
-                        return
-                    }
-                    self.is_bare = true
-                },
-            }
+        let is_offered = can & HAS_TLS != 0
+        var unmet = String()
+        if let Needed(setting) = self.login.secrecy {
+            if not is_offered { unmet = setting.copy() }
+        }
+        if not unmet.is_empty() {
+            self.broken = "The database at {self.host} can't encrypt the connection, and the settings ask for it with {unmet}"
+            return
         }
 
         var wants = LONG_FLAGS | VERSION_41 | TRANSACTIONS | SAFE_PASSWORD | MANY_RESULTS | PASSWORD_PLUGINS
@@ -946,6 +959,18 @@ impl Talk {
             wants |= WITH_DATABASE
         }
         self.can = wants & can
+        if is_offered and self.login.secrecy != Secrecy.Off {
+            // The start of what it says of itself asks for TLS, and the whole goes once that's there.
+            self.can |= HAS_TLS
+            let start = self.opening()
+            self.put(start)
+            self.stage = Stage.Switching
+            return
+        }
+        self.log_in()
+    }
+
+    fn opening(self) -> List<u8> {
         var out: List<u8> = []
         put_u32_le(mut out, self.can)
         put_u32_le(mut out, LARGEST)
@@ -953,6 +978,28 @@ impl Talk {
         for _ in 0..23 {
             out.push(0)
         }
+        return out
+    }
+
+    /// The connection is under TLS now, and whether anybody checked whose certificate that is.
+    pub fn secured(mut self, is_checked: bool) {
+        self.is_secured = true
+        self.is_unchecked = not is_checked
+        self.log_in()
+    }
+
+    /// Whether the settings ask for a check of the server's certificate.
+    pub fn checks(self) -> bool {
+        return self.login.checks
+    }
+
+    /// It didn't get there, and never goes on in the clear.
+    pub fn unsecured(mut self) {
+        self.broken = "No secure connection to the database at {self.host}: its certificate isn't signed by anybody who's trusted, is for another name or is out of date"
+    }
+
+    fn log_in(mut self) {
+        var out = self.opening()
         out.extend(self.login.user.to_bytes())
         out.push(0)
         if not knows(self.plugin) {
@@ -975,14 +1022,9 @@ impl Talk {
         self.stage = Stage.Login
     }
 
-    /// What's wrong with a connection that isn't encrypted.
-    pub fn bare_words(self) -> String {
-        let where_to = if self.place.is_empty() { self.host.copy() } else { self.place.copy() }
-        let start = "The database at {where_to} can encrypt the connection, but Calcite can't do that yet."
-        if self.place.is_empty() {
-            return "{start} Without that it only connects on the same machine and in a private network, and this server is too old to say where the connection went. Update Calcite, or set useSSL=false in the plugin's database settings."
-        }
-        return "{start} Anyone on the way there could get at the password and the data. If that's fine, set useSSL=false in the plugin's database settings."
+    /// What to say of a connection in a private network whose certificate nobody checked.
+    pub fn unchecked_words(self) -> String {
+        return "The connection to the database at {self.place} is encrypted, but nobody checks whose certificate it has, as the settings don't ask for that. Anyone in that private network could stand in for the database"
     }
 
     // MariaDB's versions begin with 5.5.5- or a number over 9, and it has no such order.
@@ -991,9 +1033,18 @@ impl Talk {
     }
 
     // What goes with the way it says it. A password under SHA-256 alone has no proof: it goes under the
-    // server's key.
+    // server's key, or under TLS as it is.
     fn first_proof(self) -> List<u8> {
-        return if self.plugin == SHA256 { [0] } else { proof(self.plugin, self.login.password, self.challenge) }
+        if self.plugin == SHA256 {
+            return if self.is_secured and not self.login.password.is_empty() { self.whole_password() } else { [0] }
+        }
+        return proof(self.plugin, self.login.password, self.challenge)
+    }
+
+    fn whole_password(self) -> List<u8> {
+        var word = self.login.password.to_bytes()
+        word.push(0)
+        return word
     }
 
     fn logging_in(mut self, first: u8, packet: List<u8>) {
@@ -1012,7 +1063,7 @@ impl Talk {
                 var challenge = s.rest()
                 challenge.truncate(challenge.len().min(20))
                 self.challenge = challenge
-                if self.plugin == SHA256 and not self.login.password.is_empty() {
+                if self.plugin == SHA256 and not self.login.password.is_empty() and not self.is_secured {
                     self.ask_key(1)
                 } else {
                     let word = self.first_proof()
@@ -1022,7 +1073,12 @@ impl Talk {
             MORE_START => {
                 // 3: the server knew the password, and says so. 4: it has to have all of it.
                 if packet.len() > 1 and packet[1] == 4 {
-                    self.ask_key(2)
+                    if self.is_secured {
+                        let word = self.whole_password()
+                        self.put(word)
+                    } else {
+                        self.ask_key(2)
+                    }
                 }
             },
             _ => self.broken = "the server's answer to the password isn't one of the protocol's",
@@ -1030,7 +1086,7 @@ impl Talk {
     }
 
     fn ask_key(mut self, how: u8) {
-        if self.login.takes_key or self.is_bare {
+        if self.login.takes_key {
             self.put([how])
             self.stage = Stage.Key
         } else {
@@ -1047,8 +1103,7 @@ impl Talk {
                 inner.push_str(line.trim())
             }
         }
-        var word = self.login.password.to_bytes()
-        word.push(0)
+        let word = self.whole_password()
         self.broken = "the server's public key can't be read"
         let der = from_base64(inner) else return
         let key = read_public(der) else return
