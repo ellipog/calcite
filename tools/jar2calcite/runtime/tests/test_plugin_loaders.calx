@@ -1,0 +1,129 @@
+// What little is left on Paper 26.4.1 of loading and timing plugins the older way, and the class loader a
+// plugin finds itself by (CAL-2839).
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ASYNC_PLAYER_CHAT_EVENT, CUSTOM_TIMINGS_HANDLER, EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_COMMAND_PREPROCESS_EVENT, TIMED_REGISTERED_LISTENER}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.loaders.{loader_numbered}
+import jrt.object.{text_of}
+import jrt.plugin_loaders
+import jrt.plugins
+import jrt.timed_listeners
+import jrt.vm.{Vm}
+
+fn main() {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String("name: Old\nversion: 1.0\nmain: a.Main\n").to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    made_events(mut vm)
+    class_loader(mut vm)
+    timed(mut vm)
+    println("plugin_loaders: all passed")
+}
+
+fn said(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn typed(vm: mut Vm) -> Ref {
+    let event = vm.new_object(PLAYER_COMMAND_PREPROCESS_EVENT)
+    let line = vm.new_text("/kit a")
+    events.init_typed(mut vm, event, NULL, line)!
+    return event
+}
+
+fn chatted(vm: mut Vm, is_async: bool) -> Ref {
+    let event = vm.new_object(ASYNC_PLAYER_CHAT_EVENT)
+    let words = vm.new_text("Hi")
+    let to = vm.new_list([])
+    events.init_chat(mut vm, event, is_async, NULL, words, to)!
+    assert(events.get_recipients(vm, event)! == to, "who gets it")
+    return event
+}
+
+fn made_events(vm: mut Vm) {
+    let event = typed(mut vm)
+    let line = events.get_text(vm, event)!
+    assert(said(mut vm, line) == "/kit a" and vm.peek_i(event, events.CANCELLED) == 0, "a command of a plugin's own")
+    let chat = chatted(mut vm, true)
+    let words = events.get_text(vm, chat)!
+    let format = events.get_format(vm, chat)!
+    assert(said(mut vm, words) == "Hi" and said(mut vm, format) == "<%1$s> %2$s", "a message of its own")
+    assert(vm.peek_i(chat, events.ASYNC) == 1, "off the main thread")
+}
+
+fn class_loader(vm: mut Vm) {
+    let loader = loader_numbered(mut vm, 0)!
+    assert(plugin_loaders.plugin_of(mut vm, loader)! == NULL, "there's no plugin yet")
+    let before = plugin_loaders.configuration(mut vm, loader)!
+    assert(vm.text(vm.peek_r(before, 0))! == "Old", "but its description")
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, plugin)!
+    assert(plugin_loaders.plugin_of(mut vm, loader)! == plugin, "the plugin")
+    assert(plugin_loaders.configuration(mut vm, loader)! == plugins.get_description(vm, plugin)!, "and its own description")
+    let there = vm.new_text("org.bukkit.Location")
+    let found = plugin_loaders.load_class(mut vm, loader, there, true, false, false)!
+    assert(vm.class_name(vm.peek_i(found, 0)) == "org.bukkit.Location", "a class of the server's")
+    let nothing = vm.new_text("a.Nothing")
+    let err(e) = plugin_loaders.load_class(mut vm, loader, nothing, true, true, true) else panic("there's no such class")
+    let why = vm.caught(e)
+    assert(said(mut vm, why) == "java.lang.ClassNotFoundException: a.Nothing", "as any loader says it")
+}
+
+fn heard(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.host.done.push(vm.class_name(vm.class_at(event)))
+    vm.host.clock += 2
+}
+
+// Without a plugin's own classes the listener's class is asked here.
+fn call_listener(vm: mut Vm, r: Ref, event: Ref) ! Thrown {
+    try timed_listeners.call(mut vm, r, event)
+}
+
+fn kind_of(vm: Vm, r: Ref) -> String {
+    let kind = timed_listeners.get_kind(vm, r)!
+    return if kind == NULL { "null" } else { vm.class_name(vm.peek_i(kind, 0)) }
+}
+
+fn timed(vm: mut Vm) {
+    vm.hooks.execute_event = heard
+    vm.hooks.call_listener = call_listener
+    let r = vm.new_object(TIMED_REGISTERED_LISTENER)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "HIGH")
+    let name = vm.new_text("Old")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    plugins.load(mut vm, plugin)
+    assert(plugins.enable(mut vm, plugin), "the plugin is enabled")
+    timed_listeners.init(mut vm, r, listener, executor, priority, plugin, false)!
+    assert(events.priority_of(mut vm, r)! == priority and events.listener_of(vm, r)! == listener, "it's a listener like any")
+    assert(kind_of(vm, r) == "null" and timed_listeners.get_count(vm, r)! == 0, "nothing came")
+
+    // Through the list of an event, as the server calls it.
+    let list = events.list_of(mut vm, PLAYER_COMMAND_PREPROCESS_EVENT)
+    events.register_one(mut vm, list, r)!
+    vm.host.done.clear()
+    let one = typed(mut vm)
+    events.fire(mut vm, one)!
+    assert(vm.host.done == ["org.bukkit.event.player.PlayerCommandPreprocessEvent"], "it's called: {vm.host.done}")
+    assert(timed_listeners.get_count(vm, r)! == 1 and kind_of(vm, r) == "org.bukkit.event.player.PlayerCommandPreprocessEvent", "and counts")
+    assert(not timed_listeners.is_mixed(vm, r)! and timed_listeners.get_total(vm, r)! == 2000000, "and times")
+
+    let chat = chatted(mut vm, false)
+    timed_listeners.call(mut vm, r, chat)!
+    assert(timed_listeners.is_mixed(vm, r)! and timed_listeners.get_count(vm, r)! == 2, "another kind")
+    assert(kind_of(vm, r) == "org.bukkit.event.player.PlayerEvent", "what both are: {kind_of(vm, r)}")
+
+    let elsewhere = chatted(mut vm, true)
+    timed_listeners.call(mut vm, r, elsewhere)!
+    assert(vm.host.done.len() == 3 and timed_listeners.get_count(vm, r)! == 2, "one of another thread isn't counted")
+    timed_listeners.reset(mut vm, r)!
+    assert(timed_listeners.get_count(vm, r)! == 0 and timed_listeners.get_total(vm, r)! == 0, "from the start")
+
+    let timings = vm.new_object(CUSTOM_TIMINGS_HANDLER)
+    let called = vm.new_text("Old")
+    timed_listeners.init_timings(vm, timings, called)!
+    timed_listeners.time_nothing(vm, timings)!
+}
