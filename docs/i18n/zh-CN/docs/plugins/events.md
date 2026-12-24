@@ -467,7 +467,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | 否 | `entity`、`reason`、`why`?、`body`?、`world`?、`at`? |
-| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`direct`?、`amount`*、`knockback`* |
+| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`direct`?、`amount`*、`knockback`*, `gone`? |
 | `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
@@ -478,22 +478,22 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"player_equipment_changed"` | 否 | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | 否 | `entity`、`world`、`pos`、`state`、`dropped` |
 | `"projectile_hit"` | 是 | `projectile`、`entity`?、`pos`? |
-| `"explosion"` | 是 | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*? |
-| `"explosion_blocks"` | 是 | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
+| `"explosion"` | 是 | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
+| `"explosion_blocks"` | 是 | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | 是 | `entity`、`target`*?、`was`?、`why`? |
-| `"entity_combust"` | 是 | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_combust"` | 是 | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | 是 | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | 是 | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | 否 | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
-| `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
+| `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
 | `"entity_leash"` | 是 | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | 是 | `entity`, `owner` |
 | `"creeper_charge"` | 是 | `entity`, `bolt`? |
-| `"entity_knockback"` | 是 | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
+| `"entity_knockback"` | 是 | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`*, `gone`? |
 | `"item_despawn"` | 是 | `entity`, `at` |
 | `"item_merge"` | 是 | `entity`, `target` |
-| `"potion_splash"` | 是 | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
+| `"potion_splash"` | 是 | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`?, `gone`? |
 | `"entity_breed"` | 是 | `entity`, `mother`, `father`, `breeder`?, `xp`* |
 | `"player_totem"` | 否 | `player`, `hand`?, `saves`* |
 | `"slime_split"` | 是 | `body`, `world`, `count`* |
@@ -507,6 +507,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"portal_use"` | 是 | `entity`、`from`、`to`*、`kind`?、`at`*?、`search_radius`*?、`creates`*?、`creation_radius`*? |
 
 `"entity_add"`、`"entity_remove"`、`"vehicle_move"` 和 `"portal_touch"` 在刻结束时触发，针对这一刻里发生的事。`"entity_remove"` 的实体此时已经不在，请读取 `body`。与 `"entity_spawn"` 不同，随区块加载或来自其他维度的实体也会触发 `"entity_add"`。
+
+事件提到造成伤害的东西时，它可能已经不在了：击中目标的雪球、碎掉的药水、已爆炸的 TNT。这时用它的句柄调用什么也找不到，请在 `gone` 中读取它原来是什么。
 
 `"entity_air"`、`"vehicle_move"`、`"portal_touch"` 和 `"player_exhaustion"` 可能每刻都会为每个相关实体触发。请让这些处理程序尽快完成。
 

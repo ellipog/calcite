@@ -436,6 +436,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.21 以降のホストが送ります。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_death
 
@@ -530,6 +531,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。着火した TNT とエンドクリスタルは、この時点ではもうありません。1.21 以降のホストが送ります。 省略できます。 |
 | `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。1.21 以降のホストが送ります。 省略できます。 |
 | `fire` | `bool` | はい | ブロックを壊した場所に火を残すかどうか。1.21 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_target
 
@@ -1311,6 +1313,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 爆発したエンティティ（まだワールドにいる場合）。 省略できます。 |
 | `uuid` | `str` | いいえ | 爆発したエンティティの UUID。もういなくても、サーバーが把握していれば入ります。 省略できます。 |
 | `actor` | `nbt` | いいえ | 爆発を起こした者。サーバーが把握している場合に、`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## entity_change_block
 
@@ -1389,6 +1392,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `seconds` | `f32` | はい | 燃える秒数。防具で短くなる前の値です。 |
 | `by` | [`handle:entity`](README.md#handles) | いいえ | 火をつけたエンティティ。燃えているゾンビ、矢、雷など。 省略できます。 |
 | `why` | `str` | いいえ | `entity`、`fire`、`lava`、`sun` のいずれか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## player_fish
 
@@ -1498,6 +1502,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
 | `amount` | `f32` | はい | ダメージ。`breaks` が真のときは、変えても効果はありません。 |
 | `breaks` | `bool` | いいえ | 壊れる直前かどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## hanging_break
 
@@ -1515,6 +1520,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `direct` | [`handle:entity`](README.md#handles) | いいえ | `by` でない場合の、当たったもの。矢など。 省略できます。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージを受ける場合の、ダメージタイプ。 省略できます。 |
 | `item` | `bool` | いいえ | 額縁のアイテムだけが落とされ、額縁は残るかどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## entity_air
 
@@ -1589,6 +1595,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `why` | `str` | いいえ | どの攻撃でも起こる `hurt`、ダッシュやエンチャントで加わる `attack`、`sweep`、`shield`、矢そのものによる `projectile`、`explosion` のいずれか。 |
 | `strength` | `f64` | いいえ | 強さ。耐性で弱まる前の値です。 |
 | `push` | `vec3` | はい | 動きに加わる速度。1 tick あたりのブロック数です。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## client_payload
 
@@ -1782,6 +1789,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `put_out` | [`list:handle:entity`](README.md#handles) | はい | 燃えていて、水で火が消えるもの。 省略できます。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | はい | 水で空気が回復するウーパールーパー。 省略できます。 |
 | `cloud` | [`handle:entity`](README.md#handles) | いいえ | 残留ポーションが残す雲。まだワールドにはありません。ハンドラーで変更できます。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## entity_breed
 

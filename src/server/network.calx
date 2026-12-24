@@ -4160,6 +4160,31 @@ fn note_direct(fields: mut JavaHashMap<String, Tag>, direct: i32, cause: i32) {
     if direct >= 0 and direct != cause { fields.insert(String("direct"), Tag.Long(i64.wrap(mob_handle(direct)))) }
 }
 
+// The events that may name what went as it did what they tell of (CAL-2835).
+const TELLS_PASSED: [u32; 8] = [EVENT_ENTITY_DAMAGE, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_COMBUST, EVENT_POTION_SPLASH, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE]
+
+// Puts those that the event's `fields` name and that went as they did what it tells of among them,
+// `gone`, as `list` kept them: a snowball that hit, a potion that broke, TNT that went off (CAL-2835).
+// `world` is the handle of the world they were in.
+fn note_gone(fields: mut JavaHashMap<String, Tag>, list: Entities, world: u64) {
+    if list.passed.is_empty() { return }
+    var gone = List<Tag>()
+    for (id, saved) in list.passed {
+        let raw = Tag.Long(i64.wrap(mob_handle(id)))
+        var is_named = false
+        for (_, value) in fields {
+            if value == raw { is_named = true }
+        }
+        if not is_named or list.place(id) != none { continue }
+        var one = JavaHashMap<String, Tag>()
+        one.insert(String("entity"), raw)
+        one.insert(String("world"), Tag.Long(i64.wrap(world)))
+        one.insert(String("body"), saved.copy())
+        gone.push(Tag.Compound(one))
+    }
+    if not gone.is_empty() { fields.insert(String("gone"), Tag.List(gone)) }
+}
+
 // The motion the handlers of an `entity_knockback` leave what moved as `was` and was to move as `to`:
 // as it moved where one cancelled it, and `answer`, what it was to be before them, where they changed
 // nothing.
@@ -4210,7 +4235,13 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     if turn.driver.host.bindings.service_ctx != 0 { return none }
     let world = frame.worlds.value[d].0
     if world == 0 { return none }
-    let ok(input) = frame_event(fields) else return none
+    var told = fields
+    if turn.entities != 0 {
+        let es = unsafe { level_entities_at(turn.entities) }
+        note_gone(mut told, es.value.list, world)
+        unsafe { _ = es.into_ptr() }
+    }
+    let ok(input) = frame_event(told) else return none
     let (cx, cz) = (mth_floor(victim.x) >> 4, mth_floor(victim.z) >> 4)
     let owners = lent_chunks(frame.owners.copy(), d, [(cx, cz)])
     var owned = false
@@ -4266,7 +4297,7 @@ fn turn_reads(turn: GoalTurn, raw: u64, id: i32) -> bool {
     if raw != mob_handle(id) { return true }
     if turn.entities == 0 { return false }
     let es = unsafe { level_entities_at(turn.entities) }
-    let has = es.value.list.place(id) != none
+    let has = es.value.list.place(id) != none or es.value.list.passed.contains(id)
     unsafe { _ = es.into_ptr() }
     return has
 }
@@ -42025,7 +42056,9 @@ impl Network {
             some(cx_cb_27956) => { let c = cx_cb_27956.value else panic("empty conn"); (plugin_player(c), c.player.dim) },
             none => return missed_player_event(event),
         }
-        let input = match frame_event(fields) {
+        var told = fields
+        self.note_gone_in(mut told, player_dim)
+        let input = match frame_event(told) {
             ok(bytes) => bytes,
             err(_) => return missed_player_event(event),
         }
@@ -42495,6 +42528,14 @@ impl Network {
         return BrewDecision()
     }
 
+    // `note_gone` of the entities of the level `d`, where they aren't lent out.
+    fn note_gone_in(self, fields: mut JavaHashMap<String, Tag>, d: usize) {
+        if d >= self.entities.len() { return }
+        if let bx = self.entities[d] {
+            if let es = bx.value { if not es.list.passed.is_empty() { note_gone(mut fields, es.list, self.plugin_world_handle(d)) } }
+        }
+    }
+
     fn entity_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, entity: EntitySnapshot, client: u64 = 0) -> EventOutcome {
         return self.located_region_event(d, event, fields, i32.saturate(entity.x.floor()), i32.saturate(entity.z.floor()), some(entity), client)
     }
@@ -42606,7 +42647,9 @@ impl Network {
     // Those of the chunks `lend`, the first the event's, that no region owns have one for the event,
     // so what it's about can be read there (CAL-2763).
     fn located_region_event(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32, entity: EntitySnapshot?, client: u64, lend: List<(i32, i32)> = []) -> EventOutcome {
-        let ok(input) = frame_event(fields) else return EventOutcome()
+        var told = fields
+        self.note_gone_in(mut told, d)
+        let ok(input) = frame_event(told) else return EventOutcome()
         let slots = self.by_joining()
         var joined = List<usize>()
         let (directory, laid) = self.player_directory(slots, false, mut joined, true)
@@ -63884,6 +63927,8 @@ impl Network {
             }
             es.list.pearl_owners = owners
             es.list.pearls_vanish = self.world.pearls_vanish
+            es.list.notes_passed = self.dry == none and TELLS_PASSED.any(|event| self.plugins_listen(event))
+            if not es.list.passed.is_empty() { es.list.passed.clear() }
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
             es.list.asks_trips = self.dry == none and self.plugins_listen(EVENT_PORTAL_USE)
             es.list.asks_targets = self.dry == none and self.plugins_listen(EVENT_ENTITY_TARGET)
@@ -160630,7 +160675,7 @@ impl Network {
         if self.slot_of_entity(source.cause) != none { return self.entity_interact_handle(source.cause) }
         let level = self.entities[con.player.dim] else return none
         let es = level.value else return none
-        if es.list.place(source.cause) == none { return none }
+        if es.list.place(source.cause) == none and not es.list.passed.contains(source.cause) { return none }
         return some(mob_handle(source.cause))
     }
 
