@@ -1,0 +1,524 @@
+// Anvils plugins make themselves, as the library AnvilGUI does in many of them, against the stand-in host.
+// The hooks here play what such a plugin's class does.
+import code.{start}
+import jrt.bags.{Bag}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{plain}
+import jrt.classes.{ANVIL_MENU, CLIENTBOUND_CONTAINER_CLOSE_PACKET, CLIENTBOUND_OPEN_SCREEN_PACKET, EVENT_PRIORITY, INVENTORY_CLOSE_EVENT, INVENTORY_OPEN_EVENT, JAVA_PLUGIN, MINECRAFT_BLOCK_POS, OBJECT, PREPARE_ANVIL_EVENT}
+import jrt.craft_events
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories
+import jrt.menu_events
+import jrt.menus
+import jrt.minecraft_anvils as anvils
+import jrt.minecraft_handles as handles
+import jrt.minecraft_items as mc_items
+import jrt.minecraft_levels as levels
+import jrt.minecraft_menus as mc_menus
+import jrt.minecraft_places as places
+import jrt.minecraft_entity_packets as entity_packets
+import jrt.minecraft_text as mc_text
+import jrt.object.{text_of}
+import jrt.outside.{Uuid}
+import jrt.players.{player_ref, uuid_of}
+import jrt.plugins
+import jrt.slots.{new_item, stack_of, stacks_in}
+import jrt.stack.{Stack}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Anvils
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("numbers_for_menus", numbers_for_menus),
+        ("one_that_opens", one_that_opens),
+        ("a_name_typed", a_name_typed),
+        ("a_price", a_price),
+        ("closed_by_its_player", closed_by_its_player),
+        ("closed_by_its_plugin", closed_by_its_plugin),
+        ("over_another", over_another),
+        ("one_with_nothing_of_its_own", one_with_nothing_of_its_own),
+        ("one_that_gives_back", one_that_gives_back),
+        ("slots_of_the_games_own", slots_of_the_games_own),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_anvils: all passed")
+}
+
+fn want(faults: mut List<String>, is_right: bool, otherwise: String) {
+    if not is_right {
+        faults.push(otherwise.copy())
+    }
+}
+
+fn same(faults: mut List<String>, got: List<String>, all: List<str>, about: str) {
+    if got != all.map(|w| String(w)) {
+        faults.push("{about}: {got}")
+    }
+}
+
+fn server() -> (Vm, Ref) {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let who = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    vm.host.packets.entries.insert("menu minecraft:anvil", 8)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    let ann = player_ref(mut vm, who)
+    vm.hooks.has_own_result = yes
+    vm.hooks.has_own_removed = yes
+    vm.hooks.has_own_clear = yes
+    vm.hooks.create_result = as_it_is
+    vm.hooks.menu_removed = no_word
+    vm.hooks.clear_container = no_slots
+    return (vm, ann)
+}
+
+fn yes(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    let class = try vm.class_of(o)
+    _ = vm.class_object(class)
+    return 1
+}
+
+fn no(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    let class = try vm.class_of(o)
+    _ = vm.class_object(class)
+    return 0
+}
+
+/// What AnvilGUI's class does for `createResult`: what's in the first slot is what it makes, for nothing.
+fn as_it_is(vm: mut Vm, menu: Ref) ! Thrown {
+    vm.host.bags.done.push("works it out")
+    let makes = try anvils.slot_at(mut vm, menu, 2)
+    if not try anvils.slot_has_item(mut vm, makes) {
+        let first = try anvils.slot_at(mut vm, menu, 0)
+        let there = try anvils.slot_item(mut vm, first)
+        let copy = try mc_items.copy_of(mut vm, there)
+        try anvils.set_slot(mut vm, makes, copy)
+    }
+    let cost = try anvils.cost(mut vm, menu)
+    try anvils.set_cost(mut vm, cost, 0)
+    try mc_menus.send_all(mut vm, menu)
+    try anvils.broadcast(vm, menu)
+}
+
+fn no_word(vm: mut Vm, _menu: Ref, _player: Ref) ! Thrown {
+    vm.host.bags.done.push("removed")
+}
+
+fn no_slots(vm: mut Vm, _menu: Ref, _player: Ref, _slots: Ref) ! Thrown {
+    vm.host.bags.done.push("cleared")
+}
+
+fn who_is(vm: Vm) -> Uuid {
+    return vm.host.player_with(1) ?? Uuid { most: 0, least: 0 }
+}
+
+// What the plugin did, on the server and by its listeners, in order.
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.bags.done.copy()
+    vm.host.bags.done.clear()
+    return all.map(|line| line.replace(who_is(vm).text(), "Ann"))
+}
+
+fn text(vm: mut Vm, words: str) -> Ref {
+    let held = vm.new_text(String(words))
+    return mc_text.literal(mut vm, held)!
+}
+
+/// The menu as AnvilGUI makes it, with `left` in its first slot: its class's constructor.
+fn anvil(vm: mut Vm, ann: Ref, title: str, left: Stack) -> Ref {
+    let handle = handles.get_handle(mut vm, ann)!
+    let id = mc_menus.next_counter(mut vm, handle)!
+    let items = mc_menus.items_of(mut vm, handle)!
+    let world = overworld(mut vm)
+    let level = levels.level_of(mut vm, world)!
+    let pos = vm.new_object(MINECRAFT_BLOCK_POS)
+    places.init_pos(mut vm, pos, 0, 0, 0)
+    let access = anvils.new_access(mut vm, level, pos)!
+    let menu = vm.new_object(ANVIL_MENU)
+    anvils.new_anvil(mut vm, menu, id, items, access)!
+    anvils.set_check_reachable(mut vm, menu, false)!
+    let words = text(mut vm, title)
+    anvils.set_title(mut vm, menu, words)!
+    if not left.is_empty() {
+        let top = top_of(mut vm, menu)
+        let item = new_item(mut vm, left.copy())
+        inventories.set_item(mut vm, top, 0, item)!
+    }
+    return menu
+}
+
+fn overworld(vm: mut Vm) -> Ref {
+    return world_ref(mut vm, "minecraft:overworld")
+}
+
+fn top_of(vm: mut Vm, menu: Ref) -> Ref {
+    let view = anvils.bukkit_view(mut vm, menu)!
+    return menus.get_top(vm, view)!
+}
+
+fn send(vm: mut Vm, ann: Ref, packet: Ref) {
+    let handle = handles.get_handle(mut vm, ann)!
+    let connection = handles.connection(mut vm, handle)!
+    handles.send(mut vm, connection, packet)!
+}
+
+fn screen(vm: mut Vm, id: i32, title: str) -> Ref {
+    let packet = vm.new_object(CLIENTBOUND_OPEN_SCREEN_PACKET)
+    let kind = mc_menus.menu_type(mut vm, "ANVIL")!
+    let words = text(mut vm, title)
+    mc_menus.new_open_screen(mut vm, packet, id, kind, words)!
+    return packet
+}
+
+/// How AnvilGUI opens it.
+fn open(vm: mut Vm, ann: Ref, menu: Ref, title: str) {
+    let handle = handles.get_handle(mut vm, ann)!
+    mc_menus.tell_closing(mut vm, handle)!
+    mc_menus.close_quietly(mut vm, handle)!
+    let id = mc_menus.container_id(vm, menu)!
+    let packet = screen(mut vm, id, title)
+    send(mut vm, ann, packet)
+    mc_menus.set_container_menu(mut vm, handle, menu)!
+    mc_menus.init_menu(vm, handle, menu)!
+}
+
+/// And how it closes it.
+fn close(vm: mut Vm, ann: Ref, menu: Ref) {
+    let handle = handles.get_handle(mut vm, ann)!
+    mc_menus.tell_closing(mut vm, handle)!
+    mc_menus.close_quietly(mut vm, handle)!
+    let theirs = mc_menus.inventory_menu(mut vm, handle)!
+    mc_menus.set_container_menu(mut vm, handle, theirs)!
+    let packet = vm.new_object(CLIENTBOUND_CONTAINER_CLOSE_PACKET)
+    let id = mc_menus.container_id(vm, menu)!
+    entity_packets.new_container_close(mut vm, packet, id)
+    send(mut vm, ann, packet)
+}
+
+fn listen(vm: mut Vm, class: i32) {
+    vm.hooks.execute_event = on_menu
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let name = vm.new_text("Anvils")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+fn on_menu(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(try vm.class_of(event))
+    let view = try menus.event_view(vm, event)
+    let title = try menus.get_title(mut vm, view)
+    let title_text = try text_of(mut vm, title)
+    let top = try menus.event_inventory(vm, event)
+    let there = shown(stacks_in(mut vm, top))
+    let why = if vm.is_a(event, INVENTORY_CLOSE_EVENT) { " {try constant_name(vm, vm.peek_r(event, 2))}" } else { "" }
+    vm.host.bags.done.push("{class[class.find_last(".")! + 1..]} {title_text}{why} [{there}]")
+}
+
+fn shown(all: List<Stack?>) -> String {
+    return all.map(|s| if let there = s { one(there) } else { String("-") }).join(" ")
+}
+
+// An item with its name, if it has one.
+fn one(s: Stack) -> String {
+    let id = s.id.trim_prefix("minecraft:")
+    let name = if let String(n) = s.part("custom_name") ?? Tag.End { "={n}" } else { String() }
+    return "{id}*{s.count}{name}"
+}
+
+fn info(vm: Vm, more: str) -> Happening {
+    let number = vm.host.bags.menu(who_is(vm))!.number
+    let Compound(fields) = parse_snbt("\{player:1L,info:\{number:{number}L,menu:\"minecraft:anvil\",size:3{more}\}\}")! else return Happening { fields: LinkedMap() }
+    return Happening { fields: fields }
+}
+
+/// The server has worked out what's in the anvil, which it says of no item here.
+fn worked(vm: mut Vm, more: str) {
+    let e = info(vm, more)
+    anvils.worked(mut vm, e)
+}
+
+fn in_menu(vm: Vm) -> String {
+    let all = vm.host.bags.slots(Bag.Menu(who_is(vm)))
+    return shown(all[..3].copy())
+}
+
+fn empty_slot(vm: mut Vm, at: i32) {
+    let who = who_is(vm)
+    vm.host.bags.put(Bag.Menu(who), at, none)
+}
+
+fn carried(vm: Vm) -> String {
+    return vm.host.bags.slots(Bag.Player(who_is(vm))).filter(|s| s != none).map(|s| one(s!)).join(" ")
+}
+
+/// The player closes it, with what the server had in it by then.
+fn walks_away(vm: mut Vm) {
+    var e = info(vm, "")
+    let was = vm.host.bags.slots(Bag.Menu(who_is(vm)))[..3].copy()
+    vm.host.bags.shut.insert(9, was)
+    _ = vm.host.bags.menus.remove(who_is(vm).text())
+    e.fields.insert("inventory", Tag.Long(9))
+    e.fields.insert("reason", Tag.String("player"))
+    menu_events.closed_by(mut vm, e)
+}
+
+/// The numbers go from 1 to 100, and one asked for again before any menu opens is the one after.
+fn numbers_for_menus(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let handle = handles.get_handle(mut vm, ann)!
+    let first = mc_menus.next_counter(mut vm, handle)!
+    let second = mc_menus.next_counter(mut vm, handle)!
+    let name = vm.new_text("Box")
+    let inventory = inventories.create_named(mut vm, NULL, 27, name)!
+    _ = menus.open_inventory(mut vm, ann, inventory)!
+    let third = mc_menus.next_counter(mut vm, handle)!
+    want(mut faults, first == 1 and second == 2 and third == 2, "{first} {second} {third}")
+    vm.host.bags.last_ids.insert(who_is(vm).text(), 100)
+    let next = mc_menus.next_counter(mut vm, handle)!
+    want(mut faults, next == 1, "after 100 came {next}")
+}
+
+/// Its packet opens the server's, once, with the plugin's items and what its class makes of them.
+fn one_that_opens(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_OPEN_EVENT)
+    let menu = anvil(mut vm, ann, "Name it", Stack.new("minecraft:paper", 1))
+    want(mut faults, mc_menus.container_id(vm, menu)! == 1, "its number")
+    want(mut faults, done(mut vm).is_empty(), "nothing happens as it's made")
+    open(mut vm, ann, menu, "Name it")
+    same(mut faults, done(mut vm), ["works it out", "station Ann minecraft:anvil at 0 0 0 titled kept"], "opening it")
+    want(mut faults, vm.host.packets.sent.is_empty(), "{vm.host.packets.sent.len()} packets sent")
+    let there = vm.host.bags.menu(who_is(vm))!
+    want(mut faults, there.id == 1 and plain(there.title) == "Name it", "{there.id} {there.title}")
+    want(mut faults, in_menu(vm) == "paper*1 - paper*1", in_menu(vm))
+    let handle = handles.get_handle(mut vm, ann)!
+    want(mut faults, mc_menus.container_menu(mut vm, handle)! == menu, "the menu they have open")
+    let view = menus.get_open_inventory(mut vm, ann)!
+    want(mut faults, menus.get_top(vm, view)! == top_of(mut vm, menu), "Bukkit's inventory of it")
+
+    // The same packet once more is a new title for the client, and goes there as it is.
+    let again = screen(mut vm, 1, "Another name")
+    send(mut vm, ann, again)
+    want(mut faults, vm.host.packets.sent.len() == 1 and done(mut vm).is_empty(), "a new title: {vm.host.packets.sent.len()}")
+    if let ok(_) = mc_menus.menu_type(mut vm, "NO_SUCH") { faults.push("a type that isn't there") }
+}
+
+/// What it makes stays what the class made of it, with the name that's typed.
+fn a_name_typed(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, PREPARE_ANVIL_EVENT)
+    let menu = anvil(mut vm, ann, "Name it", Stack.new("minecraft:paper", 1))
+    want(mut faults, anvils.typed_name(vm, menu)! == NULL, "a name before any")
+    open(mut vm, ann, menu, "Name it")
+    _ = done(mut vm)
+    // The server tells of what's in it as it opens, when it has made nothing of paper with no name.
+    empty_slot(mut vm, 2)
+    _ = done(mut vm)
+    worked(mut vm, "")
+    want(mut faults, in_menu(vm) == "paper*1 - paper*1", in_menu(vm))
+    want(mut faults, not done(mut vm).contains("works it out"), "it's worked out already as it opens")
+    empty_slot(mut vm, 2)
+    worked(mut vm, ",name:Home")
+    want(mut faults, in_menu(vm) == "paper*1 - paper*1=Home", in_menu(vm))
+    let typed = anvils.typed_name(vm, menu)!
+    want(mut faults, typed != NULL and vm.text(typed)! == "Home", "what was typed")
+    let e = info(vm, ",name:Home")
+    var reply = Reply()
+    craft_events.prepared(mut vm, e, mut reply)
+    let told = done(mut vm)
+    want(mut faults, reply.changes.is_empty() and told.contains("works it out") and not told.any(|t| t.contains("Prepare")), "{told}")
+    worked(mut vm, ",name:\" \"")
+    want(mut faults, in_menu(vm) == "paper*1 - paper*1", "with no name: {in_menu(vm)}")
+
+    // One that's named by the plugin goes to the client by its slot.
+    let slot = anvils.slot_at(mut vm, menu, 0)!
+    let item = anvils.slot_item(mut vm, slot)!
+    let which = mc_items.component_constant(mut vm, "CUSTOM_NAME")!
+    let name = text(mut vm, "Given")
+    _ = mc_items.set_component(mut vm, item, which, name)!
+    want(mut faults, in_menu(vm).starts_with("paper*1=Given"), in_menu(vm))
+}
+
+/// With a price, what it makes is gone once what it's made of is.
+fn a_price(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    vm.hooks.create_result = no_result
+    let menu = anvil(mut vm, ann, "Buy", Stack.new("minecraft:paper", 1))
+    let makes = anvils.slot_at(mut vm, menu, 2)!
+    let cost = anvils.cost(mut vm, menu)!
+    want(mut faults, cost == anvils.cost(mut vm, menu)!, "one object for its cost")
+    anvils.set_cost(mut vm, cost, 3)!
+    open(mut vm, ann, menu, "Buy")
+    let all = done(mut vm)
+    want(mut faults, all.contains("property Ann 0 3"), "{all}")
+    // The server's own way would ask for one level.
+    let who = who_is(vm)
+    vm.host.bags.set_property(who, 0, 1)
+    let book = new_item(mut vm, Stack.new("minecraft:book", 1))
+    let held = mc_items.from_bukkit(mut vm, book)!
+    anvils.set_slot(mut vm, makes, held)!
+    worked(mut vm, "")
+    worked(mut vm, ",name:a")
+    let (had, _) = (in_menu(vm), done(mut vm))
+    empty_slot(mut vm, 0)
+    worked(mut vm, ",name:a")
+    want(mut faults, had.starts_with("paper*1 - ") and in_menu(vm) == "- - -", "{had}, then {in_menu(vm)}")
+    want(mut faults, vm.host.bags.property(who, 0) == 3, "it costs {vm.host.bags.property(who, 0)}")
+}
+
+fn no_result(vm: mut Vm, _menu: Ref) ! Thrown {
+    vm.host.bags.done.push("works it out")
+}
+
+/// A plugin that keeps its items reads them after the player has closed it, and nobody gets them.
+fn closed_by_its_player(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    let menu = anvil(mut vm, ann, "Name it", Stack.new("minecraft:paper", 1))
+    open(mut vm, ann, menu, "Name it")
+    let top = top_of(mut vm, menu)
+    worked(mut vm, "")
+    worked(mut vm, ",name:Home")
+    _ = done(mut vm)
+    walks_away(mut vm)
+    same(mut faults, done(mut vm), ["InventoryCloseEvent Name it PLAYER [paper*1 - paper*1=Home]", "removed"], "closing it")
+    want(mut faults, shown(stacks_in(mut vm, top)) == "paper*1 - paper*1=Home", "kept: {shown(stacks_in(mut vm, top))}")
+    want(mut faults, carried(vm) == "", "Ann has {carried(vm)}")
+    let handle = handles.get_handle(mut vm, ann)!
+    let now = mc_menus.container_menu(mut vm, handle)!
+    want(mut faults, now == mc_menus.inventory_menu(mut vm, handle)!, "back to their own")
+}
+
+fn closed_by_its_plugin(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    let menu = anvil(mut vm, ann, "Name it", Stack.new("minecraft:paper", 1))
+    open(mut vm, ann, menu, "Name it")
+    let top = top_of(mut vm, menu)
+    _ = done(mut vm)
+    close(mut vm, ann, menu)
+    same(mut faults, done(mut vm), ["InventoryCloseEvent Name it UNKNOWN [paper*1 - paper*1]", "leave Ann", "removed"], "closing it")
+    want(mut faults, vm.host.packets.sent.len() == 1, "{vm.host.packets.sent.len()} packets, one to close it")
+    want(mut faults, shown(stacks_in(mut vm, top)) == "paper*1 - paper*1", "kept: {shown(stacks_in(mut vm, top))}")
+
+    // With the field alone it isn't told.
+    let other = anvil(mut vm, ann, "Another", Stack())
+    open(mut vm, ann, other, "Another")
+    _ = done(mut vm)
+    let handle = handles.get_handle(mut vm, ann)!
+    let theirs = mc_menus.inventory_menu(mut vm, handle)!
+    mc_menus.set_container_menu(mut vm, handle, theirs)!
+    same(mut faults, done(mut vm), ["leave Ann"], "only the field")
+    // It can't come back.
+    if let err(e) = mc_menus.set_container_menu(mut vm, handle, other) {
+        let o = vm.caught(e)
+        let words = vm.text(vm.peek_r(o, MESSAGE))!
+        want(mut faults, words.starts_with("Calcite can't"), words)
+    } else {
+        faults.push("one that was open opened again")
+    }
+}
+
+/// Over a plugin's own menu the client isn't told to close that.
+fn over_another(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm, INVENTORY_CLOSE_EVENT)
+    let name = vm.new_text("Box")
+    let inventory = inventories.create_named(mut vm, NULL, 27, name)!
+    _ = menus.open_inventory(mut vm, ann, inventory)!
+    _ = done(mut vm)
+    let menu = anvil(mut vm, ann, "Name it", Stack())
+    want(mut faults, mc_menus.container_id(vm, menu)! == 2, "its number")
+    open(mut vm, ann, menu, "Name it")
+    let all = done(mut vm)
+    want(mut faults, all.len() == 3 and all[0].starts_with("InventoryCloseEvent Box UNKNOWN") and all[1] == "leave Ann" and all[2] == "station Ann minecraft:anvil at 0 0 0 titled kept", "{all}")
+    // And a menu of the plugin's over it takes its place the same way.
+    _ = menus.open_inventory(mut vm, ann, inventory)!
+    let then = done(mut vm)
+    want(mut faults, then.len() == 4 and then[0] == "InventoryCloseEvent Name it OPEN_NEW [- - -]" and then[1] == "leave Ann" and then[2] == "removed", "{then}")
+}
+
+/// A class that says nothing of what it makes and what becomes of its items has the game's way.
+fn one_with_nothing_of_its_own(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    vm.hooks.has_own_result = no
+    vm.hooks.has_own_removed = no
+    vm.hooks.has_own_clear = no
+    let menu = anvil(mut vm, ann, "Plain", Stack.new("minecraft:paper", 1))
+    open(mut vm, ann, menu, "Plain")
+    same(mut faults, done(mut vm), ["station Ann minecraft:anvil at 0 0 0 titled"], "opening it")
+    worked(mut vm, ",name:Home")
+    want(mut faults, done(mut vm).is_empty(), "the server works out what it makes")
+    let top = top_of(mut vm, menu)
+    walks_away(mut vm)
+    want(mut faults, done(mut vm).is_empty() and shown(stacks_in(mut vm, top)) == "- - -", "the server gave it back: {shown(stacks_in(mut vm, top))}")
+}
+
+/// One whose `removed` goes on to the game's, with no `clearContainer` of its own.
+fn one_that_gives_back(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    vm.hooks.has_own_clear = no
+    vm.hooks.menu_removed = anvils.removed
+    vm.hooks.clear_container = anvils.clear_container
+    let menu = anvil(mut vm, ann, "Mine", Stack.new("minecraft:paper", 3))
+    open(mut vm, ann, menu, "Mine")
+    let top = top_of(mut vm, menu)
+    walks_away(mut vm)
+    want(mut faults, carried(vm) == "paper*3", "Ann has {carried(vm)}")
+    want(mut faults, shown(stacks_in(mut vm, top)) == "- - paper*3", "left: {shown(stacks_in(mut vm, top))}")
+}
+
+/// The slots of a menu the server opened.
+fn slots_of_the_games_own(faults: mut List<String>) {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let name = vm.new_text("Box")
+    let inventory = inventories.create_named(mut vm, NULL, 27, name)!
+    _ = menus.open_inventory(mut vm, ann, inventory)!
+    let handle = handles.get_handle(mut vm, ann)!
+    let menu = mc_menus.container_menu(mut vm, handle)!
+    let slot = anvils.slot_at(mut vm, menu, 4)!
+    want(mut faults, not anvils.slot_has_item(mut vm, slot)!, "nothing there")
+    let stone = new_item(mut vm, Stack.new("minecraft:stone", 5))
+    let held = mc_items.from_bukkit(mut vm, stone)!
+    anvils.set_slot(mut vm, slot, held)!
+    let there = inventories.get_item(mut vm, inventory, 4)!
+    want(mut faults, there != NULL and one(stack_of(vm, there)!) == "stone*5", "what's in the inventory")
+    want(mut faults, uuid_of(vm, ann)! == who_is(vm), "whose it is")
+}
