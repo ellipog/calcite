@@ -1,0 +1,180 @@
+module jrt.own_menus
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_CONTAINER_CLOSE_PACKET, INVENTORY_TYPE, SIMPLE_CONTAINER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{known}
+import jrt.game.{log_thrown}
+import jrt.happenings.{Happening}
+import jrt.inventories.{add_one, player_inventory}
+import jrt.menus.{tell_closed}
+import jrt.minecraft_entity_packets.{new_container_close}
+import jrt.minecraft_handles.{OF, OPEN_MENU, connection, handle_of, send}
+import jrt.minecraft_items.{around, item_in}
+import jrt.minecraft_menus.{CARRIED, CLIENT_ID, NEVER_OPEN, SERVER_NUMBER, close_quietly, is_own}
+import jrt.minecraft_stacks.{empty_stack}
+import jrt.players.{player_ref, uuid_of}
+import jrt.slots.{CUSTOM, KIND, KIND_REF, MOST, SIZE}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+
+// Menus that a plugin runs itself, as the library InvUI does: a class of its own on `AbstractContainerMenu`,
+// which it says a player has open. It sends their client what's in it by packets and takes what they do there
+// out of theirs. The server knows nothing of that: to it they have their own inventory open. So Bukkit's side
+// asks the object, whose view and whose carried item are the plugin's own, and what closes such a menu is here.
+
+//@ net/minecraft/world/inventory/AbstractContainerMenu.<init>(Lnet/minecraft/world/inventory/MenuType;I)V
+pub fn new_menu(vm: mut Vm, this: Ref, _kind: Ref, id: i32) {
+    vm.put_i(this, CLIENT_ID, id)
+    vm.put_l(this, SERVER_NUMBER, NEVER_OPEN)
+    vm.own_menu = some(open_now)
+    vm.sets_own = some(set_open)
+    vm.closes_own = some(close)
+}
+
+// The one a player has, or null. One of the server's that opened since is over it.
+fn open_now(vm: mut Vm, player: Ref) -> Ref ! Thrown {
+    let handle = try handle_of(mut vm, player)
+    let menu = vm.peek_r(handle, OPEN_MENU)
+    if not is_own(vm, menu) {
+        return NULL
+    }
+    let open = vm.host.bags.menu(try uuid_of(vm, player)) else return NULL
+    return if open.number == 0 { menu } else { NULL }
+}
+
+// For the field that says which menu a player has. That tells nobody, neither of the one they had nor of this.
+fn set_open(vm: mut Vm, handle: Ref, menu: Ref) ! Thrown {
+    let player = vm.peek_r(handle, OF)
+    if is_own(vm, menu) {
+        try close_quietly(mut vm, handle)
+        vm.put_r(menu, OF, player)
+        vm.put_r(handle, OPEN_MENU, menu)
+        return
+    }
+    if (try open_now(mut vm, player)) != NULL {
+        vm.put_r(handle, OPEN_MENU, NULL)
+        // Their client has the plugin's items where their own are.
+        let who = try uuid_of(vm, player)
+        vm.host.bags.resend(who)
+    }
+}
+
+fn close(vm: mut Vm, player: Ref, reason: String, tells: bool) -> bool ! Thrown {
+    let menu = try open_now(mut vm, player)
+    if menu == NULL {
+        return false
+    }
+    let view = try (vm.hooks.menu_view)(mut vm, menu)
+    if view != NULL {
+        tell_closed(mut vm, view, reason)
+    }
+    // A listener that closed it too, or opened another, has done what's left.
+    if (try open_now(mut vm, player)) != menu {
+        return true
+    }
+    let handle = try handle_of(mut vm, player)
+    if tells {
+        let packet = vm.new_object(CLIENTBOUND_CONTAINER_CLOSE_PACKET)
+        let id = vm.peek_i(menu, CLIENT_ID)
+        new_container_close(mut vm, packet, id)
+        let theirs = try connection(mut vm, handle)
+        try send(mut vm, theirs, packet)
+    }
+    try (vm.hooks.menu_removed)(mut vm, menu, handle)
+    vm.put_r(handle, OPEN_MENU, NULL)
+    let who = try uuid_of(vm, player)
+    vm.host.bags.resend(who)
+    return true
+}
+
+fn close_for(vm: mut Vm, e: Happening, reason: String, tells: bool) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    if let err(why) = close(mut vm, player, reason, tells) {
+        log_thrown(mut vm, "ERROR", "Could not close a plugin's menu", why)
+    }
+}
+
+/// A player went to another world, which closes what they have open before that's told.
+//@on player_change_world +AbstractContainerMenu.<init>
+pub fn left_world(vm: mut Vm, e: Happening) {
+    close_for(mut vm, e, String("UNLOADED"), true)
+}
+
+/// The server opens one of its own for them. `jrt.menu_events` does this first where a plugin hears of menus.
+//@on container_open +AbstractContainerMenu.<init>
+pub fn opened_another(vm: mut Vm, e: Happening) {
+    close_for(mut vm, e, String("OPEN_NEW"), false)
+}
+
+// What such a menu can have for its view.
+
+//@ net/minecraft/world/SimpleContainer.<init>(I)V
+pub fn new_container(vm: mut Vm, this: Ref, size: i32) {
+    vm.put_i(this, 0, size)
+}
+
+/// Bukkit's inventory with as many slots as the container has, all empty.
+//@ org/bukkit/craftbukkit/inventory/CraftInventory.<init>(Lnet/minecraft/world/Container;)V
+pub fn new_inventory(vm: mut Vm, this: Ref, container: Ref) ! Thrown {
+    try vm.not_null(container)
+    if vm.class_at(container) != SIMPLE_CONTAINER {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite has no Bukkit inventory over a container but a SimpleContainer")
+    }
+    let size = vm.peek_i(container, 0)
+    let chest = known(mut vm, INVENTORY_TYPE, "CHEST")
+    vm.set_data(this, Data.Refs([NULL; usize.wrap(size.max(0))]))
+    vm.put_i(this, KIND, CUSTOM)
+    vm.put_i(this, SIZE, size)
+    vm.put_i(this, MOST, 99)
+    vm.put_r(this, KIND_REF, chest)
+}
+
+// What a plugin's class can have its own of. These are the game's.
+
+/// Who had it gets back what they carry there, or it's dropped.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.removed(Lnet/minecraft/world/entity/player/Player;)V
+pub fn removed(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    let there = try (vm.hooks.carried)(mut vm, this)
+    if there == NULL {
+        return
+    }
+    var stack = try item_in(vm, there)
+    if stack.is_empty() {
+        return
+    }
+    let craft = try vm.get_r(player, OF)
+    let nothing = empty_stack(mut vm)
+    try (vm.hooks.set_carried)(mut vm, this, nothing)
+    let items = player_inventory(mut vm, craft)
+    stack.count = try add_one(mut vm, items, stack)
+    if stack.count > 0 {
+        let who = try uuid_of(vm, craft)
+        _ = vm.host.bags.toss(who, stack, false)
+    }
+}
+
+//@ net/minecraft/world/inventory/AbstractContainerMenu.getCarried()Lnet/minecraft/world/item/ItemStack;
+pub fn carried(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if is_own(vm, this) {
+        let had = vm.peek_r(this, CARRIED)
+        return if had == NULL { empty_stack(mut vm) } else { had }
+    }
+    let who = try uuid_of(vm, vm.peek_r(this, OF))
+    let stack = vm.host.bags.cursor(who) ?? Stack()
+    return around(mut vm, stack)
+}
+
+//@ net/minecraft/world/inventory/AbstractContainerMenu.setCarried(Lnet/minecraft/world/item/ItemStack;)V
+pub fn set_carried(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    try vm.not_null(this)
+    if is_own(vm, this) {
+        vm.put_r(this, CARRIED, item)
+        return
+    }
+    let stack = try item_in(vm, item)
+    let who = try uuid_of(vm, vm.peek_r(this, OF))
+    vm.host.bags.set_cursor(who, if stack.is_empty() { none } else { some(stack) })
+}

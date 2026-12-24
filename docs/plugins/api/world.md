@@ -323,7 +323,7 @@ Returns 0 on success.
 
 ## world_snapshot
 
-Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returns 0 on success.
 
 ## world_rollback
 
-Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call after `pending`. Reopen the world by name after completion. After `io_error` its files are as they were.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returns 0 on success.
 
 ## world_delete
 
-Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on, which is the default.
+Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call after `pending`. The template is unchanged. After `io_error` its files are as they were.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -730,7 +730,7 @@ What a feature, as a tree, would set at a place, without setting it. It comes ou
 | 587 | 1.23 | server | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | The position. |
 | `feature` | `str` | The feature's ID. |
+| `is_placed` | `bool` | Whether that's the ID of a placed feature, which picks its places around the position itself. |
 
-Result: `bytes`. An NBT compound: `placed`, 1 if it would be placed there, and `blocks`, X, Y, Z and the state of each block in turn.
+Result: `bytes`. An NBT compound: `placed`, 1 if it would be placed there, `blocks`, X, Y, Z and the state of each block in turn, `data`, a list of the block entities, each with `pos` and `data`, and `entities`, the entities' data.
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | An NBT compound whose `act` says what. `make` makes a map of `world`, a handle, about `x`, `z`, with its `scale`, `tracking` and `unlimited`, as `map_look` has them. `explore` makes one that shows the outlines of the ground, as an explorer map does, of `world` about `x`, `z` at `scale`. `set` gives the `map` those of `x`, `z`, `scale`, `world`, `tracking`, `unlimited` and `locked` that are there. `draw` says whether the plugin draws the `map` itself, `drawn`. The server sends nobody such a map: `map_wanted` asks the plugin for it, which shows it with `entity_act`'s `show_map`. |
 
 Result: `bytes`. An NBT compound with the number of the `map`.
+
+## structure_look
+
+What a structure made at a place would set in one chunk, without setting it. The structure is the one the world's seed gives that place, in any biome. Asked for its chunks one after another within a tick, it stays the same one, whose parts keep the height that the first chunk gave them. Chunks that aren't loaded count as air. Returns `not_found` for a structure there isn't, `bad_argument` for a place outside the world, and `budget_exceeded` for a chunk with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position. It starts in this position's chunk. |
+| `structure` | `str` | The structure's ID. |
+| `chunk_x` | `i32` | The chunk's X. Every chunk's answer has the `box`, also one that the structure isn't in. |
+| `chunk_z` | `i32` | The chunk's Z. |
+
+Result: `bytes`. An NBT compound: `placed`, 1 if the structure can be there, `box`, the lowest and the highest corner of all of it, and what it would set in the chunk: `blocks`, `data` and `entities` as `feature_look` has them.
 
 ## data_upgrade
 

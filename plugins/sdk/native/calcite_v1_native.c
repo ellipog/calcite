@@ -3904,12 +3904,12 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
     return t->world_change(t->host, ctx, world, act_ptr, act_len);
 }
 
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 587u || (size_t)t->struct_size < offsetof(CalciteHostV1, feature_look) + sizeof(t->feature_look) || t->feature_look == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->feature_look(t->host, ctx, world, pos_ptr, pos_len, feature_ptr, feature_len, out_ptr, out_cap);
+    return t->feature_look(t->host, ctx, world, pos_ptr, pos_len, feature_ptr, feature_len, is_placed, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap) {
@@ -4150,6 +4150,14 @@ int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->block_update(t->host, ctx, world, pos_ptr, pos_len, flags);
+}
+
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 624u || (size_t)t->struct_size < offsetof(CalciteHostV1, structure_look) + sizeof(t->structure_look) || t->structure_look == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->structure_look(t->host, ctx, world, pos_ptr, pos_len, structure_ptr, structure_len, chunk_x, chunk_z, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap) {

@@ -5,7 +5,8 @@
 /// whole, the world untouched, where a record doesn't read, the world isn't the journal's, or the
 /// data version isn't this server's. Also the journal's own writing: a file whose bytes haven't
 /// changed isn't written again, a base starts a new journal and removes the old, compaction keeps
-/// each file's last record, and a clean stop removes it all.
+/// each file's last record, a deleted world's records go with none of another's, and a clean stop
+/// removes it all.
 module test.rescue
 
 import java.uuid.{Uuid}
@@ -14,12 +15,14 @@ import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import std.env.{os}
-import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, rename, set_mode, temp_dir, write}
+import std.fs.{exists, is_dir, list, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, write}
+import std.thread.{Task, sleep}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
-import storage.rescue.{AnvilRecovery, FORMAT, Header, Journal, JournalSetup, KIND_FILE, MAGIC, Made, PROVIDER_PREFIX, Record, Recovery, RecoveryStores, StoreFor, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, recover_through, remove_journals, rescue_folder, spatial_key, target_of}
-import storage.store.{RecordKind}
+import storage.rescue.{AnvilRecovery, FORMAT, Header, Journal, JournalSetup, KIND_FILE, LiveJournal, MAGIC, Made, PROVIDER_PREFIX, ProviderMutation, Record, Recovery, RecoveryStores, StoreFor, file_hash, file_start, frame, journal_files, prepare_rescue_folder, provider_file_start, put_all_back, read_journal, record_problem, recover, recover_level, recover_through, remove_journals, remove_logs, rescue_folder, shared_provider_record, spatial_key, target_of}
+import storage.store.{JournalRevision, RecordKind}
 import storage.world.{gzipped}
+import test.support.kept_file.{can_be_kept}
 import world.pos.{ChunkPos}
 
 const UUID: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
@@ -448,6 +451,18 @@ pub fn main() {
     puts_back("{dir}/back")
     left_part_way("{dir}/part_way")
     restarted_log(dir.copy())
+    forgotten(dir.copy())
+    left_over(dir.copy())
+    left_while_it_waits("{dir}/left-waiting")
+    kept_going(dir.copy())
+    forgotten_across_files(dir.copy())
+    forgotten_unreached("{dir}/unreached")
+    forgotten_beside_a_store(dir.copy())
+    forgotten_everywhere(dir.copy())
+    var midway = false
+    for i in 0..10 { midway = midway or forgotten_midway("{dir}/midway-{i}") }
+    check_bool(midway, true, String("each merge was over before the world was let go of"))
+    only_its_own(dir.copy())
     separate_levels("{dir}/separate")
     upgrade_legacy_rescue("{dir}/upgrade")
     upgrade_legacy_provider("{dir}/provider-upgrade")
@@ -892,4 +907,497 @@ fn restarted_log(dir: String) {
     check_bool(again.len() == 1 and again[0].0 == left[0].0, true, String("a prune with nothing before its base starts no file"))
     check(i64.wrap(lines.len()), 0, String("nothing logged across the restart"))
     after.clean()
+}
+
+const MOON: str = "dimensions/ridge/moon"
+
+fn check_let_go(j: mut Journal, what: String) {
+    if let err(why) = j.forget_world(String(MOON)) { panic("{what}: {why}") }
+}
+
+// The journal can't let go of the world, and says which file is in the way.
+fn check_kept(j: mut Journal, blocked: String, what: String) {
+    match j.forget_world(String(MOON)) {
+        ok => panic("{what}: let go of"),
+        err(why) => check_bool(why.contains(blocked), true, "{what}, and why: {why}"),
+    }
+}
+
+// A world deleted or rolled back: the journal lets go of what's in its folder and of nothing else,
+// one in a folder inside it or whose name only starts the same included, and it can't come back.
+fn forgotten(dir: String) {
+    let w = "{dir}/forgotten/world"
+    let rescue = "{dir}/forgotten/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    let at = ChunkPos { x: 3, z: -2 }
+    var gone = List<String>()
+    var stay: List<String> = ["players/data/{UUID}.dat", String("data/minecraft/scoreboard.dat")]
+    for name in ["minecraft/overworld", "ridge/moon", "ridge/moon/side", "ridge/moonlit"] {
+        for key in [spatial_key("dimensions/{name}/region", at), spatial_key("dimensions/{name}/entities", at), spatial_key("dimensions/{name}/poi", at), "dimensions/{name}/data/minecraft/raids.dat"] {
+            if name == "ridge/moon" { gone.push(key.copy()) } else { stay.push(key.copy()) }
+        }
+    }
+    for tick in [20u64, 40u64] {
+        var entries = List<(String, List<u8>)>()
+        for key in stay { entries.push((key.copy(), contents(key, at, i32.wrap(tick)))) }
+        for key in gone { entries.push((key.copy(), contents(key, at, i32.wrap(tick)))) }
+        add(mut j, tick, entries, mut lines)
+    }
+    check_let_go(mut j, String("a world let go of"))
+    let files = journal_files(rescue.copy(), String("journal"))
+    check(i64.wrap(files.len()), 1, String("one journal after a world's let go of"))
+    var left = List<String>()
+    for b in read_journal(bytes_of(files[0].1.copy())).batches {
+        for rec in b.records {
+            left.push(rec.key.copy())
+            check_bool(rec.payload == contents(rec.key, at, 40), true, "{rec.key} as it was last")
+        }
+    }
+    check_bool(left == stay, true, "what a journal keeps: {left}")
+    // It goes on: what's the same isn't written again, and one with nothing of the world in it
+    // isn't either.
+    let syncs = j.syncs
+    add(mut j, 60, [(stay[0].copy(), contents(stay[0], at, 40))], mut lines)
+    check_let_go(mut j, String("a world let go of twice"))
+    check(i64.wrap(j.syncs), i64.wrap(syncs), String("nothing written for a world with no records"))
+    // One it can't be sure of, with a file it can't remove, says so and keeps the rest.
+    add(mut j, 80, [(gone[0].copy(), contents(gone[0], at, 80))], mut lines)
+    let now = journal_files(rescue.copy(), String("journal"))[0].copy()
+    make_dir_all("{rescue}/journal-{now.0 + 1}.bin.tmp/held")!
+    check_kept(mut j, "journal-{now.0 + 1}.bin", String("a journal that can't be written anew"))
+    remove_dir_all("{rescue}/journal-{now.0 + 1}.bin.tmp")!
+    make_dir_all("{now.1}.gone/held")!
+    check_kept(mut j, now.1.copy(), String("a journal before it that can't be removed"))
+    remove_dir_all("{now.1}.gone")!
+    check_let_go(mut j, String("both once they can"))
+    // A world's own entity logs, and only its own.
+    for prefix in ["entities-dynamic-aa", "entities-dynamic-aab"] {
+        var own_log = log_setup(rescue.copy(), 1)
+        own_log.prefix = String(prefix)
+        for _ in 0..2 {
+            var log = Journal.open(own_log.copy(), String(), mut lines)
+            log.add(500, [(gone[1].copy(), 500u64, entities(at, "last"))], mut lines)
+            log.close()
+        }
+    }
+    remove_logs(rescue.copy(), String("entities-dynamic-aa"))!
+    check_bool(journal_files(rescue.copy(), String("entities-dynamic-aa")).is_empty() and journal_files(rescue.copy(), String("entities-dynamic-aab")).len() == 2, true, String("a world's entity logs removed"))
+    remove_logs(rescue.copy(), String("entities-dynamic-aab"))!
+    j.close()
+    var told = List<Entry>()
+    let Recovery.Done(_) = recover(rescue, w.copy(), String("world"), String("x"), none, mut told) else panic("the journal wasn't recovered: {told}")
+    check_bool(exists("{w}/dimensions/ridge/moonlit/region") and exists("{w}/dimensions/ridge/moon/side/region"), true, String("the other worlds recovered"))
+    for part in ["region", "entities", "poi", "data"] { check_bool(exists("{w}/dimensions/ridge/moon/{part}"), false, "the world's {part} back") }
+}
+
+// What a removal cut short leaves is never read again, under either name a build gave it: not after
+// a new journal of the same number, whose own batches are fewer, nor once a start has recovered.
+fn left_over(dir: String) {
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = spatial_key("dimensions/ridge/moon/region", at)
+    for (name, batches) in [("tmp", 0), ("tmp", 2), ("gone", 0)] {
+        let w = "{dir}/left-{name}-{batches}/world"
+        let rescue = "{dir}/left-{name}-{batches}/rescue/world"
+        world(w.copy())
+        var lines = List<Entry>()
+        var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        for tick in 1u64..30u64 { add(mut j, tick, [("players/data/{UUID}.dat", player(UUID, 1.0)), (moon.copy(), chunk(at, 5, i32.wrap(tick)))], mut lines) }
+        let first = journal_files(rescue.copy(), String("journal"))[0].1.copy()
+        let whole = bytes_of(first.copy())
+        check_let_go(mut j, String("the world let go of"))
+        j.clean()
+        write("{first}.{name}", whole)!
+        var next = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        for n in 0..batches { add(mut next, 100 + u64.wrap(n), [("players/data/{OTHER}.dat", player(OTHER, f32.nearest(n)))], mut lines) }
+        next.close()
+        check(i64.wrap(read_journal(bytes_of(first.copy())).batches.len()), i64(batches), "batches in a journal begun over a leftover {name}")
+        var told = List<Entry>()
+        let before = bytes_of("{w}/players/data/{UUID}.dat")
+        let done = recover(rescue.copy(), w.copy(), String("world"), String("x"), none, mut told)
+        match done { Recovery.Refused(why) => panic("refused beside a leftover {name}: {why}"), _ => {} }
+        check_bool(exists("{w}/dimensions/ridge/moon") or bytes_of("{w}/players/data/{UUID}.dat") != before, false, "a leftover {name} recovered")
+        check_bool(list(rescue)!.any(|n| n.ends_with(".tmp") or n.ends_with(".gone")), false, "a leftover {name} still there after a start")
+    }
+}
+
+// A start that waits for a journal it can't read leaves all of the folder as it is, and the next one that goes on
+// removes what was left (CAL-3141). Before it writes, as that may need the room.
+fn left_while_it_waits(dir: String) {
+    let w = "{dir}/world"
+    let rescue = "{dir}/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    add(mut j, 1, [("players/data/{UUID}.dat", player(UUID, 1.0))], mut lines)
+    j.close()
+    let left = ["{rescue}/journal-7.bin.tmp", "{rescue}/journal-6.bin.gone"]
+    for name in left { write(name.copy(), [1u8, 2u8, 3u8])! }
+    let unread = "{rescue}/journal-9.bin"
+    let blocked = "{w}/players/data/{UUID}.dat"
+    for i in 0..3 {
+        // A folder in place of the journal's last file, then in place of the player's.
+        if i == 0 { make_dir_all(unread.copy())! }
+        if i == 1 {
+            remove_dir_all(unread.copy())!
+            remove_file(blocked.copy())!
+            make_dir_all("{blocked}/in the way")!
+        }
+        if i == 2 { remove_dir_all(blocked.copy())! }
+        var stores = Once {}
+        let r = recover_through(rescue.copy(), w.copy(), String("world"), String("world"), "x{i}", none, Locale.En, mut stores, mut lines)
+        match r {
+            Recovery.Retry(_) if i < 2 => {},
+            Recovery.Done(_) if i == 2 => {},
+            _ => panic("start {i} beside what was left: {lines}"),
+        }
+        for name in left { check_bool(exists(name.copy()), i == 0, "{name} there after start {i}") }
+    }
+    check_bool(bytes_of(blocked) == player(UUID, 1.0), true, String("the player put back after two starts that waited"))
+}
+
+// While the world's folder can't be reached no new file can say which `level.dat` it has. So the files that may
+// be all that does stay, and the world isn't let go of till one can (CAL-3141).
+fn forgotten_unreached(dir: String) {
+    if os() == "windows" or not can_be_kept("{dir}/kept") { return }
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = spatial_key("{MOON}/region", at)
+    let stored = spatial_key("dimensions/ridge/stored/region", at)
+    for (late, shared) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = "with its folder away{if late { " as the journal was opened" } else { "" }}{if shared { ", beside a store's records" } else { "" }}"
+        let w = "{dir}/{late}-{shared}/world"
+        let rescue = "{dir}/{late}-{shared}/rescue/world"
+        world(w.copy())
+        var lines = List<Entry>()
+        var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        if late {
+            // The one from before is all that says it, and the journal has nothing of the world.
+            add(mut j, 1, [("players/data/{UUID}.dat", player(UUID, 1.0))], mut lines)
+            j.close()
+            set_mode(w.copy(), 0o000)!
+            j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+        } else {
+            add(mut j, 1, [(moon.copy(), chunk(at, 5, 1))], mut lines)
+        }
+        if shared {
+            let record = shared_provider_record(stored, 2, String("00112233445566778899aabbccddeeff"), ProviderMutation { base: none, next: [1u8; 16], payload: chunk(at, 5, 1) })!
+            var orders = List<JournalRevision>()
+            j.add_shared(2, [("players/data/{UUID}.dat", 2u64, player(UUID, 2.0))], [record], mut lines, mut orders)
+        } else {
+            add(mut j, 2, [("players/data/{UUID}.dat", player(UUID, 2.0))], mut lines)
+        }
+        set_mode(w.copy(), 0o000)!
+        let files = journal_files(rescue.copy(), String("journal"))
+        check_kept(mut j, String("level.dat"), what.copy())
+        for (_, one) in files { check_bool(exists(one.copy()), true, "{what}: {one} still there") }
+        set_mode(w.copy(), 0o755)!
+        check_let_go(mut j, "{what}, once it's back")
+        check_none_left(rescue, what.copy())
+        let now = journal_files(rescue.copy(), String("journal"))
+        check(i64.wrap(now.len()), 1, "{what}: one journal once it's back")
+        let first = read_journal(bytes_of(now[0].1.copy())).header ?? panic("{what}: a file without its start")
+        check_bool(first.level_hash.is_empty(), false, "{what}: the new file doesn't say which level.dat there is")
+        check_bool(keys_in(now[0].1.copy()).contains("players/data/{UUID}.dat"), true, "{what}: the player is gone from the journal")
+        check_bool(lines.is_empty(), true, "{what}: nothing to log: {lines}")
+        j.close()
+    }
+}
+
+// A world's records can't be let go of, as there's no room for the journal once more: the saver goes
+// on in the one it has. And those that stay keep the number of the full save they came before.
+fn kept_going(dir: String) {
+    let w = "{dir}/going/world"
+    let rescue = "{dir}/going/rescue/world"
+    world(w.copy())
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = spatial_key("dimensions/ridge/moon/region", at)
+    let old = spatial_key("dimensions/ridge/old/region", at)
+    let new = spatial_key("dimensions/ridge/new/region", at)
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    add(mut j, 1, [(moon.copy(), chunk(at, 5, 1)), (old.copy(), chunk(at, 5, 1))], mut lines)
+    j.base(mut lines, 1)
+    let now = journal_files(rescue.copy(), String("journal"))[0].copy()
+    let block = "{rescue}/journal-{now.0 + 1}.bin.tmp"
+    make_dir_all("{block}/held")!
+    check_kept(mut j, "journal-{now.0 + 1}.bin", String("let go of with no room"))
+    add(mut j, 2, [(moon.copy(), chunk(at, 5, 2)), (new.copy(), chunk(at, 5, 2))], mut lines)
+    check_bool(j.active(), true, String("the batch after, with no room for another journal"))
+    remove_dir_all(block)!
+    check_let_go(mut j, String("let go of once there's room"))
+    j.prune(1, mut lines)
+    let left = keys_in(journal_files(rescue.copy(), String("journal"))[0].1.copy())
+    check_bool(left.len() == 1 and left[0] == new, true, "what's kept after a world's let go of and the full save before it's written: {left}")
+    j.clean()
+}
+
+// A full save splits the journal across files. All are ours, and records of the world have to
+// leave both sides of the split before the world can be changed.
+fn forgotten_across_files(dir: String) {
+    let w = "{dir}/split/world"
+    let rescue = "{dir}/split/rescue/world"
+    world(w.copy())
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = spatial_key("{MOON}/region", at)
+    let sun = spatial_key("dimensions/ridge/sun/region", at)
+    var lines = List<Entry>()
+    var settings = setup(rescue.copy())
+    settings.merge_from = 0
+    let live = LiveJournal.new(String("world"), settings.id.copy())
+    var j = Journal.open(settings, w.copy(), mut lines)
+    j.publish_to(live.copy())
+    add(mut j, 1, [(moon.copy(), chunk(at, 5, 1)), (sun.copy(), chunk(at, 5, 1))], mut lines)
+    check_bool(j.begin_base(1), true, String("a full save beside the journal"))
+    check_kept(mut j, String("full save"), String("a world still being saved"))
+    add(mut j, 2, [(moon.copy(), chunk(at, 5, 2))], mut lines)
+    j.end_base(true, mut lines)
+    check_bool(journal_files(rescue.copy(), String("journal")).len() > 1 and live.alone(rescue.copy()), true, String("all parts of our journal"))
+    check_let_go(mut j, String("a world in several files"))
+    let left = journal_files(rescue.copy(), String("journal"))
+    check_bool(left.len() == 1 and keys_in(left[0].1.copy()) == [sun], true, String("the other world from the first file"))
+    j.clean()
+}
+
+// A plugin's storage gets each change of a record, not the last alone, so all of another world's
+// stay in the journal.
+fn forgotten_beside_a_store(dir: String) {
+    let w = "{dir}/store/world"
+    let rescue = "{dir}/store/rescue/world"
+    world(w.copy())
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = spatial_key("{MOON}/region", at)
+    let sun = spatial_key("dimensions/ridge/sun/region", at)
+    let stored = spatial_key("dimensions/ridge/stored/region", at)
+    var lines = List<Entry>()
+    var j = Journal.open(setup(rescue.copy()), w.copy(), mut lines)
+    var given = List<List<u8>>()
+    for i in 0..3 {
+        let tick = u64.wrap(i) + 1
+        let from: [u8; 16]? = if i == 0 { none } else { some([u8.wrap(i); 16]) }
+        let record = shared_provider_record(stored, tick, String("00112233445566778899aabbccddeeff"), ProviderMutation { base: from, next: [u8.wrap(i) + 1; 16], payload: chunk(at, 5, i) })!
+        given.push(record.payload.copy())
+        var orders = List<JournalRevision>()
+        j.add_shared(tick, [(moon.copy(), tick, chunk(at, 5, i)), (sun.copy(), tick, chunk(at, 5, i))], [record], mut lines, mut orders)
+    }
+    check_let_go(mut j, String("let go of beside a store's records"))
+    check_none_left(rescue, String("beside a store's records"))
+    let files = journal_files(rescue.copy(), String("journal"))
+    check(i64.wrap(files.len()), 1, String("one journal beside a store's records"))
+    var left = List<List<u8>>()
+    var others = List<String>()
+    for b in read_journal(bytes_of(files[0].1.copy())).batches {
+        for r in b.records { if r.key == stored { left.push(r.payload.copy()) } else { others.push(r.key.copy()) } }
+    }
+    check_bool(left == given, true, "each change of the store's record, of which {left.len()} are left")
+    check_bool(others == [sun], true, "the other world's last record: {others}")
+    check_bool(lines.is_empty(), true, "nothing to log: {lines}")
+    j.clean()
+}
+
+// A journal that goes on in a new file every few batches, and merges those before.
+fn busy(rescue: String, w: String, live: LiveJournal, max_bytes: u64 = 600) -> Journal {
+    var small = setup(rescue.copy())
+    small.max_bytes = max_bytes
+    small.merge_from = 0
+    var lines = List<Entry>()
+    var j = Journal.open(small, w.copy(), mut lines)
+    j.publish_to(live.copy())
+    check_bool(lines.is_empty(), true, "a journal opened: {lines}")
+    return j
+}
+
+// Every record in the files of `rescue`, a merge's unfinished one included.
+fn all_keys(rescue: String) -> List<String> {
+    var out = List<String>()
+    for name in list(rescue.copy())! { out.extend(keys_in("{rescue}/{name}")) }
+    return out
+}
+
+fn check_none_left(rescue: String, what: String) {
+    let left = all_keys(rescue)
+    check_bool(left.any(|k| k.starts_with("{MOON}/")), false, "{what}, a record of the world is in {list(rescue.copy())!}")
+}
+
+// A world let go of while the journal has several files, at any point of a merge: no file holds a
+// record of it, none comes later, and a recovery puts back all else as it was last.
+fn forgotten_everywhere(dir: String) {
+    let at = ChunkPos { x: 3, z: -2 }
+    let moon = [spatial_key("{MOON}/region", at), spatial_key("{MOON}/entities", at), "{MOON}/data/minecraft/raids.dat"]
+    let rest = [spatial_key("dimensions/ridge/sun/region", at), "dimensions/ridge/sun/data/minecraft/raids.dat", "players/data/{UUID}.dat"]
+    var files: usize = 0
+    var held: usize = 0
+    for i in 0..60 {
+        let w = "{dir}/everywhere-{i}/world"
+        let rescue = "{dir}/everywhere-{i}/rescue/world"
+        world(w.copy())
+        let live = LiveJournal.new(String("world"), String("world"))
+        var j = busy(rescue, w, live)
+        var lines = List<Entry>()
+        // With a folder where each merge would write, they all fail, and the files stay.
+        let blocked = i % 4 == 3
+        if blocked { for n in 1..40 { make_dir_all("{rescue}/journal-{n * 2}.bin.tmp")! } }
+        let batches = 6 + i % 9
+        let saved_at = batches - i % 5
+        // With no chunk of it, and nothing since the full save, the journal no longer counts what it
+        // has of the world, though the files before still do.
+        let let_go = i % 3 == 2
+        for n in 1..batches + 1 {
+            var entries = List<(String, List<u8>)>()
+            for key in moon { if not let_go or (n <= saved_at and key.contains("/data/")) { entries.push((key.copy(), contents(key, at, n))) } }
+            for key in rest { entries.push((key.copy(), contents(key, at, n))) }
+            // Each file has a chunk of each world that no later one has.
+            let there = ChunkPos { x: n, z: 0 }
+            entries.push((spatial_key(String("dimensions/ridge/sun/region"), there), chunk(there, 5, n)))
+            if not let_go { entries.push((spatial_key("{MOON}/region", there), chunk(there, 5, n))) }
+            add(mut j, u64.wrap(n), entries, mut lines)
+            if n == saved_at { j.base(mut lines, 1) }
+        }
+        if let_go and all_keys(rescue).any(|k| k.starts_with("{MOON}/")) { held += 1 }
+        // A merge is a little further along each time.
+        unsafe { sleep(u64.wrap(i) * 10000) }
+        files = files.max(journal_files(rescue.copy(), String("journal")).len())
+        if blocked { for n in 1..40 { remove_dir_all("{rescue}/journal-{n * 2}.bin.tmp")! } }
+        check_bool(live.alone(rescue.copy()), true, "try {i}: only its own files, before")
+        check_let_go(mut j, "try {i}")
+        check_none_left(rescue, "try {i}: let go of")
+        check_bool(live.alone(rescue.copy()), true, "try {i}: only its own files, after")
+        for n in 100..108 {
+            var entries = List<(String, List<u8>)>()
+            for key in rest { entries.push((key.copy(), contents(key, at, n))) }
+            add(mut j, u64.wrap(n), entries, mut lines)
+            if i % 2 == 0 { j.wait_merge() }
+        }
+        check_none_left(rescue, "try {i}: gone on")
+        check_bool(lines.is_empty() and (blocked or j.notes.is_empty()), true, "try {i}: nothing to log but a merge that failed: {lines}, {j.notes}")
+        j.close()
+        var told = List<Entry>()
+        let Recovery.Done(_) = recover(rescue.copy(), w.copy(), String("world"), String("x"), none, mut told) else panic("try {i}: the journal wasn't recovered: {told}")
+        check_bool(exists("{w}/{MOON}"), false, "try {i}: the world is back")
+        check(i64(n_of("{w}/dimensions/ridge/sun/region", at)), 107, "try {i}: another world's chunk")
+        for n in 1..batches + 1 { check(i64(n_of("{w}/dimensions/ridge/sun/region", ChunkPos { x: n, z: 0 })), i64(n), "try {i}: another world's chunk of batch {n}") }
+        check_bool(bytes_of("{w}/{rest[1]}") == saved(107) and bytes_of("{w}/{rest[2]}") == player(UUID, 107.0), true, "try {i}: the other files as they were last")
+        remove_dir_all("{dir}/everywhere-{i}")!
+    }
+    check_bool(files >= 5 and held > 0, true, "the journal had {files} files at most, and {held} times a record it doesn't count")
+}
+
+// Whether the world was let go of while the merge of 66 MB that has its records was under way: on a
+// busy machine it may be over before that's seen.
+fn forgotten_midway(dir: String) -> bool {
+    let w = "{dir}/world"
+    let rescue = "{dir}/rescue/world"
+    world(w.copy())
+    let live = LiveJournal.new(String("world"), String("world"))
+    var j = busy(rescue, w, live, 66000000)
+    var lines = List<Entry>()
+    let half = "{rescue}/journal-2.bin.tmp"
+    let pad: List<i8> = [7i8; 700000]
+    var seen = false
+    var batches: usize = 0
+    for i in 0..60 {
+        batches += 1
+        var entries = List<(String, List<u8>)>()
+        for (name, x) in [(MOON, i), ("dimensions/ridge/sun", i)] {
+            let bytes = encode_tag(compound([("xPos", Tag.Int(x)), ("zPos", Tag.Int(0)), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(i)), ("pad", Tag.ByteArray(pad.copy()))]), Compression.Stored)
+            entries.push((spatial_key("{name}/region", ChunkPos { x: x, z: 0 }), bytes))
+        }
+        add(mut j, u64.wrap(i + 1), entries, mut lines)
+        if j.bytes < 66000000 { continue }
+        for _ in 0..200000 {
+            if exists(half) {
+                seen = true
+                break
+            }
+        }
+        if seen or exists("{rescue}/journal-2.bin") { break }
+    }
+    if not seen {
+        j.clean()
+        return false
+    }
+    check_bool(live.alone(rescue.copy()), true, String("only its own files, with a merge under way"))
+    check_let_go(mut j, String("with a merge under way"))
+    let left = list(rescue.copy())!
+    check_bool(left.len() == 1 and not exists(half), true, "a merge stopped left {left}")
+    check_none_left(rescue, String("a merge stopped"))
+    unsafe { sleep(200000000) }
+    check_bool(list(rescue.copy())! == left, true, "the merge went on, and left {list(rescue.copy())!}")
+    check(i64.wrap(all_keys(rescue).len()), i64.wrap(batches), String("the other world's chunks in the journal"))
+    j.clean()
+    return true
+}
+
+struct Alone {
+    live: LiveJournal
+    rescue: String
+    stop: Receiver<bool>
+    done: Sender<(u64, u64)>
+}
+
+impl Task for Alone {
+    fn run(own self) {
+        var me = self
+        var asked: u64 = 0
+        var wrong: u64 = 0
+        while me.stop.next() == none {
+            asked += 1
+            if not me.live.alone(me.rescue.copy()) { wrong += 1 }
+        }
+        me.done.send((asked, wrong))
+    }
+}
+
+// The saver's files are its own while it starts, merges and removes them, whoever asks. One of an
+// earlier server's isn't, or one that couldn't be removed, till a full save has removed it.
+fn only_its_own(dir: String) {
+    let at = ChunkPos { x: 3, z: -2 }
+    let w = "{dir}/alone/world"
+    let rescue = "{dir}/alone/rescue/world"
+    world(w.copy())
+    var lines = List<Entry>()
+    let live = LiveJournal.new(String("world"), String("world"))
+    var before = busy(rescue, w, live)
+    add(mut before, 1, [("players/data/{UUID}.dat", player(UUID, 1.0))], mut lines)
+    before.close()
+    var j = busy(rescue, w, live)
+    check_bool(live.alone(rescue.copy()), false, String("alone beside an earlier server's journal"))
+    j.base(mut lines, 1)
+    check_bool(live.alone(rescue.copy()), true, String("alone once a full save removed it"))
+    let stop = Receiver<bool>()
+    var to = stop.sender()
+    var done = Receiver<(u64, u64)>()
+    let thread = unsafe { Thread.spawn(Alone { live: live.copy(), rescue: rescue.copy(), stop: stop, done: done.sender() }) }
+    let moon = spatial_key("{MOON}/region", at)
+    for i in 0..200 {
+        let n = u64.wrap(i)
+        add(mut j, n + 2, [(moon.copy(), chunk(at, 5, i)), ("players/data/{UUID}.dat", player(UUID, f32.nearest(i)))], mut lines)
+        if i % 23 == 5 { j.base(mut lines, n + 2) }
+        if i % 23 == 14 { j.prune(n - 7, mut lines) }
+        if i % 31 == 9 { check_let_go(mut j, "round {i}") }
+    }
+    to.send(true)
+    thread.join()
+    let (asked, wrong) = done.wait()!
+    check_bool(asked > 0 and wrong == 0, true, "not alone {wrong} times of {asked}")
+    check_bool(lines.is_empty() and j.notes.is_empty(), true, "nothing to log: {lines}, {j.notes}")
+    // One that can't be removed has records of the world, so another try has to go over it.
+    let files = journal_files(rescue.copy(), String("journal"))
+    let first = files[0].1.copy()
+    make_dir_all("{first}.gone/held")!
+    check_kept(mut j, first, String("a file that can't be removed"))
+    check_bool(live.alone(rescue.copy()), false, String("alone beside a file that couldn't be removed"))
+    remove_dir_all("{first}.gone")!
+    check_let_go(mut j, String("once it can"))
+    check_none_left(rescue, String("once it can"))
+    check_bool(live.alone(rescue.copy()), true, String("alone once it's removed"))
+    j.clean()
+}
+
+fn contents(key: String, at: ChunkPos, n: i32) -> List<u8> {
+    if key.starts_with("players/") { return player(UUID, f32.nearest(n)) }
+    if key.ends_with(".dat") { return saved(n) }
+    if key.contains("/entities/") { return entities(at, if n == 40 { "forty" } else { "other" }) }
+    if key.contains("/poi/") { return encode_tag(compound([("Sections", compound([])), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n))]), Compression.Deflate) }
+    return chunk(at, 5, n)
 }

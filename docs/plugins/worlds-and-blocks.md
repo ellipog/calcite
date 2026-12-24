@@ -134,9 +134,17 @@ To clone a template, set `world-templates` in `calcite.properties` to a director
 
 ### Snapshots, rollback and deletion
 
-`world_snapshot`, `world_rollback` and `world_delete` work only with `rescue-journal=false` in `calcite.properties`. It's `true` by default, and then they fail with `unsupported`, as they do for a world in a plugin's storage. The world has to be one the server made, fresh or from a template: a folder that was there before fails with `conflict`. So does an occupied or busy world, or one with another of these operations or an unload waiting.
+`world_snapshot`, `world_rollback` and `world_delete` fail with `unsupported` for a world in a plugin's storage. The world has to be one the server made, fresh or from a template: a folder that was there before fails with `conflict`. So does an occupied or busy world, or one with another of these operations or an unload waiting.
 
 Each fails with `pending` until it's done, so call the same one again on later ticks. Afterwards the handle is dead. Open the world again by name with `world_create` for a new one.
+
+With `io_error` nothing is lost. A world that couldn't be saved is still open. One whose files couldn't be changed is as it was, but closed, so open it by name to go on with it. The log says why. While the server can't write something it saved before, as on a full disk, these calls give `io_error`, until it can. They also do while a [storage plugin](STORAGE.md) refuses a save, until it takes it.
+
+They're safe with `rescue-journal=true`, the default. Before a world is deleted or rolled back, the journal lets go of what it holds of it, so a crash later can't bring the world back or put newer chunks into it. A crash before the world's files change leaves it as it was when it closed. If the server couldn't remove an older file of the journal, `world_delete` and `world_rollback` fail with `conflict` and leave the world open. The next full save tries to remove it again.
+
+For that the server writes the journal anew without the world, away from the tick. It took up to a quarter of a second for a 32 MiB journal on the machine it was measured on, about a second for 256 MiB, past which its files are merged by default, and two to three seconds for 500 MiB, about the most it holds. With the CPU and the disk busy it can take several times as long. Until it's done, the tick waits if you unload another world or make one of these calls for it. To clear several worlds, wait for one to be done before you start the next.
+
+A plugin's own [saved records](data-and-config.md) aren't deleted or rolled back with the world. Those for the world and its chunks are kept under its name, so a new world with the same name has them. Clear what you don't want before you delete the world, or once the new one is open.
 
 ### Storage
 
@@ -372,7 +380,8 @@ Since API 1.21. Each call's reference has what it takes, what it gives and what 
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | What a block would drop if it were broken, without breaking it. |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | Does what setting a block that's already there would do, without setting it: tells its neighbors, the clients or both. |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | What a feature, as a tree, would set at a place, without setting it. |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | What a structure made at a place would set in one chunk, without setting it. |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | What a loot table gives, rolled from a random of the plugin's, without putting it anywhere. |
 | [`template_read(name)`](api/world.md#template_read) | Reads a structure template as its file has it: one of the data packs or of the world's `generated` folder. |
 | [`template_look(world, template)`](api/world.md#template_look) | What a structure template would set at a place, without setting it. |

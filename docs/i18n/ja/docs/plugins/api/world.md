@@ -323,7 +323,7 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 
 ## world_snapshot
 
-空の動的 Anvil ワールドを永続保存してアンロードし、ティックスレッドの外で唯一のスナップショットを置き換えます。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。`rescue-journal` が有効な間（既定）は `unsupported` を返します。
+空の動的 Anvil ワールドを永続保存してアンロードし、ティックスレッドの外で唯一のスナップショットを置き換えます。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 
 ## world_rollback
 
-空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でスナップショットを復元します。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。`rescue-journal` が有効な間（既定）は `unsupported` を返します。
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でスナップショットを復元します。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。`io_error` の後も、ワールドのファイルは元のままです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 
 ## world_delete
 
-空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でワールドとスナップショットを削除します。`pending` の後は同じ呼び出しで結果を確認します。テンプレートは変更されません。`rescue-journal` が有効な間（既定）は `unsupported` を返します。
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でワールドとスナップショットを削除します。`pending` の後は同じ呼び出しで結果を確認します。テンプレートは変更されません。`io_error` の後も、ワールドのファイルは元のままです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -730,7 +730,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 587 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | 引数 | 型 | 説明 |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。 |
 | `feature` | `str` | feature の ID。 |
+| `is_placed` | `bool` | 配置済み feature（位置の周りから自分で場所を選ぶもの）の ID かどうか。 |
 
-結果: `bytes`. NBT compound。そこに置かれるなら 1 の `placed` と、各ブロックの X、Y、Z、状態を順に並べた `blocks`。
+結果: `bytes`. NBT compound。そこに置かれるなら 1 の `placed`、各ブロックの X、Y、Z、状態を順に並べた `blocks`、`pos` と `data` を持つブロックエンティティの一覧 `data`、エンティティのデータ `entities`。
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | `act` で何をするかを示す NBT compound。`make` はハンドル `world` のワールドの、`x`、`z` を中心とする地図を、`map_look` と同じ `scale`、`tracking`、`unlimited` で作ります。`explore` は、`world` の `x`、`z` を中心に `scale` で、探検家の地図のように地形の輪郭を示す地図を作ります。`set` は `x`、`z`、`scale`、`world`、`tracking`、`unlimited`、`locked` のうちあるものを `map` に設定します。`draw` はプラグイン自身が `map` を描くかどうかを `drawn` で示します。そのような地図をサーバーは誰にも送りません。`map_wanted` がプラグインに求め、プラグインは `entity_act` の `show_map` で見せます。 |
 
 結果: `bytes`. `map` の番号を持つ NBT compound。
+
+## structure_look
+
+ある場所に作った構造物が 1 つのチャンクに置くはずのものを、置かずに調べます。バイオームに関係なく、ワールドのシードがその場所に与える構造物です。1 ティックのうちにチャンクを続けて調べると同じ構造物のままで、各部分は最初のチャンクで決まった高さを保ちます。ロードされていないチャンクは空気とみなします。存在しない構造物には `not_found` を、ワールドの外の場所には `bad_argument` を、ブロックが多すぎて収まらないチャンクには `budget_exceeded` を返します。調べられるのは WebAssembly プラグインだけで、ネイティブプラグインは `unsupported` を受け取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 位置。構造物はこの位置のチャンクから始まります。 |
+| `structure` | `str` | 構造物の ID。 |
+| `chunk_x` | `i32` | チャンクの X。`box` は、構造物がないチャンクを含め、どのチャンクの結果にもあります。 |
+| `chunk_z` | `i32` | チャンクの Z。 |
+
+結果: `bytes`. NBT compound。構造物がそこにありうるなら 1 の `placed`、全体の最も低い角と最も高い角の `box`、そしてチャンクに置くはずのもの、`feature_look` と同じ形の `blocks`、`data`、`entities`。
 
 ## data_upgrade
 

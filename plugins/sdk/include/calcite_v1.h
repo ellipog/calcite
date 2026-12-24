@@ -2544,7 +2544,7 @@ typedef struct CalciteHostV1 {
     int32_t (*block_drops)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_change)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
-    int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_layer)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -2577,7 +2577,7 @@ typedef struct CalciteHostV1 {
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
-    void* reserved_624[1];
+    int32_t (*structure_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
     void* reserved_626[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -3422,18 +3422,18 @@ CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint
  */
 CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
- * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns
- * `unsupported` while `rescue-journal` is on, which is the default. (ID 199)
+ * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
+ * 199)
  */
 CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 /* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
- * after `pending`. Reopen the world by name after completion. Returns `unsupported` while
- * `rescue-journal` is on, which is the default. (ID 200)
+ * after `pending`. Reopen the world by name after completion. After `io_error` its files are as
+ * they were. (ID 200)
  */
 CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 /* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
- * after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on,
- * which is the default. (ID 201)
+ * after `pending`. The template is unchanged. After `io_error` its files are as they were. (ID
+ * 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 /* Creates a player ban after a successful global command or scheduled callback, and disconnects
@@ -4657,7 +4657,9 @@ CALCITE_V1_IMPORT("inventory_read") int32_t calcite_v1_inventory_read(uint64_t c
  * gone once the last one closes it. (ID 528)
  */
 CALCITE_V1_IMPORT("menu_open") int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
-/* Closes the menu a player has open when the call returns. (ID 529) */
+/* Closes the menu a player has open when the call returns. With none open it closes their own
+ * inventory, if that's on their screen. (ID 529)
+ */
 CALCITE_V1_IMPORT("menu_close") int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
 /* Changes the title of the menu a player has open, which is sent to them again. (ID 530) */
 CALCITE_V1_IMPORT("menu_set_title") int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -4822,7 +4824,7 @@ CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, 
  * with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
  * (ID 587)
  */
-CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 /* Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`,
  * `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of
  * it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins
@@ -4978,6 +4980,14 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * `block_set` does. (ID 623)
  */
 CALCITE_V1_IMPORT("block_update") int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+/* What a structure made at a place would set in one chunk, without setting it. The structure is
+ * the one the world's seed gives that place, in any biome. Asked for its chunks one after another
+ * within a tick, it stays the same one, whose parts keep the height that the first chunk gave
+ * them. Chunks that aren't loaded count as air. Returns `not_found` for a structure there isn't,
+ * `bad_argument` for a place outside the world, and `budget_exceeded` for a chunk with more blocks
+ * than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`. (ID 624)
+ */
+CALCITE_V1_IMPORT("structure_look") int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* A piece of a world that an older version of Minecraft saved, as this one saves it. `kind` is
  * `block_state`, `block_entity`, `entity`, `chunk`, `player` or `structure`, or `item_name` or
  * `biome`, which have their ID in `id`. A chunk can have its `dimension` in `__context`, as

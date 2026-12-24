@@ -14,8 +14,9 @@ import jrt.vm.{Vm, Want}
 import jrt.waits.{ANSWER_FRAME}
 
 // A request to a plugin's own web server and the answer to it, `com.sun.net.httpserver.HttpExchange`, with the streams of
-// both bodies. What comes is in the payload of the connection it came on, which `jrt.http_server` fills. A read waits until
-// there's more. A write waits while the server still has much to send to the same client, as Java's does, so one that
+// both bodies. What comes is in the payload of the connection it came on, which `jrt.http_server` fills. What goes is kept
+// until there's enough of it, somebody flushes it or the answer ends, so one that breaks off early was never begun, as in
+// Java. A read waits until there's more. A write waits while the server still has much to send to the same client, as Java's does, so one that
 // downloads slowly holds up its own handler and nobody else.
 
 // A connection.
@@ -23,6 +24,8 @@ pub const SERVER: usize = 0
 pub const NOW: usize = 1
 pub const PEER: usize = 2
 pub const HERE: usize = 3
+/// What waits to be sent, a byte[].
+pub const OUT: usize = 4
 pub const AT: usize = 0
 pub const NUMBER: usize = 1
 pub const IS_OVER: usize = 2
@@ -78,13 +81,13 @@ const FIXED: i32 = 1
 const CHUNKS: i32 = 2
 const NOTHING: i32 = 3
 const TO_THE_END: i32 = 4
-// The answer to a `HEAD`, whose body the handler may write as for a `GET`, and which goes nowhere.
-const DROPS: i32 = 5
 
 /// How much of a body that nobody read the server throws away before it closes the connection instead.
 const MOST_DROPPED: i64 = 65536
 /// A chunk that's sent before anybody flushes it, and what the server takes of a write at once.
 const CHUNK: usize = 4096
+/// How much is kept before it's sent.
+const HELD: usize = 8192
 const PIECE: i32 = 1048576
 
 fn io(vm: mut Vm, why: str) -> Thrown {
@@ -178,12 +181,41 @@ pub fn hang_up(vm: mut Vm, connection: Ref) {
     vm.put_i(connection, IS_OVER, 1)
 }
 
+// Has bytes go on a connection once there are enough of them.
 fn send(vm: mut Vm, connection: Ref, bytes: List<u8>) ! Thrown {
-    let number = vm.peek_l(connection, NUMBER)
     pull(mut vm, connection)
-    if number == 0 or vm.peek_i(connection, IS_OVER) != 0 or not vm.host.socket_send(number, bytes) {
+    if vm.peek_l(connection, NUMBER) == 0 or vm.peek_i(connection, IS_OVER) != 0 {
         fail io(mut vm, "Broken pipe")
     }
+    let out = vm.peek_r(connection, OUT)
+    var held = 0usize
+    if let Bytes(xs) = mut vm.objects[out.page()].value[out.slot()].data {
+        xs.extend(bytes.map(|b| i8.wrap(b)))
+        held = xs.len()
+    }
+    if held >= HELD {
+        try let_go(mut vm, connection)
+    }
+}
+
+// Sends what waits.
+fn let_go(vm: mut Vm, connection: Ref) ! Thrown {
+    let all = held_back(mut vm, connection)
+    let number = vm.peek_l(connection, NUMBER)
+    if not all.is_empty() and (number == 0 or vm.peek_i(connection, IS_OVER) != 0 or not vm.host.socket_send(number, all)) {
+        fail io(mut vm, "Broken pipe")
+    }
+}
+
+// Takes what waits.
+fn held_back(vm: mut Vm, connection: Ref) -> List<u8> {
+    let out = vm.peek_r(connection, OUT)
+    var all: List<u8> = []
+    if let Bytes(xs) = mut vm.objects[out.page()].value[out.slot()].data {
+        all = xs.map(|b| u8.wrap(b))
+        xs.clear()
+    }
+    return all
 }
 
 // The body that comes.
@@ -426,11 +458,11 @@ pub fn send_headers(vm: mut Vm, this: Ref, code: i32, length: i64) ! Thrown {
     let is_old = (try vm.text(vm.peek_r(this, PROTOCOL))) == "HTTP/1.0"
     let date = header_date(vm.host.now_millis())
     try set_header(mut vm, headers, "Date", date)
-    // These never have a body, whatever the handler says.
-    let is_bare = (code >= 100 and code < 200) or code == 204 or code == 304
+    // These never have a body, whatever the handler says, and nothing says how long it would be.
+    let is_bare = (code >= 100 and code < 200) or code == 204 or code == 304 or method == "HEAD"
     var kind = NOTHING
     if length > 0 and not is_bare {
-        kind = if method == "HEAD" { DROPS } else { FIXED }
+        kind = FIXED
         if try header(mut vm, headers, "Content-length") == none {
             try set_header(mut vm, headers, "Content-length", "{length}")
         }
@@ -438,21 +470,23 @@ pub fn send_headers(vm: mut Vm, this: Ref, code: i32, length: i64) ! Thrown {
         if is_old {
             // It doesn't know chunks, so the end of the connection is the end of the answer.
             mark(mut vm, this, CLOSES)
-            kind = if method == "HEAD" { DROPS } else { TO_THE_END }
+            kind = TO_THE_END
         } else {
             try set_header(mut vm, headers, "Transfer-encoding", "chunked")
-            kind = if method == "HEAD" { DROPS } else { CHUNKS }
+            kind = CHUNKS
         }
-    } else if not is_bare and method != "HEAD" and try header(mut vm, headers, "Content-length") == none {
+    } else if not is_bare and try header(mut vm, headers, "Content-length") == none {
         try set_header(mut vm, headers, "Content-length", "0")
     }
     if (try says(mut vm, headers, "Connection", "close")) or (try says(mut vm, asked, "Connection", "close")) or (is_old and not try says(mut vm, asked, "Connection", "keep-alive")) {
         mark(mut vm, this, CLOSES)
     }
-    if has(vm, this, CLOSES) {
+    // Only a client of HTTP/1.0 is told which it is.
+    if is_old and has(vm, this, CLOSES) {
         try set_header(mut vm, headers, "Connection", "close")
     } else if is_old {
         try set_header(mut vm, headers, "Connection", "keep-alive")
+        try set_header(mut vm, headers, "Keep-alive", "timeout=30")
     }
     var text = "HTTP/1.1 {code}{reason(code)}\r\n"
     for (name, value) in try lines_of(mut vm, headers) {
@@ -491,23 +525,26 @@ pub fn end(vm: mut Vm, ex: Ref) {
     vm.put_l(connection, SINCE, now)
     // The server's thread has to look at it again, whatever it has seen of it.
     vm.put_l(connection, SEEN, -1)
+    // A client that's gone doesn't get the end of it.
+    if let err(e) = let_go(mut vm, connection) {
+        _ = vm.caught(e)
+    }
     if has(vm, ex, CLOSES) {
         hang_up(mut vm, connection)
     }
 }
 
-/// Breaks an exchange off, with its connection.
+/// Breaks an exchange off, with its connection and what hasn't been sent of the answer. One whose answer is complete stays
+/// as it is, whatever its handler does after that.
 pub fn abort(vm: mut Vm, ex: Ref) {
+    if has(vm, ex, HAS_ENDED) {
+        return
+    }
     mark(mut vm, ex, CLOSES)
     let output = vm.peek_r(ex, BODY_OUT)
     vm.put_i(output, IS_SHUT_OUT, 1)
-    if has(vm, ex, HAS_ENDED) {
-        let connection = vm.peek_r(ex, CONNECTION)
-        if vm.peek_r(connection, NOW) == ex {
-            hang_up(mut vm, connection)
-        }
-        return
-    }
+    let connection = vm.peek_r(ex, CONNECTION)
+    _ = held_back(mut vm, connection)
     end(mut vm, ex)
 }
 
@@ -544,13 +581,14 @@ fn send_chunk(vm: mut Vm, this: Ref, connection: Ref) ! Thrown {
 
 fn write_some(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
     let connection = try connection_of(vm, this)
-    if vm.peek_i(this, KIND) == DROPS {
-        return
-    }
     if vm.peek_i(this, KIND) != CHUNKS {
         try send(mut vm, connection, bytes)
-        let left = vm.peek_l(this, LEFT)
-        vm.put_l(this, LEFT, left - i64.wrap(bytes.len()))
+        let left = vm.peek_l(this, LEFT) - i64.wrap(bytes.len())
+        vm.put_l(this, LEFT, left)
+        // It's all there, so it goes even if the handler forgets to close it.
+        if left == 0 {
+            try let_go(mut vm, connection)
+        }
         return
     }
     var held = 0usize
@@ -620,6 +658,7 @@ pub fn flush(vm: mut Vm, this: Ref) ! Thrown {
     if vm.peek_i(this, KIND) == CHUNKS and vm.peek_i(this, IS_SHUT_OUT) == 0 {
         try send_chunk(mut vm, this, connection)
     }
+    try let_go(mut vm, connection)
 }
 
 //@ sun/net/httpserver/PlaceholderOutputStream.close()V

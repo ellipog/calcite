@@ -134,9 +134,17 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
 
-`world_snapshot`、`world_rollback` 和 `world_delete` 仅在 `calcite.properties` 中设置了 `rescue-journal=false` 时可用。该设置默认为 `true`，此时它们返回 `unsupported`；对于保存在插件存储中的世界，也返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
+对于保存在插件存储中的世界，`world_snapshot`、`world_rollback` 和 `world_delete` 返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
 
 每个操作在完成之前都返回 `pending`，因此请在之后的游戏刻再次调用同一个函数。完成后句柄即失效。请用 `world_create` 按名称重新打开世界，以获取新句柄。
+
+返回 `io_error` 时不会丢失任何数据。未能保存的世界仍然处于打开状态。文件未能更改的世界保持原样，但已经关闭，请按名称重新打开后继续使用。原因记录在服务器日志中。如果服务器无法写入之前保存的内容（例如磁盘已满），这些调用都返回 `io_error`，直到能够写入为止。当[存储插件](../../../../../docs/plugins/STORAGE.md)拒绝保存时也是如此，直到它接受为止。
+
+在默认的 `rescue-journal=true` 下，它们可以安全使用。删除或回滚世界之前，救援日志会先清除其中该世界的数据，因此之后即使崩溃，也不会让该世界重新出现，或将较新的区块写入其中。如果在世界的文件更改之前崩溃，世界会保持关闭时的状态。如果服务器未能移除救援日志的某个旧文件，`world_delete` 和 `world_rollback` 会返回 `conflict`，世界保持打开。下次完整保存时会再次尝试移除该文件。
+
+为此，服务器会在 tick 线程之外重写救援日志，去掉该世界的数据。在测量所用的机器上，32 MiB 的救援日志最多需要 0.25 秒，256 MiB（默认情况下超过该大小就会合并其文件）约需 1 秒，500 MiB（大致是它的上限）需要 2 到 3 秒。CPU 和磁盘繁忙时，耗时可能是平时的数倍。完成之前，卸载另一个世界，或对它进行上述任一调用，都会让游戏刻等待。要清理多个世界时，请等一个完成后再开始下一个。
+
+插件自己的[已保存记录](data-and-config.md)不会随世界一起删除或回滚。世界及其区块的记录按世界名称保留，因此同名的新世界会带有这些记录。请在删除世界之前，或在新世界打开之后，移除不需要的记录。
 
 ### 存储 {#storage}
 
@@ -372,7 +380,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 | [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | 方块被破坏时会掉落什么，但不破坏它。 |
 | [`block_act(world, pos, act)`](api/block.md#block_act) | 像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。 |
 | [`block_update(world, pos, flags)`](api/block.md#block_update) | 执行设置原处方块所引起的一切，但不设置它：告知相邻方块、客户端或两者。 |
-| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`feature_look(world, pos, feature, is_placed)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`structure_look(world, pos, structure, chunk_x, chunk_z)`](api/world.md#structure_look) | 在某处生成的结构会在一个区块中放置什么，但不实际放置。 |
 | [`loot_look(world, roll)`](api/world.md#loot_look) | 用插件自己的随机数从某个战利品表抽取出的内容，但不放到任何地方。 |
 | [`template_read(name)`](api/world.md#template_read) | 按文件中的样子读取一个结构模板：来自数据包，或来自世界的 `generated` 文件夹。 |
 | [`template_look(world, template)`](api/world.md#template_look) | 某个结构模板在某处会放置什么，但不实际放置。 |

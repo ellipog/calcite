@@ -1,8 +1,11 @@
 /// Structure templates as plugins hand them over and get them back (CAL-2839): what `template_look`
-/// is asked to try, and what trying it came to.
+/// is asked to try, and what trying it came to, or a feature or a structure for `feature_look` and
+/// `structure_look`.
 module server.plugin_templates
 
 import nbt.tag.{Tag}
+import world.structure_mobs.{LIVE_GROUP, LIVE_PASSENGERS, made_on_named}
+import world.modes.{Difficulty}
 import worldgen.facts.{Facts}
 import worldgen.generator.{PlaceBack, TemplatePlacement}
 import worldgen.region.{Placing}
@@ -133,6 +136,14 @@ pub fn template_tried(back: PlaceBack, covers: Bounds) -> JavaHashMap<String, Ta
     var others = List<i32>()
     for ((x, y, z), state) in beside { others.extend([x, y, z, state]) }
     out.insert("beside", Tag.IntArray(others))
+    out.insert("data", block_entities(data))
+    out.insert("entities", Tag.List(entities))
+    out.insert("random", Tag.Long(back.random_after))
+    return out
+}
+
+// A list of block entities, each with its place and what it has.
+fn block_entities(data: Map<(i32, i32, i32), Tag>) -> Tag {
     var held = List<Tag>()
     for ((x, y, z), tag) in data {
         var one = JavaHashMap<String, Tag>()
@@ -140,8 +151,93 @@ pub fn template_tried(back: PlaceBack, covers: Bounds) -> JavaHashMap<String, Ta
         one.insert("data", tag.copy())
         held.push(Tag.Compound(one))
     }
-    out.insert("data", Tag.List(held))
-    out.insert("entities", Tag.List(entities))
-    out.insert("random", Tag.Long(back.random_after))
+    return Tag.List(held)
+}
+
+/// What placing a feature or a structure came to, which did what's `done`: whether it `placed`, X, Y,
+/// Z and the state of each of its `blocks` in turn, the `data` of its block entities as the placing
+/// left them, and its `entities` but those there are none of at the difficulty `base`.
+pub fn placing_tried(f: Facts, placed: bool, done: List<Placing>, base: Difficulty) -> JavaHashMap<String, Tag> {
+    var blocks = List<i32>()
+    var data = Map<(i32, i32, i32), Tag>()
+    var entities = List<Tag?>()
+    for step in done {
+        let (x, y, z, state) = match step {
+            Placing.Set(bx, by, bz, to, _) => (bx, by, bz, to),
+            Placing.Section(bx, by, bz, to) => (bx, by, bz, to),
+            Placing.Destroy(bx, by, bz, was, _) => (bx, by, bz, f.legacy_block(was)),
+            Placing.Loaded(bx, by, bz, tag) => {
+                data.insert((bx, by, bz), tag.copy())
+                continue
+            },
+            Placing.Entity(tag, _, _, _) => {
+                entities.push(some(tag.copy()))
+                continue
+            },
+            _ => continue,
+        }
+        blocks.extend([x, y, z, i32.wrap(state)])
+        // A block set again starts without what the one before it had.
+        _ = data.remove((x, y, z))
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert("placed", Tag.Byte(if placed { 1 } else { 0 }))
+    out.insert("blocks", Tag.IntArray(blocks))
+    out.insert("data", block_entities(data))
+    out.insert("entities", Tag.List(entities_made(mut entities, base)))
     return out
+}
+
+// The entities a placing made as a world saves them: a mob and what its finalizing made with it, which
+// come one after the other, have those that ride them in their `Passengers`.
+fn entities_made(all: mut List<Tag?>, base: Difficulty) -> List<Tag> {
+    var out = List<Tag>()
+    var at: usize = 0
+    while at < all.len() {
+        var size: usize = 1
+        if let Tag.Compound(first) = all[at] {
+            if let Tag.Int(n) = first.find(LIVE_GROUP) { size = usize.wrap(n.max(1)) }
+        }
+        let end = (at + size).min(all.len())
+        var ridden = List<usize>()
+        for i in at..end {
+            for rider in riders_of(all[i], at, end) { ridden.push(rider) }
+        }
+        for i in at..end {
+            if ridden.contains(i) { continue }
+            if let whole = with_riders(mut all, i, at, end, base) { out.push(whole) }
+        }
+        at = end
+    }
+    return out
+}
+
+// Where those that ride `one` are, which is among those from `first` to before `end`.
+fn riders_of(one: Tag?, first: usize, end: usize) -> List<usize> {
+    var out = List<usize>()
+    if let Tag.Compound(fields) = one {
+        if let Tag.IntArray(seats) = fields.find(LIVE_PASSENGERS) {
+            for seat in seats {
+                if seat >= 0 and first + usize.wrap(seat) < end { out.push(first + usize.wrap(seat)) }
+            }
+        }
+    }
+    return out
+}
+
+fn with_riders(all: mut List<Tag?>, i: usize, first: usize, end: usize, base: Difficulty) -> Tag? {
+    let riders = riders_of(all[i], first, end)
+    let Tag.Compound(fields) = all[i].take() ?? Tag.End else return none
+    if not made_on_named(base, word(fields, "id")) { return none }
+    // What Calcite marked it with for itself isn't the plugin's.
+    var kept = JavaHashMap<String, Tag>()
+    for (name, value) in fields {
+        if not name.starts_with("calcite:") { kept.insert(name.copy(), value.copy()) }
+    }
+    var seated = List<Tag>()
+    for rider in riders {
+        if let one = with_riders(mut all, rider, first, end, base) { seated.push(one) }
+    }
+    if not seated.is_empty() { kept.insert("Passengers", Tag.List(seated)) }
+    return some(Tag.Compound(kept))
 }

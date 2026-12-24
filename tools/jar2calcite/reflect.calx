@@ -7,6 +7,7 @@ import tools.jar2calcite.loaders.{World, shown_class, shown_text}
 import tools.jar2calcite.program.{Program, Reflected, begin, is_library}
 import tools.jar2calcite.saved.{keep_saved}
 import tools.jar2calcite.versions.{sort_out}
+import tools.jar2calcite.waiting.{is_name_byte}
 
 // What a plugin reaches by name as it runs, and so has to be kept: `Class.forName`, the fields a
 // config is read into, the methods a command framework finds by their annotations, the constructors a
@@ -349,6 +350,9 @@ impl Keeper {
             return
         }
         self.can_run = RUNS.any(|n| self.calls(n))
+        if self.calls("MethodHandles$Lookup.unreflectSpecial") or self.calls("MethodHandles$Lookup.findSpecial") {
+            p.need_own_calls()
+        }
         self.can_make = MAKES.any(|n| self.calls(n))
         self.can_set = SETS.any(|n| self.calls(n))
         note_wants(mut p, self.flow.calls)
@@ -1166,12 +1170,19 @@ impl Keeper {
                     constants.push(name.copy())
                 }
             }
+            if kind == ":" and not is_there and who.others.len() <= FEW {
+                is_there = keep_value(mut p, who.others, name)
+            }
             // One of the plugin's own classes can have it instead.
             for c in who.plugins {
                 for up in above(p, c) {
                     let k = plugin_file(p, up) else continue
                     is_there = is_there or p.files[k].methods.any(|m| m.name == name) or p.files[k].fields.any(|x| x.name == name)
                 }
+            }
+            // A text that got near the call, such as an address, isn't a name that's missing.
+            if not is_there and not can_be_a_name(name) {
+                continue
             }
             if not is_there and missing.len() < MOST_MISSING {
                 missing.push(name.copy())
@@ -1266,6 +1277,11 @@ impl Keeper {
             let takes = p.lib.functions["{named}.{name}{desc}"].takes
             let is_static = if let ok(sig) = signature(desc) { takes == sig.params.len() } else { false }
             _ = p.need_callable(c, name, desc, is_static)
+        }
+        if kind == ":" {
+            for (name, desc) in p.lib.values_of(named) {
+                _ = p.need_callable(c, name, desc, true)
+            }
         }
     }
 
@@ -1738,6 +1754,23 @@ fn keep_constant(p: mut Program, classes: List<i32>, name: String) -> bool {
     return found
 }
 
+// One of Java's constants whose value `constants.txt` has.
+fn keep_value(p: mut Program, classes: List<i32>, name: String) -> bool {
+    var found = false
+    for c in classes {
+        for up in above(p, c) {
+            for (called, desc) in p.lib.values_of(name_of(p, up)) {
+                if called == name {
+                    found = true
+                    keep_bits(mut p, up, FIELDS)
+                    _ = p.need_callable(up, name, desc, true)
+                }
+            }
+        }
+    }
+    return found
+}
+
 fn is_an_enum(p: Program, class: i32) -> bool {
     let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
     return p.classes[usize.wrap(class)].parent == java_enum
@@ -1754,6 +1787,10 @@ fn keep_named_constants(p: mut Program, class: i32) {
         keep_bits(mut p, class, FIELDS)
         _ = p.need_callable(class, name, its.0, true)
     }
+    for (name, desc) in p.lib.values_of(owner) {
+        keep_bits(mut p, class, FIELDS)
+        _ = p.need_callable(class, name, desc, true)
+    }
 }
 
 // The constants of enums that are asked for by their class. The library's makes them as they're used,
@@ -1762,21 +1799,21 @@ fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
     for c in who.plugins {
         need_enum(mut p, c)
     }
-    // The class of any enum there is.
+    // The class of any enum there is: of the library's it's those the code names, as in `keep_the_rest`. A plugin
+    // hands them to a helper of its own that takes any, such as for what a command completes.
     if not who.kin.is_empty() {
+        for c in named_enums(p) {
+            _ = keep_librarys_enum(mut p, c, name)
+        }
         return
     }
     let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
     let all = who.others.filter(|c| p.classes[usize.wrap(c)].parent == java_enum)
     for c in all {
-        let owner = name_of(p, c)
-        let desc = if name == "values" { "()[L{owner};" } else { "(Ljava/lang/String;)L{owner};" }
-        if p.lib.functions.contains("{owner}.{name}{desc}") {
-            keep_bits(mut p, c, METHODS)
-            _ = p.need_callable(c, String(name), desc, true)
-        } else if all.len() <= 3 {
+        if not keep_librarys_enum(mut p, c, name) and all.len() <= 3 {
             let in_library = p.reflected.in_library
-            p.miss_by_name("{owner}.{name}{desc}, by the enum's class", where_at, in_library)
+            let owner = name_of(p, c)
+            p.miss_by_name("{owner}.{name}{enum_method_type(owner, name)}, by the enum's class", where_at, in_library)
         }
     }
     if all.len() > 3 {
@@ -1784,18 +1821,43 @@ fn keep_constants(p: mut Program, who: Who, name: str, where_at: String) {
     }
 }
 
-// `EnumSet.complementOf` and `range` want the other constants of an enum they have some of. For one of
-// the library's that's any whose class or constants the code names.
-fn keep_the_rest(p: mut Program) {
+fn enum_method_type(owner: String, name: str) -> String {
+    return if name == "values" { "()[L{owner};" } else { "(Ljava/lang/String;)L{owner};" }
+}
+
+// Has the library's enum `c` keep its `values` or `valueOf`, for a call that has its class only. Whether it has that.
+fn keep_librarys_enum(p: mut Program, c: i32, name: str) -> bool {
+    let owner = name_of(p, c)
+    let desc = enum_method_type(owner, name)
+    if not p.lib.functions.contains("{owner}.{name}{desc}") {
+        return false
+    }
+    keep_bits(mut p, c, METHODS)
+    _ = p.need_callable(c, String(name), desc, true)
+    return true
+}
+
+// The library's enums whose class or constants the code names, with their `values`.
+fn named_enums(p: Program) -> List<i32> {
     let java_enum = p.class_ids.get("java/lang/Enum") ?? -1
+    var out: List<i32> = []
     for c in 0..i32.wrap(p.classes.len()) {
         if not (p.named.contains(c) or p.read_from.contains(c)) or p.classes[usize.wrap(c)].parent != java_enum {
             continue
         }
         let owner = name_of(p, c)
         if p.lib.functions.contains("{owner}.values()[L{owner};") {
-            keep_constants(mut p, Who { others: [c] }, "values", "java/util/EnumSet.complementOf")
+            out.push(c)
         }
+    }
+    return out
+}
+
+// `EnumSet.complementOf` and `range` want the other constants of an enum they have some of. For one of
+// the library's that's any whose class or constants the code names.
+fn keep_the_rest(p: mut Program) {
+    for c in named_enums(p) {
+        keep_constants(mut p, Who { others: [c] }, "values", "java/util/EnumSet.complementOf")
     }
 }
 
@@ -2007,6 +2069,12 @@ fn is_property(p: Program, file: usize, method: Head) -> bool {
 
 fn is_accessor(name: String, desc: String) -> bool {
     return ((name.starts_with("get") or name.starts_with("is")) and desc.starts_with("()")) or (name.starts_with("set") and desc.ends_with(")V") and takes_one_of(desc, some([1])))
+}
+
+// Whether Java's own code can have a member called this. Letters beyond ASCII can be in one too.
+fn can_be_a_name(text: String) -> bool {
+    let starts_well = not text.is_empty() and not (text.byte_at(0) >= b'0' and text.byte_at(0) <= b'9')
+    return starts_well and text.to_bytes().all(|b| is_name_byte(b) or b == b'$' or b >= 128)
 }
 
 fn takes_one_of(desc: String, counts: List<i32>?) -> bool {

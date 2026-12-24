@@ -36,6 +36,8 @@ const CALLED_BACK: i32 = 384
 const CAUGHT: str = "var _ex: Ref = NULL"
 /// How many members reflection calls are in each of its functions.
 const MEMBERS_EACH: usize = 100
+/// `jrt.handles`' for the call of a method's own class.
+const OWN_CODE: i32 = 1 << 28
 /// The library's methods that ask whose code calls them.
 const ASK_CALLER: [str; 12] = ["java/sql/DriverManager.", "java/lang/reflect/Field.", "java/lang/reflect/Method.invoke", "java/lang/reflect/Constructor.newInstance", "java/lang/Class.newInstance", "java/lang/Class.forName", "java/lang/invoke/MethodHandles.lookup", "java/lang/reflect/AccessibleObject.canAccess", "java/util/ResourceBundle.getBundle", "java/lang/System.exit", "java/lang/Runtime.exit", "java/lang/Runtime.halt"]
 
@@ -269,6 +271,16 @@ fn double_text(v: f64) -> String {
         return if plain_text.starts_with("-") { "({plain_text})" } else { plain_text }
     }
     return "f64.from_bits({v.to_bits()})"
+}
+
+// A number of `constants.txt`.
+fn java_real(shown: String) -> f64 {
+    return match shown {
+        "nan" => f64.from_bits(0x7FF8000000000000),
+        "inf" => 1.0 / 0.0,
+        "-inf" => -1.0 / 0.0,
+        _ => f64.parse(shown) ?? 0.0,
+    }
 }
 
 fn float_text(v: f32) -> String {
@@ -1134,6 +1146,11 @@ impl Writer {
                     let c = self.absent("{m.owner}.{m.name}", "V")
                     self.run(c, s.landing)
                 }
+            },
+            GetStatic(m) if self.p.java_value(m) != none => {
+                let shown = self.p.java_value(m) ?? ""
+                let text = self.java_constant(m.desc, shown)
+                self.give(s, plain_call(text))
             },
             GetStatic(m) => {
                 let has_it = self.p.field_class(m)
@@ -2289,14 +2306,38 @@ impl Writer {
             var arms = String()
             for n in part * MEMBERS_EACH..((part + 1) * MEMBERS_EACH).min(count) {
                 self.out.clear()
-                try self.member(n)
+                try self.member(n, false)
                 arms.push_str("        {n} => \{\n{self.out}        \},\n")
             }
             whole.push_str("\nfn members_{part}{takes}    match _n \{\n{arms}        _ => return try absent<Ref>(mut _vm, \"a member with an unknown number\"),\n    \}\n\}\n")
         }
+        // Their classes' own code, for `unreflectSpecial`.
+        let has_own = self.p.reflected.calls_own
+        if has_own {
+            for part in 0..(count + MEMBERS_EACH - 1) / MEMBERS_EACH {
+                var arms = String()
+                for n in part * MEMBERS_EACH..((part + 1) * MEMBERS_EACH).min(count) {
+                    if not self.p.has_own_call(self.p.reflected.callables[n]) {
+                        continue
+                    }
+                    self.out.clear()
+                    try self.member(n, true)
+                    arms.push_str("        {n} => \{\n{self.out}        \},\n")
+                }
+                whole.push_str("\nfn own_members_{part}{takes}    match _n \{\n{arms}        _ => return try call_member(mut _vm, _n, _o, _r, _p),\n    \}\n\}\n")
+            }
+        }
         self.indent = "    "
         self.out = "{before}{whole}"
-        self.out.push_str("\n// Runs a member by the number reflection has for it\nfn call_member{takes}    match _n / {MEMBERS_EACH} \{\n")
+        self.out.push_str("\n// Runs a member by the number reflection has for it\nfn call_member{takes}")
+        if has_own {
+            self.out.push_str("    if _n >= {OWN_CODE} \{\n        let _own = _n - {OWN_CODE}\n        match _own / {MEMBERS_EACH} \{\n")
+            for part in 0..(count + MEMBERS_EACH - 1) / MEMBERS_EACH {
+                self.out.push_str("            {part} => return try own_members_{part}(mut _vm, _own, _o, _r, _p),\n")
+            }
+            self.out.push_str("            _ => return try absent<Ref>(mut _vm, \"a member with an unknown number\"),\n        \}\n    \}\n")
+        }
+        self.out.push_str("    match _n / {MEMBERS_EACH} \{\n")
         for part in 0..(count + MEMBERS_EACH - 1) / MEMBERS_EACH {
             self.out.push_str("        {part} => return try members_{part}(mut _vm, _n, _o, _r, _p),\n")
         }
@@ -2308,7 +2349,19 @@ impl Writer {
         }
     }
 
-    fn member(mut self, n: usize) ! String {
+    // One of the values of `constants.txt` in the code, as a `desc`.
+    fn java_constant(mut self, desc: String, shown: String) -> String {
+        return match desc {
+            "Ljava/lang/String;" => "_vm.texts[{self.text_id(shown)}]",
+            "J" => self.val(Val.Long(i64.parse(shown) ?? 0)),
+            "F" => float_text(f32.nearest(java_real(shown))),
+            "D" => double_text(java_real(shown)),
+            _ => self.val(Val.Int(i32.parse(shown) ?? 0)),
+        }
+    }
+
+    // The lines that run the member `n`, or `own` its class's code whatever the object's class has.
+    fn member(mut self, n: usize, own_code: bool) ! String {
         let c = self.p.reflected.callables[n].copy()
         let owner = self.p.classes[usize.wrap(c.class)].name.copy()
         self.body = Body { blocks: [], landings: [], texts: [], uses: [], locals: [], slots: [], params: [] }
@@ -2318,6 +2371,14 @@ impl Writer {
         let what = "{owner}.{c.name}{c.desc}"
         if not c.desc.starts_with("(") {
             let m = Member { owner: owner, name: c.name.copy(), desc: c.desc.copy(), on_interface: false }
+            if let shown = self.p.java_value(m) {
+                let v = self.name()
+                let text = self.java_constant(c.desc, shown)
+                self.line("let {v} = {text}")
+                let boxed = try self.adapt(v, c.desc, "Ljava/lang/Object;")
+                self.line("return {boxed}")
+                return
+            }
             let (f, by_name) = self.p.library_static(m) else fail "the library has no {what}"
             if c.name.ends_with("=") {
                 let value = member_value(c.desc, 0)
@@ -2339,9 +2400,13 @@ impl Writer {
         for (i, t) in sig.params.enumerate() {
             args.push(member_value(t, i))
         }
-        let is_one = c.is_static or c.name == "<init>" or self.p.is_private(c.class, c.name, c.desc)
+        let is_one = own_code or c.is_static or c.name == "<init>" or self.p.is_private(c.class, c.name, c.desc)
         let call = if is_one {
             let t = self.p.exact_target(owner, c.name, c.desc)
+            if own_code and is_nothing(t) {
+                self.line("return try absent<Ref>(mut _vm, {quoted(what)})")
+                return
+            }
             self.target_call(t, sig, args, what)
         } else {
             let v = self.p.need_virtual(owner, c.name, c.desc)

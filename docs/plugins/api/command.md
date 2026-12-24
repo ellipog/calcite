@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, which needs `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. |
+| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, and `replace_calcite`, to take one of Calcite's own, which both need `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. |
 
 Result: [`handle:command`](README.md#handles). The command.
 
