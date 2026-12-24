@@ -86,6 +86,7 @@ Um jogador saiu.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de saída. Se omitida, nenhuma é enviada. Opcional. |
+| `kicked` | `bool` | não | Se ele sai porque foi expulso. Omitido nos outros casos. Desde a 1.23. Opcional. |
 
 ## player_kick
 
@@ -100,6 +101,8 @@ Um jogador está sendo expulso. Cancelar faz com que ele permaneça no servidor.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `reason` | `text` | sim | O motivo exibido ao jogador. |
 | `by_plugin` | `bool` | não | Se um plugin pediu isso com `player_kick`, e não `/kick`. Desde a 1.23. |
+| `leave_message` | `text` | sim | O que é dito aos outros quando ele sai. Enquanto um plugin com `whole_world` está carregado, o nome não tem nada em que clicar, como no Paper. Se omitido, ninguém é avisado. Desde a 1.23. Opcional. |
+| `cause` | `str` | não | Por quê: `command` para `/kick`, `plugin`, `ban` para `/ban`, `ip_ban` para `/ban-ip`, `whitelist` quando o jogador não está em uma whitelist aplicada, `idle` quando ficou tempo demais sem fazer nada, ou `flying`, quando o servidor expulsa quem flutua por tempo demais. Todos, exceto os dois primeiros, só vêm enquanto um plugin com `whole_world` está carregado. Desde a 1.23. Opcional. |
 
 ## player_move_block
 
@@ -131,6 +134,7 @@ Um jogador está prestes a se teletransportar.
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
+| `gateway` | `block_pos` | não | O portal de passagem do End que o leva, no mundo em que ele está. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## player_change_world
 
@@ -1274,7 +1278,7 @@ Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
-| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco ou uma estocada que também atinge a entidade. Adicionado no Calcite 1.23. Opcional. |
+| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco que também atinge a entidade. A estocada de uma lança o é para cada entidade que atinge, logo antes de feri-la. Adicionado no Calcite 1.23. Opcional. |
 
 ## player_boxes_changed
 
@@ -1655,7 +1659,7 @@ Um cliente em jogo anunciou canais de dados personalizados que não tinha, ou re
 
 ## unknown_command
 
-Um jogador, o console ou o RCON deu um comando que ninguém conhece, ou só o começo de um, e está prestes a ser avisado. Se a mensagem for alterada, ele recebe essa em vez da do servidor, e se for omitida, não recebe nada.
+Um jogador, o console, o RCON, um bloco de comando ou um carrinho com um deu um comando que ninguém conhece, ou só o começo de um, e está prestes a ser avisado. Se a mensagem for alterada, ele recebe essa em vez da do servidor, e se for omitida, não recebe nada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1663,10 +1667,14 @@ Um jogador, o console ou o RCON deu um comando que ninguém conhece, ou só o co
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | O jogador, omitido para o console e o RCON. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, omitido para todos os outros. Opcional. |
 | `command` | `str` | não | O comando, sem a `/`. |
 | `message` | `text` | sim | O que é dito. Opcional. |
 | `rcon` | `bool` | não | Se veio pelo RCON. Omitido nos demais casos. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do bloco de comando ou do carrinho. Omitido para todos os outros. Opcional. |
+| `pos` | `block_pos` | não | O bloco de comando. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
+| `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. Opcional. |
 
 ## commands_sent
 
@@ -2884,6 +2892,7 @@ O modo de jogo de um jogador está prestes a mudar. Cancelar o deixa no modo em 
 | `from` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que está. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que vai ficar. |
 | `cause` | `str` | não | O motivo: `command`, `switcher` para o menu do próprio cliente, `default` para um modo de jogo em que o servidor coloca todos, `hardcore` para uma morte no modo hardcore, ou `plugin`. |
+| `message` | `text` | sim | O que é dito a quem deu o comando se for cancelado. Sem ele, nada é dito. Opcional. |
 
 ## player_jump
 
@@ -3001,7 +3010,7 @@ O servidor está prestes a recusar o movimento de um jogador e mandá-lo de volt
 
 ## player_velocity
 
-O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava.
+O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava. O servidor mantém o movimento e pergunta de novo a cada tick com o que resta dele, até que não seja cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3011,6 +3020,7 @@ O servidor está prestes a dizer ao cliente de um jogador como ele se move, como
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `velocity` | `vec3` | sim | O movimento dele, em blocos por tick. |
+| `before` | `vec3` | não | O que era antes do golpe em questão. Omitido para todo o resto. Opcional. |
 
 ## player_riptide
 
@@ -3028,7 +3038,7 @@ Um jogador solta um tridente com Correnteza e está prestes a ser lançado. O cl
 
 ## advancement_done
 
-Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos são avisados. Progressos que só dão receitas também chegam aqui.
+Um jogador concluiu um progresso. Em seguida recebe as recompensas, e depois todos são avisados. Progressos que só dão receitas também chegam aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3038,7 +3048,7 @@ Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `advancement` | `str` | não | O ID do progresso. |
-| `message` | `text` | sim | O que é dito a todos. Omitido se ninguém for avisado. Opcional. |
+| `message` | `text` | sim | O que é dito a todos. Omitido se o progresso não for anunciado. Também está aqui quando a regra do jogo `show_advancement_messages` está desativada, e então ninguém é avisado. Opcional. |
 
 ## advancement_criterion
 
@@ -3286,7 +3296,7 @@ Um barco ou um carrinho de mina teve seu tick, tenha se movido ou não. Dispara 
 
 ## entity_track
 
-Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Cancelar o primeiro a esconde dele, e o evento dispara de novo a cada tick em que ela está escondida. O segundo não pode ser cancelado e não dispara para uma entidade que não está mais no mundo.
+Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Dispara ao fim do tick, e é então que ela é mostrada. Cancelar o primeiro a esconde dele até que ele tenha ficado fora do alcance dela. O segundo não pode ser cancelado. Ele também dispara para a que foi escondida assim e para a que não está mais no mundo, mas não quando o próprio jogador sai.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3297,6 +3307,7 @@ Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista de
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
 | `on` | `bool` | não | True quando ele está prestes a vê-la, false quando deixa de vê-la. |
+| `gone` | `nbt` | não | O que a entidade era, se ela não está mais no mundo: uma lista com um compound, com `entity`, `world` e `body`, seus dados salvos. Opcional. |
 
 ## equipment_change
 
@@ -3454,6 +3465,39 @@ Um cliente enviou o que seu jogador escreveu no editor de uma placa. É disparad
 | `pos` | `block_pos` | não | Onde a placa está, segundo o cliente dele. |
 | `front` | `bool` | não | Se é a frente da placa. |
 | `lines` | `nbt` | não | `lines`, as quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
+
+## player_entering
+
+A configuração de um jogador terminou e ele está prestes a entrar. O evento começa cancelado, com o motivo do servidor, se o servidor o recusar agora: por um banimento feito ou uma vaga ocupada desde o login. Cancelar o recusa com o motivo; desfazer o cancelamento o deixa passar pela verificação que o recusou, e as outras verificações do servidor continuam valendo. Ele também é recusado se um handler não chegou a rodar. Não é disparado para um jogador mantido por um reinício a quente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 243 | 1.23 | net | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
+| `reason` | `text` | sim | Por que ele é recusado, se for cancelado. |
+| `waived` | `text` | não | Por que o servidor o teria recusado se um plugin não o tivesse deixado passar por essa verificação em `player_login`. Opcional. |
+
+## block_command
+
+Um bloco de comando, ou um carrinho com um, está prestes a executar o comando dele. Cancelar impede que ele rode, com 0 sucessos. Alterar `command` exige `console`, e sem ele retorna `missing_capability`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 244 | 1.23 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está. |
+| `pos` | `block_pos` | não | O bloco de comando. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
+| `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. |
+| `command` | `str` | sim | O comando como está escrito, com ou sem uma `/` na frente. |
 
 ## block_shear
 

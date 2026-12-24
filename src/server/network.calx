@@ -87,7 +87,7 @@ import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
-import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import plugin.abi_v1.{EVENT_BLOCK_COMMAND, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
 import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JOIN_PLACE, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
@@ -96,7 +96,7 @@ import plugin.packs.{Pack as PublishedPack}
 import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plugin_assets}
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF}
-import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_LOGIN_PROFILE, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
+import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_LOGIN_PROFILE, EVENT_PLAYER_ENTERING, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.abi_v1.{EVENT_MAP_READY, EVENT_MAP_WANTED, EVENT_TERRAIN_WANTED}
 
 import plugin.abi_v1.{EVENT_ANVIL_DAMAGE, EVENT_BEACON_CHANGE, EVENT_BEACON_EFFECT, EVENT_BLOCK_HEARS, EVENT_BLOCK_LOOT, EVENT_BLOCK_SHEAR, EVENT_BORDER_CHANGE, EVENT_DIFFICULTY_CHANGE, EVENT_EGG_FORM, EVENT_LOCK_CHECK, EVENT_RAID_CHANGE, EVENT_STRUCTURE_LOCATE, EVENT_TARGET_HIT, EVENT_VAULT_CHANGE}
@@ -131,7 +131,7 @@ import plugin.virtual_hud.{HudView}
 import protocol.play.{ClientboundCommands, ClientboundTabList, NodeKind}
 import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
 import server.fake_entities.{FakeEntities, ShownEntity}
-import server.hiding.{Everyone, Hiding, Sifted, names_someone}
+import server.hiding.{Everyone, Hiding, Sifted, Sight, names_someone}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
 import world.entities.{CompactFalling, Enchanted, same_places, IsoMobLane, MobClaims, MobSight, run_iso_mob_lane, sight_of, Entity, DeferredEntityItem, FALLING}
@@ -1044,6 +1044,9 @@ struct Connection {
     gone: bool = false
     // Whether the server has closed it, and waits for its `Closed` event.
     closing: bool
+    // What everyone's told as they leave, where a plugin kicked them or changed that: empty where nobody is.
+    kick_left: Component? = none
+    was_kicked: bool = false
     listed: bool
     // The state of what the server sends, which is play's once configuration is done.
     outbound: State
@@ -1211,6 +1214,8 @@ struct Connection {
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
     // What plugins hide from the player, none while they hide nothing from anyone (CAL-2835).
     hiding: Box<Hiding>? = none
+    // Which entities their client is shown, where a plugin listens to that (CAL-2835).
+    sight: Box<Sight>? = none
     // What a plugin has their hearts scaled to, so their client shows that many however much health
     // they may have, what that was where it's turned off, and what it has their compass point at
     // (CAL-2835).
@@ -2338,9 +2343,33 @@ fn observe_equipment(host: mut PluginHost, player: OnlinePlayer, c: mut Connecti
     host.clear_region()
 }
 
-fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, message: own Component?) -> Component? {
+// Puts what `player_kick` says of a kick among its fields: the reason, what the others are to be told, and its cause.
+fn kick_fields(fields: mut JavaHashMap<String, Tag>, reason: Component, line: Component, cause: str) {
+    fields.insert(String("reason"), reason.to_nbt())
+    fields.insert(String("by_plugin"), Tag.Byte(if cause == "plugin" { 1 } else { 0 }))
+    fields.insert(String("cause"), Tag.Str(String(cause)))
+    fields.insert(String("leave_message"), line.to_nbt())
+}
+
+// What its handlers made of the reason and of what the others are told, an empty text where that's nothing.
+fn kick_outcome(outcome: EventOutcome, reason: own Component, line: own Component?) -> (Component, Component?) {
+    var (shown, left) = (reason, line)
+    if let tag = outcome.field("reason") {
+        if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
+    }
+    if outcome.changed("leave_message") {
+        left = some(Component.literal(""))
+        if let tag = outcome.field("leave_message") {
+            if let ok(replacement) = Component.from_nbt(tag) { left = some(replacement) }
+        }
+    }
+    return (shown, left)
+}
+
+fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, message: own Component?, kicked: bool = false) -> Component? {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("player"), Tag.Long(i64.wrap(player.info.player)))
+    if kicked { fields.insert(String("kicked"), Tag.Byte(1)) }
     if let m = message { fields.insert(String("message"), m.to_nbt()) }
     // A team decoration can be too large to write or to read back. Keep the
     // original for system_chat, but still let handlers replace or suppress it.
@@ -6107,11 +6136,6 @@ struct Player {
     // Whether plugins have the trade they're about to make give experience, whether it counts, and the
     // trade they pay for instead, `trade_let` (CAL-2835).
     trade_told: (bool, bool, Tag?)? = none
-    // The entities they'd come to see, where plugins are asked of it first, `tell_sights`, those they lost
-    // sight of, and the one that plugins let them see now (CAL-2835).
-    wants_see: List<i32> = List<i32>()
-    lost_sight: List<i32> = List<i32>()
-    sight_let: i32? = none
     respawn: RespawnConfig? = none
     // What sits on their shoulders, a parrot as it's saved with its type, `shoulderEntityLeft`
     // and `shoulderEntityRight`, saved as `ShoulderEntityLeft` and `ShoulderEntityRight`; and the
@@ -12079,6 +12103,8 @@ pub struct Network {
     // have told somebody of are noted, a bit each, the address of that, 0 for none, and the commands that
     // set off one `caused_by` doesn't have.
     queue_asked: bool = false
+    // What a plugin that keeps a player's game mode as it is has to say to whoever gave the command.
+    mode_refusal: Component? = none
     missed_bits: List<u64> = List<u64>()
     missed: u64 = 0
     unlisted: List<String> = List<String>()
@@ -28191,7 +28217,11 @@ impl Network {
                     if con.health_scale != none { self.sync_health(mut con, true) }
                 },
                 Sent.Velocity(_, _, _) => {
-                    let (x, y, z) = self.told_motion(mut con) else continue
+                    let (x, y, z) = self.told_motion(mut con) else {
+                        // They're asked again next tick, with what's left of it.
+                        con.player.sync_velocity = true
+                        continue
+                    }
                     let packet = encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(x, y, z) })
                     self.send_to_viewers(tr, packet)
                     self.send_bytes(mut con, packet)
@@ -34279,8 +34309,14 @@ impl Network {
                             let timeout = self.idle_timeout
                             if alive and not con.closing and con.player.last_action > 0 and timeout > 0 and millis(now) - con.player.last_action > i64(timeout) * 60000 and not con.player.won_game {
                                 self.clear_waypoint_defaults()
-                                self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
-                                self.close(mut con)
+                                if self.whole_world() {
+                                    post_grants = true
+                                    post_alive = alive
+                                } else {
+                                    con.was_kicked = true
+                                    self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
+                                    self.close(mut con)
+                                }
                             }
                         } else {
                             self.clear_waypoint_defaults()
@@ -38839,8 +38875,10 @@ impl Network {
                 // `handleConfigurationFinished` does, so the reason goes in play's disconnect
                 // packet (CAL-705).
                 con.outbound = State.Play
-                if let refused = self.refused_on_joining(con) {
-                    self.disconnect(mut con, refused)
+                let refused = self.refused_on_joining(mut con)
+                if con.closing { return false }
+                if let reason = refused {
+                    self.disconnect(mut con, reason)
                     return false
                 }
                 if self.plugins_listen(EVENT_PLAYER_QUIT) {
@@ -42725,7 +42763,7 @@ impl Network {
                 if self.plugin_slot(plugin_player(c)) != some(slot) { return none }
                 CommandSender.Player(plugin_player(c), c.command_grants.copy())
             },
-            Output.Block(d, x, y, z) => CommandSender.Block(self.plugin_world_handle(d), (x, y, z)),
+            Output.Block(d, x, y, z) => CommandSender.Block(self.plugin_world_handle(d), (x, y, z), self.source_name(source).get_string(self.lang)),
             Output.Cart(d, id) => CommandSender.Cart(self.plugin_world_handle(d), mob_handle(id)),
             Output.Trace => return none,
         }
@@ -43073,7 +43111,7 @@ impl Network {
     // Whether net calls run: a plugin hooks the network or handles a net event. They read the
     // tick's directory then.
     fn net_callbacks(self) -> bool {
-        return self.net_hooks.active() or self.plugins_listen(EVENT_STATUS_PING) or self.plugins_listen(EVENT_PRE_AUTH) or self.plugins_listen(EVENT_CONFIGURATION_START) or self.plugins_listen(EVENT_PLAYER_LOGIN) or self.plugins_listen(EVENT_LOGIN_PROFILE)
+        return self.net_hooks.active() or self.plugins_listen(EVENT_STATUS_PING) or self.plugins_listen(EVENT_PRE_AUTH) or self.plugins_listen(EVENT_CONFIGURATION_START) or self.plugins_listen(EVENT_PLAYER_LOGIN) or self.plugins_listen(EVENT_LOGIN_PROFILE) or self.plugins_listen(EVENT_PLAYER_ENTERING)
     }
 
     // A scoreboard send can close a connection without aborting placement.
@@ -43113,6 +43151,7 @@ impl Network {
         let view = self.plugin_snapshot()
         // What the menu was, where it's still open as they leave (CAL-2835).
         var told = if closing != none and closed.is_empty() { self.closed_fields(con) } else { closed }
+        let kicked = event == EVENT_PLAYER_QUIT and con.was_kicked
         told.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         let lent = self.lend_player(con)
         if not lent { return (message, false) }
@@ -43167,7 +43206,7 @@ impl Network {
                 } else if event == EVENT_HOT_RESTART_ADOPT {
                     adopt_event(mut d.host, player, con.player.adoption ?? ADOPTION_KEPT, con)
                 } else if event != EVENT_CONTAINER_CLOSE {
-                    said = player_message(mut d.host, event, player, said.take())
+                    said = player_message(mut d.host, event, player, said.take(), kicked)
                 }
                 break
             }
@@ -48225,6 +48264,8 @@ impl Network {
                 }
                 if let (tx, ty, tz) = self.told_motion(mut c) {
                     self.send(mut c, ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(tx, ty, tz) }, State.Play)
+                } else {
+                    c.player.sync_velocity = true
                 }
             },
             MobOrder.Heal(amount) => {
@@ -51870,7 +51911,7 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 var reader = Reader.new(text.copy())
                 let ok(reason) = Component.read(mut reader) else return
-                _ = self.kick_player(slot, reason, true)
+                _ = self.kick_player(slot, reason, "plugin")
             },
             PlayerChange.Fx(target, world, at, effect) => self.plugin_fx(target, world, at, effect),
             PlayerChange.Level(raw, level) => {
@@ -53079,8 +53120,8 @@ impl Network {
     // `multiplayer.disconnect.duplicate_login`, as two clients with one UUID may both have been
     // configuring, then `canPlayerLogin`'s ban, whitelist, address ban and full server, any of
     // which may have changed since they logged in (CAL-705).
-    fn refused_on_joining(mut self, con: Connection) -> Component? {
-        let profile = con.profile else return none
+    fn refused_on_joining(mut self, con: mut Connection) -> Component? {
+        let profile = con.profile.copy() else return none
         if not self.in_world_with(profile.id).is_empty() {
             return some(Component.translatable("multiplayer.disconnect.duplicate_login", []))
         }
@@ -53088,11 +53129,57 @@ impl Network {
         // them out as they logged in, and one made since, `/ban`'s, doesn't expire, so here it
         // only ever tells them why. The check the plugins let them past at login isn't asked
         // (D2336).
-        return match self.access.refusal_of(profile.id, con.ban_ip, self.players_online(), self.world.settings.max_players, self.clock, con.waived) {
-            some((Refusal.Told(reason), _)) => some(reason),
-            some((Refusal.Thrown(_), _)) => none,
-            none => none,
+        let (told, check) = self.refused_past(profile.id, con.ban_ip, con.waived)
+        if not self.plugins_listen(EVENT_PLAYER_ENTERING) { return told }
+        let is_told = told != none
+        let turned = self.player_entering(mut con, profile, told)
+        // Let past the check that refused them, they still have to pass the others.
+        return if turned == none and is_told and not con.closing { self.refused_past(profile.id, con.ban_ip, con.waived | check).0 } else { turned }
+    }
+
+    // Why the server refuses the player `id` as they join, past the checks `skip` names, and which check
+    // that was.
+    fn refused_past(mut self, id: Uuid, ip: String, skip: u8) -> (Component?, u8) {
+        return match self.access.refusal_of(id, ip, self.players_online(), self.world.settings.max_players, self.clock, skip) {
+            some((Refusal.Told(reason), check)) => (some(reason), check),
+            some((Refusal.Thrown(_), _)) => (none, 0),
+            none => (none, 0),
         }
+    }
+
+    // `player_entering` (CAL-2835): why the plugins turn `con` away now that its configuration is done, right
+    // before it joins, if they do. It starts cancelled with `told` where the server refuses them. Its client
+    // is between two protocols, so nothing a handler sends it goes out. The login can't wait any longer
+    // here, so one whose handler didn't run, its plugin's budget for clients spent (CAL-2019), is turned
+    // away: nobody comes in unasked.
+    fn player_entering(mut self, con: mut Connection, profile: GameProfile, told: Component?) -> Component? {
+        let loc = self.locale
+        let given = told.copy() ?? Component.literal(login_refused(loc))
+        let player = plugin_player(con)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(con.conn.slot(), con.accepted).raw)))
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("address"), Tag.Str(con.ip.copy()))
+        fields.insert(String("transferred"), Tag.Byte(if con.transferred { 1i8 } else { 0i8 }))
+        fields.insert(String("reason"), given.to_nbt())
+        if con.waived != 0 {
+            if let why = self.refused_past(profile.id, con.ban_ip, ~con.waived).0 { fields.insert(String("waived"), why.to_nbt()) }
+        }
+        // Whether they're an operator may have changed since plugins were last told.
+        self.publish_facts()
+        // They aren't online yet, but their handle gives their name and UUID meanwhile.
+        if let d = mut self.driver.value {
+            let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+            d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
+        }
+        let outcome = self.net_event(mut con, PROTOCOL_STATE_CONFIGURATION, EVENT_PLAYER_ENTERING, fields, told != none)
+        if let d = mut self.driver.value { d.host.bindings.net_subject = none }
+        if outcome.skipped { return some(Component.literal(login_throttled(loc))) }
+        if not outcome.cancelled { return none }
+        if let tag = outcome.field("reason") {
+            if let ok(c) = Component.from_nbt(tag) { return some(c) }
+        }
+        return some(given)
     }
 
     // Sends the registries, as `SynchronizeRegistriesTask.handleResponse`: the entries of the
@@ -56836,14 +56923,15 @@ impl Network {
 
     // `PlayerAdvancements.award` of the advancement `at` the player's just done: its rewards,
     // `AdvancementRewards.grant`, then its announcement in chat, where it's announced and the game
-    // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164), as plugins leave it,
-    // `advancement_done` (CAL-2835).
+    // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164), as plugins leave it.
+    // They hear of it before both, `advancement_done`, with what would be said also where the rule
+    // is off, as recorded on Paper (CAL-2835).
     fn grant(mut self, con: mut Connection, a: Advancements, at: usize) {
         self.clear_tick_followers()
-        self.reward(mut con, a, at)
         var said: Component? = none
+        let is_heard = self.dry == none and self.plugins_listen(EVENT_ADVANCEMENT_DONE)
         if let shown = a.all[at].display.copy() {
-            if shown.announce and self.world.show_advancement_messages {
+            if shown.announce and (is_heard or self.world.show_advancement_messages) {
                 let frame = if shown.frame == 1 {
                     "challenge"
                 } else if shown.frame == 2 {
@@ -56857,13 +56945,15 @@ impl Network {
                 }
             }
         }
-        if self.dry == none and self.plugins_listen(EVENT_ADVANCEMENT_DONE) {
+        if is_heard {
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("advancement"), Tag.Str(a.all[at].id.copy()))
             if let m = said { fields.insert(String("message"), m.to_nbt()) }
             let outcome = self.client_player_event(mut con, EVENT_ADVANCEMENT_DONE, fields)
             said = event_message(outcome, said)
         }
+        self.reward(mut con, a, at)
+        if not self.world.show_advancement_messages { return }
         // Everyone's told, the player too, who's among them.
         let message = said else return
         self.broadcast_system(message.copy(), Look.Quiet)
@@ -64599,8 +64689,11 @@ impl Network {
         var con = self.take_conn(slot) else return
         let timeout = self.idle_timeout
         if alive and not con.closing and con.player.last_action > 0 and timeout > 0 and millis(now) - con.player.last_action > i64(timeout) * 60000 and not con.player.won_game {
-            self.disconnect(mut con, Component.translatable("multiplayer.disconnect.idling", []))
-            self.close(mut con)
+            // Plugins can keep them, and are asked again in each tick then (CAL-2835).
+            if let why = self.kick_let(mut con, Component.translatable("multiplayer.disconnect.idling", []), "idle") {
+                self.disconnect(mut con, why)
+                self.close(mut con)
+            }
         }
         self.put_conn(slot, con)
     }
@@ -71576,8 +71669,7 @@ impl Network {
             let all = con.player.stats.told.copy()
             con.player.stats.told.clear()
             con.player.stats.telling = false
-            for (kind, value, by) in all {
-                let now = con.player.stats.value(kind.copy(), value.copy())
+            for (kind, value, by, now) in all {
                 var fields = JavaHashMap<String, Tag>()
                 fields.insert(String("kind"), Tag.Str(kind.copy()))
                 fields.insert(String("value"), Tag.Str(value.copy()))
@@ -80837,6 +80929,7 @@ impl Network {
             return true
         }
         var count = 0
+        var is_refused = false
         let was_held = self.held_block
         let made = match o {
             Output.Block(d, x, y, z) => {
@@ -80849,13 +80942,16 @@ impl Network {
         if self.world.game_rules.flag("command_blocks_work") and not command.is_empty() {
             self.held_field(o, "LastOutput", none)
             self.untracked_output(o, none)
-            var source = base
-            self.command_successes = 0
-            source.callback = self.add_callback(Callback.Count)
-            let input = if command.starts_with("/") { command[1..command.len()] } else { command.copy() }
-            self.run_command(source, input, List<(String, ChatMessage)>())
-            count = self.command_successes
-            self.command_successes = 0
+            let line = if self.plugins_listen(EVENT_BLOCK_COMMAND) { self.block_command(base, command) } else { some(command) }
+            if let l = line {
+                var source = base
+                self.command_successes = 0
+                source.callback = self.add_callback(Callback.Count)
+                let input = if l.starts_with("/") { l[1..l.len()] } else { l.copy() }
+                self.run_command(source, input, List<(String, ChatMessage)>())
+                count = self.command_successes
+                self.command_successes = 0
+            } else { is_refused = true }
         }
         self.held_block = was_held
         // Its count and the time it ran kept on the block entity it was, which another the
@@ -80866,9 +80962,43 @@ impl Network {
         }
         if not replaced {
             self.held_keep(o, "SuccessCount", some(Tag.Int(count)))
-            self.held_keep(o, "LastExecution", if updates { some(Tag.Long(now)) } else { none })
+            // As recorded on Paper, one a plugin refused keeps the time it last ran.
+            if not is_refused { self.held_keep(o, "LastExecution", if updates { some(Tag.Long(now)) } else { none }) }
         }
         return true
+    }
+
+    // Says in `fields` which command block or command block minecart `source` is, where it's one: its `world`,
+    // its `pos` or itself as the `minecart`, and the `name` it goes by.
+    fn say_block(mut self, fields: mut JavaHashMap<String, Tag>, source: Source) {
+        let world = match source.output {
+            Output.Block(d, x, y, z) => {
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                d
+            },
+            Output.Cart(d, id) => {
+                fields.insert(String("minecart"), Tag.Long(i64.wrap(mob_handle(id))))
+                d
+            },
+            _ => return,
+        }
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(world))))
+        fields.insert(String("name"), Tag.Str(self.source_name(source).get_string(self.lang)))
+    }
+
+    // `block_command` (CAL-2835): what the command block or command block minecart `source` runs in place of
+    // its `command`, as it's written, or none where a plugin keeps it from running.
+    fn block_command(mut self, source: Source, command: String) -> String? {
+        var fields = JavaHashMap<String, Tag>()
+        self.say_block(mut fields, source)
+        fields.insert(String("command"), Tag.Str(command.copy()))
+        let outcome = self.global_event(EVENT_BLOCK_COMMAND, fields)
+        self.sync_command_registry()
+        if outcome.cancelled { return none }
+        if not outcome.changed("command") { return some(command.copy()) }
+        let Tag.Str(line) = outcome.field("command") ?? Tag.End else return none
+        if line.trim_prefix("/").trim().is_empty() or is_illegal(line) or line.utf16_len() > 32767 { return none }
+        return some(line)
     }
 
     // `CloseableCommandBlockSource.sendSystemMessage` (CAL-410): where the command block at x, y,
@@ -97419,9 +97549,11 @@ impl Network {
         if visible {
             if not has {
                 // Plugins are asked at the tick's end, and it's looked at again then (CAL-2835).
-                if self.asks_sights and con.player.sight_let != some(b.id) {
-                    if not con.player.wants_see.contains(b.id) { con.player.wants_see.push(b.id) }
-                    return false
+                if self.asks_sights {
+                    var s = con.sight.take() ?? Box(Sight())
+                    let lets = s.value.lets(b.id)
+                    con.sight = some(s)
+                    if not lets { return false }
                 }
                 tr.add_viewer(pid, con.conn.slot())
                 self.seen_gen += 1
@@ -97430,7 +97562,6 @@ impl Network {
         } else if has {
             tr.remove_viewer(pid, false)
             self.seen_gen += 1
-            if self.asks_sights { con.player.lost_sight.push(b.id) }
             // Seen by none, its debug views' sources go, `dropEntity` (CAL-505).
             if tr.seen_by.is_empty() {
                 let (most, least) = b.uuid
@@ -99119,7 +99250,7 @@ impl Network {
     }
 
     fn can_compact_falling_online(self, d: usize) -> bool {
-        if not self.compact_falling_online_enabled or not self.hiders.is_empty() or self.dry != none or self.link.recording() or self.link.replaying() or self.world.settings.rig_gate or self.net_hooks.active() or not self.given_seeds.is_empty() or not self.group_ranges.is_empty() or self.pairs_held == some(d) or self.connections.len() > 64usize or self.levels[d].has_xray() or self.levels[d].debug_views.awake {
+        if not self.compact_falling_online_enabled or not self.hiders.is_empty() or self.asks_sights or self.dry != none or self.link.recording() or self.link.replaying() or self.world.settings.rig_gate or self.net_hooks.active() or not self.given_seeds.is_empty() or not self.group_ranges.is_empty() or self.pairs_held == some(d) or self.connections.len() > 64usize or self.levels[d].has_xray() or self.levels[d].debug_views.awake {
             return false
         }
         for slot in 0..self.connections.len() {
@@ -103422,7 +103553,7 @@ impl Network {
     fn tell_ways(mut self) {
         let moves = self.dry == none and self.plugins_listen(EVENT_VEHICLE_MOVE)
         let touches = self.dry == none and self.plugins_listen(EVENT_PORTAL_TOUCH)
-        let ways = self.dry == none and (self.plugins_listen(EVENT_ENTITY_ADD) or self.plugins_listen(EVENT_ENTITY_REMOVE))
+        let ways = self.dry == none and (self.plugins_listen(EVENT_ENTITY_ADD) or self.plugins_listen(EVENT_ENTITY_REMOVE) or self.plugins_listen(EVENT_ENTITY_TRACK))
         let ticks = self.dry == none and self.plugins_listen(EVENT_VEHICLE_TICK)
         let runs_in = self.dry == none and self.plugins_listen(EVENT_VEHICLE_MEET)
         let walks = self.dry == none and self.plugins_listen(EVENT_MOB_MOVE)
@@ -103431,53 +103562,155 @@ impl Network {
         self.telling_meets = runs_in
         if walks { self.tell_mob_moves() } else if not self.mobs_at.is_empty() { self.mobs_at = Map<i32, (usize, (f64, f64, f64, f32, f32))>() }
         if touches { self.tell_portals() }
+        self.tell_sights()
         if ways or self.telling_ways { self.tell_comings(ways) }
         self.telling_ways = ways
         self.tell_late_acts()
-        if self.asks_sights { self.tell_sights() }
-        self.asks_sights = self.dry == none and self.plugins_listen(EVENT_ENTITY_TRACK)
         let wears = self.dry == none and self.plugins_listen(EVENT_EQUIPMENT_CHANGE)
         if wears { self.tell_gear() } else if self.telling_gear { self.gear_at = Map<i32, List<Tag?>>() }
         self.telling_gear = wears
     }
 
-    // `entity_track` of what each player came to see in this tick or lost sight of (CAL-2835).
+    // Asks plugins, as the levels' ticks are over, of what came into each player's sight, and tells them of what's
+    // out of it, `entity_track` (CAL-2835). What they let through is shown once all have been asked of and what the
+    // plugins did to them meanwhile is done: as it is by then, so nothing of the tick is missed, and with nothing said
+    // of one that's kept from the player. What went meanwhile is never told of. As recorded on Paper 26.4.1, one a
+    // plugin keeps from a player isn't asked of again until they've been out of its sight, and what's gone from the
+    // world is told of too.
     fn tell_sights(mut self) {
-        for slot in 0..self.connections.len() {
-            var wants = List<i32>()
-            var lost = List<i32>()
-            if let held = mut self.connections[slot] {
-                if let c = mut held.value {
-                    if c.player.wants_see.is_empty() and c.player.lost_sight.is_empty() { continue }
-                    wants = c.player.wants_see.copy()
-                    lost = c.player.lost_sight.copy()
-                    c.player.wants_see.clear()
-                    c.player.lost_sight.clear()
-                }
-            }
-            if wants.is_empty() and lost.is_empty() { continue }
+        let asks = self.dry == none and self.hooks.has(EVENT_ENTITY_TRACK)
+        if not asks and not self.asks_sights { return }
+        if asks and not self.asks_sights {
+            for d in 0..self.entities.len() { self.ensure_falling_materialized(d, true) }
+        }
+        self.asks_sights = asks
+        var let_in = List<(usize, List<i32>)>()
+        for slot in self.by_joining() {
             var con = self.take_conn(slot) else continue
-            for id in lost { _ = self.track_let(mut con, id, false) }
-            for id in wants {
-                if self.track_let(mut con, id, true) != some(true) { continue }
-                con.player.sight_let = some(id)
-                let target = self.slot_of_entity(id)
-                self.look_again(mut con, id, target)
-                con.player.sight_let = none
+            if let held = con.sight.take() {
+                var s = held
+                let waits = s.value.waits.copy()
+                s.value.waits.clear()
+                if con.closing or con.gone or not in_world(con) or not asks {
+                    // Nobody listens any more, so what was kept from them is shown.
+                    var kept = waits
+                    for id in s.value.refused { kept.push(id) }
+                    if con.closing or con.gone or not in_world(con) { kept.clear() }
+                    for id in kept { self.sight_open(mut con, id) }
+                    self.put_conn(slot, con)
+                    continue
+                }
+                var ended = List<i32>()
+                for id in s.value.shown { if not self.shown_to(con, id) { ended.push(id) } }
+                for id in s.value.refused { if not self.near_to(con, id) { ended.push(id) } }
+                ended.sort()
+                for id in ended {
+                    s.value.shown.remove(id)
+                    if s.value.refused.contains(id) {
+                        s.value.refused.remove(id)
+                        if let h = mut con.hiding { h.value.forget(id) }
+                    }
+                }
+                con.sight = some(s)
+                for id in ended { self.untrack_told(mut con, id) }
+                var open = List<i32>()
+                for id in waits { if self.track_asked(mut con, id) { open.push(id) } }
+                if not open.is_empty() { let_in.push((slot, open)) }
             }
+            self.put_conn(slot, con)
+        }
+        if let_in.is_empty() { return }
+        self.settle_calls()
+        for (slot, open) in let_in {
+            var con = self.take_conn(slot) else continue
+            for id in open { self.track_shown(mut con, id) }
             self.put_conn(slot, con)
         }
     }
 
-    // Whether plugins have the player see the entity `id`, or hear that they no longer do, or `none` where
-    // it's gone.
-    fn track_let(mut self, con: mut Connection, id: i32, on: bool) -> bool? {
-        if self.entity_column(con.player.dim, id) == none and self.slot_of_entity(id) == none { return none }
-        let handle = self.entity_interact_handle(id) else return none
+    // Whether the client of the player `con` is shown the entity `id`, in their level.
+    fn shown_to(self, con: Connection, id: i32) -> bool {
+        let held = self.entities[con.player.dim] else return false
+        let es = held.value else return false
+        return if let tr = es.trackers.find(id) { tr.seen_set.contains(con.player.entity_id) } else { false }
+    }
+
+    // Whether the entity `id` is in the sight of the player `con`, shown or not.
+    fn near_to(self, con: Connection, id: i32) -> bool {
+        var spot: (f64, f64)? = none
+        if let slot = self.slot_of_entity(id) {
+            if let held = self.connections[slot] { if let c = held.value { if c.player.dim == con.player.dim { spot = some((c.player.x, c.player.z)) } } }
+        }
+        let held = self.entities[con.player.dim] else return false
+        let es = held.value else return false
+        if spot == none { if let (body, _, _, _, _) = es.list.interaction_entity(id) { spot = some((body.x, body.z)) } }
+        let (x, z) = spot else return false
+        return if let tr = es.trackers.find(id) { self.in_sight(tr, x, z, con) } else { false }
+    }
+
+    // Shows the player `con` the entity `id`, where it's still there and in their sight.
+    fn sight_open(mut self, con: mut Connection, id: i32) {
+        if let h = mut con.hiding { h.value.forget(id) }
+        let slot = self.slot_of_entity(id)
+        self.look_again(mut con, id, slot)
+    }
+
+    // Shows the player `con` the entity `id`, which plugins let them see just now.
+    fn track_shown(mut self, con: mut Connection, id: i32) {
+        // It can have come into sight anew by what a plugin did to it, which isn't asked of again.
+        if let s = mut con.sight { s.value.waits.retain(|w| w != id) }
+        if con.closing or con.gone or not in_world(con) or not self.near_to(con, id) { return }
+        var s = con.sight.take() ?? Box(Sight())
+        s.value.shown.insert(id)
+        con.sight = some(s)
+        self.sight_open(mut con, id)
+    }
+
+    // Whether plugins let the player `con` see the entity `id`, which came into their sight. One they keep from them
+    // is noted as that.
+    fn track_asked(mut self, con: mut Connection, id: i32) -> bool {
+        if not self.near_to(con, id) { return false }
+        let target = self.entity_interact_handle(id) else return false
+        let d = con.player.dim
+        var lets = true
+        if self.asks_sights {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
+            fields.insert(String("on"), Tag.Byte(1))
+            lets = not self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields).cancelled
+        }
+        if con.closing or con.gone or not in_world(con) or con.player.dim != d or not self.near_to(con, id) { return false }
+        if lets { return true }
+        var s = con.sight.take() ?? Box(Sight())
+        s.value.refused.insert(id)
+        con.sight = some(s)
+        // Packets that name it, such as what rides it, are gone through as for what's hidden.
+        let me = player_id(con)
+        var h = con.hiding.take() ?? Box(Hiding.new((me.most, me.least)))
+        h.value.note(id)
+        con.hiding = some(h)
+        self.sync_fast_send_slot(con.conn.slot())
+        return false
+    }
+
+    // Tells plugins that the player `con` isn't shown the entity `id` any more, with what it was where it's gone.
+    fn untrack_told(mut self, con: mut Connection, id: i32) {
         var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("entity"), Tag.Long(i64.wrap(handle)))
-        fields.insert(String("on"), Tag.Byte(if on { 1i8 } else { 0i8 }))
-        return some(not self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields).cancelled)
+        fields.insert(String("entity"), Tag.Long(i64.wrap(self.entity_interact_handle(id) ?? mob_handle(id))))
+        for d in 0..self.entities.len() {
+            let held = self.entities[d] else continue
+            let es = held.value else continue
+            for one in es.list.departed {
+                if one.id != id or es.list.present(id) { continue }
+                var gone = JavaHashMap<String, Tag>()
+                gone.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                gone.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                gone.insert(String("body"), one.saved.copy())
+                fields.insert(String("gone"), Tag.List([Tag.Compound(gone)]))
+            }
+        }
+        fields.insert(String("on"), Tag.Byte(0))
+        _ = self.client_player_event(mut con, EVENT_ENTITY_TRACK, fields)
     }
 
     // `equipment_change` of each living entity whose equipment isn't what it was in the last tick, or that
@@ -115665,7 +115898,7 @@ impl Network {
         }
         let original = (d, f64(pos.x) + 0.5, f64(pos.y), f64(pos.z) + 0.5)
         let (to, x, y, z) = if self.plugins_listen(EVENT_PLAYER_TELEPORT) {
-            let edited = self.teleport_event(mut con, d, original.1, original.2, original.3, TELEPORT_CAUSE_PORTAL, 0) else return
+            let edited = self.teleport_event(mut con, d, original.1, original.2, original.3, TELEPORT_CAUSE_PORTAL, 0, gateway: some((p.x, p.y, p.z))) else return
             edited
         } else { original }
         let here = (con.player.x, con.player.y, con.player.z)
@@ -129487,15 +129720,17 @@ impl Network {
         if target.player.sync_velocity {
             let me = target.player.entity_id
             let lent = self.plugins_listen(EVENT_PLAYER_VELOCITY) and self.lend_player(con)
-            if let (vx, vy, vz) = self.told_motion(mut target) {
-                self.send(mut target, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-            }
+            let told = self.told_motion(mut target, some(old))
             self.take_lent(mut con, lent)
-            target.player.sync_velocity = false
-            let (ox, oy, oz) = old
-            target.player.vx = ox
-            target.player.vy = oy
-            target.player.vz = oz
+            // Kept from their client it's theirs still, and they're asked again in the tracker's turn.
+            if let (vx, vy, vz) = told {
+                self.send(mut target, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                target.player.sync_velocity = false
+                let (ox, oy, oz) = old
+                target.player.vx = ox
+                target.player.vy = oy
+                target.player.vz = oz
+            }
         }
         self.put_conn(t, target)
     }
@@ -135310,10 +135545,16 @@ impl Network {
         if not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) or id == con.player.entity_id { return true }
         let d = con.player.dim
         if not self.living_ready(d) or not self.entity_interact_in_reach(con, d, id) or not self.charged(con) { return true }
+        // What throws them out as they hit it isn't asked of, `invalid_attack`.
+        if let held = self.entities[d] {
+            if let es = held.value {
+                if es.list.is_item(id) or es.list.is_orb(id) or (es.list.is_arrow(id) and not es.list.redirects(id)) { return true }
+            }
+        }
         return self.attack_let(mut con, d, id, true)
     }
 
-    // `aimed` where it's the hit itself, not a sweep or a stab that meets it.
+    // `aimed` where it's the hit itself, not a sweep that meets it.
     fn attack_let(mut self, con: mut Connection, d: usize, id: i32, aimed: bool) -> bool {
         let target = self.entity_interact_handle(id) else return true
         // Only a teleport of the plugin's counts: they can hit while their client still owes an older one.
@@ -138186,9 +138427,13 @@ impl Network {
                     if slot >= self.connections.len() { continue }
                     self.refresh_commands(slot, some(String("gamemode")))
                     let allowed = if let cx_cb_99886 = self.connections[slot] { let c = cx_cb_99886.value else panic("empty conn"); may_change_mode(c, mode) } else { false }
-                    if allowed and self.change_mode(slot, mode, "switcher") {
-                        if let source = self.player_source(slot) {
+                    self.mode_refusal = none
+                    let changed = allowed and self.change_mode(slot, mode, "switcher")
+                    if let source = self.player_source(slot) {
+                        if changed {
                             self.log_mode_change(source, slot, mode)
+                        } else if let said = self.mode_refusal.take() {
+                            self.success(source, said, true)
                         }
                     }
                 },
@@ -139309,13 +139554,17 @@ impl Network {
         }
     }
 
-    // A command nobody knows, or half of one, from a player, the console or RCON: `unknown_command`,
-    // whose handlers can change what they're told or leave it out.
+    // A command nobody knows, or half of one, from a player, the console, RCON, a command block or a minecart
+    // with one: `unknown_command`, whose handlers can change what they're told or leave it out.
     fn unknown_command(mut self, source: Source, input: String, f: own Failure) {
         let slot: usize? = if let Output.Player(at) = source.output { some(at) } else { none }
         let from_rcon = if let Output.Rcon = source.output { true } else { false }
         let from_console = if let Output.Console = source.output { true } else { false }
-        if source.silent or (slot == none and not from_rcon and not from_console) {
+        let from_block = match source.output {
+            Output.Block(_, _, _, _) | Output.Cart(_, _) => true,
+            _ => false,
+        }
+        if source.silent or (slot == none and not from_rcon and not from_console and not from_block) {
             self.command_failed(source, f)
             return
         }
@@ -139329,6 +139578,7 @@ impl Network {
         fields.insert(String("command"), Tag.Str(input.copy()))
         fields.insert(String("message"), said.to_nbt())
         if from_rcon { fields.insert(String("rcon"), Tag.Byte(1)) }
+        if from_block { self.say_block(mut fields, source) }
         let outcome = if let at = slot {
             let raw = self.plugin_argument_handle(some(at)) else {
                 self.command_failed(source, f)
@@ -139337,15 +139587,21 @@ impl Network {
             fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
             self.slot_event(at, EVENT_UNKNOWN_COMMAND, fields, client: raw)
         } else { self.global_event(EVENT_UNKNOWN_COMMAND, fields) }
-        if not outcome.changed("message") {
+        var told = said
+        if outcome.changed("message") {
+            let tag = outcome.field("message") else return
+            let ok(other) = Component.from_nbt(tag) else return
+            told = other
+        } else if not from_block {
             self.command_failed(source, f)
             return
         }
-        let tag = outcome.field("message") else return
-        let ok(told) = Component.from_nbt(tag) else return
+        // A block's last output is all of it, as on Paper, where it's one message. In the game it's two, and only
+        // the second is left.
         match source.output {
             Output.Console => self.tell_server(told, true),
             Output.Rcon => self.rcon_hears(told),
+            Output.Block(_, _, _, _) | Output.Cart(_, _) => self.held_output(source.output, told),
             _ => if let at = slot {
                 var con = self.take_conn(at) else return
                 self.send(mut con, ClientboundSystemChat { content: told, overlay: false }, State.Play)
@@ -147168,9 +147424,13 @@ impl Network {
         }
         var count = 0
         for slot in who {
+            self.mode_refusal = none
             if self.change_mode(slot, mode, "command") {
                 self.log_mode_change(source, slot, mode)
                 count += 1
+            } else if let said = self.mode_refusal.take() {
+                // As recorded on Paper: whoever gave it is told what the plugin says, as any answer.
+                self.success(source, said, true)
             }
         }
         return count
@@ -148053,26 +148313,59 @@ impl Network {
     // The player in `slot` disconnected with `reason`, by `/kick` or by a plugin's `player_kick`,
     // unless the plugins' `player_kick` event cancels it. What they were shown, or `none` where
     // they stay.
-    fn kick_player(mut self, slot: usize, reason: Component, by_plugin: bool) -> Component? {
+    fn kick_player(mut self, slot: usize, reason: Component, cause: str) -> Component? {
         var shown = reason.copy()
+        let line = if let held = self.connections[slot] { if let c = held.value { self.kick_line(c) } else { return none } } else { return none }
+        var left: Component? = if self.whole_world() { some(line.copy()) } else { none }
         // Only these can be cancelled. Never put this hook on disconnect, which
         // also handles bans and protocol errors. A prior kick can still be draining.
         if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
             let raw = self.plugin_argument_handle(some(slot)) else return none
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
-            fields.insert(String("reason"), shown.to_nbt())
-            fields.insert(String("by_plugin"), Tag.Byte(if by_plugin { 1 } else { 0 }))
+            kick_fields(mut fields, shown, line, cause)
             let outcome = self.slot_event(slot, EVENT_PLAYER_KICK, fields, client: raw)
             if outcome.cancelled or self.plugin_slot(raw) != some(slot) { return none }
-            if let tag = outcome.field("reason") {
-                if let ok(replacement) = Component.from_nbt(tag) { shown = replacement }
-            }
+            let (why, told) = kick_outcome(outcome, shown, left)
+            shown = why
+            left = told
         }
         var con = self.take_conn(slot) else return none
+        con.kick_left = left
+        con.was_kicked = true
         self.disconnect(mut con, shown.copy())
         self.close(mut con)
         self.put_conn(slot, con)
+        return some(shown)
+    }
+
+    // What the others are told as the player `con` is kicked. While a converted plugin is loaded it's by the bare
+    // name for every kick, as recorded on Paper 26.4.1 (CAL-2835), and else vanilla's.
+    fn kick_line(self, con: Connection) -> Component {
+        if self.whole_world() or con.profile == none {
+            return Component.translatable("multiplayer.player.left", [Component.literal(con.name.copy() ?? String())]).colored("yellow")
+        }
+        return self.left_message(con.profile!)
+    }
+
+    // `kick_player` for one the server itself kicks where only Paper has an event of that, `con` out of the others.
+    fn kick_let(mut self, con: mut Connection, reason: own Component, cause: str) -> Component? {
+        var shown = reason
+        if self.whole_world() {
+            let line = self.kick_line(con)
+            var left: Component? = some(line.copy())
+            if self.dry == none and self.plugins_listen(EVENT_PLAYER_KICK) {
+                var fields = JavaHashMap<String, Tag>()
+                kick_fields(mut fields, shown, line, cause)
+                let outcome = self.client_player_event(mut con, EVENT_PLAYER_KICK, fields)
+                if outcome.cancelled or con.closing or con.gone { return none }
+                let (why, told) = kick_outcome(outcome, shown, left)
+                shown = why
+                left = told
+            }
+            con.kick_left = left
+        }
+        con.was_kicked = true
         return some(shown)
     }
 
@@ -148087,7 +148380,7 @@ impl Network {
         }
         var count = 0
         for slot in who {
-            let shown = self.kick_player(slot, said, false) else continue
+            let shown = self.kick_player(slot, said, "command") else continue
             let name = self.name_of(slot)
             self.success(source, Component.translatable_args(String("commands.kick.success"), [Argument.Text(name), Argument.Text(shown)]), true)
             count += 1
@@ -148441,7 +148734,8 @@ impl Network {
             count += 1
             self.success(source, Component.translatable("commands.ban.success", [Component.literal(p.name), said]), true)
             if let slot = self.player_with(p.id) {
-                self.kick_slot(slot, Component.translatable("multiplayer.disconnect.banned", []))
+                let banned = Component.translatable("multiplayer.disconnect.banned", [])
+                self.kick_told(slot, banned, "ban")
             }
         }
         self.list_warnings()
@@ -148493,7 +148787,7 @@ impl Network {
             self.success(source, Component.translatable_args(String("commands.banip.info"), [Argument.Number(Tag.Int(i32.wrap(from.len()))), Argument.Text(format_list(names))]), true)
         }
         for slot in from {
-            self.kick_slot(slot, Component.translatable("multiplayer.disconnect.ip_banned", []))
+            self.kick_told(slot, Component.translatable("multiplayer.disconnect.ip_banned", []), "ip_ban")
         }
         return i32.wrap(from.len())
     }
@@ -148954,15 +149248,23 @@ impl Network {
                 none => true,
             }
             if not on_it {
-                self.kick_slot(slot, Component.translatable("multiplayer.disconnect.not_whitelisted", []))
+                self.kick_told(slot, Component.translatable("multiplayer.disconnect.not_whitelisted", []), "whitelist")
             }
         }
+    }
+
+    // `kick_slot` for a kick of the server's that Paper tells plugins of, who can keep them: only while a converted
+    // plugin is loaded, as recorded on Paper 26.4.1 (CAL-2835).
+    fn kick_told(mut self, slot: usize, reason: own Component, cause: str) {
+        if self.whole_world() { _ = self.kick_player(slot, reason, cause) } else { self.kick_slot(slot, reason) }
     }
 
     // `connection.disconnect`: the player in `slot` disconnected with `reason`, and their
     // connection closed (CAL-361).
     fn kick_slot(mut self, slot: usize, reason: own Component) {
         var con = self.take_conn(slot) else return
+        if self.whole_world() { con.kick_left = some(self.kick_line(con)) }
+        con.was_kicked = true
         self.disconnect(mut con, reason)
         self.close(mut con)
         self.put_conn(slot, con)
@@ -152315,6 +152617,11 @@ impl Network {
         fields.insert(String("to"), Tag.Int(mode.id()))
         fields.insert(String("cause"), Tag.Str(String(cause)))
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_GAME_MODE, fields)
+        if outcome.cancelled {
+            if let tag = outcome.field("message") {
+                if let ok(said) = Component.from_nbt(tag) { self.mode_refusal = some(said) }
+            }
+        }
         return not outcome.cancelled and not con.closing and not con.gone and con.player.mode == was
     }
 
@@ -158427,7 +158734,7 @@ impl Network {
         return true
     }
 
-    fn teleport_event(mut self, con: mut Connection, d: usize, x: f64, y: f64, z: f64, cause: u32, client: u64) -> (usize, f64, f64, f64)? {
+    fn teleport_event(mut self, con: mut Connection, d: usize, x: f64, y: f64, z: f64, cause: u32, client: u64, gateway: (i32, i32, i32)? = none) -> (usize, f64, f64, f64)? {
         let original = (d, x, y, z)
         let player = plugin_player(con)
         if not self.lend_player(con) { return none }
@@ -158437,6 +158744,7 @@ impl Network {
         fields.insert(String("to"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
         fields.insert(String("to_world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
         fields.insert(String("cause"), Tag.Int(i32.wrap(cause)))
+        if let (gx, gy, gz) = gateway { fields.insert(String("gateway"), Tag.IntArray([gx, gy, gz])) }
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_TELEPORT, fields, sent: cause == TELEPORT_CAUSE_PORTAL, client: client)
         let live = self.plugin_teleport_slot(player) != none
         self.take_lent(mut con, true)
@@ -161252,7 +161560,8 @@ impl Network {
             }
         }
         var blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
-        if blocked_new and not wrong {
+        // Asked of a wrong one too, as on Paper: a listener can take what the check before refused.
+        if blocked_new {
             let (allowed, _) = self.move_refused(mut con, (sx, sy, sz), (tx, ty, tz), (y_rot, x_rot), "into_block", false) else return true
             if allowed { blocked_new = false }
         }
@@ -161443,9 +161752,11 @@ impl Network {
         if con.player.floating and con.player.sleeping == none and con.player.vehicle == none and con.player.entity_data.float(HEALTH) > 0.0f32 {
             con.player.floating_ticks += 1
             if con.player.floating_ticks > most_floating(con) {
+                // A plugin that keeps them is asked again in the next tick, as on Paper.
+                let why = self.kick_let(mut con, Component.translatable("multiplayer.disconnect.flying", []), "flying") else return false
                 let name = con.name.copy() ?? String()
                 self.logs.push(Entry.warn("{name} was kicked for floating too long!"))
-                self.disconnect(mut con, Component.translatable("multiplayer.disconnect.flying", []))
+                self.disconnect(mut con, why)
                 self.close(mut con)
                 return true
             }
@@ -172277,10 +172588,7 @@ impl Network {
         let stabs = if kept { es.list.stabs_along(me, mut con.player.recent_stabs, mut con.player.stabbed_unliving, due, f, m, self.levels[d], players) } else { es.list.stabs_along(me, mut none_kept, mut unliving, due, f, m, self.levels[d], players) }
         self.put_entities(d, es)
         self.movement = some(m)
-        if stabs.is_empty() or not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) { return stabs }
-        var let_through = List<Stab>()
-        for s in stabs { if self.attack_let(mut con, d, s.target, false) { let_through.push(s) } }
-        return let_through
+        return stabs
     }
 
     // `PiercingWeapon.attack` of the player's main hand, `held`, its component `p`, as their
@@ -172339,6 +172647,8 @@ impl Network {
     // `player_stab_unliving` (CAL-878). Whether it did anything.
     fn player_stab(mut self, con: mut Connection, d: usize, s: Stab, hand: i32) -> bool {
         if self.hit_barred(mut con, d, s.target, false) { return false }
+        // One after another, each before it's hurt, as recorded on Paper (CAL-2835).
+        if self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) and not self.attack_let(mut con, d, s.target, true) { return false }
         con.player.hand_taken = none
         con.player.hand_drop = none
         con.player.offhand_taken = none
@@ -173940,15 +174250,17 @@ impl Network {
                 if target.player.sync_velocity {
                     let tid = target.player.entity_id
                     let lent = self.plugins_listen(EVENT_PLAYER_VELOCITY) and self.lend_player(con)
-                    if let (vx, vy, vz) = self.told_motion(mut target) {
-                        self.send(mut target, ClientboundSetEntityMotion { entity_id: tid, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
-                    }
+                    let told = self.told_motion(mut target, some(old))
                     self.take_lent(mut con, lent)
-                    target.player.sync_velocity = false
-                    let (ox, oy, oz) = old
-                    target.player.vx = ox
-                    target.player.vy = oy
-                    target.player.vz = oz
+                    // As in `player_knockback`.
+                    if let (vx, vy, vz) = told {
+                        self.send(mut target, ClientboundSetEntityMotion { entity_id: tid, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                        target.player.sync_velocity = false
+                        let (ox, oy, oz) = old
+                        target.player.vx = ox
+                        target.player.vy = oy
+                        target.player.vz = oz
+                    }
                 }
             }
         }
@@ -175169,12 +175481,13 @@ impl Network {
     }
 
     // The player's motion as their client is about to be told of it, `player_velocity` (CAL-2835): how a
-    // plugin left it, or none where one keeps it from them.
-    fn told_motion(mut self, con: mut Connection) -> (f64, f64, f64)? {
+    // plugin left it, or none where one keeps it from them. `before` is what it was before a hit.
+    fn told_motion(mut self, con: mut Connection, before: (f64, f64, f64)? = none) -> (f64, f64, f64)? {
         let had = (con.player.vx, con.player.vy, con.player.vz)
         if self.dry != none or not self.plugins_listen(EVENT_PLAYER_VELOCITY) { return some(had) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("velocity"), Tag.List([Tag.Double(had.0), Tag.Double(had.1), Tag.Double(had.2)]))
+        if let (bx, by, bz) = before { fields.insert(String("before"), Tag.List([Tag.Double(bx), Tag.Double(by), Tag.Double(bz)])) }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_VELOCITY, fields)
         if outcome.cancelled or con.closing or con.gone { return none }
         if outcome.changed("velocity") {
@@ -178159,8 +178472,10 @@ impl Network {
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
             if not con.left_said {
-                let message = self.left_message(p)
-                if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
+                let message = con.kick_left.take() ?? self.left_message(p)
+                if let said = self.quit_message(mut con, message, mut fresh) {
+                    if not said.get_string(self.lang).is_empty() { self.broadcast_system(said, Look.Quiet) }
+                }
             }
         } else {
             // A management kick removes the menu here. The later quit has no screen left.
