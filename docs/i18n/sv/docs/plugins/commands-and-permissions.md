@@ -251,6 +251,17 @@ Ett kommando med `requires` utelämnas ur trädet som skickas till varje spelare
 
 Svar cachas i varje region resten av ticken, så att kontrollera samma nod för samma spelare igen är billigt.
 
+### Minecrafts kommandon {#minecrafts-commands}
+
+Med `player_set_permissions` kan en plugin som har `player_admin` även ge spelare Minecrafts egna kommandon, och ta ifrån dem de kommandon som alla har. Noderna heter som i Paper: `minecraft.command.` och kommandot, till exempel `minecraft.command.time`. Det gäller även `minecraft.command.op`: den som får den kan köra `/op` och göra sig själv till operatör. Ge bara `player_admin` till pluginer som du litar på med det. Som standard räcker `player_admin` för alla kommandon, som på Paper. Med `require-trusted-plugins=true` räknas kommandona för operatörer på nivå 3 och 4, som `/op`, `/ban` och `/stop`, bara om pluginen också har `session_op`: utan den kan spelaren inte köra dem, en plugin som kontrollerar noden får den ändå, och loggen säger en gång vilka noder det var.
+
+- Ett kommando som kräver en operatörsnivå är för spelare med nivån eller noden. En operatör förlorar ingenting när noden tas bort.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` och `/list` kräver ingen nivå. När en plugin säger något om deras nod avgör noden ensam, även för operatörer. `/tell` och `/w` följer `minecraft.command.msg`, och `/help` följer `bukkit.command.help`.
+- Efter `execute run` behöver ett kommando sin egen nod. Selektorer som `@a` kräver `minecraft.command.selector`.
+- Några få andra noder räknas också, för spelare utan nivån: `minecraft.commandblock` för att ändra och förstöra kommandoblock i kreativt läge, `minecraft.debugstick` för felsökningspinnen där, `minecraft.debugstick.always` för att använda den i alla lägen och `minecraft.nbt.place` för att placera en monsterframkallare med dess data. `minecraft.nbt.copy` gäller att plocka ett block med dess data, vilket alla kan tills det tas ifrån dem. `minecraft.admin.command_feedback` avgör ensam vem som får veta vilka kommandon andra kör.
+
+En spelare som ingen plugin säger något om har de kommandon som operatörsnivån ger. Det en plugin säger gäller från nästa kommando som spelaren skriver. Klienten får inte sina kommandon på nytt för det: det gör [handlingen](entities.md#acts) `commands`.
+
 ## Anrop {#calls}
 
 | Anrop | Gör | Misslyckas med |

@@ -160,7 +160,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `events` | 0 | sí | Se suscribe a eventos y cambia su resultado. |
 | `commands` | 1 | sí | Registra comandos y responde a quien los envía. |
 | `world_write` | 2 | sí | Modifica bloques, entidades de bloque, entidades e inventarios. |
-| `player_admin` | 3 | sí | Expulsa y transfiere jugadores y cambia su modo de juego o sus habilidades. |
+| `player_admin` | 3 | sí | Expulsa y transfiere jugadores, cambia su modo de juego o sus habilidades y les da permisos, también los de todos los comandos de Minecraft, como `/op`. |
 | `persistence` | 4 | sí | Guarda datos persistentes y de sesión junto al mundo (D36). |
 | `messaging` | 5 | sí | Envía mensajes a otros plugins, define eventos de plugin y exporta y llama a servicios. |
 | `virtual` | 6 | sí | Muestra a los jugadores objetos que solo existen en paquetes y contenedores virtuales. |
@@ -175,7 +175,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto las recibe todas, s
 | `raw_packets` | 15 | no | Lee, cambia y cancela los paquetes sin procesar que envían y reciben los clientes, envía esos paquetes y cambia los saludos de conexión. |
 | `auth` | 16 | no | Decide el acceso como proveedor de autenticación, o deja entrar a un jugador con otro nombre o UUID. |
 | `modded_clients` | 17 | no | Registra canales de cargas personalizadas y tareas de configuración, envía cargas personalizadas, reasigna IDs de registro por conexión, registra objetos sin `base` que solo muestra un cliente con mods, registra bloques que se muestran de forma distinta en un cliente vanilla que en el servidor y registra entidades cuyas dimensiones difieren de su `template` vanilla. |
-| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
+| `session_op` | 18 | no | Anula los niveles de operador de los jugadores conectados hasta la desconexión. También lo necesita un plugin para dar a los jugadores los comandos de operadores de nivel 3 y 4 con `player_set_permissions` donde `require-trusted-plugins=true`. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |
 | `management_rpc` | 19 | no | Registra métodos en la API JSON-RPC del servidor de administración. Sus clientes los llaman con el secreto de administración. |
 | `moderation` | 20 | no | Lee, crea y elimina condicionalmente vetos de jugadores. |
 | `mine_as_player` | 21 | no | Solicita más acciones de minería en supervivencia después de que un jugador mine un bloque. Con `require-trusted-plugins=true` requiere una concesión explícita, incluso para los plugins de confianza. |

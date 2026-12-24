@@ -88,7 +88,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## player_set_permissions
 
-Dá permissões a um jogador ou as retira, não importa o que digam o nível, os valores padrão e o provedor de permissões, como fazem os anexos do Bukkit. As permissões informadas são tudo o que o plugin diz desse jogador a partir de agora: um composto vazio retira o que ele disse antes. Se vários plugins dizem algo da mesma permissão, decide o último que chamou. Vale até o jogador sair ou o plugin ser desativado ou recarregado.
+Dá permissões a um jogador ou as retira, não importa o que digam o nível, os valores padrão e o provedor de permissões, como fazem os anexos do Bukkit. As permissões informadas são tudo o que o plugin diz desse jogador a partir de agora: um composto vazio retira o que ele disse antes. Se vários plugins dizem algo da mesma permissão, decide o último que chamou. Vale até o jogador sair ou o plugin ser desativado ou recarregado. Também vale para os comandos do Minecraft, pelos nomes que o Paper usa: `minecraft.command.op` permite que alguém que não é operador execute `/op` e se torne operador. Com `require-trusted-plugins=true`, dar os comandos de operadores de nível 3 e 4 também exige `session_op`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

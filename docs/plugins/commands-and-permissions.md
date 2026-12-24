@@ -251,6 +251,17 @@ A command with `requires` is left out of the tree sent to each player who lacks 
 
 Answers are cached in each region for the rest of the tick, so checking the same node for the same player again is cheap.
 
+### Minecraft's commands
+
+With `player_set_permissions`, a plugin that has `player_admin` can also give players Minecraft's own commands, and take away the ones everybody has. Their nodes have the names Paper gives them: `minecraft.command.` and the command, such as `minecraft.command.time`. That includes `minecraft.command.op`: whoever is given it can run `/op`, and so make themselves an operator. Only give `player_admin` to plugins you'd trust with that. By default `player_admin` is enough for every command, as on Paper. With `require-trusted-plugins=true`, the commands for operators of level 3 and 4, such as `/op`, `/ban` and `/stop`, only count if the plugin has `session_op` too: without it, the player can't run them, a plugin that checks the node still gets it, and the log says once which nodes it was.
+
+- A command that asks for an operator level is for players with the level or the node. Taking the node away takes nothing from an operator.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` and `/list` ask for no level. Once a plugin says something of their node, it decides alone, for operators too. `/tell` and `/w` go by `minecraft.command.msg`, and `/help` by `bukkit.command.help`.
+- After `execute run`, a command needs its own node. Selectors such as `@a` need `minecraft.command.selector`.
+- A few other nodes count too, for players without the level: `minecraft.commandblock` for changing and breaking command blocks in creative mode, `minecraft.debugstick` for the debug stick there, `minecraft.debugstick.always` for it in any mode, and `minecraft.nbt.place` for placing a spawner with its data. `minecraft.nbt.copy` is for picking a block with its data, which everybody can until it's taken away. `minecraft.admin.command_feedback` decides alone who is told of the commands others run.
+
+A player no plugin says anything of has the commands their operator level gives them. What a plugin says counts from the next command they type. Their client isn't sent its commands again for it: the [act](entities.md#acts) `commands` does that.
+
 ## Calls
 
 | Call | Does | Fails with |

@@ -4544,7 +4544,10 @@ CALCITE_V1_IMPORT("player_send_payload") int32_t calcite_v1_player_send_payload(
  * defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all
  * the plugin says of that player from now on: an empty compound takes back what it said before.
  * Where several plugins say something of one node, the last one to call decides. It holds until
- * the player leaves or the plugin is disabled or reloaded. (ID 507)
+ * the player leaves or the plugin is disabled or reloaded. It counts for Minecraft's commands too,
+ * by the names Paper has: `minecraft.command.op` lets someone who isn't an operator run `/op`, and
+ * so make themselves one. With `require-trusted-plugins=true`, giving the commands of operators of
+ * level 3 and 4 also takes `session_op`. (ID 507)
  */
 CALCITE_V1_IMPORT("player_set_permissions") int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
 /* The world's scoreboard as it is now, without what this call has asked to change: the NBT

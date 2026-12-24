@@ -251,6 +251,17 @@ En kommando med `requires` utelates fra treet som sendes til en spiller uten nod
 
 Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samme node for samme spiller igjen.
 
+### Minecrafts kommandoer {#minecrafts-commands}
+
+En plugin med `player_admin` kan også bruke `player_set_permissions` til å gi spillere Minecrafts egne kommandoer, og til å ta fra dem de kommandoene alle har. Nodene heter det samme som i Paper: `minecraft.command.` og kommandoen, for eksempel `minecraft.command.time`. Det gjelder også `minecraft.command.op`. Den som får den, kan kjøre `/op` og gjøre seg selv til operatør. Gi bare `player_admin` til plugins du stoler på med det. Som standard holder `player_admin` for alle kommandoer, som på Paper. Med `require-trusted-plugins=true` gjelder kommandoene for operatører på nivå 3 og 4, som `/op`, `/ban` og `/stop`, bare hvis pluginen også har `session_op`: uten den kan ikke spilleren kjøre dem, en plugin som sjekker noden, får den likevel, og loggen sier én gang hvilke noder det var.
+
+- En kommando som krever et operatørnivå, er for spillere som har nivået eller noden. En operatør mister ingenting når noden tas bort.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` og `/list` krever ikke noe nivå. Når en plugin sier noe om noden deres, er det bare noden som avgjør, også for operatører. `/tell` og `/w` følger `minecraft.command.msg`, og `/help` følger `bukkit.command.help`.
+- Etter `execute run` trenger en kommando sin egen node. Selektorer som `@a` krever `minecraft.command.selector`.
+- Noen få andre noder teller også, for spillere uten nivået: `minecraft.commandblock` for å endre og ødelegge kommandoblokker i kreativ modus, `minecraft.debugstick` for feilsøkingspinnen der, `minecraft.debugstick.always` for å bruke den i alle moduser, og `minecraft.nbt.place` for å plassere en monsterskaper med dataene dens. `minecraft.nbt.copy` gjelder å plukke en blokk med dataene dens, som alle kan til det blir tatt fra dem. `minecraft.admin.command_feedback` avgjør alene hvem som får vite om kommandoene andre kjører.
+
+En spiller som ingen plugin sier noe om, har kommandoene operatørnivået gir. Det en plugin sier, gjelder fra neste kommando spilleren skriver. Klienten får ikke kommandoene på nytt av den grunn. Det gjør [handlingen](entities.md#acts) `commands`.
+
 ## Kall {#calls}
 
 | Kall | Hva det gjør | Mulige feil |

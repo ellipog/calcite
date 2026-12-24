@@ -251,6 +251,17 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 応答はそのティックの残りの間、各リージョンでキャッシュされるため、同じプレイヤーについて同じノードを再度確認するのは軽い処理です。
 
+### Minecraft のコマンド {#minecrafts-commands}
+
+`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、`/op`、`/ban`、`/stop` のようなレベル 3 と 4 のオペレーター用コマンドは、プラグインに `session_op` もあるときだけ有効です。ない場合、プレイヤーはそのコマンドを実行できませんが、ノードを調べるプラグインには与えられたものとして見え、どのノードだったかがログに一度だけ出ます。
+
+- OP レベルが必要なコマンドは、そのレベルかノードのどちらかを持つプレイヤーが使えます。ノードを取り上げても、OP は何も失いません。
+- `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help`、`/list` にレベルは必要ありません。プラグインがそのノードについて何か指定すると、OP に対してもノードだけで決まります。`/tell` と `/w` は `minecraft.command.msg`、`/help` は `bukkit.command.help` に従います。
+- `execute run` の後のコマンドには、そのコマンド自身のノードが必要です。`@a` などのセレクターには `minecraft.command.selector` が必要です。
+- ほかにも、レベルのないプレイヤーに対して働くノードがいくつかあります。`minecraft.commandblock` はクリエイティブモードでのコマンドブロックの変更と破壊、`minecraft.debugstick` は同じモードでのデバッグ棒、`minecraft.debugstick.always` はすべてのモードでのデバッグ棒、`minecraft.nbt.place` はデータ付きのスポナーの設置に使います。`minecraft.nbt.copy` はブロックをデータごとピックするためのもので、取り上げられるまでは全員ができます。`minecraft.admin.command_feedback` は、ほかの人が実行したコマンドを誰に知らせるかを単独で決めます。
+
+どのプラグインも何も指定していないプレイヤーは、OP レベルに応じたコマンドを使えます。プラグインの指定は、次に入力されたコマンドから有効です。クライアントにコマンドの一覧が送り直されることはありません。送り直すには、[アクション](entities.md#acts) `commands` を使います。
+
 ## 呼び出し {#calls}
 
 | 呼び出し | 動作 | 失敗するステータス |
