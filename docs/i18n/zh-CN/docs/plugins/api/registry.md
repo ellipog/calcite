@@ -67,6 +67,38 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 成功时返回 0。
 
+## advancement_list
+
+现有的所有进度，包括只给予配方的进度。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 318 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 列表，包含每项进度的 ID，按服务器中的顺序排列。
+
+## advancement_read
+
+某项进度的内容：显示方式、在进度树中的位置以及所需条件。没有此 ID 的进度时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 319 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`id`、在聊天中显示的 `name`、条件名称列表 `criteria`、由条件列表组成的列表 `requirements`（每个列表满足其一即可）、有父进度时的 `parent`、`root` 和 `children`（均为 ID）。会显示的进度还有 `display`，包含 `title`、`description`、`icon`、`frame`（`task`、`goal` 或 `challenge`）、有背景时的 `background`、`toast`、`announce`、`hidden`、`x` 和 `y`。
+
 ## recipe_add
 
 在服务器运行时添加一个配方。它会一直保留，直到 `/reload`、重启或 `recipe_remove`。已有相同 ID 的配方时返回 `conflict`，不是配方时返回 `bad_argument`。
