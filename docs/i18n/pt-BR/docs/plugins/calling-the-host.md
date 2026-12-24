@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | Quanta memória o plugin pode ter e quanto da pilha uma chamada pode usar, ambos em bytes. A pilha é 0 para um plugin nativo. | |
 | `last_error` | Por que a última chamada que falhou neste handler falhou, por extenso, ou uma string vazia. | |
 | `log` | Escreve uma linha no log do servidor com o ID do plugin, em um nível `LOG_LEVEL_*`. | `budget_exceeded` acima de 128 linhas ou 64 KiB em um handler. |
+| `console_send` | Escreve uma mensagem no console como ela é, com as cores e sem o ID do plugin. O arquivo de log tem o texto. Para responder a um comando, use `command_reply`. | Como `log`, e `bad_argument` se não for um componente de texto. |
 | `plugin_id` | O ID do plugin em `plugin.toml`. | |
 | `invocation_input` | Os bytes que o host passou para esta chamada. Os atributos fazem a leitura por você. | |
 | `invocation_output` | Define o resultado desta chamada, como a resposta de uma operação de provedor. Os atributos o definem por você. | |
@@ -62,6 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Ticks desde a criação do mundo, o tempo de jogo do vanilla. | `unsupported` nas threads de trabalho de worldgen. |
 | `server_now_millis` | Milissegundos desde a época Unix, lidos uma vez no início do tick e gravados, para que todas as chamadas no tick vejam o mesmo horário. Não disponível em worldgen. | |
+| `server_time_zone` | O nome do fuso horário da máquina do servidor no banco de dados tz, como `Europe/Oslo`. `UTC` quando a máquina não informa. | |
 | `server_players` | Um `PlayerInfo` para cada jogador online no início do tick, em uma ordem fixa. Não disponível em worldgen. | `wrong_phase` onde o host não tem diretório de jogadores, como durante o carregamento. |
 | `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | `bad_argument` se os bytes não forem um componente de texto ou a permissão não for um nó válido. |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |

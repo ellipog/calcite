@@ -112,8 +112,9 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 | `optional_from` | El índice del primer argumento que se puede omitir, o el número de argumentos si no hay ninguno. |
 | `permission` | El nodo que necesita, o una cadena vacía. |
 | `scope` | `"region"` solo para jugadores, en su región, `"global"` para la instancia global, también desde la consola y RCON, o `"live"` para lo mismo en la [instancia live](live-instance.md#the-calls-it-gets) del plugin. |
-| `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. Los nombres propios de Calcite no se pueden tomar. |
-| `blocks` | Un bool: los bloques de comandos y las vagonetas con uno también ejecutan el comando, con el ámbito `"global"`. `CommandInput.block` dice cuál fue, y `sender` es `Source.Console`. Los comandos del propio juego conservan ahí sus nombres. |
+| `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. |
+| `replace_calcite` | Lo mismo para un nombre propio de Calcite, como `/health`. El de Calcite pasa a ser `/calcite:<name>`, y el registro lo dice una vez. |
+| `blocks` | Un bool: los bloques de comandos y las vagonetas con uno también ejecutan el comando, con el ámbito `"global"`. `CommandInput.block` dice cuál fue, y `sender` es `Source.Console`. Si el comando toma el nombre de uno del juego, los bloques de comandos también ejecutan el del plugin con ese nombre, y el del juego tras `minecraft:`. Sin `blocks`, el nombre sigue siendo ahí el del juego. `block.name` es el nombre con el que se le conoce: el que se le ha puesto, `@` si no tiene, o el de la entidad como la que `execute as` ejecuta el comando. |
 | `namespace` | Una de las [carpetas de datos](data-and-config.md) del plugin en minúsculas, como `shop`: el comando es entonces `/shop:<name>` en lugar de `/<plugin>:<name>`. Los comandos con el mismo `path` y distinto `namespace` son comandos distintos, y el primero tiene el nombre corto. Requiere la capacidad `data_folder`. |
 
 Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
@@ -214,7 +215,7 @@ Un cliente completa y comprueba un comando con el árbol de comandos que le env�
 
 | Clave | Contiene |
 | --- | --- |
-| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. |
+| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. Un árbol cuyos nodos tienen `names` no la necesita. |
 | `nodes` | Una lista con los nodos del árbol, el propio comando primero. Si está vacía, el comando no se muestra al jugador. |
 
 Un nodo es un compuesto:
@@ -228,6 +229,8 @@ Un nodo es un compuesto:
 | `restricted` | El byte 1 si algunos jugadores no pueden usarlo. El cliente pregunta entonces antes de que un clic en el chat lo ejecute. |
 | `children` | Los índices en `nodes` de los nodos que pueden seguir. |
 | `redirect` | El índice del nodo cuyos hijos siguen a este, o -1 para todos los comandos que hay, como después de `execute run`. |
+| `names` | Los nombres de los comandos como los que se muestra una palabra, tal como están en el `commands` del evento. Pueden ser de cualquiera. Un nombre que nadie tiene también se muestra, pero no se puede ejecutar. |
+| `adds` | El byte 1 para poner los `children` del nodo junto a lo que esos comandos ya tienen, y no en su lugar. |
 
 El servidor sigue leyendo el comando como se registró, así que esto no decide quién puede ejecutarlo. Un árbol que ningún cliente podría usar, como uno que da vueltas en círculo o tiene un parser que no existe, se omite con un aviso en el registro. El jugador ve entonces los argumentos con los que se registró el comando. Todos los árboles de un jugador pueden tener 8192 nodos en total.
 
@@ -243,11 +246,22 @@ Quién tiene un nodo por defecto lo indica un `PermissionDefault`:
 | `default: Access.Op, level: n` | de `op_level_1` a `op_level_4` | Los operadores de nivel `n` o superior. `level` es 1 si no se indica. |
 | `default: Access.Nobody` | `nobody` | Nadie, hasta que un proveedor de permisos lo concede. |
 
-Un plugin que reclama el proveedor de permisos puede conceder o denegar cualquier nodo a cualquier jugador. Donde no tiene opinión, se aplica el valor predeterminado. Consulta [Proveedores](providers.md). Un nodo que ningún plugin registró solo lo tienen los operadores de nivel 4.
+Un plugin que reclama el proveedor de permisos puede conceder o denegar cualquier nodo a cualquier jugador. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre. Donde no tiene opinión, se aplica el valor predeterminado. Consulta [Proveedores](providers.md). Un nodo que ningún plugin registró solo lo tienen los operadores de nivel 4.
 
 Un comando con `requires` se omite del árbol que se envía a cada jugador que no tiene el nodo, y ese jugador no puede ejecutarlo. Cuando cambia lo que un jugador puede usar, porque se registra un nodo, un plugin se carga o se descarga, un proveedor de permisos lo indica con `permission_invalidate` o cambia su nivel de operador, el servidor le envía un árbol nuevo. La consola y RCON pueden ejecutar todos los comandos globales, sea cual sea su nodo, y ningún comando de región.
 
 Las respuestas se guardan en caché en cada región durante el resto del tick, así que volver a comprobar el mismo nodo para el mismo jugador cuesta poco.
+
+### Los comandos de Minecraft {#minecrafts-commands}
+
+Con `player_set_permissions`, un plugin que tiene `player_admin` también puede dar a los jugadores los comandos del propio Minecraft y quitarles los que tiene todo el mundo. Sus nodos se llaman como en Paper: `minecraft.command.` y el comando, por ejemplo `minecraft.command.time`. Eso incluye `minecraft.command.op`: quien lo recibe puede ejecutar `/op` y hacerse operador. Da `player_admin` solo a los plugins en los que confíes hasta ese punto. Por defecto, `player_admin` basta para todos los comandos, como en Paper. Con `require-trusted-plugins=true`, un nodo de un comando de Minecraft, o `minecraft.commandblock`, puesto en true solo cuenta si viene de un plugin que también tiene `session_op`. Para quitar un comando basta `player_admin` también ahí, y el registro dice una vez qué plugin necesita la concesión.
+
+- Un comando que pide un nivel de operador es para quien tiene el nivel o el nodo. Quitar el nodo no le quita nada a un operador.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` y `/list` no piden nivel. En cuanto un plugin dice algo de su nodo, decide solo el nodo, también para los operadores. `/tell` y `/w` se rigen por `minecraft.command.msg`, y `/help` por `bukkit.command.help`.
+- Después de `execute run`, un comando necesita su propio nodo. Los selectores como `@a` necesitan `minecraft.command.selector`.
+- También cuentan algunos otros nodos, para jugadores sin el nivel: `minecraft.commandblock` para cambiar y romper bloques de comandos en modo creativo, `minecraft.debugstick` para el palo de depuración en ese modo, `minecraft.debugstick.always` para usarlo en cualquier modo y `minecraft.nbt.place` para colocar un generador de monstruos con sus datos. `minecraft.nbt.copy` sirve para copiar un bloque con sus datos, algo que todos pueden hacer hasta que se les quita. `minecraft.admin.command_feedback` decide por sí solo a quién se avisa de los comandos que ejecutan los demás.
+
+Un jugador del que ningún plugin dice nada tiene los comandos que le da su nivel de operador. Lo que dice un plugin cuenta desde el siguiente comando que escriba. A su cliente no se le envían de nuevo los comandos por ello: de eso se encarga la [acción](entities.md#acts) `commands`.
 
 ## Llamadas {#calls}
 
@@ -269,7 +283,9 @@ Las respuestas se guardan en caché en cada región durante el resto del tick, a
 | `permission_register_namespace(prefix, granted_to)` | Fija el valor predeterminado de todos los nodos que están bajo `prefix`, incluidos los que se usan por primera vez más tarde, como `homes.warp.spawn` bajo `homes.warp`. El prefijo en sí no queda cubierto. Dura hasta que se descarga el plugin. Instancia global, solo durante la carga. | `bad_argument` para un prefijo que no es el ID del plugin ni está bajo él, uno de más de 126 bytes o un valor predeterminado mayor que 5. `wrong_phase` después de la carga. |
 | `permission_check(player, node)` | Si el jugador tiene el nodo: 1 para sí, 0 para no. Pregunta al proveedor de permisos, si hay uno reclamado, y si no se guía por el valor predeterminado y el nivel de operador del jugador. En una región, en la instancia global y en el ámbito net. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `denied` dentro de la propia comprobación de un proveedor de permisos. |
 | `player_set_permissions(player, nodes)` | Da nodos a un jugador o se los quita, diga lo que diga lo demás. `nodes` es un compuesto NBT con un byte por cada uno, 1 o 0. Sustituye todo lo que el plugin había dicho del jugador, así que un compuesto vacío lo retira. Si los plugins no coinciden, decide el último en llamar. Dura hasta que el jugador se va o el plugin se recarga. Región o instancia global. Necesita `player_admin`. | `bad_argument` para un nodo no válido. `budget_exceeded` con más de 4096 nodos. `stale_handle` para un jugador que se ha ido. |
+| `permission_answers(on)` | Hace que el servidor pregunte al plugin por los nodos de los que no dijo nada con `player_set_permissions`, o que deje de hacerlo. El `permission_check` de otro plugin en el ámbito global o server espera entonces la respuesta, que el plugin da en una llamada de tipo `provider` con destino 0, igual que un proveedor de permisos. Una comprobación en una región nunca espera. La respuesta se guarda hasta que el plugin vuelve a decir algo de ese jugador. Si lo llaman varios plugins, se pregunta al último. Región o instancia global. Necesita `player_admin`. | |
+| `permission_nodes(seen)` | Los nodos que registraron los plugins y los que necesitan sus comandos, cada uno con su `PermissionDefault`, y una `version`. Si se pasa como `seen` la próxima vez, los nodos se omiten cuando nada ha cambiado. En una región, en la instancia global y en el ámbito net. | |
 
-Cuando se aplican varios, tiene prioridad lo que `player_set_permissions` dice del jugador, después la respuesta del proveedor de permisos, después el registro del propio nodo y, por último, el prefijo más largo.
+Cuando se aplican varios, tiene prioridad lo que `player_set_permissions` dice del jugador, después la respuesta del plugin que llamó a `permission_answers`, después la del proveedor de permisos, después el registro del propio nodo y, por último, el prefijo más largo.
 
 Referencia (en inglés): [comando](../../../../../docs/plugins/api/command.md), [permiso](../../../../../docs/plugins/api/permission.md).

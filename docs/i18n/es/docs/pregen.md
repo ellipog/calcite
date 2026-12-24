@@ -58,3 +58,25 @@ Los jugadores tienen prioridad. Mientras se cargan los chunks de un jugador en e
 Un chunk pregenerado es idéntico al que habría generado un jugador al caminar hasta allí.
 
 En nuestra máquina de pruebas, con 32 hilos, el Overworld de un mundo nuevo pregenera a unos 2000 chunks por segundo: un radio de 2000 bloques, 62 500 chunks, tarda 31 segundos con un uso máximo de memoria de 764 MB. Va tan rápido como Calcite genera chunks, así que escala con más núcleos. `chunk-workers` en calcite.properties ajusta cuántos hilos generan chunks.
+
+## Con una tarjeta gráfica {#with-a-graphics-card}
+
+Una tarjeta gráfica puede calcular la mayor parte del terreno de cada chunk nuevo: la piedra, las cuevas y el agua y la lava que hay en ellas. El procesador sigue encargándose de los biomas, la superficie, las menas, las estructuras, las plantas y la luz. Con el servidor en cuatro núcleos de un Core i9-13900K, una RTX 4090 le quitó al procesador entre un 5 y un 10 % del trabajo de pregenerar el Overworld. Le quita más donde el terreno es una parte mayor del trabajo. Los gráficos pequeños integrados en un procesador pueden ser demasiado lentos para ayudar.
+
+Está desactivado hasta que `gpu-worldgen`, en calcite.properties, diga lo contrario:
+
+| `gpu-worldgen` | Cuándo se usa la tarjeta |
+| --- | --- |
+| `off` | Nunca. Es el valor predeterminado. |
+| `pregen` | Mientras `/pregen` está en marcha. Se libera un minuto después, y los chunks vuelven a generarse en el procesador. |
+| `always` | Para todos los chunks nuevos, también durante la partida. |
+
+Para generar un mundo antes de abrir el servidor, pon `gpu-worldgen=pregen`, inicia el servidor y ejecuta `pregen start` desde la consola antes de que entre nadie. Después no hay que cambiar nada: cuando la tarea termina, el servidor deja de usar la tarjeta.
+
+Los chunks son los mismos con tarjeta o sin ella. Antes de usar una tarjeta, Calcite le hace calcular unos miles de operaciones y, si algún resultado no es igual al del procesador, no la usa. Después, la tarjeta calcula cada chunk dos veces, y el procesador calcula también los primeros 16 y, a partir de ahí, uno de cada 16. Si dos resultados de un mismo chunk no coinciden, la tarjeta no vuelve a usarse hasta que se reinicie el servidor, y el registro lo indica. Así se descubre una tarjeta que falla de vez en cuando antes de que un chunk erróneo llegue al mundo. Una que se equivoca las dos veces de la misma manera solo se descubre cuando el procesador también calcula ese chunk, así que antes puede haber algunos chunks erróneos. En ese caso, el registro indica qué archivos de región tienen chunks hechos por la tarjeta, para que puedas volver a generarlos. No uses una tarjeta inestable o con demasiado overclock.
+
+La tarjeta necesita un controlador con OpenCL, que en Windows viene con el controlador gráfico habitual y en Linux puede ser un paquete aparte, y doble precisión, que las de Apple no tienen. Se ha probado con una tarjeta NVIDIA y otra AMD. Si hay varias, `gpu-worldgen-device` elige una por parte de su nombre, como `nvidia`. La primera vez, el controlador tarda unos segundos en compilar lo que ejecuta, y hasta entonces los chunks los genera el procesador.
+
+Nada espera a la tarjeta. Si no termina un chunk a tiempo, lo genera el procesador. Si no hay tarjeta o controlador, el servidor explica por qué y lo genera todo en el procesador. El controlador se ejecuta en un proceso propio, así que, si falla o se cuelga, el servidor sigue funcionando: vuelve a probar la tarjeta al cabo de unos segundos y deja de usarla tras tres fallos seguidos.
+
+Algunos chunks se generan siempre en el procesador: los que están junto a chunks de una versión anterior, que se fusionan con ellos, y los de una dimensión cuyo paquete de datos usa algo que la tarjeta no puede calcular con exactitud. Con algunos paquetes de datos, la tarjeta solo hace una parte del terreno de una dimensión y ahorra menos. Cuando una dimensión queda fuera o se hace solo en parte, el registro lo dice y explica por qué.

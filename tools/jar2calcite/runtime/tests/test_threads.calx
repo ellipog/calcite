@@ -8,17 +8,21 @@ import jrt.atomics
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.blocking
 import jrt.cleaners
-import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_POOL, FORK_JOIN_TASK, FORK_THREAD, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
+import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_POOL, FORK_JOIN_TASK, FORK_THREAD, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONIZER, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD, WATCH_KIND_ARRAY}
 import jrt.data.{Data}
 import jrt.exits
+import jrt.file_systems
+import jrt.files.{create_directories, new_path}
 import jrt.forks
 import jrt.futures
 import jrt.jobs
 import jrt.locks
+import jrt.locks_more
 import jrt.maps
 import jrt.object.{box_int, text_of}
 import jrt.pools
 import jrt.scoped
+import jrt.synchronizers
 import jrt.threads
 import jrt.timers
 import jrt.times.{time_unit}
@@ -27,9 +31,13 @@ import jrt.vm.{Vm, VolatileField}
 fn main() {
     var vm = start()
     // A `Package` has its name, and here what it waits for as well.
-    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.classes[usize.wrap(PACKAGE)].refs = 3
     vm.hooks.run = run
     vm.hooks.callable = call
+    vm.hooks.try_acquire = takes_own
+    vm.hooks.try_release = gives_own
+    vm.hooks.try_acquire_shared = takes_own_shared
+    vm.hooks.try_release_shared = gives_own
     vm.hooks.compute_task = compute
     vm.hooks.supply = callable
     vm.hooks.apply = apply
@@ -58,8 +66,14 @@ fn main() {
     the_atomics(mut vm)
     sleeping(mut vm)
     meeting(mut vm)
+    own_synchronizers(mut vm)
     handing_over(mut vm)
     waiting_in_pools(mut vm)
+    beginning(mut vm)
+    closing_what_it_watches(mut vm)!
+    asking_a_pool(mut vm)
+    between_ticks(mut vm)
+    shutting_down(mut vm)
     stamps(mut vm)
     timing(mut vm)
     more_atomics(mut vm)
@@ -244,7 +258,24 @@ fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
         note(mut vm, "still has {has}")
         return NULL
     }
+    if name.starts_with("asks") {
+        try asks(mut vm, o, about, if name == "asks 3 times" { 3 } else { i64.MAX })
+        note(mut vm, name)
+        return NULL
+    }
+    if name == "how" {
+        let flag = try threads.thread_is_interrupted(vm, threads.current_thread(mut vm))
+        note(mut vm, "interrupted: {flag}")
+        return NULL
+    }
     note(mut vm, name)
+    if name == "starts" {
+        _ = begin(mut vm, "new", about)
+        note(mut vm, "goes on")
+    }
+    if name == "comes again" {
+        try pools.execute(mut vm, about, o)
+    }
     if name.starts_with("throw") {
         fail vm.raise(RUNTIME_EXCEPTION, name)
     }
@@ -257,6 +288,27 @@ fn callable(vm: mut Vm, o: Ref) -> Ref ! Thrown {
     return box_int(mut vm, 21)
 }
 
+// Gives a pool work so many times, and waits for each before the next.
+fn asks(vm: mut Vm, o: Ref, pool: Ref, most: i64) ! Thrown {
+    var n: i64 = 0
+    var task = NULL
+    if let f = vm.back_to(2) {
+        n = f.prims[0]
+        task = f.refs[1]
+    }
+    while n < most {
+        if task == NULL {
+            let a = work(mut vm, "a")
+            task = try pools.submit(mut vm, pool, a)
+        }
+        if let err(e) = pools.task_get(mut vm, task) {
+            fail vm.leave(e, 2, [o, task], [n])
+        }
+        task = NULL
+        n += 1
+    }
+}
+
 // What a `wait` waits for is the second reference of its object.
 fn wait_for(vm: mut Vm, o: Ref, name: String) ! Thrown {
     let on = vm.peek_r(o, 1)
@@ -266,6 +318,24 @@ fn wait_for(vm: mut Vm, o: Ref, name: String) ! Thrown {
         "wait latch" => try locks.latch_await(mut vm, on),
         "wait lock" => {
             try locks.lock_take(mut vm, on)
+            try locks.lock_release(mut vm, on)
+        },
+        "wait own" => {
+            try synchronizers.acquire(mut vm, on, 1)
+            _ = try synchronizers.release(mut vm, on, 1)
+        },
+        "wait own shared" => try synchronizers.acquire_shared_or_break(mut vm, on, 1),
+        "wait own 100" => {
+            let has = try synchronizers.acquire_in(mut vm, on, 1, 100000000)
+            note(mut vm, "has it: {has}")
+        },
+        "wait told" => {
+            let condition = vm.peek_r(o, 2)
+            // It has the lock already where it goes on after a wait.
+            if not vm.goes_on() {
+                try locks.lock_take(mut vm, on)
+            }
+            try locks.condition_await(mut vm, condition)
             try locks.lock_release(mut vm, on)
         },
         "wait permit" => try locks.semaphore_acquire(mut vm, on),
@@ -441,6 +511,210 @@ fn uncaught_exceptions(vm: mut Vm) {
     assert(not jobs.is_waiting(vm, last), "an exception doesn't stop the rest")
 }
 
+// When a thread that was just started begins.
+fn beginning(vm: mut Vm) {
+    // What a task on the server's thread starts begins in the same tick, once the task is over.
+    let a = work(mut vm, "a")
+    let starter = waiter(mut vm, "starts", a)
+    _ = jobs.after_ticks(mut vm, starter, NULL, 0, 0)
+    is(tick(mut vm), "Server thread: starts|Server thread: goes on|new: a")
+    is(tick(mut vm), "")
+    // What another thread starts begins once that one waits, and with the next tick if it ends.
+    _ = begin(mut vm, "A", starter)
+    is(tick(mut vm), "A: starts|A: goes on")
+    is(tick(mut vm), "new: a")
+    let pool = pools.pool_single(mut vm)
+    let number = vm.peek_l(pool, 4)
+    let asker = waiter(mut vm, "asks 3 times", pool)
+    _ = begin(mut vm, "B", asker)
+    let on = "pool-{number}-thread-1"
+    is(tick(mut vm), "{on}: a|{on}: a|{on}: a|B: asks 3 times")
+    pools.shutdown(mut vm, pool)!
+    is(tick(mut vm), "")
+    // Interrupted before it began, it has that at its first line.
+    let how = work(mut vm, "how")
+    let t = begin(mut vm, "C", how)
+    threads.thread_interrupt(mut vm, t)!
+    is(tick(mut vm), "C: interrupted: true")
+}
+
+// A thread that looks after a folder, and its `WatchService` closed by who started it. Right after `start()` it finds that
+// closed, as on Paper every time. After a lot of work it has begun there, and waits.
+fn closing_what_it_watches(vm: mut Vm) ! Thrown {
+    let folder = new_path(mut vm, "watched")
+    _ = try create_directories(mut vm, folder, NULL)
+    vm.hooks.run = watches
+    vm.pausable.run = watches
+    for (much, at_once, later) in [
+        (0, "", "W: begins|W: registering: java.nio.file.ClosedWatchServiceException"),
+        (20000, "W: begins", "W: take: java.nio.file.ClosedWatchServiceException"),
+    ] {
+        let service = file_systems.new_watch_service(mut vm, NULL)
+        let watcher = waiter(mut vm, "watch", service)
+        let t = begin(mut vm, "W", watcher)
+        for i in 0..much { _ = vm.new_text("some work {i}") }
+        try file_systems.service_close(mut vm, service)
+        is(done(mut vm), at_once)
+        is(tick(mut vm), later)
+        is(threads_state(mut vm, t), "TERMINATED")
+    }
+    vm.hooks.run = run
+    vm.pausable.run = run
+}
+
+fn watches(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try threads.thread_run(mut vm, o)
+        return
+    }
+    let service = vm.peek_r(o, 1)
+    if vm.back_to(1) == none {
+        note(mut vm, "begins")
+        let kind = file_systems.event_kind(mut vm, "ENTRY_CREATE")
+        let kinds = vm.new_array_of(WATCH_KIND_ARRAY, [kind])
+        let folder = new_path(mut vm, "watched")
+        if let err(e) = file_systems.watch(mut vm, folder, service, kinds) {
+            let error = vm.caught(e)
+            let text = try text_of(mut vm, error)
+            note(mut vm, "registering: {text}")
+            return
+        }
+    }
+    if let err(e) = file_systems.service_take(mut vm, service) {
+        if e == Thrown.Waiting { fail vm.leave(e, 1, [o], []) }
+        let error = vm.caught(e)
+        let text = try text_of(mut vm, error)
+        note(mut vm, "take: {text}")
+    }
+}
+
+// The time between two ticks, with room for so many jobs before it's up, and what was done in it.
+fn gap(vm: mut Vm, room: i64) -> String {
+    vm.host.gap = room
+    vm.host.gap_step = 1
+    jobs.run_between(mut vm)
+    return done(mut vm)
+}
+
+// What the other threads do between two ticks, and what waits for the next (D2960).
+fn between_ticks(vm: mut Vm) {
+    assert(not jobs.has_more(mut vm) and gap(mut vm, 9).is_empty(), "there's nothing to do")
+    // A thread that a handler started needn't wait for the tick, and neither does what it gives a pool. The
+    // server's thread does.
+    let (a, b) = (work(mut vm, "a"), work(mut vm, "b"))
+    _ = begin(mut vm, "A", a)
+    _ = jobs.after_ticks(mut vm, b, NULL, 0, 0)
+    let aside = jobs.new_thread(mut vm, "Aside")
+    _ = jobs.after_ticks(mut vm, a, aside, 0, 0)
+    assert(jobs.has_more(mut vm), "a thread that was started")
+    assert(not jobs.has_more(mut vm), "which is asked about once")
+    let before = jobs.current_tick(mut vm)
+    is(gap(mut vm, 9), "A: a")
+    assert(jobs.current_tick(mut vm) == before and not jobs.has_more(mut vm), "it's no tick")
+    is(gap(mut vm, 9), "")
+    is(tick(mut vm), "Server thread: b|Aside: a")
+    // What another thread gives before it's over begins in the same call, and after a tick in the time that
+    // comes after it.
+    let starter = waiter(mut vm, "starts", a)
+    _ = begin(mut vm, "B", starter)
+    is(gap(mut vm, 9), "B: starts|B: goes on|new: a")
+    _ = begin(mut vm, "C", starter)
+    is(tick(mut vm), "C: starts|C: goes on")
+    assert(jobs.has_more(mut vm), "after a tick too")
+    is(gap(mut vm, 9), "new: a")
+    // One of the scheduler's that waits goes on, once what it waits for is there.
+    let latch = vm.new_object(COUNT_DOWN_LATCH)
+    locks.latch_init(mut vm, latch, 1)!
+    let waits = waiter(mut vm, "wait latch", latch)
+    _ = jobs.after_ticks(mut vm, waits, aside, 0, 0)
+    is(tick(mut vm), "Aside: wait latch")
+    is(gap(mut vm, 9), "")
+    locks.latch_count_down(mut vm, latch)!
+    is(gap(mut vm, 9), "Aside: after wait latch")
+    // A sleep ends with a tick, as the clock stands still between two.
+    let nap = work(mut vm, "wait 10")
+    _ = begin(mut vm, "D", nap)
+    is(gap(mut vm, 9), "D: wait 10")
+    assert(not jobs.has_more(mut vm) and gap(mut vm, 9).is_empty(), "its time comes later")
+    is(tick(mut vm), "D: after wait 10")
+    // Once the time is up nothing more begins, and it asks for another call. Work that gives itself again has
+    // an end in every tick too.
+    let pool = pools.pool_single(mut vm)
+    let again = waiter(mut vm, "comes again", pool)
+    pools.execute(mut vm, pool, again)!
+    assert(jobs.has_more(mut vm), "a pool has work")
+    for room in [1i64, 4] {
+        let ran = gap(mut vm, room).split("|").len()
+        assert(i64.wrap(ran) == room, "{ran} jobs in the time for {room}")
+        assert(jobs.has_more(mut vm), "with more to do")
+    }
+    let most = gap(mut vm, 100000).split("|").len()
+    assert(most > 900 and most <= 1001 and not jobs.has_more(mut vm), "{most} in one tick, and then no more")
+    assert(gap(mut vm, 100000).split("|").len() == 1, "but once a call")
+    let ran = tick(mut vm)
+    assert(ran.ends_with(": comes again") and not ran.contains("|") and jobs.has_more(mut vm), ran)
+    _ = pools.shutdown_now(mut vm, pool)!
+    _ = tick(mut vm)
+    is(tick(mut vm), "")
+    // What's for later doesn't ask.
+    let timed = pools.pool_scheduled_single(mut vm)
+    let seconds = time_unit(mut vm, "SECONDS")!
+    _ = pools.schedule(mut vm, timed, a, 1, seconds)!
+    _ = gap(mut vm, 9)
+    assert(not jobs.has_more(mut vm), "a task that's due in a second")
+    _ = pools.shutdown_now(mut vm, timed)!
+    _ = tick(mut vm)
+}
+
+// Work that gives itself again comes once a tick, whatever else waits for the same pool, and a thread that asks
+// and waits without an end leaves the server its tick.
+fn asking_a_pool(vm: mut Vm) {
+    for pool in [pools.pool_single(mut vm), pools.pool_cached(mut vm), pools.pool_scheduled_single(mut vm)] {
+        let again = waiter(mut vm, "comes again", pool)
+        pools.execute(mut vm, pool, again)!
+        for _ in 0..3 {
+            let ran = tick(mut vm)
+            assert(ran.starts_with("pool-") and ran.ends_with(": comes again") and not ran.contains("|"), ran)
+        }
+        _ = pools.shutdown_now(mut vm, pool)!
+        _ = tick(mut vm)
+        is(tick(mut vm), "")
+    }
+    let pool = pools.pool_cached(mut vm)
+    let asker = waiter(mut vm, "asks for ever", pool)
+    _ = begin(mut vm, "A", asker)
+    let ran = tick(mut vm).split("|").len()
+    assert(ran >= 900 and ran <= 1100, "{ran} times in a tick")
+    pools.shutdown(mut vm, pool)!
+    assert(tick(mut vm).contains("Exception in thread \"A\" java.util.concurrent.RejectedExecutionException"), "until the pool is shut")
+    is(tick(mut vm), "")
+}
+
+// `shutdownNow` gives back what's in the queue. What a thread was given it does, interrupted, even if it hadn't
+// begun.
+fn shutting_down(vm: mut Vm) {
+    let (how, b) = (work(mut vm, "how"), work(mut vm, "b"))
+    for (pool, back) in [(pools.pool_single(mut vm), 1usize), (pools.pool_cached(mut vm), 0), (pools.pool_stealing_sized(mut vm, 1)!, 0)] {
+        pools.execute(mut vm, pool, how)!
+        _ = pools.submit(mut vm, pool, how)!
+        let left = pools.shutdown_now(mut vm, pool)!
+        assert(vm.items(left)!.len() == back, "{vm.items(left)!.len()} came back")
+        let ran = tick(mut vm)
+        let begun: usize = if vm.is_a(vm.peek_r(pool, 2), SYNCHRONOUS_QUEUE) { 2 } else { 1 }
+        assert(ran.split("|").len() == begun and ran.split("|").all(|s| s.ends_with(": interrupted: true")), "what ran: {ran}")
+        assert(pools.is_terminated(mut vm, pool)!, "and then it's over")
+    }
+    // A thread that waits for more work was given this one.
+    let cached = pools.pool_cached(mut vm)
+    pools.execute(mut vm, cached, b)!
+    _ = tick(mut vm)
+    pools.execute(mut vm, cached, how)!
+    let none_left = pools.shutdown_now(mut vm, cached)!
+    let ran = tick(mut vm)
+    assert(vm.items(none_left)!.is_empty() and ran.ends_with("-thread-1: interrupted: true"), ran)
+    is(tick(mut vm), "")
+}
+
 fn the_pools(vm: mut Vm) {
     let (a, b, c, bad) = (work(mut vm, "a"), work(mut vm, "b"), work(mut vm, "c"), work(mut vm, "throw x"))
     let fixed = pools.pool_fixed(mut vm, 2)!
@@ -471,9 +745,8 @@ fn the_pools(vm: mut Vm) {
     is(tick(mut vm), "pool-2-thread-1: a|pool-2-thread-2: b")
     pools.execute(mut vm, cached, c)!
     is(tick(mut vm), "pool-2-thread-1: c")
-    pools.execute(mut vm, cached, c)!
-    let left = pools.shutdown_now(mut vm, cached)!
-    assert(vm.items(left)! == [c] and tick(mut vm) == "", "shutdownNow gives back what never ran")
+    pools.shutdown(mut vm, cached)!
+    is(tick(mut vm), "")
 }
 
 // What bStats does: it sends once within minutes, then every half hour, and stops with the plugin.
@@ -1046,6 +1319,82 @@ fn naps(vm: mut Vm, o: Ref) ! Thrown {
 fn count_up(vm: mut Vm) {
     let had = i32.parse(vm.host.done.pop() ?? String("0")) ?? 0
     vm.host.done.push("{had + 1}")
+}
+
+// A lock and a latch that somebody made of a synchronizer. The one that's shared is open at 0.
+fn takes_own(vm: mut Vm, this: Ref, _n: i32) -> i32 ! Thrown {
+    return if try synchronizers.compare_and_set(mut vm, this, 0, 1) { 1 } else { 0 }
+}
+
+fn gives_own(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    let left = try synchronizers.get_state(vm, this) - n
+    try synchronizers.set_state(mut vm, this, left)
+    return if left == 0 { 1 } else { 0 }
+}
+
+fn takes_own_shared(vm: mut Vm, this: Ref, _n: i32) -> i32 ! Thrown {
+    vm.touch()
+    return if try synchronizers.get_state(vm, this) == 0 { 1 } else { -1 }
+}
+
+fn own_synchronizers(vm: mut Vm) {
+    let lock = vm.new_object(SYNCHRONIZER)
+    synchronizers.acquire(mut vm, lock, 1)!
+    let two = waiter(mut vm, "wait own", lock)
+    let first = begin(mut vm, "A", two)
+    _ = begin(mut vm, "B", two)
+    is(tick(mut vm), "A: wait own|B: wait own")
+    is(tick(mut vm), "")
+    assert(synchronizers.waiting_count(vm, lock)! == 2 and synchronizers.has_others_before(mut vm, lock)! and synchronizers.first_waiting(vm, lock)! == first, "two wait")
+    let shown = synchronizers.shown(mut vm, lock)!
+    assert(vm.text(shown)!.ends_with("[State = 1, nonempty queue]"), "a text")
+    assert(synchronizers.release(mut vm, lock, 1)!, "it's free")
+    is(tick(mut vm), "A: after wait own|B: after wait own")
+    assert(not synchronizers.has_waiting(vm, lock)! and synchronizers.was_waited_for(vm, lock)! and synchronizers.get_state(vm, lock)! == 0, "nobody waits any more")
+
+    // One whose time is up doesn't stay in the queue, and neither does one that's interrupted.
+    synchronizers.acquire(mut vm, lock, 1)!
+    let limited = waiter(mut vm, "wait own 100", lock)
+    let third = begin(mut vm, "C", limited)
+    is(tick(mut vm), "C: wait own 100")
+    is(tick(mut vm), "")
+    is(tick(mut vm), "C: has it: false|C: after wait own 100")
+    assert(not synchronizers.is_waiting(vm, lock, third)!, "it's gone")
+    let latch = vm.new_object(SYNCHRONIZER)
+    synchronizers.set_state(mut vm, latch, 2)!
+    let shared = waiter(mut vm, "wait own shared", latch)
+    let fourth = begin(mut vm, "D", shared)
+    _ = begin(mut vm, "E", shared)
+    is(tick(mut vm), "D: wait own shared|E: wait own shared")
+    threads.thread_interrupt(mut vm, fourth)!
+    _ = tick(mut vm)
+    assert(synchronizers.waiting_count(vm, latch)! == 1, "one was interrupted")
+    assert(not synchronizers.release_shared(mut vm, latch, 1)!, "one more")
+    is(tick(mut vm), "")
+    assert(synchronizers.release_shared(mut vm, latch, 1)!, "open")
+    is(tick(mut vm), "E: after wait own shared")
+
+    // Who waits for a condition of a lock.
+    let mine = vm.new_object(REENTRANT_LOCK)
+    let condition = locks.new_condition(mut vm, mine)!
+    let told = waiter(mut vm, "wait told", mine)
+    vm.put_r(told, 2, condition)
+    let fifth = begin(mut vm, "F", told)
+    is(tick(mut vm), "F: wait told")
+    if let ok(_) = locks_more.has_waiters(mut vm, mine, condition) {
+        panic("only who has the lock may ask")
+    }
+    locks.lock_take(mut vm, mine)!
+    assert(locks_more.owner(vm, mine)! == threads.current_thread(mut vm), "whose it is")
+    let who = locks.lock_told_threads(mut vm, mine, condition)!
+    assert(vm.items(who)! == [fifth] and locks_more.has_waiters(mut vm, mine, condition)! and locks_more.waiters(mut vm, mine, condition)! == 1, "one waits")
+    locks.condition_signal(mut vm, condition)!
+    is(tick(mut vm), "")
+    let queued = locks.lock_asking(mut vm, mine)!
+    assert(vm.items(queued)! == [fifth] and locks_more.has_queued(vm, mine, fifth)! and not locks_more.has_waiters(mut vm, mine, condition)!, "it waits for the lock")
+    locks.lock_release(mut vm, mine)!
+    is(tick(mut vm), "F: after wait told")
+    assert(locks_more.owner(vm, mine)! == NULL, "nobody's")
 }
 
 fn meeting(vm: mut Vm) {

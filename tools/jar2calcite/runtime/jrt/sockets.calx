@@ -2,11 +2,11 @@ module jrt.sockets
 
 import jrt.addresses.{any_address, ip_text, name_of, socket_address, socket_to, to_string as address_text}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CONNECT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET, SOCKET_EXCEPTION, SOCKET_FACTORY_IMPL, PORT_OUTPUT, SOCKET_INPUT, SOCKET_OUTPUT, SOCKET_TIMEOUT_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.charsets.{new_byte_array}
+import jrt.classes.{CONNECT_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INET_SOCKET_ADDRESS, IOEXCEPTION, SOCKET, SOCKET_EXCEPTION, SOCKET_FACTORY_IMPL, PORT_OUTPUT, SOCKET_INPUT, SOCKET_OUTPUT, SOCKET_TIMEOUT_EXCEPTION, TLS_SOCKET_IMPL, UNKNOWN_HOST_EXCEPTION}
 import jrt.data.{Data}
 import jrt.jobs.{NEVER, is_server_thread, pause, until}
 import jrt.live.{check_range, count as left_in, feed, store, take}
-
 import jrt.vm.{Vm, Want}
 import jrt.waits.{ANSWER_FRAME, CONNECT_FRAME, CREATE_FRAME}
 
@@ -40,6 +40,24 @@ const REUSE: i32 = 128
 const URGENT_INLINE: i32 = 256
 const IS_OVER: i32 = 512
 const THROUGH_PROXY: i32 = 1024
+
+/// Whether anything has been sent or has come.
+const HAS_SPOKEN: i32 = 2048
+
+// Past those, an `SSLSocket`'s: the managers its factory has, a TrustManager[] or null, the name it connects to, the
+// certificates that take the place of the system's, in PEM, or null, its session, its parameters, why its handshake failed,
+// or null, and the server's certificates, a List of byte[], or null.
+pub const TLS_MANAGERS: usize = 3
+pub const TLS_NAME: usize = 4
+pub const TLS_ROOTS: usize = 5
+pub const TLS_SESSION_OF: usize = 6
+pub const TLS_PARAMETERS: usize = 7
+pub const TLS_FAILED: usize = 8
+pub const TLS_SENT: usize = 9
+// Past its numbers: how far its handshake is, and TLS's numbers for the version and the cipher.
+pub const TLS_STAGE: usize = 7
+pub const TLS_VERSION: usize = 8
+pub const TLS_CIPHER: usize = 9
 
 // Its stream.
 const OWNER: usize = 0
@@ -209,9 +227,9 @@ pub fn init_to_address_from(vm: mut Vm, this: Ref, address: Ref, port: i32, _fro
     try init_to_address(mut vm, this, address, port)
 }
 
-// `to` is a name, which may be null for this machine, or an InetAddress.
+/// Connects a new one. `to` is a name, which may be null for this machine, or an InetAddress.
 //~ pausable
-fn init_to(vm: mut Vm, this: Ref, to: Ref, port: i32) ! Thrown {
+pub fn init_to(vm: mut Vm, this: Ref, to: Ref, port: i32) ! Thrown {
     if not vm.goes_on() {
         if port < 0 or port > 65535 {
             fail wrong(mut vm, "port out of range:{port}")
@@ -275,6 +293,11 @@ pub fn connect_within(vm: mut Vm, this: Ref, address: Ref, millis: i32) ! Thrown
     if has(vm, this, IS_CONNECTED) and not has(vm, this, IS_CLOSED) {
         return
     }
+    if vm.is_a(this, TLS_SOCKET_IMPL) and has(vm, this, IS_OVER) and vm.peek_r(this, TLS_FAILED) != NULL and not has(vm, this, IS_CLOSED) {
+        // Java's is connected by now, and its handshake comes later, which then says that it failed.
+        put(mut vm, this, IS_CONNECTED, true)
+        return
+    }
     if is_there or has(vm, this, IS_CLOSED) {
         try dialled(mut vm, this)
     }
@@ -303,7 +326,17 @@ pub fn dial(vm: mut Vm, this: Ref, address: Ref) ! Thrown {
         fail vm.raise(IOEXCEPTION, "Calcite can't connect to {to}:{port} through a proxy")
     }
 
-    let given = vm.host.socket_open(if to.contains(":") { "[{to}]:{port}" } else { "{to}:{port}" })
+    let place = if to.contains(":") { "[{to}]:{port}" } else { "{to}:{port}" }
+    var given: i64 = 0
+    if vm.is_a(this, TLS_SOCKET_IMPL) {
+        let roots = vm.peek_r(this, TLS_ROOTS)
+        let trusted = if roots == NULL { String() } else { try vm.text(roots) }
+        given = vm.host.socket_open_secured(place, trusted)
+        let name = vm.new_text(to)
+        vm.put_r(this, TLS_NAME, name)
+    } else {
+        given = vm.host.socket_open(place)
+    }
     vm.put_l(this, NUMBER, given)
     vm.put_r(this, REMOTE, address)
     put(mut vm, this, IS_BOUND, true)
@@ -331,12 +364,15 @@ pub fn dialled(vm: mut Vm, this: Ref) ! Thrown {
     let input = vm.peek_r(this, INPUT)
     let address = vm.peek_r(this, REMOTE)
     let why = try vm.text(vm.peek_r(input, WHY))
-    if why.contains("resolve") {
+    if why == "timed out" {
+        fail vm.raise(SOCKET_TIMEOUT_EXCEPTION, "Connect timed out")
+    }
+    if why.contains("resolve") or why == "can't find the host" {
         let to = try server_name(mut vm, address)
         fail vm.raise(UNKNOWN_HOST_EXCEPTION, to)
     }
     // All the server says of one that didn't come about is that it's closed.
-    fail vm.raise(CONNECT_EXCEPTION, if why == "closed" { String("Connection refused") } else { why })
+    fail vm.raise(CONNECT_EXCEPTION, if why == "closed" or why.starts_with("can't connect") { String("Connection refused") } else { why })
 }
 
 // What the server connects to: a name, which it looks up, or an address.
@@ -360,7 +396,19 @@ fn pull(vm: mut Vm, input: Ref) {
     for news in vm.host.socket_news(number) {
         match news {
             Opened(_) => put(mut vm, owner, IS_CONNECTED, true),
+            Secured(version, cipher, certificates) => {
+                var sent: List<Ref> = []
+                for der in certificates {
+                    sent.push(new_byte_array(mut vm, der))
+                }
+                let all = vm.new_list(sent)
+                vm.put_r(owner, TLS_SENT, all)
+                vm.put_i(owner, TLS_VERSION, version)
+                vm.put_i(owner, TLS_CIPHER, cipher)
+                put(mut vm, owner, IS_CONNECTED, true)
+            },
             Came(bytes) => {
+                put(mut vm, owner, HAS_SPOKEN, true)
                 if not has(vm, owner, NO_INPUT) {
                     feed(mut vm, input, AT, bytes.map(|b| i8.wrap(b)))
                 }
@@ -368,6 +416,9 @@ fn pull(vm: mut Vm, input: Ref) {
             Ended(why) => {
                 let text = vm.new_text(why.copy())
                 vm.put_r(input, WHY, text)
+                if why.contains("TLS handshake") {
+                    vm.put_r(owner, TLS_FAILED, text)
+                }
                 put(mut vm, owner, IS_OVER, true)
             },
         }
@@ -480,10 +531,22 @@ fn send(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
     }
     let input = vm.peek_r(owner, INPUT)
     pull(mut vm, input)
+    put(mut vm, owner, HAS_SPOKEN, true)
     let number = vm.peek_l(owner, NUMBER)
     if has(vm, owner, IS_OVER) or not vm.host.socket_send(number, bytes) {
         fail trouble(mut vm, "Broken pipe")
     }
+}
+
+/// Whether anything has been sent on a connection, or has come on it, if nobody has read that yet either.
+pub fn has_spoken(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let input = try vm.get_r(this, INPUT)
+    // One of a plugin's own class may be anything.
+    if input == NULL {
+        return true
+    }
+    pull(mut vm, input)
+    return has(vm, this, HAS_SPOKEN)
 }
 
 // For its SocketChannel, `jrt.net_channels`.
@@ -635,6 +698,11 @@ pub fn is_output_shut(vm: Vm, this: Ref) -> bool ! Thrown {
 //@ java/net/Socket.getRemoteSocketAddress()Ljava/net/SocketAddress;
 pub fn remote(vm: Vm, this: Ref) -> Ref ! Thrown {
     return if try is_connected(vm, this) { vm.peek_r(this, REMOTE) } else { NULL }
+}
+
+/// What it connects to, before it's there too.
+pub fn asked_for(vm: Vm, this: Ref) -> Ref {
+    return vm.peek_r(this, REMOTE)
 }
 
 //@ java/net/Socket.getInetAddress()Ljava/net/InetAddress;

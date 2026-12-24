@@ -112,8 +112,9 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `optional_from` | 省略できる最初の引数のインデックス。省略できる引数がなければ引数の数。 |
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`、同じことをプラグインの [live インスタンス](live-instance.md#the-calls-it-gets)で行うなら `"live"`。 |
-| `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
-| `blocks` | bool。コマンドブロックとコマンドブロック付きトロッコもこのコマンドを実行できます。スコープは `"global"` である必要があります。どれが実行したかは `CommandInput.block` でわかり、`sender` は `Source.Console` です。そこではゲーム自身のコマンドの名前は変わりません。 |
+| `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。|
+| `replace_calcite` | `/health` のような Calcite 自身の名前に対する同じ設定。そのとき Calcite のコマンドは `/calcite:<name>` になり、ログに一度だけ記録されます。 |
+| `blocks` | bool。コマンドブロックとコマンドブロック付きトロッコもこのコマンドを実行できます。スコープは `"global"` である必要があります。どれが実行したかは `CommandInput.block` でわかり、`sender` は `Source.Console` です。ゲームのコマンドと同じ名前の場合、コマンドブロックもその名前でプラグインのコマンドを実行し、ゲームのものは `minecraft:` を付けて実行します。`blocks` がなければ、そこでの名前はゲームのもののままです。`block.name` は表示される名前です。付けられた名前、なければ `@`、`execute as` で実行された場合はそのエンティティの名前になります。 |
 | `namespace` | `shop` のような、プラグインの[データフォルダー](data-and-config.md)の名前（小文字）。コマンドは `/<plugin>:<name>` の代わりに `/shop:<name>` になります。`path` が同じでも `namespace` が違えば別のコマンドで、最初のものが短い名前を使います。`data_folder` の権限が必要です。 |
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
@@ -214,7 +215,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | キー | 内容 |
 | --- | --- |
-| `commands` | `command_register` が返したコマンドのハンドルのリスト。 |
+| `commands` | `command_register` が返したコマンドのハンドルのリスト。ノードに `names` があるツリーには不要です。 |
 | `nodes` | ツリーのノードのリスト。最初はコマンド自身です。空にすると、そのコマンドはプレイヤーに表示されません。 |
 
 ノードはコンパウンドです：
@@ -228,6 +229,8 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `restricted` | 使えないプレイヤーがいるなら byte の 1。チャットのクリックで実行する前に、クライアントが確認します。 |
 | `children` | 後に続けられるノードの、`nodes` でのインデックス。 |
 | `redirect` | このノードの後に続く子を持つノードのインデックス。-1 なら、`execute run` の後のようにすべてのコマンドが続きます。 |
+| `names` | 単語をどのコマンドとして表示するか。イベントの `commands` にある名前で指定します。どのコマンドの名前でもかまいません。誰も登録していない名前も表示されますが、実行はできません。 |
+| `adds` | ノードの `children` を、コマンドがすでに持つものと置き換えず、その横に加えるなら byte の 1。 |
 
 サーバーは引き続き、登録されたとおりにコマンドを読みます。そのため、誰が実行できるかはこれでは決まりません。循環しているツリーや、存在しないパーサーを持つツリーなど、クライアントが使えないものは除外され、ログに警告が出ます。その場合、プレイヤーには登録時の引数が表示されます。1 人のプレイヤーに送るツリーは、合わせて 8,192 ノードまでです。
 
@@ -243,11 +246,22 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Op, level: n` | `op_level_1` から `op_level_4` | レベル `n` 以上の OP。`level` は指定しなければ 1 です。 |
 | `default: Access.Nobody` | `nobody` | パーミッションプロバイダーが付与するまで、誰も持ちません。 |
 
-パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
+パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
 
 `requires` を持つコマンドは、ノードを持たない各プレイヤーに送るツリーから除かれ、そのプレイヤーは実行できません。プレイヤーが使えるものが変わったとき（ノードが登録された、プラグインが読み込まれたかアンロードされた、パーミッションプロバイダーが `permission_invalidate` でそう伝えた、またはプレイヤーの OP レベルが変わったとき）、サーバーはそのプレイヤーに新しいツリーを送ります。コンソールと RCON は、ノードに関係なくすべてのグローバルコマンドを実行でき、リージョンのコマンドは実行できません。
 
 応答はそのティックの残りの間、各リージョンでキャッシュされるため、同じプレイヤーについて同じノードを再度確認するのは軽い処理です。
+
+### Minecraft のコマンド {#minecrafts-commands}
+
+`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、Minecraft のコマンドのノードや `minecraft.commandblock` を true にしても、有効なのは `session_op` もあるプラグインが設定したときだけです。コマンドを取り上げるのは、その場合も `player_admin` だけでできます。付与が必要なプラグインは、ログに一度だけ出ます。
+
+- OP レベルが必要なコマンドは、そのレベルかノードのどちらかを持つプレイヤーが使えます。ノードを取り上げても、OP は何も失いません。
+- `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help`、`/list` にレベルは必要ありません。プラグインがそのノードについて何か指定すると、OP に対してもノードだけで決まります。`/tell` と `/w` は `minecraft.command.msg`、`/help` は `bukkit.command.help` に従います。
+- `execute run` の後のコマンドには、そのコマンド自身のノードが必要です。`@a` などのセレクターには `minecraft.command.selector` が必要です。
+- ほかにも、レベルのないプレイヤーに対して働くノードがいくつかあります。`minecraft.commandblock` はクリエイティブモードでのコマンドブロックの変更と破壊、`minecraft.debugstick` は同じモードでのデバッグ棒、`minecraft.debugstick.always` はすべてのモードでのデバッグ棒、`minecraft.nbt.place` はデータ付きのスポナーの設置に使います。`minecraft.nbt.copy` はブロックをデータごとピックするためのもので、取り上げられるまでは全員ができます。`minecraft.admin.command_feedback` は、ほかの人が実行したコマンドを誰に知らせるかを単独で決めます。
+
+どのプラグインも何も指定していないプレイヤーは、OP レベルに応じたコマンドを使えます。プラグインの指定は、次に入力されたコマンドから有効です。クライアントにコマンドの一覧が送り直されることはありません。送り直すには、[アクション](entities.md#acts) `commands` を使います。
 
 ## 呼び出し {#calls}
 
@@ -269,7 +283,9 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `player_set_permissions(player, nodes)` | ほかの設定に関係なく、プレイヤーにノードを与えるか取り上げます。`nodes` はノードごとに 1 か 0 の byte を持つ NBT compound です。プラグインがそのプレイヤーについて前に指定したものをすべて置き換えるため、空の compound で取り消せます。プラグイン同士で食い違う場合は、最後の呼び出しが優先されます。プレイヤーが退出するか、プラグインが再読み込みされるまで有効です。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 無効なノードは `bad_argument`。4096 個を超えると `budget_exceeded`。すでにいないプレイヤーは `stale_handle`。 |
+| `permission_answers(on)` | `player_set_permissions` で何も指定していないノードについて、サーバーがプラグインに問い合わせるようにします。やめさせることもできます。以後、global または server スコープでの他のプラグインの `permission_check` は回答を待ちます。プラグインは、ターゲットが 0 の `provider` 種別の呼び出しで、パーミッションプロバイダーと同じ形で回答します。リージョンでのチェックは待ちません。回答は、プラグインがそのプレイヤーについて次に何かを指定するまで保持されます。複数のプラグインが呼び出した場合は、最後のものに問い合わせます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | |
+| `permission_nodes(seen)` | プラグインが登録したノードと、そのコマンドが必要とするノード。それぞれの `PermissionDefault` と、`version` が付きます。次にこれを `seen` として渡すと、変化がなければノードは省かれます。リージョン、グローバルインスタンス、net。 | |
 
-複数が当てはまる場合は、`player_set_permissions` がそのプレイヤーについて指定した内容、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
+複数が当てはまる場合は、`player_set_permissions` がそのプレイヤーについて指定した内容、`permission_answers` を呼び出したプラグインの回答、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
 
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。

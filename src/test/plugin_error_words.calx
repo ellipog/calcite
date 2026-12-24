@@ -1,7 +1,8 @@
 /// What a plugin and its operator read when a call fails, the same for a WebAssembly plugin as for a
 /// native one. `last_error` names the function and why it was refused (CAL-2904). A call that's
 /// stopped for its time says how much CPU time and real time it took and which limit that was
-/// (CAL-2801), and one that ran out of fuel says so (CAL-2751).
+/// (CAL-2801), and one that ran out of fuel says so (CAL-2751). Of a plugin made of several parts it
+/// also says which one ran, and which took the most of the time (D2991).
 module test.plugin_error_words
 
 import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_REGION}
@@ -23,7 +24,8 @@ const BACKSTOP_MS: i32 = 80
 const TRIES: i32 = 50
 
 // Makes the calls in its input, a line each, and answers with what `last_error` says after each. As
-// target 1 it calls the host for ever, and as target 2 it counts, which burns fuel far faster.
+// target 1 it calls the host for ever, and as target 2 it counts, which burns fuel far faster. As 3 it does so in its
+// part `Homes`, as 4 in `Shop` after a while in `Homes`, and as 5 in none after that.
 const GUEST: str = #"
 import calcite.abi
 
@@ -33,9 +35,20 @@ fn asked(ctx: u64, what: String) {
     var out = List<u8>()
     if what == "log" { _ = abi.log(ctx, 2, "fine") }
     if what == "flood" { _ = abi.log(ctx, 2, "x".repeat(70000)) }
+    if what == "say" { _ = abi.console_send(ctx, text_of("fine")) }
+    if what == "say too much" { for _ in 0..3 { _ = abi.console_send(ctx, text_of("x".repeat(30000))) } }
+    if what == "say nothing" { _ = abi.console_send(ctx, []) }
     if what == "mode" { _ = abi.player_set_game_mode(ctx, 0, 1) }
     if what == "read" { _ = abi.data_folder_read(ctx, "none.yml", mut out) }
     if what == "missing" { _ = missing(ctx) }
+}
+
+// A text component that's only text, as NBT.
+fn text_of(said: String) -> List<u8> {
+    let n = said.len()
+    var out: List<u8> = [8, u8.wrap(n >> 8), u8.wrap(n)]
+    out.extend(said.to_bytes())
+    return out
 }
 
 @export_c("calcite_v1_on_load")
@@ -50,7 +63,17 @@ fn on_call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
         _ = abi.server_tick(ctx, mut tick)
     }
     var x = 1u64
-    while target == 2 and x != 0 {
+    if target >= 3 { _ = abi.part_running(ctx, "Homes") }
+    if target >= 4 {
+        for _ in 0..200000 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+        }
+        _ = abi.part_running(ctx, if target == 4 { "Shop" } else { "" })
+        if target == 4 and x == 0 { return -1 }
+    }
+    while target >= 2 and x != 0 {
         x ^= x << 13
         x ^= x >> 7
         x ^= x << 17
@@ -81,7 +104,7 @@ const NEVER: str = "fn missing(_ctx: u64) -> i32 \{ return 0 \}"
 fn build(dir: String, wasm: bool) {
     let code = String(GUEST).replace("@MISSING@", if wasm { LATER } else { NEVER })
     assert(build_plugin(dir.copy(), "words", code, "", wasm, own_unsafe: wasm, interrupt: not wasm), "building the plugin needs calx")
-    write_text("{dir}/plugins/words.toml", "id = \"words\"\nversion = \"1.0.0\"\napi_version = \"1.20\"\ncapabilities = [\"data_folder\"]\ndata_folder = \"Words\"\n")!
+    write_text("{dir}/plugins/words.toml", "id = \"words\"\nversion = \"1.0.0\"\napi_version = \"1.23\"\ncapabilities = [\"data_folder\"]\ndata_folder = \"Words\"\n")!
 }
 
 fn is_wasm(dir: String) -> bool { return is_file("{dir}/plugins/words.wasm") }
@@ -128,10 +151,34 @@ fn words(dir: String) {
     says(mut host, "mode\nread\nlog\nmode\nflood\nread", "{mode}\n{read}\n{read}\n{mode}\n{flood}\n{read}")
     if wasm { says(mut host, "mode\nmissing\nread", "{mode}\nunknown: unsupported\n{read}") }
 
+    // A line to the console counts with the log's, so nobody floods it either (D2928).
+    _ = host.take_notices()
+    let too_much = "console_send: budget_exceeded"
+    says(mut host, "say\nsay too much\nlog\nsay nothing", "\n{too_much}\n{too_much}\nconsole_send: bad_argument")
+    var lines = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Said(id, runs) => lines.push("{id} says {runs.map(|r| r.text.copy()).join("").len()}"),
+            Notice.Log(id, _, text) => lines.push("{id} logs {text.len()}"),
+            _ => {},
+        }
+    }
+    assert(lines == ["words says 4", "words says 30000", "words says 30000", "words logs 4"], "what the log gets: {lines}")
+
     let (fault, _) = stopped(mut host, 2)
     assert(fault.kind == FaultKind.OutOfFuel and fault.message == "ran out of fuel, the instructions its {BUDGET_MS} ms budget allows", "out of fuel: {fault.kind.name()}, {fault.message}")
     // The next call begins with none of a stopped one's.
     says(mut host, "none", "")
+    // Which of its parts it was. The report has the same words.
+    for (target, starts, ends) in [(3u64, "in Homes, which took ", " ms"), (5, "after ", " ms in Homes")] {
+        let (its, report) = stopped(mut host, target)
+        let said = its.message.trim_prefix("ran out of fuel, the instructions its {BUDGET_MS} ms budget allows, ")
+        assert(said.starts_with(starts) and said.ends_with(ends) and report.contains(its.message), "{target}: {its.message}, in {report}")
+    }
+    let (shop, _) = stopped(mut host, 4)
+    assert(shop.message.contains(", in Shop, "), "the second part: {shop.message}")
+    let (again, _) = stopped(mut host, 2)
+    assert(again.message == fault.message, "one that names none, after those: {again.message}")
     host.shutdown()
 }
 

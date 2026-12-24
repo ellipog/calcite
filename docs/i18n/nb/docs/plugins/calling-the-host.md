@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | Hvor mye minne pluginen kan ha, og hvor mye av stacken et kall kan bruke, begge i byte. Stacken er 0 for en native plugin. | |
 | `last_error` | En forklaring på hvorfor det siste mislykkede kallet i denne håndtereren gikk galt, eller en tom streng. | |
 | `log` | Skriver en linje i serverloggen med pluginens ID og loggnivået `LOG_LEVEL_*`. | `budget_exceeded` ved mer enn 128 linjer eller 64 KiB i én håndterer. |
+| `console_send` | Skriver en melding til konsollen slik den er, med farger og uten pluginens ID. Loggfilen får teksten. Bruk `command_reply` til å svare på en kommando. | Som `log`, og `bad_argument` hvis den ikke er en tekstkomponent. |
 | `plugin_id` | Pluginens ID fra `plugin.toml`. | |
 | `invocation_input` | Bytene hosten sendte til dette kallet. Attributtene leser dem for deg. | |
 | `invocation_output` | Setter resultatet av kallet, for eksempel svaret fra en leverandør. Attributtene gjør det for deg. | |
@@ -62,6 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Antall tick siden verdenen ble opprettet, altså spilltiden i vanilla. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `server_now_millis` | Millisekunder siden Unix-epoken. Tiden leses og registreres én gang ved starten av hver tick, så alle kall i samme tick får samme tid. Ikke tilgjengelig under verdensgenerering. | |
+| `server_time_zone` | Navnet på tidssonen serverens maskin er i, slik tz-databasen har det, for eksempel `Europe/Oslo`. `UTC` når maskinen ikke oppgir noe. | |
 | `server_players` | Én `PlayerInfo` for hver spiller som var pålogget ved starten av ticken, i fast rekkefølge. Ikke tilgjengelig under verdensgenerering. | `wrong_phase` når hosten mangler spilleroversikt, for eksempel ved innlasting. |
 | `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, eller tillatelsen ikke er en gyldig node. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |

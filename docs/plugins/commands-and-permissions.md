@@ -112,8 +112,9 @@ A spec gives commands more than `@command` can, such as a path of several words 
 | `optional_from` | The index of the first argument that may be left out, or the number of arguments for none. |
 | `permission` | The node it needs, or an empty string. |
 | `scope` | `"region"` for players only, in their region, `"global"` for the global instance, the console and RCON too, or `"live"` for the same in the plugin's [live instance](live-instance.md#the-calls-it-gets). |
-| `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. Calcite's own names can't be taken. |
-| `blocks` | A bool: command blocks and minecarts with one run the command too, with the scope `"global"`. `CommandInput.block` says which one it was, and `sender` is `Source.Console`. The game's own commands keep their names there. |
+| `replace` | A bool, for a plugin granted `whole_world`: take `/<name>` though vanilla has it, as a Bukkit plugin's command does. Vanilla's is `/minecraft:<name>` then, and functions keep it as it was. |
+| `replace_calcite` | The same for a name of Calcite's own, such as `/health`. Calcite's is `/calcite:<name>` then, and the log says so once. |
+| `blocks` | A bool: command blocks and minecarts with one run the command too, with the scope `"global"`. `CommandInput.block` says which one it was, and `sender` is `Source.Console`. If the command takes the name of one of the game's, command blocks run the plugin's by that name too, and the game's after `minecraft:`. Without `blocks` the name stays the game's there. `block.name` is what it goes by: its custom name, `@` if it has none, or the name of the entity `execute as` runs the command as. |
 | `namespace` | One of the plugin's [data folders](data-and-config.md) in small letters, such as `shop`: the command is then `/shop:<name>` in place of `/<plugin>:<name>`. Commands with the same path and different namespaces are different commands, and the first has the bare name. Needs the `data_folder` capability. |
 
 A command call that returns `COMMAND_ANSWER_UNKNOWN` says there's no such command for the sender, who gets the server's own answer for an unknown one.
@@ -214,7 +215,7 @@ A client completes and checks a command by the tree of commands the server sends
 
 | Key | Holds |
 | --- | --- |
-| `commands` | A list of the handles `command_register` returned for the commands. |
+| `commands` | A list of the handles `command_register` returned for the commands. A tree whose nodes have `names` needs none. |
 | `nodes` | A list of the tree's nodes, the command itself first. If it's empty, the player isn't shown the command. |
 
 A node is a compound:
@@ -228,6 +229,8 @@ A node is a compound:
 | `restricted` | The byte 1 if some players may not use it. The client then asks before a click in chat runs it. |
 | `children` | The indexes in `nodes` of the nodes that can follow. |
 | `redirect` | The index of the node whose children follow this one, or -1 for all the commands there are, as after `execute run`. |
+| `names` | The names of the commands that a word is shown as, as they are in the event's `commands`. They can be anyone's. A name that nobody has is shown too, but can't be run. |
+| `adds` | The byte 1 to put the node's `children` beside what those commands already have, not in place of it. |
 
 The server still reads the command as it was registered, so this doesn't decide who can run it. A tree that no client could use, such as one that goes in a circle or has a parser there isn't, is left out with a warning in the log. The player then sees the arguments the command was registered with. All the trees for one player can have 8,192 nodes together.
 
@@ -243,11 +246,22 @@ Who has a node by default is a `PermissionDefault`:
 | `default: Access.Op, level: n` | `op_level_1` to `op_level_4` | Operators of level `n` and up. `level` is 1 unless given. |
 | `default: Access.Nobody` | `nobody` | No one, until a permissions provider grants it. |
 
-A plugin that claims the permissions provider can grant or deny any node for any player. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4.
+A plugin that claims the permissions provider can grant or deny any node for any player. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4.
 
 A command with `requires` is left out of the tree sent to each player who lacks the node, and they can't run it. When what a player may use changes, because a node is registered, a plugin loads or unloads, a permissions provider says so with `permission_invalidate`, or their operator level changes, the server sends them a fresh tree. The console and RCON can run every global command, whatever its node, and no region command.
 
 Answers are cached in each region for the rest of the tick, so checking the same node for the same player again is cheap.
+
+### Minecraft's commands
+
+With `player_set_permissions`, a plugin that has `player_admin` can also give players Minecraft's own commands, and take away the ones everybody has. Their nodes have the names Paper gives them: `minecraft.command.` and the command, such as `minecraft.command.time`. That includes `minecraft.command.op`: whoever is given it can run `/op`, and so make themselves an operator. Only give `player_admin` to plugins you'd trust with that. By default `player_admin` is enough for every command, as on Paper. With `require-trusted-plugins=true`, a node of one of Minecraft's commands, or `minecraft.commandblock`, set to true only counts from a plugin that also has `session_op`. Taking a command away only needs `player_admin` there too, and the log says once which plugin needs the grant.
+
+- A command that asks for an operator level is for players with the level or the node. Taking the node away takes nothing from an operator.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` and `/list` ask for no level. Once a plugin says something of their node, it decides alone, for operators too. `/tell` and `/w` go by `minecraft.command.msg`, and `/help` by `bukkit.command.help`.
+- After `execute run`, a command needs its own node. Selectors such as `@a` need `minecraft.command.selector`.
+- A few other nodes count too, for players without the level: `minecraft.commandblock` for changing and breaking command blocks in creative mode, `minecraft.debugstick` for the debug stick there, `minecraft.debugstick.always` for it in any mode, and `minecraft.nbt.place` for placing a spawner with its data. `minecraft.nbt.copy` is for picking a block with its data, which everybody can until it's taken away. `minecraft.admin.command_feedback` decides alone who is told of the commands others run.
+
+A player no plugin says anything of has the commands their operator level gives them. What a plugin says counts from the next command they type. Their client isn't sent its commands again for it: the [act](entities.md#acts) `commands` does that.
 
 ## Calls
 
@@ -269,7 +283,9 @@ Answers are cached in each region for the rest of the tick, so checking the same
 | `permission_register_namespace(prefix, granted_to)` | Sets the default for every node under `prefix`, including ones first used later, such as `homes.warp.spawn` under `homes.warp`. The prefix itself isn't covered. It lasts until the plugin unloads. Global instance, load phase only. | `bad_argument` for a prefix that isn't the plugin's ID or under it, one over 126 bytes or a default above 5. `wrong_phase` after load. |
 | `permission_check(player, node)` | Whether the player has the node: 1 for yes, 0 for no. It asks the permissions provider, if one is claimed, and otherwise goes by the default and the player's operator level. Region, global instance and net. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `denied` inside a permissions provider's own check. |
 | `player_set_permissions(player, nodes)` | Gives a player nodes or takes them from them, whatever anything else says. `nodes` is an NBT compound with a byte for each, 1 or 0. It replaces all the plugin said of the player before, so an empty compound takes it back. Where plugins disagree, the last to call decides. It holds until the player leaves or the plugin is reloaded. Region or global instance. Needs `player_admin`. | `bad_argument` for a node that isn't valid. `budget_exceeded` past 4096 nodes. `stale_handle` for a player who's gone. |
+| `permission_answers(on)` | Has the server ask the plugin about nodes it said nothing of with `player_set_permissions`, or stop asking. Another plugin's `permission_check` in the global or server scope then waits for the answer, which the plugin gives in a call of the kind `provider` with target 0, the way a permissions provider gives its own. A check in a region never waits. The answer is kept until the plugin says something of that player again. Where several plugins call this, the last one is asked. Region or global instance. Needs `player_admin`. | |
+| `permission_nodes(seen)` | The nodes plugins registered and those their commands need, each with its `PermissionDefault`, and a `version`. Passed as `seen` next time, that leaves the nodes out if nothing changed. Region, global instance and net. | |
 
-Where several apply, what `player_set_permissions` says of the player wins, then the permissions provider's answer, then the node's own registration, then the longest prefix.
+Where several apply, what `player_set_permissions` says of the player wins, then the answer of the plugin that called `permission_answers`, then the permissions provider's, then the node's own registration, then the longest prefix.
 
 Reference: [command](api/command.md), [permission](api/permission.md).

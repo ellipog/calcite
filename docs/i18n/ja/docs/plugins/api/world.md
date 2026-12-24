@@ -323,7 +323,7 @@ int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weath
 
 ## world_snapshot
 
-空の動的 Anvil ワールドを永続保存してアンロードし、ティックスレッドの外で唯一のスナップショットを置き換えます。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。`rescue-journal` が有効な間（既定）は `unsupported` を返します。
+空の動的 Anvil ワールドを永続保存してアンロードし、ティックスレッドの外で唯一のスナップショットを置き換えます。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 
 ## world_rollback
 
-空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でスナップショットを復元します。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。`rescue-journal` が有効な間（既定）は `unsupported` を返します。
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でスナップショットを復元します。`pending` の後は同じ呼び出しで結果を確認し、完了後は名前で開き直します。`io_error` の後も、ワールドのファイルは元のままです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 
 ## world_delete
 
-空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でワールドとスナップショットを削除します。`pending` の後は同じ呼び出しで結果を確認します。テンプレートは変更されません。`rescue-journal` が有効な間（既定）は `unsupported` を返します。
+空の動的 Anvil ワールドをアンロードし、ティックスレッドの外でワールドとスナップショットを削除します。`pending` の後は同じ呼び出しで結果を確認します。テンプレートは変更されません。`io_error` の後も、ワールドのファイルは元のままです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -685,7 +685,7 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 ## world_look
 
-ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、止まっているなら `paused`、進む速さの `rate`、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `autosave`、`view_distance`、`simulation_distance`、`structures`、雨が降りうる場合に 1 になる `weather`、`world_open` に渡された `made` と `without`（なければ 0）があります。`spawning` には、自然にスポーンするなら 1 になる `monsters` と `animals`、プレイヤー1人あたりの上限 `limits` と、何ティックごとに増えるかの `every` があり、`monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature`、`water_ambient` の順に並びます。`ticks` には、サーバーのティックの速さ `rate`、`frozen` か `sprinting` か、残りの `steps` と `sprint`、最近のティックにかかった時間 `times` とその平均 `average`（ナノ秒）があります。`raids` には `raids` があり、それぞれ番号 `raid`、`started`、`ongoing`、`victory`、`loss`、`stopped` のどれかの `status`、`ticks`、`omen`、`waves` のうち出てきた数 `spawned`、`pos`、`heroes` の UUID、`raiders` のハンドル、その体力の合計 `health` を持ちます。`battle` には、ドラゴン戦のあるワールドなら、`killed`、`previously_killed`、`dragon` の UUID、出口のポータルの場所 `portal`、復活の段階 `stage`（0 から 4）、まだ出ていない `gateways` の数、復活させる `crystals` の UUID があります。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`spawn` の `first` は、プレイヤーが最初に来るワールドかどうかです。`generator` には、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つ `stem`、`seed`、`structures`、サーバー自身が作るワールドなら 1 の `server` が入ります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
+ロード済みワールドの一部分を読み取ります。この呼び出しとそれ以前の呼び出しがしたことも含みます。`time` には、従っている時計があればその名前の `clock`、その時計のティック数 `time`（時計がなければ 0）、止まっているなら `paused`、進む速さの `rate`、`game_time`、昼夜が動かない場合の `fixed`、空が明るくて眠れない場合の `bright` があります。`weather` には `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続く残りのティック数があります。`rules` にはサーバーのゲームルールがあり、オンとオフのものは byte です。`settings` には `dimension_type`、`seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat`、構造物が生成される場合に 1 になる `autosave`、`view_distance`、`simulation_distance`、`structures`、雨が降りうる場合に 1 になる `weather`、`world_open` に渡された `made` と `without`（なければ 0）があります。`spawning` には、自然にスポーンするなら 1 になる `monsters` と `animals`、プレイヤー1人あたりの上限 `limits` と、何ティックごとに増えるかの `every` があり、`monster`、`creature`、`ambient`、`axolotls`、`underground_water_creature`、`water_creature`、`water_ambient` の順に並びます。`ticks` には、サーバーのティックの速さ `rate`、`frozen` か `sprinting` か、残りの `steps` と `sprint`、最近のティックにかかった時間 `times` とその平均 `average`（ナノ秒）があります。`raids` には `raids` があり、それぞれ番号 `raid`、`started`、`ongoing`、`victory`、`loss`、`stopped` のどれかの `status`、`ticks`、`omen`、`waves` のうち出てきた数 `spawned`、`pos`、`heroes` の UUID、`raiders` のハンドル、その体力の合計 `health` を持ちます。`battle` には、ドラゴン戦のあるワールドなら、`killed`、`previously_killed`、`dragon` の UUID、出口のポータルの場所 `portal`、復活の段階 `stage`（0 から 4）、まだ出ていない `gateways` の数、復活させる `crystals` の UUID があります。どちらにもプレイヤーの画面に出るボスバー `bar` があり、その `title`、番号の `color` と `style`、`flags`（空を暗くする 1、音楽の 2、霧の 4 の合計）、`visible`、`progress`、見ている `players` の UUID を持ちます。`border` には `buffer` を超えた 1 ブロックごとの `damage`、`warning_distance`、ティック単位の `warning_time` があります。`spawn` には `pos`、`yaw`、`pitch` があり、ワールドに設定されていなければ、生成器が置く Y である `height` だけがあります。`spawn` の `first` は、プレイヤーが最初に来るワールドかどうかです。`generator` には、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つ `stem`、`seed`、`structures`、サーバー自身が作るワールドなら 1 の `server` が入ります。`chunks` にはロード済みのチャンク `loaded` と、ロードしたままにするチャンク `forced` が `x & 0xFFFFFFFF | z << 32` の形で入ります。ほかの部分には `bad_argument` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -717,7 +717,7 @@ int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
-| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`first` が 1 なら、以後プレイヤーは最初にそのワールドに来ます。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`clock` はワールドの時計を `paused` で止めるか、`rate` を変えます。`autosave` はワールドを自動で保存するかどうかです。`distances` は、プレイヤーがそこで見える距離 `view` と、周りで動く距離 `simulation` を 2 から 32 チャンクで設定し、-1 ならサーバーの値に戻します。`spawning` は `monsters` と `animals` が自然にスポーンするかと、`minecraft:monster` などの `category` 1つの `limit` と `every` を設定し、-1 ならゲームの値に戻します。`ticks` はサーバーのティックの `rate` を設定し、`frozen` で凍結し、凍結中に `steps` だけ進めるか、その数のティックを `sprint` で走らせます。どちらも 0 で止まります。`raid` は番号 `raid` の襲撃の `omen` と `waves` を設定します。`battle` は `previously_killed` を設定し、`respawn` でドラゴンを復活させます。使うのは、その UUID の `crystals` か、ポータルの周りのものです。それを段階 `stage`（0 から 4）に進めるか、-1 で終わらせ、`reset` で塔のクリスタルを元に戻し、`gateway` で、あれば `pos` にゲートウェイを作り、出口の `portal` を、1 なら開いた状態で作ります。`game_event` は、3 つの double の `at` でゲームイベント `event`（`minecraft:step` など）を起こし、スカルクに聞こえるようにします。`by` があれば、そのハンドルのエンティティが起こしたことになります。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`ticket` は `held` に従って同じことをプラグインのために行い、解放するかプラグインが止まるまで続きます。`load` は後のティックでチャンク `x`、`z` をロードし、その後まもなく解放します。いつロードされたかは `chunk_loaded` で分かります。`inhabited` はプレイヤーが近くにいたティック数を `ticks` にします。`resend` はそのチャンクを持つプレイヤーにもう一度送ります。`save` はワールドを保存します。`weather` と `border` で省略したものはそのままです。 |
+| `act` | `bytes` | `act` で内容を示す NBT compound。`rule` はサーバーのゲームルール `rule` を `value` にします。オンとオフのものは 1 か 0 です。`time` はワールドの時計を `time` ティックにします。`weather` は `raining`、`thundering` と、晴れ `clear`、雨 `rain`、雷 `thunder` が続くティック数を設定します。`spawn` はスポーン地点を `pos`、`yaw`、`pitch` で設定します。プレイヤーがそこにスポーンするのはオーバーワールドだけです。`first` が 1 なら、以後プレイヤーは最初にそのワールドに来ます。`border` は `damage`、`buffer`、`warning_distance`、`warning_time` を設定します。`clock` はワールドの時計を `paused` で止めるか、`rate` を変えます。`autosave` はワールドを自動で保存するかどうかです。`distances` は、プレイヤーがそこで見える距離 `view` と、周りで動く距離 `simulation` を 2 から 32 チャンクで設定し、-1 ならサーバーの値に戻します。`spawning` は `monsters` と `animals` が自然にスポーンするかと、`minecraft:monster` などの `category` 1つの `limit` と `every` を設定し、-1 ならゲームの値に戻します。`ticks` はサーバーのティックの `rate` を設定し、`frozen` で凍結し、凍結中に `steps` だけ進めるか、その数のティックを `sprint` で走らせます。どちらも 0 で止まります。`raid` は番号 `raid` の襲撃の `omen` と `waves` を設定します。`battle` は `previously_killed` を設定し、`respawn` でドラゴンを復活させます。使うのは、その UUID の `crystals` か、ポータルの周りのものです。それを段階 `stage`（0 から 4）に進めるか、-1 で終わらせ、`reset` で塔のクリスタルを元に戻し、`gateway` で、あれば `pos` にゲートウェイを作り、出口の `portal` を、1 なら開いた状態で作ります。`bar` は番号 `raid` の襲撃のボスバーを、番号がなければドラゴン戦のものを変えます。バーが持つもののどれでも変えられ、見せる相手はプレイヤーの UUID のリスト `add` と `remove` で変えます。`game_event` は、3 つの double の `at` でゲームイベント `event`（`minecraft:step` など）を起こし、スカルクに聞こえるようにします。`by` があれば、そのハンドルのエンティティが起こしたことになります。`force` は `forced` が 1 ならチャンク `x`、`z` をロードしたままにし、0 なら解放します。`ticket` は `held` に従って同じことをプラグインのために行い、解放するかプラグインが止まるまで続きます。`load` は後のティックでチャンク `x`、`z` をロードし、その後まもなく解放します。いつロードされたかは `chunk_loaded` で分かります。`inhabited` はプレイヤーが近くにいたティック数を `ticks` にします。`resend` はそのチャンクを持つプレイヤーにもう一度送ります。`save` はワールドを保存します。`weather` と `border` で省略したものはそのままです。 |
 
 成功時は 0 を返します。
 
@@ -786,7 +786,7 @@ int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, in
 
 ## world_open
 
-呼び出しの間にワールドを開きます。その名前のワールドがなければ作成します。開いたワールドは、その呼び出しの残りの間も使えます。以前に開いたことのあるワールドは、今回渡した設定に関係なく、作成時の設定のままです。その設定は `data/minecraft/world_gen_settings.dat` にあり、閉じている間にプラグインがそこで変更した内容は反映されます。その名前のワールドがすでに開いていれば `conflict`、作成も読み込みもできなければ `io_error` を返し、理由はログに残ります。ひとりでに変化するブロックのイベントのように、ワールドに関する別の処理の途中では `wrong_phase` を返します。ネイティブプラグイン、記録、再生では `unsupported` になります。その場合は `world_create` でワールドを開きます。
+呼び出しの間にワールドを開きます。その名前のワールドがなければ作成します。開いたワールドは、その呼び出しの残りの間も使えます。以前に開いたことのあるワールドは、今回渡した設定に関係なく、作成時の設定のままです。その設定は `data/minecraft/world_gen_settings.dat` にあり、閉じている間にプラグインがそこで変更した内容は反映されます。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になります。その名前のワールドがすでに開いていれば `conflict`、作成も読み込みもできなければ `io_error` を返し、理由はログに残ります。ひとりでに変化するブロックのイベントのように、ワールドに関する別の処理の途中では `wrong_phase` を返します。ネイティブプラグイン、記録、再生では `unsupported` になります。その場合は `world_create` でワールドを開きます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -799,13 +799,13 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | ワールドの ID。名前空間は問いません。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。`dimension_type`、`generator`、`flat` の代わりに、コンパウンド `stem` を渡すこともできます（`like` とは併用できません）。中身は、データパックのディメンションと同じ形の `type` と `generator` です。byte 型の `temporary` が 1 なら、閉じたとき、またはクラッシュ後の次回の起動時に削除されるワールドになります。その場合、同じ名前の保存済みのワールドがあると `io_error` です。`world_load` も `world_unload` も、このワールドについては発火しません。int 型の `made` は、プラグイン自身が生成する段階です。`WorldgenStage` の `biomes`、`terrain`、`surface_and_carvers` について `1 << stage` で指定します。プラグインを待つチャンクは `terrain_wanted` で知らされます。int 型の `without` は、バニラが生成しないものです。1 はノイズ、2 は地表、4 は洞窟、8 は地物と構造物を形作るブロック、16 はチャンクと一緒に現れるモブです。どちらもワールドには保存されず、指定せずに開いたワールドはバニラの生成になります。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列 `dimension_type`、文字列 `generator`（ノイズ設定 ID、`minecraft:flat`、またはすべてのブロック状態が並ぶワールドの `minecraft:debug`）、long 型の `seed`、`server.properties` の `generator_settings` と同じ形でフラットワールドの設定を持つコンパウンド `flat`、ノイズ設定を使うワールド全体を1つのバイオームにする省略できる文字列 `biome`、省略できる byte 型の `structures`（0 なら構造物のないワールド）。`dimension_type`、`generator`、`seed`、`flat` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。`dimension_type`、`generator`、`flat` の代わりに、コンパウンド `stem` を渡すこともできます（`like` とは併用できません）。中身は、データパックのディメンションと同じ形の `type` と `generator` です。byte 型の `temporary` が 1 なら、閉じたとき、またはクラッシュ後の次回の起動時に削除されるワールドになります。その場合、同じ名前の保存済みのワールドがあると `io_error` です。`world_load` も `world_unload` も、このワールドについては発火しません。int 型の `made` は、プラグイン自身が生成する段階です。`WorldgenStage` の `biomes`、`terrain`、`surface_and_carvers` について `1 << stage` で指定します。プラグインを待つチャンクは `terrain_wanted` で知らされます。int 型の `without` は、バニラが生成しないものです。1 はノイズ、2 は地表、4 は洞窟、8 は地物と構造物を形作るブロック、16 はチャンクと一緒に現れるモブです。どちらもワールドには保存されず、指定せずに開いたワールドはバニラの生成になります。 |
 
 結果: [`handle:world`](README.md#handles). ワールド。
 
 ## world_close
 
-プラグインが開いたワールドを、呼び出しの間に閉じます。その後、ハンドルは無効になります。プレイヤーがいれば `conflict`、サーバー自身のワールドなら `denied`、保存できなければ `io_error` を返し、それ以外は `world_open` と同じです。
+プラグインが開いたワールドを、呼び出しの間に閉じます。その後、ハンドルは無効になります。呼び出しがその前に行ったことが先に処理されます。別のワールドへ送ったプレイヤーはもうそこにおらず、`save` を指定すると、そのワールドで変更した内容も保存されます。そのプレイヤーの `player_change_world` は、呼び出しが終わるとプラグインに届きます。プレイヤーがいれば `conflict`、サーバー自身のワールドなら `denied`、保存できなければ `io_error` を返し、それ以外は `world_open` と同じです。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -74,6 +74,20 @@ The server reads its clock once a tick, so without more a loop that asks for the
 
 Jobs go on once a tick. A loop that sleeps for 10 ms would do five times less than on Paper, so a sleep counts from when the thread should have woken, and not from the tick that woke it. It then does five turns in a tick.
 
+### Between two ticks
+
+What comes from outside while the server is between two ticks is handed over right then, and the queue runs for it (`run_between` in `jrt.jobs`, [D2960](../../docs/decisions/D2960.md)). So a thread that asks a database a hundred questions, one after another, doesn't need a hundred ticks. The queue also runs then if a call of the server's ends with something another thread could do now, such as an event's handler that started one.
+
+Only threads go on then. A task of the scheduler's begins with a tick, and what's for the server's thread runs in one. The plugin's clock stands still, so a sleep ends with a tick too.
+
+The server says how much time there is, 10 ms at most, and the queue looks at that after each job. It can't stop one in the middle. What a job gives a pool there begins in the same call, at most 1,000 times in a tick, so work that gives itself again has an end.
+
+### When a new thread begins
+
+`Thread.start()` only puts the thread in the queue, and its starter goes on. The new one begins once its starter waits, or once the task is over if that was one on the server's thread, still in the same tick. What an event, a command or another thread that ended without a wait started begins in the queue's next turn. [D2961](../../docs/decisions/D2961.md) says why, and what Paper does.
+
+In the queue that's a round. Jobs have numbers in the order they were added, and `Waits.newest` is the first that's too new to begin. A job that gave another thread something and then waits raises it (`begin_round` in `jrt.jobs`), and so does a task of the server's as it ends. A pool's thread that waits for its next task doesn't, since work that gives itself again would then never end.
+
 ## Memory
 
 The machine collects between the server's calls, and also in a loop of a method that has made much. In a loop it frees only what's newer than the method: whatever the methods below it on the stack hold was there before it began, so they needn't say what that is. Two things about a stopped job have to fit in with that.
@@ -98,7 +112,7 @@ A place that takes a monitor can itself wait only if it can be one of those a st
 
 A pool's thread is a real worker now: a job that takes work from the pool's queue, and stops when it's empty. So a pool has Java's sizes, names, queue, rejections, `beforeExecute` and `ThreadFactory` without anything special, and a task that waits keeps its thread busy and no other.
 
-A task added while the queue runs starts in the next tick, so one that adds itself again can't hold the server up.
+What a task gives its own pool, or another one, starts in the queue's next turn, so one that gives itself again can't hold the server up. If the thread that gave it then waits for something, it starts at once.
 
 A `ForkJoinTask` that waits for another runs it itself if nobody has begun, as Java's does. What nobody waits for runs on the common pool. A `Timer` is a thread with a loop, and runs one task at a time.
 
@@ -114,6 +128,6 @@ What these call is pinned, so a wait in it lets the other threads run on top (3 
 - A method with more than 1,000 calls that can wait. Each of them starts a block of its own, so a method like that can't be cut into parts, and clang spends minutes on one of tens of thousands of lines. `pausing.calx` has the limit.
 - `hashCode`, `equals`, `toString`, comparators, `Collector`s, `replaceAll` and `removeIf`, called by the library.
 - A plugin's own class loader, called by the library, and its own stream or reader where something reads it whole, such as `Scanner`, Gson or a configuration.
-- Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away.
+- Event handlers, commands, `onLoad`, `onEnable` and `onDisable`, which the server needs an answer from right away. Those of `AsyncPlayerConnectionConfigureEvent` can wait: the server leaves the client in configuration until they're done, as Paper does (`configuration_events.calx`).
 
 One that waits for the web or a socket holds the server up, and gets an `IOException` that says to use a scheduled task or a thread once that has taken too long.

@@ -1,0 +1,208 @@
+/// What a converted plugin has single kinds of mobs do on a live server (CAL-2835): shoot, teleport, lie
+/// down, drink, splash, swallow, swim after each other, and stay in peaceful or leave.
+module test.plugin_java_deeds
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field World world
+field Cow cow
+field Zombie zombie
+field Witch witch
+field SulfurCube cube
+field Creaking creaking
+field Cod first
+field Cod second
+command prepare
+  world = Bukkit.getWorlds().get(0) as World
+  cow = world.spawn(new Location(world, 0.5, 100.0, 0.5), Cow.class) as Cow
+  cow.setAware(false)
+command shoots
+  Skeleton s = world.spawn(new Location(world, 0.5, 100.0, 8.5), Skeleton.class) as Skeleton
+  s.setAware(false)
+  s.getEquipment().setItemInMainHand(new ItemStack(Material.BOW))
+  s.rangedAttack(cow, 1.0f)
+command shot
+  for Entity x : world.getEntities()
+    if Arrow.class.isInstance(x)
+      Arrow a = x as Arrow
+      log "arrow", Skeleton.class.isInstance(a.getShooter())
+    end
+  end
+command blinks
+  Enderman e = world.spawn(new Location(world, -4.5, 100.0, 0.5), Enderman.class) as Enderman
+  e.setAware(false)
+  Location was = e.getLocation()
+  boolean went = e.teleportRandomly()
+  log "went", went, e.getLocation().equals(was)
+  e.remove()
+command sleeps
+  Villager v = world.spawn(new Location(world, 4.5, 100.0, 4.5), Villager.class) as Villager
+  v.setAware(false)
+  log "no bed", v.sleep(new Location(world, 5.0, 100.0, 4.0)), v.isSleeping()
+  log "bed", v.sleep(new Location(world, 6.0, 100.0, 6.0)), v.isSleeping(), v.getPose()
+  v.wakeup()
+  log "up", v.isSleeping(), v.getPose()
+command splashes
+  ItemStack i = new ItemStack(Material.SPLASH_POTION)
+  PotionMeta m = i.getItemMeta() as PotionMeta
+  m.setBasePotionType(PotionType.POISON)
+  i.setItemMeta(m)
+  ThrownPotion p = world.spawn(new Location(world, 0.5, 101.0, 0.5), SplashPotion.class) as ThrownPotion
+  p.setItem(i)
+  p.splash()
+  WindCharge w = world.spawn(new Location(world, 12.5, 104.0, 0.5), WindCharge.class) as WindCharge
+  w.explode()
+  log "gone", p.isValid(), w.isValid()
+command splashed
+  log "poisoned", cow.hasPotionEffect(PotionEffectType.POISON)
+command drinks
+  witch = world.spawn(new Location(world, 8.5, 100.0, 0.5), Witch.class) as Witch
+  witch.setAware(false)
+  witch.setDrinkingPotion(new ItemStack(Material.POTION))
+command drinking
+  log "drinks", witch.isDrinkingPotion(), witch.getDrinkingPotion().getType(), witch.getPotionUseTimeLeft()
+command swallows
+  cube = world.spawn(new Location(world, 8.5, 100.0, 8.5), SulfurCube.class) as SulfurCube
+  cube.setAware(false)
+  log "swallows", cube.swallow(new ItemStack(Material.TNT)), cube.getEquipped().getType()
+command lights
+  log "explodes", cube.canExplode(), cube.ignite()
+  cube.remove()
+command schools
+  first = world.spawn(new Location(world, -8.5, 100.0, 8.5), Cod.class) as Cod
+  second = world.spawn(new Location(world, -7.5, 100.0, 8.5), Cod.class) as Cod
+  first.setAware(false)
+  second.setAware(false)
+  second.startFollowing(first)
+command schooled
+  log "school", first.getSchoolSize(), second.getSchoolSize(), second.getSchoolLeader().equals(first), first.getMaxSchoolSize()
+  second.stopFollowing()
+command alone
+  log "alone", first.getSchoolSize(), second.getSchoolSize(), second.getSchoolLeader()
+command rolls
+  Bee b = world.spawn(new Location(world, -8.5, 104.0, 0.5), Bee.class) as Bee
+  log "bee", b.getRollingOverride(), b.isRolling()
+  b.setRollingOverride(TriState.TRUE)
+  log "rolls", b.getRollingOverride(), b.isRolling()
+  b.remove()
+  Guardian g = world.spawn(new Location(world, -8.5, 100.0, 4.5), Guardian.class) as Guardian
+  g.setLaserTicks(20)
+  log "beam", g.getLaserTicks(), g.getLaserDuration()
+  g.remove()
+command rouses
+  creaking = world.spawn(new Location(world, -8.5, 100.0, -8.5), Creaking.class) as Creaking
+  creaking.setAware(false)
+  creaking.activate(Bukkit.getPlayer("Ann"))
+command roused
+  log "active", creaking.isActive()
+  creaking.deactivate()
+command calm
+  log "active", creaking.isActive()
+command stays
+  zombie = world.spawn(new Location(world, 4.5, 100.0, -8.5), Zombie.class) as Zombie
+  zombie.setDespawnInPeacefulOverride(TriState.FALSE)
+  witch.setDespawnInPeacefulOverride(TriState.NOT_SET)
+  cow.setDespawnInPeacefulOverride(TriState.TRUE)
+command stayed
+  log "stayed", zombie.isValid(), witch.isValid(), cow.isValid()
+command heals
+  Player p = Bukkit.getPlayer("Ann")
+  log "usually", p.getSaturatedRegenRate(), p.getUnsaturatedRegenRate(), p.getStarvationRate()
+  p.setUnsaturatedRegenRate(5)
+  p.setFoodLevel(18)
+  p.setSaturation(0.0f)
+  p.setHealth(10.0)
+"#
+
+// What the plugin logs of `command`, asked `ticks` later.
+fn says(s: mut Server, command: String, ticks: i32) -> List<String> {
+    s.rig.tick_n(ticks)
+    s.listen()
+    s.log.clear()
+    s.rig.console(command)
+    s.rig.tick_n(1)
+    s.listen()
+    return s.log.map(|l| l.trim_prefix("[deeds] ").copy())
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Deeds.jar")
+    write(jar, plugin_jar("Deeds", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "deeds.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    let ready: List<str> = [
+        "gamemode survival Ann", "gamerule spawn_mobs false", "difficulty normal", "time set midnight",
+        "fill -20 99 -20 20 99 20 stone", "fill -20 100 -20 20 106 20 air", "tp Ann 0.5 100 -15.5",
+        "setblock 6 100 6 red_bed[facing=east,part=foot]", "setblock 7 100 6 red_bed[facing=east,part=head]", "prepare",
+    ]
+    for line in ready { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+
+    _ = says(mut s, "shoots", 1)
+    let shot = says(mut s, "shot", 1)
+    s.want(shot == [String("arrow true")], "a skeleton's arrow: {shot}")
+
+    let went = says(mut s, "blinks", 1)
+    s.want(went == [String("went true false")] or went == [String("went false true")], "it says whether it went: {went}")
+
+    let slept = says(mut s, "sleeps", 1)
+    s.want(slept == [String("no bed false false"), String("bed true true SLEEPING"), String("up false STANDING")], "to bed and up: {slept}")
+
+    let gone = says(mut s, "splashes", 1)
+    let poisoned = says(mut s, "splashed", 1)
+    s.want(gone == [String("gone false false")] and poisoned == [String("poisoned true")], "they burst: {gone} {poisoned}")
+
+    _ = says(mut s, "drinks", 1)
+    let drinks = says(mut s, "drinking", 0)
+    s.want(drinks.len() == 1 and drinks[0].starts_with("drinks true POTION "), "a potion: {drinks}")
+
+    let swallowed = says(mut s, "swallows", 1)
+    let lit = says(mut s, "lights", 2)
+    s.want(swallowed == [String("swallows true TNT")] and lit == [String("explodes true true")], "TNT: {swallowed} {lit}")
+
+    _ = says(mut s, "schools", 1)
+    let school = says(mut s, "schooled", 1)
+    let alone = says(mut s, "alone", 1)
+    s.want(school == [String("school 2 1 true 8")] and alone == [String("alone 1 1 null")], "one after the other: {school} {alone}")
+
+    let rolls = says(mut s, "rolls", 1)
+    s.want(rolls == [String("bee NOT_SET false"), String("rolls TRUE true"), String("beam 20 80")], "as it's told: {rolls}")
+
+    _ = says(mut s, "rouses", 1)
+    let roused = says(mut s, "roused", 0)
+    let calm = says(mut s, "calm", 0)
+    s.want(roused == [String("active true")] and calm == [String("active false")], "against Ann, then not: {roused} {calm}")
+
+    // Full enough to heal, but not full, which takes 80 ticks unless a plugin says another number.
+    let heals = says(mut s, "heals", 1)
+    s.rig.tick_n(24)
+    let health = answer_fast(mut s.rig, "data get entity Ann Health")
+    s.want(heals == [String("usually 10 80 80")] and not health.contains(" 10.0f"), "every 5 ticks: {heals} {health}")
+
+    _ = says(mut s, "stays", 1)
+    s.rig.console("difficulty peaceful")
+    let stayed = says(mut s, "stayed", 3)
+    s.want(stayed == [String("stayed true false false")], "whoever's told to: {stayed}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

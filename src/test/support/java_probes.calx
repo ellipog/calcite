@@ -18,7 +18,8 @@
 /// A probe is a static method of `probe/Main`, the plugin's main class. In it `say` prints the string
 /// on the stack and `show TYPE` any value, and what it throws is printed too. `want` lines, after the
 /// code, are all it prints, in order. `listens` before the probes has the main class implement more
-/// interfaces, and `missing TEXT` is something the converter has to list as missing. With `wasm` it runs
+/// interfaces, `missing TEXT` is something the converter has to list as missing, and `unsaid TEXT` something
+/// it mustn't say. With `wasm` it runs
 /// as WebAssembly too, which takes a few seconds more, so it's for plugins with many probes.
 ///
 /// `ticks N` before the probes runs the server for so many ticks of 50 ms after the plugin is enabled,
@@ -26,7 +27,8 @@
 /// it belongs to the last probe. `web URL TEXT` is a page for the plugin to read, which comes in the
 /// tick after it's asked for. `peer HOST:PORT SENT=> BACK` is a server that answers a connection with BACK
 /// when it's sent SENT in one write, or as it connects if that's nothing, with escapes as in Calx, and a
-/// `\u{4}` at the end closes the connection. With `log` a probe's lines are all that reaches the server's log after it
+/// `\u{4}` at the end closes the connection. With `secured` it speaks TLS too, where that's asked for from the start,
+/// and its certificate is one the test makes. With `log` a probe's lines are all that reaches the server's log after it
 /// began, and not only what the plugin's logger says at `INFO`. Those others are as `jrt.host` writes
 /// them for a test: `log WARN` and the text, whose own further lines are as they are.
 ///
@@ -41,6 +43,7 @@ import std.fs.{read, write, write_text}
 import std.path.{join}
 import std.process.{Command, Output, output_all}
 import test.support.java_class.{jar_of}
+import test.support.self_signed.{self_signed}
 import test.support.wasm_program.{HOOKS, Runner}
 
 pub struct Probe {
@@ -58,12 +61,24 @@ pub struct Plugin {
     interfaces: String = ""
     probes: List<Probe> = []
     missing: List<String> = []
+    unsaid: List<String> = []
     wasm: bool = false
     ticks: String = "0"
     web: List<String> = []
     peers: List<String> = []
+    secured: bool = false
     whole_log: bool = false
     traces: bool = false
+}
+
+// A certificate made for this run, in base64.
+fn certificate() -> String {
+    let (pem, _) = self_signed()
+    var out = String()
+    for line in pem.lines() {
+        if not line.starts_with("-----") { out.push_str(line.trim()) }
+    }
+    return out
 }
 
 /// The main program of a converted plugin: it makes the plugin, enables it and prints what it logged.
@@ -71,10 +86,12 @@ const DRIVER: str = #"
 import code.{make_plugin, start}
 import jrt.plugins.{enable, load, tick}
 import jrt.waits.{HttpAnswer, HttpResult}
+import std.bytes.{from_base64}
 
 const TICKS: i32 = @TICKS@
 const WEB: str = "@WEB@"
 const PEERS: str = "@PEERS@"
+const SECURED: str = "@SECURED@"
 
 fn main() {
     var vm = start()
@@ -94,6 +111,7 @@ fn main() {
             vm.host.peers.insert(address.copy(), all)
         }
     }
+    if not SECURED.is_empty() { vm.host.secured = [from_base64(SECURED) ?? panic("not base64")] }
     match make_plugin(mut vm) {
         ok(plugin) => {
             load(mut vm, plugin)
@@ -182,10 +200,14 @@ pub fn read_plugins(text: String) -> List<Plugin> {
             out[p].web.push(line[4..].copy())
         } else if word == "peer" {
             out[p].peers.push(line[5..].copy())
+        } else if word == "secured" {
+            out[p].secured = true
         } else if word == "listens" {
             out[p].interfaces = line[7..].copy()
         } else if word == "missing" {
             out[p].missing.push(line[8..].copy())
+        } else if word == "unsaid" {
+            out[p].unsaid.push(line[7..].copy())
         } else if word == "probe" {
             let (name, waits) = title(line)
             out[p].probes.push(Probe { name: name, waits: waits })
@@ -377,8 +399,13 @@ pub fn run_plugins(calx: String, converter: String, dir: String, every: List<Plu
             report.judge(p, "", "", "{unlisted.join(", ")} isn't listed as missing: {text}")
             continue
         }
+        let needless = p.unsaid.filter(|m| text.contains(m))
+        if not needless.is_empty() {
+            report.judge(p, "", "", "it says {needless.join(", ")}: {text}")
+            continue
+        }
         let out_dir = join(dir.copy(), p.name)
-        let driver = String(DRIVER).replace("@TICKS@", p.ticks).replace("@WEB@", p.web.join("|")).replace("@PEERS@", p.peers.join("|"))
+        let driver = String(DRIVER).replace("@TICKS@", p.ticks).replace("@WEB@", p.web.join("|")).replace("@PEERS@", p.peers.join("|")).replace("@SECURED@", if p.secured { certificate() } else { String() })
         write_text(join(out_dir.copy(), "drive.calx"), driver)!
         write_text(join(out_dir.copy(), "drive_wasm.calx"), "{driver}{HOOKS}")!
         ready.push((i, false))

@@ -55,7 +55,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
 | `world_open(name, settings)` | 在调用等待期间打开任意命名空间中的世界，不存在时会创建它。句柄立即可用。 | 世界已经打开或正在打开时为 `conflict`。`bad_argument` 与 `world_create` 相同。无法创建或读取时为 `io_error`。在加载期间、服务调用中，以及正在对世界做其他工作时（例如方块自行变化的事件中）为 `wrong_phase`。在原生插件中，以及录制或回放输入时为 `unsupported`。 |
-| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。 | 世界里有玩家时为 `conflict`。服务器自己的世界为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。同一调用送往其他世界的玩家会先离开它。 | 世界里有玩家时为 `conflict`。服务器自己的世界为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
 
 `settings` 是一个 NBT 复合标签：
 
@@ -68,7 +68,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
 
-`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。这些设置保存在该世界的 `data/minecraft/world_gen_settings.dat` 中，因此插件在世界关闭期间对它的修改会生效。它还支持另外六个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同。复合标签 `stem` 包含世界的 `type` 和 `generator`，格式与数据包中的维度相同，用来代替 `dimension_type`、`generator` 和 `flat`。`structures` 是一个字节，为 0 时世界中没有结构。`temporary` 是一个字节，为 1 时世界会在关闭时删除，若服务器崩溃则在下次启动时删除，并且 `world_load` 和 `world_unload` 都不会通知它。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。
+`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。这些设置保存在该世界的 `data/minecraft/world_gen_settings.dat` 中，因此插件在世界关闭期间对它的修改会生效。它还支持另外六个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同；`minecraft:debug` 会生成包含所有方块状态的世界。`biome` 是使用噪声设置的世界中唯一生物群系的 ID。复合标签 `stem` 包含世界的 `type` 和 `generator`，格式与数据包中的维度相同，用来代替 `dimension_type`、`generator` 和 `flat`。`structures` 是一个字节，为 0 时世界中没有结构。`temporary` 是一个字节，为 1 时世界会在关闭时删除，若服务器崩溃则在下次启动时删除，并且 `world_load` 和 `world_unload` 都不会通知它。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形；`world_look` 用 `spawn` 给出它。
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -134,9 +134,17 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
 
-`world_snapshot`、`world_rollback` 和 `world_delete` 仅在 `calcite.properties` 中设置了 `rescue-journal=false` 时可用。该设置默认为 `true`，此时它们返回 `unsupported`；对于保存在插件存储中的世界，也返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
+对于保存在插件存储中的世界，`world_snapshot`、`world_rollback` 和 `world_delete` 返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
 
 每个操作在完成之前都返回 `pending`，因此请在之后的游戏刻再次调用同一个函数。完成后句柄即失效。请用 `world_create` 按名称重新打开世界，以获取新句柄。
+
+返回 `io_error` 时不会丢失任何数据。未能保存的世界仍然处于打开状态。文件未能更改的世界保持原样，但已经关闭，请按名称重新打开后继续使用。原因记录在服务器日志中。如果服务器无法写入之前保存的内容（例如磁盘已满），这些调用都返回 `io_error`，直到能够写入为止。当[存储插件](../../../../../docs/plugins/STORAGE.md)拒绝保存时也是如此，直到它接受为止。
+
+在默认的 `rescue-journal=true` 下，它们可以安全使用。删除或回滚世界之前，救援日志会先清除其中该世界的数据，因此之后即使崩溃，也不会让该世界重新出现，或将较新的区块写入其中。如果在世界的文件更改之前崩溃，世界会保持关闭时的状态。如果服务器未能移除救援日志的某个旧文件，`world_delete` 和 `world_rollback` 会返回 `conflict`，世界保持打开。下次完整保存时会再次尝试移除该文件。
+
+为此，服务器会在 tick 线程之外重写救援日志，去掉该世界的数据。在测量所用的机器上，32 MiB 的救援日志最多需要 0.25 秒，256 MiB（默认情况下超过该大小就会合并其文件）约需 1 秒，500 MiB（大致是它的上限）需要 2 到 3 秒。CPU 和磁盘繁忙时，耗时可能是平时的数倍。完成之前，卸载另一个世界，或对它进行上述任一调用，都会让游戏刻等待。要清理多个世界时，请等一个完成后再开始下一个。
+
+插件自己的[已保存记录](data-and-config.md)不会随世界一起删除或回滚。世界及其区块的记录按世界名称保留，因此同名的新世界会带有这些记录。请在删除世界之前，或在新世界打开之后，移除不需要的记录。
 
 ### 存储 {#storage}
 
@@ -202,6 +210,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 方块在发起调用的步骤结束时设置。一个步骤是一条命令、一个数据包及其引发的事件、一次补全建议的回复、一名玩家离开，或一个方块或实体的一次刻。玩家进入游戏时，其加入单独是一个步骤。一刻分三个步骤为玩家运行回调，顺序如下：已完成的 I/O、刻开始时送达的消息、尚未回调的加入以及 `tick_start`；全局刻及其全局消息和任务；然后是该刻到期的其他消息和任务。后面的步骤能看到前面步骤设置的方块，但一个任务看不到同一步骤中到期的另一个任务设置的方块。方块按调用发出写入的顺序设置，排在该步骤此前已排队的内容之后。设置方块所引发的内容随后逐轮进行：邻居更新、方块回调，以及它们发出的写入。超过 512 轮的链在那里停止，服务器会记录跳过了多少个方块。设置方块和它引发的回调各占一轮，所以如果回调设置的方块会再次引发该回调，它大约重复 256 次。
 
 世界和连接处理完毕后，`tick_end` 的处理函数构成单独的步骤。全局处理函数结束后，排队的写入会一起生效。
+
+对于与方块有关的事件，处理函数对方块所做的更改会在服务器继续处理该事件之前生效。这些事件是 `block_break`、`explosion_blocks`、`sign_change`、`player_interact_block`、`player_hit_block`、`bucket_use` 和 `block_harvest`。如果 `block_break` 的处理函数在被破坏的方块处放置了另一个方块，被破坏并掉落物品的就是这个新方块。如果放置的是空气，则不会掉落任何物品。
 
 因此，调用本身和同一步骤中在它之后运行的处理函数都读不到它的写入：紧接在 `block_set` 之后的 `block_get` 返回旧状态。宿主无法在写入设置之前展示它，因为 `setBlock` 留下的结果可能与请求的状态不同。在空中设置的沙子会落下，下方没有东西的火把会掉落，方块的 `onPlace` 也可能改变它。只在调用成功之后才设置方块，也意味着中途失败的调用会让世界保持原样。
 

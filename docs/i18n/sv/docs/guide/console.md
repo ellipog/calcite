@@ -69,6 +69,8 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
 
+En plugin gjord för Paper kan ta namnet på en av dem, som `/health`, precis som där. Loggen säger till en gång när den startar. Calcites egen heter då `/calcite:health`. Det namnet fungerar alltid, så använd det i skript.
+
 ## Loggar {#logs}
 
 Varje rad går till konsolen och till `logs/latest.log`, i Mojangs mönster, `[12:04:31] [Server thread/INFO]: ...`, och filen roteras som vanillas: vid starten och vid första raden varje dag, till `logs/<day>-<N>.log.gz`, högst sju per dag. Filen skrivs, roteras och komprimeras utanför servertråden, så en långsam disk håller aldrig upp en tick.

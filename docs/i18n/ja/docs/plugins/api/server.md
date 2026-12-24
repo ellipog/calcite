@@ -320,3 +320,17 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 | `refresh` | `bool` | 先に`/datapack list`と同じようにパックを探し直すかどうか。できるのはサーバースコープだけで、それ以外では`wrong_scope`になります。なくなったパックは無効になり、それ以外は次のリロードまで変わりません。 |
 
 結果: `bytes`. パック。NBT compound。
+
+## server_time_zone
+
+サーバーのマシンのタイムゾーンを、`Europe/Oslo` のような tz データベースの名前で返します。時刻を表示したり、決まった時刻を待ったりするプラグインのためのものです。UTC との差は年内に変わるので、対象の時点ごとに調べてください。マシンから分からない場合は `UTC` です。サーバーの起動時に読み取って入力ログに記録するため、`--replay` でも同じ名前になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.23 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. `Europe/Oslo` などの名前。

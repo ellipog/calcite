@@ -1,12 +1,12 @@
 module jrt.handles
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.classes.{ABSTRACT_METHOD_ERROR, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
 import jrt.buffers
 import jrt.dynamic.{ABOUT, A_FUNCTION, HANDLER, new_dynamic}
-import jrt.members.{construct, field_info, member_text, method_info, own_constructors, own_fields, own_methods, read_field, run_member, write_field}
+import jrt.members.{construct, field_info, fields_called, member_text, method_info, methods_called, own_constructors, read_field, run_member, write_field}
 import jrt.meta.{types_of}
-import jrt.mirrors.{FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
+import jrt.mirrors.{ABSTRACT, FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
 import jrt.object.{hash_of, same}
 import jrt.reflect_arrays.{element, new_of_class, put_element}
 import jrt.vm.{Vm}
@@ -54,6 +54,8 @@ const FOLDS: i32 = 21
 const THROWS: i32 = 22
 /// `CALLS`, but the class's own method whatever the object's has.
 pub const CALLS_OWN: i32 = 23
+/// Added to a method's number, that's the call of its class's own code. `emit.calx` has the same.
+pub const OWN_CODE: i32 = 1 << 28
 /// Hands some of the arguments to a handle, and what that gives on in their place.
 const GATHERS: i32 = 24
 /// How long an array is, and a new array.
@@ -449,6 +451,15 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
                 _ = try set_up(mut vm, that_class)
             }
             let given = try fitted(mut vm, rest, takes[takes.len() - rest.len()..].copy())
+            if does == CALLS_OWN and info.code >= 0 {
+                if info.flags & ABSTRACT != 0 {
+                    let message = try member_text(mut vm, target)
+                    fail vm.raise(ABSTRACT_METHOD_ERROR, message)
+                }
+                var its_own = info
+                its_own.code += OWN_CODE
+                return try run_member(mut vm, target, its_own, on, given)
+            }
             return try run_member(mut vm, target, info, on, given)
         },
         MAKES => {
@@ -1317,7 +1328,19 @@ pub fn unreflect_special(vm: mut Vm, this: Ref, m: Ref, caller: Ref) -> Ref ! Th
     let flags = (try method_info(mut vm, m)).flags
     try check_special(mut vm, this, caller, flags)
     try check_lookup(mut vm, this, m, flags)
-    return try method_handle(mut vm, m, caller, CALLS_OWN)
+    // Of a class above it's what `super.name()` runs there: the nearest one's above the caller.
+    var found = m
+    let of = try member_class(vm, m)
+    let from = try number_of(vm, caller)
+    if of != from and not vm.classes[usize.wrap(of)].is_interface and vm.extends(from, of) {
+        let name = try member_name(vm, m)
+        let desc = try member_type(vm, m)
+        let above = vm.classes[usize.wrap(from)].parent
+        if let nearest = try find_method(mut vm, above, name, desc) {
+            found = nearest
+        }
+    }
+    return try method_handle(mut vm, found, caller, CALLS_OWN)
 }
 
 //@ java/lang/invoke/MethodHandles$Lookup.findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;
@@ -1378,7 +1401,7 @@ pub fn line_of(vm: mut Vm, class: i32) -> List<i32> {
 // The method of `class` or what's above it, or none.
 fn find_method(vm: mut Vm, class: i32, name: String, desc: String) -> Ref? ! Thrown {
     for c in line_of(mut vm, class) {
-        for m in try own_methods(mut vm, c) {
+        for m in try methods_called(mut vm, c, name) {
             if (try member_name(vm, m)) == name and (try member_type(vm, m)) == desc {
                 return some(m)
             }
@@ -1446,7 +1469,7 @@ pub fn find_field(vm: mut Vm, class: Ref, name: Ref, of: Ref) -> Ref ! Thrown {
     let desc = try class_type(vm, of)
     let its_class = try number_of(vm, class)
     for c in line_of(mut vm, its_class) {
-        for f in try own_fields(mut vm, c) {
+        for f in try fields_called(mut vm, c, wanted) {
             if (try member_name(vm, f)) == wanted and (try member_type(vm, f)) == desc {
                 return f
             }
@@ -1708,9 +1731,9 @@ fn use_view(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
     let is_array = vm.peek_i(this, VIEWS) == 1
     if name != "get" and name != "set" {
         if is_array {
-            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "only a plain get and set of a byte[] as other numbers")
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, name)
         }
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Misaligned access at index: {at}")
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Atomic access not supported for heap buffer")
     }
     let size = match kind {
         b'S' | b'C' => 2,

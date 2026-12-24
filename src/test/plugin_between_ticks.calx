@@ -1,0 +1,266 @@
+/// A server between two ticks (D2960). A plugin with `between_ticks = true` in its `plugin.toml` gets what it waits for
+/// as it comes, what it does then reaches a player at once, and the next thing it asks for comes before the tick as well.
+/// One without gets its own with the ticks. No call begins where the next tick is too close. All of it replays on 1 and
+/// 4 workers, native and in WebAssembly. Who comes first and how long each has is `plugin.between`'s own test, and what
+/// the host does with it is `test.plugin_between`'s.
+module test.plugin_between_ticks
+
+import plugin.loader.{Notice}
+import protocol.play.{ClientboundSystemChat}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{append_text, copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import test.support.hostile.{Rig, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, recorded_with_data, replayed_with_data, run_child, run_child_on}
+
+const NAME: str = "plugin_between_ticks"
+const MS: u64 = 1000000
+
+// Reads files, each of which has the next one's name, and tells everybody of them.
+const READER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, ServerCtx}
+import calcite.attrs.{command, io, on_between, plugin}
+import calcite.kit.{FileOp, IoResult, Source, Text, file}
+
+@plugin(id: "@ID@", api: "1.23")
+pub struct Reads {
+    begin: Begin
+    loaded: Loaded
+    turn: Turn
+}
+
+@command("@ID@")
+pub fn begin(ctx: ServerCtx, _src: Source, name: String) -> Text ! Text {
+    if name == "asks" {
+        return match ctx.between_ask() {
+            ok => Text.plain("asked"),
+            err(e) => Text.plain("refused: {e.name()}"),
+        }
+    }
+    _ = try file(ctx, FileOp.Read, "{name}.txt", [], Loaded.callback())
+    return Text.plain("reads")
+}
+
+@io
+pub fn loaded(ctx: ServerCtx, r: IoResult) ! AbiError {
+    let next = r.text() ?? String()
+    let line = "@ID@ has {next}, in tick {try ctx.server_tick()}, with time left: {try ctx.between_left() > 0}"
+    try ctx.log(LOG_LEVEL_INFO, line)
+    for info in try ctx.server_players() {
+        try ctx.player_send(Player { raw: info.player }, try Text.plain(line.copy()).component(ctx), false)
+    }
+    if next != "end" { _ = try file(ctx, FileOp.Read, "{next}.txt", [], Loaded.callback()) }
+}
+
+@on_between
+pub fn turn(ctx: ServerCtx) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "@ID@ has a turn, with time left: {try ctx.between_left() > 0}")
+}
+"#
+
+const IDS: [str; 2] = ["homes", "shops"]
+
+fn trusted() -> List<String> { return ["homes", "shops"] }
+
+// What the plugins said since the last look.
+fn said(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return rows_of(d.host.take_notices())
+}
+
+fn rows_of(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+// What the client was told since the last look.
+fn told(rig: mut Rig) -> List<String> {
+    let packets: List<(String, List<u8>)> = rig.clients[0].command_packets.take() ?? []
+    rig.clients[0].command_packets = some([])
+    var out = List<String>()
+    for (name, body) in packets {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return out
+}
+
+fn command(rig: mut Rig, line: str) -> String {
+    rig.server.rcon(line)
+    return rig.server.rcon_reply()
+}
+
+// The server's loop from one tick to the next, which is so far away: it calls who has something to do, until the
+// plugins have said `most` lines or for `limit` milliseconds.
+fn gap(rig: mut Rig, most: usize, limit: u64, left: u64 = 40 * MS) -> List<String> {
+    var rows = List<String>()
+    let began = unsafe { Instant.now() }
+    while rows.len() < most and unsafe { Instant.now() }.nanos_since(began) < limit * MS {
+        // One plugin at a time, with the packets in between.
+        if rig.server.between_waits(left) { rig.server.between_ticks(left) } else { rig.wait_step() }
+        rows.extend(said(mut rig))
+    }
+    return rows
+}
+
+// What a line says but for the time left, which a busy machine may have used up.
+fn without_time(line: String) -> String { return line.split(", with time left")[0].copy() }
+
+// Ticks until both plugins have read their last file, and gives what they said, of which `had` is there already.
+fn finish(rig: mut Rig, had: List<String>) -> List<String> {
+    var out = List<String>()
+    for _ in 0..1000 {
+        if IDS.all(|id| had.any(|l| l.starts_with("{id} has end")) or out.any(|l| l.starts_with("{id} has end"))) { break }
+        rig.tick()
+        out.extend(said(mut rig))
+        out.extend(gap(mut rig, 1, 20))
+    }
+    // And what a turn took too long is made up for.
+    for _ in 0..20 {
+        rig.tick()
+        out.extend(said(mut rig))
+    }
+    return out
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    rig.console("gamerule spawn_mobs false")
+    _ = rig.join("Ann")
+    rig.tick_n(3)
+    _ = told(mut rig)
+    _ = said(mut rig)
+    var rows = List<String>()
+
+    // Three files, one after the other, before the next tick, and the player hears of each at once. On a machine so
+    // busy that a turn takes longer than it may, the next one waits for a tick, so then it's all done over.
+    var began = rig.now
+    var read = List<String>()
+    for _ in 0..50 {
+        began = rig.now
+        _ = told(mut rig)
+        for id in IDS { assert(command(mut rig, if id == "homes" { "homes one" } else { "shops one" }).contains("reads")) }
+        read = gap(mut rig, 6, 3000)
+        if read.len() == 6 { break }
+        rows.extend(read)
+        rows.extend(finish(mut rig, read))
+    }
+    let (_, rest) = read[0].split_once("in tick ")!
+    let now = rest.split(",")[0].copy()
+    var want = List<String>()
+    for next in ["two", "three", "end"] {
+        want.push("homes has {next}, in tick {now}")
+        want.push("homes has a turn")
+    }
+    assert(read.map(|l| without_time(l)) == want, "{read}, not {want}")
+    rig.settle()
+    let heard = told(mut rig)
+    assert(heard.len() == 3 and heard[2].contains("homes has end"), "{heard}")
+    assert(rig.now == began and gap(mut rig, 1, 200).is_empty(), "the other plugin's waits for a tick")
+    rows.extend(read)
+
+    // The other gets one of its own with a tick.
+    var others = List<String>()
+    for _ in 0..1000 {
+        if others.len() == 3 { break }
+        rig.tick()
+        others.extend(said(mut rig))
+        others.extend(gap(mut rig, 1, 20))
+    }
+    assert(others.len() == 3 and others.all(|l| l.starts_with("shops has") and l.ends_with("time left: false")), "{others}")
+    assert(rig.now >= began + 150 * MS, "one a tick: {others}")
+    rows.extend(others)
+
+    // Who asks for a turn has one, unless the tick is too close, and may wait for it until after the tick.
+    assert(command(mut rig, "shops asks").contains("refused: unsupported"))
+    assert(command(mut rig, "homes asks").contains("asked"))
+    assert(gap(mut rig, 1, 50, 2 * MS).is_empty(), "there's no time for it")
+    rig.tick()
+    var has_time = false
+    for i in 0..50 {
+        if i > 0 { assert(command(mut rig, "homes asks").contains("asked")) }
+        let turn = gap(mut rig, 1, 60000)
+        assert(turn.len() == 1 and without_time(turn[0]) == "homes has a turn", "{turn}")
+        assert(gap(mut rig, 1, 50).is_empty(), "one")
+        has_time = turn[0].ends_with("time left: true")
+        rows.extend(turn)
+        for _ in 0..20 { rig.tick() }
+        if has_time { break }
+    }
+    assert(has_time, "none of 50 turns had any time")
+    return rows
+}
+
+fn is_wasm(dir: String) -> bool { return exists("{dir}/plugins/homes.wasm") }
+
+fn record(dir: String) {
+    let (made, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), is_wasm(dir))
+    var rig = made
+    let rows = scene(mut rig)
+    write_text(join(dir.copy(), "rows"), rows.join("\n"))!
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), is_wasm(dir))
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    let rows = rows_of(d.host.take_notices())
+    let want = read_text(join(dir, "rows"))!!.split("\n").map(|l| l.copy())
+    assert(rows == want, "on {workers} workers: {rows}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BETWEEN_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_BETWEEN_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_BETWEEN_FIXTURES")
+    let publish = "CALCITE_BUILD_BETWEEN_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["plugins/homes", "plugins/shops"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), dir.copy())!
+        } else {
+            for id in IDS {
+                assert(build_plugin(dir.copy(), id, String(READER).replace("@ID@", id), "\"commands\", \"files\", \"whole_world\"", runtime == "wasm", "1.23"), "building the plugins needs calx")
+            }
+            append_text("{dir}/plugins/homes.toml", "between_ticks = true\n")!
+        }
+        if let root = variable(publish) {
+            copy_dir_all("{dir}/plugins", "{root}/{runtime}/plugins")!
+            remove_dir_all(dir)!
+            continue
+        }
+        for id in IDS {
+            make_dir_all("{dir}/plugins/{id}/files")!
+            for (name, next) in [("one", "two"), ("two", "three"), ("three", "end")] { write_text("{dir}/plugins/{id}/files/{name}.txt", String(next))! }
+        }
+        run_child(NAME, "CALCITE_BETWEEN_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] { run_child_on(NAME, "CALCITE_BETWEEN_REPLAY", dir.copy(), workers, true) }
+        remove_dir_all(dir)!
+        println("{runtime} between two ticks, 1 and 4 worker replay")
+    }
+    println("ok")
+}

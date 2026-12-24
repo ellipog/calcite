@@ -1,10 +1,15 @@
 module jrt.executors
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, METHOD_EXECUTOR, OBJECT_ARRAY}
-import jrt.mirrors.{STATIC, elements, member_class}
-import jrt.members.{method_info, parameter_types, run_member}
-import jrt.vm.{Vm}
+import jrt.classes.{EXCEPTION_IN_INITIALIZER_ERROR, ILLEGAL_ARGUMENT_EXCEPTION, METHOD_EXECUTOR, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.events.{full_name}
+import jrt.game.{plugin_with, texts_in}
+import jrt.mirrors.{STATIC, elements, member_class, member_name, shown_type}
+import jrt.members.{member_text, method_info, parameter_types, run_member}
+import jrt.plugins.{meta_authors}
+import jrt.reflection.{describe_class}
+import jrt.throwable.{init_wrapping, set_cause}
+import jrt.vm.{PLUGIN_DESCRIPTION, Vm}
 
 // `EventExecutor.create`, for a plugin that finds the methods of its listeners itself.
 
@@ -13,22 +18,66 @@ const EVENT: usize = 1
 
 //@ org/bukkit/plugin/EventExecutor.create(Ljava/lang/reflect/Method;Ljava/lang/Class;)Lorg/bukkit/plugin/EventExecutor;
 pub fn create(vm: mut Vm, method: Ref, event: Ref) -> Ref ! Thrown {
-    try vm.not_null(method)
-    let wanted = try vm.get_i(event, 0)
+    if method == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Null method")
+    }
     let types = try parameter_types(mut vm, method)
     let takes = try elements(vm, types)
-    if takes.len() != 1 {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "a listener takes one event, and this method takes {takes.len()} arguments")
+    if takes.is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Incorrect number of arguments 0")
     }
     let given = vm.peek_i(takes[0], 0)
-    if given != wanted {
-        let its_message = "the method takes a {vm.class_name(given)}, not a {vm.class_name(wanted)}"
+    if event == NULL or given != try vm.get_i(event, 0) {
+        let wanted = if event == NULL { String("null") } else { try vm.text(try describe_class(mut vm, event)) }
+        let its_message = "First parameter class {vm.class_name(given)} doesn't match event class {wanted}"
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, its_message)
     }
+    if takes.len() > 1 {
+        let e = vm.new_object(EXCEPTION_IN_INITIALIZER_ERROR)
+        let why = vm.new_throwable(WRONG_METHOD_TYPE_EXCEPTION, "a listener takes one event, and this method takes {takes.len()} arguments")
+        init_wrapping(mut vm, e, why)
+        fail Thrown.Ex(e)
+    }
+    try warned(mut vm, method)
     let made = vm.new_object(METHOD_EXECUTOR)
     vm.put_r(made, METHOD, method)
     vm.put_r(made, EVENT, event)
     return made
+}
+
+// The warning for a method that gives something, once for each executor.
+fn warned(vm: mut Vm, method: Ref) ! Thrown {
+    let info = try method_info(mut vm, method)
+    let gives = info.desc[(info.desc.find(")") ?? 0) + 1..]
+    if gives == "V" {
+        return
+    }
+    let class = try member_class(vm, method)
+    let name = try member_name(vm, method)
+    let plugin = plugin_with(mut vm, class)
+    var whose = String()
+    if plugin != NULL {
+        let by = try listed_names(mut vm, plugin)
+        whose = " This should be reported to the developers of {full_name(vm, plugin)} ({by})"
+    }
+    let shown = "@EventHandler method {vm.class_name(class)}#{name} returns non-void type {shown_type(gives)}. This is unsupported behavior and will no longer work in a future version of Paper.{whose}"
+    vm.host.log("WARN", shown)
+}
+
+pub fn listed_names(vm: mut Vm, plugin: Ref) -> String ! Thrown {
+    let about = vm.peek_r(plugin, PLUGIN_DESCRIPTION)
+    if about == NULL {
+        return String()
+    }
+    let authors = try meta_authors(vm, about)
+    return if authors == NULL { String() } else { (try texts_in(mut vm, authors)).join(", ") }
+}
+
+//@ org/bukkit/plugin/EventExecutor$$Method.toString()Ljava/lang/String;
+pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let method = try vm.get_r(this, METHOD)
+    let shown = try member_text(mut vm, method)
+    return vm.new_text("MethodHandleEventExecutorTemplate['{shown}']")
 }
 
 /// Calls the method with an event of its class. A list has the events below it too, and those above.
@@ -42,7 +91,12 @@ pub fn execute(vm: mut Vm, this: Ref, listener: Ref, event: Ref) ! Thrown {
     let info = try method_info(mut vm, method)
     var on = NULL
     if info.flags & STATIC == 0 {
-        try vm.not_null(listener)
+        if listener == NULL {
+            let why = vm.new_object(NULL_POINTER_EXCEPTION)
+            let e = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, "java.lang.NullPointerException")
+            set_cause(mut vm, e, why)
+            fail Thrown.Ex(e)
+        }
         on = try vm.cast(listener, try member_class(vm, method))
     }
     let args = vm.new_array_of(OBJECT_ARRAY, [event])

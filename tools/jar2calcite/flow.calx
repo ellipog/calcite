@@ -61,8 +61,9 @@ const MOST_JOINED: usize = 64
 /// to, and how many one can have by itself once they do. After that it's any of its kind.
 const MOST_HELD: usize = 3000000
 const FEW: usize = 16
-/// How many names with something unknown in them are looked for by what's known of them.
-const MOST_PATTERNS: usize = 2000
+/// How many names with something unknown in them are looked for by what's known of them. A plugin with a few libraries
+/// comes to some thousands, and past the limit Caffeine, which puts the names of its classes together, loses them.
+const MOST_PATTERNS: usize = 20000
 /// How often joined and changed texts are put together before they're any text.
 const MOST_JOINS: usize = 100000
 const MOST_BYTES: usize = 400
@@ -280,8 +281,11 @@ pub struct Flow {
     held_by_all: usize = 0
     /// The number of `Object`.
     object: i32 = 0
-    /// How many names with something unknown in them have been looked for.
+    /// How many names with something unknown in them have been looked for, and where any name has been: the node it's
+    /// at, and the one its classes go to. Then `made_as`'s answers, by the function that asks.
     patterns: usize = 0
+    any_asked: Set<(usize, usize)> = Set()
+    made_for: Map<usize, List<i32>> = Map()
     edges: List<Edge> = []
     steps: List<Step> = []
     /// The steps that read a node.
@@ -329,6 +333,10 @@ pub struct Flow {
     pub calls: Set<String> = Set()
     /// The method that looks for a class by the name at a node.
     asked_at: Map<usize, Asker> = Map()
+    /// The same nodes of the function being read, each with the one its class gets to. Then all of those with
+    /// the types their function casts objects to.
+    asked_here: List<(usize, usize)> = []
+    cast_there: List<(usize, usize, List<i32>)> = []
     /// `classes_behind`'s answers, by its class.
     behind: Map<i32, List<i32>> = Map()
     /// The class file whose code is being read, and which function of it.
@@ -370,6 +378,8 @@ pub struct Names {
     has_all: bool = false
     /// The same jar, for what its classes have: see `versions.calx`.
     pub game: String = ""
+    /// Classes whose public names are all in the library but these, from `whole.txt`.
+    pub whole: Map<String, List<String>> = Map()
 }
 
 /// Reads `paper.txt`.
@@ -392,6 +402,22 @@ pub fn read_names(text: String) -> Names {
             for w in words[1..] {
                 out.names.insert("{words[0]}/{w}")
             }
+        }
+    }
+    return out
+}
+
+/// Reads `whole.txt`.
+pub fn read_whole(text: String) -> Map<String, List<String>> {
+    var out: Map<String, List<String>> = Map()
+    for line in text.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 2 or words[0].starts_with("#") {
+            continue
+        }
+        for w in words[1..] {
+            let (name, lacks) = w.split_once(":") ?? (w.copy(), String())
+            out.insert("{words[0]}/{name}", if lacks.is_empty() { [] } else { lacks.split(",") })
         }
     }
     return out
@@ -1080,6 +1106,33 @@ impl Flow {
                 self.goes_as(p, i, v, gives, to)
             }
         }
+        if not self.asked_here.is_empty() {
+            let types = self.casts_in(p, i)
+            for (from, to) in self.asked_here {
+                self.cast_there.push((from, to, types.copy()))
+            }
+            self.asked_here.clear()
+        }
+    }
+
+    // The plugins' types and their libraries' that a function casts an object of any class to.
+    fn casts_in(self, p: Program, i: usize) -> List<i32> {
+        var out: List<i32> = []
+        for block in p.functions[i].body.blocks {
+            for s in block.stmts {
+                let (name, v) = match s.op {
+                    Cast(of, x) => (of.copy(), x),
+                    IsA(of, x) => (of.copy(), x),
+                    _ => continue,
+                }
+                let id = p.class_ids.get(name) else continue
+                let Plugin(_) = p.classes[usize.wrap(id)].origin else continue
+                if not out.contains(id) and self.type_of(p, i, v) == "java/lang/Object" {
+                    out.push(id)
+                }
+            }
+        }
+        return out
     }
 
     fn read_statement(mut self, p: Program, i: usize, s: Stmt, block: usize, at: usize, where_at: String) {
@@ -1900,7 +1953,8 @@ impl Flow {
             self.add(to, Value.From(owners, Taken.Same))
             return true
         }
-        if reflects and holds(result_of(m.desc)) == Holds.Classes and not m.owner.starts_with("java/lang/invoke/") {
+        // `Proxy.getProxyClass` gives the class of a proxy, which is none of these.
+        if reflects and holds(result_of(m.desc)) == Holds.Classes and not m.owner.starts_with("java/lang/invoke/") and m.owner != "java/lang/reflect/Proxy" {
             let types = self.types
             self.add(to, Value.From(types, Taken.Same))
             self.from_library(result_of(m.desc), to)
@@ -1930,7 +1984,7 @@ impl Flow {
                 }
             },
             "java/lang/reflect/Proxy" => {
-                if m.name == "newProxyInstance" {
+                if m.name == "newProxyInstance" or m.name == "getProxyClass" {
                     self.site(Asks.Proxy, second, none, none, where_at)
                     return true
                 }
@@ -2099,6 +2153,7 @@ impl Flow {
         let made = self.node()
         self.edge(at, made)
         self.asked_at.insert(made, Asker { where_at: where_at.copy(), file: self.file, by_itself: by_itself, function: self.function })
+        self.asked_here.push((made, to))
         self.step(Does.ToClass, [made], to)
     }
 
@@ -2457,6 +2512,25 @@ impl Flow {
     fn run(mut self, p: mut Program, server: Names) {
         self.find_needs(p)
         self.join_nodes()
+        self.run_dry(mut p, server)
+        if self.cast_there.is_empty() {
+            return
+        }
+        // A name that's nowhere in the code can be from a file the plugin wrote, as H2's database has the
+        // names of its types' classes. Those are of the objects it makes, and what the code casts the ones it
+        // makes by such a name to says which.
+        for (from, to, types) in self.cast_there.copy() {
+            if not self.at(from).any(|v| if let Text(_) = v { true } else { false }) {
+                for t in types {
+                    self.add(to, Value.Below(t))
+                }
+            }
+        }
+        self.run_dry(mut p, server)
+    }
+
+    // Goes on until no node has anything left to hand on.
+    fn run_dry(mut self, p: mut Program, server: Names) {
         loop {
             if let rank = self.waiting.pop() {
                 let n = self.ranks[rank]
@@ -2917,15 +2991,31 @@ impl Flow {
                 self.find_in_texts(mut p, loader, Value.Between(a, b), to, asker)
             },
             AnyText => {
+                // Each name with too much unknown in it is any, and one is enough.
+                if self.any_asked.contains((from, to)) {
+                    return
+                }
+                self.any_asked.insert((from, to))
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
                 self.find_in_texts(mut p, loader, Value.AnyText, to, asker)
-                for id in made_as(p, asker) {
+                for id in self.made_by_asker(p, asker) {
                     p.reflected.written.insert(id, true)
                     self.found(mut p, id, to, asker)
                 }
             },
             _ => {},
         }
+    }
+
+    // `made_as` for one function, which can look for thousands of names.
+    fn made_by_asker(mut self, p: Program, asker: Asker) -> List<i32> {
+        let i = asker.function else return []
+        if let had = self.made_for.find(i) {
+            return had.copy()
+        }
+        let all = made_as(p, asker)
+        self.made_for.insert(i, all.copy())
+        return all
     }
 
     // The library's and the server's classes that something finds which puts `start` before a name and `end`
@@ -3051,18 +3141,21 @@ impl Flow {
             return out
         }
         var packages = Set<String>()
+        // The same few texts are at many nodes.
+        var texts = Set<String>()
         for (i, f) in p.functions.enumerate() {
-            // Those found since the values started going round have no places for theirs until the next time.
-            if i >= self.results.len() {
-                break
-            }
-            if not files.contains(f.class) {
+            // Those that came since this pass began have no values yet: the next one looks at them.
+            if i >= self.results.len() or not files.contains(f.class) {
                 continue
             }
             // Such as that of `getClass().getPackage()`, or one it's given.
             for n in self.base[i]..self.results[i] + 1 {
                 for v in self.at(n) {
                     if let Text(text) = v {
+                        if texts.contains(text) {
+                            continue
+                        }
+                        texts.insert(text.copy())
                         if let name = as_package(text) {
                             packages.insert(name)
                         }

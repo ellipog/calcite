@@ -26,6 +26,7 @@ import world.block_facts.{place_sound_pitches, place_sound_volumes, step_sound_n
 import world.callbacks.{BLOCK_FALL_ON, BLOCK_INSIDE, BLOCK_LAND, BLOCK_STEP_ON, BodyAsk}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
+import world.vibrations.{post_chunk_reads}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, counted_in, full_block_at}
 import world.currents.{FlowFacts, InFluids, InOwn, apply_impulses, current_impulse, fluids_seen_in, in_own, own_impulse}
@@ -232,6 +233,15 @@ pub struct Stepped {
     pub sounds_as: u32? = none
 }
 
+/// What a plugin made of a wither's bar (CAL-2835): purple, without notches, darkening the screen
+/// and shown until it did.
+pub struct BarLook {
+    pub color: i32 = 5
+    pub overlay: i32 = 0
+    pub flags: u8 = 1
+    pub visible: bool = true
+}
+
 /// An entity's body.
 pub struct Body {
     /// Its network ID and UUID, most then least significant bits.
@@ -244,6 +254,8 @@ pub struct Body {
     /// The name its bar holds, `bossEvent`'s: its display name as it was made, and again as it's
     /// named or read with a name, `setCustomName` and `readAdditionalSaveData` (CAL-694).
     pub bar_name: Box<Component>? = none
+    /// What a plugin made of its bar, none where none did (CAL-2835).
+    pub bar_look: Box<BarLook>? = none
     pub x: f64
     pub y: f64
     pub z: f64
@@ -474,6 +486,10 @@ pub struct Body {
     /// Whether a plugin has its explosion make fire, or not, none as its kind has it; and whether a
     /// plugin holds how frozen it is, so that neither powder snow nor warmth changes it (CAL-2835).
     pub blast_fire: bool? = none
+    /// Whether a plugin has what it stands on and the air slow it, or not, none as its kind has it (CAL-2835).
+    pub friction_says: bool? = none
+    /// How strong a plugin has a fireball's or a wither skull's explosion be, none as its kind has it (CAL-2835).
+    pub blast_power: f32? = none
     pub freeze_held: bool = false
     /// Whether a plugin holds its pose as it is (CAL-2835).
     pub pose_held: bool = false
@@ -525,6 +541,15 @@ pub struct Body {
     pub last_moves: List<Movement> = List<Movement>()
 }
 
+/// What an entity is saved with, as 0, where only those see it who a plugin shows it, under the name
+/// Paper has for it (CAL-2835, D2585). Nothing in vanilla has it.
+pub const UNSEEN: str = "Bukkit.visibleByDefault"
+
+/// Whether `data`, an entity's or a player's, says so.
+pub fn saved_unseen(data: JavaHashMap<String, Tag>) -> bool {
+    return not data.is_empty() and data.contains(UNSEEN) and data[UNSEEN] == Tag.Byte(0i8)
+}
+
 /// What an entity's saved with before its type's own, as it was in one tick (CAL-1781).
 pub struct SavedBody {
     without_id: bool
@@ -573,6 +598,7 @@ impl SavedBody {
         self.put_extra(mut t, "HasVisualFire")
         self.put_extra(mut t, "Tags")
         self.put_extra(mut t, "data")
+        self.put_extra(mut t, UNSEEN)
     }
 
     fn put_extra(self, t: mut JavaHashMap<String, Tag>, key: str) {
@@ -583,6 +609,10 @@ impl SavedBody {
 }
 
 impl Body {
+    /// How its bar looks.
+    pub fn look_of_bar(self) -> BarLook {
+        return if let made = self.bar_look { made.value } else { BarLook {} }
+    }
     /// The other entities it names, for the split tick's census (CAL-2305).
     pub fn refs_into(self, r: mut EntityRefs) {
         r.id(self.deflected_by)
@@ -952,6 +982,7 @@ impl Body {
             }
             if not self.in_water and not self.first_tick and splashes {
                 self.splash(mut sounds)
+                self.ask_event(blocks, "minecraft:splash")
             }
         }
         self.in_water = wet
@@ -1121,13 +1152,14 @@ impl Body {
     }
 
     /// 26.4 `Entity.updateFallDistanceAndCheckFallDamage(dy, onGround, effectState, effectPos)`
-    /// against the current `getOnPosLegacy` block (used by `AbstractMinecart.move`).
+    /// against the current `getOnPosLegacy` block, read only where it lands: `land`'s, and
+    /// `AbstractMinecart.move`'s.
     pub fn check_fall_now<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, dy: f64) {
         self.hit_ground = none
         self.honey_fell = false
-        let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
-        let effect_state = blocks.collision_state(ex, ey, ez) ?? 0
         if let fell = self.fall_check(dy) {
+            let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
+            let effect_state = blocks.collision_state(ex, ey, ez) ?? 0
             let counted = counted_in(f, blocks, effect_state, ex, ey, ez)
             self.fell_on = some((fell, counted))
             self.ask_block(f, BLOCK_FALL_ON, (ex, ey, ez), effect_state, fell)
@@ -1143,6 +1175,30 @@ impl Body {
                 self.honey_fell = true
             }
         }
+    }
+
+    /// The fall of what isn't alive, in 26.4's `applyEffectsFromBlocks`, after what it's inside has
+    /// acted on it, along moves that took it up by `dy`, `risen`: those of its tick, and any push
+    /// of a shulker box's lid since its last (CAL-3046). Not one a player's client moves, `owned`.
+    /// What its landing does, each with how many of its tick's sounds came before it: farmland's
+    /// draw, a honey block's slide, then its `HIT_GROUND`.
+    pub fn land<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, dy: f64, owner: (i64, i64)?, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
+        var out = List<(Acted, usize)>()
+        if not self.owned {
+            return out
+        }
+        self.check_fall_now(f, t, blocks, dy)
+        let state = self.hit_ground.take() else return out
+        if let (fell, _, _, _) = self.farmland_fall.take() {
+            out.push((Acted.FarmlandFall(fell), sounds.len()))
+        }
+        if let got = self.honey_fall_act(mut sounds) {
+            out.push(got)
+        }
+        let by = EventSource { id: self.id, uuid: some(self.uuid), owner: owner, dampens: self.dampens }
+        self.ask_event(blocks, "minecraft:hit_ground")
+        out.push((Acted.GameEventBy((String("minecraft:hit_ground"), (self.x, self.y, self.z), some(state), by, true)), sounds.len()))
+        return out
     }
 
     /// Keeps the callback `bit` of the block at `at`, whose state is `state`, for its plugin, where
@@ -1178,8 +1234,13 @@ impl Body {
     /// past its next step on what isn't air, a step on the block it's on, `getOnPosLegacy`, felt
     /// only where that's the one it stands on, `getOnPos`, and a step felt on that one where it's
     /// another; else, in water, a swim. Each step only on the ground, on what's climbable or on
-    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`.
+    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`, but the chunks their game
+    /// events reach, and those of a bounce just before, are asked for here, before the speed factor's
+    /// block is read (CAL-3053).
     pub fn emit_moved<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, went: Moved) {
+        if self.bounced_on != none {
+            self.ask_event(blocks, "minecraft:bounce")
+        }
         if not (self.emits_events or self.emits_sounds) or self.vehicle != none {
             return
         }
@@ -1197,15 +1258,18 @@ impl Body {
         let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
         let (ex, ey, ez) = went.effect
-        var stepped = self.step_on(f, t, went.effect_state, heard, same, counted_in(f, blocks, went.effect_state, ex, ey, ez))
+        var stepped = self.step_on(f, t, blocks, went.effect_state, heard, same, counted_in(f, blocks, went.effect_state, ex, ey, ez))
         if not same {
             let felt = self.emits_events
-            stepped = self.step_on(f, t, standing, false, felt, standing) or stepped
+            stepped = self.step_on(f, t, blocks, standing, false, felt, standing) or stepped
         }
         if stepped {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
         } else if self.in_water {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
+            if self.emits_events {
+                self.ask_event(blocks, "minecraft:swim")
+            }
             self.stepped.push(Stepped { state: none, heard: self.emits_sounds, felt: self.emits_events, at: (self.x, self.y, self.z), loud: self.swim_loud() })
         }
     }
@@ -1213,15 +1277,25 @@ impl Body {
     // `vibrationAndSoundEffectsFromBlock` on `state` for what isn't alive, which neither crouches
     // nor swims: on the ground, climbing it or on rails, its step kept, `heard` and `felt` as
     // asked, sounding like `seen`; whether it stepped.
-    fn step_on(mut self, f: Facts, t: BodyFacts, state: u32, heard: bool, felt: bool, seen: u32) -> bool {
+    fn step_on<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, state: u32, heard: bool, felt: bool, seen: u32) -> bool {
         if f.is_air(state) {
             return false
         }
         if not (self.on_ground or t.climbable_state(f, state) or self.on_rails) {
             return false
         }
+        if felt {
+            self.ask_event(blocks, "minecraft:step")
+        }
         self.stepped.push(Stepped { state: some(state), heard: heard, felt: felt, at: (self.x, self.y, self.z), sounds_as: some(seen) })
         return true
+    }
+
+    /// Asks for the chunks that the game event `event` of it reaches where it is, `post_chunk_reads`, as
+    /// vanilla's dispatcher does where `gameEvent` is called, in the middle of its tick: before the blocks
+    /// it reads after that. Its level posts the event after the tick without asking again (CAL-3053).
+    pub fn ask_event<B: CollisionBlocks>(self, blocks: B, event: str) {
+        post_chunk_reads(blocks, String(event), self.x, self.z)
     }
 
     // `waterSwimSound`'s loudness: as fast as it moves, mostly up and down, at 0.35 of that, or as
@@ -1277,7 +1351,7 @@ impl Body {
             if s.felt {
                 let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
                 let event = if s.state == none { "minecraft:swim" } else { "minecraft:step" }
-                out.push((Acted.GameEventBy((String(event), s.at, s.state, by)), sounds.len()))
+                out.push((Acted.GameEventBy((String(event), s.at, s.state, by, true)), sounds.len()))
             }
         }
     }
@@ -1532,9 +1606,32 @@ impl Body {
 
     /// `isInRain`: rain at its block, or in its column where its box's top is (D434).
     pub fn in_rain<B: Rain>(self, blocks: B) -> bool {
+        if not blocks.rains_at_all() {
+            return false
+        }
         let (x, y, z) = self.block()
         let top = i32.saturate((self.y + f64(self.height)).floor())
         return blocks.rains_on(x, y, z) or blocks.rains_on(x, top, z)
+    }
+
+    /// `in_rain` of what has no fire for the rain to put out, which asks the chunk cache for the same
+    /// (CAL-3053).
+    pub fn ask_rain<B: Rain>(self, blocks: B) {
+        if not blocks.rains_at_all() {
+            return
+        }
+        let (x, y, z) = self.block()
+        blocks.ask_rain(x, y, z, i32.saturate((self.y + f64(self.height)).floor()))
+    }
+
+    /// Whether the rain puts its fire out at the end of `applyEffectsFromBlocks`, `in_rain`, looked for
+    /// whether it burns or not (CAL-3053).
+    pub fn doused_by_rain<B: Rain>(self, blocks: B) -> bool {
+        if self.fire > 0 {
+            return self.in_rain(blocks)
+        }
+        self.ask_rain(blocks)
+        return false
     }
 
     /// The end of `applyEffectsFromBlocks` (D434), `was` whether it was on fire and freezing and
@@ -1638,9 +1735,9 @@ impl Body {
             // collides with too, `expandTowards(0, maxUpStep, 0)` (CAL-1106).
             var near = List<Aabb>()
             if not self.others.is_empty() {
-                let reach = swept(area, 0.0, f64(self.step), 0.0)
+                let reach = swept(area, 0.0, f64(self.step), 0.0).inflate(1.0e-7, 1.0e-7, 1.0e-7)
                 for o in self.others {
-                    if o.intersects(reach.min_x - 1.0e-7, reach.min_y - 1.0e-7, reach.min_z - 1.0e-7, reach.max_x + 1.0e-7, reach.max_y + 1.0e-7, reach.max_z + 1.0e-7) {
+                    if o.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) and o.found_from(reach) {
                         near.push(o)
                     }
                 }
@@ -2171,11 +2268,12 @@ impl Body {
         }
         if let state = self.hit_ground.take() {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
-            out.push((Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by)), sounds.len()))
+            self.ask_event(blocks, "minecraft:hit_ground")
+            out.push((Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by, true)), sounds.len()))
         }
         if self.bounce_on(f, t, blocks, plays, mut sounds) {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
-            out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by)), sounds.len()))
+            out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by, true)), sounds.len()))
         }
         self.stepped_acts(f, mut out, mut sounds)
         return out
@@ -2240,7 +2338,7 @@ impl Body {
         // from its default onto an entity as it is (D823). Its name as it was, which a name the
         // same leaves as it is.
         let had_name: Tag? = if self.extras.contains("CustomName") { some(self.extras["CustomName"].copy()) } else { none }
-        for key in ["invulnerable_time", "CustomName", "CustomNameVisible", "Silent", "Glowing", "HasVisualFire", "TicksFrozen", "Tags", "data"] {
+        for key in ["invulnerable_time", "CustomName", "CustomNameVisible", "Silent", "Glowing", "HasVisualFire", "TicksFrozen", "Tags", "data", UNSEEN] {
             _ = self.extras.remove(key)
         }
         let zero: List<f64> = [0.0, 0.0, 0.0]
@@ -2309,49 +2407,88 @@ impl Body {
         if frozen > 0 {
             self.extras.insert(String("TicksFrozen"), Tag.Int(frozen))
         }
-        // Its tags, `tags.addAll` into its `HashSet` of what `TAG_LIST_CODEC` read, the first 1024
-        // strings where there are more or some aren't, its partial result (CAL-1106); kept as the
-        // set goes over them, as `List.copyOf(tags)` saves them, one of each, none where there are
-        // none.
-        if tag.contains("Tags") {
-            if let Tag.List(items) = tag["Tags"] {
-                var set = JavaHashSet<String>()
-                var read = 0
-                for t in items {
-                    if read >= 1024 {
-                        break
-                    }
-                    if let Tag.Str(s) = t {
-                        set.insert(s.copy())
-                        read += 1
-                    }
-                }
-                var kept = List<Tag>()
-                for s in set {
-                    kept.push(Tag.Str(s.copy()))
-                }
-                if not kept.is_empty() {
-                    self.extras.insert(String("Tags"), Tag.List(kept))
-                }
-            }
-        }
-        // Its custom data, `CustomData.CODEC`: a compound as it is, or SNBT text parsed into one;
-        // empty or unreadable data becomes empty, and `Entity.saveWithoutId` saves `data` only
-        // where there's anything in it.
-        if tag.contains("data") {
-            let custom = match tag["data"].copy() {
-                Tag.Compound(c) => c.copy(),
-                Tag.Str(text) => match parse_compound(text.copy()) {
-                    ok(Tag.Compound(c)) => c,
-                    _ => JavaHashMap<String, Tag>(),
-                },
-                _ => JavaHashMap<String, Tag>(),
-            }
-            if not custom.is_empty() {
-                self.extras.insert(String("data"), Tag.Compound(custom))
-            }
-        }
+        self.load_tags(tag)
+        self.load_data(tag)
+        if saved_unseen(tag) { self.extras.insert(String(UNSEEN), Tag.Byte(0i8)) }
         return true
+    }
+
+    // Its tags, `tags.addAll` into its `HashSet` of what `TAG_LIST_CODEC` read, the first 1024
+    // strings where there are more or some aren't, its partial result (CAL-1106); kept as the
+    // set goes over them, as `List.copyOf(tags)` saves them, one of each, none where there are
+    // none.
+    fn load_tags(mut self, tag: JavaHashMap<String, Tag>) {
+        if not tag.contains("Tags") { return }
+        if let Tag.List(items) = tag["Tags"] {
+            var set = JavaHashSet<String>()
+            var read = 0
+            for t in items {
+                if read >= 1024 {
+                    break
+                }
+                if let Tag.Str(s) = t {
+                    set.insert(s.copy())
+                    read += 1
+                }
+            }
+            var kept = List<Tag>()
+            for s in set {
+                kept.push(Tag.Str(s.copy()))
+            }
+            if not kept.is_empty() {
+                self.extras.insert(String("Tags"), Tag.List(kept))
+            }
+        }
+    }
+
+    // Its custom data, `CustomData.CODEC`: a compound as it is, or SNBT text parsed into one;
+    // empty or unreadable data becomes empty, and `Entity.saveWithoutId` saves `data` only
+    // where there's anything in it.
+    fn load_data(mut self, tag: JavaHashMap<String, Tag>) {
+        if not tag.contains("data") { return }
+        let custom = match tag["data"].copy() {
+            Tag.Compound(c) => c.copy(),
+            Tag.Str(text) => match parse_compound(text.copy()) {
+                ok(Tag.Compound(c)) => c,
+                _ => JavaHashMap<String, Tag>(),
+            },
+            _ => JavaHashMap<String, Tag>(),
+        }
+        if not custom.is_empty() {
+            self.extras.insert(String("data"), Tag.Compound(custom))
+        }
+    }
+
+    /// Reads what `tag` has as `key` into it as `load_from` does, and what that has where it hasn't it, but
+    /// nothing else (CAL-2835). Nothing where `key` isn't one it can read by itself.
+    pub fn load_one(mut self, key: String, tag: JavaHashMap<String, Tag>) {
+        match key {
+            "Fire" => self.fire = i32(short_or(tag, "Fire", 0i16)),
+            "fall_distance" => self.fall = number(tag, "fall_distance") ?? 0.0,
+            "Invulnerable" => self.invulnerable = bool_or(tag, "Invulnerable"),
+            "PortalCooldown" => self.portal_cooldown = int_or(tag, "PortalCooldown", 0),
+            "NoGravity" => self.no_gravity = bool_or(tag, "NoGravity"),
+            "CustomName" => {
+                let had: Tag? = if self.extras.contains(key) { some(self.extras[key].copy()) } else { none }
+                _ = self.extras.remove(key)
+                if tag.contains(key) { self.extras.insert(key.copy(), kept_name(tag[key].copy(), had)) }
+            },
+            "CustomNameVisible" | "Silent" | "Glowing" | "HasVisualFire" => {
+                _ = self.extras.remove(key)
+                for name in ["CustomNameVisible", "Silent", "Glowing", "HasVisualFire"] {
+                    if key == name and bool_or(tag, name) { self.extras.insert(key.copy(), Tag.Byte(1i8)) }
+                }
+            },
+            "Tags" => {
+                _ = self.extras.remove(key)
+                self.load_tags(tag)
+            },
+            "data" => {
+                _ = self.extras.remove(key)
+                self.load_data(tag)
+            },
+            _ => {},
+        }
     }
 }
 

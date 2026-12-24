@@ -3,6 +3,7 @@ module jrt.net
 import jrt.base.{JAVA_VERSION, NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
 import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_CONNECTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, RESPONSE_INFO_IMPL, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNCHECKED_IOEXCEPTION, UNKNOWN_HOST_EXCEPTION, UNKNOWN_SERVICE_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
+import jrt.https.{ASKED, HOPS, ask_about, has_a_say}
 import jrt.data.{Data}
 import jrt.lang.{library_enum}
 import jrt.chars.{give, str_at}
@@ -929,8 +930,23 @@ fn answered(vm: mut Vm, this: Ref) ! Thrown {
         }
         vm.put_i(this, CONNECTED, 1)
     }
-    if (try vm.get_i(this, CONNECTED)) == 0 {
+    let asks = (try vm.get_i(this, CONNECTED)) == 0 and vm.class_at(this) == HTTPS_URLCONNECTION and try has_a_say(mut vm, this)
+    while (try vm.get_i(this, CONNECTED)) == 0 {
         let url = vm.peek_r(this, C_URL)
+        if asks and vm.peek_i(this, ASKED) == 0 {
+            let host = (try field(vm, url, HOST)) ?? ""
+            let port = vm.peek_i(url, PORT)
+            if let err(e) = ask_about(mut vm, this, host, if port < 0 { 443 } else { port }) {
+                if e.passes() {
+                    fail e
+                }
+                let failed = try vm.landed(e)
+                vm.put_r(this, FAILED, failed)
+                vm.put_i(this, CONNECTED, 1)
+                break
+            }
+            vm.put_i(this, ASKED, 1)
+        }
         let text = (try field(vm, url, TEXT)) ?? ""
         let method = (try field(vm, this, METHOD)) ?? "GET"
         var headers = try pairs(vm, vm.peek_r(this, SENT))
@@ -948,9 +964,12 @@ fn answered(vm: mut Vm, this: Ref) ! Thrown {
         // Java has a limit for connecting and one for each read, and the host one for it all.
         let to_connect = vm.peek_l(this, CONNECT_TIMEOUT)
         let to_read = vm.peek_l(this, READ_TIMEOUT)
-        let ask = HttpAsk { method: method, url: without_fragment(text), headers: headers, body: body, follow: vm.peek_i(this, FOLLOW) != 0, timeout: if to_connect == 0 or to_read == 0 { 0 } else { to_connect + to_read } }
+        let ask = HttpAsk { method: method, url: without_fragment(text), headers: headers, body: body, follow: vm.peek_i(this, FOLLOW) != 0 and not asks, timeout: if to_connect == 0 or to_read == 0 { 0 } else { to_connect + to_read } }
         match try exchange(mut vm, ask, false) {
             Answered(a) => {
+                if asks and try is_led_on(mut vm, this, a.status, a.headers) {
+                    continue
+                }
                 let got = vm.peek_r(this, GOT)
                 set_pairs(mut vm, got, a.headers)
                 let stream = new_input(mut vm, a.body)
@@ -972,6 +991,38 @@ fn answered(vm: mut Vm, this: Ref) ! Thrown {
     }
 }
 
+// Follows a redirect to where the plugin's manager is asked again, as the server would without asking. Java goes on only
+// where the scheme stays the same, and after a while no more.
+fn is_led_on(vm: mut Vm, this: Ref, status: i32, headers: List<HttpHeader>) -> bool ! Thrown {
+    let hops = vm.peek_i(this, HOPS)
+    if vm.peek_i(this, FOLLOW) == 0 or not [301, 302, 303, 307, 308].contains(status) or hops >= 20 {
+        return false
+    }
+    let place = last_value(headers, "Location") else return false
+    let next = vm.new_object(URL)
+    let base = vm.peek_r(this, C_URL)
+    let spec = vm.new_text(place)
+    if let err(e) = url_init_from(mut vm, next, base, spec) {
+        if e.passes() {
+            fail e
+        }
+        _ = try vm.landed(e)
+        return false
+    }
+    if (try field(vm, next, SCHEME)) != some(String("https")) {
+        return false
+    }
+    // What was sent goes again only where the status says so.
+    if status < 307 and vm.peek_r(this, OUT) != NULL {
+        vm.put_r(this, OUT, NULL)
+        put_text(mut vm, this, METHOD, some("GET"))
+    }
+    vm.put_r(this, C_URL, next)
+    vm.put_i(this, ASKED, 0)
+    vm.put_i(this, HOPS, hops + 1)
+    return true
+}
+
 pub fn without_fragment(url: String) -> String {
     return url[..url.find("#") ?? url.len()].copy()
 }
@@ -982,7 +1033,7 @@ pub fn connection_failure(vm: mut Vm, why: HttpFailure, host: String) -> Ref {
         UnknownHost => vm.new_throwable(UNKNOWN_HOST_EXCEPTION, host),
         Refused => vm.new_throwable(CONNECT_EXCEPTION, "Connection refused"),
         TimedOut => vm.new_throwable(SOCKET_TIMEOUT_EXCEPTION, "Read timed out"),
-        Untrusted => vm.new_throwable(SSLHANDSHAKE_EXCEPTION, "the TLS handshake failed"),
+        Untrusted => vm.new_throwable(SSLHANDSHAKE_EXCEPTION, "No secure connection to {host}: its certificate isn't signed by anybody the system trusts, is for another name or is out of date, or it doesn't speak TLS"),
         Closed => vm.new_throwable(SOCKET_EXCEPTION, "Unexpected end of file from server"),
         Failed(text) => vm.new_throwable(IOEXCEPTION, text),
     }

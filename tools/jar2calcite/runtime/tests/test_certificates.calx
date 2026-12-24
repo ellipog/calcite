@@ -4,14 +4,19 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.base64
 import jrt.certificates
 import jrt.charsets.{byte_array, new_byte_array}
-import jrt.classes.{BYTE_ARRAY_INPUT_STREAM, CHAR_ARRAY, LDAP_NAME, X500_PRINCIPAL}
+import jrt.classes.{BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, CERTIFICATE_ARRAY, CHAR_ARRAY, KEY_STORE_ENTRY, LDAP_NAME, PASSWORD_PROTECTION, PRIVATE_KEY_ENTRY, SECRET_KEY_ENTRY, TRUSTED_CERTIFICATE_ENTRY, X500_PRINCIPAL, X509_CERTIFICATE_ARRAY}
+import jrt.curve_keys
+import jrt.curves.{curve_named, write_private}
 import jrt.data.{Data}
 import jrt.hashes.{HashKind}
+import jrt.key_store_files
 import jrt.object.{text_of}
 import jrt.security
+import jrt.store_entries
 import jrt.streams_io
 import jrt.vm.{Vm}
 import jrt.x509.{escape_value, split_name, unescape_value}
+import std.bigint.{BigInt}
 
 // Made for this test alone: an authority of its own, a server's it signed, one with a key on a curve, and a
 // PKCS #12 file with the server's and its key, whose password is `changeit`.
@@ -39,7 +44,9 @@ fn main() {
     passes(mut vm, ldap)
     passes(mut vm, stores)
     passes(mut vm, files)
+    passes(mut vm, entries)
     passes(mut vm, old_files)
+    passes(mut vm, written)
     passes(mut vm, nonsense)
     passes(mut vm, claims)
     println("certificates: all passed")
@@ -359,6 +366,169 @@ fn files(vm: mut Vm) ! Thrown {
     try certificates.load(mut vm, s, trust, word)
     let authority = text(mut vm, "authority")
     assert(try certificates.is_certificate(mut vm, s, authority) and (try certificates.trusted(mut vm, s)).len() == 1, "but one the file says it of")
+}
+
+fn protected(vm: mut Vm, word: str) -> Ref ! Thrown {
+    let how = vm.new_object(PASSWORD_PROTECTION)
+    let units = password(mut vm, word)
+    try store_entries.password_init(mut vm, how, units)
+    return how
+}
+
+fn no_entry(vm: mut Vm, s: Ref, name: Ref, how: Ref, want: str, what: str) {
+    if let err(e) = store_entries.get_entry(mut vm, s, name, how) {
+        let got = told(mut vm, e)
+        assert(got.starts_with(want), "{what}: {got}")
+    } else {
+        panic(what)
+    }
+}
+
+fn is_of(vm: mut Vm, s: Ref, name: Ref, kind: i32) -> bool ! Thrown {
+    let class = vm.class_object(kind)
+    return try store_entries.is_entry_of(mut vm, s, name, class)
+}
+
+// What a store has under a name as one object, as MariaDB's driver asks for a client's key.
+fn entries(vm: mut Vm) ! Thrown {
+    let s = try new_store(mut vm, "PKCS12")
+    try store_entries.load_by(mut vm, s, NULL)
+    assert(try certificates.store_size(mut vm, s) == 0, "load(null) makes an empty one")
+    let bytes = try der(mut vm, STORE)
+    let from = try stream(mut vm, bytes)
+    let word = password(mut vm, "changeit")
+    try certificates.load(mut vm, s, from, word)
+    let (server, nobody, authority) = (text(mut vm, "server"), text(mut vm, "nobody"), text(mut vm, "authority"))
+    let how = try protected(mut vm, "changeit")
+    assert(try store_entries.get_entry(mut vm, s, nobody, how) == NULL and not try is_of(mut vm, s, nobody, PRIVATE_KEY_ENTRY), "a name that isn't there")
+    let entry = try store_entries.get_entry(mut vm, s, server, how)
+    assert(vm.class_at(entry) == PRIVATE_KEY_ENTRY, "a key and its chain")
+    let key = try store_entries.entry_first(vm, entry)
+    let same = try certificates.get_key(mut vm, s, server, word)
+    assert(try security.key_equals(mut vm, key, same), "its key")
+    let chain = try store_entries.private_chain(mut vm, entry)
+    let first = try store_entries.private_certificate(vm, entry)
+    assert(vm.class_at(chain) == X509_CERTIFICATE_ARRAY and try vm.array_length(chain) == 2 and try vm.load_r(chain, 0) == first, "its chain, as an X509Certificate[]")
+    try vm.store_r(chain, 0, NULL)
+    assert(try store_entries.private_certificate(vm, entry) == first, "which is a copy")
+    let other = try protected(mut vm, "other")
+    no_entry(mut vm, s, server, other, "java.security.UnrecoverableKeyException", "another password")
+    no_entry(mut vm, s, server, NULL, "java.security.UnrecoverableKeyException", "no password")
+    // Whoever wipes a password can't use it any more.
+    let units = try store_entries.password_get(mut vm, other)
+    try store_entries.password_destroy(mut vm, other)
+    assert(try certificates.password_text(vm, units) == "     " and try store_entries.password_is_destroyed(vm, other), "nothing's left of it")
+    no_entry(mut vm, s, server, other, "java.lang.IllegalStateException", "a password that's wiped")
+    if let err(e) = store_entries.cannot_destroy(mut vm, key) { is(told(mut vm, e), "javax.security.auth.DestroyFailedException", "a key") } else { panic("a key was wiped") }
+    // Somebody who's trusted has no password.
+    let trusted = try certificate(mut vm, AUTHORITY)
+    let trust = vm.new_object(TRUSTED_CERTIFICATE_ENTRY)
+    try store_entries.one_init(mut vm, trust, trusted)
+    try store_entries.set_entry(mut vm, s, authority, trust, NULL)
+    let found = try store_entries.get_entry(mut vm, s, authority, NULL)
+    assert(vm.class_at(found) == TRUSTED_CERTIFICATE_ENTRY and try store_entries.entry_first(vm, found) == trusted, "one that's trusted")
+    no_entry(mut vm, s, authority, how, "java.lang.UnsupportedOperationException", "a password for one that's trusted")
+    for (name, kinds) in [(server, [true, false, false, true]), (authority, [false, true, false, true])] {
+        for (i, kind) in [PRIVATE_KEY_ENTRY, TRUSTED_CERTIFICATE_ENTRY, SECRET_KEY_ENTRY, KEY_STORE_ENTRY].enumerate() {
+            assert(try is_of(mut vm, s, name, kind) == kinds[i], "entryInstanceOf, {i}")
+        }
+    }
+    // A key on a curve, which goes into the file and comes out again.
+    let on_curve = try certificate(mut vm, CURVE)
+    let its_chain = vm.new_array_of(CERTIFICATE_ARRAY, [on_curve])
+    let mine = vm.new_object(PRIVATE_KEY_ENTRY)
+    if let err(e) = store_entries.private_init(mut vm, mine, key, its_chain) {
+        is(told(mut vm, e), "java.lang.IllegalArgumentException", "an RSA key for a certificate on a curve")
+    } else {
+        panic("any key goes with any certificate")
+    }
+    let raw = write_private(curve_named("secp256r1") ?? panic("P-256"), BigInt.from(12345))
+    let small = curve_keys.private_from(mut vm, raw) ?? panic("its key")
+    try store_entries.private_init(mut vm, mine, small, its_chain)
+    let curved = text(mut vm, "curved")
+    if let err(e) = store_entries.set_entry(mut vm, s, curved, mine, NULL) {
+        assert(told(mut vm, e).starts_with("java.security.KeyStoreException"), "a key without a password")
+    } else {
+        panic("a key was put in without a password")
+    }
+    try store_entries.set_entry(mut vm, s, curved, mine, how)
+    let file = try stored(mut vm, s, word)
+    let again = try loads(mut vm, file, word)
+    let back = try store_entries.get_entry(mut vm, again, curved, how)
+    assert(try curve_keys.equals(vm, try store_entries.entry_first(vm, back), small), "the same key")
+}
+
+fn stored(vm: mut Vm, s: Ref, word: Ref) -> List<u8> ! Thrown {
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    streams_io.bytes_out_init(mut vm, out)
+    try key_store_files.store_to(mut vm, s, out, word)
+    let all = try streams_io.to_byte_array(mut vm, out)
+    return try byte_array(vm, all)
+}
+
+fn loads(vm: mut Vm, bytes: List<u8>, word: Ref) -> Ref ! Thrown {
+    // Either type reads either kind of file.
+    let s = try new_store(mut vm, "PKCS12")
+    let from = try stream(mut vm, bytes)
+    try certificates.load(mut vm, s, from, word)
+    return s
+}
+
+fn doesnt_load(vm: mut Vm, bytes: List<u8>, want: str) ! Thrown {
+    let wrong = password(mut vm, "other")
+    if let err(e) = loads(mut vm, bytes, wrong) {
+        is(told(mut vm, e), want, "with another password")
+    } else {
+        panic("any password does")
+    }
+}
+
+// What `store` writes is read again, with a key, those who signed for it, and somebody who's trusted.
+fn written(vm: mut Vm) ! Thrown {
+    let word = password(mut vm, "changeit")
+    let server = text(mut vm, "server")
+    let bytes = try der(mut vm, STORE)
+    let from = try loads(mut vm, bytes, word)
+    let key = try certificates.get_key(mut vm, from, server, word)
+    let chain = try certificates.get_chain(mut vm, from, server)
+    let trusted = try certificate(mut vm, AUTHORITY)
+    for (kind, behind, why) in [("PKCS12", "changeit", "java.io.IOException: keystore password was incorrect"), ("JKS", "inside", "java.io.IOException: Keystore was tampered with, or password was incorrect")] {
+        let s = try new_store(mut vm, kind)
+        if let err(e) = stored(mut vm, s, word) {
+            is(told(mut vm, e), "java.security.KeyStoreException: Uninitialized keystore", "it isn't loaded")
+        } else {
+            panic("there's nothing to write yet")
+        }
+        try certificates.load(mut vm, s, NULL, NULL)
+        let mine = text(mut vm, "M\u{f8}ne")
+        let its_word = password(mut vm, behind)
+        try certificates.set_key(mut vm, s, mine, key, its_word, chain)
+        let authority = text(mut vm, "authority")
+        try certificates.set_certificate(mut vm, s, authority, trusted)
+        let file = try stored(mut vm, s, word)
+        assert((file[0] == 0x30) == (kind == "PKCS12"), "the kind of file it's asked for")
+        let again = try loads(mut vm, file, word)
+        assert(try certificates.store_size(mut vm, again) == 2 and try certificates.is_certificate(mut vm, again, authority), "both are there")
+        try check_key(mut vm, again, "m\u{f8}ne", behind)
+        let its_chain = try certificates.get_chain(mut vm, again, mine)
+        assert(try vm.array_length(its_chain) == 2, "with the authority behind it")
+        try doesnt_load(mut vm, file, why)
+        // It stays the kind it was, also with a key nobody has opened.
+        let twice = try stored(mut vm, again, word)
+        assert(twice[0] == file[0], "the same kind of file again")
+        let last = try loads(mut vm, twice, word)
+        try check_key(mut vm, last, "m\u{f8}ne", behind)
+    }
+    // An empty one has only the sum over it to go by.
+    let s = try new_store(mut vm, "PKCS12")
+    try certificates.load(mut vm, s, NULL, NULL)
+    let empty = try stored(mut vm, s, word)
+    try doesnt_load(mut vm, empty, "java.io.IOException: Integrity check failed: java.security.UnrecoverableKeyException: Failed PKCS12 integrity checking")
+    // Without a password anybody reads whom it trusts.
+    try certificates.set_certificate(mut vm, s, server, trusted)
+    let open = try stored(mut vm, s, NULL)
+    let read = try loads(mut vm, open, NULL)
+    assert((try certificates.trusted(mut vm, read)).len() == 1, "it's there to read")
 }
 
 fn sized(bytes: List<u8>) -> List<u8> {

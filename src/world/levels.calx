@@ -101,22 +101,26 @@ impl LeveledQueue {
     }
 }
 
-const GRID_NIL: u16 = 4096u16
+// A player's distance reaches 32 chunks. A step to the next chunk queues the old
+// and the new source together, so leave one more chunk on each side.
+const GRID_RADIUS: i32 = 33
+const GRID_WIDTH: i32 = 2 * GRID_RADIUS + 1
+const GRID_NIL: u16 = u16.wrap(GRID_WIDTH * GRID_WIDTH)
 const GRID_SETTLED: u8 = 255u8
 
-fn tracker_grid_slot(chunk: i64) -> i32 {
-    let cx = i32.wrap(chunk) + 32
-    let cz = i32.wrap(chunk >> 32) + 32
-    if (cx | cz) >= 0 and cx < 64 and cz < 64 {
-        return (cz << 6) | cx
+fn tracker_grid_slot(chunk: i64, x0: i32, z0: i32) -> i32 {
+    let cx = i32.wrap(chunk).wrapping_sub(x0)
+    let cz = i32.wrap(chunk >> 32).wrapping_sub(z0)
+    if (cx | cz) >= 0 and cx < GRID_WIDTH and cz < GRID_WIDTH {
+        return cz * GRID_WIDTH + cx
     }
     return -1
 }
 
-fn tracker_grid_chunk(slot: u16) -> i64 {
+fn tracker_grid_chunk(slot: u16, x0: i32, z0: i32) -> i64 {
     let s = i32(slot)
-    let cx = (s & 63) - 32
-    let cz = (s >> 6) - 32
+    let cx = x0.wrapping_add(s % GRID_WIDTH)
+    let cz = z0.wrapping_add(s / GRID_WIDTH)
     return (i64(cz) << 32) | (i64(cx) & 0xFFFFFFFF)
 }
 
@@ -128,10 +132,11 @@ pub struct ChunkTracker {
     pub level_count: i32
     queue: LeveledQueue
     computed: OpenHashMap<i64, u8>
-    // L1-resident intrusive FIFO queue + computed map for chunks in [-32..32) x [-32..32) when
-    // `level_count <= 64`. Automatically spills to `queue`/`computed` if any out-of-grid chunk
-    // is queued and resets to grid mode once the queue empties.
+    // An intrusive FIFO and computed levels around the first source, for up to 64 levels.
+    // A chunk outside the grid spills all queues in order, until they drain.
     spilled: bool = false
+    g_x0: i32 = 0
+    g_z0: i32 = 0
     g_count: usize = 0
     g_mask: u64 = 0u64
     g_comp: List<u8> = List<u8>()
@@ -151,11 +156,12 @@ impl ChunkTracker {
 
     fn ensure_grid(mut self) {
         if self.g_comp.is_empty() {
-            self.g_comp.reserve(4096)
-            self.g_prio.reserve(4096)
-            self.g_prev.reserve(4096)
-            self.g_next.reserve(4096)
-            for _ in 0..4096 {
+            let size = usize(GRID_NIL)
+            self.g_comp.reserve(size)
+            self.g_prio.reserve(size)
+            self.g_prev.reserve(size)
+            self.g_next.reserve(size)
+            for _ in 0..size {
                 self.g_comp.push(GRID_SETTLED)
                 self.g_prio.push(GRID_SETTLED)
                 self.g_prev.push(GRID_NIL)
@@ -224,7 +230,7 @@ impl ChunkTracker {
         self.g_prio[su] = GRID_SETTLED
         self.g_prev[su] = GRID_NIL
         self.g_next[su] = GRID_NIL
-        return (tracker_grid_chunk(head), su)
+        return (tracker_grid_chunk(head, self.g_x0, self.g_z0), su)
     }
 
     fn spill_grid(mut self) {
@@ -245,7 +251,7 @@ impl ChunkTracker {
             while cur != GRID_NIL {
                 let su = usize(cur)
                 let nxt = self.g_next[su]
-                let chunk = tracker_grid_chunk(cur)
+                let chunk = tracker_grid_chunk(cur, self.g_x0, self.g_z0)
                 let comp = self.g_comp[su]
                 self.g_comp[su] = GRID_SETTLED
                 self.g_prio[su] = GRID_SETTLED
@@ -296,6 +302,12 @@ impl ChunkTracker {
         let stored = self.stored(chunk)
         if only_decreased and stored == SETTLED and self.clamp(level) >= self.clamp(level_to) {
             return
+        }
+        // Move the grid only between waves. Even a partially settled queue must
+        // keep the same coordinates for all its slots, including during a spill.
+        if not self.spilled and self.g_count == 0 {
+            self.g_x0 = i32.wrap(chunk).wrapping_sub(GRID_RADIUS)
+            self.g_z0 = i32.wrap(chunk >> 32).wrapping_sub(GRID_RADIUS)
         }
         var found = 0
         if not only_decreased {
@@ -380,7 +392,7 @@ impl ChunkTracker {
             if self.g_count == 0 {
                 return SETTLED
             }
-            let s = tracker_grid_slot(chunk)
+            let s = tracker_grid_slot(chunk, self.g_x0, self.g_z0)
             if s >= 0 {
                 return i32(self.g_comp[usize.wrap(s)])
             }
@@ -411,7 +423,7 @@ impl ChunkTracker {
         let old_priority = self.priority(at, old)
         if not self.spilled {
             if at != new {
-                let s = tracker_grid_slot(to)
+                let s = tracker_grid_slot(to, self.g_x0, self.g_z0)
                 if s >= 0 {
                     self.ensure_grid()
                     let su = usize.wrap(s)
@@ -433,7 +445,7 @@ impl ChunkTracker {
                 }
                 self.spill_grid()
             } else if not settled {
-                let s = tracker_grid_slot(to)
+                let s = tracker_grid_slot(to, self.g_x0, self.g_z0)
                 if s >= 0 {
                     let su = usize.wrap(s)
                     if self.g_prio[su] == u8.wrap(old_priority) {

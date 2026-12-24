@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | How much memory the plugin may have and how much of the stack a call may use, both in bytes. The stack is 0 for a native plugin. | |
 | `last_error` | Why the last failed call in this handler failed, in words, or an empty string. | |
 | `log` | Writes a line to the server log under the plugin's ID, at a `LOG_LEVEL_*`. | `budget_exceeded` past 128 lines or 64 KiB in one handler. |
+| `console_send` | Writes a message to the console as it is, colors included, without the plugin's ID. The log file has its text. To answer a command, use `command_reply`. | As `log`, and `bad_argument` if it isn't a text component. |
 | `plugin_id` | The plugin's ID from `plugin.toml`. | |
 | `invocation_input` | The bytes the host passed to this call. The attributes read it for you. | |
 | `invocation_output` | Sets this call's result, such as a provider operation's answer. The attributes set it for you. | |
@@ -62,6 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
+| `server_time_zone` | The name of the time zone the server's machine is in, as the tz database has it, such as `Europe/Oslo`. `UTC` where the machine doesn't say. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
 | `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component or the permission isn't a valid node. |
 | `server_protocol` | The protocol version the server speaks. | |

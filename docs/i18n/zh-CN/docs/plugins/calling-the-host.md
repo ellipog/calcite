@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | 插件可以拥有多少内存，以及一次调用可以使用多少栈，均以字节计。原生插件的栈为 0。 | |
 | `last_error` | 本处理函数中上一次失败调用的原因（文字），或空字符串。 | |
 | `log` | 以某个 `LOG_LEVEL_*` 级别，在插件 ID 下向服务器日志写入一行。 | 单个处理函数中超过 128 行或 64 KiB 时返回 `budget_exceeded`。 |
+| `console_send` | 把一条消息原样写到控制台，包括颜色，前面没有插件 ID。日志文件只有其文本。回答命令请用 `command_reply`。 | 与 `log` 相同；不是文本组件时返回 `bad_argument`。 |
 | `plugin_id` | `plugin.toml` 中的插件 ID。 | |
 | `invocation_input` | 宿主传给本次调用的字节。属性会替你读取。 | |
 | `invocation_output` | 设置本次调用的结果，如提供者操作的答复。属性会替你设置。 | |
@@ -62,6 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
+| `server_time_zone` | 服务器所在机器的时区在 tz 数据库中的名称，例如 `Europe/Oslo`。机器未提供时为 `UTC`。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
 | `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件，或权限不是有效节点时返回 `bad_argument`。 |
 | `server_protocol` | 服务器使用的协议版本。 | |

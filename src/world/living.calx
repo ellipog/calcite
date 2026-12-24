@@ -65,7 +65,7 @@ import world.goals.{Bred, GoalTable, Grazed, Temptations}
 import world.refs.{EntityRefs}
 import world.sulfur.{Archetype}
 import world.infested.{Infested}
-import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, InsideFacts, LAVA_IGNITE, Movement, PortalProcess, Rain, Touched, Travel, fluid_effects, inside_told, touch_block_with}
+import world.inside.{Acted, CLEAR_FREEZE, Collector, EXTINGUISH, BlockEffect, bubble_open_above, FIRE_IGNITE, FREEZE, GatewayMove, Gateways, Inside, InsideFacts, LAVA_IGNITE, Movement, PortalProcess, Rain, Told, Touched, Travel, fluid_effects, inside_told, touch_block_with}
 import world.pos.{BlockPos}
 import world.lightning.{BoltDue}
 import world.omen_spawner.{OmenDue}
@@ -328,6 +328,8 @@ pub enum Shown {
     /// The sun or a block set it alight in its tick: the fire it had before, the ticks of it that gives
     /// before its burning time, and which, `BURNS_SUN`, for its level to ask plugins of (CAL-2835).
     Burns((i32, i32, u8))
+    /// What's to hurt an item in its tick, `Acted.Hurts` (CAL-2835).
+    Hurts((i32, f32, bool))
     /// A parrot sat on the shoulder of its owner, the player of the UUID, as it's saved with its
     /// type, `setEntityOnShoulder`, its variant shown there, which its level puts on them; it's
     /// gone (CAL-201).
@@ -2813,7 +2815,7 @@ impl Living {
                 return false
             }
         }
-        if not self.effects.is_empty() or self.effects_dirty or self.sleeping != none or self.using_item() or self.sprinting or self.swimming or self.gliding or self.discards_friction or self.omni_air or self.flies_free or self.moves_as_is or self.flying or self.camel_still {
+        if not self.effects.is_empty() or self.effects_dirty or self.sleeping != none or self.using_item() or self.sprinting or self.swimming or self.gliding or self.slides_on() or self.omni_air or self.flies_free or self.moves_as_is or self.flying or self.camel_still {
             return false
         }
         if self.listening != none or not self.shown.is_empty() or not self.body.moves.is_empty() or not self.body.others.is_empty() or not self.teleport_boxes.is_empty() or self.body.bounced_on != none {
@@ -2866,7 +2868,7 @@ impl Living {
         if self.body.stuck != (0.0, 0.0, 0.0) or self.body.bounced_on != none {
             return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
         }
-        if self.body.in_powder_snow or self.body.was_in_powder_snow or self.discards_friction or self.omni_air or self.jumping {
+        if self.body.in_powder_snow or self.body.was_in_powder_snow or self.slides_on() or self.omni_air or self.jumping {
             return (false, 0.0, 0.0, 0.0, 0.0, 0.0)
         }
         if self.xxa != 0.0f32 or self.yya != 0.0f32 or self.zza != 0.0f32 or self.move_dist > self.next_step {
@@ -3303,7 +3305,7 @@ impl Living {
         let damage = self.hit_damage(lf, types, d, amount)
         let (rule, cooldown) = self.hit_cooldown(types, d, damage, blocks)
         if rule == HIT_IGNORE {
-            return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: 0.0f32, push: 0.0 })
+            return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: 0.0f32, push: 0.0, last: self.last_hurt })
         }
         let full = rule == HIT_FULL
         let deals = if full { damage } else { damage - self.last_hurt }
@@ -3314,7 +3316,7 @@ impl Living {
         var guards = damage_parts(types, d.kind, deals, worn) ?? JavaHashMap<String, Tag>()
         if not full { guards.insert(String("last"), Tag.Double(f64(self.last_hurt))) }
         let left = blocks.ask_hurt(mob, self.victim(), d, deals, push, Tag.Compound(guards)) else return none
-        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left.deals, push: left.push, taken: left.taken })
+        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left.deals, push: left.push, taken: left.taken, last: self.last_hurt })
     }
 
     pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>, asked: AskedHit? = none, mob: u64 = 0) -> Hurt {
@@ -3336,7 +3338,7 @@ impl Living {
             return Hurt()
         }
         out.full = hit.0 == HIT_FULL
-        let comes = if out.full { damage } else { damage - self.last_hurt }
+        let comes = if out.full { damage } else { damage - (if let a = asked { a.last } else { self.last_hurt }) }
         // What they left of it is dealt, but the hits after are held against it as it came.
         let deals = if let a = asked { a.deals } else { comes }
         out.taken = if deals == comes { damage } else { damage - comes + deals }
@@ -4057,9 +4059,10 @@ impl Living {
         if self.silent() {
             sounds.truncate(heard)
         }
-        // Its splash's `SPLASH`, silent or not (CAL-275).
+        // Its splash's `SPLASH`, silent or not (CAL-275), whose chunks its body's look for fluids asked for.
         for (event, at) in self.body.take_posted() {
-            self.post_at_now(blocks, event.copy(), at, none, sounds.len())
+            let by = self.event_source()
+            self.show(Shown.GameEvent((event.copy(), at, none, by, true)), sounds.len())
         }
     }
 
@@ -4550,6 +4553,11 @@ impl Living {
             }
         }
         return none
+    }
+
+    /// Whether neither the air nor the ground slows it, which a plugin has the last word on.
+    fn slides_on(self) -> bool {
+        return not (self.body.friction_says ?? not self.discards_friction)
     }
 
     /// The amplifier of its effect of the kind `id`, -1 where it has none (D515).
@@ -5522,7 +5530,7 @@ impl Living {
         } else {
             my = my - self.body.effective_gravity()
         }
-        if self.discards_friction {
+        if self.slides_on() {
             self.body.vx = mx
             self.body.vy = my
             self.body.vz = mz
@@ -6817,6 +6825,32 @@ impl Living {
         return true
     }
 
+    /// Reads what `tag` has as `key`, one of `loads_alone`'s, into it as `load_from` does, and what that has
+    /// where it hasn't it, but nothing else (CAL-2835).
+    pub fn load_one(mut self, lf: LivingFacts, key: String, tag: JavaHashMap<String, Tag>) {
+        self.body.load_one(key, tag)
+        match key {
+            "Health" => {
+                let most = self.max_health(lf)
+                self.set_health(lf, float_or(tag, "Health", most))
+            },
+            "AbsorptionAmount" => self.absorption = float_or(tag, "AbsorptionAmount", 0.0f32),
+            "Air" => {
+                let fullest = self.max_air
+                self.set_air(int_or(tag, "Air", fullest))
+            },
+            "TicksFrozen" => self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0))),
+            "invulnerable_time" => self.invulnerable_time = int_or(tag, "invulnerable_time", 0),
+            "HurtTime" => self.hurt_time = i32(short_or(tag, "HurtTime", 0i16)),
+            "CustomName" => self.data.set(CUSTOM_NAME, if self.body.extras.contains(key) { Value.Name(self.body.extras[key].copy()) } else { Value.Empty }),
+            "CustomNameVisible" => self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(bool_or(tag, "CustomNameVisible"))),
+            "Silent" => self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent"))),
+            "NoGravity" => self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity)),
+            "Glowing" => self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing")),
+            _ => {},
+        }
+    }
+
     /// Applies the exact state transitions of `load_from(lf, empty_tag, ...)` to a freshly
     /// constructed `Living` without allocating or probing an NBT map.
     pub fn load_empty(mut self, lf: LivingFacts) {
@@ -7026,6 +7060,10 @@ pub struct StandBreak {
     /// `dropAllDeathLoot` gives its table them (CAL-674).
     pub damage: Damage? = none
     pub looted: LootEntity? = none
+    /// What falls of it instead, itself among that, where a plugin changed it, and the experience a plugin has
+    /// it leave (CAL-2835).
+    pub instead: List<Tag>? = none
+    pub xp: i32 = 0
 }
 
 /// A location-changed effect of an enchantment on what a mob or armor stand has in the equipment
@@ -7054,6 +7092,9 @@ pub struct ArmorStand {
     /// show what it wears (CAL-2835).
     pub no_moves: bool = false
     pub no_ticks: bool = false
+    /// Whether plugins are asked before it's hurt or broken, so its level does what hurts it in its own tick
+    /// (CAL-2835).
+    pub asks_hurt: bool = false
     /// The game time it was last hit, `lastHit`, which isn't saved (D441).
     pub last_hit: i64 = 0i64
     // Its swing, `swingState`: its ticks, and its length, -1 for none under way (CAL-165).
@@ -7326,6 +7367,13 @@ impl ArmorStand {
         return StandHurt { hurt: true, broken: some(self.broken(types, d, now, true, true, true)) }
     }
 
+    /// Whether plugins are asked before the damage `d` of `types` is done to it, though it may do nothing: not
+    /// where it's gone, invisible, a marker or invulnerable, nor for what kills it outright (CAL-2835).
+    pub fn takes_hurt(self, types: DamageTypes, d: Damage) -> bool {
+        if self.living.body.removed or self.invisible or self.marker() or types.is(d.kind, BYPASSES_INVULNERABILITY) { return false }
+        return not self.living.invulnerable_to(types, d, self.living.fire_immune, false)
+    }
+
     // `causeDamage` of `amount` (D441): its health less it, and broken where no more than half a
     // point would be left, `brokenByAnything`; else damaged, `ENTITY_DAMAGE` (CAL-953).
     fn worn_down(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, now: i64, amount: f32) -> StandHurt {
@@ -7415,9 +7463,16 @@ impl ArmorStand {
     // reads after it, such as `tryAddFrost`'s after a fire's hurt in `baseTick` (CAL-1012); the
     // level posts them after the tick without asking again. Broken or killed, `kill`'s
     // `remove(KILLED)` does what its effects do as it's taken out, `triggerOnDeathMobEffects`,
-    // after its drops and before its `ENTITY_DIE` (CAL-1144).
-    fn hurt_own<B: Warding + CollisionBlocks, W: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: B, items: W, name: str, heard: usize) {
+    // after its drops and before its `ENTITY_DIE` (CAL-1144). Where plugins are asked before, its level does
+    // all that, the hurt `amount` as a mob's would be (CAL-2835).
+    fn hurt_own<B: Warding + CollisionBlocks, W: Wearing>(mut self, lf: LivingFacts, f: Facts, blocks: B, items: W, name: str, amount: f32, heard: usize) {
         let d = Damage.of(lf.damage, name)
+        if self.asks_hurt {
+            if self.takes_hurt(lf.damage, d) or (lf.damage.is(d.kind, BYPASSES_INVULNERABILITY) and not self.living.body.removed) {
+                self.living.show(Shown.Hurts((d.kind, amount, false)), heard)
+            }
+            return
+        }
         var missing = List<String>()
         let ward = self.ward(blocks, items, lf.damage, d, none, mut missing)
         for m in missing {
@@ -7472,7 +7527,7 @@ impl ArmorStand {
     pub fn piston_effects<B: CollisionBlocks + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, t: BodyFacts, blocks: B, items: W, from: (f64, f64, f64), sounds: mut List<EntitySound>) {
         if self.living.body.affected_by_blocks() {
             match self.living.step_on_block_fast(lf, f, t, blocks) {
-                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", sounds.len()),
+                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", 1.0f32, sounds.len()),
                 Stepped.Ore(at) => self.living.show(Shown.Lit(at), sounds.len()),
                 Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
                 Stepped.Sensor(at) => self.living.sensor_step(at, sounds.len()),
@@ -7494,7 +7549,12 @@ impl ArmorStand {
         }
         let was = self.living.fire_before()
         var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.living.body.width, self.living.body.height, self.living.body.fall, blocks.intersections_asked())
+        // One that isn't alive goes into none, and no block is read for it (CAL-3051).
+        let (inside, said) = if self.living.alive() {
+            inside_told(f, blocks, moves, self.living.body.width, self.living.body.height, self.living.body.fall, blocks.intersections_asked())
+        } else {
+            (List<Inside>(), Told())
+        }
         var told = said
         for i in inside {
             self.living.tell_met(told.done(), sounds.len())
@@ -7508,8 +7568,8 @@ impl ArmorStand {
                     self.living.body.reset_fall()
                 }
                 match self.living.touch(f, t.inside, i, mut c) {
-                    Touched.Campfire(_) => self.hurt_own(lf, f, blocks, items, "campfire", sounds.len()),
-                    Touched.Cactus => self.hurt_own(lf, f, blocks, items, "cactus", sounds.len()),
+                    Touched.Campfire(amount) => self.hurt_own(lf, f, blocks, items, "campfire", amount, sounds.len()),
+                    Touched.Cactus => self.hurt_own(lf, f, blocks, items, "cactus", 1.0f32, sounds.len()),
                     Touched.Missing(what) => self.living.show(Shown.Missing(what), sounds.len()),
                     Touched.Plate(at) => {
                         let by = self.event_source()
@@ -7549,7 +7609,7 @@ impl ArmorStand {
                     Touched.Berry(age) => {
                         self.living.berry_bush()
                         if age != 0 and self.living.body.moved_across() {
-                            self.hurt_own(lf, f, blocks, items, "sweet_berry_bush", sounds.len())
+                            self.hurt_own(lf, f, blocks, items, "sweet_berry_bush", 1.0f32, sounds.len())
                         }
                     },
                     // An armor stand takes no effects, `isAffectedByPotions` (D697).
@@ -7582,10 +7642,10 @@ impl ArmorStand {
             }
             match e {
                 BlockEffect.Apply(kind) => self.living.apply_effect(lf, kind, 0),
-                BlockEffect.InFire(_) => self.hurt_own(lf, f, blocks, items, "in_fire", sounds.len()),
+                BlockEffect.InFire(amount) => self.hurt_own(lf, f, blocks, items, "in_fire", amount, sounds.len()),
                 BlockEffect.LavaHurt => {
                     if not self.living.fire_immune {
-                        self.hurt_own(lf, f, blocks, items, "lava", sounds.len())
+                        self.hurt_own(lf, f, blocks, items, "lava", 4.0f32, sounds.len())
                     }
                 },
                 BlockEffect.Doused(at) => {
@@ -7649,12 +7709,12 @@ impl ArmorStand {
             }
         }
         if self.living.entity_tick_on(f, t, blocks, fast_lava, mut sounds) {
-            self.hurt_own(lf, f, blocks, items, "on_fire", sounds.len())
+            self.hurt_own(lf, f, blocks, items, "on_fire", 1.0f32, sounds.len())
         }
         // Below the level, hurt by 4 of `out_of_world`, `ArmorStand.onBelowWorld`, which bypasses
         // its invulnerability and so kills it, `kill`, its `ENTITY_DIE` posted (CAL-1136).
         if self.living.body.y < f64(min_y - 64) {
-            self.hurt_own(lf, f, blocks, items, "out_of_world", sounds.len())
+            self.hurt_own(lf, f, blocks, items, "out_of_world", 4.0f32, sounds.len())
         }
         return self.living.base_tick_end_alive(lf, f, t, blocks, sounds.len())
     }
@@ -7686,7 +7746,7 @@ impl ArmorStand {
         if not self.living.body.removed {
             let physics = self.has_physics()
             match self.living.ai_step(lf, f, m, t, blocks, fast_lava, physics, mut sounds) {
-                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", sounds.len()),
+                Stepped.Magma => self.hurt_own(lf, f, blocks, items, "hot_floor", 1.0f32, sounds.len()),
                 Stepped.Ore(at) => self.living.show(Shown.Lit(at), sounds.len()),
                 Stepped.Egg(at) => self.living.show(Shown.EggStep(at), sounds.len()),
                 Stepped.Sensor(at) => self.living.sensor_step(at, sounds.len()),
@@ -7697,7 +7757,7 @@ impl ArmorStand {
             }
             self.inside(lf, f, m, t, blocks, items, mut sounds)
             if self.living.ai_end(lf, f, t, blocks) {
-                self.hurt_own(lf, f, blocks, items, "freeze", sounds.len())
+                self.hurt_own(lf, f, blocks, items, "freeze", 1.0f32, sounds.len())
             }
         }
         self.living.y_body_rot_o = self.living.y_rot_o
@@ -8401,6 +8461,8 @@ pub struct AskedHit {
     pub push: f64
     /// What's taken in the end, before absorption, where one of them set that (CAL-2835).
     pub taken: f32? = none
+    /// The hit before it as they were asked, which one of them may have changed since (CAL-2835).
+    pub last: f32 = 0.0f32
 }
 
 /// What plugins' `entity_damage` leaves of a hit, as `AskedHit` has it (CAL-2822).
@@ -8571,6 +8633,14 @@ pub fn reduced_damage(r: Reductions) -> (f32, f32) {
     return (witch_step(r, protection_step(r, resisted)), took)
 }
 
+// What a living entity saves that can be read into it by itself (CAL-2835).
+const ALONE: [str; 18] = ["Health", "AbsorptionAmount", "Air", "TicksFrozen", "Fire", "fall_distance", "invulnerable_time", "HurtTime", "Invulnerable", "PortalCooldown", "NoGravity", "Silent", "Glowing", "HasVisualFire", "CustomName", "CustomNameVisible", "Tags", "data"]
+
+/// Whether `Living.load_one` reads `key`.
+pub fn loads_alone(key: String) -> bool {
+    return ALONE.any(|k| key == k)
+}
+
 /// A living entity hurt, as plugins' `combat` ops see it (CAL-2186): its entity ID and type, its
 /// UUID, place and motion, its turn, its health, and its shared flags.
 pub type Victim = LivingView
@@ -8585,6 +8655,7 @@ pub interface CombatCalls {
     fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft?
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
     fn totem(self, here: u64, mob: u64, victim: Victim, totem: (usize, Tag)?) -> (usize?, Tag)?
+    fn settle(self, here: u64, mob: u64, id: i32, lf: LivingFacts) -> bool
 }
 
 /// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type
@@ -8731,6 +8802,11 @@ pub interface Warding {
     fn ask_totem(self, mob: u64, victim: Victim, totem: (usize, Tag)?) -> (usize?, Tag)? {
         return held_totem(totem)
     }
+    /// What the plugins just asked about the mob at the address `mob`, whose entity ID is `id`, wrote on it
+    /// themselves done to it now, as they read it back in the next event of the same hit, where that can be
+    /// done in the middle of one (CAL-2835); and whether one of them took it away, which is done once the
+    /// hit is over. It changes the mob, so nothing may hold a view into it.
+    fn settle(self, mob: u64, id: i32, lf: LivingFacts) -> bool { return false }
 }
 
 /// The `totem` a living entity holds, by its hand, as what saves it.

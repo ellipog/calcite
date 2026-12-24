@@ -203,3 +203,39 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultado: [`layout:PluginLimits`](types.md#pluginlimits). Los límites.
+
+## console_send
+
+Envía un mensaje a la consola: una línea en el registro del servidor sin el nombre del plugin delante, como las del propio servidor. Una consola que muestra colores tiene los del mensaje, y el archivo de registro solo su texto, con las partes traducibles en el idioma del servidor. Cada llamada escribe una línea, con los saltos de línea que tenga el mensaje. Cuenta para lo que una llamada puede registrar igual que `log`. Lo que responde a un comando va con `command_reply`, que también llega a RCON.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.23 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `message` | `bytes` | El mensaje como componente de texto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## part_running
+
+Indica qué parte del plugin se ejecuta a partir de aquí en esta llamada, para un plugin hecho de varios, como un paquete de plugins convertidos. Si la llamada falla o se detiene por su tiempo, su combustible o su memoria, el registro y el informe nombran la parte que se ejecutaba, y la que más tiempo de la llamada usó si es otra. Un nombre vacío lo termina, y cada llamada empieza sin ninguno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.23 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El nombre de la parte, de 256 bytes como máximo. Una llamada puede nombrar 256 partes. |
+
+Devuelve 0 si la operación se completa correctamente.

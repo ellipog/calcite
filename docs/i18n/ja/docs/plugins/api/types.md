@@ -273,6 +273,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `tcp` | 0 | TCP 接続。 |
 | `udp` | 1 | UDP ソケット。 |
 | `websocket` | 2 | WebSocket 接続。 |
+| `tls` | 3 | TLS で暗号化された TCP 接続。サーバーの証明書は必ず検証されます。アドレスの改行の後に置いた PEM 形式の証明書は、システムの証明書の代わりに信頼されます。 |
 
 ### ProtocolState
 
@@ -328,6 +329,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `service_undo` | 13 | 通知を有効にしたサービス呼び出しが取り消されました。最外の呼び出しが終了した後、元の呼び出しのスコープで、元のサービスハンドルと入力を渡します。 |
 | `frame` | 14 | `connection_translate` でこのプラグインが取得した接続の生プロトコルフレーム、または切断・ログイン許可の通知。`target` にはプロトコル状態 (`target & 0xFF`)、`FrameDirection` (`(target >> 8) & 0xFF`: 0=サーバー向け、1=クライアント向け、2=切断、3=許可)、パケットID (`target >> 16`、`closed` と `accepted` では0) が入ります。入力 (`packet_read` または `invocation_input`) は長さとIDを除いたパケット本体、`closed` では空、`accepted` では確定済みの NBT プロフィールです。`packet_cancel` で破棄、`packet_replace` で同じIDのまま本体置換、`frame_replace` でIDと本体の両方置換、`frame_emit` で任意方向にフレームを追加送信できます（`accepted` では `clientbound` のみ）。`closed` 呼び出しは読み取り専用です。`frame` 呼び出しが失敗した場合、Calcite はフェイルクローズでクライアントを切断します。 |
 | `live` | 15 | プラグインの live インスタンスの呼び出しです。対象は `LiveCall` で、入力はその呼び出しが定めるものです。 |
+| `between` | 16 | 2 つのティックの間にサーバーの時間が空いていて、プラグインの操作から何かが届いたか、プラグインが `between_ask` でこの呼び出しを求めた。`plugin.toml` に `between_ticks = true` があるプラグインだけが対象。ターゲットは 0 で、入力はない。届いたものは直前に、それぞれのコールバックへ渡されている。`between_left` で、この呼び出しをあとどれだけ続けられるかがわかる。 |
 
 ### LiveCall
 

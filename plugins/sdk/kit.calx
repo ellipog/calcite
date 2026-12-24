@@ -20,7 +20,7 @@ import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
-    NetCtx, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    NetCtx, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_TCP, SOCKET_KIND_TLS, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
@@ -1365,6 +1365,9 @@ pub struct CommandBlock {
     pub pos: BlockPos? = none
     /// The minecart, or none for a block.
     pub minecart: Entity? = none
+    /// What a block goes by: its custom name, `@` if it has none, or the name of the entity `execute as` runs
+    /// the command as. None for a minecart.
+    pub name: String? = none
 }
 
 impl CommandInput {
@@ -1391,7 +1394,7 @@ impl CommandInput {
         }
         var block: CommandBlock? = none
         if kind == "block" {
-            block = some(CommandBlock { world: World { raw: try required(m, ["world"]) }, pos: some(try required(m, ["pos"])) })
+            block = some(CommandBlock { world: World { raw: try required(m, ["world"]) }, pos: some(try required(m, ["pos"])), name: try str_field(m, ["name"]) })
         } else if kind == "minecart" {
             block = some(CommandBlock { world: World { raw: try required(m, ["world"]) }, minecart: some(Entity { raw: try required(m, ["entity"]) }) })
         }
@@ -1557,9 +1560,10 @@ pub fn string_parser(reads: str) -> String {
 /// the first that's optional, the permission node, and the scope it runs in, `region` for
 /// players, `global` for the console, RCON and players alike, or `live` for the same in the
 /// plugin's live instance. With `replace`, for a plugin granted `whole_world`, it takes a name
-/// vanilla has, and vanilla's is `minecraft:<name>` then. With a `namespace`, one of the plugin's
+/// vanilla has, and vanilla's is `minecraft:<name>` then. `replace_calcite` is the same for a name of
+/// Calcite's own, which is `calcite:<name>` then. With a `namespace`, one of the plugin's
 /// data folders in small letters, it also goes by `<namespace>:<name>` in place of `<plugin>:<name>`.
-pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false, namespace: String = "", blocks: bool = false) -> List<u8> {
+pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false, namespace: String = "", blocks: bool = false, replace_calcite: bool = false) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     var p = List<Tag>()
     for w in path {
@@ -1574,6 +1578,7 @@ pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, pe
     m.insert(String("scope"), Tag.String(String(scope)))
     m.insert(String("console"), Tag.Byte(if scope == "region" { 0 } else { 1 }))
     if replace { m.insert(String("replace"), Tag.Byte(1)) }
+    if replace_calcite { m.insert(String("replace_calcite"), Tag.Byte(1)) }
     if blocks { m.insert(String("blocks"), Tag.Byte(1)) }
     if not namespace.is_empty() { m.insert(String("namespace"), Tag.String(namespace.copy())) }
     return to_bytes(Tag.Compound(m))
@@ -2091,6 +2096,12 @@ pub struct IoResult {
     /// The IP address a TCP socket connected to, in its first result. In a TCP listener's, where the
     /// port is open, `*` for every address, or where a connection comes from.
     pub address: String = String()
+    /// The certificates a TLS socket's server sent, in DER, its own first, in its first result.
+    pub certificates: List<List<u8>> = List<List<u8>>()
+    /// TLS's number for its version, such as 772 for TLS 1.3, or 0 where the system won't say.
+    pub tls_version: i32 = 0
+    /// TLS's number for the cipher suite, or 0 where the system won't say.
+    pub tls_cipher: i32 = 0
     /// The port that goes with a listener's `address`.
     pub port: i32 = 0
     /// The connection that came to a TCP listener, an open socket with the listener's callback.
@@ -2115,6 +2126,13 @@ impl IoResult {
         r.status = (try field(m, ["status"])) ?? 0
         r.error = (try str_field(m, ["error"])) ?? String()
         r.address = (try str_field(m, ["address"])) ?? String()
+        r.tls_version = (try field(m, ["version"])) ?? 0
+        r.tls_cipher = (try field(m, ["cipher"])) ?? 0
+        if let Tag.List(all) = m.find(String("certificates")) {
+            for one in all {
+                r.certificates.push(try bytes_of(one))
+            }
+        }
         r.port = (try field(m, ["port"])) ?? 0
         let connection: i64? = try field(m, ["connection"])
         if let raw = connection { r.connection = some(AsyncOp { raw: u64.wrap(raw) }) }
@@ -2166,6 +2184,9 @@ pub enum Socket {
     Tcp
     Udp
     WebSocket
+    /// TCP under TLS. The server's certificate is always checked: against the system's list, or against the
+    /// certificates that come after a line break in the address, in PEM.
+    Tls
 }
 
 /// Starts an HTTP request off the tick. Its result comes back as `callback`.
@@ -2203,6 +2224,7 @@ pub fn socket<C: TickCtx>(c: C, kind: Socket, address: String, callback: u32) ->
         Socket.Tcp => SOCKET_KIND_TCP,
         Socket.Udp => SOCKET_KIND_UDP,
         Socket.WebSocket => SOCKET_KIND_WEBSOCKET,
+        Socket.Tls => SOCKET_KIND_TLS,
     }
     var out: u64 = 0
     _ = try checked(abi.async_socket(c.tick_token(), code, address, callback, mut out))

@@ -3,22 +3,23 @@ module jrt.item_types
 import jrt.argument_host.{Argument, Tested, look_at_argument}
 import jrt.arguments.{syntax_error, whole as number_in}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CRAFT_ITEM_FACTORY, CRAFT_ITEM_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, MATERIAL, NO_SUCH_METHOD_ERROR}
+import jrt.classes.{CRAFT_ITEM_FACTORY, CRAFT_ITEM_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_META, MATERIAL, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION}
 import jrt.component_forms.{in_form, only}
 import jrt.component_read.{whole_component}
 import jrt.colors.{new_color}
 import jrt.entries.{entry_key, entry_or_new}
-import jrt.enums_bukkit.{all_constants, find_constant, is_air, is_item, key_text}
+import jrt.enums_bukkit.{constants_as_registered, find_constant, is_air, is_item, key_text}
 import jrt.game.{need}
 import jrt.item_meta.{edit_meta, fitted, keep, kind_of_meta, leave_unsaid, meta_ref}
 import jrt.items.{display_name, stack_ref, sub_part, tag_component, tag_text}
 import jrt.legacy.{text_json}
 import jrt.meta_fields.{suits, unfiltered}
 import jrt.materials
-import jrt.materials.{durability_of, material_ref, stack_size_of}
+import jrt.materials.{durability_of, material_ref, named_material, stack_size_of}
+import jrt.reflection.{simple_name}
 import jrt.slots.{new_item, stack_of}
 import jrt.stack.{Stack, listed_tags, same_parts, whole}
-import jrt.strings.{length}
+import jrt.strings.{length, substring_from}
 import jrt.text_tags.{json_tag, settled}
 import jrt.vm.{CAUSE, Vm}
 import std.nbt.{Tag, parse_snbt}
@@ -27,17 +28,17 @@ import std.nbt.{Tag, parse_snbt}
 
 /// The type of the item with the whole ID `id`, or null where there's no such item.
 pub fn item_type(vm: mut Vm, id: String) -> Ref {
-    let material = material_ref(mut vm, id)
+    let material = named_material(mut vm, id)
     if material == NULL {
         return NULL
     }
     return if let ok(true) = is_item(vm, material) { entry_or_new(mut vm, CRAFT_ITEM_TYPE, "", id) } else { NULL }
 }
 
-/// Every item, in the order Bukkit has their materials.
+/// Every item, in the order Minecraft has them.
 pub fn all_item_types(vm: mut Vm) -> List<Ref> {
     var out: List<Ref> = []
-    for material in all_constants(mut vm, MATERIAL) {
+    for material in constants_as_registered(mut vm, MATERIAL) {
         if let ok(id) = key_text(vm, material) {
             let of = item_type(mut vm, id)
             if of != NULL {
@@ -80,7 +81,11 @@ pub fn get_type_key(vm: Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/craftbukkit/inventory/CraftItemType.toString()Ljava/lang/String;
 pub fn type_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let id = try entry_key(vm, this)
-    return vm.new_text("CraftItemType\{holder=Reference\{ResourceKey[minecraft:item / {id}]={id}\}\}")
+    return vm.new_text(shown_type(id))
+}
+
+fn shown_type(id: String) -> String {
+    return "CraftItemType\{holder=Reference\{ResourceKey[minecraft:item / {id}]={id}\}\}"
 }
 
 //@ org/bukkit/inventory/ItemType.typed()Lorg/bukkit/inventory/ItemType$Typed;
@@ -95,9 +100,10 @@ pub fn typed_as(vm: mut Vm, this: Ref, class: Ref) -> Ref ! Thrown {
     let wanted = try vm.get_i(class, 0)
     let id = try entry_key(vm, this)
     let meta = meta_ref(mut vm, Stack.new(id, 1))
-    if meta != NULL and not vm.is_a(meta, wanted) {
-        let name = vm.class_name(wanted)
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{id} has no {name}")
+    let fits = if meta == NULL { wanted == ITEM_META } else { vm.is_a(meta, wanted) }
+    if not fits {
+        let name = simple_name(vm.class_name(wanted))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Cannot type item type {shown_type(id)} to meta type {name}")
     }
     return this
 }
@@ -167,8 +173,11 @@ pub fn type_is_compostable(vm: mut Vm, this: Ref) -> bool ! Thrown {
 
 //@ org/bukkit/inventory/ItemType.getCompostChance()F
 pub fn type_compost_chance(vm: mut Vm, this: Ref) -> f32 ! Thrown {
-    let material = try as_material(mut vm, this)
-    return try materials.compost_chance(mut vm, material)
+    let id = try entry_key(vm, this)
+    let chance = materials.compost_chance_of(id.trim_prefix("minecraft:").copy()) else {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The item type {id} is not compostable")
+    }
+    return chance
 }
 
 //@ org/bukkit/inventory/ItemType.getCraftingRemainingItem()Lorg/bukkit/inventory/ItemType;
@@ -317,7 +326,9 @@ pub fn spawn_egg(vm: mut Vm, _this: Ref, kind: Ref) -> Ref ! Thrown {
 /// An item as `/give` reads one: `diamond_sword[damage=5,!lore]`.
 //@ org/bukkit/inventory/ItemFactory.createItemStack(Ljava/lang/String;)Lorg/bukkit/inventory/ItemStack;
 pub fn item_from_text(vm: mut Vm, _this: Ref, text: Ref) -> Ref ! Thrown {
-    try need(mut vm, text, "input cannot be null")
+    if text == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"String.length()\" because \"this.string\" is null")
+    }
     let given = try vm.text(text)
     // The server reads it as its own commands do, where a plugin can ask it for that now.
     let asked = Argument { kind: "item_stack", props: [], text: given.copy(), at: 0 }
@@ -330,8 +341,11 @@ pub fn item_from_text(vm: mut Vm, _this: Ref, text: Ref) -> Ref ! Thrown {
             vm.put_r(o, CAUSE, cause)
             fail Thrown.Ex(o)
         }
-        if number_in(said, "end") < try length(vm, text) {
-            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Trailing input found when parsing ItemStack: {given}")
+        let end = number_in(said, "end")
+        if end < try length(vm, text) {
+            let left = try substring_from(mut vm, text, end)
+            let after = try vm.text(left)
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Trailing input found when parsing ItemStack: {after}")
         }
         return stack_ref(mut vm, said.get("value") ?? Tag.End)
     }

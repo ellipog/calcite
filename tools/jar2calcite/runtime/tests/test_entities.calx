@@ -2,15 +2,16 @@
 // riding, spawning, and Bukkit's boxes and angles.
 import code.{start}
 import jrt.attributes
-import jrt.base.{NULL, Thrown}
+import jrt.base.{NULL, Ref, Thrown}
 import jrt.bodies.{tag_of}
 import jrt.bounds
 import jrt.bukkit_saved
-import jrt.classes.{ATTRIBUTE_MODIFIER, ATTRIBUTE_MODIFIER_OPERATION, CRAFT_ATTRIBUTE, ILLEGAL_ARGUMENT_EXCEPTION, MATERIAL, UNSUPPORTED_OPERATION_EXCEPTION, ZOMBIE}
+import jrt.classes.{ATTRIBUTE_MODIFIER, ATTRIBUTE_MODIFIER_OPERATION, CRAFT_ATTRIBUTE, ILLEGAL_ARGUMENT_EXCEPTION, MATERIAL, POTION_TYPE, UNSUPPORTED_OPERATION_EXCEPTION, ZOMBIE}
 import jrt.entities
 import jrt.entity_host
 import jrt.entity_parts
 import jrt.entity_values
+import jrt.colors.{new_color}
 import jrt.enums_bukkit.{known, new_key}
 import jrt.game.{component, listed}
 import jrt.items
@@ -18,6 +19,9 @@ import jrt.locations.{new_vector, spot}
 import jrt.object.{text_of}
 import jrt.outside.{Place, Uuid}
 import jrt.players
+import jrt.potions.{effect_ref}
+import jrt.stack.{Effect}
+import jrt.tag_set
 import jrt.vm.{MESSAGE, Vm}
 import std.nbt.{Tag, parse_snbt}
 
@@ -25,6 +29,7 @@ fn main() {
     one_object()
     saved_values()
     whole_values()
+    clouds()
     attribute_changes()
     boxes()
     println("entities: all passed")
@@ -93,6 +98,40 @@ fn one_object() {
     }
 }
 
+// The set of its tags is the entity's own, in the order Paper 26.4.1 said it in.
+fn live_tags(vm: mut Vm) ! Thrown {
+    let who = put(mut vm, "cow", "\{\}")
+    let c = players.entity_ref(mut vm, who)
+    let set = try tag_set.get_scoreboard_tags(mut vm, c)
+    assert(tags_text(mut vm, set) == "\{\}" and (try tag_set.size(mut vm, set)) == 0, "none")
+    let names: List<String> = ["a", "boss", "shop_12", "npc", "Zeta", "arena.red", "no-drop", "x1"]
+    for name in names {
+        let one = vm.new_text(name.copy())
+        assert(try entities.add_tag(mut vm, c, one), "put on")
+    }
+    assert(tags_text(mut vm, set) == "\{a, arena.red, npc, Zeta, shop_12, boss, x1, no-drop\}", "it has those")
+    let another = vm.new_text("own")
+    assert((try (vm.hooks.add)(mut vm, set, another)) == 1 and (try (vm.hooks.add)(mut vm, set, another)) == 0, "added by the set")
+    let a = vm.new_text("a")
+    assert((try (vm.hooks.contains)(mut vm, set, a)) == 1 and (try (vm.hooks.remove)(mut vm, set, a)) == 1 and (try (vm.hooks.remove)(mut vm, set, a)) == 0, "and taken")
+    assert(tags_text(mut vm, set) == "\{arena.red, npc, Zeta, own, shop_12, boss, x1, no-drop\}", "in Paper's order")
+    let it = try (vm.hooks.iterator)(mut vm, set)
+    let first = try (vm.hooks.next)(mut vm, it)
+    assert((try vm.text(first)) == "arena.red", "the first")
+    try (vm.hooks.drop_last)(mut vm, it)
+    if let ok = (vm.hooks.drop_last)(mut vm, it) {
+        panic("only once")
+    }
+    assert((try entities.tags_on(mut vm, c)) == ["boss", "shop_12", "npc", "Zeta", "no-drop", "x1", "own"], "the entity hasn't it now")
+    try tag_set.clear(mut vm, set)
+    assert((try entities.tags_on(mut vm, c)).is_empty(), "cleared")
+    _ = done(mut vm)
+}
+
+fn tags_text(vm: mut Vm, set: Ref) -> String {
+    return text_of(mut vm, set)!
+}
+
 fn saved_values() {
     var vm = server()
     let who = put(mut vm, "creeper", "\{Fuse:30s,CustomName:\"Bob\",Tags:[\"a\"]\}")
@@ -116,6 +155,7 @@ fn saved_values() {
     let b = vm.new_text("b")
     assert(entities.add_tag(mut vm, c, b)! and not entities.add_tag(mut vm, c, b)! and entities.tags_on(mut vm, c)! == ["a", "b"], "tags")
     assert(entities.remove_tag(mut vm, c, b)! and entities.tags_on(mut vm, c)! == ["a"], "and fewer")
+    live_tags(mut vm)!
     // A player's too.
     let ann = players.exactly_named(mut vm, "Ann")
     entity_values.set_saved_int(mut vm, "Fire s", ann, 40)!
@@ -155,6 +195,42 @@ fn whole_values() {
     let other = players.entity_ref(mut vm, plain)
     entity_parts.clear_own_effects(mut vm, place, other)!
     assert(done(mut vm).is_empty(), "nothing to take")
+}
+
+fn color(vm: mut Vm, cloud: Ref) -> String {
+    let o = entity_parts.cloud_color(mut vm, "potion_contents", cloud)!
+    return text_of(mut vm, o)!
+}
+
+/// A cloud's color: what a new one has, that of its potion, of the effects in it, and one of its own.
+fn clouds() {
+    var vm = server()
+    let who = put(mut vm, "area_effect_cloud", "\{\}")
+    let cloud = players.entity_ref(mut vm, who)
+    let place = "potion_contents"
+    assert(color(mut vm, cloud) == "Color:[argb0xFF385DC6]", "a new one is {color(mut vm, cloud)}")
+    let swift = known(mut vm, POTION_TYPE, "SWIFTNESS")
+    entity_parts.set_base_potion(mut vm, place, cloud, swift)!
+    assert(color(mut vm, cloud) == "Color:[argb0xFF33EBFF]", "a swift one is {color(mut vm, cloud)}")
+    entity_parts.set_base_potion(mut vm, place, cloud, NULL)!
+    let mixes: List<(Effect, str)> = [
+        (Effect { key: "minecraft:poison", duration: 100 }, "FF87A363"),
+        (Effect { key: "minecraft:speed", duration: 100, amplifier: 1 }, "FF4FD3CB"),
+        // One without particles doesn't count.
+        (Effect { key: "minecraft:strength", duration: 100, particles: false }, "FF4FD3CB"),
+    ]
+    for (effect, should) in mixes {
+        let more = effect_ref(mut vm, effect)
+        assert(entity_parts.add_own_effect(mut vm, place, cloud, more, true)!, "it has {effect.key} too")
+        assert(color(mut vm, cloud) == "Color:[argb0x{should}]", "with {effect.key} it's {color(mut vm, cloud)}")
+    }
+    // How much shows through is gone, and without one of its own it's the mix again.
+    let blue = new_color(mut vm, 0x04010203)
+    entity_parts.set_color_in(mut vm, "potion_contents.custom_color", cloud, blue)!
+    assert(color(mut vm, cloud) == "Color:[argb0xFF010203]", "its own is {color(mut vm, cloud)}")
+    entity_parts.set_color_in(mut vm, "potion_contents.custom_color", cloud, NULL)!
+    assert(color(mut vm, cloud) == "Color:[argb0xFF4FD3CB]", "the mix is {color(mut vm, cloud)}")
+    assert(not entity_parts.has_own_effect(mut vm, place, cloud, NULL)! and not entity_parts.remove_own_effect(mut vm, place, cloud, NULL)!, "null is none of them")
 }
 
 fn attribute_changes() {

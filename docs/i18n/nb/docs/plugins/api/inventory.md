@@ -354,7 +354,7 @@ Resultat: `i64`. Tallet til menyen, som `menu_info` har når den er åpen.
 
 ## menu_close
 
-Lukker menyen en spiller har åpen når kallet er ferdig.
+Lukker menyen en spiller har åpen når kallet er ferdig. Er ingen åpen, lukkes spillerens eget inventar hvis det er på skjermen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

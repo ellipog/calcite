@@ -160,6 +160,8 @@ De fungerar i en region, i den globala instansen och i `NetCtx`. En sökväg är
 | `io_error` | Allt annat: en full disk, en mapp där det ska vara en fil, en mapp som inte är tom eller en fil över 16 MiB. |
 | `budget_exceeded` | Pluginen har gjort 4 096 anrop eller flyttat 64 MiB i den här ticken, eller så har ticken väntat 15 sekunder på pluginernas filer och [chunkar](calling-the-host.md), alla tillsammans. Det är mindre när `crash-hang-seconds` eller `max-tick-time` är under 25 sekunder. I `on_load` och `on_unload` är gränsen 65 536 anrop och 1 GiB, utan tidsgräns medan servern startar och stannar. |
 
+Sedan 1.23 säger `world_folder_stat(path)` och `world_folder_list(path)` detsamma om serverns världsmapp, för en plugin som letar efter världar där: `dimensions/minecraft/the_nether` är mappen för Nether. En öppen värld har sina mappar `region`, `entities`, `poi` och `data` innan något har sparats i dem. De ger namn, storlekar och tider, aldrig det som står i en fil, och utanför `dimensions` bara det som ligger direkt i världsmappen.
+
 Servern väntar på disken, som Paper gör, så en långsam disk ger en långsam tick. Pluginen belastas inte för den tiden: den räknas inte mot dess [budgetar](capabilities-and-budgets.md#what-a-budget-measures) och kan inte få ett anrop att fallera.
 
 Det ett anrop skriver finns kvar även om anropet sedan misslyckas. Medan en [omladdning](reloading.md) läser in en ny version, eller den nya processen i en hot restart är på prov, hålls ändringarna i minnet, där pluginens egna anrop ser dem. De skrivs när versionen har tagit över. En inspelning sparar vad varje anrop gav, även filinnehåll, och en uppspelning varken läser eller skriver något.

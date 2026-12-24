@@ -1,0 +1,280 @@
+module jrt.bosses
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid}
+import jrt.bounds.{new_box}
+import jrt.classes.{CRAFT_ENDER_DRAGON_PART, CRAFT_WITHER, ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.dragon_battles
+import jrt.entities.{is_dead, is_valid, note_place, uuid_of}
+import jrt.entity_values.{saved_double}
+import jrt.game.{listed}
+import jrt.game_bars.{game_bar}
+import jrt.living
+import jrt.locations.{block_spot, new_location}
+import jrt.outside.{Place, Uuid}
+import jrt.players.{get_health, get_location_into, get_name, get_type, get_world, location}
+import jrt.sets.{fixed_set}
+import jrt.traits.{set_state, state_of}
+import jrt.vm.{Vm}
+import jrt.world_state.{says}
+import jrt.worlds.{id_of}
+import std.nbt.{Tag}
+
+// What only bosses have: the bar on the screen, and an ender dragon its fight, its podium and its parts.
+
+/// The place of its bar in a wither, and of its fight and the list of its parts in a dragon.
+const BAR: usize = 3
+const BATTLE: usize = 3
+const PARTS: usize = 4
+
+/// A dragon's is that of its fight, and null where it has none.
+//@ org/bukkit/entity/Boss.getBossBar()Lorg/bukkit/boss/BossBar;
+pub fn boss_bar(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.class_of(this)) != CRAFT_WITHER {
+        let fight = try get_battle(mut vm, this)
+        return if fight == NULL { NULL } else { try dragon_battles.get_bar(mut vm, fight) }
+    }
+    var held = vm.peek_r(this, BAR)
+    if held == NULL {
+        held = try game_bar(mut vm, this, -1)
+        vm.put_r(this, BAR, held)
+    }
+    return held
+}
+
+/// The fight for the End where it's the dragon of that, else null.
+//@ org/bukkit/entity/EnderDragon.getDragonBattle()Lorg/bukkit/boss/DragonBattle;
+pub fn get_battle(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let me = try uuid_of(vm, this)
+    let world = try get_world(mut vm, this)
+    if tag_uuid(try says(mut vm, world, "battle", "dragon")) != some(me) {
+        return NULL
+    }
+    var held = vm.peek_r(this, BATTLE)
+    if held == NULL {
+        held = try dragon_battles.battle_of(mut vm, world)
+        vm.put_r(this, BATTLE, held)
+    }
+    return held
+}
+
+/// The place it comes down on, whose height is that of the ground there.
+//@ org/bukkit/entity/EnderDragon.getPodium()Lorg/bukkit/Location;
+pub fn get_podium(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try get_world(mut vm, this)
+    var at = (0, 0, 0)
+    if let IntArray(said) = (try state_of(mut vm, this, "podium")) ?? Tag.End {
+        if said.len() == 3 {
+            at = (said[0], said[1], said[2])
+        }
+    }
+    return new_location(mut vm, world, (f64(at.0), f64(at.1), f64(at.2)), 0.0, 0.0)
+}
+
+/// Null for the middle of the world.
+//@ org/bukkit/entity/EnderDragon.setPodium(Lorg/bukkit/Location;)V
+pub fn set_podium(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    var at = (0, 0, 0)
+    if to != NULL {
+        let world = vm.peek_r(to, 0)
+        if world != NULL and world != try get_world(mut vm, this) {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "You cannot set a podium in a different world to where the dragon is")
+        }
+        at = try block_spot(vm, to)
+    }
+    try set_state(mut vm, this, "podium", Tag.IntArray([at.0, at.1, at.2]))
+}
+
+// The parts of a dragon, which are entities of their own that only it has.
+
+/// The dragon a part is of. The place among the parts, and how wide and high it is.
+const OF: usize = 3
+const WHICH: usize = 9
+const WIDTH: usize = 10
+const HEIGHT: usize = 11
+/// Where any entity has its number, and whether it's gone, which a part always is to the library, as the
+/// server names none to plugins.
+const NUMBER: usize = 2
+const GONE: usize = 3
+
+fn part_objects(vm: mut Vm, dragon: Ref) -> List<Ref> ! Thrown {
+    let had = try vm.get_r(dragon, PARTS)
+    var known = if had == NULL { List<Ref>() } else { listed(vm, had) }
+    let List(all) = (try state_of(mut vm, dragon, "parts")) ?? Tag.End else return known
+    let world = try id_of(vm, try get_world(mut vm, dragon))
+    for (i, one) in all.enumerate() {
+        if i >= known.len() {
+            let made = vm.new_object(CRAFT_ENDER_DRAGON_PART)
+            vm.put_r(made, OF, dragon)
+            vm.put_i(made, WHICH, i32.wrap(i))
+            vm.put_i(made, GONE, 1)
+            known.push(made)
+        }
+        let part = known[i]
+        let who = tag_uuid(one.get("uuid") ?? Tag.End) ?? Uuid { most: 0, least: 0 }
+        vm.put_l(part, 0, who.most)
+        vm.put_l(part, 1, who.least)
+        vm.put_i(part, NUMBER, i32.wrap((one.get("id") ?? Tag.End).as_int() ?? 0))
+        vm.put_d(part, WIDTH, (one.get("width") ?? Tag.End).as_float() ?? 0.0)
+        vm.put_d(part, HEIGHT, (one.get("height") ?? Tag.End).as_float() ?? 0.0)
+        if let List(at) = one.get("pos") ?? Tag.End {
+            if at.len() == 3 {
+                note_place(mut vm, part, Place { world: world.copy(), x: at[0].as_float() ?? 0.0, y: at[1].as_float() ?? 0.0, z: at[2].as_float() ?? 0.0, yaw: 0.0, pitch: 0.0 })
+            }
+        }
+    }
+    let list = vm.new_list(known.copy())
+    vm.put_r(dragon, PARTS, list)
+    return known
+}
+
+//@ org/bukkit/entity/ComplexLivingEntity.getParts()Ljava/util/Set;
+pub fn get_parts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let parts = try part_objects(mut vm, this)
+    return try fixed_set(mut vm, parts, true)
+}
+
+//@ org/bukkit/entity/EnderDragonPart.getParent()Lorg/bukkit/entity/EnderDragon;
+//@ org/bukkit/entity/EnderDragonPart.getParent()Lorg/bukkit/entity/ComplexLivingEntity;
+//@ org/bukkit/entity/ComplexEntityPart.getParent()Lorg/bukkit/entity/ComplexLivingEntity;
+pub fn get_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OF)
+}
+
+// Its dragon, once the part is where the dragon has it now.
+fn moved(vm: mut Vm, part: Ref) -> Ref ! Thrown {
+    let dragon = try vm.get_r(part, OF)
+    _ = try part_objects(mut vm, dragon)
+    return dragon
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getLocation()Lorg/bukkit/Location;
+pub fn part_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try moved(mut vm, this)
+    return try location(mut vm, this)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getLocation(Lorg/bukkit/Location;)Lorg/bukkit/Location;
+pub fn part_location_into(vm: mut Vm, this: Ref, into: Ref) -> Ref ! Thrown {
+    _ = try moved(mut vm, this)
+    return try get_location_into(mut vm, this, into)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getWidth()D
+pub fn part_width(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_d(this, WIDTH)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getHeight()D
+pub fn part_height(vm: Vm, this: Ref) -> f64 ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_d(this, HEIGHT)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getBoundingBox()Lorg/bukkit/util/BoundingBox;
+pub fn part_box(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try part_location(mut vm, this)
+    let half = vm.peek_d(this, WIDTH) / 2.0
+    let (x, y, z) = (vm.peek_d(at, 0), vm.peek_d(at, 1), vm.peek_d(at, 2))
+    let high = vm.peek_d(this, HEIGHT)
+    return new_box(mut vm, (x - half, y, z - half, x + half, y + high, z + half))
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getType()Lorg/bukkit/entity/EntityType;
+pub fn part_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try get_type(mut vm, dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getName()Ljava/lang/String;
+pub fn part_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try get_name(mut vm, dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.isValid()Z
+pub fn part_valid(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try is_valid(mut vm, dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.isDead()Z
+pub fn part_dead(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try is_dead(mut vm, dragon)
+}
+
+// What hurts a part hurts the dragon, whose health is the part's.
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getHealth()D
+pub fn part_health(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try get_health(mut vm, dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.setHealth(D)V
+pub fn set_part_health(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.set_health(mut vm, dragon, to)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getMaxHealth()D
+pub fn part_most(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try living.get_max_health(mut vm, dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.setMaxHealth(D)V
+pub fn set_part_most(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.set_max_health(mut vm, dragon, to)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.resetMaxHealth()V
+pub fn reset_part_most(vm: mut Vm, this: Ref) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.reset_max_health(mut vm, dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.getAbsorptionAmount()D
+pub fn part_absorption(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    return try saved_double(mut vm, "AbsorptionAmount f", dragon)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.setAbsorptionAmount(D)V
+pub fn set_part_absorption(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.set_absorption(mut vm, dragon, to)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.heal(D)V
+pub fn heal_part(vm: mut Vm, this: Ref, by: f64) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.heal(mut vm, dragon, by)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.heal(DLorg/bukkit/event/entity/EntityRegainHealthEvent$RegainReason;)V
+pub fn heal_part_for(vm: mut Vm, this: Ref, by: f64, reason: Ref) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.heal_for(mut vm, dragon, by, reason)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.damage(D)V
+pub fn hurt_part(vm: mut Vm, this: Ref, amount: f64) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.damage(mut vm, dragon, amount)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.damage(DLorg/bukkit/entity/Entity;)V
+pub fn hurt_part_by(vm: mut Vm, this: Ref, amount: f64, by: Ref) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.damage_by(mut vm, dragon, amount, by)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftEnderDragonPart.damage(DLorg/bukkit/damage/DamageSource;)V
+pub fn hurt_part_from(vm: mut Vm, this: Ref, amount: f64, source: Ref) ! Thrown {
+    let dragon = try vm.get_r(this, OF)
+    try living.damage_from(mut vm, dragon, amount, source)
+}

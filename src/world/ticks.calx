@@ -282,13 +282,31 @@ impl ChunkTicks {
     /// same order in the queue's.
     pub fn pack(self, game_time: i64) -> List<SavedTick> {
         var out = List<SavedTick>()
+        out.reserve(self.count())
         if let p = self.pending {
             for t in p {
                 out.push(t)
             }
         }
+        // A run due at the same time and priority is often already in save order. The
+        // queue is a heap, so check every pair before relying on that order.
+        let first = out.len()
+        var last = i64.MIN
+        for t in self.queue {
+            if t.sub < last {
+                out.truncate(first)
+                break
+            }
+            out.push(t.saved(game_time))
+            last = t.sub
+        }
+        if out.len() == first + self.queue.len() {
+            return out
+        }
         var ticks = List<ScheduledTick>()
         var order = List<(i64, usize)>()
+        ticks.reserve(self.queue.len())
+        order.reserve(self.queue.len())
         for t in self.queue {
             order.push((t.sub, ticks.len()))
             ticks.push(t)
@@ -695,6 +713,19 @@ impl LevelTicks {
     /// A level's ticks, with no chunks.
     pub fn new() -> LevelTicks {
         return LevelTicks {}
+    }
+
+    /// Release only the empty container index. A relocated tick can leave a key in
+    /// next_tick after the last container goes, and the table's order breaks ties.
+    pub fn shrink_idle(mut self) {
+        if not self.ct_list.is_empty() or not self.ct_keys.is_empty() or not self.ct_map.is_empty() {
+            return
+        }
+        self.ct_list = List<ChunkTicks>()
+        self.ct_keys = List<i64>()
+        self.ct_map = OpenHashMap<i64, usize>()
+        // take_raw cleared the last slot. The next nearby chunk builds a fresh grid.
+        self.ct_grid = List<u32>()
     }
 
     fn ct_slot(self, chunk: i64) -> usize? {
@@ -1571,6 +1602,10 @@ impl TickOrder {
         return TickOrder { drain: LevelTicks.new() }
     }
 
+    pub fn shrink_idle(mut self) {
+        self.drain.shrink_idle()
+    }
+
     /// The container of `chunk` comes in with `first` its first tick, `addContainer`: the key of
     /// the container for it, if it has one.
     pub fn added(mut self, chunk: i64, first: ScheduledTick?) {
@@ -1680,6 +1715,31 @@ impl TickOrder {
 fn held_first(shards: List<TickShard>, chunks: Map<i64, u32>, slots: Map<u32, usize>, chunk: i64) -> i64? {
     let id = chunks.get(chunk) else return none
     return shards[slots[id]].ticks.first_due(chunk)
+}
+
+@test
+fn idle_ticks_release_only_the_container_index() {
+    var ticks = LevelTicks.new()
+    let home = ChunkPos { x: 0, z: 0 }.pack()
+    let far = ChunkPos { x: 64, z: 0 }.pack()
+    let moved = ChunkPos { x: 2, z: 0 }.pack()
+    ticks.add_container(home, ChunkTicks.saved([SavedTick { kind: 1, x: 32, y: 64, z: 0, delay: 5, priority: 0 }]))
+    ticks.add_container(far, ChunkTicks.new())
+    ticks.unpack(home, 0)
+    _ = ticks.remove_container(home)!
+    ticks.shrink_idle()
+    assert(ticks.has_container(far), "an empty container still belongs to its chunk")
+    _ = ticks.remove_container(far)!
+    assert(ticks.ct_list.capacity() > 0 and not ticks.ct_grid.is_empty())
+    _ = ticks.due_fast(5, false)
+    ticks.shrink_idle()
+    ticks.shrink_idle()
+    assert(ticks.ct_list.capacity() == 0 and ticks.ct_keys.capacity() == 0 and ticks.ct_grid.capacity() == 0)
+    assert(ticks.next_ticks() == [(moved, 5i64)] and ticks.loose_at == 5 and ticks.sweep_at == some(5i64))
+    ticks.add_container(far, ChunkTicks.new())
+    assert(ticks.next_ticks().is_empty() and ticks.ct_grid.is_empty())
+    ticks.add_container(home, ChunkTicks.new())
+    assert(ticks.has_container(home) and ticks.has_container(far) and not ticks.has_container(moved))
 }
 
 // A chunk due while it doesn't tick keeps its key in the drain's table through slow drains of

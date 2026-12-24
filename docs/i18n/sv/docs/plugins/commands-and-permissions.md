@@ -112,8 +112,9 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
 | `scope` | `"region"` för bara spelare, i deras region, `"global"` för den globala instansen, även för konsolen och RCON, eller `"live"` för samma sak i pluginens [liveinstans](live-instance.md#the-calls-it-gets). |
-| `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
-| `blocks` | En bool: kommandoblock och gruvvagnar med ett kommandoblock kör också kommandot, med scope `"global"`. `CommandInput.block` säger vilket det var, och `sender` är `Source.Console`. Spelets egna kommandon behåller sina namn där. |
+| `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. |
+| `replace_calcite` | Samma sak för ett av Calcites egna namn, som `/health`. Calcites heter då `/calcite:<name>`, och loggen säger till en gång. |
+| `blocks` | En bool: kommandoblock och gruvvagnar med ett kommandoblock kör också kommandot, med scope `"global"`. `CommandInput.block` säger vilket det var, och `sender` är `Source.Console`. Tar kommandot namnet på ett av spelets kör kommandoblock också pluginens under det namnet, och spelets efter `minecraft:`. Utan `blocks` är namnet fortfarande spelets där. `block.name` är namnet det går under: namnet det har fått, `@` om det inte har något, eller namnet på entiteten som `execute as` kör kommandot som. |
 | `namespace` | En av pluginens [datamappar](data-and-config.md) med små bokstäver, till exempel `shop`: kommandot är då `/shop:<name>` i stället för `/<plugin>:<name>`. Kommandon med samma `path` och olika `namespace` är olika kommandon, och det första får det korta namnet. Kräver behörigheten `data_folder`. |
 
 Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.
@@ -214,7 +215,7 @@ En klient kompletterar och kontrollerar ett kommando utifrån det kommandoträd 
 
 | Nyckel | Innehåller |
 | --- | --- |
-| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. |
+| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. Ett träd vars noder har `names` behöver ingen. |
 | `nodes` | En lista med trädets noder, med själva kommandot först. Är den tom får spelaren inte se kommandot. |
 
 En nod är ett compound:
@@ -228,6 +229,8 @@ En nod är ett compound:
 | `restricted` | Byten 1 om vissa spelare inte får använda det. Klienten frågar då innan ett klick i chatten kör det. |
 | `children` | Indexen i `nodes` för de noder som kan följa. |
 | `redirect` | Index för den nod vars barn följer efter den här, eller -1 för alla kommandon som finns, som efter `execute run`. |
+| `names` | Namnen på de kommandon som ett ord visas som, så som de står i händelsens `commands`. De kan vara vems som helst. Ett namn som ingen har visas också, men kan inte köras. |
+| `adds` | Byten 1 för att lägga nodens `children` bredvid det som kommandona redan har, i stället för att ersätta det. |
 
 Servern läser fortfarande kommandot som det registrerades, så det här avgör inte vem som får köra det. Ett träd som ingen klient kan använda, till exempel ett som går i cirkel eller har en parser som inte finns, utelämnas med en varning i loggen. Spelaren ser då de argument som kommandot registrerades med. Alla träd för en spelare kan ha 8 192 noder tillsammans.
 
@@ -243,11 +246,22 @@ Vem som har en nod som standard är en `PermissionDefault`:
 | `default: Access.Op, level: n` | `op_level_1` till `op_level_4` | Operatörer på nivå `n` och uppåt. `level` är 1 om inget annat anges. |
 | `default: Access.Nobody` | `nobody` | Ingen, tills en behörighetsleverantör beviljar den. |
 
-En plugin som gör anspråk på behörighetsleverantören kan bevilja eller neka vilken nod som helst för vilken spelare som helst. Där den inte har någon åsikt gäller standardvärdet. Se [Leverantörer](providers.md). En nod som ingen plugin registrerat innehas bara av operatörer på nivå 4.
+En plugin som gör anspråk på behörighetsleverantören kan bevilja eller neka vilken nod som helst för vilken spelare som helst. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas. Där den inte har någon åsikt gäller standardvärdet. Se [Leverantörer](providers.md). En nod som ingen plugin registrerat innehas bara av operatörer på nivå 4.
 
 Ett kommando med `requires` utelämnas ur trädet som skickas till varje spelare som saknar noden, och de kan inte köra det. När det som en spelare får använda ändras, för att en nod registreras, en plugin laddas eller laddas ur, en behörighetsleverantör säger det med `permission_invalidate`, eller spelarens operatörsnivå ändras, skickar servern ett nytt träd till hen. Konsolen och RCON kan köra varje globalt kommando, oavsett dess nod, och inget regionkommando.
 
 Svar cachas i varje region resten av ticken, så att kontrollera samma nod för samma spelare igen är billigt.
+
+### Minecrafts kommandon {#minecrafts-commands}
+
+Med `player_set_permissions` kan en plugin som har `player_admin` även ge spelare Minecrafts egna kommandon, och ta ifrån dem de kommandon som alla har. Noderna heter som i Paper: `minecraft.command.` och kommandot, till exempel `minecraft.command.time`. Det gäller även `minecraft.command.op`: den som får den kan köra `/op` och göra sig själv till operatör. Ge bara `player_admin` till pluginer som du litar på med det. Som standard räcker `player_admin` för alla kommandon, som på Paper. Med `require-trusted-plugins=true` räknas en nod för ett av Minecrafts kommandon, eller `minecraft.commandblock`, som satts till true bara om den kommer från en plugin som också har `session_op`. Att ta ifrån någon ett kommando kräver även då bara `player_admin`, och loggen säger en gång vilken plugin som behöver tilldelningen.
+
+- Ett kommando som kräver en operatörsnivå är för spelare med nivån eller noden. En operatör förlorar ingenting när noden tas bort.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` och `/list` kräver ingen nivå. När en plugin säger något om deras nod avgör noden ensam, även för operatörer. `/tell` och `/w` följer `minecraft.command.msg`, och `/help` följer `bukkit.command.help`.
+- Efter `execute run` behöver ett kommando sin egen nod. Selektorer som `@a` kräver `minecraft.command.selector`.
+- Några få andra noder räknas också, för spelare utan nivån: `minecraft.commandblock` för att ändra och förstöra kommandoblock i kreativt läge, `minecraft.debugstick` för felsökningspinnen där, `minecraft.debugstick.always` för att använda den i alla lägen och `minecraft.nbt.place` för att placera en monsterframkallare med dess data. `minecraft.nbt.copy` gäller att plocka ett block med dess data, vilket alla kan tills det tas ifrån dem. `minecraft.admin.command_feedback` avgör ensam vem som får veta vilka kommandon andra kör.
+
+En spelare som ingen plugin säger något om har de kommandon som operatörsnivån ger. Det en plugin säger gäller från nästa kommando som spelaren skriver. Klienten får inte sina kommandon på nytt för det: det gör [handlingen](entities.md#acts) `commands`.
 
 ## Anrop {#calls}
 
@@ -269,7 +283,9 @@ Svar cachas i varje region resten av ticken, så att kontrollera samma nod för 
 | `permission_register_namespace(prefix, granted_to)` | Sätter standardvärdet för varje nod under `prefix`, även sådana som används först senare, som `homes.warp.spawn` under `homes.warp`. Själva prefixet omfattas inte. Det gäller tills pluginen laddas ur. Global instans, bara i laddningsfasen. | `bad_argument` för ett prefix som inte är pluginens id eller under det, ett över 126 byte eller ett standardvärde över 5. `wrong_phase` efter laddningen. |
 | `permission_check(player, node)` | Om spelaren har noden: 1 för ja, 0 för nej. Den frågar behörighetsleverantören, om det finns ett anspråk på en, och går annars efter standardvärdet och spelarens operatörsnivå. Region, global instans och nät. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `denied` inne i en behörighetsleverantörs egen kontroll. |
 | `player_set_permissions(player, nodes)` | Ger en spelare noder eller tar dem från spelaren, vad något annat än säger. `nodes` är en NBT-samling med en byte för varje, 1 eller 0. Den ersätter allt pluginen har sagt om spelaren tidigare, så en tom samling tar tillbaka det. Är pluginer oense gäller det senaste anropet. Det varar tills spelaren lämnar servern eller pluginen laddas om. Region eller global instans. Kräver `player_admin`. | `bad_argument` för en ogiltig nod. `budget_exceeded` vid fler än 4096 noder. `stale_handle` för en spelare som är borta. |
+| `permission_answers(on)` | Får servern att fråga pluginen om noder som den inte har sagt något om med `player_set_permissions`, eller att sluta fråga. En annan plugins `permission_check` i global- eller server-omfånget väntar då på svaret, som pluginen ger i ett anrop av typen `provider` med mål 0, på samma sätt som en behörighetsleverantör. En kontroll i en region väntar aldrig. Svaret gäller tills pluginen säger något om spelaren igen. Om flera pluginer anropar den här tillfrågas den sista. Region eller global instans. Kräver `player_admin`. | |
+| `permission_nodes(seen)` | Noderna som pluginer har registrerat och de som deras kommandon kräver, var och en med sin `PermissionDefault`, och en `version`. Skickas den som `seen` nästa gång utelämnas noderna om inget har ändrats. Region, global instans och nät. | |
 
-Där flera gäller vinner det som `player_set_permissions` säger om spelaren, sedan behörighetsleverantörens svar, sedan nodens egen registrering, sedan det längsta prefixet.
+Där flera gäller vinner det som `player_set_permissions` säger om spelaren, sedan svaret från pluginen som anropade `permission_answers`, sedan behörighetsleverantörens, sedan nodens egen registrering, sedan det längsta prefixet.
 
 Referens: [command](api/command.md), [permission](api/permission.md).

@@ -32,6 +32,7 @@ Um cliente consultou o estado do servidor na lista. Alterar os campos muda a res
 | `sample` | `list:str` | sim | Os nomes que um cliente mostra ao passar o ponteiro sobre o número de jogadores. São enviados os primeiros 100, de até 256 bytes cada. |
 | `hide_players` | `bool` | sim | Se os números e os nomes são omitidos, de modo que os clientes mostram `???`. |
 | `icon` | `str` | sim | Um ícone mostrado no lugar do ícone do servidor: um PNG de 64 por 64 em base64. É omitido até que um manipulador dê um. Um vazio não mostra nenhum, e um que não seja base64 ou passe de 64 KiB não muda nada. Opcional. |
+| `contact` | `str` | sim | Como falar com quem cuida do servidor, `status-contact-details` em `server.properties`. Vazio se não houver, e um com mais de 1 KiB não muda nada. Adicionado no Calcite 1.23. |
 
 ## pre_auth
 
@@ -73,6 +74,7 @@ Um jogador entrou e já está no mundo. Para jogadores transferidos em uma reini
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de entrada. Se omitida, nenhuma é enviada. Opcional. |
+| `to_player` | `bool` | sim | Nunca é enviado. Defina como true para que a mensagem chegue também ao jogador que entrou, a quem, do contrário, como no jogo base, ela não é enviada. Desde a 1.23. Opcional. |
 
 ## player_quit
 
@@ -86,6 +88,7 @@ Um jogador saiu.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de saída. Se omitida, nenhuma é enviada. Opcional. |
+| `kicked` | `bool` | não | Se ele sai porque foi expulso. Omitido nos outros casos. Desde a 1.23. Opcional. |
 
 ## player_kick
 
@@ -100,6 +103,8 @@ Um jogador está sendo expulso. Cancelar faz com que ele permaneça no servidor.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `reason` | `text` | sim | O motivo exibido ao jogador. |
 | `by_plugin` | `bool` | não | Se um plugin pediu isso com `player_kick`, e não `/kick`. Desde a 1.23. |
+| `leave_message` | `text` | sim | O que é dito aos outros quando ele sai. Enquanto um plugin com `whole_world` está carregado, o nome não tem nada em que clicar, como no Paper. Se omitido, ninguém é avisado. Desde a 1.23. Opcional. |
+| `cause` | `str` | não | Por quê: `command` para `/kick`, `plugin`, `ban` para `/ban`, `ip_ban` para `/ban-ip`, `whitelist` quando o jogador não está em uma whitelist aplicada, `idle` quando ficou tempo demais sem fazer nada, ou `flying`, quando o servidor expulsa quem flutua por tempo demais. Todos, exceto os dois primeiros, só vêm enquanto um plugin com `whole_world` está carregado. Desde a 1.23. Opcional. |
 
 ## player_move_block
 
@@ -131,6 +136,9 @@ Um jogador está prestes a se teletransportar.
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
+| `gateway` | `block_pos` | não | O portal de passagem do End que o leva, no mundo em que ele está. Enviado por hosts a partir da 1.23. Opcional. |
+| `yaw` | `f32` | sim | Para onde ele vai olhar, em graus. Com `facing` no `/tp`, ele só se vira depois de chegar, então é para onde ele olha antes disso. Enviado por hosts a partir da 1.23. Opcional. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo ele vai olhar, em graus. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## player_change_world
 
@@ -258,6 +266,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.23. |
+| `data` | `nbt` | sim | O que a entidade de bloco dele vai ter, como o item dá e como `block_entity_nbt_read` mostraria. Falta em um bloco sem uma. O que um manipulador define é dado a ela quando o bloco está colocado. O `id`, `x`, `y` e `z` dela não podem ser mudados. Desde a 1.23. Opcional. |
 
 ## item_drop
 
@@ -272,6 +281,7 @@ Um jogador está largando um item. Cancelar mantém o item onde estava. O que um
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha de itens largada. |
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como `entity_nbt_read` daria, mas sem a pilha. As mudanças são mescladas nela quando ela surge. O `id`, o `UUID` e o `Pos` não podem ser mudados. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir: ela sai do inventário e nada surge. Cancelar vem antes disso. Opcional. |
 
@@ -695,6 +705,8 @@ A fase de processamento do mundo de um tick terminou, em cada região e na fase 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `tick` | `i64` | não | O tempo de jogo. |
+| `took` | `i64` | não | Quanto o tick durou até agora, em nanossegundos. Adicionado no Calcite 1.23. |
+| `left` | `i64` | não | Quanto falta para o próximo tick, em nanossegundos. Menor que 0 se ele já está atrasado. Adicionado no Calcite 1.23. |
 
 ## datapack_reload
 
@@ -834,6 +846,9 @@ Um jogador pediu sugestões de um comando. O host envia as primeiras 1000 que re
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `command` | `str` | não | O que o jogador digitou, sem a barra inicial. |
 | `suggestions` | `list:str` | sim | As sugestões. Cada uma substitui o mesmo trecho do comando. |
+| `from` | `i32` | sim | Onde essa parte começa em `command`, em unidades UTF-16. Ela fica sempre dentro do comando. Adicionado no Calcite 1.23. |
+| `length` | `i32` | sim | O comprimento dessa parte, em unidades UTF-16. Adicionado no Calcite 1.23. |
+| `tooltips` | `list:nbt` | sim | O que o cliente mostra sobre a sugestão sob o ponteiro: uma lista de compounds, cada um com a sugestão em `text` e um componente de texto em `tooltip`. As que não têm dica não aparecem. Adicionado no Calcite 1.23. |
 
 ## virtual_interact
 
@@ -1132,7 +1147,7 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
 | `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
-| `cooldown_ticks` | `i32` | sim | Para um uso substituído, 0 significa sem recarga e 1 a 72000 é a duração em ticks para o grupo de recarga do item. |
+| `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
 | `block` | `block_pos` | não | O bloco ao seu alcance para o qual olha, atrás de qualquer entidade. Desde a 1.23. Opcional. |
 | `face` | [`enum:Face`](types.md#face) | não | A face dele para a qual olha. Desde a 1.23. Opcional. |
 | `at` | `vec3` | não | Para que parte dele olha, como um lugar no mundo. Desde a 1.23. Opcional. |
@@ -1274,7 +1289,7 @@ Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
-| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco ou uma estocada que também atinge a entidade. Adicionado no Calcite 1.23. Opcional. |
+| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco que também atinge a entidade. A estocada de uma lança o é para cada entidade que atinge, logo antes de feri-la. Adicionado no Calcite 1.23. Opcional. |
 
 ## player_boxes_changed
 
@@ -1405,7 +1420,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 
 ## entity_combust
 
-Uma criatura ou um jogador pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
+Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1450,6 +1465,7 @@ Um jogador está prestes a tosquiar uma criatura. Cancelar deixa a criatura e a 
 | `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
 | `item` | `item` | não | A tesoura. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
+| `items` | `list:item` | sim | O que sai dela. |
 
 ## player_bed
 
@@ -1655,7 +1671,7 @@ Um cliente em jogo anunciou canais de dados personalizados que não tinha, ou re
 
 ## unknown_command
 
-Um jogador, o console ou o RCON deu um comando que ninguém conhece, ou só o começo de um, e está prestes a ser avisado. Se a mensagem for alterada, ele recebe essa em vez da do servidor, e se for omitida, não recebe nada.
+Um jogador, o console, o RCON, um bloco de comando ou um carrinho com um deu um comando que ninguém conhece, ou só o começo de um, e está prestes a ser avisado. Se a mensagem for alterada, ele recebe essa em vez da do servidor, e se for omitida, não recebe nada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1663,10 +1679,14 @@ Um jogador, o console ou o RCON deu um comando que ninguém conhece, ou só o co
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | O jogador, omitido para o console e o RCON. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, omitido para todos os outros. Opcional. |
 | `command` | `str` | não | O comando, sem a `/`. |
 | `message` | `text` | sim | O que é dito. Opcional. |
 | `rcon` | `bool` | não | Se veio pelo RCON. Omitido nos demais casos. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do bloco de comando ou do carrinho. Omitido para todos os outros. Opcional. |
+| `pos` | `block_pos` | não | O bloco de comando. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
+| `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. Opcional. |
 
 ## commands_sent
 
@@ -1680,7 +1700,7 @@ O cliente de um jogador está prestes a receber os comandos que mostra e complet
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `commands` | `list:str` | sim | Os nomes dos comandos, sem a `/`. |
-| `trees` | `list:nbt` | sim | Os argumentos que o cliente mostra dos seus comandos no lugar daqueles com que foram registrados: uma lista, vazia no início, à qual se adicionam compostos de `commands`, os handles deles, e `nodes`. Sem nós, o cliente não mostra nenhum deles. O servidor continua lendo cada comando como foi registrado. |
+| `trees` | `list:nbt` | sim | Os argumentos que o cliente mostra dos seus comandos no lugar daqueles com que foram registrados: uma lista, vazia no início, à qual se adicionam compostos de `commands`, os handles deles, e `nodes`. Sem nós, o cliente não mostra nenhum deles. Um nó com `names` é mostrado como os comandos com esses nomes, sejam de quem forem e existam ou não. O servidor continua lendo cada comando como foi registrado. |
 
 ## client_options
 
@@ -2038,7 +2058,7 @@ Um funil, um carrinho com funil, um liberador ou um fabricador está prestes a m
 
 ## hopper_pickup
 
-Um funil está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
+Um funil, ou um carrinho com um, está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2047,7 +2067,8 @@ Um funil está prestes a recolher um item que está sobre ele ou acima dele. Can
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
-| `pos` | `block_pos` | não | O funil. |
+| `pos` | `block_pos` | não | O funil, ou o bloco em que o carrinho está. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com funil, quando não é um bloco. Opcional. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade do item. |
 | `item` | `item` | não | A pilha dela. |
 
@@ -2679,7 +2700,7 @@ As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sai
 
 ## world_load
 
-Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso.
+Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso. Se o mundo já tiver sido fechado até lá, nem este evento nem `world_unload` dispara.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2836,7 +2857,7 @@ Um bloco musical está prestes a tocar ou um sino a soar, ou um sino que soou mo
 | `instrument` | `str` | sim | O instrumento de um bloco musical, como o estado de bloco dele o chama, por exemplo `harp`. Opcional. |
 | `note` | `i32` | sim | A nota dele, de 0 a 24. Opcional. |
 | `side` | [`enum:Face`](types.md#face) | não | O lado em que um sino é atingido. Opcional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | não | Os saqueadores que vão brilhar. Opcional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | sim | Os saqueadores que vão brilhar. Só ficam os que já estavam entre eles. Opcional. |
 | `source` | `str` | não | O tipo da entidade que toca um sino, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem o toca, como um composto com o `uuid` em quatro inteiros. Opcional. |
 
@@ -2884,6 +2905,7 @@ O modo de jogo de um jogador está prestes a mudar. Cancelar o deixa no modo em 
 | `from` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que está. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | não | O modo de jogo em que vai ficar. |
 | `cause` | `str` | não | O motivo: `command`, `switcher` para o menu do próprio cliente, `default` para um modo de jogo em que o servidor coloca todos, `hardcore` para uma morte no modo hardcore, ou `plugin`. |
+| `message` | `text` | sim | O que é dito a quem deu o comando se for cancelado. Sem ele, nada é dito. Opcional. |
 
 ## player_jump
 
@@ -2917,6 +2939,7 @@ Um jogador que está planando está prestes a usar um foguete para ir mais rápi
 | `item` | `item` | não | A pilha de onde vem o foguete. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
 | `uuid` | `str` | não | O UUID que o foguete terá como entidade. Ele ainda não está no mundo. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. |
 | `nbt` | `nbt` | não | O que o foguete vai salvar. |
 | `spends` | `bool` | sim | Se o foguete é tirado da pilha. |
 
@@ -2932,6 +2955,7 @@ Um ovo que um jogador jogou acertou alguma coisa, choque ou não.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | Quem o jogou. |
 | `uuid` | `str` | não | O UUID do ovo como entidade. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes o conheciam. |
 | `nbt` | `nbt` | não | O que o ovo salva. |
 | `hatches` | `bool` | sim | Se alguma coisa choca. |
 | `count` | `i32` | sim | Quantos chocam, no máximo 127. |
@@ -3001,7 +3025,7 @@ O servidor está prestes a recusar o movimento de um jogador e mandá-lo de volt
 
 ## player_velocity
 
-O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava.
+O servidor está prestes a dizer ao cliente de um jogador como ele se move, como depois de um golpe, uma explosão ou um empurrão de um plugin. Cancelar não avisa o cliente, que continua como estava. O servidor mantém o movimento e pergunta de novo a cada tick com o que resta dele, até que não seja cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3011,6 +3035,7 @@ O servidor está prestes a dizer ao cliente de um jogador como ele se move, como
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `velocity` | `vec3` | sim | O movimento dele, em blocos por tick. |
+| `before` | `vec3` | não | O que era antes do golpe em questão. Omitido para todo o resto. Opcional. |
 
 ## player_riptide
 
@@ -3028,7 +3053,7 @@ Um jogador solta um tridente com Correnteza e está prestes a ser lançado. O cl
 
 ## advancement_done
 
-Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos são avisados. Progressos que só dão receitas também chegam aqui.
+Um jogador concluiu um progresso. Em seguida recebe as recompensas, e depois todos são avisados. Progressos que só dão receitas também chegam aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3038,7 +3063,7 @@ Um jogador concluiu um progresso e já recebeu as recompensas. Em seguida, todos
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `advancement` | `str` | não | O ID do progresso. |
-| `message` | `text` | sim | O que é dito a todos. Omitido se ninguém for avisado. Opcional. |
+| `message` | `text` | sim | O que é dito a todos. Omitido se o progresso não for anunciado. Também está aqui quando a regra do jogo `show_advancement_messages` está desativada, e então ninguém é avisado. Opcional. |
 
 ## advancement_criterion
 
@@ -3286,7 +3311,7 @@ Um barco ou um carrinho de mina teve seu tick, tenha se movido ou não. Dispara 
 
 ## entity_track
 
-Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Cancelar o primeiro a esconde dele, e o evento dispara de novo a cada tick em que ela está escondida. O segundo não pode ser cancelado e não dispara para uma entidade que não está mais no mundo.
+Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Dispara ao fim do tick, e é então que ela é mostrada. Cancelar o primeiro a esconde dele até que ele tenha ficado fora do alcance dela. O segundo não pode ser cancelado. Ele também dispara para a que foi escondida assim e para a que não está mais no mundo, mas não quando o próprio jogador sai.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3297,6 +3322,7 @@ Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista de
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
 | `on` | `bool` | não | True quando ele está prestes a vê-la, false quando deixa de vê-la. |
+| `gone` | `nbt` | não | O que a entidade era, se ela não está mais no mundo: uma lista com um compound, com `entity`, `world` e `body`, seus dados salvos. Opcional. |
 
 ## equipment_change
 
@@ -3357,7 +3383,7 @@ Uma criatura está prestes a morrer, a menos que um totem da imortalidade a salv
 
 ## object_damage
 
-Uma entidade que não está viva, como um item no chão, um orbe de experiência ou um cristal do End, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs, suportes de armadura e jogadores disparam `entity_damage`. Cancelar a deixa sem dano.
+Uma entidade que não está viva, como um item no chão, um orbe de experiência, um cristal do End, um projétil de shulker ou um suporte de armadura, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs e jogadores disparam `entity_damage`. Um suporte de armadura também o dispara com dano que não faz nada a ele, mas não com `/kill` nem com o vazio. Cancelar a deixa sem dano.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3395,7 @@ Uma entidade que não está viva, como um item no chão, um orbe de experiência
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
-| `amount` | `f32` | sim | O dano. Um cristal do End some seja qual for. |
+| `amount` | `f32` | sim | O dano. Um cristal do End ou um projétil de shulker some seja qual for. Para um suporte de armadura só importa se é 0, que não faz nada a ele. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## slime_pieces
@@ -3399,8 +3425,42 @@ Um item está prestes a cair de um jogador que morreu, sem que ele o largue: o q
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha. |
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como em `item_drop`. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir. Cancelar vem antes disso. Opcional. |
+
+## armor_stand_death
+
+Um suporte de armadura está prestes a quebrar ou a ser morto. Ele ainda está com o que veste. Cancelar o deixa como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O suporte de armadura. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
+| `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
+| `drops` | `list:item` | sim | O que cai: o próprio suporte quando um jogador ou uma flecha o quebra, depois o que ele veste. Vazio quando ele é morto ou quando um jogador no modo Criativo o quebra. O que a tabela de saque dele tiver cai à parte. |
+| `xp` | `i32` | sim | A experiência que ele deixa, 0 a menos que um handler a defina. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
+
+## block_fall
+
+Um bloco está prestes a cair: areia, cascalho, uma bigorna, um andaime, uma estalactite e similares. O bloco em queda que resulta dele ainda não existe, e `entity_spawn` avisa dele. Cancelar deixa o bloco como está, até que algo ao lado dele mude. `entity_change_block` avisa quando ele se assenta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 238 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID de estado de bloco em execução que cai. |
+| `left` | `u32` | não | O ID de estado de bloco em execução que ele deixa, ar ou água. |
 
 ## player_join_place
 
@@ -3454,6 +3514,52 @@ Um cliente enviou o que seu jogador escreveu no editor de uma placa. É disparad
 | `pos` | `block_pos` | não | Onde a placa está, segundo o cliente dele. |
 | `front` | `bool` | não | Se é a frente da placa. |
 | `lines` | `nbt` | não | `lines`, as quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
+
+## player_entering
+
+A configuração de um jogador terminou e ele está prestes a entrar. O evento começa cancelado, com o motivo do servidor, se o servidor o recusar agora: por um banimento feito ou uma vaga ocupada desde o login. Cancelar o recusa com o motivo; desfazer o cancelamento o deixa passar pela verificação que o recusou, e as outras verificações do servidor continuam valendo. Ele também é recusado se um handler não chegou a rodar. Não é disparado para um jogador mantido por um reinício a quente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 243 | 1.23 | net | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
+| `reason` | `text` | sim | Por que ele é recusado, se for cancelado. |
+| `waived` | `text` | não | Por que o servidor o teria recusado se um plugin não o tivesse deixado passar por essa verificação em `player_login`. Opcional. |
+
+## block_command
+
+Um bloco de comando, ou um carrinho com um, está prestes a executar o comando dele. Cancelar impede que ele rode, com 0 sucessos. Alterar `command` exige `console`, e sem ele retorna `missing_capability`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 244 | 1.23 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está. |
+| `pos` | `block_pos` | não | O bloco de comando. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
+| `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. |
+| `command` | `str` | sim | O comando como está escrito, com ou sem uma `/` na frente. |
+
+## player_lunge
+
+Um jogador está prestes a dar uma investida com a lança, depois do que a estocada em si fez. Cancelar o deixa onde está, sem o desgaste, a exaustão e o som da investida.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 247 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `power` | `i32` | sim | A força dela: o nível do encantamento da lança. O empurrão e a exaustão crescem com ele. Qualquer número serve: 0 não o empurra, e um menor o empurra para trás. |
 
 ## block_shear
 
@@ -3686,6 +3792,87 @@ O ovo de dragão está prestes a aparecer, quando o primeiro dragão morre.
 | `was` | `u32` | não | O ID de estado de bloco em tempo de execução que tem agora. |
 | `state` | `u32` | sim | O ID de estado de bloco em tempo de execução que terá. |
 
+## block_break_block
+
+A água que entra ou um pistão quebra um bloco, e o que ele solta está prestes a sair.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que quebra. |
+| `state` | `u32` | não | O ID de estado de bloco em tempo de execução dele. |
+| `from` | `block_pos` | não | A água ou o pistão que o quebra. |
+| `items` | `list:item` | sim | O que ele solta. |
+
+## block_act
+
+Um bloco faz sozinho algo que nenhum outro evento avisa. Só `bloom` pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco, ou em `bloom` o lugar de onde a carga parte. |
+| `what` | `str` | não | `beacon_on` e `beacon_off` quando um sinalizador começa e para de funcionar, `dispense_fail` para um ejetor ou liberador vazio, ou `bloom` para um catalisador de sculk que absorve uma carga. |
+| `effect` | `bool` | sim | Se o clique de `dispense_fail` é ouvido. Opcional. |
+| `from` | `block_pos` | não | O catalisador de `bloom`. Opcional. |
+| `charge` | `i32` | sim | A carga de `bloom`, no máximo 1000. Opcional. |
+
+## block_can_build
+
+Um jogador tenta colocar um bloco, e o servidor já sabe se ele cabe. Dispara antes de `block_place`, e também quando o bloco não cabe.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | Onde ele vai. |
+| `state` | `u32` | não | O ID do estado de bloco em execução. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. |
+| `allowed` | `bool` | sim | Se ele pode ir ali. |
+
+## block_crack
+
+As rachaduras de um bloco que alguém minera, ou de uma porta que um zumbi quebra, mudam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `stage` | `i32` | não | Até onde foi, de 0 a 10, ou -1 quando as rachaduras somem. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que o minera. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura que o quebra. Opcional. |
+
+## spawn_change
+
+O ponto de surgimento de um mundo mudou de lugar, ou um plugin o colocou onde já estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está agora. |
+| `was_world` | [`handle:world`](README.md#handles) | não | O mundo em que ele estava. |
+| `was` | `block_pos` | não | Onde ele estava. |
+| `was_yaw` | `f32` | não | Para que lado ele virava. |
+| `was_pitch` | `f32` | não | Quanto ele virava para cima ou para baixo. |
+
 ## brew_mix
 
 Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_mix_add` recebeu com `calcite:asks`. Uma resposta vale por um segundo para esse tipo de pilha nesse suporte.
@@ -3700,7 +3887,7 @@ Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_m
 | `pos` | `block_pos` | não | O suporte de poções. |
 | `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
 | `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
-| `item` | `item` | não | A pilha. |
+| `item` | `item` | não | A pilha. Falta para um lugar sem garrafa, que um preparo que termina também enche se a mistura aceitar. Opcional. |
 | `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |
 
 ## custom_click
@@ -3716,6 +3903,113 @@ Um cliente em jogo clicou em um texto ou em um botão de um diálogo cujo clique
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `id` | `str` | não | O ID do clique. |
 | `payload` | `nbt` | não | O que o clique leva, uma tag de qualquer tipo. Os campos de um diálogo chegam como um composto. Opcional. |
+
+## whitelist_toggled
+
+A lista de permissões está prestes a ser ativada ou desativada, com `/whitelist`, pelo servidor de gerenciamento ou por um plugin.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `on` | `bool` | não | Se depois está ativada. |
+
+## whitelist_change
+
+Um jogador está prestes a entrar na lista de permissões ou sair dela, com `/whitelist`, pelo servidor de gerenciamento ou por um plugin. Cancelar deixa a lista como está. Não dispara quando o arquivo é lido de novo nem quando a lista inteira é esvaziada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `name` | `str` | não | O nome dele, vazio se não for conhecido. |
+| `uuid` | `str` | não | O UUID dele, em minúsculas e com hífens. |
+| `add` | `bool` | não | True se ele entra nela, false se sai. |
+
+## query
+
+Um programa pediu o estado do servidor pela consulta GameSpy4, que se ativa com `enable-query`. Mudar os campos muda a resposta. Um tick dispara no máximo 16, e um pedido além disso recebe a resposta do próprio servidor. O estado completo é guardado por 5 segundos, como o Minecraft faz, e enviado de novo sem perguntar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `address` | `str` | não | O endereço de onde veio. |
+| `full` | `bool` | não | Se pediu o estado completo. O básico não inclui `game_version`, `server_version`, `players` nem `plugins`. |
+| `motd` | `str` | sim | A mensagem do dia. |
+| `game_version` | `str` | sim | A versão do Minecraft. |
+| `map` | `str` | sim | O nome do mundo. |
+| `online` | `i32` | sim | O número de jogadores. |
+| `max_players` | `i32` | sim | Quantos jogadores cabem. |
+| `port` | `i32` | sim | A porta do servidor. |
+| `host` | `str` | sim | O endereço do servidor. |
+| `server_version` | `str` | sim | O programa do servidor e a versão dele. Vazio se `query-plugins` está desativado ou não há plugins. |
+| `players` | `list:str` | sim | Os nomes dos jogadores. |
+| `plugins` | `list:str` | sim | Os plugins, cada um com o nome, um espaço e a versão. |
+
+## connection_configured
+
+Um cliente terminou a configuração, menos o lugar do jogador no mundo, que é preparado em seguida. Um plugin que ativa `hold` segura o cliente aqui até chamar `connection_go_on`. Se vários plugins o seguram, ele segue quando todos soltarem. Um plugin que é desativado ou recarregado solta todas as conexões que segurava. O servidor continua enviando keep-alives e desconecta um cliente que não responde. Um cliente segurado não está online nem conta para `max-players`, que é verificado no login e de novo quando o jogador entra. Se um cliente fica seguro por 5 minutos, o log avisa uma vez.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
+| `hold` | `bool` | sim | Se este plugin segura a conexão. Cada plugin recebe false no começo. |
+
+## configuration_click
+
+Um cliente em configuração clicou em um botão de um diálogo cujo clique é do tipo `custom`. No jogo é `custom_click`. O próprio cliente envia o ID e os dados, então nenhum deles prova o que foi mostrado ao jogador.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
+| `id` | `str` | não | O ID do clique. |
+| `payload` | `nbt` | não | O que o clique leva, uma tag de qualquer tipo. Os campos de um diálogo chegam como um composto. Opcional. |
+
+## cookie_answer
+
+Um cliente respondeu sobre um cookie que este plugin pediu com `connection_act`. Nenhum outro plugin fica sabendo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração ou no jogo. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador da conexão. Em configuração ele ainda não está online. |
+| `key` | `str` | não | A chave do cookie. |
+| `value` | `nbt` | não | O que o cookie contém, uma matriz de bytes. Falta se o cliente não o tem. Opcional. |
+
+## code_of_conduct
+
+Um cliente em configuração está prestes a receber o código de conduta, que o jogador precisa aceitar para entrar. Também dispara se o servidor não tem nenhum, para que um handler possa dar um.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão, em configuração. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está entrando. Ele ainda não está online. |
+| `text` | `str` | sim | O texto, no idioma do cliente se o servidor o tiver. Falta se o servidor não tem nenhum. Um vazio não pede nada, e um com mais de 32767 caracteres não muda nada. Opcional. |
 
 ## bundle_select
 
@@ -3935,7 +4229,7 @@ Um jogador abriu ou fechou um livro de receitas, ou mudou se ele mostra só o qu
 
 ## compost
 
-Um item está prestes a entrar em uma composteira, de um jogador, um aldeão ou um funil. Cancelar deixa o item e a composteira como estão. O de um funil não pode ser cancelado, porque o item já saiu dele.
+Um item está prestes a entrar em uma composteira, de um jogador ou um funil. Cancelar deixa o item e a composteira como estão. O de um funil não pode ser cancelado, porque o item já saiu dele. O que um fazendeiro coloca não é avisado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3947,5 +4241,20 @@ Um item está prestes a entrar em uma composteira, de um jogador, um aldeão ou 
 | `pos` | `block_pos` | não | A composteira. |
 | `item` | `item` | não | O item. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador de quem vem. Opcional. |
-| `entity` | [`handle:entity`](README.md#handles) | não | O aldeão de quem vem. Opcional. |
 | `levels` | `i32` | sim | Quantas camadas acrescenta. Com 0 o item some e a composteira fica como está. |
+
+## dispenser_shear
+
+Um ejetor está prestes a tosquiar uma criatura à sua frente. Cancelar deixa a criatura e a tesoura como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O ejetor. |
+| `item` | `item` | não | A tesoura. |
+| `items` | `list:item` | sim | O que sai dela. |

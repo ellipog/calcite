@@ -1,10 +1,14 @@
 /// Completions of a converted plugin on a live server, as recorded on Paper 26.4.1 (CAL-2835): of 1,500
 /// names with 1,425 different ones a client gets 1,000, each once and by name ignoring capitals, whatever it
 /// typed, from a command's completer and from Paper's event. The command map gives them all as they are.
+/// And what a client is shown at all: a command of a class of the plugin's own that decides by itself who may use it,
+/// and one with two permissions to choose from, are only in the tree of who may, as they join too. What Paper's event
+/// gives where nothing else does is for the last word.
 module test.plugin_java_completions
 
-import protocol.play.{ServerboundCommandSuggestion}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundCommands, NodeKind, ServerboundCommandSuggestion}
 import protocol.state.{State}
+import protocol.wire.{Reader}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
 import test.support.hostile.{packet}
@@ -21,7 +25,28 @@ api-version: '1.21'
 commands:
   names: {}
   event: {}
+  either:
+    permission: names.one;names.two
 endfile
+# As ACF's commands: it has no permission, and says itself who may use it.
+class probe/Own extends org/bukkit/command/Command
+method <init> ()V public
+aload_0
+ldc text "own
+invokespecial org/bukkit/command/Command.<init> (Ljava/lang/String;)V
+return
+end
+method testPermissionSilent (Lorg/bukkit/command/CommandSender;)Z public
+aload_1
+ldc text "names.own
+invokeinterface org/bukkit/command/CommandSender.hasPermission (Ljava/lang/String;)Z
+ireturn
+end
+method execute (Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z public
+iconst_1
+ireturn
+end
+endclass
 class probe/Main extends org/bukkit/plugin/java/JavaPlugin implements org/bukkit/event/Listener
 method <init> ()V public
 aload_0
@@ -35,6 +60,15 @@ invokeinterface org/bukkit/Server.getPluginManager ()Lorg/bukkit/plugin/PluginMa
 aload_0
 aload_0
 invokeinterface org/bukkit/plugin/PluginManager.registerEvents (Lorg/bukkit/event/Listener;Lorg/bukkit/plugin/Plugin;)V
+aload_0
+invokevirtual probe/Main.getServer ()Lorg/bukkit/Server;
+invokeinterface org/bukkit/Server.getCommandMap ()Lorg/bukkit/command/CommandMap;
+ldc text "names
+new probe/Own
+dup
+invokespecial probe/Own.<init> ()V
+invokeinterface org/bukkit/command/CommandMap.register (Ljava/lang/String;Lorg/bukkit/command/Command;)Z
+pop
 return
 end
 # For i from 1,499 down: k = i % 1425, and "N" or "n" before it, with a capital for each third.
@@ -87,14 +121,25 @@ ldc text "completer
 invokestatic java/util/List.of (Ljava/lang/Object;)Ljava/util/List; interface
 areturn
 end
-# Those of /event are the event's, which leaves out the completer's.
+# Those of /event are the event's, which leaves out the completer's. /own has a space, as ACF gives where there's nothing.
 method typed (Lcom/destroystokyo/paper/event/server/AsyncTabCompleteEvent;)V public
 annotation Lorg/bukkit/event/EventHandler;
 aload_1
 invokevirtual com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.getBuffer ()Ljava/lang/String;
 ldc text "/event
 invokevirtual java/lang/String.startsWith (Ljava/lang/String;)Z
+ifne names
+aload_1
+invokevirtual com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.getBuffer ()Ljava/lang/String;
+ldc text "/own
+invokevirtual java/lang/String.startsWith (Ljava/lang/String;)Z
 ifeq over
+aload_1
+ldc text " 
+invokestatic java/util/List.of (Ljava/lang/Object;)Ljava/util/List; interface
+invokevirtual com/destroystokyo/paper/event/server/AsyncTabCompleteEvent.setCompletions (Ljava/util/List;)V
+return
+label names
 aload_1
 aload_0
 invokevirtual probe/Main.names ()Ljava/util/List;
@@ -124,6 +169,46 @@ ireturn
 end
 endclass
 "#
+
+// Which of those commands the player `at` was last shown, and whether they were shown any commands.
+fn shown(s: mut Server, at: usize) -> List<String> {
+    s.rig.tick_n(3)
+    var names = List<String>()
+    for (name, body) in s.sent(at) {
+        if name != "commands" { continue }
+        names = ["told"]
+        var r = Reader.new(body.copy())
+        for node in ClientboundCommands.read(mut r)!.nodes {
+            if let NodeKind.Literal(word) = node.kind {
+                if ["own", "names:own", "either", "names:either", "names"].any(|n| n == word) { names.push(word.copy()) }
+            }
+        }
+    }
+    names.sort()
+    return names
+}
+
+// Has `name` join, and gives which commands they're shown by that.
+fn joins(s: mut Server, name: str) -> List<String> {
+    let at = s.rig.configure(String(name))
+    s.rig.clients[at].play_bytes = some([])
+    s.rig.finish_join(at)
+    return shown(mut s, at)
+}
+
+// Where the suggestions for `line` start, how much they stand for, and what they are.
+fn suggested(s: mut Server, at: usize, line: str) -> String {
+    s.rig.send(at, packet(ServerboundCommandSuggestion { request: 4, command: String(line) }, State.Play))
+    s.rig.tick_n(2)
+    var out = String("no answer")
+    for (name, body) in s.sent(at) {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        let got = ClientboundCommandSuggestions.read(mut r)!
+        out = "{got.start}+{got.length} {got.suggestions.map(|x| "'{x.text}'").join(" ")}"
+    }
+    return out
+}
 
 pub fn main() {
     let calx = test_calx() ?? String()
@@ -157,8 +242,38 @@ pub fn main() {
     }
     must(s.run(ann, "names"), "the map has 1500 from n74")
 
+    // Ann, an operator, has what nobody says a default for. Bob has none of it.
+    s.rig.console("op Ann")
+    let hers = shown(mut s, ann)
+    let all_of_them: String = "Ann is shown {hers}"
+    s.want(hers == ["either", "names", "names:either", "names:own", "own", "told"], all_of_them)
+    let bob = s.join("Bob")
+    // As he joined he was sent it before this keeps what he's sent, so once more.
+    s.rig.console("op Bob")
+    s.rig.console("deop Bob")
+    let his = shown(mut s, bob)
+    let one_of_them: String = "Bob is shown {his}"
+    s.want(his == ["names", "told"], one_of_them)
+
+    // At the end of what's typed, and for a word that's begun, all of it.
+    for (line, want) in [("/own word ", "10+0 ' '"), ("/own wor/d", "5+5 ' '")] {
+        let got = suggested(mut s, ann, line)
+        let what: String = "{line}: {got}"
+        s.want(got == want, what)
+    }
+
+    // Both are shown the same as they come back, before they do anything.
+    for (at, name, want) in [(ann, "Ann", hers.copy()), (bob, "Bob", his.copy())] {
+        s.rig.net.close(s.rig.clients[at].conn)
+        s.rig.clients[at].closed = true
+        s.rig.tick_n(3)
+        let again = joins(mut s, name)
+        let as_before: String = "{name} joins again and is shown {again}"
+        s.want(again == want, as_before)
+    }
+
     s.stop()
-    assert(s.faults.is_empty(), "faults: {s.faults}")
+    s.all_well()
     remove_dir_all(dir)!
     println("ok")
 }

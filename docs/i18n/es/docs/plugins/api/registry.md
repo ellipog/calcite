@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 Resultado: `bytes`. Un compuesto NBT con `recipe`, su ID, `result`, la pila que hace, y `remaining`, las pilas que quedan en la cuadrícula por casilla, como los cubos vacíos.
 
+## advancement_load
+
+Añade un progreso mientras el servidor está en marcha. El resto de la llamada puede leerlo y concederlo, y los clientes se enteran al terminar el tick, con el aviso si para entonces se ha concedido. `keep` indica si el mundo lo conserva, en su paquete de datos `bukkit`, como hace Paper. Uno que no se conserva sigue ahí hasta `/reload` o un reinicio. `conflict` si ya hay uno con ese ID y `bad_argument` si no es un progreso o, con `keep`, si su ID no puede ser el nombre de un archivo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `str` | Su ID. El espacio de nombres predeterminado es `minecraft`. |
+| `json` | `str` | El progreso, tal como lo tiene el archivo de un paquete de datos. |
+| `keep` | `bool` | Si el mundo lo conserva. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## advancement_remove
+
+Quita un progreso de lo que el mundo conserva para `advancement_load`. Como en Paper, sigue ahí hasta `/reload` o un reinicio, así que todavía se le puede conceder a un jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `id` | `str` | Su ID. El espacio de nombres predeterminado es `minecraft`. |
+
+Resultado: `bool`. Si el mundo lo conservaba.
+
 ## brew_mix_add
 
 Añade una mezcla para los soportes para pociones mientras el servidor funciona. Usa una unidad del ingrediente y convierte cada botella que acepta en el resultado. Las mezclas van antes que las recetas, primero la última añadida. No están en la lista de recetas, pero `recipe_read` y `recipe_remove` aceptan sus ID. Permanece hasta un reinicio, `brew_mix_remove` o una recarga de los plugins. `conflict` si ya hay una mezcla o una receta con su ID y `bad_argument` si no es una mezcla.
@@ -221,7 +259,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la mezcla, en cualquier espacio de nombres. |
-| `mix` | `bytes` | Un compuesto NBT con `input`, lo que va en las casillas de las botellas, `ingredient` y `result`, una pila de objetos completa con cualquier componente. Los dos primeros son un ingrediente como los que acepta `recipe_add`, o `calcite:asks` para que el evento `brew_mix` pregunte por cada pila. |
+| `mix` | `bytes` | Un compuesto NBT con `input`, lo que va en las casillas de las botellas, `ingredient` y `result`, una pila de objetos completa con cualquier componente. Los dos primeros son un ingrediente como los que acepta `recipe_add`, o `calcite:asks` para que el evento `brew_mix` pregunte por cada pila. Las casillas dejan entrar objetos y no pilas, así que con `calcite:asks` di cuáles en `input_items` e `ingredient_items`, cada uno también un ingrediente. Sin el segundo una mezcla nunca se prepara, a no ser que otra receta acepte el objeto del ingrediente. |
 
 Devuelve 0 si la operación se completa correctamente.
 
@@ -256,3 +294,40 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 Devuelve 0 si la operación se completa correctamente.
+
+## data_pack_file
+
+Pone un archivo en un paquete de datos propio del plugin, que se carga después de los paquetes del mundo y de la carpeta `data` del plugin. Puede añadir entradas a cualquier registro y etiqueta de cualquier espacio de nombres, y cambiar lo que tiene el juego. El paquete se crea de nuevo cada vez que se carga el plugin, así que da todos los archivos cada vez. Con el servidor en marcha, el plugin solo se puede recargar si da los mismos archivos. Devuelve `bad_argument` si la ruta o el JSON no son válidos, con el motivo en `last_error`. Devuelve `denied` sin la capacidad `console` para lo que puede ejecutar comandos: `function`, `structure`, `worldgen`, `trial_spawner` y las etiquetas de funciones. Si el paquete no se puede leer al iniciar el servidor, este desactiva el plugin y se inicia sin él.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.23 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta del archivo en el paquete, como `data/my_plugin/enchantment/zap.json`. La carpeta de un overlay puede ir antes de `data`, y `pack.mcmeta` también es un archivo. |
+| `contents` | `bytes` | El contenido del archivo, de 16 MiB como máximo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## data_pack_read
+
+Lee los archivos JSON de una carpeta de los paquetes de datos que se cargan, antes que el mundo: el paquete propio de Minecraft, los del mundo y los de los plugins cargados antes que este. Lo que da este plugin aún no está. Devuelve `bad_argument` si no es una carpeta que pueda tener un paquete.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.23 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `folder` | `str` | La carpeta en cada espacio de nombres, como `tags/item` o `enchantment`. También cuentan las carpetas que contiene. |
+
+Resultado: `bytes`. Un compuesto NBT con una lista para el ID de cada archivo: el archivo tal como lo tiene cada paquete, como array de bytes, primero el del paquete más bajo.

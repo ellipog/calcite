@@ -206,6 +206,44 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 Resultat: `bytes`. En NBT-sammansättning med `recipe`, receptets ID, `result`, stapeln det ger, och `remaining`, staplarna som blir kvar i rutnätet efter plats, till exempel tomma hinkar.
 
+## advancement_load
+
+Lägger till ett framsteg medan servern körs. Resten av anropet kan läsa det och ge det, och klienterna får veta det när ticken är slut, med aviseringen om det har getts innan dess. `keep` säger om världen ska behålla det, i datapaketet `bukkit`, som Paper gör. Ett som inte behålls finns till `/reload` eller en omstart. `conflict` om det finns ett med samma id, och `bad_argument` om det inte är ett framsteg eller, med `keep`, om id:t inte kan vara ett filnamn.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.23 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Dess id. Namnrymden är som standard `minecraft`. |
+| `json` | `str` | Framsteget, som filen i ett datapaket har det. |
+| `keep` | `bool` | Om världen ska behålla det. |
+
+Returnerar 0 vid framgång.
+
+## advancement_remove
+
+Tar bort ett framsteg ur det som världen behåller för `advancement_load`. Som i Paper finns det kvar till `/reload` eller en omstart, så en spelare kan fortfarande få det.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.23 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `id` | `str` | Dess id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bool`. Om världen behöll det.
+
 ## brew_mix_add
 
 Lägger till en blandning för bryggställ medan servern körs. Den använder en av ingrediensen och gör varje flaska den tar till resultatet. Blandningar kommer före recept, den senast tillagda först. De finns inte i listan över recept, men `recipe_read` och `recipe_remove` tar deras ID:n. Den finns kvar till en omstart, `brew_mix_remove` eller en omladdning av pluginerna. `conflict` om det finns en blandning eller ett recept med samma ID, och `bad_argument` om det inte är en blandning.
@@ -221,7 +259,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Blandningens ID, i valfri namnrymd. |
-| `mix` | `bytes` | En NBT-sammansättning med `input`, det som går i flaskornas platser, `ingredient` och `result`, en hel föremålsstapel med valfria komponenter. De två första är en ingrediens så som `recipe_add` tar den, eller `calcite:asks` för att händelsen `brew_mix` ska fråga om varje stapel. |
+| `mix` | `bytes` | En NBT-sammansättning med `input`, det som går i flaskornas platser, `ingredient` och `result`, en hel föremålsstapel med valfria komponenter. De två första är en ingrediens så som `recipe_add` tar den, eller `calcite:asks` för att händelsen `brew_mix` ska fråga om varje stapel. Platserna släpper in föremål och inte staplar, så med `calcite:asks` säger du vilka i `input_items` och `ingredient_items`, som också är ingredienser. Utan den andra bryggs blandningen aldrig, om inte ett annat recept tar ingrediensens föremål. |
 
 Returnerar 0 vid framgång.
 
@@ -256,3 +294,40 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 Returnerar 0 vid framgång.
+
+## data_pack_file
+
+Lägger en fil i pluginens eget datapaket, som läses in efter världens paket och pluginens mapp `data`. Det kan lägga till i alla register och taggar i alla namnrymder, och ändra det spelet har. Paketet görs på nytt varje gång pluginen laddas, så ge alla filer varje gång. Medan servern kör kan pluginen bara laddas om ifall den ger samma filer. `bad_argument` om sökvägen eller JSON:en är fel, med orsaken i `last_error`. `denied` utan behörigheten `console` för sådant som kan köra kommandon: `function`, `structure`, `worldgen`, `trial_spawner` och taggar för funktioner. Om paketet inte går att läsa när servern startar stänger servern av pluginen och startar utan den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.23 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filens sökväg i paketet, till exempel `data/my_plugin/enchantment/zap.json`. En overlay-mapp kan stå före `data`, och `pack.mcmeta` är också en fil. |
+| `contents` | `bytes` | Det som står i filen, högst 16 MiB. |
+
+Returnerar 0 vid framgång.
+
+## data_pack_read
+
+Läser JSON-filerna i en mapp i de datapaket som läses in, innan världen gör det: Minecrafts eget paket, världens, och de från pluginer som laddats före den här. Det som den här pluginen ger finns inte där än. `bad_argument` om det inte är en mapp som ett paket kan ha.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.23 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `folder` | `str` | Mappen i varje namnrymd, till exempel `tags/item` eller `enchantment`. Mapparna i den räknas också. |
+
+Resultat: `bytes`. En NBT-compound med en lista för varje fils ID: filen så som varje paket har den, som en byte-array, det lägsta paketets först.

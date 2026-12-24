@@ -5,9 +5,12 @@ import jrt.addresses
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{new_byte_array}
 import jrt.component.{component_from_json}
-import jrt.classes.{DATE, ENTITY_TYPE, GAME_MODE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MATERIAL, STATISTIC, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{DATE, ENTITY_TYPE, EVENT_PRIORITY, GAME_MODE, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, MATERIAL, NULL_POINTER_EXCEPTION, OBJECT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_POST_RESPAWN_EVENT, PLAYER_RESPAWN_EVENT, STATISTIC, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.game.{json_of}
 import jrt.entity_host.{change_saved, put_entity}
+import jrt.entity_values
 import jrt.enums_bukkit.{constant_name, known, new_key}
+import jrt.events
 import jrt.experience
 import jrt.locations.{new_location, spot}
 import jrt.object.{text_of}
@@ -16,6 +19,7 @@ import jrt.player_bans
 import jrt.player_client
 import jrt.player_state
 import jrt.players
+import jrt.plugins
 import jrt.potions.{effect_ref}
 import jrt.respawns
 import jrt.sets
@@ -24,8 +28,9 @@ import jrt.spigot.{player_spigot}
 import jrt.stack.{Effect}
 import jrt.statistics
 import jrt.times.{millis_of}
+import jrt.view_distances
 import jrt.vm.{MESSAGE, Vm}
-import jrt.worlds.{world_ref}
+import jrt.worlds.{id_of, world_ref}
 import std.nbt.{Tag, parse_snbt}
 
 fn main() {
@@ -34,7 +39,9 @@ fn main() {
     chatting()
     points()
     smaller_things()
+    distances()
     coming_back()
+    back_in_the_call()
     asleep()
     not_here()
     counted()
@@ -95,11 +102,26 @@ fn the_list() {
     players.set_display_name(mut vm, bob, two)!
     let shown_name = players.get_display_name(mut vm, bob)!
     assert(shown_text(mut vm, shown_name) == "§cHi §lthere", "a name of two parts")
+    let coded = vm.new_text("§ca §lb https://example.org x§rz")
+    players.set_display_name_text(mut vm, bob, coded)!
+    let read = players.display_name(mut vm, bob)!
+    let json = json_of(vm, read)! ?? "none"
+    assert(json == #"{"extra":[{"color":"red","extra":[{"bold":true,"text":"b https://example.org x"}],"text":"a "},"z"],"text":""}"#, "{json}")
+    // In the list, a color that goes on is written again.
+    player_client.set_list_name_text(mut vm, bob, coded)!
+    let listed = player_client.list_name_text(mut vm, bob)!
+    assert(shown_text(mut vm, listed) == "§ca §c§lb §c§lhttps://example.org§c§l x§rz", shown_text(mut vm, listed))
+    // As in the name a plugin gives them, which nobody sees.
+    entity_values.set_saved_text(mut vm, "CustomName", bob, coded)!
+    let given_name = entity_values.saved_text(mut vm, "CustomName", bob)!
+    assert(shown_text(mut vm, given_name) == "§ca §c§lb §c§lhttps://example.org§c§l x§rz", shown_text(mut vm, given_name))
+    entity_values.set_saved_text(mut vm, "CustomName", bob, NULL)!
+    assert(entity_values.saved_component(mut vm, "CustomName", bob)! == NULL, "it's gone")
     player_client.set_list_name_text(mut vm, ann, NULL)!
     let back = player_client.list_name_text(mut vm, ann)!
     assert(shown_text(mut vm, back) == "Ann", "their own again")
     let told = done(mut vm)
-    assert(told.len() == 3 and told[0].starts_with("tab_name Ann name=") and told[2] == "tab_name Ann", "{told}")
+    assert(told.len() == 4 and told[0].starts_with("tab_name Ann name=") and told[3] == "tab_name Ann", "{told}")
 
     player_client.set_list_order(mut vm, ann, 7)!
     assert(player_client.list_order(vm, ann)! == 7 and player_client.list_order(vm, bob)! == 0, "their order")
@@ -109,12 +131,12 @@ fn the_list() {
         panic("an order below 0")
     }
 
-    assert(player_client.is_listed(vm, ann, bob)!, "listed to begin with")
+    assert(player_client.is_listed(mut vm, ann, bob)!, "listed to begin with")
     assert(not player_client.list_player(mut vm, ann, bob)!, "already listed")
     assert(player_client.unlist_player(mut vm, ann, bob)!, "taken off")
     assert(not player_client.unlist_player(mut vm, ann, bob)!, "already off")
-    assert(not player_client.is_listed(vm, ann, bob)! and player_client.is_listed(vm, bob, ann)!, "only for one")
-    assert(player_client.list_player(mut vm, ann, bob)! and player_client.is_listed(vm, ann, bob)!, "listed again")
+    assert(not player_client.is_listed(mut vm, ann, bob)! and player_client.is_listed(mut vm, bob, ann)!, "only for one")
+    assert(player_client.list_player(mut vm, ann, bob)! and player_client.is_listed(mut vm, ann, bob)!, "listed again")
 }
 
 fn their_client() {
@@ -126,8 +148,12 @@ fn their_client() {
     assert(player_client.health_scale(vm, ann)! == 40.0 and player_client.is_health_scaled(vm, ann)!, "scaled")
     player_client.set_health_scaled(mut vm, ann, false)!
     assert(player_client.health_scale(vm, ann)! == 40.0 and not player_client.is_health_scaled(vm, ann)!, "off, and the scale's kept")
-    for wrong in [0.0, -1.0, f64.NAN, f64.INFINITY] {
-        assert((match player_client.set_health_scale(mut vm, ann, wrong) { ok => false, err(_) => true }), "no scale of {wrong}")
+    for (wrong, text) in [(0.0, "Health value (0.0) must be greater than 0"), (-1.0, "Health value (-1.0) must be greater than 0"), (f64.NAN, "Health value (NaN) must be greater than 0")] {
+        if let err(e) = player_client.set_health_scale(mut vm, ann, wrong) {
+            throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, text)
+        } else {
+            panic("no scale of {wrong}")
+        }
     }
     shown.send_real_health(mut vm, ann)!
     assert(done(mut vm) == ["health_scale Ann scale=40.0f on=1b", "health_scale Ann on=0b", "show_health Ann"], "what the server's told")
@@ -139,11 +165,18 @@ fn their_client() {
     let there = new_location(mut vm, nether, (-3.5, 70.9, 12.2), 90.0, 0.0)
     player_client.set_compass_target(mut vm, ann, there)!
     let now = player_client.compass_target(mut vm, ann)!
-    assert(place(vm, now) == "-4.0 70.0 12.0" and vm.peek_r(now, 0) == nether, "its block")
+    let here = players.get_world(mut vm, ann)!
+    assert(place(vm, now) == "-4.0 70.0 12.0" and vm.peek_r(now, 0) == here and here != nether, "its block, in the world they're in")
     if let err(e) = player_client.set_compass_target(mut vm, ann, NULL) {
         throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Location cannot be null")
     } else {
         panic("a compass to nowhere")
+    }
+    let lost = new_location(mut vm, NULL, (1.0, 2.0, 3.0), 0.0, 0.0)
+    if let err(e) = player_client.set_compass_target(mut vm, ann, lost) {
+        throws(mut vm, e, NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.craftbukkit.CraftWorld.getHandle()\" because the return value of \"org.bukkit.Location.getWorld()\" is null")
+    } else {
+        panic("a compass to no world")
     }
     _ = done(mut vm)
 
@@ -171,6 +204,8 @@ fn their_client() {
         pressed.push(player_client.is_pressed(vm, n, keys)!)
     }
     assert(pressed == [true, false, false, false, true, true, false], "forward, jump and sneak")
+    let printed = player_client.input_text(mut vm, keys)!
+    assert(vm.text(printed)! == "CraftInput\{Input[forward=true, backward=false, left=false, right=false, jump=true, shift=true, sprint=false]\}", "printed")
 
     // A cookie.
     let key = new_key(mut vm, "a", "b")
@@ -198,7 +233,7 @@ fn their_client() {
 
     // Whom they look through.
     if let err(e) = player_client.set_spectator_target(mut vm, ann, seen) {
-        throws(mut vm, e, ILLEGAL_STATE_EXCEPTION, "Player must be in spectator mode")
+        throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "Player must be in spectator mode")
     } else {
         panic("a player who isn't a spectator")
     }
@@ -278,7 +313,11 @@ fn smaller_things() {
         player_state.set_arrows(mut vm, o, 3)!
         player_state.set_stingers(mut vm, o, 2)!
         assert(player_state.arrows(mut vm, o)! == 3 and player_state.stingers(mut vm, o)! == 2, "three arrows and two stingers")
-        assert((match player_state.set_arrows(mut vm, o, -1) { ok => false, err(_) => true }), "fewer than none")
+        if let err(e) = player_state.set_arrows(mut vm, o, -1) {
+            throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, "New arrow amount must be non-negative")
+        } else {
+            panic("fewer than none")
+        }
     }
 
     assert(player_state.attack_period(mut vm, ann)! == 5.0, "a fist's five ticks")
@@ -294,6 +333,29 @@ fn smaller_things() {
     player_state.set_warden(mut vm, "cooldown", ann, 0)!
     player_state.set_warden(mut vm, "level", ann, 9)!
     assert(player_state.warden(mut vm, "level", ann)! == 4 and player_state.warden(mut vm, "cooldown", ann)! == 0, "four at most")
+}
+
+fn distances() {
+    var vm = server()
+    let ann = players.exactly_named(mut vm, "Ann")
+    for (name, to) in [("view-distance", 12), ("simulation-distance", 7)] {
+        vm.host.set_to.insert(String(name), Tag.Int(to))
+    }
+    let id = players.uuid_of(vm, ann)!.text()
+    assert(view_distances.get_distance(mut vm, ann)! == 12 and view_distances.get_simulated(mut vm, ann)! == 7, "the server's")
+    vm.host.bodies.answers.insert("{id} get_state", parse_snbt("\{view_chunks:5,simulation_chunks:3\}")!)
+    assert(view_distances.get_distance(mut vm, ann)! == 5 and view_distances.get_simulated(mut vm, ann)! == 3, "their own")
+    view_distances.set_distance(mut vm, ann, 8)!
+    view_distances.set_simulated(mut vm, ann, 4)!
+    view_distances.set_simulated(mut vm, ann, -1)!
+    assert(done(mut vm) == ["view_distance Ann chunks=8", "simulation_distance Ann chunks=4", "simulation_distance Ann chunks=0"], "what the server's asked for")
+    for n in [1, 33, 0] {
+        if let err(e) = view_distances.set_simulated(mut vm, ann, n) {
+            throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, match n { 1 => "The simulation distance has to be from 2 to 32, or -1, not 1", 33 => "The simulation distance has to be from 2 to 32, or -1, not 33", _ => "The simulation distance has to be from 2 to 32, or -1, not 0" })
+        } else {
+            panic("{n} is taken")
+        }
+    }
 }
 
 fn coming_back() {
@@ -324,7 +386,59 @@ fn coming_back() {
     _ = done(mut vm)
     let theirs = player_spigot(mut vm, ann)!
     respawns.respawn(mut vm, theirs)!
-    assert(done(mut vm) == ["respawn Ann"], "back to life")
+    assert(done(mut vm) == ["respawn Ann ask=1b"], "back to life")
+}
+
+// What a listener hears of a player who comes back, with where they are by then and how they are, and has
+// them come back in the nether.
+fn hears(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_at(event)
+    let who = vm.peek_r(event, 1)
+    let at = try players.get_location(mut vm, who)
+    let world = try id_of(vm, vm.peek_r(at, 0))
+    var line = "{vm.class_name(class)} in {world}"
+    if class != PLAYER_CHANGED_WORLD_EVENT {
+        let why = vm.peek_r(event, 3)
+        line = "{line} {try constant_name(vm, why)} bed {vm.peek_i(event, 2)}"
+    }
+    if class == PLAYER_RESPAWN_EVENT {
+        let nether = world_ref(mut vm, "minecraft:the_nether")
+        let there = new_location(mut vm, nether, (7.0, 80.0, 9.0), 0.0, 0.0)
+        try events.set_respawn_location(mut vm, event, there)
+    }
+    vm.host.done.push(line)
+}
+
+fn back_in_the_call() {
+    var vm = server()
+    vm.resources.insert("plugin.yml", "name: Back\nversion: '1'\nmain: a.Main\n".to_bytes())
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, plugin)!
+    plugins.load(mut vm, plugin)
+    assert(plugins.enable(mut vm, plugin), "the plugin is enabled")
+    let ann = players.exactly_named(mut vm, "Ann")
+    let who = players.uuid_of(vm, ann)!
+    for class in [PLAYER_RESPAWN_EVENT, PLAYER_CHANGED_WORLD_EVENT, PLAYER_POST_RESPAWN_EVENT] {
+        let kind = vm.class_object(class)
+        let (listener, executor) = (vm.new_object(OBJECT), vm.new_object(OBJECT))
+        let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+    vm.hooks.execute_event = hears
+    _ = done(mut vm)
+    vm.host.bodies.answers.insert("{who.text()} comeback", parse_snbt("\{dimension:\"minecraft:overworld\",pos:[I;1,64,1],kind:\"bed\"\}")!)
+    let theirs = player_spigot(mut vm, ann)!
+    respawns.respawn(mut vm, theirs)!
+    let told = done(mut vm)
+    let wanted: List<str> = [
+        "respawn Ann ask=1b",
+        "org.bukkit.event.player.PlayerRespawnEvent in minecraft:overworld PLUGIN bed 1",
+        "respawn Ann go=1b world=\"minecraft:the_nether\" at=[7.0d,80.0d,9.0d]",
+        "org.bukkit.event.player.PlayerChangedWorldEvent in minecraft:the_nether",
+        "com.destroystokyo.paper.event.player.PlayerPostRespawnEvent in minecraft:the_nether PLUGIN bed 1",
+    ]
+    assert(told == wanted.map(|l| String(l)), "{told}")
+    assert(vm.asked_back.is_empty() and vm.came_back.is_empty(), "all told")
 }
 
 fn asleep() {
@@ -354,6 +468,8 @@ fn asleep() {
     } else {
         panic("asleep in another world")
     }
+    vm.host.bodies.players[who.text()].body.pose = "sleeping"
+    assert(not players.teleport(mut vm, ann, here)!, "they sleep on")
     respawns.set_sleep_ignored(mut vm, ann, true)!
     assert(respawns.is_sleep_ignored(vm, ann)!, "the night passes without them")
     assert(done(mut vm) == ["sleep Ann pos=[I;4,64,9] forced=1b", "sleep_ignored Ann on=1b"], "what the server's told")
@@ -397,6 +513,15 @@ fn counted() {
     for (takes, statistic, of) in [("nothing", mined, NULL), ("material", deaths, stone), ("entity", mined, pig), ("nothing", NULL, NULL)] {
         if let ok(_) = count_of(mut vm, takes, ann, statistic, of) {
             panic("a statistic that isn't about that")
+        }
+    }
+    let (diamond, water) = (known(mut vm, MATERIAL, "DIAMOND"), known(mut vm, MATERIAL, "WATER"))
+    let used = known(mut vm, STATISTIC, "USE_ITEM")
+    for (statistic, of, text) in [(mined, diamond, "Material DIAMOND must be a block"), (used, water, "Material WATER must be an item"), (mined, NULL, "Material cannot be null")] {
+        if let err(e) = statistics.get_of(mut vm, "material", ann, statistic, of) {
+            throws(mut vm, e, ILLEGAL_ARGUMENT_EXCEPTION, text)
+        } else {
+            panic("a statistic of what it doesn't count")
         }
     }
     assert((match statistics.set_plain(mut vm, ann, deaths, -1) { ok => false, err(_) => true }) and (match statistics.step_plain_by(mut vm, "more", ann, deaths, 0) { ok => false, err(_) => true }), "wrong counts")

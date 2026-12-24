@@ -1,0 +1,168 @@
+/// The order of what a converted plugin hears of TNT, creepers and falling blocks, and what's left when it
+/// calls each off (CAL-2835), as a running Paper 26.4.1 had it.
+module test.plugin_java_blasts
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String off
+field Creeper creeper
+enable
+  off = "nothing"
+on TNTPrimeEvent
+  log "lit", e.getCause(), e.getPrimingEntity()
+  e.setCancelled(off.equals("lit"))
+on EntitySpawnEvent
+  Entity x = e.getEntity()
+  if TNTPrimed.class.isInstance(x)
+    log "comes", x.isValid(), x.isDead()
+    e.setCancelled(off.equals("comes"))
+  end
+  if FallingBlock.class.isInstance(x)
+    log "comes", x.isValid(), x.isDead()
+  end
+on ExplosionPrimeEvent
+  Entity x = e.getEntity()
+  log "goes off", x.getType(), e.getRadius(), e.getFire(), x.isValid(), x.isDead()
+  e.setCancelled(off.equals("goes"))
+on EntityExplodeEvent
+  Entity x = e.getEntity()
+  log "breaks", x.getType(), e.getYield(), e.getExplosionResult(), x.isValid(), x.isDead()
+  e.setCancelled(off.equals("breaks"))
+on EntityChangeBlockEvent
+  log "changes", e.getBlock().getType(), e.getTo(), e.getEntity().isValid()
+  e.setCancelled(off.equals("changes"))
+on EntityRemoveEvent
+  EntityType t = e.getEntity().getType()
+  if List.of(EntityType.TNT, EntityType.CREEPER, EntityType.FALLING_BLOCK).contains(t)
+    log "goes", t, e.getCause()
+  end
+command offnothing
+  off = "nothing"
+command offlit
+  off = "lit"
+command offcomes
+  off = "comes"
+command offgoes
+  off = "goes"
+command offbreaks
+  off = "breaks"
+command offchanges
+  off = "changes"
+command creeper
+  World w = Bukkit.getWorlds().get(0) as World
+  creeper = w.spawn(new Location(w, 30.5, 100.0, 0.5), Creeper.class) as Creeper
+  creeper.setAI(false)
+  creeper.ignite()
+  log "ignited", creeper.isIgnited(), creeper.getMaxFuseTicks()
+command fuse
+  log "fuse", creeper.isIgnited(), creeper.isValid()
+command explodes
+  creeper.explode()
+  log "still", creeper.isValid()
+"#
+
+// What the plugin logs in the `ticks` after `line` is typed at the console.
+fn heard(s: mut Server, line: String, ticks: i32) -> List<String> {
+    s.listen()
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.map(|l| l.trim_prefix("[blasts] ").copy())
+}
+
+fn is_there(s: mut Server, what: str) -> bool {
+    return answer_fast(mut s.rig, "execute if {what}").contains("passed")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Blasts.jar")
+    write(jar, plugin_jar("Blasts", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "blasts.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    let ready: List<str> = [
+        "gamemode creative Ann", "gamerule spawn_mobs false", "gamerule block_drops false", "tp Ann 30 100 12",
+        "fill 20 98 -10 40 99 14 obsidian", "fill 20 100 -10 40 108 14 air",
+    ]
+    for line in ready { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+
+    let whole: List<str> = [
+        "lit REDSTONE null", "comes false false", "goes off TNT 4.0 false true false", "breaks TNT 1.0 DESTROY true false", "goes TNT EXPLODE",
+    ]
+    let rounds: List<(str, List<str>, str, str)> = [
+        ("nothing", whole.copy(), "block 30 100 2 air", "it breaks the glass"),
+        ("breaks", whole.copy(), "block 30 100 2 glass", "it breaks nothing"),
+        ("goes", [whole[0], whole[1], whole[2], whole[4]], "block 30 100 2 glass", "it doesn't go off"),
+        ("comes", [whole[0], whole[1]], "block 30 100 0 air", "neither the block nor the entity is left"),
+        ("lit", [whole[0]], "block 30 100 0 tnt", "the block stays"),
+    ]
+    for (off, should, left, what) in rounds {
+        let ready_again: List<str> = ["offnothing", "fill 20 100 -10 40 108 8 air", "kill @e[type=tnt]", "setblock 30 100 2 glass", "setblock 30 100 0 tnt"]
+        for line in ready_again { s.rig.console(line) }
+        s.rig.console("off{off}")
+        s.rig.tick_n(1)
+        let told_of = heard(mut s, "setblock 30 100 -1 redstone_block", 90)
+        s.want(told_of == should.map(|l| String(l)), "with {off} called off: {told_of}")
+        let is_left = is_there(mut s, left)
+        s.want(is_left, "with {off} called off, {what}")
+    }
+
+    // A creeper that's kept from it starts over each 30 ticks, as somebody is near, and isn't ignited any more.
+    for line in ["fill 20 100 -10 40 108 8 air", "offgoes"] { s.rig.console(line) }
+    s.rig.tick_n(1)
+    let lit = heard(mut s, "creeper", 100)
+    let again = "goes off CREEPER 3.0 false true false"
+    s.want(lit == [String("ignited true 30"), String(again), String(again), String(again)], "each 30 ticks: {lit}")
+    let after = heard(mut s, "fuse", 1)
+    s.want(after == [String("fuse false true")], "it isn't lit, and it's there: {after}")
+    // Unlike on Paper, the plugin's call is over before it goes off.
+    let asked = heard(mut s, "explodes", 1)
+    s.want(asked == [String("still true"), String(again)], "a plugin's own is called off too: {asked}")
+    let unlit = heard(mut s, "fuse", 1)
+    s.want(unlit == [String("fuse false true")], "and it isn't lit after that: {unlit}")
+    s.rig.console("offnothing")
+    let gone = heard(mut s, "explodes", 1)
+    s.want(gone == [String("still true"), String(again), String("breaks CREEPER 0.33333334 DESTROY_WITH_DECAY false true"), String("goes CREEPER EXPLODE")], "and then it goes: {gone}")
+
+    // Sand that falls three blocks, that's kept from it, and that's kept from being a block again.
+    for line in ["fill 20 100 -10 40 108 8 air", "gamerule block_drops true"] { s.rig.console(line) }
+    s.rig.tick_n(1)
+    let falls = heard(mut s, "setblock 30 103 0 sand", 30)
+    s.want(falls == [String("changes SAND AIR false"), String("comes false false"), String("changes AIR SAND true"), String("goes FALLING_BLOCK DESPAWN")], "it falls: {falls}")
+    let is_sand = is_there(mut s, "block 30 100 0 sand")
+    s.want(is_sand, "it's a block again")
+    s.rig.console("setblock 30 100 0 air")
+    s.rig.console("offchanges")
+    let stays = heard(mut s, "setblock 30 103 0 sand", 30)
+    let is_up = is_there(mut s, "block 30 103 0 sand")
+    s.want(stays == [String("changes SAND AIR false")] and is_up, "it stays up: {stays}")
+    s.rig.console("setblock 30 103 0 air")
+    s.rig.tick_n(1)
+    let lands = heard(mut s, "summon falling_block 30.5 102.0 4.5 \{BlockState:\"minecraft:gravel\",Time:1,DropItem:1b\}", 30)
+    s.want(lands == [String("comes false false"), String("changes AIR GRAVEL true"), String("goes FALLING_BLOCK DESPAWN")], "it lands: {lands}")
+    let is_nothing = is_there(mut s, "block 30 100 4 air") and not is_there(mut s, "entity @e[type=item]")
+    s.want(is_nothing, "neither a block nor an item is left")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

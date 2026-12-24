@@ -1,0 +1,238 @@
+module jrt.boot_data
+
+import std.json.{Json, parse}
+
+// The game's data while bootstrappers change it: the tags of a registry as the data packs have them, what plugins
+// add to them before and after each is only its entries, and the files for the plugins' own pack that make it so. It
+// knows nothing of the machine.
+
+/// What a tag holds: an entry by its ID, or another tag by its ID with a `#` before it. One that isn't required may be
+/// missing.
+pub struct Held {
+    pub id: String
+    pub is_required: bool = true
+}
+
+impl Held {
+    fn json(self) -> Json {
+        if self.is_required { return Json.Str(self.id.copy()) }
+        var m = LinkedMap<String, Json>()
+        m.insert("id", Json.Str(self.id.copy()))
+        m.insert("required", Json.Bool(false))
+        return Json.Object(m)
+    }
+}
+
+/// The tags of one registry.
+pub struct Tags {
+    // What each has, in the packs' order and then the plugins'.
+    all: LinkedMap<String, List<Held>> = LinkedMap()
+    // What plugins added to one, and those they set anew.
+    added: LinkedMap<String, List<Held>> = LinkedMap()
+    anew: LinkedMap<String, bool> = LinkedMap()
+    // Each tag's entries alone, once `flatten` has worked them out, and the same for what plugins did to those.
+    entries: LinkedMap<String, List<String>> = LinkedMap()
+    late: LinkedMap<String, List<String>> = LinkedMap()
+    late_anew: LinkedMap<String, bool> = LinkedMap()
+}
+
+fn keys<V>(m: LinkedMap<String, V>) -> List<String> {
+    var out: List<String> = []
+    for (id, _) in m { out.push(id.copy()) }
+    return out
+}
+
+fn whole(id: String) -> String {
+    if let rest = tag_name(id) { return "#{whole(rest)}" }
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+// The tag's ID in `#id`.
+fn tag_name(id: String) -> String? {
+    return if id.starts_with("#") { some(id[1..].copy()) } else { none }
+}
+
+/// The tags in the files of `tags/<registry>`: for each ID, what each pack has, the lowest pack's first. What isn't a
+/// tag's file is left out, which the server says as it reads it.
+pub fn read_tags(files: List<(String, List<String>)>) -> Tags {
+    var out = Tags {}
+    for (id, texts) in files {
+        var held: List<Held> = []
+        for text in texts {
+            let ok(file) = parse(text) else continue
+            if (file.get("replace") ?? Json.Null).as_bool() ?? false { held.clear() }
+            let Json.Array(values) = file.get("values") ?? Json.Null else continue
+            for v in values {
+                if let Json.Str(one) = v {
+                    held.push(Held { id: whole(one) })
+                } else if let Json.Str(one) = v.get("id") ?? Json.Null {
+                    held.push(Held { id: whole(one), is_required: (v.get("required") ?? Json.Null).as_bool() ?? true })
+                }
+            }
+        }
+        out.all.insert(id.copy(), held)
+    }
+    return out
+}
+
+impl Tags {
+    pub fn ids(self) -> List<String> {
+        return keys(self.all)
+    }
+
+    pub fn get(self, id: String) -> List<Held>? {
+        return if let held = self.all.find(id) { some(held.copy()) } else { none }
+    }
+
+    pub fn add(mut self, id: String, more: List<Held>) {
+        var held: List<Held> = self.get(id) ?? List<Held>()
+        held.extend(more.copy())
+        self.all.insert(id.copy(), held)
+        var had: List<Held> = if let a = self.added.find(id) { a.copy() } else { [] }
+        had.extend(more.copy())
+        self.added.insert(id.copy(), had)
+    }
+
+    pub fn set(mut self, id: String, to: List<Held>) {
+        self.all.insert(id.copy(), to.copy())
+        self.added.insert(id.copy(), to.copy())
+        self.anew.insert(id.copy(), true)
+    }
+
+    /// Works out each tag's entries, each once. One that needs a tag there isn't isn't there itself, as in the game.
+    pub fn flatten(mut self) {
+        self.entries = LinkedMap()
+        for id in self.ids() {
+            var on_the_way: List<String> = []
+            if let entries = self.entries_of(id, mut on_the_way) { self.entries.insert(id.copy(), entries) }
+        }
+    }
+
+    fn entries_of(self, id: String, on_the_way: mut List<String>) -> List<String>? {
+        let held = self.all.find(id) else return none
+        // One that has itself in it is none.
+        if on_the_way.contains(id) { return none }
+        on_the_way.push(id.copy())
+        var seen = Set<String>()
+        var out: List<String> = []
+        for h in held {
+            var these: List<String> = [h.id.copy()]
+            if let name = tag_name(h.id) {
+                if let under = self.entries_of(name, mut on_the_way) {
+                    these = under
+                } else if h.is_required {
+                    _ = on_the_way.pop()
+                    return none
+                } else {
+                    continue
+                }
+            }
+            for one in these {
+                if not seen.contains(one) {
+                    seen.insert(one.copy())
+                    out.push(one.copy())
+                }
+            }
+        }
+        _ = on_the_way.pop()
+        return some(out)
+    }
+
+    pub fn flat_ids(self) -> List<String> {
+        return keys(self.entries)
+    }
+
+    pub fn flat(self, id: String) -> List<String>? {
+        return if let e = self.entries.find(id) { some(e.copy()) } else { none }
+    }
+
+    pub fn flat_add(mut self, id: String, more: List<String>) {
+        var entries: List<String> = self.flat(id) ?? List<String>()
+        entries.extend(more.copy())
+        self.entries.insert(id.copy(), entries)
+        var had: List<String> = if let l = self.late.find(id) { l.copy() } else { [] }
+        had.extend(more.copy())
+        self.late.insert(id.copy(), had)
+    }
+
+    pub fn flat_set(mut self, id: String, to: List<String>) {
+        self.entries.insert(id.copy(), to.copy())
+        self.late.insert(id.copy(), to.copy())
+        self.late_anew.insert(id.copy(), true)
+    }
+
+    // Whether the tag `id` has one in it, at any depth, that plugins changed after each was only its entries.
+    fn has_late(self, id: String, depth: usize = 0) -> bool {
+        if self.late.is_empty() { return false }
+        let held = self.all.find(id) else return false
+        return held.any(|h| {
+            if let name = tag_name(h.id) { self.late.contains(name) or (depth < 64 and self.has_late(name, depth + 1)) } else { false }
+        })
+    }
+
+    /// The files that have the server make them so, by the tags' IDs.
+    ///
+    /// What's changed after each tag is only its entries isn't in the tags that have it in them. In a data pack it
+    /// would be, so those get a file with the entries they had.
+    pub fn files(self) -> List<(String, String)> {
+        var out: List<(String, String)> = []
+        var ids = keys(self.added)
+        for id in keys(self.late) { if not ids.contains(id) { ids.push(id.copy()) } }
+        for id in keys(self.all) { if not ids.contains(id) and self.has_late(id) { ids.push(id.copy()) } }
+        for id in ids {
+            var values: List<Json> = []
+            var is_anew = self.anew.contains(id) or self.late_anew.contains(id)
+            if self.late_anew.contains(id) {
+                if let l = self.late.find(id) { values = l.map(|e| Json.Str(e.copy())) }
+            } else if self.has_late(id) {
+                is_anew = true
+                values = (self.flat(id) ?? List<String>()).map(|e| Json.Str(e.copy()))
+            } else {
+                if let held = self.added.find(id) { values = held.map(|h| h.json()) }
+                if let more = self.late.find(id) { values.extend(more.map(|e| Json.Str(e.copy()))) }
+            }
+            var m = LinkedMap<String, Json>()
+            if is_anew { m.insert("replace", Json.Bool(true)) }
+            m.insert("values", Json.Array(values))
+            out.push((id.copy(), "{Json.Object(m)}"))
+        }
+        return out
+    }
+}
+
+/// What plugins make while the server has read none of its data yet.
+pub struct BootData {
+    /// The tags they looked at or changed, by their registry's ID.
+    pub tags: LinkedMap<String, Tags> = LinkedMap()
+    /// The files of their pack, by their paths in it.
+    pub files: LinkedMap<String, String> = LinkedMap()
+    /// The entries the data packs have, by their registry's ID, once they're read: each one's file, as the highest pack has
+    /// it, in Paper's order, which goes by the path and then the namespace.
+    pub entries: LinkedMap<String, List<(String, String)>> = LinkedMap()
+}
+
+/// The files of a registry's folder in that order.
+pub fn in_paths_order(files: List<(String, List<String>)>) -> List<(String, String)> {
+    var out: List<(String, String, String, String)> = []
+    for (id, texts) in files {
+        let (namespace, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+        if not texts.is_empty() { out.push((path, namespace, id.copy(), texts[texts.len() - 1].copy())) }
+    }
+    out.sort_by(|a, b| (a.0.copy(), a.1.copy()).cmp((b.0.copy(), b.1.copy())))
+    return out.map(|o| (o.2.copy(), o.3.copy()))
+}
+
+/// Where a pack has the file of `id` in `folder`.
+pub fn path_in_pack(folder: String, id: String) -> String {
+    let (namespace, path) = whole(id).split_once(":") ?? (String("minecraft"), id.copy())
+    return "data/{namespace}/{folder}/{path}.json"
+}
+
+impl BootData {
+    /// Puts the files of the tags with the rest.
+    pub fn close(mut self) {
+        for (registry, tags) in self.tags {
+            for (id, text) in tags.files() { self.files.insert(path_in_pack("tags/{registry}", id), text.copy()) }
+        }
+    }
+}

@@ -1,8 +1,9 @@
 module jrt.gson
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.charsets.{text_of_units, units_of}
+import jrt.gson_reader.{Fault, Kind, Reader, Value}
 import jrt.classes.{BOOLEAN, BYTE, CHARACTER, COLLECTION, DOUBLE, EOFEXCEPTION, FLOAT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, INTEGER, JSON_ARRAY, JSON_ELEMENT, JSON_NULL, JSON_OBJECT, JSON_PRIMITIVE, JSON_SYNTAX_EXCEPTION, LAZILY_PARSED_NUMBER, LINKED_HASH_SET, LINKED_TREE_MAP_NODE, LONG, MALFORMED_JSON_EXCEPTION, MAP, MAP_ENTRY, NO_SUCH_METHOD_ERROR, NUMBER, NUMBER_FORMAT_EXCEPTION, SHORT, STRING, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.charsets.{text_of_units}
 import jrt.data.{Data}
 import jrt.object.{box_bool, box_double, box_int, box_long, hash_of, new_table, same, table_entries, text_of}
 import jrt.streams_io.{read_text}
@@ -13,371 +14,62 @@ import jrt.vm.{CAUSE, Vm}
 // lenient as `JsonParser`'s, and `Gson` to and from the tree, maps, lists and boxes. Making or
 // reading a plugin's own class needs its fields' names, which the machine doesn't have.
 
-const GUIDE: str = "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#"
-
 // Reading.
 
-/// What reads the words of JSON, for the tree here and for text components.
-pub struct Reader {
-    pub text: String
-    pub at: usize = 0
-    /// Where in the document it is, `$.a[0]`.
-    path: List<String> = ["$"]
-}
-
-pub enum Fault {
-    /// The text ends too early.
-    End
-    Bad(String)
-}
-
-const NOT_IN_WORDS: str = "/\\;#=\{\}[]:, \t\u{C}\r\n"
-
-impl Reader {
-    pub fn peek(self) -> u8 {
-        return if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0u8 }
-    }
-
-    // Goes past white space and comments, and gives what's next, or 0 at the end.
-    pub fn next(mut self) -> u8 ! Fault {
-        while self.at < self.text.len() {
-            let b = self.peek()
-            if b == b' ' or b == b'\n' or b == b'\r' or b == b'\t' {
-                self.at += 1
-            } else if b == b'#' {
-                self.skip_line()
-            } else if b == b'/' and self.text[self.at..].starts_with("//") {
-                self.skip_line()
-            } else if b == b'/' and self.text[self.at..].starts_with("/*") {
-                let end = self.text[self.at + 2..].find("*/") else fail Fault.Bad("Unterminated comment")
-                self.at += end + 4
-            } else {
-                return b
-            }
-        }
-        return 0
-    }
-
-    fn skip_line(mut self) {
-        while self.at < self.text.len() and self.peek() != b'\n' and self.peek() != b'\r' {
-            self.at += 1
-        }
-    }
-
-    // ` at line 1 column 5 path $.a`, as Gson says where it is.
-    fn place(self) -> String {
-        let done = self.text[..if self.at < self.text.len() { self.at } else { self.text.len() }].copy()
-        let line = done.split("\n").len()
-        let start = if let n = done.find_last("\n") { n + 1 } else { 0usize }
-        return " at line {line} column {done[start..].utf16_len() + 1} path {self.path.join("")}"
-    }
-
-    pub fn quoted(mut self, end: u8) -> String ! Fault {
-        self.at += 1
-        let from = self.at
-        while self.at < self.text.len() and self.peek() != end and self.peek() != b'\\' {
-            self.at += 1
-        }
-        if self.at >= self.text.len() {
-            fail Fault.Bad("Unterminated string")
-        }
-        if self.peek() == end {
-            self.at += 1
-            return self.text[from..self.at - 1].copy()
-        }
-        // With escapes, which can be halves of a pair, it's put together as UTF-16.
-        var units = units_of(self.text[from..self.at].copy())
-        loop {
-            if self.at >= self.text.len() {
-                fail Fault.Bad("Unterminated string")
-            }
-            let b = self.peek()
-            if b == end {
-                self.at += 1
-                return text_of_units(units)
-            }
-            if b == b'\\' {
-                units.push(try self.escape())
-                continue
-            }
-            let run = self.at
-            while self.at < self.text.len() and self.peek() != end and self.peek() != b'\\' {
-                self.at += 1
-            }
-            units.extend(units_of(self.text[run..self.at].copy()))
-        }
-    }
-
-    fn escape(mut self) -> u16 ! Fault {
-        self.at += 2
-        if self.at > self.text.len() {
-            fail Fault.Bad("Unterminated escape sequence")
-        }
-        match self.text.byte_at(self.at - 1) {
-            b'u' => {
-                if self.at + 4 > self.text.len() {
-                    fail Fault.Bad("Unterminated escape sequence")
-                }
-                var v = 0u32
-                for i in 0usize..4 {
-                    let d = self.text.byte_at(self.at + i)
-                    let n = match d {
-                        b'0'..=b'9' => d - b'0',
-                        b'a'..=b'f' => d - b'a' + 10,
-                        b'A'..=b'F' => d - b'A' + 10,
-                        _ => fail Fault.Bad("Malformed Unicode escape \\u{hex_shown(self.text, self.at)}"),
-                    }
-                    v = v * 16 + u32(n)
-                }
-                self.at += 4
-                return u16.wrap(v)
-            },
-            b't' => return 9,
-            b'b' => return 8,
-            b'n' => return 10,
-            b'r' => return 13,
-            b'f' => return 12,
-            b'\n' => return 10,
-            b'\'' => return 0x27,
-            b'"' => return 0x22,
-            b'\\' => return 0x5C,
-            b'/' => return 0x2F,
-            _ => fail Fault.Bad("Invalid escape sequence"),
-        }
-    }
-
-    // A word without quotes, which is a string unless it's a number, `true`, `false` or `null`.
-    pub fn word(mut self) -> String {
-        let from = self.at
-        while self.at < self.text.len() and not (self.peek() < 0x80 and NOT_IN_WORDS.contains("{rune(self.peek())}")) {
-            self.at += 1
-        }
-        return self.text[from..self.at].copy()
-    }
-}
-
-// The four characters after `\u`, or as many as are whole.
-fn hex_shown(text: String, from: usize) -> String {
-    var out = String()
-    for r in text[from..].runes() {
-        if out.utf16_len() >= 4 {
-            break
-        }
-        out.push(r)
-    }
-    return out
-}
-
-/// Whether `s` is a number as JSON writes one.
-pub fn is_number(s: String) -> bool {
-    let b = s.to_bytes()
-    var i: usize = 0
-    if i < b.len() and b[i] == b'-' {
-        i += 1
-    }
-    let first = i
-    while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
-        i += 1
-    }
-    if i == first or (b[first] == b'0' and i > first + 1) {
-        return false
-    }
-    if i < b.len() and b[i] == b'.' {
-        i += 1
-        let part = i
-        while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
-            i += 1
-        }
-        if i == part {
-            return false
-        }
-    }
-    if i < b.len() and (b[i] == b'e' or b[i] == b'E') {
-        i += 1
-        if i < b.len() and (b[i] == b'+' or b[i] == b'-') {
-            i += 1
-        }
-        let power = i
-        while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
-            i += 1
-        }
-        if i == power {
-            return false
-        }
-    }
-    return i == b.len()
-}
-
-fn read_value(vm: mut Vm, r: mut Reader, depth: i32) -> Ref ! Fault {
-    let b = try r.next()
-    if b == b'"' or b == b'\'' {
-        let s = try r.quoted(b)
-        return new_string(mut vm, s)
-    }
-    if b == b'\{' or b == b'[' {
-        if depth >= 255 {
-            fail Fault.Bad("Nesting limit 255 reached")
-        }
-        r.at += 1
-        return if b == b'[' { try read_array(mut vm, mut r, depth) } else { try read_object(mut vm, mut r, depth) }
-    }
-    if b == 0 and r.at >= r.text.len() {
-        fail Fault.End
-    }
-    let w = r.word()
-    if w.is_empty() {
-        r.at += 1
-        fail Fault.Bad("Expected value")
-    }
-    return match w.to_lower_root() {
-        "null" => json_null(mut vm),
-        "true" | "false" => {
-            let v = box_bool(mut vm, w.to_lower_root() == "true")
-            new_primitive(mut vm, v)
+/// The tree of a value, as `jrt.gson_reader` read it.
+fn tree_of(vm: mut Vm, v: Value) -> Ref {
+    match v.kind {
+        Null => return json_null(mut vm),
+        Flag(on) => {
+            let boxed = box_bool(mut vm, on)
+            return new_primitive(mut vm, boxed)
         },
-        _ => if is_number(w) { new_number(mut vm, w) } else { new_string(mut vm, w) },
+        Number(text) => return new_number(mut vm, text),
+        Text(text) => return new_string(mut vm, text),
+        Array(all) => {
+            var items: List<Ref> = []
+            for one in all {
+                items.push(tree_of(mut vm, one))
+            }
+            let list = vm.new_list(items)
+            let array = vm.new_object(JSON_ARRAY)
+            vm.put_r(array, 0, list)
+            return array
+        },
+        Object(all) => {
+            let o = new_table(mut vm, JSON_OBJECT, true)
+            for (name, one) in all {
+                let made = tree_of(mut vm, one)
+                put_member(mut vm, o, name, made)
+            }
+            return o
+        },
     }
 }
 
-fn read_array(vm: mut Vm, r: mut Reader, depth: i32) -> Ref ! Fault {
-    var items: List<Ref> = []
-    r.path.push("[0]")
-    loop {
-        let b = try r.next()
-        if b == b']' {
-            r.at += 1
-            // A comma at the end leaves a null after it.
-            if not items.is_empty() {
-                items.push(json_null(mut vm))
-            }
-            break
-        }
-        if b == b',' or b == b';' {
-            r.at += 1
-            items.push(json_null(mut vm))
-            r.path[r.path.len() - 1] = "[{items.len()}]"
-            continue
-        }
-        items.push(try read_value(mut vm, mut r, depth + 1))
-        r.path[r.path.len() - 1] = "[{items.len()}]"
-        let after = try r.next()
-        if after == 0 and r.at >= r.text.len() {
-            fail Fault.End
-        }
-        r.at += 1
-        if after == b']' {
-            break
-        }
-        if after != b',' and after != b';' {
-            fail Fault.Bad("Unterminated array")
-        }
+fn read_document(vm: mut Vm, r: mut Reader) -> Ref ! Fault {
+    let v = (try r.document()) else return json_null(mut vm)
+    if v.kind != Kind.Null {
+        try r.finish()
     }
-    _ = r.path.pop()
-    let list = vm.new_list(items)
-    let array = vm.new_object(JSON_ARRAY)
-    vm.put_r(array, 0, list)
-    return array
-}
-
-fn read_object(vm: mut Vm, r: mut Reader, depth: i32) -> Ref ! Fault {
-    let o = new_table(mut vm, JSON_OBJECT, true)
-    r.path.push(".")
-    var first = true
-    loop {
-        let b = try r.next()
-        if b == b'\}' and first {
-            r.at += 1
-            break
-        }
-        first = false
-        var key = String()
-        if b == b'"' or b == b'\'' {
-            key = try r.quoted(b)
-        } else if b == 0 and r.at >= r.text.len() {
-            fail Fault.End
-        } else {
-            key = r.word()
-            if key.is_empty() {
-                r.at += 1
-                fail Fault.Bad("Expected name")
-            }
-        }
-        r.path[r.path.len() - 1] = ".{key}"
-        let mid = try r.next()
-        if mid == 0 and r.at >= r.text.len() {
-            fail Fault.End
-        }
-        r.at += 1
-        if mid == b'=' {
-            if r.peek() == b'>' {
-                r.at += 1
-            }
-        } else if mid != b':' {
-            fail Fault.Bad("Expected ':'")
-        }
-        let v = try read_value(mut vm, mut r, depth + 1)
-        put_member(mut vm, o, key, v)
-        let after = try r.next()
-        if after == 0 and r.at >= r.text.len() {
-            fail Fault.End
-        }
-        r.at += 1
-        if after == b'\}' {
-            break
-        }
-        if after != b',' and after != b';' {
-            fail Fault.Bad("Unterminated object")
-        }
-    }
-    _ = r.path.pop()
-    return o
+    return tree_of(mut vm, v)
 }
 
 /// `JsonParser.parseString`, with its exceptions.
 pub fn parse(vm: mut Vm, text: String) -> Ref ! Thrown {
-    var r = Reader { text: text.copy() }
-    // A prefix some servers put before JSON so a browser can't run it.
-    if text.starts_with(")]\}'\n") {
-        r.at = 5
-    }
-    var fault: Fault? = none
-    match r.next() {
-        ok(b) => {
-            if b == 0 and r.at >= r.text.len() {
-                return json_null(mut vm)
-            }
+    var r = Reader.over(text)
+    match read_document(mut vm, mut r) {
+        ok(tree) => return tree,
+        err(fault) => {
+            let class = if let End = fault { EOFEXCEPTION } else { MALFORMED_JSON_EXCEPTION }
+            let message = r.message(fault)
+            let cause = vm.new_throwable(class, message)
+            let said = "{vm.class_name(class)}: {message}"
+            let e = vm.new_throwable(JSON_SYNTAX_EXCEPTION, said)
+            vm.put_r(e, CAUSE, cause)
+            fail Thrown.Ex(e)
         },
-        err(f) => fault = some(f),
     }
-    if fault == none {
-        match read_value(mut vm, mut r, 0) {
-            ok(v) => {
-                match r.next() {
-                    ok(b) => {
-                        if b == 0 and r.at >= r.text.len() {
-                            return v
-                        }
-                        if vm.is_a(v, JSON_NULL) {
-                            return v
-                        }
-                        fail vm.raise(JSON_SYNTAX_EXCEPTION, "Did not consume the entire document.")
-                    },
-                    err(f) => fault = some(f),
-                }
-            },
-            err(f) => fault = some(f),
-        }
-    }
-    let place = r.place()
-    let (class, message) = match fault ?? Fault.End {
-        End => (EOFEXCEPTION, "End of input{place}"),
-        Bad(why) => (MALFORMED_JSON_EXCEPTION, "{why}{place}{GUIDE}malformed-json"),
-    }
-    let cause = vm.new_throwable(class, message)
-    let said = "{vm.class_name(class)}: {message}"
-    let e = vm.new_throwable(JSON_SYNTAX_EXCEPTION, said)
-    vm.put_r(e, CAUSE, cause)
-    fail Thrown.Ex(e)
 }
 
 //@ com/google/gson/JsonParser.<init>()V

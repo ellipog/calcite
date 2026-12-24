@@ -192,3 +192,39 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 | `modified` | `i64` | El momento, en milisegundos desde 1970. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## world_folder_stat
+
+Indica si una ruta de la carpeta del mundo del servidor es un archivo o una carpeta, su tamaño y cuándo cambió por última vez. Es para un plugin que busca mundos, como hacen los de Bukkit: `dimensions/minecraft/the_nether` es la carpeta del Nether. Un mundo abierto tiene sus carpetas `region`, `entities`, `poi` y `data` incluso antes de que se guarde algo en ellas, y también las tiene un mundo cerrado que creó un plugin. Fuera de `dimensions` solo indica lo que hay directamente en la carpeta. No da el contenido de los archivos. Devuelve `not_found` si no hay nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta, o vacía para la propia carpeta del mundo. |
+
+Resultado: [`layout:DataFolderStat`](types.md#datafolderstat). Lo que hay en la ruta.
+
+## world_folder_list
+
+Enumera los nombres de una carpeta dentro de la carpeta del mundo del servidor, ordenados por sus bytes, según las reglas de `world_folder_stat`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La carpeta, o vacía para la propia carpeta del mundo. |
+
+Resultado: `str`. Los nombres separados por un byte cero, vacío si la carpeta está vacía.

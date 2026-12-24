@@ -12,7 +12,8 @@ import jrt.waits.{EXCHANGE_FRAME, Frame, HttpAsk, HttpResult, Run, WAIT_FRAME}
 //
 // Work for a thread is a job in a queue, and the generated main module calls `run_due` each tick to
 // run the ones whose time has come, one after another. A job that has to wait stops in the middle and
-// goes on later. The queue is for the rest of the library too, such as Bukkit's scheduler:
+// goes on later. Between two ticks `run_between` runs those that needn't wait for the next. The queue is
+// for the rest of the library too, such as Bukkit's scheduler:
 //
 //     let job = after_ticks(mut vm, work, thread, 20, 0)    // in 20 ticks, once
 //     let job = after_ticks(mut vm, work, thread, 1, 5)     // next tick, then every 5
@@ -41,6 +42,8 @@ const IN_TICKS: usize = 2
 const STATE: usize = 3
 const TURN: usize = 4
 const FROM_END: usize = 5
+/// How many bytes had ever been made when it was added.
+const MADE: usize = 6
 
 // A job's states. One that has stopped to wait still runs.
 const WAITS: i32 = 0
@@ -82,6 +85,10 @@ pub const FORK_PLACE: usize = 8
 
 // The most jobs one call of `run_due` runs. The rest wait for the next.
 const MOST_RUNS: i32 = 10000
+
+// How many times in one call of `run_due` a thread that waits has what it gave the others begin. One that
+// gives work and waits for it over and over, without an end, has a core of its own on Paper.
+const MOST_ROUNDS: i32 = 1000
 
 // How far one wait may move the plugin's clock: a minute, after which Paper stops a server that hangs.
 const MOST_AHEAD: i64 = 60000000000
@@ -132,6 +139,15 @@ fn add_job(vm: mut Vm, work: Ref, thread: Ref, due: i64, every: i64, in_ticks: b
     vm.put_i(job, IN_TICKS, if in_ticks { 1 } else { 0 })
     vm.put_l(job, TURN, turn)
     vm.put_i(job, FROM_END, if from_end { 1 } else { 0 })
+    let made = i64.wrap(vm.made_ever())
+    vm.put_l(job, MADE, made)
+    if thread != NULL and not in_ticks {
+        vm.waits.gave = true
+    }
+    let whose = vm.now_running()
+    if whose != NULL {
+        vm.job_parts.insert(job.id, whose)
+    }
     let q = queue(mut vm)
     if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         xs.list.push(job)
@@ -141,6 +157,7 @@ fn add_job(vm: mut Vm, work: Ref, thread: Ref, due: i64, every: i64, in_ticks: b
 
 fn drop_job(vm: mut Vm, job: Ref) {
     vm.put_i(job, STATE, OVER)
+    _ = vm.job_parts.remove(job.id)
     let q = queue(mut vm)
     if let Items(xs) = mut vm.objects[q.page()].value[q.slot()].data {
         if let at = xs.list.position(|j| j == job) {
@@ -167,7 +184,8 @@ pub fn after_ticks(vm: mut Vm, work: Ref, thread: Ref, ticks: i64, every: i64) -
 
 /// Runs `work` in `delay` nanoseconds, and then every `every` unless that's 0, counted from when it
 /// was due, or with `from_end` from when it finished. A job added while `run_due` works waits for
-/// the next one, so a job that adds itself again can't hold the server up.
+/// the next one, so a job that adds itself again can't hold the server up, or for whoever added it to
+/// wait for something.
 pub fn after_nanos(vm: mut Vm, work: Ref, thread: Ref, delay: i64, every: i64, from_end: bool) -> Ref {
     let now = vm.now_nanos()
     return add_job(mut vm, work, thread, now.saturating_add(delay.max(0)), every.max(0), false, from_end)
@@ -330,8 +348,8 @@ fn asks_outside(vm: Vm) -> bool {
     return false
 }
 
-// Whether a job can go on now or, if it hasn't begun and it's `due`, begin. `at_first` is whether the
-// queue hasn't run anything in this tick yet.
+// Whether a job can go on now or, if it hasn't begun and it's `due`, begin. `at_first` is whether a round of
+// the queue has just begun, which is when the lazy ones look.
 fn can_run(vm: mut Vm, job: Ref, due: bool, at_first: bool) -> bool {
     let thread = vm.peek_r(job, ON)
     if let want = want_of(vm, job) {
@@ -364,29 +382,82 @@ fn can_run(vm: mut Vm, job: Ref, due: bool, at_first: bool) -> bool {
     return due and vm.peek_i(job, STATE) == WAITS and not is_busy(mut vm, thread)
 }
 
+// Has what was given to other threads so far begin in this tick, and not only in the next. Nothing's too new
+// where the queue isn't what runs.
+fn begin_round(vm: mut Vm) {
+    if vm.waits.newest != NEVER and vm.waits.rounds < MOST_ROUNDS {
+        vm.waits.rounds += 1
+        let q = queue(mut vm)
+        vm.waits.newest = vm.peek_l(q, JOB_COUNT)
+    }
+}
+
 /// Runs every job that's due, given the time in milliseconds since 1970. The main module calls this
 /// once a tick.
 pub fn run_due(vm: mut Vm, now: i64) {
     let q = queue(mut vm)
-    let since = vm.began()
     let tick = vm.peek_l(q, TICK) + 1
     vm.put_l(q, TICK, tick)
-    let first_new = vm.peek_l(q, JOB_COUNT)
     if vm.waits.first == 0 {
         vm.waits.first = now
     }
     vm.waits.before = vm.waits.at
     vm.waits.at = now * 1000000
-    vm.waits.newest = first_new
-    vm.waits.left = MOST_RUNS
+    vm.waits.rounds = 0
     vm.waits.gave_up = 0
+    run_queue(mut vm, false)
+}
+
+/// Goes on with the plugin's other threads between two ticks, for as long as the host has time (D2960). What
+/// the server's thread does waits for the next tick, and so does a task of the scheduler's that hasn't begun.
+pub fn run_between(vm: mut Vm) {
+    run_queue(mut vm, true)
+}
+
+/// Whether another thread could go on now, and needn't wait for the next tick. A call of the server's asks
+/// that at its end. It's only looked into if somebody gave a thread something in it, or the time was up.
+pub fn has_more(vm: mut Vm) -> bool {
+    if not vm.waits.gave and not vm.waits.has_more {
+        return false
+    }
+    vm.waits.gave = false
+    vm.waits.has_more = false
+    let now = vm.now_nanos()
+    for job in jobs(mut vm) {
+        let is_due = vm.peek_l(job, DUE) <= now
+        if is_for_between(vm, job) and can_run(mut vm, job, is_due, true) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a job may go on or begin between two ticks.
+fn is_for_between(vm: Vm, job: Ref) -> bool {
+    return vm.peek_r(job, ON) != NULL and (vm.peek_i(job, IN_TICKS) == 0 or vm.stopped.contains(job.id))
+}
+
+fn run_queue(vm: mut Vm, is_between: bool) {
+    let q = queue(mut vm)
+    let since = vm.began()
+    let tick = vm.peek_l(q, TICK)
+    let first_new = vm.peek_l(q, JOB_COUNT)
+    vm.waits.newest = first_new
+    vm.waits.is_between = is_between
+    vm.waits.left = MOST_RUNS
     vm.put_i(q, IS_AT_IT, 1)
-    var at_first = true
+    var round = -1
     loop {
+        let at_first = vm.waits.rounds != round
+        round = vm.waits.rounds
         var due: List<(i64, i64, i64, Ref)> = []
         for job in jobs(mut vm) {
+            if is_between and not is_for_between(vm, job) {
+                continue
+            }
             let by_tick = vm.peek_i(job, IN_TICKS) == 1
-            let is_new = not by_tick and vm.peek_l(job, TURN) >= first_new
+            let too_new = if vm.peek_r(job, ON) == NULL { first_new } else { vm.waits.newest }
+            let is_new = not by_tick and vm.peek_l(job, TURN) >= too_new
             let is_due = not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { vm.now_nanos() })
             if can_run(mut vm, job, is_due, at_first) {
                 if let s = vm.stopped.find(job.id) {
@@ -408,15 +479,19 @@ pub fn run_due(vm: mut Vm, now: i64) {
                 if vm.is_full() {
                     vm.clean(since, due.map(|x| x.3))
                 }
+                if is_between and vm.host.time_left() == 0 {
+                    vm.waits.left = 0
+                }
             }
         }
-        at_first = false
         if vm.waits.left == 0 {
+            vm.waits.has_more = true
             break
         }
     }
     vm.put_i(q, IS_AT_IT, 0)
     vm.waits.newest = NEVER
+    vm.waits.is_between = false
 }
 
 // Says whose the monitors of a job are that doesn't run now.
@@ -449,7 +524,7 @@ fn run_job(vm: mut Vm, job: Ref) {
     let below = vm.waits.runs[vm.waits.runs.len() - 1].monitors.copy()
     let whose = current(mut vm)
     put_down(mut vm, below, whose)
-    let was = (vm.waits.pins, vm.waits.to_go, vm.waits.woke, vm.caller)
+    let was = (vm.waits.pins, vm.waits.to_go, vm.waits.woke, vm.caller, vm.waits.gave)
     vm.caller = -1
     let now = vm.now_nanos()
     var run = Run()
@@ -470,6 +545,7 @@ fn run_job(vm: mut Vm, job: Ref) {
     vm.calls.clear()
     let deep = vm.how_deep()
     vm.waits.pins = 0
+    vm.waits.gave = false
     vm.waits.to_go = run.back.len()
     // It woke when its time came, and not when the tick did.
     vm.waits.woke = woke.max(vm.waits.before).min(now)
@@ -480,7 +556,12 @@ fn run_job(vm: mut Vm, job: Ref) {
     let was_aside = vm.is_aside
     vm.is_aside = false
     var has_stopped = false
-    if let err(e) = (vm.pausable.run)(mut vm, work) {
+    let runner = vm.job_parts.get(job.id) ?? NULL
+    let part_before = vm.turn_to(runner)
+    var thrown: Thrown? = none
+    if let err(e) = (vm.pausable.run)(mut vm, work) { thrown = some(e) }
+    _ = vm.turn_to(part_before)
+    if let e = thrown {
         // What throws or stops leaves it deeper. A handler of the plugin's may run next.
         vm.back(deep)
         let want = vm.wanted.take()
@@ -499,6 +580,8 @@ fn run_job(vm: mut Vm, job: Ref) {
     let caller = vm.caller
     vm.caller = was.3
     vm.is_aside = was_aside
+    let gave = vm.waits.gave
+    vm.waits.gave = was.4
     vm.put_r(q, CURRENT, before)
     pick_up(mut vm, below)
     if has_stopped {
@@ -508,8 +591,24 @@ fn run_job(vm: mut Vm, job: Ref) {
             let turn = vm.waits.stops
             let tick = vm.peek_l(q, TICK)
             vm.stopped.insert(job.id, Stopped { frames: last.out.copy(), monitors: last.monitors.copy(), want: want, depth: last.deepest.saturating_sub(deep), caller: caller, turn: turn, tick: tick })
+            if gave {
+                if want.idle {
+                    hand_on(mut vm)
+                } else {
+                    begin_round(mut vm)
+                }
+            }
         }
         return
+    }
+    // What the server's thread started begins in the same tick. Another thread's doesn't, or work that gives
+    // itself again would never end.
+    if gave {
+        if thread == NULL {
+            begin_round(mut vm)
+        } else {
+            hand_on(mut vm)
+        }
     }
     if thread != NULL and thread == work {
         vm.put_i(thread, IS_DONE, 1)
@@ -525,6 +624,16 @@ fn run_job(vm: mut Vm, job: Ref) {
     let from = if vm.peek_i(job, IN_TICKS) == 1 { current_tick(mut vm) } else if vm.peek_i(job, FROM_END) == 1 { vm.now_nanos() } else { vm.peek_l(job, DUE) }
     vm.put_l(job, DUE, from.saturating_add(every))
     vm.put_i(job, STATE, WAITS)
+}
+
+// Has what a thread gave others before it was done begin without a tick: in this call if it's one between two
+// ticks, where the time ends work that gives itself again, and otherwise in the next one.
+fn hand_on(vm: mut Vm) {
+    if vm.waits.is_between and vm.waits.newest != NEVER {
+        begin_round(mut vm)
+    } else {
+        vm.waits.has_more = true
+    }
 }
 
 // Runs the first job of another thread that can, while this one waits. False if there's none. The
@@ -557,6 +666,29 @@ fn run_other(vm: mut Vm) -> bool {
     }
     vm.waits.newest = newest
     return best != NULL
+}
+
+// How much whoever starts a thread makes until that has surely begun on Paper: half a mebibyte is some ten thousand
+// objects. A thread's first line comes within 50 microseconds there, and after as many steps of work it had begun 97 to
+// 100 times of 100 (D2961). It goes by the count alone, so a replay sees the same.
+const LONG_AGO: i64 = 512 * 1024
+
+/// Has every thread begin that was started that long ago and hasn't yet, up to where it waits. For what a thread finds
+/// in a different way if it comes too late, as when what it's to wait for is closed.
+pub fn begin_started(vm: mut Vm) {
+    let made = i64.wrap(vm.made_ever())
+    let newest = vm.waits.newest
+    vm.waits.newest = NEVER
+    for job in jobs(mut vm) {
+        if vm.peek_r(job, ON) == NULL or vm.peek_i(job, IN_TICKS) == 1 or vm.stopped.contains(job.id) or made - vm.peek_l(job, MADE) < LONG_AGO {
+            continue
+        }
+        let is_due = vm.peek_l(job, DUE) <= vm.now_nanos()
+        if can_run(mut vm, job, is_due, false) {
+            run_job(mut vm, job)
+        }
+    }
+    vm.waits.newest = newest
 }
 
 /// Runs what's due on one thread, on top of whatever runs now, with what that adds to it. No more than

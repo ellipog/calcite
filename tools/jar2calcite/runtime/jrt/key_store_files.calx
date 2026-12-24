@@ -1,0 +1,266 @@
+module jrt.key_store_files
+
+import jrt.aes.{Aes, Mode, run as run_aes}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.certificates.{BEHIND, CHAIN, CLOSED, ENTRIES, KEY, NAMES, OLD_FORM, TRUSTED, password_text, ready, wide}
+import jrt.charsets.{byte_array}
+import jrt.classes.{BYTE_ARRAY, ECPRIVATE_KEY_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, RSAPRIVATE_CRT_KEY_IMPL}
+import jrt.curve_keys
+import jrt.der.{oid_bytes, sequence, tagged}
+import jrt.hashes.{HashKind}
+import jrt.pkcs12.{DATA, ENCRYPTED, derived, words_of}
+import jrt.rsa
+import jrt.security.{not_here, private_of, random_bytes}
+import jrt.streams_io.{put_bytes}
+import jrt.vm.{Vm}
+
+// `KeyStore.store`, in the two kinds of file `certificates` reads: PKCS #12 by RFC 7292, as Java writes it with AES of
+// 256 bits and SHA-256, and Java's own from before. Which one it is goes by the file it was loaded from, or by its type.
+
+/// How often Java 25 hashes a password.
+const ROUNDS: u32 = 10000
+
+struct Entry {
+    name: String
+    /// A certificate that's trusted.
+    trusted: List<u8>? = none
+    /// A key as PKCS #8 has it, and the password it's behind.
+    key: List<u8> = []
+    password: String = ""
+    /// The same as the old kind of file has it, if it was never opened.
+    closed: List<u8>? = none
+    chain: List<List<u8>> = []
+}
+
+fn id(text: str) -> List<u8> {
+    return tagged(6, oid_bytes(String(text)) ?? [])
+}
+
+fn number(n: u32) -> List<u8> {
+    // Always with room for a sign.
+    var out: List<u8> = [0]
+    for shift in [24u32, 16, 8, 0] {
+        out.push(u8.wrap(n >> shift))
+    }
+    while out.len() > 1 and out[0] == 0 and out[1] < 0x80 {
+        _ = out.remove(0)
+    }
+    return tagged(2, out)
+}
+
+const NOTHING: [u8; 2] = [5, 0]
+
+fn bytes(b: List<u8>) -> List<u8> {
+    return tagged(4, b)
+}
+
+// `plain` behind a password, and how, by PBES2.
+fn hidden(vm: mut Vm, plain: List<u8>, password: String) -> (List<u8>, List<u8>) {
+    let salt = random_bytes(mut vm, 20)
+    let iv = random_bytes(mut vm, 16)
+    let key = HashKind.Sha256.stretch(password.to_bytes(), salt, ROUNDS, 32)
+    let maker = sequence([id("1.2.840.113549.1.5.12"), sequence([bytes(salt), number(ROUNDS), number(32), sequence([id("1.2.840.113549.2.9"), NOTHING.to_list()])])])
+    let cipher = sequence([id("2.16.840.1.101.3.4.1.42"), bytes(iv)])
+    let how = sequence([id("1.2.840.113549.1.5.13"), sequence([maker, cipher])])
+    let left = 16 - plain.len() % 16
+    var padded = plain.copy()
+    for _ in 0..left {
+        padded.push(u8.wrap(left))
+    }
+    let made = Aes.new(key) else panic("a key of 32 bytes is one of AES's")
+    var turn = iv.copy()
+    return (how, run_aes(made, Mode.Cbc, true, mut turn, padded))
+}
+
+fn attribute(which: str, value: List<u8>) -> List<u8> {
+    return sequence([id(which), tagged(0x31, value)])
+}
+
+fn named(name: String) -> List<u8> {
+    return attribute("1.2.840.113549.1.9.20", tagged(30, wide(name)))
+}
+
+fn set_of(parts: List<List<u8>>) -> List<u8> {
+    var out: List<u8> = []
+    for p in parts {
+        out.extend(p)
+    }
+    return tagged(0x31, out)
+}
+
+fn certificate_bag(der: List<u8>, about: List<List<u8>>) -> List<u8> {
+    let held = sequence([id("1.2.840.113549.1.9.22.1"), tagged(0xA0, bytes(der))])
+    var parts: List<List<u8>> = [id("1.2.840.113549.1.12.10.1.3"), tagged(0xA0, held)]
+    if not about.is_empty() {
+        parts.push(set_of(about))
+    }
+    return sequence(parts)
+}
+
+// A PKCS #12 file. Without a password nothing in it is hidden but the keys, and there's no sum over it.
+fn new_file(vm: mut Vm, entries: List<Entry>, password: String?) -> List<u8> {
+    var keys: List<List<u8>> = []
+    var certificates: List<List<u8>> = []
+    for (i, e) in entries.enumerate() {
+        if let der = e.trusted {
+            // Java takes only those as trusted that say what for: anything.
+            certificates.push(certificate_bag(der, [named(e.name), attribute("2.16.840.1.113894.746875.1.1", id("2.5.29.37.0"))]))
+            continue
+        }
+        // What ties a key to its certificate.
+        let tie = attribute("1.2.840.113549.1.9.21", bytes("Time {i + 1}".to_bytes()))
+        let (how, sealed) = hidden(mut vm, e.key, e.password)
+        keys.push(sequence([id("1.2.840.113549.1.12.10.1.2"), tagged(0xA0, sequence([how, bytes(sealed)])), set_of([named(e.name), tie.copy()])]))
+        for (k, der) in e.chain.enumerate() {
+            certificates.push(certificate_bag(der, if k == 0 { [named(e.name), tie.copy()] } else { [] }))
+        }
+    }
+    var safes: List<List<u8>> = []
+    if not keys.is_empty() {
+        safes.push(sequence([id(DATA), tagged(0xA0, bytes(sequence(keys)))]))
+    }
+    if not certificates.is_empty() {
+        let plain = sequence(certificates)
+        if let word = password {
+            let (how, sealed) = hidden(mut vm, plain, word)
+            let inside = sequence([id(DATA), how, tagged(0x80, sealed)])
+            safes.push(sequence([id(ENCRYPTED), tagged(0xA0, sequence([number(0), inside]))]))
+        } else {
+            safes.push(sequence([id(DATA), tagged(0xA0, bytes(plain))]))
+        }
+    }
+    let content = sequence(safes)
+    var parts: List<List<u8>> = [number(3), sequence([id(DATA), tagged(0xA0, bytes(content))])]
+    if let word = password {
+        let salt = random_bytes(mut vm, 20)
+        let hash = HashKind.Sha256
+        let sum = hash.hmac(derived(hash, 3, words_of(word)[0], salt, ROUNDS, hash.len()), content)
+        parts.push(sequence([sequence([sequence([id("2.16.840.1.101.3.4.2.1"), NOTHING.to_list()]), bytes(sum)]), bytes(salt), number(ROUNDS)]))
+    }
+    return sequence(parts)
+}
+
+fn put_number(out: mut List<u8>, n: usize) {
+    for shift in [24u32, 16, 8, 0] {
+        out.push(u8.wrap(n >> shift))
+    }
+}
+
+fn put_text(out: mut List<u8>, text: String) {
+    let all = text.to_bytes()
+    out.push(u8.wrap(all.len() >> 8))
+    out.push(u8.wrap(all.len()))
+    out.extend(all)
+}
+
+fn put_certificate(out: mut List<u8>, der: List<u8>) {
+    put_text(mut out, "X.509")
+    put_number(mut out, der.len())
+    out.extend(der)
+}
+
+// A key as the old kind has it, behind hashes of its password: the other way than `certificates` opens one.
+fn closed(vm: mut Vm, key: List<u8>, password: String) -> List<u8> {
+    let word = wide(password)
+    let salt = random_bytes(mut vm, 20)
+    var out = salt.copy()
+    var turn = salt
+    for (i, b) in key.enumerate() {
+        if i % 20 == 0 {
+            var mixed = word.copy()
+            mixed.extend(turn)
+            turn = HashKind.Sha1.digest(mixed)
+        }
+        out.push(b ^ turn[i % 20])
+    }
+    var check = word
+    check.extend(key)
+    out.extend(HashKind.Sha1.digest(check))
+    return sequence([sequence([id("1.3.6.1.4.1.42.2.17.1.1"), NOTHING.to_list()]), bytes(out)])
+}
+
+fn old_file(vm: mut Vm, entries: List<Entry>, password: String) -> List<u8> {
+    var out: List<u8> = [0xFE, 0xED, 0xFE, 0xED]
+    put_number(mut out, 2)
+    put_number(mut out, entries.len())
+    let now = vm.host.now_millis()
+    for e in entries {
+        put_number(mut out, if e.trusted == none { 1 } else { 2 })
+        put_text(mut out, e.name)
+        for shift in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+            out.push(u8.wrap(now >> shift))
+        }
+        if let der = e.trusted {
+            put_certificate(mut out, der)
+            continue
+        }
+        let held = e.closed.copy() ?? closed(mut vm, e.key, e.password)
+        put_number(mut out, held.len())
+        out.extend(held)
+        put_number(mut out, e.chain.len())
+        for der in e.chain {
+            put_certificate(mut out, der)
+        }
+    }
+    var all = wide(password)
+    all.extend("Mighty Aphrodite".to_bytes())
+    all.extend(out)
+    out.extend(HashKind.Sha1.digest(all))
+    return out
+}
+
+// A certificate's bytes.
+fn der_of(vm: Vm, certificate: Ref) -> List<u8> ! Thrown {
+    return try byte_array(vm, try vm.get_r(certificate, 0))
+}
+
+fn entries_of(vm: mut Vm, this: Ref) -> List<Entry> ! Thrown {
+    let names = try vm.items(vm.peek_r(this, NAMES))
+    let all = try vm.items(vm.peek_r(this, ENTRIES))
+    var out: List<Entry> = []
+    for (i, e) in all.enumerate() {
+        var entry = Entry { name: try vm.text(names[i]) }
+        if vm.peek_r(e, TRUSTED) != NULL {
+            entry.trusted = some(try der_of(vm, vm.peek_r(e, TRUSTED)))
+            out.push(entry)
+            continue
+        }
+        let chain = vm.peek_r(e, CHAIN)
+        if chain != NULL {
+            for k in 0..try vm.array_length(chain) {
+                entry.chain.push(try der_of(vm, try vm.load_r(chain, k)))
+            }
+        }
+        entry.password = try password_text(vm, vm.peek_r(e, BEHIND))
+        let key = vm.peek_r(e, KEY)
+        if vm.peek_r(e, CLOSED) != NULL {
+            entry.closed = some(try byte_array(vm, vm.peek_r(e, CLOSED)))
+        } else if vm.class_at(key) == BYTE_ARRAY {
+            entry.key = try byte_array(vm, key)
+        } else if vm.class_at(key) == RSAPRIVATE_CRT_KEY_IMPL {
+            entry.key = rsa.write_private(try private_of(mut vm, key))
+        } else if vm.class_at(key) == ECPRIVATE_KEY_IMPL {
+            entry.key = try curve_keys.encoded(vm, key)
+        } else {
+            let class = vm.class_name(vm.class_at(key))
+            fail not_here(mut vm, "java.security.KeyStore.store with a {class} as a key")
+        }
+        out.push(entry)
+    }
+    return out
+}
+
+//@ java/security/KeyStore.store(Ljava/io/OutputStream;[C)V
+pub fn store_to(vm: mut Vm, this: Ref, stream: Ref, password: Ref) ! Thrown {
+    try ready(mut vm, this)
+    let is_old = vm.peek_i(this, OLD_FORM) != 0
+    if is_old and password == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "password can't be null")
+    }
+    let all = try entries_of(mut vm, this)
+    let word = try password_text(vm, password)
+    let file = if is_old { old_file(mut vm, all, word) } else { new_file(mut vm, all, if password == NULL { none } else { some(word) }) }
+    try vm.not_null(stream)
+    try put_bytes(mut vm, stream, file.map(|b| i8.wrap(b)))
+    try (vm.hooks.flush)(mut vm, stream)
+}

@@ -37,6 +37,8 @@ pub enum AttributeChange {
     Remove(String)
     /// Its base back to what its kind has.
     Reset
+    /// One its kind hasn't, with what it starts as.
+    Register(f64)
 }
 
 /// A loaded entity as a list of them has it.
@@ -144,10 +146,15 @@ pub struct Unborn {
     pub state: Tag? = none
     /// The number it had, for one that was there.
     pub number: i32 = 0
+    /// The ID it's to have, where another one has that still.
+    pub wanted: Uuid? = none
     /// Whether it's one that just went, which Bukkit has as still in its world.
     pub is_leaving: bool = false
     /// Whether it's dead to Bukkit since then, whatever it is.
     pub is_out: bool = false
+    /// Who rides it, and what it rides, which are unborn too.
+    pub riders: List<Uuid> = []
+    pub vehicle: Uuid? = none
 }
 
 impl Unborn {
@@ -168,7 +175,7 @@ impl Unborn {
     /// An item's, which is what's told of before it's there.
     pub fn body(self) -> Body {
         let (x, y, z) = self.place()
-        return Body { number: self.number, box: (x - 0.125, y, z - 0.125, x + 0.125, y + 0.25, z + 0.125), eye_height: 0.2125 }
+        return Body { number: self.number, box: (x - 0.125, y, z - 0.125, x + 0.125, y + 0.25, z + 0.125), eye_height: 0.2125, vehicle: self.vehicle, passengers: self.riders.copy() }
     }
 }
 
@@ -177,6 +184,33 @@ pub struct Made {
     pub id: Uuid
     pub why: String
     pub at: Place
+}
+
+/// When a player first came, left the time before, last logged in and was last seen, in milliseconds since 1970, each
+/// `none` where nobody kept it.
+pub struct Times {
+    pub first: i64? = none
+    pub played: i64? = none
+    pub login: i64? = none
+    pub seen: i64? = none
+}
+
+/// The same from what the server says.
+pub fn times_in(said: Tag) -> Times {
+    return Times {
+        first: said.get("first_played")?.as_int(),
+        played: said.get("last_played")?.as_int(),
+        login: said.get("last_login")?.as_int(),
+        seen: said.get("last_seen")?.as_int(),
+    }
+}
+
+/// Where a dead player comes back, as the server found it, with what it says of it, and whether it's
+/// after this call that they do.
+pub struct Found {
+    pub at: Place? = none
+    pub said: Tag
+    pub is_later: bool = false
 }
 
 /// What a plugin has changed in an event's handler and the server does once the event is over. What's
@@ -193,6 +227,10 @@ pub struct Waiting {
     /// What a player looks through.
     pub cameras: List<(Uuid, Uuid?)> = []
     pub attributes: List<(Uuid, String, AttributeChange)> = []
+    /// Who was pushed, and how, and who was moved.
+    pub motions: List<(Uuid, (f64, f64, f64))> = []
+    pub moved: List<Uuid> = []
+    pub last_damages: List<(Uuid, f32)> = []
     /// Who sees whom from now, or isn't to, and what everyone sees who isn't kept from it.
     pub sights: List<(Uuid, Uuid, bool)> = []
     pub by_default: List<(Uuid, bool)> = []
@@ -212,6 +250,17 @@ impl Waiting {
     fn save_as(mut self, key: String, patch: Tag) {
         let had = self.saved.find(key)?.copy()
         self.saved.insert(key.copy(), if let t = had { overlaid(t, patch) } else { patch.copy() })
+    }
+
+    /// How the entity moves once it's been pushed, none where it wasn't.
+    pub fn motion_of(self, who: Uuid) -> (f64, f64, f64)? {
+        var last: (f64, f64, f64)? = none
+        for (of, to) in self.motions {
+            if of == who {
+                last = some(to)
+            }
+        }
+        return last
     }
 
     /// What's changed of a player's client, which isn't saved.
@@ -243,7 +292,7 @@ pub struct Blow {
     pub direct: Uuid? = none
     /// What's left of it once armor and the like have taken theirs, where a listener changed that.
     pub fixed: f32? = none
-    /// Whether it waits until the server's call is over, so that the death it brings is told.
+    /// Whether it waits until the server's call is over, so that the death it may bring is told.
     pub waits: bool = false
     /// The health it leaves, for what's asked of it before it's done.
     pub leaves: f32 = 0.0
@@ -333,6 +382,10 @@ pub fn changed(state: AttributeState, change: AttributeChange) -> AttributeState
         Remove(id) => now.modifiers.retain(|had| had.id != id),
         // Only the server knows what it is.
         Reset => {},
+        Register(usual) => {
+            now.base = usual
+            now.modifiers = []
+        },
     }
     now.value = total(now)
     return now
@@ -358,6 +411,64 @@ fn total(a: AttributeState) -> f64 {
         }
     }
     return all
+}
+
+/// An attribute as what an entity saves has it, one of a kind that starts with `base`. `none` where the
+/// kind hasn't it.
+pub fn saved_attribute(tag: Tag, key: String, base: f64?) -> AttributeState? {
+    let usual = (base ?? given_base(tag, key)) else return none
+    var out = AttributeState { base: usual, value: usual, modifiers: [] }
+    if let List(all) = tag.get("attributes") ?? Tag.End {
+        for a in all {
+            if (a.get("id") ?? Tag.End) != Tag.String(key.copy()) {
+                continue
+            }
+            out.base = (a.get("base") ?? Tag.End).as_float() ?? usual
+            if let List(modifiers) = a.get("modifiers") ?? Tag.End {
+                for m in modifiers {
+                    let (String(id), String(operation)) = (m.get("id") ?? Tag.End, m.get("operation") ?? Tag.End) else continue
+                    out.modifiers.push(Modifier { id: id, amount: (m.get("amount") ?? Tag.End).as_float() ?? 0.0, operation: operation })
+                }
+            }
+        }
+    }
+    out.value = total(out)
+    return some(out)
+}
+
+// The base of one its kind hasn't, which a plugin gave it.
+fn given_base(tag: Tag, key: String) -> f64? {
+    let List(all) = tag.get("attributes") ?? Tag.End else return none
+    let at = all.position(|a| (a.get("id") ?? Tag.End) == Tag.String(key.copy())) else return none
+    return (all[at].get("base") ?? Tag.End).as_float()
+}
+
+/// What an entity saves with an attribute put in it.
+pub fn with_attribute(tag: Tag, key: String, state: AttributeState) -> Tag {
+    var all: List<Tag> = []
+    if let List(had) = tag.get("attributes") ?? Tag.End {
+        for a in had {
+            if (a.get("id") ?? Tag.End) != Tag.String(key.copy()) {
+                all.push(a.copy())
+            }
+        }
+    }
+    var modifiers: List<Tag> = []
+    for m in state.modifiers {
+        var one = LinkedMap<String, Tag>()
+        one.insert("id", Tag.String(m.id.copy()))
+        one.insert("amount", Tag.Double(m.amount))
+        one.insert("operation", Tag.String(m.operation.copy()))
+        modifiers.push(Tag.Compound(one))
+    }
+    var now = LinkedMap<String, Tag>()
+    now.insert("id", Tag.String(key.copy()))
+    now.insert("base", Tag.Double(state.base))
+    if not modifiers.is_empty() {
+        now.insert("modifiers", Tag.List(modifiers))
+    }
+    all.push(Tag.Compound(now))
+    return merged(tag, tag_of("attributes", Tag.List(all)))
 }
 
 /// The tag at a path of keys with dots between, `VillagerData.profession`, and lists' places, `Pos.1`.

@@ -1,0 +1,488 @@
+/// What a converted plugin hears of things that aren't alive, and changes, on a live server (CAL-2835): items that
+/// are hurt, set alight and burn, orbs that burn, end crystals, armor stands and shulkers' bullets that are hit,
+/// leash knots that break, potions that linger; and slimes that split, villagers that take a job, and mobs an arrow
+/// flies through.
+/// That nothing of it happens where it's cancelled. It's all as Paper 26.4.1 has it.
+module test.plugin_java_objects
+
+import protocol.play.{ServerboundAttack}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, chunks_received, named, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import protocol.wire.{Writer}
+
+/// What the plugin does with what comes next, each by a command of its name.
+const WAYS: [str; 12] = ["nothing", "spares", "less", "none", "fewer", "whole", "unturned", "marks", "leaving", "undying", "bares", "richer"]
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "nothing"
+on EntityDamageEvent
+  if e.getEntityType().equals(EntityType.PLAYER)
+    log "player", e.getCause()
+  else
+    log "hurt", e.getEventName(), e.getEntityType(), e.getCause(), e.getDamage()
+    if way.equals("spares")
+      e.setCancelled(true)
+    end
+    if way.equals("less")
+      e.setDamage(1.0)
+    end
+    if way.equals("none")
+      e.setDamage(0.0)
+    end
+  end
+on EntityDeathEvent
+  if e.getEntityType().equals(EntityType.ARMOR_STAND)
+    log "dies", e.getEntity().getHealth(), e.getEntity().isDead(), e.getEntity().isValid(), e.getDroppedExp()
+    log "source", e.getDamageSource().getDamageType().getKey(), e.shouldPlayDeathSound(), e.getReviveHealth()
+    log "drops", e.getDrops()
+    if way.equals("undying")
+      e.setCancelled(true)
+    end
+    if way.equals("bares")
+      e.getDrops().clear()
+    end
+    if way.equals("richer")
+      e.getDrops().add(new ItemStack(Material.DIRT, 3))
+      e.setDroppedExp(5)
+    end
+  end
+on EntityDamageByBlockEvent HIGH
+  log "of", e.getDamager().getType()
+on EntityDamageByEntityEvent HIGH
+  log "by", e.getDamager().getType()
+on EntityCombustEvent
+  log "lit", e.getEventName(), e.getEntityType(), e.getDuration(), e.getEntity().getFireTicks()
+  if way.equals("spares")
+    e.setCancelled(true)
+  end
+on EntityCombustByBlockEvent HIGH
+  log "of", e.getCombuster().getType()
+on HangingBreakEvent
+  log "breaks", e.getEntity().getType(), e.getCause()
+  if way.equals("spares")
+    e.setCancelled(true)
+  end
+on SlimeSplitEvent
+  log "splits", e.getEntity().getSize()
+  if way.equals("fewer")
+    e.setCount(1)
+  end
+  if way.equals("whole")
+    e.setCancelled(true)
+  end
+on EntityTransformEvent
+  log "turns", e.getEntity().getType(), e.getTransformReason(), e.getTransformedEntity().getType()
+  if way.equals("unturned")
+    e.setCancelled(true)
+  end
+  if way.equals("marks")
+    for Entity x : e.getTransformedEntities()
+      x.addScoreboardTag("piece")
+      x.setCustomName("Piece")
+    end
+  end
+on EntityRemoveEvent
+  if way.equals("leaving")
+    log "leaves", e.getEntity().getType(), e.getCause()
+  end
+on LingeringPotionSplashEvent
+  log "lingers", e.getAreaEffectCloud().getRadius(), e.getAreaEffectCloud().getDuration(), e.allowsEmptyCreation()
+  if way.equals("marks")
+    e.allowsEmptyCreation(true)
+  end
+command through
+  World world = Bukkit.getWorlds().get(0) as World
+  for Cow c : world.getEntitiesByClass(Cow.class)
+    c.setCollidable(false)
+    log "collides", c.isCollidable()
+  end
+command strikes
+  World world = Bukkit.getWorlds().get(0) as World
+  for ArmorStand a : world.getEntitiesByClass(ArmorStand.class)
+    a.damage(3.0)
+    log "struck", a.getHealth(), a.isDead(), a.getLastDamageCause().getDamage()
+    a.setHealth(0.0)
+    log "ended", a.getHealth(), a.isDead()
+  end
+command ties
+  World world = Bukkit.getWorlds().get(0) as World
+  for Bat b : world.getEntitiesByClass(Bat.class)
+    for Cow c : world.getEntitiesByClass(Cow.class)
+      log "ties", b.setLeashHolder(c), b.isLeashed()
+    end
+  end
+command sets
+  World world = Bukkit.getWorlds().get(0) as World
+  Location at = new Location(world, 6.5, 104.0, 6.5)
+  Zombie z = world.spawn(at, Zombie.class) as Zombie
+  z.getEquipment().setHelmetDropChance(2.0f)
+  log "chance", z.getEquipment().getHelmetDropChance(), z.getEquipment().getBootsDropChance()
+  z.remove()
+  WitherSkull s = world.spawn(at, WitherSkull.class) as WitherSkull
+  log "yield", s.getYield()
+  s.setYield(2.5f)
+  log "yield", s.getYield()
+  s.remove()
+  Villager v = world.spawn(at, Villager.class) as Villager
+  v.setProfession(Profession.FARMER)
+  MerchantRecipe r = new MerchantRecipe(new ItemStack(Material.DIAMOND), 5)
+  r.addIngredient(new ItemStack(Material.DIRT))
+  v.setRecipe(0, r)
+  log "sells", v.getRecipe(0).getResult().getType(), v.getRecipeCount()
+  v.remove()
+command ids
+  World world = Bukkit.getWorlds().get(0) as World
+  for Entity x : world.getEntities()
+    if x.getScoreboardTags().contains("c")
+      log x.getEntityId()
+    end
+  end
+command offers
+  World world = Bukkit.getWorlds().get(0) as World
+  for Villager v : world.getEntitiesByClass(Villager.class)
+    v.setProfession(Profession.FARMER)
+    log "offers", v.getRecipeCount(), v.getRecipes().size(), v.getVillagerLevel()
+    v.setVillagerLevel(3)
+    log "offers", v.getRecipeCount()
+    v.setProfession(Profession.LIBRARIAN)
+    log "offers", v.getRecipeCount()
+    v.resetOffers()
+    log "offers", v.getRecipeCount()
+    v.setProfession(Profession.NONE)
+    log "offers", v.getRecipeCount()
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    fn console(mut self, lines: List<str>) {
+        for line in lines { self.s.rig.console(String(line)) }
+        self.s.rig.tick()
+    }
+
+    /// Everything but the players gone, slimes that die with nothing left of them too.
+    fn clear(mut self) {
+        self.console(["whole", "kill @e[type=!player]"])
+        self.s.rig.tick_n(25)
+        self.console(["kill @e[type=!player]"])
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    /// What the plugin logged since this was last asked, after `ticks` more.
+    fn heard(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        assert(self.s.faults.is_empty(), "faults: {self.s.faults}")
+        let all = self.s.log.map(|l| l.trim_prefix("[objects] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    /// With the plugin doing what `way` says, `line` has it log exactly `want` within two ticks.
+    fn does(mut self, way: str, line: str, want: List<str>) {
+        self.s.rig.console(String(way))
+        self.s.rig.console(String(line))
+        let got = self.heard(2)
+        self.s.want(got == want.map(|w| String(w)), "{way}, {line}: {got}, not {want}")
+    }
+
+    /// The console's answer to `line` has `want` in it.
+    fn says(mut self, line: str, want: str) {
+        let there = answer(mut self.s.rig, String(line))
+        self.s.want(there.contains(want), "{line}: {there}, not {want}")
+    }
+}
+
+const ITEM: str = "summon item 6.5 100 6.5 \{Item:\{id:\"minecraft:stone\",count:1\},PickupDelay:32767s,Tags:[\"i\"]\}"
+
+fn items(h: mut Scene) {
+    h.clear()
+    h.console([ITEM])
+    h.does("nothing", "damage @e[tag=i,limit=1] 1 minecraft:generic", ["hurt EntityDamageEvent ITEM CUSTOM 1.0"])
+    h.says("data get entity @e[tag=i,limit=1] Health", ": 4s")
+    h.does("spares", "damage @e[tag=i,limit=1] 100 minecraft:generic", ["hurt EntityDamageEvent ITEM CUSTOM 100.0"])
+    h.says("data get entity @e[tag=i,limit=1] Health", ": 4s")
+    h.does("less", "damage @e[tag=i,limit=1] 3 minecraft:generic", ["hurt EntityDamageEvent ITEM CUSTOM 3.0"])
+    h.says("data get entity @e[tag=i,limit=1] Health", ": 3s")
+    h.does("nothing", "damage @e[tag=i,limit=1] 3 minecraft:generic", ["hurt EntityDamageEvent ITEM CUSTOM 3.0"])
+    h.says("execute if entity @e[tag=i]", "failed")
+
+    // In fire: set alight and hurt by the block each tick, and by its own fire from the second on.
+    let lit = "lit EntityCombustByBlockEvent ITEM 8.0"
+    let block = "hurt EntityDamageByBlockEvent ITEM FIRE 1.0"
+    let burns = "hurt EntityDamageEvent ITEM FIRE_TICK 1.0"
+    h.clear()
+    h.s.rig.console("nothing")
+    h.console(["setblock 6 100 6 fire", ITEM])
+    let all = h.heard(12)
+    let want: List<String> = ["{lit} 0", "of FIRE", String(block), "of FIRE", String(burns), "{lit} 159", "of FIRE", String(block), "of FIRE", String(burns), "{lit} 159", "of FIRE", String(block), "of FIRE"]
+    h.s.want(all == want, "an item in fire: {all}, not {want}")
+    h.says("execute if entity @e[tag=i]", "failed")
+    // Neither alight nor hurt where that's cancelled, for as long as it lies there.
+    h.clear()
+    h.s.rig.console("spares")
+    h.console(["setblock 6 100 6 fire", ITEM])
+    let spared = h.heard(12)
+    h.s.want(spared.len() > 12 and spared.all(|l| l == "{lit} 0" or l == block or l == "of FIRE"), "an item that's spared: {spared}")
+    h.says("data get entity @e[tag=i,limit=1] Health", ": 5s")
+    h.says("data get entity @e[tag=i,limit=1] Fire", ": 0s")
+    // An orb is told of as it's set alight, but not as it's hurt.
+    h.clear()
+    h.s.rig.console("nothing")
+    h.console(["setblock 6 100 6 fire", "summon experience_orb 6.5 100 6.5 \{Value:5s\}"])
+    let orb = h.heard(12)
+    h.s.want(orb.len() >= 2 and orb[0] == "lit EntityCombustByBlockEvent EXPERIENCE_ORB 8.0 0" and orb.all(|l| l.starts_with("lit EntityCombustByBlockEvent EXPERIENCE_ORB 8.0 ") or l == "of FIRE"), "an orb in fire: {orb}")
+    h.says("execute if entity @e[type=experience_orb]", "failed")
+    h.console(["setblock 6 100 6 air"])
+
+    // In lava, twice until it's gone, and not alight before that.
+    h.clear()
+    h.s.rig.console("nothing")
+    h.console(["fill 5 98 5 7 98 7 stone", "setblock 6 99 6 lava", ITEM])
+    let lava = h.heard(12)
+    let sinks = "hurt EntityDamageByBlockEvent ITEM LAVA 4.0"
+    h.s.want(lava == [String(sinks), "of LAVA", String(sinks), "of LAVA"], "an item in lava: {lava}")
+    h.says("execute if entity @e[tag=i]", "failed")
+    h.clear()
+    h.s.rig.console("spares")
+    h.console([ITEM])
+    let kept = h.heard(12)
+    h.s.want(kept.len() > 4 and kept.all(|l| l == sinks or l == "of LAVA"), "an item that lava leaves: {kept}")
+    h.says("data get entity @e[tag=i,limit=1] Health", ": 5s")
+    h.console(["setblock 6 99 6 stone"])
+}
+
+fn slimes(h: mut Scene) {
+    let slime = "summon slime 6 100 6 \{Size:1,NoAI:1b,PersistenceRequired:1b,Tags:[\"s\"]\}"
+    for way in ["nothing", "fewer", "whole", "unturned", "marks"] {
+        h.clear()
+        h.console([way, slime, "kill @e[tag=s]"])
+        // The kill is a damage as any.
+        let told = h.heard(25).filter(|l| not l.starts_with("hurt EntityDamageEvent SLIME KILL"))
+        let splits: List<str> = ["splits 2"]
+        let turns: List<str> = ["splits 2", "turns SLIME SPLIT SLIME"]
+        h.s.want(told == (if way == "whole" { splits } else { turns }).map(|l| String(l)), "a slime, {way}: {told}")
+        match way {
+            "whole" | "unturned" => h.says("execute if entity @e[type=slime]", "failed"),
+            "fewer" => h.says("execute if entity @e[type=slime]", "Count: 1"),
+            "marks" => {
+                h.says("execute if entity @e[tag=piece,name=Piece]", "Count: ")
+                h.says("execute if entity @e[type=slime,tag=!piece]", "failed")
+            },
+            _ => h.says("execute if entity @e[type=slime]", "Count: "),
+        }
+    }
+}
+
+fn knots(h: mut Scene) {
+    h.clear()
+    h.console(["setblock 6 100 6 oak_fence", "summon leash_knot 6 100 6"])
+    h.does("spares", "damage @e[type=leash_knot,limit=1] 1 minecraft:generic", ["breaks LEASH_KNOT DEFAULT"])
+    h.says("execute if entity @e[type=leash_knot]", "Count: 1")
+    h.does("nothing", "damage @e[type=leash_knot,limit=1] 1 minecraft:generic", ["breaks LEASH_KNOT DEFAULT"])
+    h.says("execute if entity @e[type=leash_knot]", "failed")
+    h.console(["setblock 6 100 6 air"])
+}
+
+fn offers(h: mut Scene) {
+    h.clear()
+    h.console(["summon villager 6 100 6 \{NoAI:1b\}"])
+    // Two of its first level, whatever level it has then.
+    h.does("nothing", "offers", ["offers 2 2 1", "offers 2", "offers 2", "offers 2", "offers 0"])
+}
+
+// A shulker's bullet that's hurt, why things go, whom an arrow flies through, and what a potion of water leaves.
+fn others(h: mut Scene) {
+    h.clear()
+    h.console(["summon shulker_bullet 6 102 6 \{NoGravity:1b,Steps:0,Tags:[\"b\"]\}"])
+    let hurt = "hurt EntityDamageEvent SHULKER_BULLET CUSTOM 1.0"
+    h.does("spares", "damage @e[tag=b,limit=1] 1 minecraft:generic", [hurt])
+    h.says("execute if entity @e[tag=b]", "Count: 1")
+    h.does("leaving", "damage @e[tag=b,limit=1] 1 minecraft:generic", [hurt, "leaves SHULKER_BULLET DEATH"])
+    h.clear()
+    h.s.rig.console("leaving")
+    h.console(["setblock 6 100 6 fire", "summon experience_orb 6.5 100 6.5 \{Value:5s\}"])
+    let orb = h.heard(12)
+    h.s.want(orb.contains("leaves EXPERIENCE_ORB DEATH"), "an orb that burnt: {orb}")
+    h.console(["setblock 6 100 6 air"])
+    h.clear()
+    h.console(["leaving", "summon end_crystal 14 100 14 \{Tags:[\"c\"]\}", "damage @e[tag=c,limit=1] 1 minecraft:generic"])
+    let crystal = h.heard(1)
+    h.s.want(crystal.contains("leaves END_CRYSTAL EXPLODE"), "a crystal that went off: {crystal}")
+    h.console(["fill -3 99 -3 15 99 15 stone", "fill -3 100 -3 15 106 15 air"])
+
+    let arrow = "summon arrow 6 100.7 10 \{Motion:[0.0,0.0,-0.6],NoGravity:1b\}"
+    h.clear()
+    h.console(["summon cow 6 100 6 \{NoAI:1b\}", "through", arrow])
+    let past = h.heard(14)
+    h.s.want(past == ["collides false"], "an arrow through a cow: {past}")
+    h.clear()
+    h.console(["summon cow 6 100 6 \{NoAI:1b\}", "nothing", arrow])
+    let struck = h.heard(14)
+    h.s.want(struck.len() == 2 and struck[0].starts_with("hurt EntityDamageByEntityEvent COW PROJECTILE") and struck[1] == "by ARROW", "an arrow into a cow: {struck}")
+
+    h.clear()
+    h.console(["summon cow 6 100 6 \{NoAI:1b\}", "summon bat 6 103 6 \{NoAI:1b\}"])
+    h.does("nothing", "ties", ["ties true true"])
+    h.says("data get entity @e[type=bat,limit=1] leash", "UUID")
+
+    let water = "summon lingering_potion 6 101 6 \{Item:\{id:\"minecraft:lingering_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\}\}"
+    for (way, left) in [("nothing", "failed"), ("marks", "Count: 1")] {
+        h.clear()
+        h.console([way, water])
+        let lingers = h.heard(12)
+        h.s.want(lingers == ["lingers 3.0 600 false"], "a lingering bottle of water, {way}: {lingers}")
+        h.says("execute if entity @e[type=area_effect_cloud]", left)
+    }
+    h.clear()
+    h.does("nothing", "sets", ["chance 2.0 0.085", "yield 1.0", "yield 2.5", "sells DIAMOND 2"])
+}
+
+fn crystals(h: mut Scene) {
+    h.clear()
+    h.console(["summon end_crystal 2.5 100 0.5 \{Tags:[\"c\"]\}"])
+    h.s.rig.tick_n(2)
+    h.s.rig.console("ids")
+    let ids = h.heard(2)
+    assert(ids.len() == 1, "one crystal: {ids}")
+    let id = i32.parse(ids[0])!
+    let hit = "hurt EntityDamageByEntityEvent END_CRYSTAL ENTITY_ATTACK"
+    h.s.rig.console("spares")
+    let ann = h.ann
+    h.s.rig.send(ann, packet(ServerboundAttack { entity_id: id }, State.Play))
+    let spared = h.heard(2)
+    h.s.want(spared.len() == 2 and spared[0].starts_with(hit) and spared[1] == "by PLAYER", "a crystal that's spared: {spared}")
+    h.says("execute if entity @e[tag=c]", "Count: 1")
+    h.s.rig.console("nothing")
+    h.s.rig.send(ann, packet(ServerboundAttack { entity_id: id }, State.Play))
+    let gone = h.heard(2)
+    h.s.want(gone.len() > 2 and gone[0].starts_with(hit) and gone.contains("player ENTITY_EXPLOSION"), "a crystal that's hit: {gone}")
+    h.says("execute if entity @e[tag=c]", "failed")
+}
+
+const STAND: str = "summon armor_stand 2.5 100 0.5 \{Tags:[\"s\"],equipment:\{head:\{id:\"minecraft:stone\",count:1\}\}\}"
+
+/// What's told of an armor stand that breaks or is killed by damage of the type `kind`, after `before`, and
+/// falls from it.
+fn dying(before: List<str>, kind: str, drops: str) -> List<String> {
+    var all: List<String> = before.map(|l| String(l))
+    all.extend(["dies 20.0 false true 0", "source minecraft:{kind} false 20.0", "drops [{drops}]"])
+    return all
+}
+
+fn stands(h: mut Scene) {
+    let both = "ItemStack\{ARMOR_STAND x 1\}, ItemStack\{STONE x 1\}"
+    let hurt = "hurt EntityDamageEvent ARMOR_STAND CUSTOM 1.0"
+    let shot = "damage @e[tag=s,limit=1] 1 minecraft:arrow"
+    let falls = "execute if entity @e[type=item]"
+    let is_there = "execute if entity @e[tag=s]"
+    h.console(["fill -3 99 -3 15 99 15 stone", "fill -3 100 -3 15 106 15 air"])
+    h.clear()
+    h.console([STAND])
+    // Of what does nothing to it too.
+    h.does("nothing", "damage @e[tag=s,limit=1] 1 minecraft:mob_attack", [hurt])
+    h.does("spares", shot, [hurt])
+    h.does("none", shot, [hurt])
+    h.says(is_there, "Count: 1")
+    for (way, kind, drops, left) in [("undying", "arrow", both, "failed"), ("bares", "arrow", both, "failed"), ("richer", "arrow", both, "Count: 3"),
+        ("nothing", "explosion", "ItemStack\{STONE x 1\}", "Count: 1"), ("nothing", "arrow", both, "Count: 2")] {
+        h.clear()
+        h.console([STAND, way])
+        h.s.rig.console("damage @e[tag=s,limit=1] 1 minecraft:{kind}")
+        let told = h.heard(2)
+        h.s.want(told == dying([hurt], kind, drops), "a stand, {way}, {kind}: {told}")
+        h.says(is_there, if way == "undying" { "Count: 1" } else { "failed" })
+        h.says(falls, left)
+        h.says("execute if entity @e[type=experience_orb]", if way == "richer" { "Count: " } else { "failed" })
+    }
+    // Killed by name, it leaves nothing, and stays where that's cancelled.
+    for way in ["undying", "nothing"] {
+        h.clear()
+        h.console([STAND, way, "kill @e[tag=s]"])
+        let told = h.heard(2)
+        h.s.want(told == dying([], "generic_kill", ""), "a stand that's killed, {way}: {told}")
+        h.says(is_there, if way == "undying" { "Count: 1" } else { "failed" })
+        h.says(falls, "failed")
+    }
+    // By the plugin itself: its own damage is told in the call, and the death once that's over.
+    h.clear()
+    h.console([STAND, "nothing", "strikes"])
+    let struck = h.heard(2)
+    h.s.want(struck == dying(["hurt EntityDamageEvent ARMOR_STAND CUSTOM 3.0", "struck 20.0 false 3.0", "ended 0.0 true"], "generic", ""), "a stand the plugin strikes: {struck}")
+    // By a player, whose first hit only shakes it.
+    h.clear()
+    h.console([STAND, "tag @e[tag=s] add c", "ids"])
+    let id = i32.parse(h.heard(2)[0])!
+    let ann = h.ann
+    let blow = "hurt EntityDamageByEntityEvent ARMOR_STAND ENTITY_ATTACK"
+    for left in ["Count: 1", "failed"] {
+        h.s.rig.send(ann, packet(ServerboundAttack { entity_id: id }, State.Play))
+        let told = h.heard(2)
+        h.s.want(told.len() >= 2 and told[0].starts_with(blow) and told[1] == "by PLAYER", "a stand a player hits: {told}")
+        let rest: List<String> = told[2..].copy()
+        h.s.want(rest == (if left == "failed" { dying([], "player_attack", both) } else { [] }), "a stand a player breaks: {told}")
+        h.says(is_there, left)
+    }
+    // In fire: hurt by the block each tick, first set alight and then worn down, unless that's cancelled.
+    for (way, health) in [("nothing", ": 1"), ("spares", ": 20.0f")] {
+        h.clear()
+        h.console([way, "setblock 2 100 0 fire", STAND])
+        let told = h.heard(6)
+        h.s.want(told.len() > 6 and told[0] == "hurt EntityDamageByBlockEvent ARMOR_STAND FIRE 1.0" and told[1] == "of FIRE", "a stand in fire, {way}: {told}")
+        h.says("data get entity @e[tag=s,limit=1] Health", health)
+        h.console(["setblock 2 100 0 air"])
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Objects.jar")
+    let ways = WAYS.map(|w| "command {w}\n  way = \"{w}\"\n").join("")
+    write(jar, plugin_jar("Objects", "{PLUGIN}\n{ways}"))!
+    let told = convert(calx, [jar], join(plugins, "objects.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    var h = Scene { s: s, ann: ann }
+    h.console(["gamerule respawn_radius 0", "gamerule natural_health_regeneration false", "gamerule spawn_mobs false", "gamerule fire_spread_radius_around_player 0", "gamemode survival Ann", "difficulty easy", "time set midnight",
+        "fill -3 99 -3 15 99 15 stone", "fill -3 100 -3 15 106 15 air", "setworldspawn 0 100 0", "tp Ann 0.5 100 0.5 -90 0", "effect give Ann resistance infinite 4 true"])
+    h.s.rig.tick_n(2)
+    h.s.rig.accept_pending(ann)
+    h.s.rig.send(ann, named("player_loaded", Writer.new()))
+    for _ in 0..3 {
+        h.s.rig.send(ann, chunks_received())
+        h.s.rig.tick()
+    }
+    items(mut h)
+    slimes(mut h)
+    knots(mut h)
+    offers(mut h)
+    others(mut h)
+    crystals(mut h)
+    stands(mut h)
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

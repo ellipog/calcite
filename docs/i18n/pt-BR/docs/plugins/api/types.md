@@ -273,6 +273,7 @@ Os tipos de sockets assíncronos.
 | `tcp` | 0 | Uma conexão TCP. |
 | `udp` | 1 | Um socket UDP. |
 | `websocket` | 2 | Uma conexão WebSocket. |
+| `tls` | 3 | Uma conexão TCP cifrada com TLS, a um servidor cujo certificado é sempre verificado. Certificados em PEM depois de uma quebra de linha no endereço substituem os do sistema. |
 
 ### ProtocolState
 
@@ -328,6 +329,7 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
 | `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento ou de login aceito. `target` empacota o estado do protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada, 3 aceita) e o ID do pacote na rede (`target >> 16`, ou 0 em `closed` e `accepted`). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID, vazio em `closed`, ou o perfil NBT final em `accepted`. Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção (somente `clientbound` em `accepted`). Em `closed`, a chamada é somente leitura. Se uma chamada `frame` falhar, o Calcite falha em modo fechado e desconecta o cliente. |
 | `live` | 15 | Uma chamada da instância live do plugin. O alvo é um `LiveCall` e a entrada, o que essa chamada diz. |
+| `between` | 16 | O servidor tem tempo entre dois ticks, e chegou algo das operações do plugin ou ele pediu esta chamada com `between_ask`. Só para um plugin com `between_ticks = true` no seu `plugin.toml`. O alvo é 0 e não há entrada. O que chegou foi entregue logo antes, cada resultado ao seu callback. `between_left` diz quanto tempo a chamada ainda pode durar. |
 
 ### LiveCall
 

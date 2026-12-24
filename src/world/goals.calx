@@ -741,11 +741,14 @@ pub struct PluginGoal {
     pub handle: u64
 }
 
-/// A goal of one mob that a plugin runs by itself (CAL-2835): the plugin's number for it, and whether
-/// it's to run, which it does once it has its controls.
+/// A goal of one mob that a plugin runs by itself (CAL-2835): the plugin's number for it, whether
+/// it's to run, which it does once it has its controls, and whose it is, by the plugin and how often
+/// that has been loaded: it's taken out once that one stops.
 pub struct HeldGoal {
     pub id: i32
     pub wants: bool = false
+    pub by: String = String()
+    pub epoch: u64 = 0
 }
 
 /// What a plugin sees of one of a mob's goals (CAL-2835): its name as edits know it, empty for a
@@ -1641,6 +1644,8 @@ pub struct Wrapped {
     pub aside: bool = false
     /// The number of one that a plugin made and gave this one mob, 0 for any other (CAL-2839).
     pub made: i32 = 0
+    /// The plugin that did.
+    pub made_by: String = String()
     pub goal: Box<Goal>?
 }
 
@@ -2007,6 +2012,25 @@ impl GoalSelector {
             }
         }
         return false
+    }
+
+    /// Makes the ticks into its attack of a guardian's beam `to` (CAL-2835).
+    pub fn set_beam_ticks(mut self, to: i32) {
+        for i in 0..self.entries.len() {
+            if let b = mut self.entries[i].goal {
+                if let Goal.GuardianAttack(_) = b.value { b.value = Goal.GuardianAttack(to) }
+            }
+        }
+    }
+
+    /// The ticks into its attack a guardian's beam is, none for one without that goal (CAL-2835).
+    pub fn beam_ticks(self) -> i32? {
+        for e in self.entries {
+            if let b = e.goal {
+                if let Goal.GuardianAttack(n) = b.value { return some(n) }
+            }
+        }
+        return none
     }
 
     /// Whether a `BreedGoal` of its runs, which reads the mobs near it (CAL-158).
@@ -2500,19 +2524,19 @@ impl GoalSelector {
         }
     }
 
-    // Where the goal is that a plugin holds as `id`.
-    fn held_at(self, id: i32) -> usize? {
+    // Where the goal is that the plugin `by` holds as `id`.
+    fn held_at(self, id: i32, by: String) -> usize? {
         for i in 0..self.entries.len() {
             if let b = self.entries[i].goal {
-                if let Goal.Held(h) = b.value { if h.id == id { return some(i) } }
+                if let Goal.Held(h) = b.value { if h.id == id and h.by == by { return some(i) } }
             }
         }
         return none
     }
 
     /// One of Minecraft's own goals that a plugin made, added to this one mob's as the plugin's number
-    /// `made` (CAL-2839), `addGoal`. The server runs it as any other.
-    pub fn add_made(mut self, made: i32, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
+    /// `made` (CAL-2839), the plugin being `by`, `addGoal`. The server runs it as any other, also once the plugin stops.
+    pub fn add_made(mut self, made: i32, by: String, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
         // Those taken out before and stopped since.
         var i: usize = 0
         while i < self.entries.len() {
@@ -2524,30 +2548,32 @@ impl GoalSelector {
         }
         self.plain_slime_cache = 0u8
         self.maybe_kinds |= goal_kind_bit(goal)
-        self.entries.push(Wrapped { priority: priority, flags: flags & 15u32, every_tick: every_tick, made: made, goal: some(Box<Goal>(goal)) })
+        self.entries.push(Wrapped { priority: priority, flags: flags & 15u32, every_tick: every_tick, made: made, made_by: by.copy(), goal: some(Box<Goal>(goal)) })
         self.rebuild_masks()
     }
 
-    // The goal a plugin made as `made` taken out, which stops at its next full tick where it runs.
-    fn drop_made(mut self, made: i32) {
+    // The goal the plugin `by` made as `made` taken out, which stops at its next full tick where it runs.
+    fn drop_made(mut self, made: i32, by: String) {
         for i in 0..self.entries.len() {
-            if self.entries[i].made != made { continue }
+            if self.entries[i].made != made or self.entries[i].made_by != by { continue }
             self.entries[i].aside = true
             self.entries[i].flags |= FLAG_REMOVED
             self.disabled |= FLAG_REMOVED
         }
     }
 
-    /// A goal that a plugin runs by itself, `id`, added where it isn't there yet, and whether it
-    /// `wants` to run (CAL-2835). It has its controls at once where they're free or another such goal
-    /// of a greater priority number has them, else as the mob's own goals next start.
-    pub fn hold(mut self, id: i32, priority: i32, flags: u32, wants: bool, firm: bool = false) {
-        let at = self.held_at(id) ?? self.entries.len()
+    /// A goal that a plugin runs by itself, `goal`, added where it isn't there yet, and whether it
+    /// wants to run (CAL-2835). It has its controls at once where they're free or another such goal
+    /// of a greater priority number has them, else as the mob's own goals next start. A `firm` one no
+    /// other may interrupt.
+    pub fn hold(mut self, goal: HeldGoal, priority: i32, flags: u32, firm: bool = false) {
+        let wants = goal.wants
+        let at = self.held_at(goal.id, goal.by) ?? self.entries.len()
         if at == self.entries.len() {
-            self.entries.push(Wrapped { priority: priority, flags: flags & 15u32, every_tick: false, goal: some(Box<Goal>(Goal.Held(HeldGoal { id: id, wants: wants }))) })
+            self.entries.push(Wrapped { priority: priority, flags: flags & 15u32, every_tick: false, goal: some(Box<Goal>(Goal.Held(goal.copy()))) })
             self.rebuild_masks()
         } else if let b = mut self.entries[at].goal {
-            b.value = Goal.Held(HeldGoal { id: id, wants: wants })
+            b.value = Goal.Held(goal.copy())
         }
         // One no other may interrupt, `isInterruptable`.
         self.entries[at].interruptable = not firm
@@ -2577,10 +2603,22 @@ impl GoalSelector {
         self.unlock_stopped()
     }
 
-    /// The goal that a plugin holds as `id` taken out.
-    pub fn let_go(mut self, id: i32) {
-        if let at = self.held_at(id) { self.remove_at(at) }
-        if id != 0 { self.drop_made(id) }
+    /// The goal that the plugin `by` holds as `id` taken out.
+    pub fn let_go(mut self, id: i32, by: String) {
+        if let at = self.held_at(id, by) { self.remove_at(at) }
+        if id != 0 { self.drop_made(id, by) }
+    }
+
+    /// Every goal taken out that the plugin `by` held as it was loaded for the `epoch`th time.
+    pub fn let_all_go(mut self, by: String, epoch: u64) {
+        var i: usize = 0
+        while i < self.entries.len() {
+            var is_theirs = false
+            if let b = self.entries[i].goal {
+                if let Goal.Held(h) = b.value { is_theirs = h.by == by and h.epoch == epoch }
+            }
+            if is_theirs { self.remove_at(i) } else { i += 1 }
+        }
     }
 
     /// Its own goals of the name `name`, or of any, that take one of the controls `flags`, or whatever

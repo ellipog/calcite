@@ -65,6 +65,15 @@
 /// journal holds more than it may. A crash before the file before is gone leaves changes in both, and
 /// recovery takes each once.
 ///
+/// **Letting go of a world** (D2610): before a plugin's world is deleted or rolled back, the saver
+/// stops a merge under way and writes one new journal from all its files, without the records in the
+/// world's folder and with every other as it was. Then it removes the files before it, the oldest
+/// first, so the world's last record is the last to go. The world's entity logs are removed after
+/// that, as their records are newer than the saver's. Only then is the folder changed, so a crash
+/// before leaves the world as it was when it closed, and one after finds nothing of it to put back.
+/// What's removed is first moved, with a sync, to a name no recovery reads, so a power cut can't
+/// bring it back.
+///
 /// **Recovery**, `recover`, on every start before the world's read: each journal read to its last
 /// whole batch, then refused whole, and moved aside to `refused-<time>/`, unless every batch
 /// before reads back cleanly: its checksum, its header (the level, the data version), each record's
@@ -2662,6 +2671,13 @@ fn marks_in(world: String) -> List<Past> ! String {
     return out
 }
 
+// What a journal's start or removal cut short left in `rescue`, under a name no recovery reads. It's only
+// removed once every journal there is could be read: a start that waits or stops leaves the folder as it is.
+fn clear_cut_journals(rescue: String) {
+    let ok(names) = listed(rescue.copy()) else return
+    for name in names { if name.ends_with(".bin.tmp") or name.ends_with(".bin.gone") { forget(join(rescue.copy(), name.copy())) } }
+}
+
 // The marks removed from the world's folder, once no journal is there that they could be of.
 fn forget_marks(rescue: String, world: String) {
     let ok(left) = listed_journals(rescue) else return
@@ -2759,7 +2775,10 @@ fn recover_with<S: RecoveryStores>(rescue: String, world: String, level: String,
         }
         // The world is part way to the journal's still, or not begun on, and the next start needs the marks.
         if let Recovery.Retry(_) = result { return result }
-        if not previewed { forget_marks(rescue, world) }
+        if not previewed {
+            forget_marks(rescue, world)
+            clear_cut_journals(rescue)
+        }
         return result
     }
 }
@@ -3429,6 +3448,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         lines.push(Entry.error(log_rescue_unfinished(loc, rescue.copy(), why.copy())))
         return Recovery.Retry(why)
     }
+    // One cut short may be as large as the journal, and what's put back needs the room.
+    if preview == none { clear_cut_journals(rescue) }
     if not held.is_empty() or half_applied or provider_journal or not dynamic_worlds.is_empty() {
         if not half_applied and not ordinary_journal and apply_order.is_empty() { return Recovery.Nothing }
         for (folder, kind) in anvil_folders {
@@ -5367,9 +5388,11 @@ pub struct SectionJournalIo {
     pub written: u64 = 0
 }
 
-// The files of each prefix, by number.
+// The files of each prefix, by number, and the paths of all that its writer has, is about to make or
+// is about to remove.
 struct SyncedFiles {
     files: Map<String, List<SyncedFile>> = Map<String, List<SyncedFile>>()
+    known: Map<String, List<String>> = Map<String, List<String>>()
 }
 
 impl SyncedFiles {
@@ -5418,6 +5441,29 @@ impl LiveJournal {
         var set = from.wait() ?? panic("synced journal queue closed")
         set.files.insert(prefix.copy(), files)
         to.send(set)
+    }
+
+    // The writer of the journal `prefix` has the files `paths`: with `only`, no others, and else
+    // those it had as well.
+    fn know(self, prefix: String, paths: own List<String>, only: bool) {
+        var from = self.files.value.share()
+        var to = from.sender()
+        var set = from.wait() ?? panic("synced journal queue closed")
+        var all = if only { List<String>() } else { set.known.remove(prefix) ?? List<String>() }
+        for file in paths { if not all.contains(file) { all.push(file.copy()) } }
+        set.known.insert(prefix.copy(), all)
+        to.send(set)
+    }
+
+    /// Whether the folder `rescue` has no file of the saver's journal but those the saver has, is
+    /// making or is removing. One from before it, or one it couldn't remove, is there until a full
+    /// save removes it, and may hold records that it doesn't know of.
+    pub fn alone(self, rescue: String) -> bool {
+        let ok(all) = listed_journals(rescue) else return false
+        let set = self.published()
+        let known = if let paths = set.known.find(String(SAVER)) { paths.copy() } else { List<String>() }
+        // One that went since it was listed is no longer known, and not there either.
+        return not all.any(|j| j.0 == SAVER and not known.contains(j.2) and exists(j.2.copy()))
     }
 
     fn published(self) -> SyncedFiles {
@@ -5780,12 +5826,27 @@ impl JournalReplay for LiveProviderJournal {
 
 // What a new journal file keeps of the one before: nothing; every chunk's records; those taken
 // after the base of the full save numbered as given (CAL-1976), and those of the keys given,
-// whenever they were; or every key's last record.
+// whenever they were; every key's last record; or every key's but those in the folder of the world
+// given, `in_world`.
 enum Keep {
     Nothing
     Spatial
     Since(u64, Set<String>)
     All
+    Without(String)
+}
+
+// Whether `key` names a chunk or saved data of the world whose folder is `world`, such as
+// `dimensions/ridge/arena`. One of a world in a folder inside that isn't its own.
+fn in_world(key: String, world: String) -> bool {
+    if not key.starts_with("{world}/") { return false }
+    return match target_of(key) {
+        some(Target.Chunk(folder, _)) => folder == "{world}/region",
+        some(Target.Entities(folder, _)) => folder == "{world}/entities",
+        some(Target.Poi(folder, _)) => folder == "{world}/poi",
+        some(Target.Saved) => key.starts_with("{world}/data/"),
+        _ => false,
+    }
 }
 
 // Metadata kept in memory per journal key instead of duplicating full compressed payloads in RAM:
@@ -5841,9 +5902,11 @@ struct Merging {
     done: Receiver<Merged>
 }
 
-// The size of the file a merge made, and its records with their places in it; or why it failed.
+// The size of the file a merge made, its batches, and its records with their places in it; or why
+// it failed.
 struct Merged {
     size: u64 = 0
+    batches: u64 = 0
     meta: Map<String, LatestMeta> = Map<String, LatestMeta>()
     failed: String? = none
 }
@@ -5926,6 +5989,7 @@ impl Merge {
             out.size += size
             from = to
         }
+        out.batches = seq
         return out
     }
 
@@ -6093,6 +6157,22 @@ impl Journal {
     pub fn publish_to(mut self, live: own LiveJournal) {
         self.live = some(live)
         self.publish()
+        self.know_held()
+    }
+
+    // `file` is about to be made, and is one of its own.
+    fn know_of(self, file: String) {
+        if let live = self.live { live.know(self.setup.prefix, [file.copy()], false) }
+    }
+
+    // It has no files but those it holds: what else is there of its prefix is no longer its own.
+    fn know_held(self) {
+        let live = self.live else return
+        var paths = List<String>()
+        for f in self.closed { paths.push(f.path.copy()) }
+        if let p = self.current_path { paths.push(p.copy()) }
+        if let m = self.merging { paths.push(m.into.path.copy()) }
+        live.know(self.setup.prefix, paths, true)
     }
 
     fn publish(self) {
@@ -6158,7 +6238,9 @@ impl Journal {
         self.stop_merge()
         // The ones before it may be all that says which `level.dat` the world has, so they aren't let go of for
         // one that doesn't (CAL-3141). It's asked before the whole journal is read, and once more below.
-        if older {
+        // Nor for one without a world, after which they go too.
+        let only = older or (if let Keep.Without(_) = keep { true } else { false })
+        if only {
             if let why = self.start_bytes(true).1 {
                 lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), why)))
                 return false
@@ -6179,6 +6261,7 @@ impl Journal {
                 // A file's record is still held only where a base hasn't let go of it.
                 Keep.Since(from, keys) => not spatial(key) or m.gen >= from or keys.contains(key),
                 Keep.All => true,
+                Keep.Without(world) => not in_world(key, world),
             }
             if kept {
                 if m.tick > most {
@@ -6268,7 +6351,7 @@ impl Journal {
         let n = self.last_number() + 1
         let (start, untold) = self.start_bytes(true)
         if let why = untold {
-            if older {
+            if only {
                 lines.push(Entry.error(log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), why)))
                 return false
             }
@@ -6308,23 +6391,68 @@ impl Journal {
             Keep.All => {},
             _ => self.forgot = n - 1,
         }
-        self.unnamed = untold != none
-        self.untold = untold != none
-        self.closed = []
-        self.merge_due = false
         self.shared = not shared_frames.is_empty()
-        self.meta = want
-        self.order = kept_order
-        self.oldest = oldest
-        self.seq = new_seq
-        self.batches += new_seq
-        self.bytes += u64(bytes.len())
-        self.size = u64(bytes.len())
-        self.publish()
-        self.set_cap()
+        self.hold_alone(Merged { size: u64(bytes.len()), batches: new_seq, meta: want }, kept_order, oldest, untold != none)
         if older { self.sweep() }
         release_thread_mem()
         return true
+    }
+
+    // The file it writes now, as `made` says, has all it holds, the keys in the order `order`, and
+    // `oldest` as the lowest number of a record. It names the `level.dat` there is, if that's not `untold`.
+    fn hold_alone(mut self, made: own Merged, order: own List<String>, oldest: u64?, untold: bool) {
+        self.unnamed = untold
+        self.untold = untold
+        self.closed = []
+        self.merge_due = false
+        self.meta = made.meta
+        self.order = order
+        self.oldest = oldest
+        self.seq = made.batches
+        self.batches += made.batches
+        self.bytes += made.size
+        self.size = made.size
+        self.publish()
+        self.set_cap()
+    }
+
+    // As `start_file` with `Keep.Without(world)`, for a journal with no provider's records in it: a
+    // piece at a time, as a merge writes its file, as its files may hold twice what they're merged at.
+    // As there, never while a full save's files are being written.
+    fn write_without(mut self, world: String) ! String {
+        self.stop_merge()
+        var files = Map<u64, String>()
+        for f in self.closed { files.insert(f.number, f.path.copy()) }
+        if let p = self.current_path { files.insert(self.number, p.copy()) }
+        var records = List<(String, LatestMeta)>()
+        var order = List<String>()
+        var oldest: u64? = none
+        for key in self.order {
+            let m = self.meta.get(key) else continue
+            if in_world(key, world) { continue }
+            if not files.contains(m.file) { fail log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), String(NO_FILE)) }
+            oldest = lower(oldest, m.gen)
+            records.push((key.copy(), m))
+            order.push(key.copy())
+        }
+        if let err(e) = make_dir_all(self.setup.folder.copy()) { fail log_rescue_mkdir_failed(self.setup.locale, self.setup.folder.copy(), "{e}") }
+        let (start, untold) = self.start_bytes(true)
+        if let why = untold { fail log_rescue_start_failed(self.setup.locale, self.setup.folder.copy(), why) }
+        let n = self.last_number() + 1
+        let name = self.file_name(n)
+        self.know_of(name)
+        records.sort_by(|a, b| (a.1.file, a.1.at).cmp((b.1.file, b.1.at)))
+        var pieces = Merge { number: n, into: name.copy(), start: start, files: files, records: records, stop: Receiver<bool>(), done: Receiver<Merged>().sender() }
+        let made = match pieces.write() {
+            ok(m) => m,
+            err(e) => fail self.not_made(n, "{e}"),
+        }
+        let file = try self.open_made(n)
+        self.write_to(n, file)
+        self.forgot = n - 1
+        self.syncs += made.batches
+        self.hold_alone(made, order, oldest, false)
+        release_thread_mem()
     }
 
     // Every batch of its files, in order, each file up to what's synced of it, or the line that says
@@ -6384,28 +6512,41 @@ impl Journal {
     fn make_file(mut self, n: u64, bytes: List<u8>) -> File ! String {
         let name = self.file_name(n)
         let temp = "{name}.tmp"
+        self.know_of(name)
         let unsynced = self.start_fails
         self.start_fails = false
-        let refused: String? = match write_parts(temp.copy(), [(0u64, bytes.copy())], true) {
+        let refused: String? = match write_anew(temp.copy(), bytes) {
             ok => match rename_synced(temp.copy(), name.copy()) {
                 ok => if unsynced { some(String(FAILED_FOR_TEST)) } else { none },
                 err(e) => some("{e}"),
             },
             err(e) => some("{e}"),
         }
-        if let why = refused {
-            forget(temp)
-            // It may be in place, with only that not synced. A recovery would take it for newer than
-            // the file the journal goes on in. It goes, and may be back after a crash (CAL-2891).
-            if is_file(name.copy()) { self.passed_by = n }
-            forget(name.copy())
-            fail log_rescue_start_failed(self.setup.locale, name, why)
-        }
+        if let why = refused { fail self.not_made(n, why) }
+        return try self.open_made(n)
+    }
+
+    // What's left of its file numbered `n`, which couldn't be made for `why`, removed, and the line
+    // that says so.
+    fn not_made(mut self, n: u64, why: String) -> String {
+        let name = self.file_name(n)
+        forget("{name}.tmp")
+        // It may be in place, with only that not synced. A recovery would take it for newer than
+        // the file the journal goes on in. It goes, and may be back after a crash (CAL-2891).
+        if is_file(name.copy()) { self.passed_by = n }
+        forget(name.copy())
+        self.know_held()
+        return log_rescue_start_failed(self.setup.locale, name, why)
+    }
+
+    fn open_made(mut self, n: u64) -> File ! String {
+        let name = self.file_name(n)
         match open(name.copy()) {
             ok(f) => return f,
             err(e) => {
                 self.passed_by = n
                 forget(name.copy())
+                self.know_held()
                 fail log_rescue_open_failed(self.setup.locale, name, "{e}")
             },
         }
@@ -6551,6 +6692,7 @@ impl Journal {
         let done = Receiver<Merged>()
         let stop = Receiver<bool>()
         let to_stop = stop.sender()
+        self.know_of(into.path)
         let thread = unsafe { Thread.spawn(Merge { number: into.number, into: into.path.copy(), start: self.start_bytes(false).0, files: files, records: records, stop: stop, done: done.sender(), pause: self.merge_pause.take() }) }
         self.merging = some(Merging { first: first, into: into, thread: thread, stop: to_stop, done: done })
     }
@@ -6620,6 +6762,7 @@ impl Journal {
             if n < self.renewed_at or self.holds(file) or (self.stuck and n <= self.forgot) { continue }
             if let err(_) = remove_file(file.copy()) { self.stuck = true }
         }
+        self.know_held()
     }
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
@@ -7084,6 +7227,35 @@ impl Journal {
         }
     }
 
+    /// Lets go of every record in the folder of the world `world`, which is about to be deleted or
+    /// put back to a snapshot: a recovery would write them into it again. The rest is kept, in a
+    /// new journal, and each file before it is gone from the disk, one a merge was making too. Why
+    /// not, where one may be left. Never between `begin_base` and `end_base`, as a new journal
+    /// can't name the `level.dat` the world will have, nor while it can't be told which one it has, as the
+    /// files before may be all that does (CAL-3141).
+    pub fn forget_world(mut self, world: String) ! String {
+        if self.writing != none { fail "a full save's files are being written" }
+        // A file may still have records of keys that a full save's base let go of, or a batch that failed.
+        if not self.active() or self.tail or self.passed_by != 0 or self.untold or self.order.any(|key| in_world(key, world)) or self.closed.any(|f| f.number <= self.forgot) {
+            if self.setup.prefix == SAVER and not self.shared {
+                try self.write_without(world)
+            } else {
+                // With no room for another file, the next batch still goes on in the one before.
+                var lines = List<Entry>()
+                if not self.start_file(Keep.Without(world.copy()), false, mut lines) { fail lines[0].message.copy() }
+            }
+            self.last_ok = true
+        }
+        // The oldest first, as a recovery takes a key's last record.
+        var problem: String? = none
+        for file in try self.left_behind() {
+            problem = remove_synced(file)
+            if problem != none { break }
+        }
+        self.know_held()
+        if let why = problem { fail why }
+    }
+
     // Whether a file of its holds a record that a prune by `gen` lets go of beside one that stays.
     fn mixed(self, gen: u64) -> bool {
         return (self.oldest ?? gen) < gen or self.closed.any(|f| f.oldest < gen and f.newest >= gen)
@@ -7161,12 +7333,43 @@ impl Journal {
         self.publish()
         self.last_ok = false
         remove_oldest_first(self.setup.folder.copy(), self.setup.prefix.copy())
+        self.know_held()
         self.meta = Map<String, LatestMeta>()
         self.order = []
         self.size = 0
         self.seq = 0
         release_thread_mem()
     }
+}
+
+// `bytes` as all of the file `name`, synced: what a removal cut short left there may be longer, and
+// its last batches would be read after these.
+fn write_anew(name: String, bytes: List<u8>) ! FsError {
+    let file = try create(name)
+    if let err(e) = file.write_parts([(0u64, bytes.copy())], true) {
+        close_quietly(file)
+        fail e
+    }
+    try file.close()
+}
+
+/// Every journal of the prefix `prefix` in `folder` removed, as an entity thread's logs once it has
+/// closed, and gone from the disk: why not, where one's still there.
+pub fn remove_logs(folder: String, prefix: String) ! String {
+    for (found, _, file) in try listed_journals(folder) {
+        if found != prefix { continue }
+        if let why = remove_synced(file) { fail why }
+    }
+}
+
+// The journal `file` removed, and gone even if the power's cut right after: moved first to a name
+// no recovery reads and no journal's started under, which syncs the folder. Why not, where it's
+// still there.
+fn remove_synced(file: String) -> String? {
+    let aside = "{file}.gone"
+    if let err(e) = rename_synced(file.copy(), aside.copy()) { return some("{file}: {e}") }
+    forget(aside)
+    return none
 }
 
 /// Why a batch can't be written where a test has it fail.

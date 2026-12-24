@@ -1,0 +1,284 @@
+// What little is left on Paper 26.4.1 of loading and timing plugins the older way, and the class loader a
+// plugin finds itself by (CAL-2839).
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ASYNC_PLAYER_CHAT_EVENT, CRAFT_PLAYER, CRAFT_SERVER, CUSTOM_TIMINGS_HANDLER, DUMMY_BUKKIT_PLUGIN_LOADER, EVENT_PRIORITY, JAVA_PLUGIN, JAVA_PLUGIN_LOADER, OBJECT, PLAYER_COMMAND_PREPROCESS_EVENT, TIMED_REGISTERED_LISTENER}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.files.{mkdirs, new_file, write_path}
+import jrt.loaders.{loader_numbered, loader_of_libraries, older_loader_of_libraries}
+import jrt.object.{text_of}
+import jrt.plugin_loaders
+import jrt.plugins
+import jrt.throwable
+import jrt.timed_listeners
+import jrt.vm.{Vm}
+import jrt.zip_format.{stored_zip}
+
+const INVALID: str = "org.bukkit.plugin.InvalidDescriptionException: Invalid plugin.yml"
+const NO_VERSION: str = "org.bukkit.plugin.InvalidDescriptionException: version is not defined | java.lang.NullPointerException: Cannot invoke \"Object.toString()\" because the return value of \"java.util.Map.get(Object)\" is null"
+const NEITHER: str = "java.lang.IllegalArgumentException: File 'nothing.jar' does not contain a paper-plugin.yml or plugin.yml! Could not determine plugin type, cannot load a plugin from it!"
+const TWICE: str = "java.lang.IllegalArgumentException: Plugin already initialized! | java.lang.IllegalStateException: Initial initialization"
+
+fn main() {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String("name: Old\nversion: 1.0\nmain: a.Main\n").to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    made_events(mut vm)
+    class_loader(mut vm)
+    timed(mut vm)
+    loaders(mut vm)
+    own_loader_disables(mut vm)
+    println("plugin_loaders: all passed")
+}
+
+fn said(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { "null" } else { text_of(mut vm, o)! }
+}
+
+fn typed(vm: mut Vm) -> Ref {
+    let event = vm.new_object(PLAYER_COMMAND_PREPROCESS_EVENT)
+    let line = vm.new_text("/kit a")
+    let player = vm.new_object(CRAFT_PLAYER)
+    events.init_typed(mut vm, event, player, line)!
+    return event
+}
+
+fn chatted(vm: mut Vm, is_async: bool) -> Ref {
+    let event = vm.new_object(ASYNC_PLAYER_CHAT_EVENT)
+    let words = vm.new_text("Hi")
+    let to = vm.new_list([])
+    events.init_chat(mut vm, event, is_async, NULL, words, to)!
+    assert(events.get_recipients(vm, event)! == to, "who gets it")
+    return event
+}
+
+fn made_events(vm: mut Vm) {
+    let event = typed(mut vm)
+    let line = events.get_text(vm, event)!
+    assert(said(mut vm, line) == "/kit a" and vm.peek_i(event, events.CANCELLED) == 0, "a command of a plugin's own")
+    let chat = chatted(mut vm, true)
+    let words = events.get_text(vm, chat)!
+    let format = events.get_format(vm, chat)!
+    assert(said(mut vm, words) == "Hi" and said(mut vm, format) == "<%1$s> %2$s", "a message of its own")
+    assert(vm.peek_i(chat, events.ASYNC) == 1, "off the main thread")
+}
+
+// What something that throws says, with its causes.
+fn refused(vm: mut Vm, got: Thrown) -> String {
+    var e = vm.caught(got)
+    var out = said(mut vm, e)
+    loop {
+        e = throwable.get_cause(vm, e)!
+        if e == NULL {
+            return out
+        }
+        out = "{out} | {said(mut vm, e)}"
+    }
+}
+
+fn is(got: String, wanted: String) {
+    assert(got == wanted, "{got}\nand not\n{wanted}")
+}
+
+fn jar(vm: mut Vm, name: str, file: str, text: str) {
+    write_path(mut vm, String(name), stored_zip([(String(file), String(text).to_bytes())], []), false)!
+}
+
+fn described(vm: mut Vm, loader: Ref, path: str) -> String {
+    let f = new_file(mut vm, path)
+    return match plugin_loaders.description_of(mut vm, loader, f) {
+        ok(about) => vm.text(vm.peek_r(about, 0))!,
+        err(why) => refused(mut vm, why),
+    }
+}
+
+fn loaded(vm: mut Vm, path: str) -> String {
+    let loader = vm.single(DUMMY_BUKKIT_PLUGIN_LOADER)
+    let f = new_file(mut vm, path)
+    let first = match plugin_loaders.load(mut vm, loader, f) {
+        ok(p) => said(mut vm, p),
+        err(why) => refused(mut vm, why),
+    }
+    let manager = plugins.manager(mut vm)
+    let second = match plugin_loaders.manager_load(mut vm, manager, f) {
+        ok(p) => said(mut vm, p),
+        err(why) => refused(mut vm, why),
+    }
+    assert(first == second, "the manager says the same: {second}")
+    return first
+}
+
+fn loaders(vm: mut Vm) {
+    for folder in ["folder.jar", "more"] {
+        let f = new_file(mut vm, folder)
+        assert(mkdirs(mut vm, f)!, "made {folder}")
+    }
+    write_path(mut vm, "server.properties", "a=b\n".to_bytes(), false)!
+    jar(mut vm, "nothing.jar", "a.txt", "a")
+    jar(mut vm, "broken.jar", "plugin.yml", "name: Broken\n")
+    jar(mut vm, "text.jar", "plugin.yml", "just words")
+    jar(mut vm, "more/good.jar", "plugin.yml", "name: Good\nversion: 1\nmain: a.Good\n")
+
+    let usual = vm.single(DUMMY_BUKKIT_PLUGIN_LOADER)
+    let old = vm.new_object(JAVA_PLUGIN_LOADER)
+    let server = vm.single(CRAFT_SERVER)
+    plugin_loaders.init_loader(mut vm, old, server)!
+    let err(nobodys) = plugin_loaders.init_loader(mut vm, old, NULL) else panic("a loader of no server")
+    is(refused(mut vm, nobodys), "java.lang.IllegalArgumentException: Server cannot be null")
+    let few = plugin_loaders.filters(mut vm, usual)!
+    let one = plugin_loaders.filters(mut vm, old)!
+    let first = vm.load_r(one, 0)!
+    assert(vm.array_length(few)! == 0 and vm.array_length(one)! == 1 and said(mut vm, first) == "\\.jar$", "the names of jars")
+
+    // As recorded from both on Paper 26.4.1.
+    for (path, new_one, old_one) in [
+        ("absent.jar", "{INVALID} | java.nio.file.NoSuchFileException: absent.jar", "{INVALID} | java.nio.file.NoSuchFileException: absent.jar"),
+        ("server.properties", "{INVALID} | java.util.zip.ZipException: zip END header not found", "{INVALID} | java.util.zip.ZipException: zip END header not found"),
+        ("nothing.jar", "{INVALID} | {INVALID}", "{INVALID} | java.io.FileNotFoundException: Jar does not contain plugin.yml"),
+        ("folder.jar", "{INVALID} | java.io.FileNotFoundException: folder.jar (Is a directory)", "{INVALID} | java.io.FileNotFoundException: folder.jar (Is a directory)"),
+        ("more/good.jar", String("Good"), String("Good")),
+    ] {
+        is(described(mut vm, usual, path), new_one.copy())
+        is(described(mut vm, old, path), old_one.copy())
+    }
+    is(described(mut vm, usual, "broken.jar"), "{INVALID} | {NO_VERSION}")
+    is(described(mut vm, old, "broken.jar"), String(NO_VERSION))
+    let err(no_file) = plugin_loaders.description_of(mut vm, usual, NULL) else panic("no file")
+    is(refused(mut vm, no_file), "{INVALID} | java.lang.NullPointerException: Cannot invoke \"java.io.File.getPath()\" because \"file\" is null")
+
+    vm.host.done.clear()
+    for path in ["absent.jar", "server.properties", "folder.jar"] {
+        is(loaded(mut vm, path), "null")
+    }
+    is(loaded(mut vm, "nothing.jar"), "org.bukkit.plugin.InvalidPluginException: java.lang.RuntimeException: {NEITHER} | java.lang.RuntimeException: {NEITHER} | {NEITHER}")
+    is(loaded(mut vm, "text.jar").split(" | ")[0].copy(), "org.bukkit.plugin.InvalidPluginException: org.bukkit.plugin.InvalidDescriptionException: Plugin description file is empty or not properly structured. Is just wordsbut should be a map.")
+    assert(vm.host.done.is_empty(), "nothing's logged of those: {vm.host.done}")
+    is(loaded(mut vm, "more/good.jar"), "org.bukkit.plugin.InvalidPluginException: Plugin didn't load any plugin providers?")
+    assert(vm.host.done.len() == 2 and vm.host.done[0].starts_with("log ERROR Could not load plugin 'more/good.jar': plugins run converted here"), "the log says why: {vm.host.done}")
+    let manager = plugins.manager(mut vm)
+    let folder = new_file(mut vm, "more")
+    let from_folder = plugin_loaders.load_all(mut vm, manager, folder)!
+    assert(vm.array_length(from_folder)! == 0 and vm.host.done.len() == 4, "nor one of a folder: {vm.host.done}")
+    let no_folder = new_file(mut vm, "nothing.jar")
+    let err(no_such) = plugin_loaders.load_all(mut vm, manager, no_folder) else panic("a file's no folder")
+    is(refused(mut vm, no_such), "java.lang.IllegalArgumentException: Directory must be a directory")
+
+    let f = new_file(mut vm, "more/good.jar")
+    let err(never) = plugin_loaders.load(mut vm, old, f) else panic("the older one loads nothing")
+    is(refused(mut vm, never), "java.lang.UnsupportedOperationException")
+    let err(nobody) = plugin_loaders.loader_disable(mut vm, usual, NULL) else panic("no plugin")
+    is(refused(mut vm, nobody), "java.lang.IllegalArgumentException: Only expects java plugins.")
+    let err(not_its) = plugin_loaders.loader_enable(mut vm, old, NULL) else panic("no plugin")
+    is(refused(mut vm, not_its), "java.lang.IllegalArgumentException: Plugin is not associated with this PluginLoader")
+}
+
+fn own_loader_disables(vm: mut Vm) {
+    let name = vm.new_text("Old")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let loader = plugins.plugin_loader(mut vm, plugin)!
+    plugin_loaders.loader_disable(mut vm, loader, plugin)!
+    assert(not plugins.is_enabled(vm, plugin)!, "its loader disabled it")
+}
+
+fn class_loader(vm: mut Vm) {
+    let loader = loader_numbered(mut vm, 0)!
+    assert(plugin_loaders.plugin_of(mut vm, loader)! == NULL, "there's no plugin yet")
+    let before = plugin_loaders.configuration(mut vm, loader)!
+    assert(vm.text(vm.peek_r(before, 0))! == "Old", "but its description")
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, plugin)!
+    assert(plugin_loaders.plugin_of(mut vm, loader)! == plugin, "the plugin")
+    assert(plugin_loaders.configuration(mut vm, loader)! == plugins.get_description(vm, plugin)!, "and its own description")
+    for name in ["org.bukkit.Location", "a.Nothing"] {
+        let words = vm.new_text(String(name))
+        let err(e) = plugin_loaders.load_class(mut vm, loader, words, true, true, true) else panic("{name} is there")
+        is(refused(mut vm, e), "java.lang.ClassNotFoundException: {name}")
+    }
+    // There's one of each plugin.
+    let second = vm.new_object(JAVA_PLUGIN)
+    let err(twice) = plugins.init(mut vm, second) else panic("a second one")
+    is(refused(mut vm, twice), String(TWICE))
+    let err(again) = plugin_loaders.init_again(mut vm, loader, plugin) else panic("the loader has its plugin")
+    is(refused(mut vm, again), String(TWICE))
+    let err(tested) = plugin_loaders.init_for_tests(mut vm, second, NULL, NULL, NULL, NULL) else panic("that's for tests")
+    is(refused(mut vm, tested), "java.lang.IllegalStateException: Cannot use initialization constructor at runtime")
+    // The one for a plugin's libraries: Paper's kind of plugin always has it, another only if it lists some.
+    assert(older_loader_of_libraries(mut vm, loader)! == NULL, "Old lists no libraries")
+    vm.resources.insert("\u{1}1/plugin.yml", String("name: Two\nversion: 1.0\nmain: b.Main\nlibraries:\n  - a:b:1\n").to_bytes())
+    vm.resources.insert("\u{1}2/paper-plugin.yml", String("name: Three\nversion: 1.0\nmain: c.Main\napi-version: '26.4'\n").to_bytes())
+    let two = loader_numbered(mut vm, 2)!
+    let its_own = older_loader_of_libraries(mut vm, two)!
+    assert(its_own != NULL and vm.class_name(vm.class_at(its_own)) == "java.net.URLClassLoader", "Two's libraries")
+    let three = loader_numbered(mut vm, 4)!
+    let for_three = loader_of_libraries(mut vm, three)!
+    let for_said = said(mut vm, for_three)
+    let three_said = said(mut vm, three)
+    assert(for_said.starts_with("java.net.URLClassLoader@"), "{for_said}")
+    is(three_said, "PaperPluginClassLoader\{libraryLoader={for_said}, seenIllegalAccess=[], loadedJavaPlugin=null\}")
+}
+
+fn heard(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.host.done.push(vm.class_name(vm.class_at(event)))
+    vm.host.clock += 2
+}
+
+// Without a plugin's own classes the listener's class is asked here.
+fn call_listener(vm: mut Vm, r: Ref, event: Ref) ! Thrown {
+    try timed_listeners.call(mut vm, r, event)
+}
+
+fn kind_of(vm: Vm, r: Ref) -> String {
+    let kind = timed_listeners.get_kind(vm, r)!
+    return if kind == NULL { "null" } else { vm.class_name(vm.peek_i(kind, 0)) }
+}
+
+fn timed(vm: mut Vm) {
+    vm.hooks.execute_event = heard
+    vm.hooks.call_listener = call_listener
+    let r = vm.new_object(TIMED_REGISTERED_LISTENER)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "HIGH")
+    let name = vm.new_text("Old")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    plugins.load(mut vm, plugin)
+    assert(plugins.enable(mut vm, plugin), "the plugin is enabled")
+    timed_listeners.init(mut vm, r, listener, executor, priority, plugin, false)!
+    assert(events.priority_of(mut vm, r)! == priority and events.listener_of(vm, r)! == listener, "it's a listener like any")
+    assert(kind_of(vm, r) == "null" and timed_listeners.get_count(vm, r)! == 0, "nothing came")
+
+    // Through the list of an event, as the server calls it.
+    let list = events.list_of(mut vm, PLAYER_COMMAND_PREPROCESS_EVENT)
+    events.register_one(mut vm, list, r)!
+    vm.host.done.clear()
+    let one = typed(mut vm)
+    events.fire(mut vm, one)!
+    assert(vm.host.done == ["org.bukkit.event.player.PlayerCommandPreprocessEvent"], "it's called: {vm.host.done}")
+    assert(timed_listeners.get_count(vm, r)! == 1 and kind_of(vm, r) == "org.bukkit.event.player.PlayerCommandPreprocessEvent", "and counts")
+    assert(not timed_listeners.is_mixed(vm, r)! and timed_listeners.get_total(vm, r)! == 2000000, "and times")
+
+    let chat = chatted(mut vm, false)
+    timed_listeners.call(mut vm, r, chat)!
+    assert(timed_listeners.is_mixed(vm, r)! and timed_listeners.get_count(vm, r)! == 2, "another kind")
+    assert(kind_of(vm, r) == "org.bukkit.event.player.PlayerEvent", "what both are: {kind_of(vm, r)}")
+
+    let elsewhere = chatted(mut vm, true)
+    timed_listeners.call(mut vm, r, elsewhere)!
+    assert(vm.host.done.len() == 3 and timed_listeners.get_count(vm, r)! == 2, "one of another thread isn't counted")
+    timed_listeners.reset(mut vm, r)!
+    assert(timed_listeners.get_count(vm, r)! == 0 and timed_listeners.get_total(vm, r)! == 0, "from the start")
+
+    let bare = vm.new_object(TIMED_REGISTERED_LISTENER)
+    timed_listeners.init(mut vm, bare, NULL, NULL, NULL, NULL, false)!
+    assert(timed_listeners.get_count(vm, bare)! == 0 and events.priority_of(mut vm, bare)! == NULL, "one of nothing")
+    let err(unlisted) = events.register_one(mut vm, list, bare) else panic("no list takes it")
+    is(refused(mut vm, unlisted), "java.lang.NullPointerException")
+
+    let timings = vm.new_object(CUSTOM_TIMINGS_HANDLER)
+    let called = vm.new_text("Old")
+    vm.host.done.clear()
+    timed_listeners.init_timings(mut vm, timings, called)!
+    timed_listeners.time_nothing(vm, timings)!
+    assert(vm.host.done == ["log WARN org.bukkit.plugin.AuthorNagException: Deprecated use of CustomTimingsHandler. Timings has been removed."], "it names it: {vm.host.done}")
+}
