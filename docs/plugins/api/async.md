@@ -180,3 +180,22 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 | `timeout_ms` | `u32` | The longest to wait, in milliseconds. |
 
 Result: [`layout:AsyncWait`](types.md#asyncwait). What came, and how long it took.
+
+## async_tcp_listen
+
+Listens for TCP connections. The first result says that the port is open, with its `address` and `port`, or why it isn't. Each connection that comes is a result with `connection`, an operation of its own with the same callback, and the `address` and `port` it's from. What it sends and its end are that operation's results, as a TCP socket's are. Cancelling the listener closes the port, and its connections stay open. `denied` for an address the operator's `listen` doesn't allow, and while recording or replaying. The server logs each port a plugin opens.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | version-resilient |
+
+```c
+int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `address` | `str` | `host:port`, with an IP address of the machine, `localhost`, or `*` for every address. Port 0 is one the system picks. One below 1024 needs the operator's `listen`. |
+| `callback` | `u32` | The callback number. |
+
+Result: [`handle:async_op`](README.md#handles). The listener. `async_cancel` closes the port.

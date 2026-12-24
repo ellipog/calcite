@@ -258,7 +258,7 @@ Returns 0 on success.
 
 ## server_settings
 
-The settings the server runs with now, by their names in `server.properties`. A command or the management API may have changed one since the server started.
+The settings the server runs with now, by their names in `server.properties`. A command or the management API may have changed one since the server started. It has every setting vanilla knows but passwords, keys and the like.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -302,3 +302,21 @@ int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 ```
 
 Result: `i32`. The number.
+
+## server_data_packs
+
+The data packs the server has found and which of them are on, as `/datapack list` has them. An NBT compound with two lists. `packs` has a compound for each pack in the order of their IDs: `id`, `title` and `description` as text components, `shown`, the text that command shows of it, `source` (`built_in`, `feature`, `world` or `plugin`), `compatibility` (`compatible`, `too_old`, `too_new` or `unknown`) and `features`, the feature flags it needs. `enabled` has the IDs of those that are on, in the order they load. To turn one on or off, run `datapack` with `command_run_console`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.21 | region, global, net, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `refresh` | `bool` | Whether to look for packs again first, as `/datapack list` does, which only the server scope can: elsewhere it's `wrong_scope`. A pack that's gone is off then, and nothing else changes until the next reload. |
+
+Result: `bytes`. The packs, an NBT compound.

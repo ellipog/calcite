@@ -17,6 +17,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `Runtime.halt` ends the server at once, and nothing since the last save is kept. | The server saves and stops, as `System.exit` and `Bukkit.shutdown()` have it do. | Nothing: nobody is helped by a world that isn't saved. |
+| A help topic factory that throws keeps the server from starting: the exception ends it with a crash report. | It's logged with the plugin's name, and the command goes without a topic. | Nothing: nobody is helped by a server that doesn't start. |
+| A factory for `Command`, `BukkitCommand` or `CommandExecutor` is asked for the server's own commands too. | It's asked for plugins' commands only. The server's own have topics as Paper makes them. | A `Command` object for each of the server's own commands. |
+| With no command running, as in a handler of a click or a scheduled task, `dispatchCommand` and `performCommand` run a command before they return. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. The answer is the same, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
 
 ## Databases
@@ -56,6 +59,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `new Font("Arial", …)` is a font of the machine's, if it has one by that name, and `getAvailableFontFamilyNames` lists them. | It's Aileron, a small font every plugin that draws text has with it: ASCII and a few marks. The list has Java's five own names and what the plugin has registered. A font a plugin brings itself, by `Font.createFont`, is drawn as it is. | Reading the machine's fonts, which a plugin has no way to. A plugin that wants its own font brings its file along. |
+| `MinecraftFont` writes on maps with Minecraft's own letters. | It has letters drawn for Calcite, as wide as Minecraft's, so a text takes the same room and looks a little different. | Nothing: Minecraft's are Mojang's, so they aren't here (D30). |
 | Bold and italic text of a font without a file for them is thickened and slanted. | It's drawn as the plain one. | Doing the same to the outlines, by a recording of how much. |
 | Small text is fitted to the pixels where the font says how. | Letters are drawn by their outlines, smooth if `RenderingHints` ask for it. | An interpreter for the programs in TrueType fonts. |
 | Which pixels an oval, a curve or a wide line covers, how dark a smooth edge is and how two see-through colors round are Java's own. | They're worked out from what Java's documentation says and haven't been held against its pixels, so one at an edge can be another, or a shade off. | A recording of Java's pixels for each. |
@@ -78,6 +82,47 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A connection that's in use can be encrypted from then on, as mail and databases do with `STARTTLS`. | That's refused, and the connection is closed. Where nothing has been sent or has come yet, as in most HTTP clients, a new one under TLS takes its place. | Handing an open connection to the system's TLS, which Calx's `std.net.tls` can't do yet. |
 | `HttpsURLConnection` takes any `SSLSocketFactory`. | One whose context trusts the system's list, with a `TrustManager` of the plugin's own if it wants, which costs a second connection to each host. A `KeyStore` of the plugin's own, or a factory of its own class, gives an `SSLException`. A socket of the same context works. | Sending requests over such a socket. |
 | `getCipherSuite()` and `getProtocol()` say what was agreed. | The same, but on a server under macOS, or with a libcurl that isn't built with OpenSSL, they say `TLS_AES_128_GCM_SHA256` and `TLSv1.3` whatever was agreed. | A system that says so. |
+
+## Ports that plugins open
+
+`docs/decisions/D2950.md` says why these are as they are.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A plugin listens on any port the system gives it. | So it does from port 1024 up, unless `listen` in `plugins/capabilities.toml` says which ones it may. A port below 1024 always has to be in that list. One it may not have throws a `BindException`, "Permission denied", and the server's log says what to write to allow it. | Nothing, it's meant. |
+| A plugin can open as many ports and connections as the system allows. | Four ports, and 128 open connections that came to them. More wait until one closes. | Higher limits in the server. |
+| What a client sends waits in the system until the plugin reads it. | It comes to the plugin at once. A connection that has sent 16 MiB the plugin hasn't read is closed, with a line in the log. | Pausing a single connection, which Calx's `std.net` can't do yet. |
+| A thread that waits for a connection, a request or more of its body goes on at once. | It goes on in the next tick, so an answer takes up to 50 ms longer. | Threads that go on between two ticks. |
+| A write waits until a slow client has taken most of what came before. | The same in a thread that writes straight to the socket or the response's stream, or copies a file or a stream to it. Through a `BufferedOutputStream` or another wrapper it doesn't wait, and the rest is kept in the plugin's memory. | Wrappers whose writes can wait. |
+| A client that has closed its half of a connection still gets its answer. | It doesn't: the connection counts as closed. Browsers, game clients and `curl` don't do that. | A half-closed connection in Calx's `std.net`. |
+| `ServerSocket` throws as soon as a port is taken. | The same, but while a plugin is reloaded or after a hot restart the server only opens the port once the new version has taken over. Then the first `accept` throws, and an `HttpServer` says so in the log. | Knowing sooner whether the port will be free. |
+| `HttpsServer` serves HTTPS. | `HttpsServer.create` throws an `IOException` that says so. A plain `HttpServer` works, and a proxy in front of it can have the certificate. | A plugin's certificate handed to the server, whose TLS then has it. |
+| The attributes of an `HttpExchange`, the exact texts of an `HttpServer`'s refusals and the order of its headers are Java's own. | They're as its documentation says, or as clients see them. Where that says nothing they haven't been held against Java. | A recording of Java's answers. |
+
+## Arguments of commands
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. This is from Paper's documentation, not recorded. | It's always a message without one, as Paper gives for the console. The client is shown a text up to the end of the line. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
+| The server stops when a plugin's `requires` throws as the commands are sent or as the console types one. A player's client gets no commands, and a line with that word is answered with nothing. | The exception is logged, once for each `requires` until the next reload, and it counts as false: the client gets the commands without that word, and typing it says so, as for any word that isn't known. | Nothing: no plugin can rely on a server that stops. |
+
+## Data packs
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| There's a pack called `paper` that's always on, and `getPacks()` has it. | The server has no such pack, so `getPack("paper")` is null. | Nothing: what's in it is Paper's own. |
+
+## Texts
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
+
+## Numbers
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `Math.sin`, `cos`, `tan`, `log` and `pow` come from Java, which works them out in another way on each kind of processor. | They can differ from those in the last digit. `StrictMath` gives the same as Java's. | Nothing: Java itself doesn't give the same everywhere. |
 
 ## Statistics for plugins' authors
 

@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la receta, en cualquier espacio de nombres. |
-| `recipe` | `bytes` | Un compuesto NBT con los campos que tiene una receta de un paquete de datos. El resultado es una pila de objetos completa con cualquier componente. Un ingrediente puede ser un compuesto con `calcite:exact`, una lista de pilas de objetos, para aceptar solo esas. |
+| `recipe` | `bytes` | Un compuesto NBT con los campos que tiene una receta de un paquete de datos. El resultado es una pila de objetos completa con cualquier componente. Un ingrediente puede ser un compuesto con `calcite:exact`, una lista de pilas de objetos, para aceptar solo esas. El resultado de una receta de herrería tiene también los componentes de su base, salvo que `calcite:copies` sea falso. |
 
 Devuelve 0 si la operación se completa correctamente.
 
@@ -205,3 +205,54 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 | `items` | `bytes` | Un compuesto NBT con las pilas de objetos por casilla, contadas desde 0 fila por fila. Omite las casillas vacías. |
 
 Resultado: `bytes`. Un compuesto NBT con `recipe`, su ID, `result`, la pila que hace, y `remaining`, las pilas que quedan en la cuadrícula por casilla, como los cubos vacíos.
+
+## brew_mix_add
+
+Añade una mezcla para los soportes para pociones mientras el servidor funciona. Usa una unidad del ingrediente y convierte cada botella que acepta en el resultado. Las mezclas van antes que las recetas, primero la última añadida. No están en la lista de recetas, pero `recipe_read` y `recipe_remove` aceptan sus ID. Permanece hasta un reinicio, `brew_mix_remove` o una recarga de los plugins. `conflict` si ya hay una mezcla o una receta con su ID y `bad_argument` si no es una mezcla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la mezcla, en cualquier espacio de nombres. |
+| `mix` | `bytes` | Un compuesto NBT con `input`, lo que va en las casillas de las botellas, `ingredient` y `result`, una pila de objetos completa con cualquier componente. Los dos primeros son un ingrediente como los que acepta `recipe_add`, o `calcite:asks` para que el evento `brew_mix` pregunte por cada pila. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## brew_mix_remove
+
+Quita una mezcla. `not_found` si no existe esa mezcla.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El ID de la mezcla. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## brew_mix_reset
+
+Quita todas las mezclas que añadieron los plugins.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.21 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Devuelve 0 si la operación se completa correctamente.

@@ -27,6 +27,9 @@ import server.log.{Entry}
 /// asked for those and not for their items (CAL-2835). No data pack's ingredient is a compound.
 pub const EXACT: str = "calcite:exact"
 
+/// False in a plugin's smithing recipe whose result doesn't get what its base has (CAL-2839).
+pub const COPIES: str = "calcite:copies"
+
 /// A recipe: its ID, the serializer its `type` names, and its value as its codec read it.
 pub struct Recipe {
     pub id: Identifier
@@ -73,6 +76,8 @@ pub struct Recipes {
     pub crafting: List<Crafting> = List<Crafting>()
     /// How the recipe book places each, by its place in `all` (CAL-339).
     pub placings: List<Placing> = List<Placing>()
+    /// The mixes plugins gave the brewing stands, which are no recipes (CAL-2835).
+    pub mixes: List<BrewMix> = List<BrewMix>()
     /// The recipe book's displays of them (CAL-164).
     book: Book = Book()
     // Each recipe's place in `all`, by its whole ID.
@@ -432,7 +437,8 @@ pub struct Cutting {
 /// A smithing recipe as a smithing table's menu matches it (CAL-338): its place among the
 /// recipes; whether it's a trim's, `smithing_trim`, rather than a transform's; its template, base
 /// and addition, a transform's template and addition maybe none; and a transform's result, as
-/// `ItemStackTemplate`'s codec writes it, or a trim's pattern, as its holder's codec writes it.
+/// `ItemStackTemplate`'s codec writes it, or a trim's pattern, as its holder's codec writes it; and
+/// whether what it makes has the base's components, as all but a plugin's have.
 pub struct Smithing {
     pub at: usize
     pub trim: bool
@@ -441,6 +447,7 @@ pub struct Smithing {
     pub addition: Ingredient?
     pub result: Tag
     pub pattern: Tag
+    pub copies: bool = true
 }
 
 /// A cooking recipe as a furnace (CAL-336) and `SmeltItemFunction` (D436) match a stack against
@@ -465,6 +472,43 @@ pub struct Brewing {
     pub reagent: Ingredient
     pub reagent_potions: Tag?
     pub output: Tag
+}
+
+/// A mix a plugin gave the brewing stands (CAL-2835), Bukkit's `PotionMix`: what it takes and
+/// what each bottle becomes, as a recipe says it, and whether its plugin says of each stack
+/// whether it takes it, as a bottle or as the ingredient, in place of its items.
+pub struct BrewMix {
+    pub recipe: Brewing
+    /// As its plugin gave it, in a recipe's fields.
+    pub data: List<u8>
+    pub asks_input: bool
+    pub asks_reagent: bool
+}
+
+/// The same as the server keeps it over a reload of the packs: `data` as a recipe's in a registry.
+pub struct GivenMix {
+    pub id: Identifier
+    pub data: List<u8>
+    pub asks_input: bool
+    pub asks_reagent: bool
+}
+
+/// The mixes `given` with the items `r` has, in their order.
+pub fn mixes_in(r: Registries, given: List<GivenMix>) -> List<BrewMix> {
+    if given.is_empty() { return [] }
+    let at = r.find_reloadable(String("recipe")) else return []
+    let i = r.find_builtin(String("item")) else return []
+    var table = Registry.new(r.reloadable[at].name.copy(), false)
+    for mix in given {
+        table.add(mix.id.copy(), none)
+        table.contents.push(mix.data.copy())
+    }
+    var out = List<BrewMix>()
+    for recipe in brewing_in(table, r.builtin[i], RecipeLookup.new(r.builtin[i], r)) {
+        let of = given.position(|m| m.id.to_string() == recipe.id) else continue
+        out.push(BrewMix { recipe: recipe.copy(), data: given[of].data.copy(), asks_input: given[of].asks_input, asks_reagent: given[of].asks_reagent })
+    }
+    return out
 }
 
 // The table for menus already contains the packs. For running stations
@@ -645,6 +689,27 @@ impl Wire for Stonecutting {
 }
 
 impl Recipes {
+    /// Puts the plugins' mixes for brewing stands with them (CAL-2835). What those take is let in a
+    /// stand's slots, and clients are told of it as of the recipes'.
+    pub fn add_mixes(mut self, r: Registries, mixes: own List<BrewMix>) {
+        if mixes.is_empty() { return }
+        let at = r.find_builtin(String("item")) else return
+        for set in mut self.item_sets {
+            if set.0.path != "brewing_input" and set.0.path != "brewing_reagent" { continue }
+            let of_bottles = set.0.path == "brewing_input"
+            for mix in mixes {
+                if if of_bottles { mix.asks_input } else { mix.asks_reagent } { continue }
+                let taken = if of_bottles { mix.recipe.input.items.copy() } else { mix.recipe.reagent.items.copy() }
+                for item in taken {
+                    let id = parsed(item) else continue
+                    if let n = r.builtin[at].id(id) { set.1.push(n) }
+                }
+            }
+            set.1 = distinct(set.1)
+        }
+        self.mixes = mixes
+    }
+
     /// Whether the recipe `i` is special, `Recipe.isSpecial`, which the recipe book doesn't keep
     /// (CAL-164).
     pub fn is_special(self, i: usize) -> bool {
@@ -1015,7 +1080,7 @@ fn made(registry: Registry, items: Registry, r: Registries, streams: Streams, lo
         if recipe.kind == "minecraft:smithing_transform" or recipe.kind == "minecraft:smithing_trim" {
             let template = field(recipe.value, "template")
             let addition = field(recipe.value, "addition")
-            smithing.push(Smithing { at: k, trim: recipe.kind == "minecraft:smithing_trim", template: if template == Tag.End { none } else { some(ingredient_of(template, items, lookup)) }, base: ingredient_of(field(recipe.value, "base"), items, lookup), addition: if addition == Tag.End { none } else { some(ingredient_of(addition, items, lookup)) }, result: field(recipe.value, "result"), pattern: field(recipe.value, "pattern") })
+            smithing.push(Smithing { at: k, trim: recipe.kind == "minecraft:smithing_trim", template: if template == Tag.End { none } else { some(ingredient_of(template, items, lookup)) }, base: ingredient_of(field(recipe.value, "base"), items, lookup), addition: if addition == Tag.End { none } else { some(ingredient_of(addition, items, lookup)) }, result: field(recipe.value, "result"), pattern: field(recipe.value, "pattern"), copies: field(recipe.value, COPIES) != Tag.Byte(0) })
         }
     }
     for s in 0..keys.len() {

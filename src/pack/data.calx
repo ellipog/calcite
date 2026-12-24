@@ -8,7 +8,9 @@ module pack.data
 
 import pack.meta.{Block, blocks_namespace, blocks_path}
 import pack.stretch.{StretchFile}
+import protocol.wire.{DecodeError, Reader, Writer}
 import server.log.{Entry}
+import std.bytes.{put_u16_le, put_u32_le, u16_le, u32_le}
 import std.fs.{FsError, is_dir, is_file, read as read_path, read_part}
 import std.zip.{Zip}
 import std.zlib.{Format, decompress}
@@ -24,6 +26,11 @@ pub enum Place {
     SharedBytes(Shared<List<u8>>)
     File(String)
 }
+
+// What the boot cache holds of one: its fields but the first, which the lengths before it come to.
+const PLACE_BYTES: usize = 12
+// More than all of vanilla's take.
+const MOST_PLACE_BYTES: usize = 16777216
 
 struct DiskEntry {
     name_off: u32
@@ -119,6 +126,43 @@ impl Data {
             entries.push(DiskEntry { name_off: u32.wrap(names.len()), name_len: u16.wrap(name.len()), method: files[i].method, data_off: u32.wrap(files[i].start), comp_size: files[i].compressed })
             names.extend(name.to_bytes())
         }
+        return Data.on_disk(path, names, entries)
+    }
+
+    /// Writes where each file of `of_stretch`'s is, for the boot cache.
+    pub fn write_places(self, w: mut Writer) {
+        var table = List<u8>()
+        table.reserve(self.disk_entries.len() * PLACE_BYTES)
+        for e in self.disk_entries {
+            put_u16_le(mut table, e.name_len)
+            put_u16_le(mut table, e.method)
+            put_u32_le(mut table, e.data_off)
+            put_u32_le(mut table, e.comp_size)
+        }
+        w.byte_array(table)
+        w.byte_array(self.disk_names)
+    }
+
+    /// The files of the stretch at `path`, from where `write_places` wrote they are.
+    pub fn read_places(path: String, r: mut Reader) -> Data ! DecodeError {
+        let table = try r.byte_array(MOST_PLACE_BYTES)
+        let names = try r.byte_array(MOST_PLACE_BYTES)
+        if table.len() % PLACE_BYTES != 0 { fail DecodeError { message: "{table.len()} bytes of files' places" } }
+        var entries = List<DiskEntry>()
+        entries.reserve(table.len() / PLACE_BYTES)
+        var name_off: usize = 0
+        var at: usize = 0
+        while at < table.len() {
+            let name_len = u16_le(table, at)
+            entries.push(DiskEntry { name_off: u32.wrap(name_off), name_len: name_len, method: u16_le(table, at + 2), data_off: u32_le(table, at + 4), comp_size: u32_le(table, at + 8) })
+            name_off += usize(name_len)
+            at += PLACE_BYTES
+        }
+        if name_off != names.len() { fail DecodeError { message: "{names.len()} bytes of files' names, not {name_off}" } }
+        return Data.on_disk(path, names, entries)
+    }
+
+    fn on_disk(path: String, names: own List<u8>, entries: own List<DiskEntry>) -> Data {
         return Data {
             zips: List<Zip>(),
             paths: List<String>(),

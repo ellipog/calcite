@@ -336,6 +336,7 @@ De här händelserna kommer innan något händer i en meny eller med ett förem�
 | --- | --- |
 | `recipe_add`, `recipe_remove` | Lägger till ett recept, skrivet som i ett datapaket, eller tar bort vilket som helst. |
 | `recipe_reset` | Tillbaka till datapaketens egna. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Lägger till en blandning för bryggställ, tar bort en, eller tar bort alla. En blandning kan fråga pluginet om varje stapel, med händelsen `brew_mix`. |
 | `recipe_names`, `recipe_read` | Alla recepts ID:n, och ett av dem. |
 | `recipe_match` | Vad ett rutnät med föremål ger. |
 | `recipe_book_read`, `recipe_book_change` | Recepten som en spelare kan. |

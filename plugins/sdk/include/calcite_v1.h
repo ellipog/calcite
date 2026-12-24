@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 423u
+#define CALCITE_V1_FN_COUNT 503u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -154,6 +154,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WHOLE_WORLD 28u
 #define CALCITE_V1_CAP_HOLD_TICK 30u
 #define CALCITE_V1_CAP_DATA_FOLDER 29u
+#define CALCITE_V1_CAP_TCP_LISTEN 31u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -240,6 +241,7 @@ extern "C" {
 #define CALCITE_V1_PRIORITY_OBSERVE 3u
 #define CALCITE_V1_COMMAND_ANSWER_DONE 0u
 #define CALCITE_V1_COMMAND_ANSWER_UNKNOWN 1313820229u
+#define CALCITE_V1_COMMAND_ANSWER_THREW 1414025815u
 #define CALCITE_V1_PERMISSION_DEFAULT_EVERYONE 0u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_1 1u
 #define CALCITE_V1_PERMISSION_DEFAULT_OP_LEVEL_2 2u
@@ -656,8 +658,39 @@ extern "C" {
 #define CALCITE_V1_EVENT_RECIPE_DISCOVER 196u
 #define CALCITE_V1_EVENT_INVENTORY_SLOT_CHANGE 197u
 #define CALCITE_V1_EVENT_CONTAINER_CLOSING 200u
+#define CALCITE_V1_EVENT_ENTITY_ACT 220u
+#define CALCITE_V1_EVENT_ENTITY_GO 221u
+#define CALCITE_V1_EVENT_PLAYER_STATISTIC 222u
+#define CALCITE_V1_EVENT_PIGLIN_BARTER 223u
+#define CALCITE_V1_EVENT_PLAYER_TRADE 224u
+#define CALCITE_V1_EVENT_PLAYER_SPAWN_SET 225u
+#define CALCITE_V1_EVENT_VEHICLE_MEET 226u
+#define CALCITE_V1_EVENT_MOB_MOVE 227u
+#define CALCITE_V1_EVENT_VEHICLE_TICK 228u
+#define CALCITE_V1_EVENT_ENTITY_TRACK 229u
+#define CALCITE_V1_EVENT_EQUIPMENT_CHANGE 230u
+#define CALCITE_V1_EVENT_PLAYER_INPUT 231u
+#define CALCITE_V1_EVENT_PLAYER_USE_UNKNOWN 232u
+#define CALCITE_V1_EVENT_MOB_TOTEM 233u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
+#define CALCITE_V1_EVENT_SIGN_WRITTEN 242u
+#define CALCITE_V1_EVENT_BLOCK_SHEAR 280u
+#define CALCITE_V1_EVENT_STRUCTURE_LOCATE 281u
+#define CALCITE_V1_EVENT_DIFFICULTY_CHANGE 282u
+#define CALCITE_V1_EVENT_BEACON_CHANGE 283u
+#define CALCITE_V1_EVENT_RAID_CHANGE 284u
+#define CALCITE_V1_EVENT_BORDER_CHANGE 285u
+#define CALCITE_V1_EVENT_BEACON_EFFECT 286u
+#define CALCITE_V1_EVENT_ANVIL_DAMAGE 287u
+#define CALCITE_V1_EVENT_TARGET_HIT 288u
+#define CALCITE_V1_EVENT_VAULT_CHANGE 289u
+#define CALCITE_V1_EVENT_BLOCK_LOOT 290u
+#define CALCITE_V1_EVENT_BLOCK_HEARS 291u
+#define CALCITE_V1_EVENT_LOCK_CHECK 292u
+#define CALCITE_V1_EVENT_EGG_FORM 293u
+#define CALCITE_V1_EVENT_BREW_MIX 300u
+#define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -1740,7 +1773,8 @@ typedef struct CalciteHostV1 {
     int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
-    void* reserved_322[2];
+    int32_t (*command_run_now)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_run_command_now)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*registry_names)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -1806,10 +1840,22 @@ typedef struct CalciteHostV1 {
     int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_folder_space)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_folder_set_modified)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
-    void* reserved_413[7];
+    void* reserved_413[1];
+    int32_t (*async_tcp_listen)(void* host, uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+    void* reserved_415[5];
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
+    void* reserved_423[17];
+    int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_442[18];
+    int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
+    int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_462[38];
+    int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+    int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3308,7 +3354,8 @@ CALCITE_V1_IMPORT("access_read") int32_t calcite_v1_access_read(uint64_t ctx, ui
  */
 CALCITE_V1_IMPORT("access_change") int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
 /* The settings the server runs with now, by their names in `server.properties`. A command or the
- * management API may have changed one since the server started. (ID 312)
+ * management API may have changed one since the server started. It has every setting vanilla knows
+ * but passwords, keys and the like. (ID 312)
  */
 CALCITE_V1_IMPORT("server_settings") int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Changes a setting and what it does once the call is over, and writes it to `server.properties`,
@@ -3348,6 +3395,25 @@ CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advanceme
  * this ID. (ID 321)
  */
 CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+/* Runs a command as the console, an entity or a command block before it returns, after everything
+ * the call has done so far, so the next call reads what came of it. It stays done if the call then
+ * fails. `command_preprocess` isn't fired. While a command runs, as within a plugin's own or an
+ * event it set off, this one goes into that one's queue, as in the game: it runs once the call and
+ * what was given before it are over, `later` is `command`, and `known` says whether it's a command
+ * they have. With `hears` it doesn't wait for that. If it can't run yet for another reason, it's
+ * queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to
+ * something the command can set off, and the server calls no plugin while another's call is under
+ * way; `before`, a command given before it still waits; `packets`, a plugin intercepts what
+ * clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another
+ * plugin's command; or `native`, the caller is a native plugin. A line that can't be read isn't
+ * run, nobody is told, and `fault` says what's wrong with it. (ID 322)
+ */
+CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
+ * for the console. If it can't run yet, it's queued as `player_run_command` queues it, and `later`
+ * says why. (ID 323)
+ */
+CALCITE_V1_IMPORT("player_run_command_now") int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs
  * define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
  * (ID 324)
@@ -3432,7 +3498,8 @@ CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t
 /* An entry of a registry that data packs define, such as an enchantment, a song or a painting. It
  * stays the same until the server restarts. `not_found` if there's no such registry or entry, and
  * `unsupported` for one the server only has the ID of: those the game defines in code, such as
- * items, and most of what worldgen uses. (ID 349)
+ * items, and most of what worldgen uses. A mob effect is there: its `category`, `color` and
+ * `instant`, and its `attribute_modifiers` at the first level, as an item has them. (ID 349)
  */
 CALCITE_V1_IMPORT("registry_read") int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
@@ -3463,8 +3530,8 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
- * `get_near`, `get_burn` and `get_saved`, which only look. The entities guide lists what each
- * needs. (ID 354)
+ * `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` and `get_saved`, which only
+ * look. The entities guide lists what each needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
@@ -3492,17 +3559,30 @@ CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64
 CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
 /* Reads one part of a loaded world, with what this call and those before it did to it counted in.
  * `time` has `clock`, the clock it goes by, where it has one, `time`, that clock's ticks, or 0
- * without one, `game_time`, `fixed` where the day stands still, and `bright` where the sky is
- * light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the
- * `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a
- * flag as a byte. `settings` has `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`,
- * `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`,
- * `flat`, `structures`, which is 1 where structures are made, and `weather`, which is 1 where it
- * can rain. `border` has `damage` for each block past `buffer`, `warning_distance` and
- * `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its
- * generator would have it at, where the world was given none. `chunks` has the chunks that are
- * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
- * `bad_argument` for another part. (ID 385)
+ * without one, `paused` where it stands still, `rate`, how fast it runs, `game_time`, `fixed`
+ * where the day stands still, and `bright` where the sky is light enough that nobody can sleep.
+ * `weather` has `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the
+ * `thunder` still last. `rules` has the server's game rules, a flag as a byte. `settings` has
+ * `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`,
+ * `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`,
+ * `view_distance`, `simulation_distance`, `structures`, which is 1 where structures are made, and
+ * `weather`, which is 1 where it can rain. `spawning` has `monsters` and `animals`, 1 where they
+ * spawn by themselves, and `limits` and `every`, how many there can be for each player and every
+ * how many ticks more come, for `monster`, `creature`, `ambient`, `axolotls`,
+ * `underground_water_creature`, `water_creature` and `water_ambient` in turn. `ticks` has the
+ * server's tick `rate`, whether it's `frozen` or `sprinting`, how many `steps` and how much of a
+ * `sprint` it still has to go, how long the last ticks took, `times`, and their `average`, in
+ * nanoseconds. `raids` has `raids`, each with its number `raid`, `started`, its `status`, which is
+ * `ongoing`, `victory`, `loss` or `stopped`, `ticks`, `omen`, how many of its `waves` have
+ * `spawned`, `pos`, the UUIDs of its `heroes`, the handles of its `raiders` and their `health`
+ * together. `battle` has, in a world with a dragon fight, `killed`, `previously_killed`, the UUID
+ * of the `dragon`, where its exit `portal` is, the `stage` of its return, 0 to 4, how many
+ * `gateways` are still to come, and the UUIDs of the `crystals` that bring it back. `border` has
+ * `damage` for each block past `buffer`, `warning_distance` and `warning_time` in ticks. `spawn`
+ * has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it at, where the
+ * world was given none. `spawn` also says with `first` whether players come to this world first.
+ * `chunks` has the chunks that are `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF
+ * | z << 32`. Returns `bad_argument` for another part. (ID 385)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
@@ -3520,12 +3600,13 @@ CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, 
 /* Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`,
  * `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of
  * it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins
- * that keep it loaded. `contents` has `block_entities`, X, Y and Z of each block entity in turn.
- * `viewers` has `players`, the handles of the players whose clients have it. `structures` has
- * `structures`, a list of the structures that reach into it, each with its `id`, the chunk `x`,
- * `z` it starts in, and `pieces`, the lowest and highest corner of each piece, six numbers each.
- * Returns `bad_argument` for another part. A native plugin gets `unsupported` for the `state` of a
- * chunk that isn't loaded. (ID 388)
+ * that keep it loaded. A flat world's chunks that nothing was set in aren't saved, so they only
+ * count as `generated` since the server started. `contents` has `block_entities`, X, Y and Z of
+ * each block entity in turn. `viewers` has `players`, the handles of the players whose clients
+ * have it. `structures` has `structures`, a list of the structures that reach into it, each with
+ * its `id`, the chunk `x`, `z` it starts in, and `pieces`, the lowest and highest corner of each
+ * piece, six numbers each. Returns `bad_argument` for another part. A native plugin gets
+ * `unsupported` for the `state` of a chunk that isn't loaded. (ID 388)
  */
 CALCITE_V1_IMPORT("chunk_look") int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* The blocks, the biomes or the light of a whole loaded chunk in one call. Returns `not_found`
@@ -3637,6 +3718,14 @@ CALCITE_V1_IMPORT("data_folder_space") int32_t calcite_v1_data_folder_space(uint
  * read-only file. (ID 412)
  */
 CALCITE_V1_IMPORT("data_folder_set_modified") int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+/* Listens for TCP connections. The first result says that the port is open, with its `address` and
+ * `port`, or why it isn't. Each connection that comes is a result with `connection`, an operation
+ * of its own with the same callback, and the `address` and `port` it's from. What it sends and its
+ * end are that operation's results, as a TCP socket's are. Cancelling the listener closes the
+ * port, and its connections stay open. `denied` for an address the operator's `listen` doesn't
+ * allow, and while recording or replaying. The server logs each port a plugin opens. (ID 414)
+ */
+CALCITE_V1_IMPORT("async_tcp_listen") int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
 /* An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless
  * that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
  * (ID 420)
@@ -3651,6 +3740,50 @@ CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64
  * is, or until `menu_close`. (ID 422)
  */
 CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+/* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
+ * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
+ * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place
+ * it means for whoever asks, and `test` whether a predicate holds for a block or an item. It
+ * changes nothing. Whether selectors may be used is the caller's word, `selectors` under `by`: the
+ * server doesn't check a permission. The commands guide lists what to ask and what comes back.
+ * Returns `bad_argument` for a question or a type there isn't, `stale_handle` for an entity or a
+ * world that's gone, `budget_exceeded` for a text of more than 32,767 UTF-16 units or a selector
+ * that picks more than 65,536 entities, and `wrong_phase` where the server is in the middle of
+ * something and can't look around. A native plugin gets `unsupported` for `find` of a
+ * `game_profile`, which may have to wait for Mojang's answer. (ID 440)
+ */
+CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
+/* The data packs the server has found and which of them are on, as `/datapack list` has them. An
+ * NBT compound with two lists. `packs` has a compound for each pack in the order of their IDs:
+ * `id`, `title` and `description` as text components, `shown`, the text that command shows of it,
+ * `source` (`built_in`, `feature`, `world` or `plugin`), `compatibility` (`compatible`, `too_old`,
+ * `too_new` or `unknown`) and `features`, the feature flags it needs. `enabled` has the IDs of
+ * those that are on, in the order they load. To turn one on or off, run `datapack` with
+ * `command_run_console`. (ID 441)
+ */
+CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+/* While a command runs, has its queue call the plugin back once it comes to that, after what was
+ * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
+ * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
+ * and nothing's done then. (ID 460)
+ */
+CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
+/* Whether a line could be run: whether whoever would run it has the command its first word names,
+ * and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and nobody's
+ * told. (ID 461)
+ */
+CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
+ * each bottle it takes into the result. Mixes come before recipes, the last one added first. They
+ * aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there
+ * until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix or a
+ * recipe with its ID, and `bad_argument` if it isn't a mix. (ID 500)
+ */
+CALCITE_V1_IMPORT("brew_mix_add") int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+/* Takes a mix away again. `not_found` if there's no such mix. (ID 501) */
+CALCITE_V1_IMPORT("brew_mix_remove") int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Takes away every mix plugins added. (ID 502) */
+CALCITE_V1_IMPORT("brew_mix_reset") int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

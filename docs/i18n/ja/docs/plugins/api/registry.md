@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | レシピのID。どの名前空間でもかまいません。 |
-| `recipe` | `bytes` | データパックのレシピと同じフィールドを持つNBT複合タグ。結果はコンポーネントを自由に持てるアイテムスタックそのものです。材料には、アイテムスタックのリスト`calcite:exact`を持つ複合タグも使え、その場合はそれらだけを受け付けます。 |
+| `recipe` | `bytes` | データパックのレシピと同じフィールドを持つNBT複合タグ。結果はコンポーネントを自由に持てるアイテムスタックそのものです。材料には、アイテムスタックのリスト`calcite:exact`を持つ複合タグも使え、その場合はそれらだけを受け付けます。鍛冶レシピの結果は、`calcite:copies`がfalseでない限り、ベースのコンポーネントも引き継ぎます。 |
 
 成功時は 0 を返します。
 
@@ -205,3 +205,54 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 | `items` | `bytes` | スロットごとのアイテムスタックを持つNBT複合タグ。スロットは0から行順に数えます。空のスロットは省きます。 |
 
 結果: `bytes`. NBT複合タグ。`recipe`はレシピのID、`result`はできるアイテムスタック、`remaining`は空のバケツなど、グリッドに残るスタックをスロットごとに持ちます。
+
+## brew_mix_add
+
+サーバーの稼働中に醸造台の調合を追加します。材料を1つ使い、受け付けた瓶をそれぞれ結果に変えます。調合はレシピより先に、最後に追加したものから順に調べられます。レシピの一覧には入りませんが、`recipe_read`と`recipe_remove`はそのIDを受け付けます。再起動、`brew_mix_remove`、プラグインの再読み込みまで残ります。同じIDの調合かレシピがあれば`conflict`、調合でなければ`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 調合のID。名前空間は問いません。 |
+| `mix` | `bytes` | NBTコンパウンド。瓶のスロットに入るものの`input`、`ingredient`、任意のコンポーネントを持つ完全なアイテムスタックの`result`を持ちます。最初の2つは`recipe_add`と同じ材料か、スタックごとに`brew_mix`イベントで尋ねさせる`calcite:asks`です。 |
+
+成功時は 0 を返します。
+
+## brew_mix_remove
+
+調合を取り除きます。その調合がなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 調合のID。 |
+
+成功時は 0 を返します。
+
+## brew_mix_reset
+
+プラグインが追加した調合をすべて取り除きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+成功時は 0 を返します。

@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 配方的 ID，可以在任意命名空间中。 |
-| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。 |
+| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。锻造配方的结果也会带有基底物品的组件，除非 `calcite:copies` 为 false。 |
 
 成功时返回 0。
 
@@ -205,3 +205,54 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 | `items` | `bytes` | 一个 NBT 复合标签，按槽位列出物品堆，从 0 开始逐行计数。空槽位省略。 |
 
 结果： `bytes`. 一个 NBT 复合标签：`recipe` 是配方的 ID，`result` 是做出的物品堆，`remaining` 按槽位列出留在网格中的物品堆，例如空桶。
+
+## brew_mix_add
+
+在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，最后添加的最先检查。它们不在配方列表中，但 `recipe_read` 和 `recipe_remove` 接受它们的 ID。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 的混合方式或配方时返回 `conflict`，不是混合方式时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 混合方式的 ID，可使用任意命名空间。 |
+| `mix` | `bytes` | 一个 NBT 复合标签，包含放入瓶子槽位的 `input`、`ingredient`，以及可带任意组件的完整物品堆叠 `result`。前两项是 `recipe_add` 所接受的原料，或者是 `calcite:asks`，此时会通过 `brew_mix` 事件逐个询问物品堆叠。 |
+
+成功时返回 0。
+
+## brew_mix_remove
+
+移除一种混合方式。不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 混合方式的 ID。 |
+
+成功时返回 0。
+
+## brew_mix_reset
+
+移除插件添加的所有混合方式。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+成功时返回 0。

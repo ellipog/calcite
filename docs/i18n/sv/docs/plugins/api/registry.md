@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Receptets ID, i vilken namnrymd som helst. |
-| `recipe` | `bytes` | En NBT-sammansättning med fälten ett recept i ett datapaket har. Resultatet är en hel föremålsstapel med vilka komponenter som helst. En ingrediens kan vara en sammansättning med `calcite:exact`, en lista med föremålsstaplar, för att bara ta emot dem. |
+| `recipe` | `bytes` | En NBT-sammansättning med fälten ett recept i ett datapaket har. Resultatet är en hel föremålsstapel med vilka komponenter som helst. En ingrediens kan vara en sammansättning med `calcite:exact`, en lista med föremålsstaplar, för att bara ta emot dem. Resultatet av ett smidesrecept har också basens komponenter, om inte `calcite:copies` är falskt. |
 
 Returnerar 0 vid framgång.
 
@@ -205,3 +205,54 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 | `items` | `bytes` | En NBT-sammansättning med föremålsstaplarna efter plats, räknat från 0 rad för rad. Utelämna tomma platser. |
 
 Resultat: `bytes`. En NBT-sammansättning med `recipe`, receptets ID, `result`, stapeln det ger, och `remaining`, staplarna som blir kvar i rutnätet efter plats, till exempel tomma hinkar.
+
+## brew_mix_add
+
+Lägger till en blandning för bryggställ medan servern körs. Den använder en av ingrediensen och gör varje flaska den tar till resultatet. Blandningar kommer före recept, den senast tillagda först. De finns inte i listan över recept, men `recipe_read` och `recipe_remove` tar deras ID:n. Den finns kvar till en omstart, `brew_mix_remove` eller en omladdning av pluginerna. `conflict` om det finns en blandning eller ett recept med samma ID, och `bad_argument` om det inte är en blandning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Blandningens ID, i valfri namnrymd. |
+| `mix` | `bytes` | En NBT-sammansättning med `input`, det som går i flaskornas platser, `ingredient` och `result`, en hel föremålsstapel med valfria komponenter. De två första är en ingrediens så som `recipe_add` tar den, eller `calcite:asks` för att händelsen `brew_mix` ska fråga om varje stapel. |
+
+Returnerar 0 vid framgång.
+
+## brew_mix_remove
+
+Tar bort en blandning igen. `not_found` om blandningen inte finns.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Blandningens ID. |
+
+Returnerar 0 vid framgång.
+
+## brew_mix_reset
+
+Tar bort alla blandningar som plugins har lagt till.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.21 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Returnerar 0 vid framgång.

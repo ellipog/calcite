@@ -180,3 +180,22 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 | `timeout_ms` | `u32` | O máximo que vai esperar, em milissegundos. |
 
 Resultado: [`layout:AsyncWait`](types.md#asyncwait). O que chegou e quanto demorou.
+
+## async_tcp_listen
+
+Escuta conexões TCP. O primeiro resultado diz que a porta está aberta, com seu `address` e sua `port`, ou por que não está. Cada conexão que chega é um resultado com `connection`, uma operação própria com o mesmo callback, e o `address` e a `port` de onde ela vem. O que ela envia e o seu fim são resultados dessa operação, como os de um socket TCP. Cancelar a escuta fecha a porta, e as conexões dela continuam abertas. `denied` para um endereço que o `listen` do operador não permite, e durante a gravação ou reprodução. O servidor registra no log cada porta que um plugin abre.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `address` | `str` | `host:porta`, com um endereço IP da máquina, `localhost`, ou `*` para todos os endereços. A porta 0 é uma que o sistema escolhe. Uma abaixo de 1024 precisa do `listen` do operador. |
+| `callback` | `u32` | O número do callback. |
+
+Resultado: [`handle:async_op`](README.md#handles). A escuta. `async_cancel` fecha a porta.

@@ -27,7 +27,7 @@ import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
-import plugin.service_host.{Departures, OwnWorld, ServerFacts, ServiceHost, Snapshot, World, field_fits}
+import plugin.service_host.{Departures, GivenLine, OwnWorld, ServerFacts, ServiceHost, Snapshot, TypedLine, World, field_fits}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked}
@@ -919,9 +919,10 @@ fn late_commands(dir: String) {
     same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home base"), STATUS_OK, "a command as a player")
     same(h.player_run_command(theirs, AbiHandle { raw: pl(1) }, "home\nstop"), STATUS_BAD_ARGUMENT, "two lines")
     same(h.player_run_command(theirs, first, "home"), STATUS_BAD_HANDLE, "a command as a command")
-    check(h.typed.is_empty(), "not before the call is over")
+    check(h.given_lines.is_empty() and h.lines_wait(), "not before the call is over")
     _ = h.end(theirs)
-    check(h.typed.len() == 1 and h.typed[0].player == pl(1) and h.typed[0].line == "home base" and h.typed[0].given.is_empty() and not h.typed[0].as_operator, "what's to run")
+    let typed = typed_lines(h)
+    check(typed.len() == 1 and typed[0].player == pl(1) and typed[0].line == "home base" and typed[0].given.is_empty() and not typed[0].as_operator, "what's to run")
     // It keeps what the plugin said of the player as it asked, which the same call takes back (D2592).
     let lends = h.begin("other", SCOPE_GLOBAL, none, false, [])
     same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([("other.vip", true)])), STATUS_OK, "a permission")
@@ -930,8 +931,9 @@ fn late_commands(dir: String) {
     same(h.player_set_permissions(lends, AbiHandle { raw: pl(1) }, said_nodes([])), STATUS_OK, "and it's taken back")
     same(h.player_run_command(lends, AbiHandle { raw: pl(1) }, "plain"), STATUS_OK, "a command without it")
     _ = h.end(lends)
-    check(h.typed.len() == 3 and h.typed[1].line == "vip" and h.typed[1].given.get("other.vip") == some(true) and h.typed[1].as_operator, "what the first has")
-    check(h.typed[2].line == "plain" and h.typed[2].given.is_empty() and not h.typed[2].as_operator, "what the second has")
+    let three = typed_lines(h)
+    check(three.len() == 3 and three[1].line == "vip" and three[1].given.get("other.vip") == some(true) and three[1].as_operator, "what the first has")
+    check(three[2].line == "plain" and three[2].given.is_empty() and not three[2].as_operator, "what the second has")
     check(h.permissions.given_by("other", pl(1)).is_empty(), "nothing's left")
     let last = h.begin("homes", SCOPE_GLOBAL, none, false, [])
     same(h.command_remove(last, first), STATUS_OK, "taking it back for good")
@@ -1146,12 +1148,18 @@ fn commands() {
     let ask = merged.suggest_call(name_arg, String("ba"), player) ?? panic("no suggestion call")
     var at3: usize = 0
     check(decode_any(ask.input, mut at3)!.to_snbt().contains(#"suggest:{arg:"name",partial:"ba"}"#), String("the suggestion request"))
-    check(read_suggestions(nbt(Tag.List([Tag.String(String("base")), Tag.Int(1), Tag.String(String("bay"))]))) == (0, ["base", "bay"]), String("its answer"))
+    check(suggested(Tag.List([Tag.String(String("base")), Tag.Int(1), Tag.String(String("bay"))])) == (0, ["base", "bay"]), String("its answer"))
     // One that completes a later word of the argument says how much of it comes before (CAL-2839).
     var later = LinkedMap<String, Tag>()
     later.insert(String("from"), Tag.Int(4))
     later.insert(String("options"), Tag.List([Tag.String(String("home"))]))
-    check(read_suggestions(nbt(Tag.Compound(later))) == (4, ["home"]), String("its answer for the second word"))
+    check(suggested(Tag.Compound(later)) == (4, ["home"]), String("its answer for the second word"))
+    // One can say what its tooltip and its number are, and one without a text is left out.
+    var with_tips = List<u8>()
+    parse_compound(String(#"{options:[{text:"16",tooltip:{text:"a stack",color:"red"},number:16},"bare",{tooltip:"nothing"},{text:"odd",tooltip:[I;1],number:"2"}]}"#))!.write_any(mut with_tips)!
+    let (_, tipped) = read_suggestions(with_tips)
+    let tips = tipped.map(|s| "{s.text} {s.number ?? -1} {if let c = s.tooltip { c.to_json() } else { "none" }}").join("\n")
+    check(tips == "16 16 \{\"text\":\"a stack\",\"color\":\"red\"\}\nbare -1 none\nodd -1 none", "tooltips and numbers:\n{tips}")
     // The packet's limit is 32767 UTF-16 units, not UTF-8 bytes; a surrogate pair counts two, and
     // what's too long still takes its place among the first 1000 (CAL-1714).
     let a = "a"
@@ -1159,11 +1167,11 @@ fn commands() {
     var long = List<Tag>()
     for s in fit { long.push(Tag.String(s.copy())) }
     for s in [a.repeat(32768), "é{a.repeat(32767)}", "{a.repeat(32766)}😀"] { long.push(Tag.String(s.copy())) }
-    check(read_suggestions(nbt(Tag.List(long))).1 == fit, String("suggestions up to 32767 UTF-16 units"))
+    check(suggested(Tag.List(long)).1 == fit, String("suggestions up to 32767 UTF-16 units"))
     var crowded = List<Tag>()
     crowded.push(Tag.String(a.repeat(32768)))
     for i in 0..1000 { crowded.push(Tag.String("s{i}")) }
-    let (_, first) = read_suggestions(nbt(Tag.List(crowded)))
+    let (_, first) = suggested(Tag.List(crowded))
     check(first.len() == 999 and first[0] == "s0" and first[998] == "s998", String("an overlong suggestion counts toward 1000"))
     // Resync: once, then again only when something changed.
     var r = Resync.new()
@@ -1175,6 +1183,12 @@ fn commands() {
     reg.unregister(String("alpha"))
     reg.unregister(String("zeta"))
     check(reg.version() > v and reg.len() == 11, String("unloading drops a plugin's commands"))
+}
+
+// Where the suggestions a plugin answers with start, and their texts.
+fn suggested(answer: Tag) -> (usize, List<String>) {
+    let (from, all) = read_suggestions(nbt(answer))
+    return (from, all.map(|s| s.text.copy()))
 }
 
 // --- random, clock, tasks, mail ------------------------------------------------------------------
@@ -2531,4 +2545,11 @@ pub fn main() {
     through_dispatch(dir.copy())
     remove_dir_all(dir)!
     println("ok")
+}
+
+// What's to run as players.
+fn typed_lines(h: ServiceHost) -> List<TypedLine> {
+    var all = List<TypedLine>()
+    for line in h.given_lines { if let GivenLine.Player(typed) = line { all.push(typed.copy()) } }
+    return all
 }

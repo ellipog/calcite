@@ -1,0 +1,436 @@
+/// The ports plugins listen on for TCP connections, with `async_tcp_listen` (CAL-2839, D2950): the
+/// address a plugin asks for, which ones `listen` in `capabilities.toml` allows, and the open ports
+/// with the connections that came to them, which the driver of `plugin.async_io` polls.
+///
+/// A connection waits here until the tick thread has given it a handle, `admit`, and what it sent
+/// meanwhile waits with it. After that it's an operation as a socket the plugin opened is.
+module plugin.tcp_listen
+
+import std.net.{Address, Conn, Event, Net, NetError}
+import std.net.ip.{Ip}
+import std.time.{Instant}
+
+/// How many ports one plugin can listen on.
+pub const MAX_PLUGIN_PORTS: usize = 4
+// How many all plugins can together.
+const MAX_PORTS: usize = 32
+/// How many connections to one plugin's ports can be open at once. More wait.
+pub const MAX_CALLERS: usize = 128
+// How many can wait for a handle at one port, past which a new one is refused, as by a full backlog.
+const MAX_WAITING: usize = 128
+// How much is read at a port between two collections. The rest stays with the system, which has the
+// other side wait.
+const MAX_HELD: usize = 4194304
+/// How much may wait to be sent on a connection that came to a port, before the plugin has to wait too.
+/// Without it a big file for many slow clients would be in memory once for each.
+pub const MAX_UNSENT: usize = 2097152
+// How much a connection may have sent that waits because the plugin has no room for it.
+const MAX_EARLY: usize = 262144
+// A result holds as much as a TCP socket's does.
+const MAX_PIECE: usize = 16777216
+// How long a connection that's closed goes on taking what the other side still sends, so that the end
+// of an answer isn't lost to a reset, and how long all of them together have as the server stops.
+const LINGER_MS: i64 = 5000
+const STOP_MS: i64 = 500
+
+/// What a plugin listens on: an address of the machine, or none for every one of them, and the port,
+/// 0 for one the system picks.
+pub struct ListenOn {
+    pub ip: Ip?
+    pub port: u16
+}
+
+impl ListenOn {
+    /// What `text` names: `127.0.0.1:8080`, `[::1]:8080`, `localhost:8080`, or `*:8080` for every
+    /// address, IPv4 and IPv6, which `[::]:8080` is too. None for anything else.
+    pub fn parse(text: String) -> ListenOn? {
+        if text.len() > 96 { return none }
+        let colon = text.find_last(":") else return none
+        let digits = text[colon + 1..].copy()
+        // `u16.parse` takes a sign too.
+        if not digits.to_bytes().all(|b| b >= b'0' and b <= b'9') { return none }
+        let port = u16.parse(digits) else return none
+        var host = text[..colon].copy()
+        if host == "*" { return some(ListenOn { ip: none, port: port }) }
+        if host == "localhost" { return some(ListenOn { ip: some(Ip.V4([127, 0, 0, 1])), port: port }) }
+        let bracketed = host.starts_with("[") and host.ends_with("]")
+        if bracketed { host = host[1..host.len() - 1].copy() }
+        let ip = Ip.parse(host) else return none
+        if ip.is_v4() == bracketed { return none }
+        return some(ListenOn { ip: if ip == Ip.V6([0; 16], 0) { none } else { some(ip) }, port: port })
+    }
+
+    /// As `parse` reads it.
+    pub fn to_string(self) -> String {
+        let ip = self.ip else return "*:{self.port}"
+        return Address { ip: ip, port: self.port }.to_string()
+    }
+
+    /// Whether only programs on this machine reach it.
+    pub fn is_local(self) -> bool {
+        return match self.ip {
+            some(Ip.V4(b)) => b[0] == 127,
+            some(ip) => ip == Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0),
+            none => false,
+        }
+    }
+
+    // Whether an operator who allows `rule` allows this: the same port, at an address among the rule's.
+    fn is_in(self, rule: ListenOn) -> bool {
+        if self.port != rule.port { return false }
+        let allowed = rule.ip else return true
+        let ip = self.ip else return false
+        return ip == allowed or (allowed == Ip.V4([0, 0, 0, 0]) and ip.is_v4())
+    }
+
+    /// Whether a plugin with the `listen` in `rule` may listen on this. An empty one allows nothing.
+    /// Without one it may, but for the ports below 1024, which only `listen` allows.
+    pub fn is_allowed(self, rule: List<ListenOn>?) -> bool {
+        let listed = rule else return self.port == 0 or self.port >= 1024
+        return listed.any(|r| self.is_in(r))
+    }
+}
+
+/// What the operator is told of a plugin's ports.
+pub enum PortNote {
+    /// The plugin opened a port: what it asked for, the port it got, and whether `listen` allows it by
+    /// name.
+    Opened(String, ListenOn, u16, bool)
+    /// The plugin may not listen on that.
+    Refused(String, ListenOn)
+}
+
+/// A connection that came to a port and has no handle yet: the port's operation, what `admit` takes,
+/// and where it's from.
+pub struct Waiting {
+    pub listener: u64
+    pub key: u64
+    pub from: Address
+}
+
+/// What came to a port's connection, for the driver to hand over: its operation, its bytes, or none
+/// where it closed.
+pub struct Came {
+    pub handle: u64
+    pub bytes: List<u8>?
+}
+
+struct Caller {
+    conn: Conn
+    from: Address
+    // Its operation, 0 until it's admitted.
+    handle: u64 = 0
+    // What it sent before that.
+    early: List<u8> = []
+    // How many collections have passed over it.
+    passed: u32 = 0
+    // Whether the other side closed it before it was admitted.
+    gone: bool = false
+    // Whether the plugin closed it, and it only goes on till the other side has everything.
+    closing: bool = false
+}
+
+struct Port {
+    // Its number among the ports.
+    number: u32
+    net: Net
+    on: ListenOn
+    // The port it has, which the system picked for 0.
+    port: u16
+    // Its operation, 0 once the plugin closed it. Its connections stay open then, as in Java.
+    handle: u64
+    // Whether the system still has it open. Windows closes it with its last connection (std.net).
+    listens: bool = true
+    callers: SortedMap<u32, Caller> = SortedMap<u32, Caller>()
+    held: usize = 0
+}
+
+/// The open ports. The driver's own.
+pub struct Ports {
+    all: SortedMap<u32, Port> = SortedMap<u32, Port>()
+    last: u32 = 0
+    // Where each admitted connection is, by its operation.
+    places: Map<u64, (u32, u32)> = Map<u64, (u32, u32)>()
+    /// Whether anybody has come since `waiting` last said who waits for a handle. One that waits because
+    /// its plugin has no room for more isn't news, so whoever waits for some doesn't go round and round.
+    pub has_news: bool = false
+}
+
+// Why a port can't be opened, in the words Java's exceptions have.
+fn why(e: NetError) -> String {
+    return match e {
+        NetError.AddressInUse => "Address already in use",
+        // Linux, macOS and Windows.
+        NetError.Os(13) | NetError.Os(10013) => "Permission denied",
+        NetError.Os(99) | NetError.Os(49) | NetError.Os(10049) | NetError.BadAddress => "Cannot assign requested address",
+        other => "{other}",
+    }
+}
+
+impl Ports {
+    /// Opens a port for the operation `handle`: the port it has, or why it can't be.
+    pub fn open(mut self, handle: u64, on: ListenOn) -> u16 ! String {
+        // Only on Windows: the plugin closed it, and it's still open for the sake of its connections.
+        for p in mut self.all.values() {
+            if p.handle == 0 and p.listens and p.on == on and on.port != 0 {
+                p.handle = handle
+                return p.port
+            }
+        }
+        if self.all.len() >= MAX_PORTS { fail "the plugins listen on {MAX_PORTS} ports, which is the most they can" }
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail why(e),
+        }
+        let host = if let ip = on.ip { ip.to_string() } else { String() }
+        match net.listen(host, on.port) {
+            ok(port) => {
+                self.last += 1
+                self.all.insert(self.last, Port { number: self.last, net: net, on: on, port: port, handle: handle })
+                return port
+            },
+            err(e) => {
+                net.free()
+                fail why(e)
+            },
+        }
+    }
+
+    /// Hands the port of the operation `old` to `handle`, with the connections nobody has taken in yet,
+    /// as a live reload's new version takes over: the port, or none where `old` has none open.
+    pub fn take_over(mut self, handle: u64, old: u64) -> u16? {
+        for p in mut self.all.values() {
+            if p.handle == old and old != 0 {
+                p.handle = handle
+                return some(p.port)
+            }
+        }
+        return none
+    }
+
+    /// Whether there's a connection to look after. A port alone is looked at as a tick collects.
+    pub fn is_busy(self) -> bool {
+        for (_, p) in self.all {
+            if not p.callers.is_empty() { return true }
+        }
+        return false
+    }
+
+    /// Whether a plugin listens on any, so that somebody may come.
+    pub fn is_open(self) -> bool {
+        for (_, p) in self.all {
+            if p.handle != 0 { return true }
+        }
+        return false
+    }
+
+    /// Takes in what came to every port, and what came to its connections onto the end of `out`.
+    pub fn poll(mut self, out: mut List<Came>) {
+        var events = List<Event>()
+        var empty = List<u32>()
+        for p in mut self.all.values() {
+            if p.held < MAX_HELD {
+                p.net.poll(0, mut events)
+                for e in events {
+                    match e {
+                        Event.Accepted(c) => {
+                            p.accept(c)
+                            self.has_news = true
+                        },
+                        Event.Received(c) => p.receive(c, mut out),
+                        Event.Closed(c) => {
+                            // What came before the end can still be read.
+                            p.receive(c, mut out)
+                            if let h = p.end(c.id()) {
+                                _ = self.places.remove(h)
+                                out.push(Came { handle: h, bytes: none })
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if p.handle == 0 and p.callers.is_empty() { empty.push(p.number) }
+        }
+        for number in empty { self.drop_port(number) }
+    }
+
+    fn drop_port(mut self, number: u32) {
+        if let p = self.all.remove(number) { p.net.free() }
+    }
+
+    /// The connections without a handle, as a tick collects, in the order of the ports. The ports are
+    /// read on from here.
+    pub fn waiting(mut self) -> List<Waiting> {
+        var out = List<Waiting>()
+        self.has_news = false
+        for p in mut self.all.values() {
+            p.held = 0
+            var full = List<u32>()
+            for c in mut p.callers.values() {
+                if c.handle != 0 or c.closing { continue }
+                c.passed += 1
+                if c.passed > 1 and c.early.len() > MAX_EARLY {
+                    full.push(c.conn.id())
+                    continue
+                }
+                out.push(Waiting { listener: p.handle, key: u64(p.number) << 32 | u64(c.conn.id()), from: c.from })
+            }
+            for id in full { p.turn_away(id) }
+        }
+        return out
+    }
+
+    /// Makes the connection `key`, as `waiting` gave it, the operation `handle`, with what it sent so
+    /// far onto the end of `out`.
+    pub fn admit(mut self, key: u64, handle: u64, out: mut List<Came>) {
+        let number = u32.wrap(key >> 32)
+        let id = u32.wrap(key)
+        if let p = mut self.all.find(number) {
+            if let c = mut p.callers.find(id) {
+                give(handle, c.early, mut out)
+                if not c.gone {
+                    c.handle = handle
+                    c.early = []
+                    self.places.insert(handle, (number, id))
+                    return
+                }
+            }
+            _ = p.callers.remove(id)
+        }
+        out.push(Came { handle: handle, bytes: none })
+    }
+
+    /// How much each admitted connection still has to send, by its operation.
+    pub fn unsent(self) -> List<(u64, usize)> {
+        var out = List<(u64, usize)>()
+        for (_, p) in self.all {
+            for (_, c) in p.callers {
+                if c.handle != 0 and not c.closing { out.push((c.handle, p.net.queued(c.conn))) }
+            }
+        }
+        return out
+    }
+
+    /// Sends `data` on the connection `handle`. False where it's none of a port's.
+    pub fn send(self, handle: u64, data: List<u8>) -> bool {
+        let (number, id) = self.places.get(handle) else return false
+        let p = self.all.find(number) else return false
+        let c = p.callers.find(id) else return false
+        p.net.write(c.conn, data)
+        p.net.flush()
+        return true
+    }
+
+    /// Closes the port or connection `handle`. A port's connections stay open, but for those without a
+    /// handle.
+    pub fn close(mut self, handle: u64) {
+        if let (number, id) = self.places.remove(handle) {
+            if let p = mut self.all.find(number) {
+                if let c = mut p.callers.find(id) {
+                    c.closing = true
+                    p.net.close(c.conn, LINGER_MS)
+                }
+            }
+            return
+        }
+        var at: u32? = none
+        for (number, p) in self.all {
+            if p.handle == handle and handle != 0 { at = some(number) }
+        }
+        let number = at else return
+        if let p = mut self.all.find(number) {
+            p.handle = 0
+            var alone = List<u32>()
+            for (id, c) in p.callers {
+                if c.handle == 0 and not c.closing { alone.push(id) }
+            }
+            for id in alone { p.turn_away(id) }
+            if p.net.stop_listening(p.port) { p.listens = false }
+            if not p.callers.is_empty() { return }
+        }
+        self.drop_port(number)
+    }
+
+    /// Closes everything, as the server stops.
+    pub fn stop(mut self) {
+        var numbers = List<u32>()
+        for (number, p) in self.all {
+            numbers.push(number)
+            for (_, c) in p.callers {
+                if not c.gone and not c.closing { p.net.close(c.conn, 0) }
+            }
+        }
+        let began = unsafe { Instant.now() }
+        for number in numbers {
+            if let p = self.all.find(number) {
+                let gone = i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000)
+                if not p.callers.is_empty() { _ = p.net.drain((STOP_MS - gone).max(0)) }
+            }
+            self.drop_port(number)
+        }
+        self.places.clear()
+    }
+}
+
+// What a connection sent, in results of the size a socket's have.
+fn give(handle: u64, bytes: List<u8>, out: mut List<Came>) {
+    var at = 0usize
+    while at < bytes.len() {
+        let end = at + MAX_PIECE.min(bytes.len() - at)
+        out.push(Came { handle: handle, bytes: some(bytes[at..end].copy()) })
+        at = end
+    }
+}
+
+impl Port {
+    fn accept(mut self, conn: Conn) {
+        var waits = 0usize
+        for (_, c) in self.callers {
+            if c.handle == 0 and not c.closing { waits += 1 }
+        }
+        let from = self.net.peer(conn)
+        if self.handle == 0 or waits >= MAX_WAITING or from == none {
+            self.net.abort(conn)
+            return
+        }
+        if let a = from { self.callers.insert(conn.id(), Caller { conn: conn, from: Address { ip: plain(a.ip), port: a.port } }) }
+    }
+
+    // Ends one that has no handle, at once.
+    fn turn_away(mut self, id: u32) {
+        if let c = self.callers.remove(id) {
+            if not c.gone { self.net.abort(c.conn) }
+        }
+    }
+
+    fn receive(mut self, conn: Conn, out: mut List<Came>) {
+        var bytes = List<u8>()
+        _ = self.net.read(conn, mut bytes)
+        let c = mut self.callers.find(conn.id()) else return
+        if bytes.is_empty() or c.closing { return }
+        self.held += bytes.len()
+        if c.handle == 0 { c.early.extend(bytes) } else { give(c.handle, bytes, mut out) }
+    }
+
+    // The other side is gone. Gives the operation that ends, if it has one.
+    fn end(mut self, id: u32) -> u64? {
+        if let c = mut self.callers.find(id) {
+            if c.handle == 0 and not c.closing {
+                // As in Java, the plugin still gets it, reads what it sent and finds the end.
+                c.gone = true
+                return none
+            }
+        }
+        let c = self.callers.remove(id) else return none
+        return if c.closing { none } else { some(c.handle) }
+    }
+}
+
+/// `ip`, or the IPv4 address it's the IPv6 form of, as a port open to both reports a connection's.
+pub fn plain(ip: Ip) -> Ip {
+    if let Ip.V6(b, scope) = ip {
+        if scope == 0 and b[10] == 255 and b[11] == 255 and b[..10] == [0u8; 10] { return Ip.V4([b[12], b[13], b[14], b[15]]) }
+    }
+    return ip
+}

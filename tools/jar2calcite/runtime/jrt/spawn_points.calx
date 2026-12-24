@@ -1,0 +1,114 @@
+module jrt.spawn_points
+
+import jrt.base.{NULL, Ref}
+import jrt.classes.{PLAYER_SET_SPAWN_EVENT, PLAYER_SET_SPAWN_EVENT_CAUSE, PLAYER_SPAWN_CHANGE_EVENT, PLAYER_SPAWN_CHANGE_EVENT_CAUSE}
+import jrt.entity_host.{set_respawn}
+import jrt.enums_bukkit.{known}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{component, json_of}
+import jrt.happenings.{Happening, Reply}
+import jrt.outside.{Place}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.vm.{Vm}
+import jrt.worlds.{location_at, place_at}
+import std.nbt.{Tag}
+
+// Where a player's to come back, as a bed, an anchor, a command or a plugin sets it. Spigot has an event
+// for it and Paper another, which comes second and has what the first one left.
+
+/// What's set: the place, `none` for nowhere, whether it holds without a bed or an anchor, whether the
+/// player's told, and what, as JSON.
+pub struct Spawn {
+    pub place: Place?
+    pub forced: bool
+    pub tells: bool = false
+    pub message: String? = none
+}
+
+/// What listeners leave of it, or `none` where one of them won't have it.
+pub fn spawn_told(vm: mut Vm, player: Ref, to: own Spawn, why: str) -> Spawn? {
+    var left = to
+    if is_heard(mut vm, PLAYER_SPAWN_CHANGE_EVENT) {
+        let event = new_event(mut vm, PLAYER_SPAWN_CHANGE_EVENT, player)
+        let at = location_of(mut vm, left.place?.copy())
+        vm.put_r(event, 2, at)
+        vm.put_i(event, 2, if left.forced { 1 } else { 0 })
+        let cause = known(mut vm, PLAYER_SPAWN_CHANGE_EVENT_CAUSE, why)
+        vm.put_r(event, 3, cause)
+        if tell(mut vm, event) { return none }
+        let now = vm.peek_r(event, 2)
+        left.place = left_at(mut vm, now, left.place?.copy())
+        left.forced = vm.peek_i(event, 2) != 0
+    }
+    if is_heard(mut vm, PLAYER_SET_SPAWN_EVENT) {
+        let event = new_event(mut vm, PLAYER_SET_SPAWN_EVENT, player)
+        let cause = known(mut vm, PLAYER_SET_SPAWN_EVENT_CAUSE, why)
+        vm.put_r(event, 2, cause)
+        let at = location_of(mut vm, left.place?.copy())
+        vm.put_r(event, 3, at)
+        let said = component(mut vm, left.message?.copy())
+        vm.put_r(event, 4, said)
+        vm.put_i(event, 2, if left.forced { 1 } else { 0 })
+        vm.put_i(event, 3, if left.tells { 1 } else { 0 })
+        if tell(mut vm, event) { return none }
+        let there = vm.peek_r(event, 3)
+        left.place = left_at(mut vm, there, left.place?.copy())
+        left.forced = vm.peek_i(event, 2) != 0
+        left.tells = vm.peek_i(event, 3) != 0
+        let now = vm.peek_r(event, 4)
+        if now == NULL {
+            left.tells = false
+        } else if now != said {
+            if let ok(json) = json_of(vm, now) { left.message = json }
+        }
+    }
+    return some(left)
+}
+
+fn location_of(vm: mut Vm, at: Place?) -> Ref {
+    let place = at else return NULL
+    return location_at(mut vm, place)
+}
+
+// The place a listener left. One without a world is no place, so it stays the one it was.
+fn left_at(vm: mut Vm, at: Ref, was: own Place?) -> Place? {
+    if at == NULL { return none }
+    let ok(place) = place_at(mut vm, at) else return was
+    return some(place)
+}
+
+//@on player_spawn_set org/bukkit/event/player/PlayerSpawnChangeEvent com/destroystokyo/paper/event/player/PlayerSetSpawnEvent
+pub fn spawn_set(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let world = e.world(vm, "world") else return
+    let (x, y, z) = e.point("to") else return
+    let was = Place { world: world, x: x, y: y, z: z, yaw: f32.nearest(e.decimal("yaw") ?? 0.0), pitch: f32.nearest(e.decimal("pitch") ?? 0.0) }
+    let (forced, tells, message) = (e.flag("forced"), e.flag("tells"), e.json("message"))
+    let player = player_ref(mut vm, who)
+    let why = match e.text("why") ?? "" {
+        "bed" => "BED",
+        "anchor" => "RESPAWN_ANCHOR",
+        "command" => "COMMAND",
+        _ => "UNKNOWN",
+    }
+    let left = spawn_told(mut vm, player, Spawn { place: some(was.copy()), forced: forced, tells: tells, message: message.copy() }, why) else {
+        reply.cancel()
+        return
+    }
+    let now = left.place?.copy() else {
+        // Nowhere, so they've none any more.
+        reply.cancel()
+        _ = set_respawn(mut vm.host, who, none)
+        return
+    }
+    if now.world != was.world {
+        if let raw = vm.host.handle_of(now.world) { reply.set("world", Tag.Long(i64.wrap(raw))) }
+    }
+    if (now.x, now.y, now.z) != (was.x, was.y, was.z) { reply.set("to", Tag.List([Tag.Double(now.x), Tag.Double(now.y), Tag.Double(now.z)])) }
+    if now.yaw != was.yaw { reply.set("yaw", Tag.Float(now.yaw)) }
+    if now.pitch != was.pitch { reply.set("pitch", Tag.Float(now.pitch)) }
+    if left.forced != forced { reply.set("forced", Tag.Byte(if left.forced { 1 } else { 0 })) }
+    if left.tells != tells { reply.set("tells", Tag.Byte(if left.tells { 1 } else { 0 })) }
+    if left.message != message { reply.set_json("message", left.message?.copy()) }
+}

@@ -180,3 +180,22 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 | `timeout_ms` | `u32` | 最长等待时间，以毫秒计。 |
 
 结果： [`layout:AsyncWait`](types.md#asyncwait). 到来的是什么，以及用了多久。
+
+## async_tcp_listen
+
+监听 TCP 连接。第一个结果说明端口已打开，并给出其 `address` 和 `port`，或说明未能打开的原因。每个到来的连接都是一个带有 `connection` 的结果，它是使用同一回调的独立操作，并附有来源的 `address` 和 `port`。连接发来的数据和它的结束都是该操作的结果，与 TCP 套接字相同。取消监听会关闭端口，但其连接保持打开。运营者的 `listen` 不允许的地址，以及录制或回放时，返回 `denied`。插件打开的每个端口都会写入服务器日志。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 414 | 1.21 | global, server | `tcp_listen` | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `address` | `str` | `host:port`，主机为本机的某个 IP 地址、`localhost`，或表示所有地址的 `*`。端口 0 由系统选择。低于 1024 的端口需要运营者的 `listen`。 |
+| `callback` | `u32` | 回调编号。 |
+
+结果： [`handle:async_op`](README.md#handles). 监听操作。`async_cancel` 会关闭端口。

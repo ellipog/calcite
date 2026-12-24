@@ -258,7 +258,7 @@ int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* ent
 
 ## server_settings
 
-サーバーが今使っている設定を `server.properties` の名前で返します。起動後にコマンドや管理 API が変更していることがあります。
+サーバーが今使っている設定を `server.properties` の名前で返します。起動後にコマンドや管理 API が変更していることがあります。バニラの設定がすべてありますが、パスワードや鍵などは含みません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -302,3 +302,21 @@ int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 ```
 
 結果: `i32`. 番号。
+
+## server_data_packs
+
+サーバーが見つけたデータパックと、そのうち有効なもの。`/datapack list`と同じ内容です。2つのリストを持つNBT compound。`packs`にはパックごとのcompoundがIDの順に入ります。`id`、テキストコンポーネントの`title`と`description`、そのコマンドが表示するテキストの`shown`、`source`（`built_in`、`feature`、`world`、`plugin`）、`compatibility`（`compatible`、`too_old`、`too_new`、`unknown`）、必要な機能フラグの`features`です。`enabled`には有効なもののIDが読み込まれる順に入ります。有効や無効にするには、`command_run_console`で`datapack`を実行します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.21 | region, global, net, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `refresh` | `bool` | 先に`/datapack list`と同じようにパックを探し直すかどうか。できるのはサーバースコープだけで、それ以外では`wrong_scope`になります。なくなったパックは無効になり、それ以外は次のリロードまで変わりません。 |
+
+結果: `bytes`. パック。NBT compound。

@@ -1,0 +1,312 @@
+module jrt.component_replace
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{part}
+import jrt.chat.{Contents, Hover, Node}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, TEXT_COMPONENT_IMPL_BUILDER_IMPL, TEXT_REPLACEMENT_CONFIG_IMPL, TEXT_REPLACEMENT_CONFIG_IMPL_BUILDER}
+import jrt.component.{like, maybe_node, new_component, node_of}
+import jrt.data.{Data, Str}
+import jrt.lang.{enum_ordinal}
+import jrt.regex.{compile, compile_flags, find, match_end, match_start, matcher_for}
+import jrt.vm.{Vm}
+
+// `Component.replaceText`, as adventure-api 5.2.0 does it (MIT, see licences/kyori.txt).
+
+// A configuration and its builder have the same places: the pattern, what goes where it matches and
+// what says whether to, then what kind of thing the last two are, how many times to replace, and
+// whether to look in what hovers show.
+const PATTERN: usize = 0
+const PUT_THERE: usize = 1
+const ASKED: usize = 2
+const PUTS: usize = 0
+const ASKS: usize = 1
+const TIMES: usize = 2
+const IN_HOVER: usize = 3
+
+// What `PUTS` can be. A new builder has none.
+const PUTS_TEXT: i32 = 1
+const PUTS_COMPONENT: i32 = 2
+const PUTS_WHAT_IT_SAYS: i32 = 3
+const PUTS_WHAT_IT_SAYS_OF_THE_MATCH: i32 = 4
+
+// What `ASKS` can be. A new builder asks nobody.
+const ASKS_HOW_MANY: i32 = 1
+const ASKS_WITH_COUNTS: i32 = 2
+const ASKS_WITH_MATCH: i32 = 3
+
+// `PatternReplacementResult`'s places, whose first is REPLACE.
+const CONTINUE: i32 = 1
+const STOP: i32 = 2
+
+/// `Pattern.LITERAL`.
+const LITERAL: i32 = 0x10
+
+//@ net/kyori/adventure/text/TextReplacementConfig.builder()Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_builder(vm: mut Vm) -> Ref {
+    let made = vm.new_object(TEXT_REPLACEMENT_CONFIG_IMPL_BUILDER)
+    vm.put_i(made, IN_HOVER, 1)
+    return made
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.matchLiteral(Ljava/lang/String;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_literal(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let pattern = try compile_flags(mut vm, text, LITERAL)
+    return try replacement_pattern(mut vm, this, pattern)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.match(Ljava/lang/String;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_match(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let pattern = try compile(mut vm, text)
+    return try replacement_pattern(mut vm, this, pattern)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.match(Ljava/util/regex/Pattern;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_pattern(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    try vm.not_null(pattern)
+    try vm.set_r(this, PATTERN, pattern)
+    return this
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.once()Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_once(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try replacement_times(mut vm, this, 1)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.times(I)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_times(vm: mut Vm, this: Ref, times: i32) -> Ref ! Thrown {
+    try vm.set_i(this, TIMES, times)
+    vm.put_i(this, ASKS, ASKS_HOW_MANY)
+    return this
+}
+
+fn asking(vm: mut Vm, this: Ref, condition: Ref, kind: i32) -> Ref ! Thrown {
+    try vm.not_null(condition)
+    try vm.set_r(this, ASKED, condition)
+    vm.put_i(this, ASKS, kind)
+    return this
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.condition(Lnet/kyori/adventure/util/IntFunction2;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_if_counts(vm: mut Vm, this: Ref, condition: Ref) -> Ref ! Thrown {
+    return try asking(mut vm, this, condition, ASKS_WITH_COUNTS)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.condition(Lnet/kyori/adventure/text/TextReplacementConfig$Condition;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_if(vm: mut Vm, this: Ref, condition: Ref) -> Ref ! Thrown {
+    return try asking(mut vm, this, condition, ASKS_WITH_MATCH)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.replaceInsideHoverEvents(Z)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_in_hover(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.set_i(this, IN_HOVER, if on { 1 } else { 0 })
+    return this
+}
+
+fn putting(vm: mut Vm, this: Ref, what: Ref, kind: i32) -> Ref ! Thrown {
+    try vm.set_r(this, PUT_THERE, what)
+    vm.put_i(this, PUTS, kind)
+    return this
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.replacement(Ljava/lang/String;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_text(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    try vm.not_null(text)
+    return try putting(mut vm, this, text, PUTS_TEXT)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.replacement(Lnet/kyori/adventure/text/ComponentLike;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_component(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
+    // What a builder has now is what's put there, whatever it's given later.
+    let one = try like(mut vm, component)
+    let now = try maybe_node(vm, one)
+    let whole = if let n = now { new_component(mut vm, n) } else { NULL }
+    return try putting(mut vm, this, whole, PUTS_COMPONENT)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.replacement(Ljava/util/function/Function;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_by(vm: mut Vm, this: Ref, function: Ref) -> Ref ! Thrown {
+    try vm.not_null(function)
+    return try putting(mut vm, this, function, PUTS_WHAT_IT_SAYS)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.replacement(Ljava/util/function/BiFunction;)Lnet/kyori/adventure/text/TextReplacementConfig$Builder;
+pub fn replacement_by_match(vm: mut Vm, this: Ref, function: Ref) -> Ref ! Thrown {
+    try vm.not_null(function)
+    return try putting(mut vm, this, function, PUTS_WHAT_IT_SAYS_OF_THE_MATCH)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.build()Lnet/kyori/adventure/text/TextReplacementConfig;
+//@ net/kyori/adventure/text/TextReplacementConfig$Builder.build()Ljava/lang/Object;
+pub fn replacement_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, PATTERN)) == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "A pattern must be provided to match against")
+    }
+    if vm.peek_i(this, PUTS) == 0 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "A replacement action must be provided")
+    }
+    return vm.new_like(TEXT_REPLACEMENT_CONFIG_IMPL, this)
+}
+
+//@ net/kyori/adventure/text/TextReplacementConfig.matchPattern()Ljava/util/regex/Pattern;
+pub fn replacement_match_pattern(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PATTERN)
+}
+
+//@ net/kyori/adventure/text/Component.replaceText(Ljava/util/function/Consumer;)Lnet/kyori/adventure/text/Component;
+pub fn replace_text_built(vm: mut Vm, this: Ref, consumer: Ref) -> Ref ! Thrown {
+    try vm.not_null(consumer)
+    let builder = replacement_builder(mut vm)
+    try (vm.hooks.accept)(mut vm, consumer, builder)
+    let config = try replacement_build(mut vm, builder)
+    return try replace_text(mut vm, this, config)
+}
+
+//@ net/kyori/adventure/text/Component.replaceText(Lnet/kyori/adventure/text/TextReplacementConfig;)Lnet/kyori/adventure/text/Component;
+pub fn replace_text(vm: mut Vm, this: Ref, config: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, this)
+    try vm.not_null(config)
+    var r = Replacing { config: config, in_hover: vm.peek_i(config, IN_HOVER) != 0 }
+    let out = try r.replace(mut vm, n)
+    return new_component(mut vm, out)
+}
+
+struct Replacing {
+    config: Ref
+    in_hover: bool
+    /// Until something says to stop.
+    is_running: bool = true
+    /// How many matches there were so far, and how many of them were replaced.
+    matched: i32 = 0
+    replaced: i32 = 0
+}
+
+impl Replacing {
+    // Whether to replace what `m` found, by `PatternReplacementResult`'s places.
+    fn verdict(self, vm: mut Vm, m: Ref) -> i32 ! Thrown {
+        let asked = vm.peek_r(self.config, ASKED)
+        let said = match vm.peek_i(self.config, ASKS) {
+            ASKS_HOW_MANY => return if self.replaced < vm.peek_i(self.config, TIMES) { 0 } else { STOP },
+            ASKS_WITH_COUNTS => try (vm.hooks.apply_ints)(mut vm, asked, self.matched, self.replaced),
+            ASKS_WITH_MATCH => try (vm.hooks.should_replace)(mut vm, asked, m, self.matched, self.replaced),
+            _ => return 0,
+        }
+        return if said == NULL { 0 } else { try enum_ordinal(vm, said) }
+    }
+
+    // What goes in place of what `m` found, or `none` for nothing. `given` is a text of the match.
+    fn put(self, vm: mut Vm, m: Ref, given: own Node) -> Node? ! Thrown {
+        let what = vm.peek_r(self.config, PUT_THERE)
+        let kind = vm.peek_i(self.config, PUTS)
+        if kind == PUTS_TEXT {
+            return some(Node { contents: Contents.Text(try vm.text(what)), style: given.style })
+        }
+        if kind == PUTS_COMPONENT {
+            return if what == NULL { none } else { some(try node_of(vm, what)) }
+        }
+        let builder = vm.new_with(TEXT_COMPONENT_IMPL_BUILDER_IMPL, Data.Chat(Box(given)))
+        let said = if kind == PUTS_WHAT_IT_SAYS {
+            try (vm.hooks.apply)(mut vm, what, builder)
+        } else {
+            try (vm.hooks.apply_two)(mut vm, what, m, builder)
+        }
+        if said == NULL {
+            return none
+        }
+        let one = try like(mut vm, said)
+        return some(try node_of(vm, one))
+    }
+
+    // Replaces in a text's own words, and says whether what it hovers over is replaced with it.
+    fn in_words(mut self, vm: mut Vm, n: Node, text: String, out: mut Node) -> bool ! Thrown {
+        let words = Str.new(text.copy())
+        let pattern = vm.peek_r(self.config, PATTERN)
+        let m = try matcher_for(mut vm, pattern, words.copy())
+        var is_first = true
+        var has_new_hover = false
+        var done: i32 = 0
+        while try find(mut vm, m) {
+            self.matched += 1
+            let verdict = try self.verdict(mut vm, m)
+            if verdict == CONTINUE {
+                continue
+            }
+            if verdict == STOP {
+                self.is_running = false
+                break
+            }
+            let from = try match_start(mut vm, m)
+            let to = try match_end(mut vm, m)
+            let found = Contents.Text(part(words, from, to).text)
+            if from == 0 and to == words.units {
+                // What's put there takes the whole component's place, and its style where it has none.
+                let with = try self.put(mut vm, m, Node { contents: found, style: n.style.copy() })
+                var whole = with ?? Node.text("")
+                has_new_hover = whole.style.hover != none
+                whole.style = whole.style.over(n.style)
+                out = whole
+            } else {
+                if is_first {
+                    out.contents = Contents.Text(part(words, 0, from).text)
+                } else if done < from {
+                    out.extra.push(Node.text(part(words, done, from).text))
+                }
+                if let with = try self.put(mut vm, m, Node { contents: found }) {
+                    out.extra.push(with)
+                }
+            }
+            self.replaced += 1
+            is_first = false
+            done = to
+        }
+        if done > 0 and done < words.units {
+            out.extra.push(Node.text(part(words, done, words.units).text))
+        }
+        return has_new_hover
+    }
+
+    fn replace(mut self, vm: mut Vm, n: Node) -> Node ! Thrown {
+        if not self.is_running {
+            return n.copy()
+        }
+        var out = Node { contents: n.contents.copy(), style: n.style.copy() }
+        var has_new_hover = false
+        match n.contents {
+            Text(t) => {
+                has_new_hover = try self.in_words(mut vm, n, t, mut out)
+            },
+            Translatable(t) => {
+                var changed = t.copy()
+                changed.args.clear()
+                for a in t.args {
+                    changed.args.push(try self.replace(mut vm, a))
+                }
+                out.contents = Contents.Translatable(changed)
+            },
+            _ => {},
+        }
+        if self.is_running and self.in_hover and not has_new_hover {
+            if let shown = n.style.hover {
+                out.style.hover = some(try self.in_shown(mut vm, shown))
+            }
+        }
+        for e in n.extra {
+            out.extra.push(try self.replace(mut vm, e))
+        }
+        return out
+    }
+
+    // The text a hover shows, or an entity's name.
+    fn in_shown(mut self, vm: mut Vm, shown: Hover) -> Hover ! Thrown {
+        match shown {
+            Text(t) => return Hover.Text(Box(try self.replace(mut vm, t.value))),
+            Entity(e) => {
+                var changed = e.copy()
+                if let name = e.name {
+                    changed.name = some(Box(try self.replace(mut vm, name.value)))
+                }
+                return Hover.Entity(changed)
+            },
+            _ => return shown.copy(),
+        }
+    }
+}

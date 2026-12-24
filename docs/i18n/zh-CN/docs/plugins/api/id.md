@@ -141,7 +141,7 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 ## registry_read
 
-由数据包定义的注册表中的一个条目，例如魔咒、曲目或画。在服务器重启之前不会改变。没有该注册表或条目时返回 `not_found`；服务器只有其 ID 时返回 `unsupported`，例如游戏在代码中定义的物品，以及世界生成使用的大部分内容。
+由数据包定义的注册表中的一个条目，例如魔咒、曲目或画。在服务器重启之前不会改变。没有该注册表或条目时返回 `not_found`；服务器只有其 ID 时返回 `unsupported`，例如游戏在代码中定义的物品，以及世界生成使用的大部分内容。状态效果可以读取：其 `category`、`color` 和 `instant`，以及第一级时的 `attribute_modifiers`，格式与物品的相同。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

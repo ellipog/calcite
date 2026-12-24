@@ -258,7 +258,7 @@ int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* ent
 
 ## server_settings
 
-服务器当前使用的设置，以 `server.properties` 中的名称表示。服务器启动后，命令或管理 API 可能已更改其中某项。
+服务器当前使用的设置，以 `server.properties` 中的名称表示。服务器启动后，命令或管理 API 可能已更改其中某项。包含原版的所有设置，但不包括密码、密钥等内容。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -302,3 +302,21 @@ int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 ```
 
 结果： `i32`. 编号。
+
+## server_data_packs
+
+服务器找到的数据包，以及其中哪些已启用，与 `/datapack list` 所列相同。一个含两个列表的 NBT compound。`packs` 按 ID 顺序为每个包提供一个 compound：`id`，作为文本组件的 `title` 和 `description`，该命令显示它时用的文本 `shown`，`source`（`built_in`、`feature`、`world` 或 `plugin`），`compatibility`（`compatible`、`too_old`、`too_new` 或 `unknown`），以及它需要的功能标志 `features`。`enabled` 按加载顺序列出已启用的包的 ID。要启用或禁用某个包，请用 `command_run_console` 运行 `datapack`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.21 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `refresh` | `bool` | 是否先像 `/datapack list` 那样重新查找数据包。只有服务器作用域可以这样做，其他作用域返回 `wrong_scope`。已不存在的包随之变为禁用，其余在下次重新加载之前不变。 |
+
+结果： `bytes`. 数据包，一个 NBT compound。

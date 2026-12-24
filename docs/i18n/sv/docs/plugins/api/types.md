@@ -147,6 +147,7 @@ Vad ett anrop till en plugins kommando returnerar när det inte misslyckades.
 | --- | --- | --- |
 | `done` | 0 | Det kördes, vilket varje annat värde från noll och uppåt också säger. |
 | `unknown` | 1313820229 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. Det är ett tal som ingen returnerar av misstag. |
+| `threw` | 1414025815 | Ett undantag kom ut ur det. Den som gav det yttersta kommandot som körs får veta att det misslyckades, med det anropet gav ut som orsak, och det som fortfarande väntar i kön släpps, som när ett av spelets egna kommandon kastar ett undantag. |
 
 ### PermissionDefault
 
@@ -789,7 +790,7 @@ Hur ett block är där det står, förutom sitt tillstånd. 48 byte, justerat ti
 | `temperature` | `f32` | 32 | Hur varmt det är där. Det blir kallare med höjden. |
 | `downfall` | `f32` | 36 | Hur vått biomet är. |
 | `stands` | `u32` | 40 | 1 om tillståndet det frågades om kan stå där, annars 0. |
-| `working` | `u32` | 44 | För en behållare med lock, hur många spelare som har den öppen, och 65536 till medan ett plugin håller den öppen. För en flödare, 1 medan den är aktiv. 0 för alla andra block. |
+| `working` | `u32` | 44 | För en behållare med lock, hur många spelare som har den öppen, och 65536 till medan ett plugin håller den öppen. För en flödare, 1 medan den är aktiv. För en klocka, två tal på 16 bitar: i den nedre halvan hur många tick den har skakat plus 1, i den övre hur många tick den har gett genklang plus 1, vart och ett 0 medan den inte gör det. 0 för alla andra block. |
 
 ### StageInfo
 

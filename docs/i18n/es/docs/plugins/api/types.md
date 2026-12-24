@@ -147,6 +147,7 @@ Lo que devuelve la llamada a un comando de un plugin cuando no falla.
 | --- | --- | --- |
 | `done` | 0 | Se ejecutó, como indica cualquier otro valor de cero o más. |
 | `unknown` | 1313820229 | Ese comando no existe para quien lo escribió, que recibe la respuesta del propio servidor a un comando desconocido. Es un número que nadie devuelve por accidente. |
+| `threw` | 1414025815 | Salió una excepción de él. A quien dio el comando más externo que se está ejecutando se le dice que falló, con la salida de la llamada como motivo, y lo que aún espera en su cola se descarta, como cuando un comando del propio juego lanza una excepción. |
 
 ### PermissionDefault
 
@@ -789,7 +790,7 @@ Cómo es un bloque donde está, aparte de su estado. 48 bytes, con alineación d
 | `temperature` | `f32` | 32 | La temperatura que hace ahí, que baja con la altura. |
 | `downfall` | `f32` | 36 | Lo húmedo que es el bioma. |
 | `stands` | `u32` | 40 | 1 si el estado por el que se pregunta puede quedarse ahí; si no, 0. |
-| `working` | `u32` | 44 | Para un contenedor con tapa, cuántos jugadores lo tienen abierto, y 65536 más mientras un plugin lo mantiene abierto. Para un canalizador, 1 mientras está activo. 0 para cualquier otro bloque. |
+| `working` | `u32` | 44 | Para un contenedor con tapa, cuántos jugadores lo tienen abierto, y 65536 más mientras un plugin lo mantiene abierto. Para un canalizador, 1 mientras está activo. Para una campana, dos números de 16 bits: en la mitad baja, los ticks que lleva agitándose más 1; en la mitad alta, los ticks que lleva resonando más 1; cada uno 0 mientras no lo hace. 0 para cualquier otro bloque. |
 
 ### StageInfo
 

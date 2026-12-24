@@ -147,6 +147,7 @@ What a plugin's command call returns when it didn't fail.
 | --- | --- | --- |
 | `done` | 0 | It ran, as any other value of zero or more says. |
 | `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
+| `threw` | 1414025815 | An exception came out of it. Whoever gave the outermost command that runs is told it failed, with the call's output as the reason, and what still waits in its queue is dropped, as for a command of the game's that throws. |
 
 ### PermissionDefault
 
@@ -789,7 +790,7 @@ What a block is like where it is, besides its state. 48 bytes, aligned to 8.
 | `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
 | `downfall` | `f32` | 36 | How wet the biome is. |
 | `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
-| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. 0 for any other block. |
+| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. For a bell, two numbers of 16 bits: in the lower half the ticks it has been shaking plus 1, in the upper half the ticks it has been resonating plus 1, each 0 while it isn't. 0 for any other block. |
 
 ### StageInfo
 
