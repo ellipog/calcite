@@ -103,7 +103,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
 | `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.26 起。 |
-| `leave_message` | `text` | 是 | 该玩家离开时告知其他人的内容。当加载了带有 `whole_world` 的插件时，其中的名称没有可点击的内容，与 Paper 一样。省略则不告知任何人。自 1.26 起。 可选。 |
+| `leave_message` | `text` | 是 | 该玩家离开时告知其他人的内容。当有遵循 Paper 的插件在运行时，其中的名称没有可点击的内容，与 Paper 一样。省略则不告知任何人。自 1.26 起。 可选。 |
 | `cause` | `str` | 否 | 原因：`/kick` 为 `command`，插件为 `plugin`，`/ban` 为 `ban`，`/ban-ip` 为 `ip_ban`，不在强制执行的白名单上为 `whitelist`，长时间无操作为 `idle`，服务器踢出悬浮过久的玩家为 `flying`。除前两种外，仅在加载了带有 `whole_world` 的插件时出现。自 1.26 起。 可选。 |
 
 ## player_move_block

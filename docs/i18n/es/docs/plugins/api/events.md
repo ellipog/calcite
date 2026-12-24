@@ -103,7 +103,7 @@ Se está expulsando a un jugador. Cancelar hace que se quede.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `reason` | `text` | sí | El motivo que verá el jugador. |
 | `by_plugin` | `bool` | no | Si lo pidió un plugin con `player_kick`, y no `/kick`. Desde 1.26. |
-| `leave_message` | `text` | sí | Lo que se dice a los demás cuando se va. Mientras hay cargado un plugin con `whole_world`, el nombre no lleva nada en lo que hacer clic, como en Paper. Si se omite, no se avisa a nadie. Desde 1.26. Opcional. |
+| `leave_message` | `text` | sí | Lo que se dice a los demás cuando se va. Mientras hay en marcha un plugin que sigue a Paper, el nombre no lleva nada en lo que hacer clic, como allí. Si se omite, no se avisa a nadie. Desde 1.26. Opcional. |
 | `cause` | `str` | no | Por qué: `command` por `/kick`, `plugin`, `ban` por `/ban`, `ip_ban` por `/ban-ip`, `whitelist` cuando no está en una lista blanca que se aplica, `idle` cuando lleva demasiado tiempo sin hacer nada, o `flying`, cuando el servidor expulsa a quien flota demasiado tiempo. Todos menos los dos primeros solo llegan mientras hay cargado un plugin con `whole_world`. Desde 1.26. Opcional. |
 
 ## player_move_block

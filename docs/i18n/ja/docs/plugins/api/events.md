@@ -103,7 +103,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `reason` | `text` | はい | プレイヤーに表示する理由。 |
 | `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.26 以降。 |
-| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。`whole_world` を持つプラグインが読み込まれている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
+| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。Paper に合わせるプラグインが動いている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
 | `cause` | `str` | いいえ | 理由。`/kick` なら `command`、プラグインなら `plugin`、`/ban` なら `ban`、`/ban-ip` なら `ip_ban`、強制されたホワイトリストに載っていなければ `whitelist`、長く何もしなければ `idle`、長く浮きすぎた人をサーバーがキックする場合は `flying`。最初の 2 つ以外は、`whole_world` を持つプラグインが読み込まれている間だけ届きます。1.26 以降。 省略できます。 |
 
 ## player_move_block
