@@ -3152,4 +3152,12 @@ int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player) {
     return t->menu_leave(t->host, ctx, player);
 }
 
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 423u || (size_t)t->struct_size < offsetof(CalciteHostV1, block_update) + sizeof(t->block_update) || t->block_update == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->block_update(t->host, ctx, world, pos_ptr, pos_len, flags);
+}
+
 #endif
