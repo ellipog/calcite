@@ -107,6 +107,7 @@ After a conflict the host reads the current base and reconciles its pending edit
 - The journal holds up to 256 MiB of refused saves for each dimension, and memory up to 256 MiB more. While flushes are refused, the saves taken since the last one count towards the first. Saves past both fail, till the provider takes some.
 - While the rescue journal can't be written, saves wait in memory as those past its limit do (D2576). Loads get them, and the provider gets none of them before the journal has them.
 - While anything is held, a full save doesn't prune its records, `save-all flush` reports a failure, an unload and a hot restart are refused, and a stop keeps the journal. The flush, the unload and the hot restart also fail while a record's last save has failed.
+- The journals of a world with a pin record let go of everything else at each flush that works, or with something held, at the first one after they've passed `rescue-journal-max-mb` (D2650).
 - Chunks the generator hasn't finished aren't saved to a provider yet (CAL-2890), nor is what it changes later in a chunk the provider has (CAL-2944). The server says so once for each world. It isn't a refused save: a hot restart and a prune go on (CAL-2985).
 
 **Crash and journal sequencing.** A provider world never runs without the rescue journal. With `rescue-journal=false`, a world with a pin record doesn't start, with a translated line naming the setting, and neither does one whose record can't be read; a world with no record starts as before. The journal keeps its role for provider worlds:

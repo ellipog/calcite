@@ -127,13 +127,13 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `chunk_loaded` | Om en chunk är inläst, i vilken värld som helst. Finns även i region- och global-omfånget. [`terrain_request`](worlds-and-blocks.md) begär en som inte är det. Den kommer några tickar senare. | `stale_handle` för en värld som inte är inläst. |
 | `entity_world` | Världen en entitet är i. Finns även i regionomfånget. | `stale_handle` |
 | `entity_by_uuid` | En inläst entitet, eller en onlinespelares, efter dess UUID. Bara i serveromfånget. | `not_found` |
-| `player_has_played` | Om en spelare har varit på servern förut. Bara i serveromfånget. | |
+| `player_has_played` | Om en spelare har varit på servern förut. Finns även i nätomfånget. | |
 | `players_known` | Alla med sparade data på servern, och när de senast sparades. Anropet läser filernas namn, så inte varje tick. Bara i serveromfånget. | |
 | `chunk_load` | Läser in en chunk innan anropet returnerar, och skapar den om den inte finns. Servern väntar på den, utan att det räknas mot pluginets budgetar. 0 när den inte kan vänta, till exempel mitt i en entitets tick, eller när ticken har väntat 15 sekunder på pluginernas [filer](data-and-config.md) och chunkar. Chunken kan finnas där i en senare tick. Kräver `world_write`. Bara i serveromfånget. | `stale_handle` för en värld som inte är inläst. `bad_argument` bortom världens kant. `unsupported` i en native plugin, för en chunk som inte är inläst. |
 | `world_uuid` | En världs eget UUID, detsamma efter en omstart. Det kommer från Bukkits `uid.dat` i världens mapp när filen finns. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. `stale_handle` |
-| `player_op_level` | En operatörs nivå efter UUID, online eller inte, och 0 för alla andra. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+| `player_op_level` | En operatörs nivå efter UUID, online eller inte, och 0 för alla andra. Finns även i region-, global- och nätomfånget. | `wrong_phase` under laddningen. |
 | `player_sound`, `world_sound` | Spelar ett ljud med samma namn som i `/playsound`, under ett `SOUND_CATEGORY_*`-reglage. Finns även i regionomfånget. | `bad_argument` för ett namn som inte är ett ID eller ett okänt reglage. |
-| `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `stale_handle` |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+| `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region-, global- och nätomfånget. | `stale_handle` |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region-, global- och nätomfånget. | `wrong_phase` under laddningen. |
 
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

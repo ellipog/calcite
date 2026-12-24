@@ -159,6 +159,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.21 起。 |
+| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.21 起。 |
+| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.21 起。 |
+| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.21 起。 |
+| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.21 起。 |
 
 ## player_chat
 
@@ -2344,6 +2349,34 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `cause` | `i32` | 否 | 造成变化的原因，使用 `world_guards_set` 的原因编号。 |
 | `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## world_load
+
+服务器运行期间打开了一个世界。打开它的调用结束后触发，打开它的插件也会收到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 该世界。 |
+| `name` | `str` | 否 | 它的 ID。 |
+| `plugin` | `str` | 否 | 打开它的插件的 ID。 |
+
+## world_unload
+
+服务器运行期间关闭了一个世界，它已不再存在。关闭它的调用结束后触发，关闭它的插件也会收到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它原来的句柄。 |
+| `name` | `str` | 否 | 它的 ID。 |
+| `plugin` | `str` | 否 | 关闭它的插件的 ID。 |
 
 ## lectern_take
 

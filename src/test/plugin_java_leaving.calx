@@ -1,0 +1,104 @@
+/// A converted plugin and who comes and goes, on a live server (CAL-2835): a console command from a quit
+/// event finds the player who's leaving and what it does is saved with them, whoever is logging in has
+/// an operator's permissions already, and a command nobody has gives false without a word.
+module test.plugin_java_leaving
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerQuitEvent
+  log "clear", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "clear Ann")
+  log "tag", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:tag Ann add fought")
+  log "own", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "seen Ann")
+  log "tempban", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "tempban Ann 10m Combat logging")
+  log "as her", Bukkit.dispatchCommand(e.getPlayer(), "tempban Bob 10m")
+command seen
+  log "seen", sender.getName()
+on AsyncPlayerPreLoginEvent
+  log "asked", Bukkit.getOfflinePlayer(e.getUniqueId()).isOp()
+on PlayerLoginEvent
+  log "login", e.getPlayer().isOp(), e.getPlayer().hasPermission("maintenance.bypass"), Bukkit.getMaxPlayers()
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(2)
+    s.listen()
+    let fine = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(fine, faults)
+    let got = s.log.map(|l| l.trim_prefix("[leaving] ").copy())
+    s.want(got == want.map(|w| String(w)), "{what}: {got}")
+    s.log.clear()
+}
+
+/// Whether the console is told `answer` as it runs `line`.
+fn is_so(s: mut Server, line: String, answer: String) -> bool {
+    return answer_fast(mut s.rig, line).contains(answer)
+}
+
+/// Closes the connection of the player `at`, and gives what the server logged as they went.
+fn leave(s: mut Server, at: usize) -> List<String> {
+    _ = s.rig.server.take_logs()
+    s.rig.net.close(s.rig.clients[at].conn)
+    s.rig.clients[at].closed = true
+    s.rig.settle()
+    s.rig.tick()
+    return s.rig.server.take_logs().map(|e| e.message.copy())
+}
+
+fn quits(s: mut Server) {
+    let ann = s.join("Ann")
+    logged(mut s, ["asked false", "login false false 20"], "somebody joins")
+    s.rig.console("give Ann minecraft:stone 3")
+    s.rig.tick()
+    let said = leave(mut s, ann)
+    logged(mut s, ["clear true", "tag true", "seen CONSOLE", "own true", "tempban false", "as her false"], "she leaves")
+    s.want(said.any(|l| l.contains("Removed 3 item(s) from player Ann")), "they find her: {said}")
+    s.want(said.any(|l| l.contains("Added tag 'fought' to Ann")), "the game's own after its namespace: {said}")
+    s.want(not said.any(|l| l.contains("tempban") or l.contains("No player")), "nothing of a command there isn't: {said}")
+}
+
+// She comes back an operator, and as what the commands left of her.
+fn returns(s: mut Server) {
+    s.rig.console("op Ann")
+    _ = s.join("Ann")
+    logged(mut s, ["asked true", "login true true 20"], "an operator joins")
+    let has_none = is_so(mut s, "execute if items entity Ann container.* *", "failed")
+    s.want(has_none, "what she had is gone")
+    let is_tagged = is_so(mut s, "execute if entity @a[name=Ann,tag=fought]", "passed")
+    s.want(is_tagged, "her tag is saved")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Leaving.jar")
+    write(jar, plugin_jar("Leaving", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "leaving.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    s.keep_players(dir.copy())
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    quits(mut s)
+    returns(mut s)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

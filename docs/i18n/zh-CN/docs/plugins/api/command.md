@@ -118,3 +118,17 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 | `line` | `str` | 命令，不含开头的 `/`。 |
 
 成功时返回 0。
+
+## command_names
+
+现有全部命令的名称，包括服务器自带的和插件的。插件的命令还会以带命名空间的形式出现，例如 `shop:balance`。本次调用添加的命令也在其中。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.21 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 由字符串组成的 NBT 列表，不带 `/`。
