@@ -461,7 +461,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 
 | Event | Cancellable | Fields |
 | --- | --- | --- |
-| `"entity_spawn"` | yes | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | yes | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | no | `entity`, `world` |
 | `"entity_shear"` | yes | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | yes | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
@@ -500,7 +500,7 @@ A `"block_break"` can't be cancelled once the advancement rewards it sets off ru
 | `"stand_swap"` | yes | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | yes | `entity`, `had`, `air`* |
 | `"merchant_offer"` | yes | `entity`, `offer`* |
-| `"xp_bottle"` | no | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | no | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | yes | `entity`, `targets`* |
 | `"entity_moved"` | yes | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | yes | `entity`, `world`, `pos`, `kind` |

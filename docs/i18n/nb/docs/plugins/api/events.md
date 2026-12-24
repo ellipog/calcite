@@ -402,6 +402,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Sendes av verter fra 1.21. Valgfritt. |
 | `thrower` | [`handle:player`](README.md#handles) | nei | Spilleren som kaster den, for det som kastes fra en gjenstand: en snøball, et egg, en enderperle, en eliksir, en erfaringsflaske, en vindladning, en trefork eller en fyrverkerirakett. `hand` og `stack` er da deres. Sendes av verter fra 1.21. Valgfritt. |
 | `spends` | `bool` | ja | Om kastet bruker opp én av `stack`. Sendes av verter fra 1.21. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_remove
 
@@ -2195,6 +2196,7 @@ En erfaringsflaske gikk i stykker og skal til å gi erfaringen sin.
 | `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Valgfritt. |
 | `xp` | `i32` | ja | Erfaringen, 0 for ingen. |
 | `shows` | `bool` | ja | Om spruten synes og høres. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## item_merge
 

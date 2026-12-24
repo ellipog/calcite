@@ -402,6 +402,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Enviado por hosts a partir da 1.21. Opcional. |
 | `thrower` | [`handle:player`](README.md#handles) | não | O jogador que o arremessa, para o que é arremessado a partir de um item: uma bola de neve, um ovo, uma pérola do End, uma poção, um frasco de experiência, uma carga de vento, um tridente ou um foguete de fogos de artifício. Nesse caso, `hand` e `stack` são os dele. Enviado por hosts a partir da 1.21. Opcional. |
 | `spends` | `bool` | sim | Se arremessá-lo gasta um de `stack`. Enviado por hosts a partir da 1.21. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_remove
 
@@ -2195,6 +2196,7 @@ Um frasco de experiência quebrou e está prestes a dar a experiência dele.
 | `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
 | `xp` | `i32` | sim | A experiência, 0 para nenhuma. |
 | `shows` | `bool` | sim | Se o respingo é visto e ouvido. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## item_merge
 

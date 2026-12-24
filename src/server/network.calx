@@ -4161,7 +4161,7 @@ fn note_direct(fields: mut JavaHashMap<String, Tag>, direct: i32, cause: i32) {
 }
 
 // The events that may name what went as it did what they tell of (CAL-2835).
-const TELLS_PASSED: [u32; 8] = [EVENT_ENTITY_DAMAGE, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_COMBUST, EVENT_POTION_SPLASH, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE]
+const TELLS_PASSED: [u32; 9] = [EVENT_ENTITY_DAMAGE, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_COMBUST, EVENT_POTION_SPLASH, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE, EVENT_XP_BOTTLE]
 
 // Puts those that the event's `fields` name and that went as they did what it tells of among them,
 // `gone`, as `list` kept them: a snowball that hit, a potion that broke, TNT that went off (CAL-2835).
@@ -4175,7 +4175,7 @@ fn note_gone(fields: mut JavaHashMap<String, Tag>, list: Entities, world: u64) {
         for (_, value) in fields {
             if value == raw { is_named = true }
         }
-        if not is_named or list.place(id) != none { continue }
+        if not is_named or list.present(id) { continue }
         var one = JavaHashMap<String, Tag>()
         one.insert(String("entity"), raw)
         one.insert(String("world"), Tag.Long(i64.wrap(world)))
@@ -66890,7 +66890,7 @@ impl Network {
             Shown.Jumped(from) => return self.shown_jumped(es, d, id, from),
             Shown.Merging(pair) => return self.shown_merging(es, d, pair),
             Shown.ChestSpilled(spilled) => return self.shown_chest_spilled(es, d, spilled),
-            Shown.Dropped(shown) => return self.shown_dropped(es, d, shown),
+            Shown.Dropped(shown) => return self.shown_dropped(es, d, id, shown),
             Shown.EggStep(shown) => return self.shown_egg_step(es, d, id, shown),
             Shown.BrittleIce(shown) => return self.shown_brittle_ice(es, d, id, shown),
             Shown.Harvested(shown) => return self.shown_harvested(es, d, id, shown),
@@ -69301,13 +69301,15 @@ impl Network {
 
     // `show_one`'s `Shown.Dropped`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_dropped(mut self, es: own LevelEntities, d: usize, shown: ((f64, f64, f64), Tag)) -> LevelEntities {
+    fn shown_dropped(mut self, es: own LevelEntities, d: usize, id: i32, shown: ((f64, f64, f64), Tag)) -> LevelEntities {
         let ((x, y, z), stack) = shown
         // A stack dropped where it was, `spawnAtLocation` (CAL-214): an item there, its
         // pickup delay the default.
         self.send_level_events(d)
         self.put_entities(d, es)
+        self.dropped_by = if self.plugins_listen(EVENT_ENTITY_SPAWN) { id } else { -1 }
         _ = self.make_drop(d, Dropped.Item(x, y, z, stack.copy()), none)
+        self.dropped_by = -1
         return self.take_entities(d)
     }
 
@@ -70609,6 +70611,7 @@ impl Network {
         for s in self.roll_entity_loot(d, laid.table.copy(), params, 0) {
             if let stack = s {
                 dropped = true
+                self.dropped_by = if self.plugins_listen(EVENT_ENTITY_SPAWN) { id } else { -1 }
                 if laid.loose {
                     // A cat's gift, `new ItemEntity` with no pickup delay (CAL-201).
                     let made = self.take_entity_id()
@@ -70617,6 +70620,7 @@ impl Network {
                 } else {
                     _ = self.make_drop(d, Dropped.Item(laid.x, laid.y, laid.z, stack.copy()), none)
                 }
+                self.dropped_by = -1
             }
         }
         var after = self.take_entities(d)
@@ -86492,6 +86496,7 @@ impl Network {
         // Or the zombie that killed it turns it into a zombie villager, `killedEntity`, so it
         // drops nothing, and is gone before its entity event (CAL-244).
         if let by = death.converted_by {
+            self.tell_infected(d, id, death)
             _ = self.zombify(d, id, by)
             return
         }
@@ -87035,6 +87040,25 @@ impl Network {
                 }
             }
         }
+    }
+
+    // Tells plugins of the death of the villager `id` of the level `d`, about to turn into a zombie
+    // villager, which drops only what they say (CAL-2835).
+    fn tell_infected(mut self, d: usize, id: i32, death: Death) {
+        if not self.plugins_listen(EVENT_ENTITY_DEATH) { return }
+        let sight = self.entities[d]!.value!.list.mob_sight(id)
+        let m = sight else return
+        let credit = if death.player_killed { death.killed_by } else { none }
+        let outcome = self.entity_death_event(d, m, credit, List<Tag>(), 0, false, death.damage, death.cause, death.dealt_by, death.by_player)
+        if outcome.touched.is_empty() { return }
+        self.emit_death_items(d, (death.x, death.y, death.z), List<Tag>(), false, outcome)
+        if let Tag.Int(xp) = outcome.field("xp") ?? Tag.End {
+            for value in orb_values(xp) {
+                let pick = self.levels[d].next_int_below(40)
+                self.levels[d].add_orb(death.x, death.y, death.z, value, pick)
+            }
+        }
+        self.make_drops(d)
     }
 
     // `Zombie.convertVillagerToZombieVillager` of the villager `id` of the level `d` that the
@@ -97134,9 +97158,11 @@ impl Network {
                 }
             }
             if read_id(e) != none {
+                self.spawn_why = "command"
                 self.add_read(d, e.copy())
             }
         }
+        self.spawn_why = ""
         self.groups_in(d)
         if not quiet {
             self.success(source, Component.translatable("commands.summon.success", [shown]), true)
@@ -98954,8 +98980,8 @@ impl Network {
         let (old, dropper) = (self.turns_from, self.dropped_by)
         self.turns_from = -1
         self.dropped_by = -1
-        if old >= 0 and self.entity_present(d, old) { fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old)))) }
-        if dropper >= 0 and self.entity_present(d, dropper) { fields.insert(String("dropper"), Tag.Long(i64.wrap(mob_handle(dropper)))) }
+        if old >= 0 and self.still_told(d, old) { fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old)))) }
+        if dropper >= 0 and self.still_told(d, dropper) { fields.insert(String("dropper"), Tag.Long(i64.wrap(mob_handle(dropper)))) }
         let bolt = self.struck_by
         self.struck_by = -1
         if bolt >= 0 and self.entity_present(d, bolt) { fields.insert(String("bolt"), Tag.Long(i64.wrap(mob_handle(bolt)))) }
@@ -99546,12 +99572,18 @@ impl Network {
     fn tell_comings(mut self, on: bool) {
         for d in self.all_levels() {
             var came = List<i32>()
+            // One plugins were asked about before it came is in twice.
+            var seen = Set<i32>()
             var went = List<Departed>()
             let lowest = f64(self.levels[d].min_y()) - 64.0
             if let held = mut self.entities[d] {
                 if let es = mut held.value {
                     if on {
-                        for id in es.list.arrived { if es.list.present(id) { came.push(id) } }
+                        for id in es.list.arrived {
+                            if seen.contains(id) or not es.list.present(id) { continue }
+                            seen.insert(id)
+                            came.push(id)
+                        }
                         went = es.list.departed.copy()
                     }
                     es.list.tells_ways = on
@@ -100162,6 +100194,26 @@ impl Network {
         let bx = self.entities[d] else return false
         let es = bx.value else return false
         return es.list.present(id)
+    }
+
+    // Whether an event can name the entity `id` of the level `d`: it's there, or it went as this happened
+    // and what it was is kept, `gone` (CAL-2835).
+    fn still_told(mut self, d: usize, id: i32) -> bool {
+        if self.entity_present(d, id) { return true }
+        if let held = mut self.entities[d] {
+            if let es = mut held.value { return es.list.passed.contains(id) or es.list.keep_passed(id) }
+        }
+        return false
+    }
+
+    // `gone_now` of the entity `id`, which something killed, as plugins hear it (CAL-2835).
+    fn killed_now(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        var all = es
+        let was = all.list.leaving
+        all.list.leaving = "death"
+        all = self.gone_now(all, d, id)
+        all.list.leaving = was
+        return all
     }
 
     // `add_mob` and `add_mob_with` of one that comes for `why`.
@@ -105437,10 +105489,14 @@ impl Network {
     fn hanging_dropped(mut self, d: usize, h: Hanging, made: List<Tag>, after: EntitySound?, gone: bool, by: EventSource) -> List<i32> {
         let (px, py, pz) = h.drop_place()
         var ids = List<i32>()
+        let asks = self.plugins_listen(EVENT_ENTITY_SPAWN)
+        if asks and not made.is_empty() {
+            if let held = mut self.entities[d] { if let es = mut held.value { es.list.passed.insert(h.body.id, h.saved()) } }
+        }
         for stack in made {
             // In its own level, whatever level `damage` hurt it from: `HangingEntity` overrides
             // `spawnAtLocation(level, ...)` to add the item to `this.level()` (CAL-1175).
-            self.dropped_by = if self.plugins_listen(EVENT_ENTITY_SPAWN) { h.body.id } else { -1 }
+            self.dropped_by = if asks { h.body.id } else { -1 }
             if let id = self.make_drop(d, Dropped.Item(px, py, pz, stack.copy()), none) {
                 ids.push(id)
             }
@@ -105544,7 +105600,7 @@ impl Network {
             seen = all.trackers[id].seen_by.copy()
         }
         self.send_level_events_with(d, mut con)
-        all = self.gone_now(all, d, id)
+        all = self.killed_now(all, d, id)
         if seen.contains(con.player.entity_id) {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [id] }, State.Play)
         }
@@ -105624,7 +105680,7 @@ impl Network {
         all.list.give_back_hanging(h)
         var me = all.list.event_source(id)
         me.responsible = damager
-        all = self.gone_now(all, d, id)
+        all = self.killed_now(all, d, id)
         self.put_entities(d, all)
         let caused = by.id != -1 or by.uuid != none
         self.post_by_entity(d, "minecraft:entity_die", (gone.body.x, gone.body.y, gone.body.z), me)
@@ -106921,7 +106977,7 @@ impl Network {
         all.list.give_back_knot(k)
         var me = all.list.event_source(knot)
         me.responsible = damager
-        all = self.gone_now(all, d, knot)
+        all = self.killed_now(all, d, knot)
         self.put_entities(d, all)
         self.post_by_entity(d, "minecraft:entity_die", at, me)
         if let s = heard {
@@ -106957,7 +107013,7 @@ impl Network {
             seen = all.trackers[knot].seen_by.copy()
         }
         self.send_level_events_with(d, mut con)
-        all = self.gone_now(all, d, knot)
+        all = self.killed_now(all, d, knot)
         if seen.contains(con.player.entity_id) {
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [knot] }, State.Play)
         }
@@ -148890,7 +148946,7 @@ impl Network {
                     self.grants_due_slots()
                 }
             },
-            Picked.Entity(d, id) => on = self.mount_entity(d, id, vid, true, none),
+            Picked.Entity(d, id) => on = self.mount_let(d, id, vid, true, true) and self.mount_entity(d, id, vid, true, none),
         }
         if not on {
             fail Failure.alone(Component.translatable("commands.ride.mount.failure.generic", [name, vname]))
@@ -148910,6 +148966,7 @@ impl Network {
                 }
             },
             Picked.Entity(d, id) => {
+                if not self.mount_let(d, id, v, false, true) { return }
                 var es = self.take_entities(d)
                 // Its `ENTITY_DISMOUNT` where what it rode is, `removeVehicle`'s (CAL-1106).
                 var events = List<RideEvent>()

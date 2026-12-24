@@ -461,7 +461,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | 否 | `entity`, `world` |
 | `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
@@ -500,7 +500,7 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"stand_swap"` | 是 | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | 是 | `entity`, `had`, `air`* |
 | `"merchant_offer"` | 是 | `entity`, `offer`* |
-| `"xp_bottle"` | 否 | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | 否 | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | 是 | `entity`, `targets`* |
 | `"entity_moved"` | 是 | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | 是 | `entity`, `world`, `pos`, `kind` |

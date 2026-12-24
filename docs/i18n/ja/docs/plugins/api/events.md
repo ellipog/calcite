@@ -402,6 +402,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。1.21 以降のホストが送ります。 省略できます。 |
 | `thrower` | [`handle:player`](README.md#handles) | いいえ | アイテムから投げられるもの（雪玉、卵、エンダーパール、ポーション、エンチャントの瓶、ウィンドチャージ、トライデント、ロケット花火）の場合、それを投げるプレイヤー。このとき `hand` と `stack` はそのプレイヤーのものです。1.21 以降のホストが送ります。 省略できます。 |
 | `spends` | `bool` | はい | 投げると `stack` が 1 つ減るかどうか。1.21 以降のホストが送ります。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
@@ -2195,6 +2196,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
 | `xp` | `i32` | はい | 経験値。なければ 0。 |
 | `shows` | `bool` | はい | 飛び散る様子が見え、音が聞こえるかどうか。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## item_merge
 

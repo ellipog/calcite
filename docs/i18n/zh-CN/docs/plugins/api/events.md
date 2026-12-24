@@ -402,6 +402,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.21 起的宿主会发送。 可选。 |
 | `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.21 起的宿主会发送。 可选。 |
 | `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.21 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -2195,6 +2196,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `xp` | `i32` | 是 | 经验值，0 表示没有。 |
 | `shows` | `bool` | 是 | 是否能看到和听到飞溅。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## item_merge
 

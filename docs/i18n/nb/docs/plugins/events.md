@@ -461,7 +461,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 
 | Hendelse | Kan avbrytes | Felt |
 | --- | --- | --- |
-| `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | nei | `entity`, `world` |
 | `"entity_shear"` | ja | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
@@ -500,7 +500,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"stand_swap"` | ja | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | ja | `entity`, `had`, `air`* |
 | `"merchant_offer"` | ja | `entity`, `offer`* |
-| `"xp_bottle"` | nei | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | nei | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | ja | `entity`, `targets`* |
 | `"entity_moved"` | ja | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | ja | `entity`, `world`, `pos`, `kind` |

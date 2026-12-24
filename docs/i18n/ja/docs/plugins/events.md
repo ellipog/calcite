@@ -461,7 +461,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | いいえ | `entity`, `world` |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
@@ -500,7 +500,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"stand_swap"` | はい | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | はい | `entity`, `had`, `air`* |
 | `"merchant_offer"` | はい | `entity`, `offer`* |
-| `"xp_bottle"` | いいえ | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | いいえ | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | はい | `entity`, `targets`* |
 | `"entity_moved"` | はい | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | はい | `entity`, `world`, `pos`, `kind` |

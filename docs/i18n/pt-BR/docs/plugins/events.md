@@ -461,7 +461,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | não | `entity`, `world` |
 | `"entity_shear"` | sim | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
@@ -500,7 +500,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"stand_swap"` | sim | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | sim | `entity`, `had`, `air`* |
 | `"merchant_offer"` | sim | `entity`, `offer`* |
-| `"xp_bottle"` | não | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | não | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | sim | `entity`, `targets`* |
 | `"entity_moved"` | sim | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | sim | `entity`, `world`, `pos`, `kind` |
