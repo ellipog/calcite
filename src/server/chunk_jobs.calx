@@ -78,8 +78,9 @@ import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
-import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Sampling, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data, unsampled}
 import worldgen.density.{DensitySource}
+import worldgen.custom_features.{FeatureHook}
 import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
 import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES}
 import worldgen.worker_cache as terrain_cache
@@ -6568,9 +6569,10 @@ struct StartsBack {
     logged: List<Entry>
 }
 
-// The quarts whose biomes, the biome source's, an exploration map's preview reads, and where
-// they go (CAL-167).
+// What to ask of the biome source, the quarts it's of, as an exploration map's preview reads their
+// biomes, and where it goes (CAL-167).
 struct SampleAsk {
+    what: Sampling
     quarts: List<(i32, i32, i32)>
     reply: Sender<List<i32>>
 }
@@ -6697,9 +6699,9 @@ impl Task for GenWorker {
                     reply.send(StartsBack { structures: t, logged: logged })
                 },
                 GenTask.Sample(ask) => {
-                    let SampleAsk { quarts: quarts, reply: back } = ask
+                    let SampleAsk { what: what, quarts: quarts, reply: back } = ask
                     var reply = back
-                    reply.send(held[0].noise_biomes(quarts))
+                    reply.send(held[0].sampled(what, quarts))
                 },
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
@@ -7290,6 +7292,8 @@ struct GenState {
     // The height the spawn is at where no chunk tried has a column to stand on,
     // `getSpawnHeight`: 64, or a flat level's bottom plus its layers (CAL-500).
     spawn_y: i32 = 64
+    // Whether the spawn's looked for from there down, as the dimension has a ceiling.
+    under_ceiling: bool = false
     // What's been logged since the last chunk handed back.
     lines: List<Entry> = List<Entry>()
     // When it last had work, in nanoseconds from when the thread began, and whether it's settled
@@ -8022,13 +8026,9 @@ impl GenOut {
                     s.auxiliary_out += 1
                     s.to_tasks = some(tasks)
                 } else {
-                    let SampleAsk { quarts: quarts, reply: back } = ask
+                    let SampleAsk { what: what, quarts: quarts, reply: back } = ask
                     var reply = back
-                    var none_there = List<i32>()
-                    for _ in quarts {
-                        none_there.push(-1)
-                    }
-                    reply.send(none_there)
+                    reply.send(unsampled(what, quarts.len()))
                 }
             },
             GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
@@ -9042,7 +9042,7 @@ impl GenOut {
         }
         var found: BlockPos? = none
         if let states = s.collisions {
-            found = spawn_in(states, chunk, cx, cz)
+            found = spawn_in(states, chunk, cx, cz, if s.under_ceiling { some(s.spawn_y) } else { none })
         }
         find.at += 1
         find.asked = false
@@ -10005,6 +10005,7 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
     let held_templates = s.saved_starts != none
     s.saved_starts = none
     s.record_terrain = s.record_looks and setup.value.terrain_hook != none
+    s.under_ceiling = setup.value.ceiling
     let center_trace = setup.value.center_trace.copy()
     match setup_shared_data(setup.value, mut s.lines) {
         ok(zip) => {
@@ -11267,6 +11268,15 @@ impl ChunkJobs {
         if let hook = self.terrain { hook.value.hold(still) }
     }
 
+    /// Has the generator place the feature types plugins add, before it's started (CAL-2676).
+    pub fn bind_features(mut self, hook: Shared<FeatureHook>) {
+        if let held = self.gen.take() {
+            var setup = held.value.copy()
+            setup.features = some(hook.copy())
+            self.gen = some(Shared(setup))
+        }
+    }
+
     fn begin_wave(mut self) {
         if self.terrain == none { return }
         if let wave = mut self.wave {
@@ -11623,21 +11633,18 @@ impl ChunkJobs {
         return back.wait()
     }
 
-    /// The biome source's biomes at the quarts `quarts`, by a worker, waited for (CAL-167); -1
-    /// for each where there's no generator.
-    pub fn noise_biomes(mut self, quarts: List<(i32, i32, i32)>) -> List<i32> {
+    /// What the biome source says, `Worker.sampled`, by a worker, waited for (CAL-167): a biome is
+    /// -1 where there's no generator.
+    pub fn sampled(mut self, what: Sampling, quarts: List<(i32, i32, i32)>) -> List<i32> {
         self.start()
         self.start_gen()
-        var none_there = List<i32>()
-        for _ in quarts {
-            none_there.push(-1)
-        }
-        let held = self.to_gen.take() else return none_there
+        let nothing = unsampled(what, quarts.len())
+        let held = self.to_gen.take() else return nothing
         var g = held
         var back = Receiver<List<i32>>()
-        g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
+        g.send(GenIn.Sample(SampleAsk { what: what, quarts: quarts.copy(), reply: back.sender() }))
         self.to_gen = some(g)
-        return back.wait() ?? none_there
+        return back.wait() ?? nothing
     }
 
     /// Asks which chunks `region`'s file has.

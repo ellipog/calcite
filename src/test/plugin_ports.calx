@@ -13,15 +13,17 @@ import plugin.capabilities.{Budgets, Policy}
 import plugin.loader.{Notice}
 import plugin.notices.{entries}
 import plugin.service_host.{ServiceHost, World}
-import plugin.tcp_listen.{Came, ListenOn, MAX_CALLERS, MAX_PLUGIN_PORTS, PortNote, Ports}
+import plugin.tcp_listen.{Came, ListenOn, MAX_CALLERS, MAX_PLUGIN_PORTS, MAX_WAITING, PortNote, Ports, Waiting}
 import server.i18n.{Locale}
 import server.link.{Link}
 import server.log.{Level}
+import std.env.{os}
 import std.fs.{temp_dir}
 import std.nbt.{Tag, decode_any}
 import std.net.{Conn, Event, Net}
 import java.uuid.{Uuid}
 import std.thread.{sleep}
+import std.time.{Instant}
 
 fn same(got: i32, want: i32, what: str) {
     if got != want { panic("{what}: got {got}, want {want}") }
@@ -446,6 +448,14 @@ fn limits(dir: String) {
     r.cancel(open[0])
     let next = r.next("one that waited")
     assert(next.len() == 2 and next[0].op == listener and result_of(next[1].result).data != none)
+
+    // A call that waits gets the next as soon as there's room, though nobody new has come.
+    r.cancel(open[1])
+    let began = unsafe { Instant.now() }
+    let (at, came, _) = r.host.io.await_one("web", 60000000000) ?? panic("nobody, though there's room")
+    r.host.io.take_awaited("web", at, came, false)
+    let took = unsafe { Instant.now() }.secs_since(began)
+    assert(at == listener and result_of(came).connection != 0 and took < 20.0, "after {took} s")
     r.host.stop()
 }
 
@@ -556,6 +566,41 @@ fn news() {
     net.close(client)
 }
 
+// With enough waiting, whoever comes after them waits with the system and isn't turned away, and is taken in
+// as soon as there's room.
+fn backlog() {
+    var ports = Ports {}
+    var came = List<Came>()
+    let port = ports.open(1, on("127.0.0.1:0"))!
+    let net = Net.new()!
+    var events = List<Event>()
+    var ended = 0usize
+    let late = 8usize
+    for _ in 0..MAX_WAITING { _ = net.connect("127.0.0.1", port)! }
+    var first = List<Waiting>()
+    // Both sides go on until as many wait as should, or for a while to see that no more do.
+    for step in 0..3 {
+        let want = if step == 1 and os() == "windows" { MAX_WAITING + late } else { MAX_WAITING }
+        for i in 0..5000 {
+            net.poll(1, mut events)
+            for e in events {
+                if let Event.Closed(_) = e { ended += 1 }
+            }
+            ports.poll(mut came)
+            first = ports.waiting()
+            if first.len() >= want and (step != 1 or i > 100) { break }
+        }
+        assert(first.len() == want, "step {step}: {first.len()} wait")
+        if step == 0 {
+            for _ in 0..late { _ = net.connect("127.0.0.1", port)! }
+        } else if step == 1 {
+            for i in 0..late { ports.admit(first[i].key, 100 + u64(i), mut came) }
+        }
+    }
+    assert(ended == 0 and came.is_empty(), "{ended} were turned away")
+    ports.stop()
+}
+
 fn said() {
     let every = entries(Notice.Port(PortNote.Opened("web", on("*:8080"), 8080, false)), Locale.En, 60)
     assert(every.len() == 1 and every[0].level == Level.Warn)
@@ -575,6 +620,7 @@ pub fn main() {
     let dir = temp_dir()!
     rules()
     news()
+    backlog()
     said()
     who_may(dir)
     connections(dir)
@@ -582,4 +628,5 @@ pub fn main() {
     reloads(dir)
     waits(dir)
     println("plugins' ports: rules, notes, connections, limits, reloads and waits checked")
+    println("ok")
 }

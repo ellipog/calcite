@@ -5,7 +5,7 @@ description: Como ler a posição, o movimento e o estado das entidades, e criá
 
 # Entidades
 
-Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região.
+Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região. Uma [instância live](live-instance.md#entities) tem chamadas próprias, para qualquer entidade do servidor.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -185,7 +185,7 @@ Estas são para qualquer entidade:
 | `kill` | Mata a entidade. | `type`. |
 | `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
 | `ride` | Monta a entidade em algo ou a desmonta. Retorna `conflict` onde não dá. | `on`, ou nada para desmontar. |
-| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, `no_physics` para atravessar blocos, um jogador até o seu próximo tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`, e as palavras em [Estados](#states). |
+| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, `no_physics` para atravessar blocos, um jogador até o seu próximo tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`, `velocity`, o seu movimento como uma lista de três números, ao qual um golpe soma o seu empurrão quando é definido no evento do golpe, e as palavras em [Estados](#states). |
 | `swing` | Balança uma mão. | `hand`. |
 | `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
 | `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu. | `on`, 0 ou 1. |
@@ -197,6 +197,8 @@ Estas são para qualquer entidade:
 | `pickup` | Mostra ela pegando um item, que fica onde está. | `entity`, o item, e `amount`. |
 | `shear` | Tosquia um mob, que solta o que soltaria. | |
 | `zombify` | Transforma um aldeão em aldeão zumbi. Responde o `uuid` dele. | |
+| `trades` | Muda o que um aldeão vende. Responde `added`, quantas trocas ele ganhou. | `do`, que é `restock`, `demand` para só recalcular os preços, `add` ou `levels`, e `amount`, quantas trocas do nível ou quantos níveis ele sobe. `make` faz um aldeão ou um vendedor ambulante a quem ninguém perguntou ainda criar já o que vende, e `added` é quantas trocas são. |
+| `memory` | Faz o cérebro de um mob que tenha um lembrar algo para sempre, ou esquecer. | `name`, como `minecraft:home`, e `value` como os dados salvos têm, ou nada para esquecer. |
 | `trades` | Muda o que um aldeão vende. Responde `added`, quantas trocas ele ganhou. | `do`, que é `restock`, `demand` para só recalcular os preços, `add` ou `levels`, e `amount`, quantas trocas do nível ou quantos níveis ele sobe. |
 | `memory` | Faz o cérebro de um mob que tenha um lembrar algo, ou esquecer. | `name`, como `minecraft:home`, `value` como os dados salvos têm, ou nada para esquecer, e `ticks`, por quanto tempo lembra, para sempre se omitido. |
 | `combat` | Muda os danos que um jogador ou um mob guarda do combate em que está, dos quais sai a sua mensagem de morte. | `reset`, 1 para esquecer todos, `entries`, os que ficam no lugar, e `add`, mais um, cada um como `get_combat` os tem. |
@@ -284,7 +286,9 @@ E de um mundo, com `world_act`:
 | `get_near` | `entities`, os handles do que está em uma caixa, e `boxes`, seis double para cada um. | `box`, seis double. |
 | `get_structure` | O ID da estrutura mais próxima, `found`, e onde ela está, `at`, ou nada. | `pos`, `of`, uma lista de IDs de estruturas, `radius`, até quantas das casas em que ela é colocada procurar, 100 se faltar, e `unexplored`, 1 para uma a que nenhum mapa de explorador levou ainda. |
 | `get_biome` | O ID do bioma mais próximo, `found`, e onde ele está, `at`, ou nada. | `pos`, `of`, uma lista de IDs de biomas, `radius` em blocos, e os passos da busca, `across` e `up`, 32 e 64 se faltarem. |
+| `get_biome` com `natural` | O que o próprio gerador do mundo diz, seja o que for que os chunks tenham: `found`, o ID do bioma de um lugar com `biome` ou uma lista de todos os que ele pode criar com `all`, ou `climate`, a temperatura, umidade, continentalidade, erosão, profundidade e estranheza de um lugar em décimos de milésimo. | `natural`, um de `biome`, `all` e `climate`, e `pos` para um lugar. |
 | `get_poi` | Os tipos dos pontos de interesse em volta, `found`, e onde está cada um, `at`. | `pos`, `of`, uma lista de IDs de tipos, `radius` em blocos, no máximo 4096, e `taken`, 0 para os que têm lugar e 1 para os que alguém ocupa. |
+| `get_attributes` | `attributes`, os atributos com que as entidades de um tipo começam, cada um com a sua base. | `of`, o ID do tipo. |
 | `get_burn` | Quantos `ticks` um item queima como combustível, 0 se não queima. Um alto-forno ou um defumador o gasta mais rápido. | `item`, o item. |
 | `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
 
@@ -299,6 +303,8 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Jogadores | `ticks`, há quanto tempo estão aqui. `exp_ticks`, quanto falta para poderem pegar experiência de novo. `affects_spawning`, 0 para que nada surja por causa deles. `flying_fall_damage`, 1 para que quedas os machuquem mesmo que possam voar, -1 até um plugin definir. `floating_ticks`, há quanto tempo estão suspensos no ar, o que os desconecta. Só para ler: `view_chunks`, o que `view_distance` definiu. |
 | Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. `pose_locked` e `freeze_locked`, 1 para manter a pose, ou o quanto está congelada, como está. Só para mudar: `stance`, o número da pose. `exempt`, uma lista de UUIDs para os quais `collides` vale ao contrário. Só para ler: `slots`, quais espaços de equipamento pode usar agora mesmo, somados: mão principal 1, mão secundária 2, pés 4, pernas 8, peito 16, cabeça 32, corpo 64, sela 128. |
 | Todas menos jogadores | `ticks`, há quanto tempo ela vive. `saved`, 0 para deixá-la fora do salvamento do mundo. `no_physics`, 1 para que atravesse blocos. `incendiary`, se a explosão deixa fogo, ausente até um plugin definir. `shot_from`, o ejetor de onde ela saiu, um int array de três. |
+| Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem e os projéteis a atravessem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. `pose_locked` e `freeze_locked`, 1 para manter a pose, ou o quanto está congelada, como está. Só para mudar: `stance`, o número da pose. Só para ler: `slots`, quais espaços de equipamento pode usar agora mesmo, somados: mão principal 1, mão secundária 2, pés 4, pernas 8, peito 16, cabeça 32, corpo 64, sela 128. |
+| Todas menos jogadores | `ticks`, há quanto tempo ela vive. `saved`, 0 para deixá-la fora do salvamento do mundo. `no_physics`, 1 para que atravesse blocos. `incendiary`, se a explosão deixa fogo, ausente até um plugin definir. `blast_power`, a força da explosão de uma bola de fogo ou de um crânio de Wither, ausente até um plugin definir. `shot_from`, o ejetor de onde ela saiu, um int array de três. |
 | Mobs, suportes de armaduras | `most_air`, por quantos ticks prende a respiração. `arrow_ticks` e `stinger_ticks`, quanto falta para a próxima cair. `body_yaw`, para onde o corpo está virado. `uses_portals`, 0 para mantê-la fora de portais. `riptiding`, se ela gira como a Correnteza faz, a de um jogador também. Só para ler: `forwards`, `sideways` e `upwards`, como ela se dirige. |
 | Mobs | `aware`, 0 para que não faça nada por conta própria, embora ainda caia e possa ser empurrado. `aggressive`, se parece pronto para atacar. `idle_ticks`, há quanto tempo está sem um jogador por perto, depois do que pode desaparecer. `burns_in_day`, se a luz do dia o queima. `raid_ticks_outside`, há quanto tempo está longe da sua invasão. Só para ler: `stays_in_peaceful`. `floats`, `opens_doors` e `passes_doors`, se os caminhos passam por água, portas fechadas e portas abertas. |
 | Cavalos e parecidos | `rearing`. `most_temper`, até onde vai o temperamento, 100 ou 30 para uma lhama. |

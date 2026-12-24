@@ -10,11 +10,11 @@ description: Bytt til en ny versjon av en plugin mens serveren kjører, med /plu
 ## Slik foregår det {#what-happens}
 
 1. Kommandoen svarer med én gang. Hosten klargjør den nye versjonen utenfor ticken. Den finner pluginfilen ut fra ID-en, kontrollerer den og avgjør hvilke rettigheter pluginen får, som ved oppstart. Deretter pakker hosten ut, bygger eller kopierer det native biblioteket, eller kompilerer WASM-modulen.
-2. Ved slutten av en tick kjører først `on_unload` i den gamle versjonen, deretter `on_load` i den nye.
+2. Ved slutten av en tick får [live-instansen](live-instance.md#the-life-of-an-instance) til den gamle versjonen, hvis den har en, `save` og `stop`. Så kjører `on_unload` i den gamle versjonen, og deretter `on_load` i den nye.
 3. Hvis dette lykkes, overtar den nye versjonen plassen i innlastingsrekkefølgen. Funksjonen `@on_reload` kjøres med versjonen den erstattet, og spillerne får det nye kommandotreet.
 4. Operatørene får vite hvilken versjon serveren byttet fra og til og hvor lang tid byttet tok, eller hvorfor det mislyktes.
 
-Hvis klargjøringen mislykkes eller `on_load` i den nye versjonen feiler eller krasjer, fortsetter den gamle versjonen som før. Kommandoene, tillatelsesnodene, oppgavene, hendelsene, mobreservasjonene og konfigurasjonen gjenopprettes. Alt den nye versjonen lagret, sendte eller tegnet, forkastes. Hvis innlastingen mislyktes etter at den gamle versjonen kjørte `on_unload`, fortsetter den uten å lastes inn igjen, som ved en mislykket hot restart.
+Hvis klargjøringen mislykkes eller `on_load` i den nye versjonen feiler eller krasjer, fortsetter den gamle versjonen som før. Kommandoene, tillatelsesnodene, oppgavene, hendelsene, mobreservasjonene og konfigurasjonen gjenopprettes. Alt den nye versjonen lagret, sendte eller tegnet, forkastes. Hvis innlastingen mislyktes etter at den gamle versjonen kjørte `on_unload`, fortsetter den uten å lastes inn igjen, som ved en mislykket hot restart. Live-instansen får `start` på nytt.
 
 ## Dette beholder den nye versjonen {#what-the-new-version-keeps}
 
@@ -26,6 +26,7 @@ Hvis klargjøringen mislykkes eller `on_load` i den nye versjonen feiler eller k
 | Plassen i innlastingsrekkefølgen og mobtypene pluginen reserverer på nytt i `on_load`. | Hendelser pluginen abonnerte på. Den nye versjonen oppretter egne abonnementer i `on_load`. |
 | Mål som legges til igjen i `on_load` med samme prioritet, styringsfunksjoner og rekkefølge som før. De beholder plassen hos hver mob uansett om de kjører eller ikke, og den nye versjonen svarer på kallene. | Endringer av mål og stier. Den nye versjonen gjør sine egne i `on_load`. Mål som utelates eller legges til annerledes, fjernes fra berørte mobs i neste tick uten kall til `stop`. Hvis pluginen ikke lenger angir en kostnad eller stitype, gjenopprettes vanilla-verdien i neste tick. |
 | Andre plugins beholder handlene til tjenester som eksporteres på nytt med en versjon de har bedt om. | Egne oppslag av tjenestene til andre plugins. Den nye versjonen slår dem opp på nytt. |
+| | Minnet til [live-instansen](live-instance.md#the-life-of-an-instance), som først får beskjed om å lagre. |
 | | Virtuelle objekter. De fjernes for alle spillere når den nye versjonen er lastet inn. |
 
 Konfigurasjonen leses på nytt før `on_load` i den nye versjonen. Dermed returnerer `Config.get` det som nå står i filen. Standardverdiene som den nye versjonen skriver, lagres først når den overtar. Hvis den avvises etter `on_load`, forblir filen uendret.

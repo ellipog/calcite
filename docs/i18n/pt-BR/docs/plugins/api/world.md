@@ -15,7 +15,7 @@ Obtém um mundo carregado pelo ID de sua dimensão.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 51 | 1.0 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 51 | 1.0 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -33,7 +33,7 @@ O ID de dimensão de um mundo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 52 | 1.0 | region, global, worldgen, server | nenhuma | `core` | independente da versão do protocolo |
+| 52 | 1.0 | region, global, worldgen, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_name(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -51,7 +51,7 @@ Cria ou carrega um mundo durante a execução. O identificador retornado começa
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 53 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 53 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -70,7 +70,7 @@ Enfileira o descarregamento de um mundo criado pelo plugin na barreira de tick e
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 54 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 54 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_unload(uint64_t ctx, uint64_t world, uint32_t save);
@@ -89,7 +89,7 @@ Obtém o topo de uma coluna por um dos mapas de altura do jogo base, lendo o mun
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 55 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 55 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -110,7 +110,7 @@ Reproduz um som no mundo da região que faz a chamada, para os jogadores dentro 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 56 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 56 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_play_sound(uint64_t ctx, uint64_t world, uint64_t sound, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -132,7 +132,7 @@ Mostra partículas no alcance normal de 32 blocos do jogo base. A posição deve
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 57 | 1.0 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 57 | 1.0 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_particles(uint64_t ctx, uint64_t world, uint64_t particle, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed);
@@ -155,7 +155,7 @@ Informa se o mundo solicitado está pendente, publicado ou se sua abertura falho
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 170 | 1.0 | global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 170 | 1.0 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_open_state(uint64_t ctx, uint64_t world, uint32_t* out);
@@ -173,7 +173,7 @@ Lê a borda real de um mundo carregado, incluindo mudanças enfileiradas nesta c
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 190 | 1.1 | global, server | nenhuma | `core` | independente da versão do protocolo |
+| 190 | 1.1 | global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_border(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Enfileira uma mudança no diâmetro da borda real para aplicação na barreira d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 191 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 191 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_border_size(uint64_t ctx, uint64_t world, double diameter, int32_t ticks);
@@ -211,7 +211,7 @@ Enfileira uma mudança no centro da borda real para aplicação na barreira do t
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 192 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 192 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_border_center(uint64_t ctx, uint64_t world, double x, double z);
@@ -231,7 +231,7 @@ Enfileira a opção de combate entre jogadores no mundo selecionado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 193 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 193 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_pvp(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -250,7 +250,7 @@ Enfileira a opção de surgimento de criaturas no mundo selecionado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 194 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 194 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_spawning(uint64_t ctx, uint64_t world, uint32_t enabled);
@@ -269,7 +269,7 @@ Define a dificuldade do mundo selecionado. Aplicado na barreira do tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 195 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 195 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_difficulty(uint64_t ctx, uint64_t world, int32_t difficulty);
@@ -288,7 +288,7 @@ Define o relógio padrão do mundo selecionado. Aplicado na barreira do tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 196 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 196 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_time(uint64_t ctx, uint64_t world, int32_t ticks);
@@ -307,7 +307,7 @@ Define o clima do mundo selecionado. Aplicado na barreira do tick.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 197 | 1.1 | global, server | `world_write` | `core` | independente da versão do protocolo |
+| 197 | 1.1 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_set_weather(uint64_t ctx, uint64_t world, int32_t weather, int32_t ticks);
@@ -327,7 +327,7 @@ Descarrega um mundo Anvil dinâmico vazio com uma gravação durável e substitu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 199 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 199 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
@@ -345,7 +345,7 @@ Descarrega um mundo Anvil dinâmico vazio e restaura seu snapshot fora do tick. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 200 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 200 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
@@ -363,7 +363,7 @@ Descarrega e exclui um mundo Anvil dinâmico vazio e seu snapshot fora do tick. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 201 | 1.1 | global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 201 | 1.1 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
@@ -381,7 +381,7 @@ Lê uma coluna do mapa de altura de um chunk completo de um mundo publicado, inc
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 225 | 1.5 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 225 | 1.5 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_terrain_top_y(uint64_t ctx, uint64_t world, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
@@ -402,7 +402,7 @@ Enfileira um ticket temporário de carregamento para um chunk de destino após u
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 226 | 1.5 | region, global, server | `world_write` | `core` | independente da versão do protocolo |
+| 226 | 1.5 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_terrain_request(uint64_t ctx, uint64_t world, int32_t x, int32_t z);
@@ -422,7 +422,7 @@ Enfileira uma restauração condicional de blocos, itens no chão e slots de jog
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 230 | 1.5 | region, server | `world_write` | `core` | independente da versão do protocolo |
+| 230 | 1.5 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_restore(uint64_t ctx, uint64_t world, const uint8_t* plan_ptr, size_t plan_len, int64_t* out);
@@ -441,7 +441,7 @@ Define o que este plugin observa das mudanças de um mundo. Enquanto algum plugi
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 258 | 1.11 | region, global, server | `action_audit` | `core` | independente da versão do protocolo |
+| 258 | 1.11 | region, global, server, live | `action_audit` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_changes_watch(uint64_t ctx, uint64_t world, uint32_t kinds);
@@ -460,7 +460,7 @@ Lê uma página das mudanças guardadas de um mundo observado, da mais antiga pa
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 259 | 1.11 | region, global, server | `action_audit` | `core` | independente da versão do protocolo |
+| 259 | 1.11 | region, global, server, live | `action_audit` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_changes_read(uint64_t ctx, uint64_t world, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -480,7 +480,7 @@ Substitui as caixas de um mundo que este plugin protege. O servidor recusa sozin
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 260 | 1.11 | region, global, server | `world_write` | `core` | independente da versão do protocolo |
+| 260 | 1.11 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
@@ -499,7 +499,7 @@ Coloca na fila uma edição de qualquer número de blocos, biomas e entidades em
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 261 | 1.11 | region, global, server | `world_write` | `core` | independente da versão do protocolo |
+| 261 | 1.11 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
@@ -522,7 +522,7 @@ Informa até onde uma edição deste plugin chegou e, quando ela termina, as lin
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 262 | 1.11 | region, global, server | `world_write` | `core` | independente da versão do protocolo |
+| 262 | 1.11 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_edit_read(uint64_t ctx, uint64_t world, int64_t edit, int64_t from, int32_t most, uint8_t* out_ptr, size_t out_cap);
@@ -543,7 +543,7 @@ Para uma edição deste plugin onde ela estiver no início do próximo tick, man
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 263 | 1.11 | region, global, server | `world_write` | `core` | independente da versão do protocolo |
+| 263 | 1.11 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_edit_end(uint64_t ctx, uint64_t world, int64_t edit);
@@ -562,7 +562,7 @@ Coloca na fila a cópia de uma caixa em qualquer lugar de um mundo para linhas q
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 264 | 1.11 | region, global, server | `world_write` | `core` | independente da versão do protocolo |
+| 264 | 1.11 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_copy(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint32_t kinds, int32_t rate, int64_t* out);
@@ -583,7 +583,7 @@ Mostra partículas de qualquer tipo do jogo base, com as opções aceitas por `/
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 276 | 1.18 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 276 | 1.18 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, int32_t count, float speed, uint32_t flags, uint64_t player);
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
-| `particle` | `bytes` | Um compound NBT binário sem nome: `type` e as opções do tipo, como em `/particle`. Desde a 1.21 também `speeds`, três números de ponto flutuante para os eixos no lugar de `speed`, e `randomization`, que é `default`, `alternative` ou `alternative_with_speed`. |
+| `particle` | `bytes` | Um compound NBT binário sem nome: `type` e as opções do tipo, como em `/particle`. Desde a 1.23 também `speeds`, três números de ponto flutuante para os eixos no lugar de `speed`, e `randomization`, que é `default`, `alternative` ou `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | O centro. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | A dispersão ao longo de cada eixo. |
 | `count` | `i32` | A quantidade de partículas. Com 0, uma única partícula que se move na direção de `spread` com a velocidade `speed`. |
@@ -608,7 +608,7 @@ Informa se um chunk de qualquer mundo carregado está carregado, para que seus b
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 279 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 279 | 1.20 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_loaded(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
@@ -648,7 +648,7 @@ O UUID próprio de um mundo, o mesmo depois de reiniciar: o que o Bukkit deixou 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 295 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 295 | 1.20 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_uuid(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -666,7 +666,7 @@ Toca um som para todos os jogadores perto o bastante para ouvi-lo, com o mesmo t
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 298 | 1.20 | region, server | nenhuma | `core` | independente da versão do protocolo |
+| 298 | 1.20 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch);
@@ -689,7 +689,7 @@ Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 385 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 585 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -708,7 +708,7 @@ Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 386 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+| 586 | 1.23 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -727,7 +727,7 @@ O que uma feature, como uma árvore, colocaria em um lugar, sem colocar. Sai dif
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 387 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 587 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
@@ -747,7 +747,7 @@ Lê uma parte de como um chunk está agora, sem carregá-lo. `state` tem `loaded
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 388 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 588 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -768,7 +768,7 @@ Os blocos, os biomas ou a luz de um chunk carregado inteiro em uma só chamada. 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 389 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 589 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -785,11 +785,11 @@ Resultado: `bytes`. As seções do chunk a partir da mais baixa. Cada uma começ
 
 ## world_open
 
-Abre um mundo enquanto a chamada espera e o cria se não houver nenhum com esse nome. Ele fica disponível pelo resto da chamada. Um mundo que já foi aberto antes mantém as configurações com que foi criado, sejam quais forem as passadas agora. Retorna `conflict` se um mundo com esse nome estiver aberto, `io_error` se não for possível criá-lo ou lê-lo, com o motivo no log, e `wrong_phase` no meio de outro trabalho com os mundos, como em um evento de um bloco que muda sozinho. Plugins nativos, gravações e reproduções recebem `unsupported`: para eles, `world_create` abre um mundo.
+Abre um mundo enquanto a chamada espera e o cria se não houver nenhum com esse nome. Ele fica disponível pelo resto da chamada. Um mundo que já foi aberto antes mantém as configurações com que foi criado, sejam quais forem as passadas agora. Um mundo novo recebe o spawn onde o vanilla colocaria o de um mundo novo, a menos que o plugin gere parte do terreno. Retorna `conflict` se um mundo com esse nome estiver aberto, `io_error` se não for possível criá-lo ou lê-lo, com o motivo no log, e `wrong_phase` no meio de outro trabalho com os mundos, como em um evento de um bloco que muda sozinho. Plugins nativos, gravações e reproduções recebem `unsupported`: para eles, `world_create` abre um mundo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 391 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 591 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -798,17 +798,17 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID do mundo, em qualquer namespace. |
-| `settings` | `bytes` | Um composto NBT: string `dimension_type`, string `generator` (um ID de configurações de ruído ou `minecraft:flat`), inteiro longo `seed`, composto `flat` com as configurações de um mundo plano, como `generator_settings` as tem em `server.properties`, e byte opcional `structures`, que é 0 para um mundo sem estruturas. A string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator`, `seed` e `flat`. O inteiro `made` é o que o próprio plugin gera do mundo, `1 << stage` para as etapas `biomes`, `terrain` e `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa dos chunks que esperam por ele. O inteiro `without` é o que o vanilla não gera: 1 para o ruído, 2 para a superfície, 4 para as cavernas, 8 para as features e aquilo de que as estruturas são construídas, e 16 para os mobs com que um chunk vem. Nenhum deles é salvo com o mundo, que é o do vanilla quando é aberto sem eles. |
+| `settings` | `bytes` | Um composto NBT: string `dimension_type`, string `generator` (um ID de configurações de ruído, `minecraft:flat` ou `minecraft:debug`, o mundo com todos os estados de bloco), inteiro longo `seed`, composto `flat` com as configurações de um mundo plano, como `generator_settings` as tem em `server.properties`, string opcional `biome`, o único bioma de um mundo com configurações de ruído, e byte opcional `structures`, que é 0 para um mundo sem estruturas. A string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator`, `seed` e `flat`. O inteiro `made` é o que o próprio plugin gera do mundo, `1 << stage` para as etapas `biomes`, `terrain` e `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa dos chunks que esperam por ele. O inteiro `without` é o que o vanilla não gera: 1 para o ruído, 2 para a superfície, 4 para as cavernas, 8 para as features e aquilo de que as estruturas são construídas, e 16 para os mobs com que um chunk vem. Nenhum deles é salvo com o mundo, que é o do vanilla quando é aberto sem eles. |
 
 Resultado: [`handle:world`](README.md#handles). O mundo.
 
 ## world_close
 
-Fecha um mundo que um plugin abriu enquanto a chamada espera. Depois disso, o identificador dele deixa de existir. Retorna `conflict` se houver um jogador nele, `denied` para um mundo do próprio servidor, `io_error` se não for possível salvá-lo e, nos outros casos, o mesmo que `world_open`.
+Fecha um mundo que um plugin abriu enquanto a chamada espera. Depois disso, o identificador dele deixa de existir. O que a chamada fez antes vem primeiro: os jogadores que ela mandou para outro mundo já saíram dele e, com `save`, o que ela mudou nele também é salvo. Os plugins recebem o `player_change_world` desses jogadores quando a chamada termina. Retorna `conflict` se houver um jogador nele, `denied` para um mundo do próprio servidor, `io_error` se não for possível salvá-lo e, nos outros casos, o mesmo que `world_open`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 392 | 1.21 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 592 | 1.23 | server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -827,7 +827,7 @@ O próximo chunk que espera por este plugin, de um mundo que ele abriu com `made
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 593 | 1.23 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -841,7 +841,7 @@ Dá a um chunk de `terrain_next` seus blocos e biomas, e deixa a geração dele 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 594 | 1.23 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -862,7 +862,7 @@ O que uma loot table dá, sorteado com um sorteio do próprio plugin, sem coloca
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 395 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 595 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -881,7 +881,7 @@ Lê um modelo de estrutura como o arquivo dele o tem: um dos pacotes de dados ou
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 396 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 596 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -899,7 +899,7 @@ O que um modelo de estrutura colocaria em um lugar, sem colocar. Os chunks que n
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 397 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 597 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -918,7 +918,7 @@ Lê uma parte de um mapa. `view` tem o centro, `x` e `z`, `scale`, de 0 a 4, `di
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 398 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+| 598 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -937,7 +937,7 @@ Faz um mapa ou muda um, na hora. Retorna `not_found` para um mapa que não exist
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 399 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+| 599 | 1.23 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -948,3 +948,23 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `make` faz um mapa de `world`, um handle, em volta de `x`, `z`, com o seu `scale`, `tracking` e `unlimited`, como `map_look` os tem. `explore` cria um que mostra os contornos do terreno, como um mapa de explorador, de `world` em volta de `x`, `z` com `scale`. `set` dá ao `map` os de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` e `locked` que estiverem lá. `draw` diz se o próprio plugin desenha o `map`, `drawn`. O servidor não envia um mapa assim a ninguém: `map_wanted` o pede ao plugin, que o mostra com `show_map` de `entity_act`. |
 
 Resultado: `bytes`. Um compound NBT com o número do `map`.
+
+## data_upgrade
+
+Uma parte de um mundo que uma versão mais antiga do Minecraft salvou, como esta a salva. `kind` é `block_state`, `block_entity`, `entity`, `chunk`, `player` ou `structure`, ou `item_name` ou `biome`, que têm o ID em `id`. Um chunk pode ter sua dimensão como `dimension` em `__context`, onde o Minecraft a coloca. Uma parte igualmente nova volta como está. Devolve `bad_argument` para um tipo que não existe e para uma parte que o Minecraft não consegue atualizar. `item_upgrade` faz isso para uma pilha de itens.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `kind` | `str` | O que é. |
+| `data` | `bytes` | A parte, um compound NBT na forma que aquela versão tinha. |
+| `version` | `i32` | A versão de dados daquela versão, como 3700 para 1.20.4. |
+
+Resultado: `bytes`. A parte, como um compound NBT.

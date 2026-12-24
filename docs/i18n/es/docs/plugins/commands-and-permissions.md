@@ -111,9 +111,9 @@ Una especificación da a los comandos más de lo que permite `@command`, como un
 | `args` | Una lista con sus argumentos, hasta 16. |
 | `optional_from` | El índice del primer argumento que se puede omitir, o el número de argumentos si no hay ninguno. |
 | `permission` | El nodo que necesita, o una cadena vacía. |
-| `scope` | `"region"` solo para jugadores, en su región, o `"global"` para la instancia global, también desde la consola y RCON. |
+| `scope` | `"region"` solo para jugadores, en su región, `"global"` para la instancia global, también desde la consola y RCON, o `"live"` para lo mismo en la [instancia live](live-instance.md#the-calls-it-gets) del plugin. |
 | `replace` | Un bool para un plugin con `whole_world`: toma `/<name>` aunque lo tenga vanilla, como hace el comando de un plugin de Bukkit. El de vanilla pasa a ser `/minecraft:<name>`, y las funciones lo conservan como estaba. Los nombres propios de Calcite no se pueden tomar. |
-| `blocks` | Un bool: los bloques de comandos y las vagonetas con uno también ejecutan el comando, con el ámbito `"global"`. `CommandInput.block` dice cuál fue, y `sender` es `Source.Console`. Los comandos del propio juego conservan ahí sus nombres. |
+| `blocks` | Un bool: los bloques de comandos y las vagonetas con uno también ejecutan el comando, con el ámbito `"global"`. `CommandInput.block` dice cuál fue, y `sender` es `Source.Console`. Si el comando toma el nombre de uno del juego, los bloques de comandos también ejecutan el del plugin con ese nombre, y el del juego tras `minecraft:`. Sin `blocks`, el nombre sigue siendo ahí el del juego. `block.name` es el nombre con el que se le conoce: el que se le ha puesto, `@` si no tiene, o el de la entidad como la que `execute as` ejecuta el comando. |
 | `namespace` | Una de las [carpetas de datos](data-and-config.md) del plugin en minúsculas, como `shop`: el comando es entonces `/shop:<name>` en lugar de `/<plugin>:<name>`. Los comandos con el mismo `path` y distinto `namespace` son comandos distintos, y el primero tiene el nombre corto. Requiere la capacidad `data_folder`. |
 
 Una llamada de comando que devuelve `COMMAND_ANSWER_UNKNOWN` indica que ese comando no existe para quien lo envió, que recibe la respuesta del propio servidor a un comando desconocido.
@@ -214,7 +214,7 @@ Un cliente completa y comprueba un comando con el árbol de comandos que le env�
 
 | Clave | Contiene |
 | --- | --- |
-| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. |
+| `commands` | Una lista con los handles que devolvió `command_register` para los comandos. Un árbol cuyos nodos tienen `names` no la necesita. |
 | `nodes` | Una lista con los nodos del árbol, el propio comando primero. Si está vacía, el comando no se muestra al jugador. |
 
 Un nodo es un compuesto:
@@ -228,6 +228,8 @@ Un nodo es un compuesto:
 | `restricted` | El byte 1 si algunos jugadores no pueden usarlo. El cliente pregunta entonces antes de que un clic en el chat lo ejecute. |
 | `children` | Los índices en `nodes` de los nodos que pueden seguir. |
 | `redirect` | El índice del nodo cuyos hijos siguen a este, o -1 para todos los comandos que hay, como después de `execute run`. |
+| `names` | Los nombres de los comandos como los que se muestra una palabra, tal como están en el `commands` del evento. Pueden ser de cualquiera. Un nombre que nadie tiene también se muestra, pero no se puede ejecutar. |
+| `adds` | El byte 1 para poner los `children` del nodo junto a lo que esos comandos ya tienen, y no en su lugar. |
 
 El servidor sigue leyendo el comando como se registró, así que esto no decide quién puede ejecutarlo. Un árbol que ningún cliente podría usar, como uno que da vueltas en círculo o tiene un parser que no existe, se omite con un aviso en el registro. El jugador ve entonces los argumentos con los que se registró el comando. Todos los árboles de un jugador pueden tener 8192 nodos en total.
 

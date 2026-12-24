@@ -18,25 +18,20 @@ import protocol.state.{Bound, State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire}
 import registry.load.{load_registries}
-import resources.identifier.{Identifier}
 import server.configuration.{Configuration}
 import server.handoff.{HandedServer}
 import server.i18n.{Locale}
+import server.link.{Link}
 import server.log.{Entry}
-import server.network.{Network}
 import server.restart.{plugins_carried}
-import std.crypto.{RsaKey}
-import std.fs.{make_dir_all}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.process.{Command}
-import storage.level.{DataPacks, LevelData, Spawn, VANILLA_FEATURES, feature_ids}
-import storage.players.{PlayerFiles}
-import storage.progress.{Kind, ProgressFiles}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
 import storage.symlinks.{AllowList}
-import test.support.hostile.{Client, Rig, Vanilla, load_vanilla_data, open_server, packet, stopped, with_registries}
+import test.support.hostile.{Client, Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped, with_registries}
+import test.support.kept_players.{keep}
 import world.modes.{Difficulty, GameType}
-import world.pos.{BlockPos}
 
 /// Converts `jars` into `bundle` as anybody would, and gives what the converter says. The libraries
 /// come from the folder `repository` if it's given.
@@ -69,9 +64,10 @@ pub struct Server {
 
 impl Server {
     /// Starts one in `dir`, whose `plugins/` has `plugins` of them. With `packs`, its world has the data
-    /// packs in `datapacks/` there as well as Minecraft's own, and reads them again for `/reload`.
-    pub fn start(dir: String, plugins: usize = 1, packs: bool = false) -> Server {
-        var rig = opened(dir, none, packs)
+    /// packs in `datapacks/` there as well as Minecraft's own, and reads them again for `/reload`. Its
+    /// machine is in the time zone `zone`.
+    pub fn start(dir: String, plugins: usize = 1, packs: bool = false, zone: String = "UTC") -> Server {
+        var rig = opened(dir, none, packs, zone)
         rig.server.server_started()
         var s = Server { rig: rig }
         s.listen()
@@ -105,7 +101,7 @@ impl Server {
     pub fn restarted(own self, dir: String) -> Server {
         var was = self
         var handed = was.hand_over()
-        var rig = opened(dir, plugins_carried(handed)!, false)
+        var rig = opened(dir, plugins_carried(handed)!, false, "UTC")
         keep(mut rig.server, dir)
         for p in mut handed.players {
             // It stands in for the socket a new process gets from the old one.
@@ -270,7 +266,7 @@ impl Server {
 }
 
 // A server on the world of `dir` with the plugins there, which hasn't told them yet that it's started.
-fn opened(dir: String, carried: own Carried?, packs: bool) -> Rig {
+fn opened(dir: String, carried: own Carried?, packs: bool, zone: String) -> Rig {
     var vanilla = load_vanilla_data()
     let config = DataPacks { enabled: ["vanilla"], disabled: [] }
     if packs {
@@ -284,10 +280,13 @@ fn opened(dir: String, carried: own Carried?, packs: bool) -> Rig {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
     settings.wasm = some(WasmConfig { allow_download: true })
     settings.carried = carried
-    var host = PluginHost.start(settings, [])
-    host.bind_registries(vanilla.registries.copy())
+    settings.time_zone = zone.copy()
     let net = Net.new()!
-    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), false)
+    // The server's own link, on which they may listen on ports.
+    var link = Link.live(net)
+    var host = PluginHost.start_with_inputs(settings, mut link)
+    host.bind_registries(vanilla.registries.copy())
+    var srv = open_server_on(vanilla, link, join(dir, "world"), false)
     if packs {
         let level = LevelData.new_world(String("world"), GameType.Survival, Difficulty.Normal, false, config, VANILLA_FEATURES)
         srv.set_level(some(level), String("world"), String("calcite"))
@@ -311,18 +310,6 @@ fn with_packs(v: own Vanilla, datapacks: own String, config: DataPacks) -> Vanil
     out.world.packs_setup = some(setup)
     out.world.allow = some(allow)
     return out
-}
-
-// Has `server` read and save its players' files in the world of `dir`.
-fn keep(server: mut Network, dir: String) {
-    let world = join(dir.copy(), "world")
-    for name in ["data", "advancements", "stats"] { make_dir_all("{world}/players/{name}")! }
-    let files = "{world}/players/data"
-    let spawn = Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
-    server.set_spawn(spawn, 0, some(PlayerFiles { folder: files.copy() }))
-    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{world}/players/advancements" }))
-    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{world}/players/stats" }))
-    server.open_saving(PlayerFiles { folder: files }, world)
 }
 
 fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {

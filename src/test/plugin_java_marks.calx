@@ -1,0 +1,309 @@
+/// What a converted plugin writes on somebody in the middle of a hit on them, on a live server (CAL-2835): a mark, a
+/// name, saved data, an attribute, fire, health and speed, on a mob and on a player. It's there for the plugins after
+/// it, as their push, their totem and their death are told in the same hit, and the hit itself comes after it. It's all
+/// as Paper 26.4.1 has it.
+module test.plugin_java_marks
+
+import protocol.wire.{Writer}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, chunks_received, named}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// What the plugin writes, each by a command of its name. The server has a `health` of its own.
+const WAYS: [str; 14] = ["nothing", "marks", "half", "full", "gold", "speed", "ticks", "last", "gone", "pushed", "late", "saved", "marks-saved", "wounds"]
+
+const PLUGIN: str = #"
+field String way
+field NamespacedKey key
+enable
+  way = "nothing"
+  key = NamespacedKey.fromString("marks:hits")
+on EntityDamageEvent LOWEST
+  LivingEntity x = e.getEntity() as LivingEntity
+  if way.contains("marks")
+    x.addScoreboardTag("marked")
+    x.setCustomName("Hurt")
+    x.setFireTicks(100)
+    x.setGlowing(true)
+    x.getPersistentDataContainer().set(key, PersistentDataType.INTEGER, Integer.valueOf(5))
+    x.getAttribute(Attribute.MOVEMENT_SPEED).setBaseValue(0.5)
+  end
+  if way.equals("half")
+    x.setHealth(10.0)
+  end
+  if way.equals("full")
+    x.setHealth(20.0)
+  end
+  if way.equals("gold")
+    x.setAbsorptionAmount(8.0)
+  end
+  if way.equals("speed")
+    x.setVelocity(new Vector(0.0, 0.5, 0.0))
+  end
+  if way.equals("ticks")
+    x.setNoDamageTicks(0)
+  end
+  if way.equals("last")
+    x.setLastDamage(100.0)
+  end
+  if way.equals("gone")
+    x.remove()
+  end
+on EntityDamageEvent MONITOR
+  LivingEntity x = e.getEntity() as LivingEntity
+  log "hit", e.getFinalDamage(), x.getHealth(), x.getAbsorptionAmount(), x.getNoDamageTicks(), x.isDead(), x.isValid()
+  if x.getScoreboardTags().contains("marked")
+    log "marked", x.getCustomName(), x.getFireTicks(), x.isGlowing(), x.getPersistentDataContainer().get(key, PersistentDataType.INTEGER), x.getAttribute(Attribute.MOVEMENT_SPEED).getBaseValue()
+  end
+  if way.equals("speed")
+    log "moves", x.getVelocity()
+  end
+on EntityKnockbackEvent LOWEST
+  LivingEntity x = e.getEntity()
+  log "pushed", x.getHealth(), x.getScoreboardTags().contains("marked"), x.getCustomName()
+  if way.equals("speed")
+    log "moves", x.getVelocity()
+  end
+  if way.equals("pushed")
+    x.setVelocity(new Vector(0.0, 0.5, 0.0))
+  end
+on EntityResurrectEvent LOWEST
+  LivingEntity x = e.getEntity()
+  log "last", x.getHealth(), x.isDead(), x.getScoreboardTags().contains("marked"), e.isCancelled()
+  if way.equals("late")
+    x.setHealth(5.0)
+    x.addScoreboardTag("late")
+  end
+on EntityDeathEvent LOWEST
+  LivingEntity x = e.getEntity()
+  log "died", x.getHealth(), x.isDead(), x.isValid(), x.getScoreboardTags().contains("late")
+  if x.getScoreboardTags().contains("marked")
+    log "marked", x.getCustomName(), x.getFireTicks(), x.isGlowing(), x.getPersistentDataContainer().get(key, PersistentDataType.INTEGER), x.getAttribute(Attribute.MOVEMENT_SPEED).getBaseValue()
+  end
+  if way.contains("saved")
+    x.setHealth(10.0)
+    log "saved", x.getHealth(), x.isDead(), x.isValid()
+  end
+on EntityRegainHealthEvent LOWEST
+  LivingEntity x = e.getEntity() as LivingEntity
+  log "healed", e.getAmount(), x.getHealth()
+  if way.equals("wounds")
+    x.setHealth(5.0)
+  end
+command look
+  World world = Bukkit.getWorlds().get(0) as World
+  for LivingEntity x : world.getLivingEntities()
+    if x.getScoreboardTags().contains("z")
+      log "is", x.getHealth(), x.getAbsorptionAmount(), x.getNoDamageTicks(), x.getLastDamage(), x.getCustomName(), x.getScoreboardTags().contains("marked")
+    end
+  end
+command moves
+  World world = Bukkit.getWorlds().get(0) as World
+  for Zombie x : world.getEntitiesByClass(Zombie.class)
+    log "moves", x.getVelocity()
+  end
+command kept
+  World world = Bukkit.getWorlds().get(0) as World
+  for Zombie x : world.getEntitiesByClass(Zombie.class)
+    log "kept", x.getPersistentDataContainer().get(key, PersistentDataType.INTEGER), x.getAttribute(Attribute.MOVEMENT_SPEED).getValue()
+  end
+command unmark
+  World world = Bukkit.getWorlds().get(0) as World
+  for Player x : world.getPlayers()
+    x.removeScoreboardTag("marked")
+    x.setCustomName(null as String)
+    x.setFireTicks(0)
+    x.setGlowing(false)
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+const COW: str = "summon cow 6 100 8 \{NoAI:1b,Tags:[\"c\"]\}"
+const ZOMBIE: str = "summon zombie 8 100 8 \{NoAI:1b,Tags:[\"z\"],PersistenceRequired:1b\}"
+
+impl Scene {
+    fn console(mut self, lines: List<str>) {
+        for line in lines { self.s.rig.console(String(line)) }
+        self.s.rig.tick()
+    }
+
+    /// Everything but the players gone, and what's been logged of it.
+    fn clear(mut self) {
+        self.console(["nothing", "kill @e[type=!player]"])
+        self.s.rig.tick_n(25)
+        self.console(["kill @e[type=!player]"])
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    /// What the plugin logged since this was last asked, after `ticks` more.
+    fn heard(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        assert(self.s.faults.is_empty(), "faults: {self.s.faults}")
+        let all = self.s.log.map(|l| l.trim_prefix("[marks] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    /// The console's answer to `line` has `want` in it.
+    fn says(mut self, line: str, want: str) {
+        let there = answer(mut self.s.rig, String(line))
+        self.s.want(there.contains(want), "{line}: {there}, not {want}")
+    }
+
+    /// With the plugin doing what `way` says, the cow hits `whom` for each of `amounts` in one tick, with a look
+    /// after each; and the plugin logs exactly `want`.
+    fn hits(mut self, way: str, whom: str, amounts: List<i32>, want: List<str>) {
+        self.s.rig.console(String(way))
+        for n in amounts {
+            self.s.rig.console("damage {whom} {n} minecraft:mob_attack by @e[tag=c,limit=1]")
+            self.s.rig.console(if way == "speed" or way == "pushed" { "moves" } else { "look" })
+        }
+        let got = self.heard(1)
+        self.s.want(got == want.map(|w| String(w)), "{way}, {whom}, {amounts}: {got}, not {want}")
+    }
+
+    /// The same on a new zombie.
+    fn zombie(mut self, way: str, amounts: List<i32>, want: List<str>) {
+        self.clear()
+        self.console([ZOMBIE, COW])
+        self.s.rig.tick()
+        self.hits(way, "@e[tag=z,limit=1]", amounts, want)
+    }
+}
+
+/// Paper's own answers for the same hits, 6 and 7 in one tick, of which the second deals what's past the first.
+fn zombies(h: mut Scene) {
+    let first = "hit 5.904000282287598 20.0 0.0 0 false true"
+    let second = "hit 0.9399999976158142 14.095999717712402 0.0 20 false true"
+    let shoved = "pushed 14.095999717712402 false null"
+    h.zombie("nothing", [6, 7], [first, shoved, "is 14.095999717712402 0.0 20 6.0 null false", second, "is 13.156000137329102 0.0 20 7.0 null false"])
+    let marked = "marked Hurt 100 true 5 0.5"
+    h.zombie("marks", [6, 7], [first, marked, "pushed 14.095999717712402 true Hurt", "is 14.095999717712402 0.0 20 6.0 Hurt true", second, marked, "is 13.156000137329102 0.0 20 7.0 Hurt true"])
+    h.says("data get entity @e[tag=z,limit=1] CustomName", "Hurt")
+    h.console(["kept"])
+    let kept = h.heard(1)
+    h.s.want(kept == [String("kept 5 0.5")], "what a zombie keeps: {kept}")
+    h.says("attribute @e[tag=z,limit=1] minecraft:movement_speed base get", "0.5")
+    // The hit comes after what's written.
+    h.zombie("half", [6, 7], [
+        "hit 5.904000282287598 10.0 0.0 0 false true", "pushed 4.095999717712402 false null", "is 4.095999717712402 0.0 20 6.0 null false",
+        "hit 0.9399999976158142 10.0 0.0 20 false true", "is 9.0600004196167 0.0 20 7.0 null false",
+    ])
+    h.zombie("full", [6, 7], [first, shoved, "is 14.095999717712402 0.0 20 6.0 null false", "hit 0.9399999976158142 20.0 0.0 20 false true", "is 19.059999465942383 0.0 20 7.0 null false"])
+    // One can't have extra hearts till its attribute lets it.
+    h.zombie("gold", [6], [first, shoved, "is 14.095999717712402 0.0 20 6.0 null false"])
+    // A whole hit begins its ticks anew after what's written, one within them leaves them; and each is held against the
+    // hit before it as it was.
+    h.zombie("ticks", [6, 7], [
+        first, shoved, "is 14.095999717712402 0.0 20 6.0 null false",
+        "hit 0.9399999976158142 14.095999717712402 0.0 0 false true", "is 13.156000137329102 0.0 0 7.0 null false",
+    ])
+    h.zombie("last", [6, 7], [first, shoved, "is 14.095999717712402 0.0 20 6.0 null false", second, "is 13.156000137329102 0.0 20 7.0 null false"])
+    // It's pushed on from the speed that's written; but what's written as its push is told is lost.
+    h.zombie("speed", [6, 7], [
+        first, "moves 0.0,0.5,0.0", shoved, "moves 0.0,0.5,0.0", "moves 0.4000000059604645,0.5,0.0",
+        second, "moves 0.0,0.5,0.0", "moves 0.0,0.5,0.0",
+    ])
+    h.zombie("pushed", [6], [first, shoved, "moves 0.4000000059604645,0.0,0.0"])
+
+    // Gone at once for the plugin, and it takes nothing of the hit, so it doesn't die of it. (Paper still tells of the
+    // push of what isn't there any more.)
+    h.zombie("gone", [26], ["hit 25.584001541137695 20.0 0.0 0 true false"])
+    h.says("execute if entity @e[tag=z]", "failed")
+    h.says("execute if entity @e[type=item]", "failed")
+
+    // The hit it dies of: the marks are there as its totem and its death are told.
+    let deadly = "hit 25.584001541137695 20.0 0.0 0 false true"
+    h.zombie("marks", [26], [deadly, marked, "pushed 0.0 true Hurt", "last 0.0 true true true", "died 0.0 true false false", marked])
+    h.zombie("full", [26], [deadly, "pushed 0.0 false null", "last 0.0 true false true", "died 0.0 true false false"])
+    // Health it's given then doesn't save it any more, though it says it lives.
+    let late: List<str> = [deadly, "pushed 0.0 false null", "last 0.0 true false true", "died 5.0 false true true"]
+    let saved: List<str> = [deadly, "pushed 0.0 false null", "last 0.0 true false true", "died 0.0 true false false", "saved 10.0 false true"]
+    let both: List<str> = [deadly, marked, "pushed 0.0 true Hurt", "last 0.0 true true true", "died 0.0 true false false", marked, "saved 10.0 false true"]
+    for (way, want) in [("late", late), ("saved", saved), ("marks-saved", both)] {
+        h.zombie(way, [26], want.copy())
+        h.s.rig.tick_n(25)
+        h.says("execute if entity @e[tag=z]", "failed")
+    }
+
+    // And what heals it comes after what's written.
+    h.clear()
+    h.console(["summon cow 8 100 8 \{NoAI:1b,Tags:[\"z\"],Health:2f\}", "wounds", "effect give @e[tag=z] minecraft:instant_health 1 0"])
+    let told = h.heard(2)
+    h.s.want(told == [String("healed 4.0 2.0")], "a cow that's healed: {told}")
+    h.says("data get entity @e[tag=z,limit=1] Health", ": 9.0f")
+}
+
+/// The same of a player, who's hit for whole numbers as they wear nothing.
+fn players(h: mut Scene) {
+    h.clear()
+    h.console([COW, "tag Ann add z", "tp Ann 8.5 100 8.5 0 0", "effect clear Ann"])
+    h.s.rig.tick_n(2)
+    let ann = h.ann
+    h.s.rig.accept_pending(ann)
+    h.s.rig.tick_n(2)
+    _ = h.heard(1)
+    let marked = "marked Hurt 100 true 5 0.5"
+    h.hits("nothing", "Ann", [6, 7], ["hit 6.0 20.0 0.0 0 false true", "pushed 14.0 false null", "is 14.0 0.0 20 6.0 null false", "hit 1.0 14.0 0.0 20 false true", "is 13.0 0.0 20 7.0 null false"])
+    _ = h.heard(25)
+    h.hits("half", "Ann", [6, 7], ["hit 6.0 10.0 0.0 0 false true", "pushed 4.0 false null", "is 4.0 0.0 20 6.0 null false", "hit 1.0 10.0 0.0 20 false true", "is 9.0 0.0 20 7.0 null false"])
+    _ = h.heard(25)
+    h.hits("ticks", "Ann", [3, 4], ["hit 3.0 9.0 0.0 0 false true", "pushed 6.0 false null", "is 6.0 0.0 20 3.0 null false", "hit 1.0 6.0 0.0 0 false true", "is 5.0 0.0 0 4.0 null false"])
+    _ = h.heard(25)
+    h.hits("last", "Ann", [2, 3], ["hit 2.0 5.0 0.0 0 false true", "pushed 3.0 false null", "is 3.0 0.0 20 2.0 null false", "hit 1.0 3.0 0.0 20 false true", "is 2.0 0.0 20 3.0 null false"])
+    _ = h.heard(25)
+    h.hits("full", "Ann", [6], ["hit 6.0 20.0 0.0 0 false true", "pushed 14.0 false null", "is 14.0 0.0 20 6.0 null false"])
+    _ = h.heard(25)
+    h.hits("marks", "Ann", [6], ["hit 6.0 14.0 0.0 0 false true", marked, "pushed 8.0 true Hurt", "is 8.0 0.0 20 6.0 Hurt true"])
+    h.console(["nothing", "unmark"])
+    _ = h.heard(25)
+    h.console(["wounds", "effect give Ann minecraft:instant_health 1 0"])
+    let told = h.heard(2)
+    h.s.want(told.len() == 1 and told[0].starts_with("healed 4.0 "), "a player who's healed: {told}")
+    h.says("data get entity Ann Health", ": 9.0f")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Marks.jar")
+    let ways = WAYS.map(|w| "command {w}\n  way = \"{w}\"\n").join("")
+    write(jar, plugin_jar("Marks", "{PLUGIN}\n{ways}"))!
+    let told = convert(calx, [jar], join(plugins, "marks.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    var h = Scene { s: s, ann: ann }
+    h.console(["gamerule respawn_radius 0", "gamerule natural_health_regeneration false", "gamerule spawn_mobs false", "difficulty normal", "time set midnight", "gamemode survival Ann",
+        "fill -3 99 -3 15 99 15 stone", "fill -3 100 -3 15 106 15 air", "setworldspawn 0 100 0", "tp Ann 0.5 100 0.5 -90 0"])
+    h.s.rig.tick_n(2)
+    h.s.rig.accept_pending(ann)
+    h.s.rig.send(ann, named("player_loaded", Writer.new()))
+    for _ in 0..3 {
+        h.s.rig.send(ann, chunks_received())
+        h.s.rig.tick()
+    }
+    zombies(mut h)
+    players(mut h)
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

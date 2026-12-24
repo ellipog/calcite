@@ -1,0 +1,213 @@
+/// Checks `pack_registry_send` (CAL-2676): a client a configuration task sends a data pack registry
+/// gets the files of every enabled pack in it, sorted by ID, the last pack's of each, as NBT; the
+/// next client the same bytes; a client that joins after a `/reload` what the packs hold then. A
+/// registry with no files is empty, one over a packet's size comes in two, and what can't be sent
+/// is left out and logged. And what it refuses.
+module test.plugin_pack_registries
+
+import nbt.snbt.{parse}
+import pack.resources.{KnownPack}
+import protocol.common.{ClientInformation, ServerboundClientInformation, ServerboundCustomPayload}
+import protocol.configuration.{ClientboundRegistryData, ServerboundSelectKnownPacks}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.log.{Level}
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.plugin_data_pack.{pack_server}
+import test.support.hostile.{Rig, packet, stopped}
+import test.support.live_probe.{lines}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+
+const ID: str = "orchard"
+
+const ORCHARD: str = #"
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, ConfigTask, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROTOCOL_STATE_PLAY}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.config_task_register(String("fruit"))
+    try ctx.channel_register(String("orchard:ask"), 1u32 << PROTOCOL_STATE_PLAY)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
+    let ctx = NetCtx { token: token }
+    if kind == CALL_KIND_MESSAGE {
+        ask(ctx, "orchard:fruit", "orchard/fruit")
+        return 0
+    }
+    if kind != CALL_KIND_CONFIG_TASK { return 0 }
+    return match send(ctx, ConfigTask { raw: target }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn ask(ctx: NetCtx, registry: str, folder: str) {
+    if let err(e) = ctx.pack_registry_send(Connection { raw: 0x0900000000000000 }, String(registry), String(folder)) {
+        ctx.log(LOG_LEVEL_INFO, "{registry} {folder}: {e.name()}")!
+    }
+}
+
+fn send(ctx: NetCtx, task: ConfigTask) ! AbiError {
+    let current = Connection { raw: 0x0900000000000000 }
+    let first = try ctx.invocation_input() == "orchard:client".to_bytes()
+    if first {
+        ask(ctx, "Orchard", "orchard/fruit")
+        ask(ctx, "orchard:fruit", "")
+        ask(ctx, "orchard:fruit", "orchard/../fruit")
+        ask(ctx, "orchard:fruit", "orchard/fruit/")
+        ask(ctx, "orchard:fruit", "Orchard")
+        ask(ctx, "minecraft:worldgen/biome", "worldgen/biome")
+        ask(ctx, "orchard:fruit", "orchard/fruit")
+        ask(ctx, "orchard:tool", "orchard/tool")
+        ask(ctx, "orchard:fruit", "orchard/fruit")
+        ask(ctx, "orchard:crate", "orchard/crate")
+    }
+    try ctx.config_task_finish(current, task, true, [])
+}
+"#
+
+fn put(root: String, path: str, text: String) {
+    let slash = String(path).find_last("/") ?? 0
+    make_dir_all(join(root.copy(), path[..slash]))!
+    write_text(join(root, path), text)!
+}
+
+// The client `name`, which said it has the orchard where `modded`, in the world, and the packets of
+// the orchard's registries it was sent.
+fn joins(rig: mut Rig, name: str, modded: bool) -> List<List<u8>> {
+    let at = rig.begin_configuration(String(name))
+    rig.clients[at].registry_packets = some([])
+    rig.send(at, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+    if modded {
+        rig.send(at, packet(ServerboundCustomPayload { channel: Identifier.parse("minecraft:register")!, payload: "orchard:client".to_bytes() }, State.Configuration))
+    }
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+    rig.until_finished(at)
+    rig.finish_join(at)
+    rig.tick_n(2)
+    var out = List<List<u8>>()
+    for bytes in rig.clients[at].registry_packets! {
+        if registry_of(bytes).registry.namespace == ID { out.push(bytes.copy()) }
+    }
+    return out
+}
+
+fn registry_of(bytes: List<u8>) -> ClientboundRegistryData {
+    var r = Reader.new(bytes.copy())
+    _ = r.varint()!
+    return ClientboundRegistryData.read(mut r)!
+}
+
+// Checks the registry `bytes` hold is `name` with the entries `want`, each its ID and contents.
+fn holds(bytes: List<u8>, name: str, want: List<(str, str)>) {
+    let got = registry_of(bytes)
+    let ids = got.entries.map(|e| e.id.to_string())
+    assert(got.registry.to_string() == name and ids == want.map(|w| String(w.0)), "{got.registry.to_string()}: {ids.join(", ")}")
+    for i in 0..want.len() {
+        let data = got.entries[i].data.copy() ?? panic("{ids[i]} has no contents")
+        assert(data == parse(String(want[i].1))!, "{ids[i]}: {data.to_snbt()}, not {want[i].1}")
+    }
+}
+
+// JSON of `n` strings of 60,000 letters.
+fn long(n: usize) -> String {
+    let one = "\"{"x".repeat(60000)}\""
+    var all = List<String>()
+    for _ in 0..n { all.push(one.copy()) }
+    return "\{\"boards\":[{all.join(",")}]\}"
+}
+
+fn unfit(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for e in rig.server.take_logs() {
+        if e.level == Level.Error or e.level == Level.Warn { out.push(e.message.copy()) }
+    }
+    return out
+}
+
+pub fn main() {
+    if variable("CALCITE_PACK_REGISTRIES") == none {
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, ORCHARD, "\"modded_clients\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_pack_registries", "CALCITE_PACK_REGISTRIES", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_PACK_REGISTRIES")!
+    let mine = join(dir.copy(), "plugins/{ID}/data")
+    let world = join(dir.copy(), "datapacks/farm")
+    put(mine.copy(), "orchard/orchard/fruit/sour/lemon.json", String(#"{"speed":1.5,"count":300,"sweet":false,"seeds":[1,0.1,70000],"skin":null}"#))
+    put(mine.copy(), "orchard/orchard/fruit/apple.json", String(#"{"count":1}"#))
+    put(mine.copy(), "orchard/orchard/fruit/bad.json", String("\{"))
+    put(mine.copy(), "orchard/orchard/fruit/hole.json", String("[null]"))
+    put(mine.copy(), "orchard/orchard/fruit/readme.txt", String("fruit"))
+    put(mine.copy(), "orchard/orchard/crate/a.json", long(10))
+    put(mine.copy(), "orchard/orchard/crate/b.json", long(10))
+    put(mine.copy(), "orchard/orchard/crate/c.json", long(20))
+    put(world.copy(), "pack.mcmeta", String(#"{"pack":{"description":"Farm","min_format":82,"max_format":999}}"#))
+    // Below the plugin's, whose apple counts.
+    put(world.copy(), "data/orchard/orchard/fruit/apple.json", String(#"{"count":2}"#))
+    put(world.copy(), "data/farm/orchard/fruit/pear.json", String(#"{"count":3}"#))
+
+    let (opened, _) = pack_server(dir, [String(ID)])
+    var rig = opened
+    rig.server.server_started()
+    _ = rig.server.take_logs()
+    assert(joins(mut rig, "Plain", false).is_empty(), "a client that has no orchard was sent one")
+    let first = joins(mut rig, "First", true)
+    let refused = lines(mut rig)
+    assert(refused.join("\n") == [
+        "Orchard orchard/fruit: bad_argument",
+        "orchard:fruit : bad_argument",
+        "orchard:fruit orchard/../fruit: bad_argument",
+        "orchard:fruit orchard/fruit/: bad_argument",
+        "orchard:fruit Orchard: bad_argument",
+        "minecraft:worldgen/biome worldgen/biome: denied",
+    ].join("\n"), "refused: {refused.join("\n")}")
+    assert(first.len() == 4, "{first.len()} packets")
+    let lemon = ("orchard:sour/lemon", "\{speed:1.5f,count:300s,sweet:0b,seeds:[1b,0.1d,70000]\}")
+    holds(first[0], "orchard:fruit", [("farm:pear", "\{count:3b\}"), ("orchard:apple", "\{count:1b\}"), lemon])
+    holds(first[1], "orchard:tool", [])
+    for (at, name) in [(2usize, "orchard:a"), (3usize, "orchard:b")] {
+        let crate = registry_of(first[at])
+        assert(crate.registry.to_string() == "orchard:crate" and crate.entries.len() == 1 and crate.entries[0].id.to_string() == name, "crate {name}")
+    }
+    let said = unfit(mut rig)
+    assert(said.len() == 3 and said[0].contains("orchard:orchard/fruit/bad.json") and said[1].contains("orchard:orchard/fruit/hole.json") and said[2].contains("orchard:orchard/crate/c.json"), "logged: {said.join("\n")}")
+
+    // The next client costs nothing: what's on disk isn't read again until a reload.
+    put(world.copy(), "data/farm/orchard/fruit/plum.json", String(#"{"count":4}"#))
+    put(mine.copy(), "orchard/orchard/fruit/bad.json", String(#"{"count":5}"#))
+    assert(joins(mut rig, "Second", true) == first, "the second client was sent something else")
+    assert(unfit(mut rig).is_empty(), "logged again")
+    _ = lines(mut rig)
+    rig.console(String("reload"))
+    rig.tick_n(5)
+    let again = unfit(mut rig)
+    assert(again.len() == 2 and again[0].contains("hole.json") and again[1].contains("c.json"), "logged by the reload: {again.join("\n")}")
+    let third = joins(mut rig, "Third", true)
+    holds(third[0], "orchard:fruit", [("farm:pear", "\{count:3b\}"), ("farm:plum", "\{count:4b\}"), ("orchard:apple", "\{count:1b\}"), ("orchard:bad", "\{count:5b\}"), lemon])
+    assert(third[1..] == first[1..], "the others changed")
+    assert(unfit(mut rig).is_empty(), "logged as the third joined")
+
+    // Not in play.
+    _ = lines(mut rig)
+    let last = rig.clients.len() - 1
+    rig.send(last, packet(ServerboundCustomPayload { channel: Identifier.parse("orchard:ask")!, payload: [] }, State.Play))
+    rig.tick_n(2)
+    let late = lines(mut rig)
+    assert(late.join("\n") == "orchard:fruit orchard/fruit: wrong_phase", "in play: {late.join("\n")}")
+    stopped(mut rig)
+}

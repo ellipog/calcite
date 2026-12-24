@@ -3,17 +3,35 @@
 /// an operator's permissions already, and a command nobody has gives false without a word.
 module test.plugin_java_leaving
 
-import protocol.play.{ClientboundPlayerPosition}
+import protocol.play.{ClientboundPlayerPosition, ServerboundClientTickEnd, ServerboundMovePlayerPos}
+import protocol.state.{State}
 import protocol.wire.{Reader}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import test.support.hostile.{answer_fast}
+import test.support.hostile.{answer_fast, packet}
 import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 
 const PLUGIN: str = #"
+command sendaway
+  Bukkit.getPlayer("Gus").kick(Component.text("Go now"))
+command banish
+  Bukkit.getPlayer("Gus").kick(Component.text("Go now"), PlayerKickEvent$Cause.BANNED)
+command enforce
+  Bukkit.getServer().setWhitelistEnforced(true)
+on PlayerKickEvent
+  log "kicked", e.getCause(), e.getPlayer().getName()
+  if e.getPlayer().getScoreboardTags().contains("kept")
+    e.setCancelled(true)
+  end
+  if e.getPlayer().getScoreboardTags().contains("quiet")
+    e.leaveMessage(Component.empty())
+  end
 on PlayerQuitEvent
+  if e.getPlayer().getName().equals("Gus")
+    log "quits", e.getReason(), GsonComponentSerializer.gson().serialize(e.quitMessage())
+  end
   log "clear", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "clear Ann")
   log "tag", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:tag Ann add fought")
   log "own", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "seen Ann")
@@ -32,10 +50,18 @@ on AsyncPlayerPreLoginEvent
     e.setPlayerProfile(Bukkit.createProfile(UUID.fromString("11111111-2222-4333-8444-555555555555"), "Zed"))
   end
 on PlayerConnectionValidateLoginEvent
-  PlayerLoginConnection connection = e.getConnection() as PlayerLoginConnection
-  log "valid", Bukkit.getOfflinePlayer(connection.getAuthenticatedProfile().getId()).isOp(), e.isAllowed()
-  if connection.getAuthenticatedProfile().getName().equals("Eve")
-    e.kickMessage(Component.text("Not you"))
+  if e.getConnection().getClass().getSimpleName().equals("PaperPlayerConfigurationConnection")
+    PlayerConfigurationConnection last = e.getConnection() as PlayerConfigurationConnection
+    log "last", last.getProfile().getName(), e.isAllowed(), Bukkit.isPrimaryThread()
+    if last.getProfile().getName().equals("Eve")
+      last.disconnect(Component.text("Not after all"))
+    end
+  else
+    PlayerLoginConnection connection = e.getConnection() as PlayerLoginConnection
+    log "valid", Bukkit.getOfflinePlayer(connection.getAuthenticatedProfile().getId()).isOp(), e.isAllowed()
+    if connection.getAuthenticatedProfile().getName().equals("Eve")
+      e.kickMessage(Component.text("Not you"))
+    end
   end
 on PlayerLoginEvent
   log "login", Bukkit.isPrimaryThread(), e.getPlayer().isOp(), e.getPlayer().hasPermission("maintenance.bypass"), Bukkit.getMaxPlayers()
@@ -70,7 +96,7 @@ fn leave(s: mut Server, at: usize) -> List<String> {
 
 fn quits(s: mut Server) {
     let ann = s.join("Ann")
-    logged(mut s, ["asked false false", "valid false true", "login true false false 20"], "somebody joins")
+    logged(mut s, ["asked false false", "valid false true", "login true false false 20", "last Ann true true"], "somebody joins")
     s.rig.console("give Ann minecraft:stone 3")
     s.rig.tick()
     let said = leave(mut s, ann)
@@ -87,20 +113,26 @@ fn quits(s: mut Server) {
 fn returns(s: mut Server) {
     s.rig.console("op Ann")
     _ = s.join("Ann")
-    logged(mut s, ["asked true false", "valid true true", "login true true true 20"], "an operator joins")
+    logged(mut s, ["asked true false", "valid true true", "login true true true 20", "last Ann true true"], "an operator joins")
     let has_none = is_so(mut s, "execute if items entity Ann container.* *", "failed")
     s.want(has_none, "what she had is gone")
     let is_tagged = is_so(mut s, "execute if entity @a[name=Ann,tag=fought]", "passed")
     s.want(is_tagged, "her tag is saved")
 }
 
-// Paper's own event turns somebody away as well as Bukkit's.
+// Paper's own event turns somebody away as well as Bukkit's. It comes twice. As the plugin listens to Bukkit's
+// too, what it says the first time is undone, and what it says the second time, once she's configured, counts.
 fn refused(s: mut Server) {
-    _ = s.rig.hello("Eve")
-    s.rig.tick_n(3)
+    _ = s.rig.server.take_logs()
+    let eve = s.rig.configure("Eve")
+    s.rig.finish_join(eve)
+    let is_closed = s.rig.closes(eve)
+    s.want(is_closed, "her connection ends")
+    let said = s.rig.server.take_logs().map(|e| e.message.copy())
+    s.want(said.any(|l| l.contains("Not after all")) and not said.any(|l| l.contains("joined the game")), "she's told why: {said}")
     s.listen()
-    let asked = s.log.any(|l| l.contains("valid false true"))
-    let log: String = "she's asked about: {s.log}"
+    let asked = s.log.any(|l| l.contains("valid false true")) and s.log.any(|l| l.contains("last Eve true true"))
+    let log: String = "she's asked about twice: {s.log}"
     s.want(asked, log)
     let is_out = is_so(mut s, "execute if entity @a[name=Eve]", "failed")
     s.want(is_out, "she isn't let in")
@@ -158,6 +190,95 @@ fn renamed(s: mut Server) {
     s.log.clear()
 }
 
+/// What Hal is told of who left, as JSON, an empty text too.
+fn farewells(said: List<String>) -> List<String> {
+    return said.filter(|l| l.contains("multiplayer.player.left") or l == "\"\"").map(|l| l.copy())
+}
+
+// However somebody's kicked the others are told by the bare name, and that's the quit event's message too, as recorded
+// on Paper 26.4.1. Whoever listens to the kick can have it say something else or nothing.
+fn kicked(s: mut Server) {
+    let hal = s.join("Hal")
+    // An IP ban, the whitelist and their clock are about Hal and Ann too, whom the plugin keeps.
+    for line in ["tag Hal add kept", "tag Ann add kept"] { s.rig.console(line) }
+    _ = s.run(hal, "enforce")
+    let ways = [("sendaway", "PLUGIN", "loud"), ("sendaway", "PLUGIN", "quiet"), ("banish", "BANNED", "loud"), ("/kick Gus some words", "KICKED", "loud"), ("/ban Gus", "BANNED", "loud"), ("/ban-ip Gus", "IP_BANNED", "loud"), ("/whitelist on", "WHITELIST", "loud"), ("/whitelist remove Gus", "WHITELIST", "loud"), ("/setidletimeout 1", "IDLING", "loud")]
+    for (line, cause, tag) in ways {
+        if line.contains("remove") { for before in ["whitelist add Gus", "whitelist on"] { s.rig.console(before) } }
+        let gus = s.join("Gus")
+        // Gus comes back with the tags they had.
+        s.rig.console("tag Gus remove quiet")
+        s.rig.console("tag Gus add {tag}")
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        _ = s.told(hal)
+        var told = List<String>()
+        if line.starts_with("/") {
+            s.rig.console(line[1..])
+            // More than the minute nobody has done anything in.
+            if cause == "IDLING" { s.rig.now += 61000000000 }
+            s.rig.tick_n(3)
+            told = farewells(s.told(hal))
+        } else { told = farewells(s.run(hal, String(line))) }
+        let is_gone = s.rig.closes(gus)
+        s.want(is_gone, "{cause}, {tag}: Gus is out")
+        s.listen()
+        let is_told = if tag == "quiet" { told.is_empty() } else { told.len() == 1 and told[0].contains("\"with\":[\"Gus\"]") and not told[0].contains("click_event") }
+        let words: String = "{cause}, {tag}: Hal is told {told}"
+        s.want(is_told, words)
+        let is_heard = s.log.any(|l| l.contains("kicked {cause} Gus")) and s.log.any(|l| l.contains("quits KICKED") and not l.contains("click_event"))
+        let heard: String = "{cause}, {tag}: the plugin hears {s.log}"
+        s.want(is_heard, heard)
+        s.log.clear()
+        for after in ["pardon Gus", "pardon-ip 127.0.0.1", "whitelist off", "setidletimeout 0"] { s.rig.console(after) }
+    }
+    for name in ["Hal", "Ann"] {
+        let is_here = is_so(mut s, "execute if entity @a[name={name}]", "passed")
+        s.want(is_here, "{name} is kept")
+    }
+    // Leaving by himself it's the whole name.
+    let gus = s.join("Gus")
+    s.listen()
+    s.log.clear()
+    _ = s.told(hal)
+    _ = leave(mut s, gus)
+    s.rig.tick_n(2)
+    let told = farewells(s.told(hal))
+    s.listen()
+    let is_whole = told.len() == 1 and told[0].contains("click_event") and s.log.any(|l| l.contains("quits DISCONNECTED") and l.contains("click_event"))
+    let whole: String = "he leaves: {told}, {s.log}"
+    s.want(is_whole, whole)
+    s.log.clear()
+}
+
+// Somebody who floats is kicked, unless a plugin keeps them: then it's asked again every tick, and nothing's logged.
+fn floats(s: mut Server) {
+    let gus = s.join("Gus")
+    for line in ["gamemode survival Gus", "tag Gus add kept", "tp Gus 0.5 120 0.5"] { s.rig.console(line) }
+    s.rig.tick()
+    s.rig.accept_pending(gus)
+    s.listen()
+    s.log.clear()
+    _ = s.rig.server.take_logs()
+    for kept in [true, false] {
+        if not kept { s.rig.console("tag Gus remove kept") }
+        for _ in 0..(if kept { 100 } else { 3 }) {
+            if s.rig.clients[gus].closed { break }
+            s.rig.send(gus, packet(ServerboundMovePlayerPos { x: 0.5, y: 120.0, z: 0.5, flags: 0u8 }, State.Play))
+            s.rig.send(gus, packet(ServerboundClientTickEnd {}, State.Play))
+            s.rig.tick()
+        }
+        s.listen()
+        let asked = s.log.filter(|l| l.contains("kicked FLYING_PLAYER")).len()
+        let warned = s.rig.server.take_logs().any(|e| e.message.contains("floating too long"))
+        let is_out = not kept and s.rig.closes(gus)
+        let how: String = "floating, kept {kept}: asked {asked} times, warned {warned}, out {is_out}"
+        s.want(if kept { asked > 3 and not warned } else { asked >= 1 and warned and is_out }, how)
+        s.log.clear()
+    }
+}
+
 pub fn main() {
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
@@ -182,6 +303,8 @@ pub fn main() {
     refused(mut s)
     placed(mut s)
     renamed(mut s)
+    kicked(mut s)
+    floats(mut s)
 
     s.stop()
     s.all_well()

@@ -95,6 +95,9 @@ pub enum Asks {
     Constants, Constant
     /// Bukkit registers a listener for an event by its class.
     Hears
+    /// Byte Buddy makes a class that extends one, implements some, or has its methods go to an object's or a
+    /// class's.
+    Extends, Implements, Delegates
 }
 
 /// The calls of `Gson` and what goes with it.
@@ -155,7 +158,7 @@ enum Piece {
     At(usize)
 }
 
-enum Does { ToClass, ToName, ToPackage, ToSimple, ObjectClass, Parent, Above, Interfaces, Outer, Inner, Permitted, Item, Format, Replace, Join }
+enum Does { ToClass, ToName, ToPackage, ToSimple, ObjectClass, Parent, Above, Interfaces, Outer, Inner, Nest, Permitted, Item, Format, Replace, Join }
 
 impl Taken {
     // What's taken `next` from what's taken like this.
@@ -1908,6 +1911,9 @@ impl Flow {
             self.add(to, Value.From(got, Taken.Same))
             return false
         }
+        if m.name == "implement" and m.owner.starts_with("net/bytebuddy/dynamic/DynamicType$Builder") {
+            self.site(Asks.Implements, second, none, none, where_at)
+        }
         match m.owner {
             "java/lang/Class" => return self.read_class_call(m, first, second, third, to, where_at),
             "java/lang/String" => return self.read_text_call(m, first, second, third, to),
@@ -1977,6 +1983,21 @@ impl Flow {
             "com/google/gson/JsonDeserializationContext" => {
                 if not in_gson {
                     self.site(Asks.Reads, third, none, none, where_at)
+                }
+            },
+            "net/bytebuddy/ByteBuddy" => {
+                if m.name == "subclass" {
+                    self.site(Asks.Extends, second, none, none, where_at)
+                }
+            },
+            "net/bytebuddy/implementation/MethodDelegation" => {
+                if m.name == "to" {
+                    self.delegates(m.desc, first, where_at)
+                }
+            },
+            "net/bytebuddy/implementation/MethodDelegation$WithCustomProperties" => {
+                if m.name == "to" {
+                    self.delegates(m.desc, second, where_at)
                 }
             },
             "java/lang/Enum" => {
@@ -2061,6 +2082,17 @@ impl Flow {
         }
     }
 
+    // What Byte Buddy has calls go to: an object's methods, or a class's static ones.
+    fn delegates(mut self, desc: String, to: usize?, where_at: String) {
+        if desc.starts_with("(Ljava/lang/Class;") {
+            self.site(Asks.Delegates, to, none, none, where_at)
+        } else {
+            let made = self.node()
+            self.step_from(Does.ObjectClass, to, made)
+            self.site(Asks.Delegates, some(made), none, none, where_at)
+        }
+    }
+
     fn asks_name(mut self, from: usize?, to: usize, where_at: String, by_itself: bool) {
         let at = from else return
         // The step has no place for where it is, so a node between has it.
@@ -2094,6 +2126,7 @@ impl Flow {
             "getGenericSuperclass" | "getGenericInterfaces" => self.step_from(Does.Above, first, to),
             "getEnclosingClass" | "getDeclaringClass" | "getNestHost" => self.step_from(Does.Outer, first, to),
             "getDeclaredClasses" | "getClasses" => self.step_from(Does.Inner, first, to),
+            "getNestMembers" => self.step_from(Does.Nest, first, to),
             "getPermittedSubclasses" => self.step_from(Does.Permitted, first, to),
             "getComponentType" | "componentType" => self.step_from(Does.Item, first, to),
             _ => {
@@ -2648,6 +2681,11 @@ impl Flow {
                     self.add(to, Value.Class(inner))
                 }
             },
+            Nest => {
+                for one in p.nest_classes(c) {
+                    self.add(to, Value.Class(one))
+                }
+            },
             Permitted => {
                 for below in p.permitted_classes(c) {
                     self.add(to, Value.Class(below))
@@ -3014,7 +3052,8 @@ impl Flow {
         }
         var packages = Set<String>()
         for (i, f) in p.functions.enumerate() {
-            if not files.contains(f.class) {
+            // Those that came since this pass began have no values yet: the next one looks at them.
+            if i >= self.results.len() or not files.contains(f.class) {
                 continue
             }
             // Such as that of `getClass().getPackage()`, or one it's given.

@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* na
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-レジストリの項目がタグに入っているか。データパックが今定義しているとおりです。存在しないタグにはどの項目も入っていません。
+レジストリの項目がタグに入っているか。データパックが今定義しているとおりです。存在しないタグにはどの項目も入っていません。live 呼び出しでは、`live_tag` でタグの中身を取得できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, s
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 524 | 1.23 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 539 | 1.23 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 549 | 1.23 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 580 | 1.23 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.21 | region, global, worldgen, net, storage, server | なし | `core` | プロトコルバージョンに非依存 |
+| 581 | 1.23 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-結果: `bytes`. NBTコンパウンド。状態ごとに、バイト配列`light`、`map_color`、`sound`(`sounds`内の位置)、整数配列`shape`(`shapes`内の位置)、整数配列`flags`。ブロックごとに、`hardness`、`resistance`、`push_reaction`(0 通常、1 壊れる、2 動かない、3 無視、4 押すだけ)、`item`。形は箱ごとの最小と最大の角のリストで、箱1つにつき数字6つです。フラグは、1 固体、2 置き換え可能、4 当たり判定なし、8 立方体全体の当たり判定、16 液体、32 溶岩で燃える、64 レッドストーンを伝える、128 ランダムティック、256 隣の面を隠せる、512 液体を含む、1024 ブロックエンティティを持つ、2048 正しい道具でないと何も落とさない、4096 窒息させるかを自分で決める、8192 窒息させる。ビット14からは6ビットずつ、下、上、北、南、西、東の面が、全体を支えるもの、中央を支えるもの、硬いものを支えるものの順です。
+結果: `bytes`. NBTコンパウンド。状態ごとに、バイト配列`light`、`map_color`、`sound`(`sounds`内の位置)、整数配列`shape`(`shapes`内の位置)、整数配列`flags`。ブロックごとに、`hardness`、`resistance`、`push_reaction`(0 通常、1 壊れる、2 動かない、3 無視、4 押すだけ)、`redstone`(1 信号を出す、2 コンパレーターが読む、3 両方)、`item`。形は箱ごとの最小と最大の角のリストで、箱1つにつき数字6つです。フラグは、1 固体、2 置き換え可能、4 当たり判定なし、8 立方体全体の当たり判定、16 液体、32 溶岩で燃える、64 レッドストーンを伝える、128 ランダムティック、256 隣の面を隠せる、512 液体を含む、1024 ブロックエンティティを持つ、2048 正しい道具でないと何も落とさない、4096 窒息させるかを自分で決める、8192 窒息させる。ビット14からは6ビットずつ、下、上、北、南、西、東の面が、全体を支えるもの、中央を支えるもの、硬いものを支えるものの順です。

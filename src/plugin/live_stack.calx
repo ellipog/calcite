@@ -1,0 +1,94 @@
+/// Stacks as the live functions carry them (CAL-2676): the item's runtime ID and the count as
+/// little-endian 32-bit integers, then, where it has any, its components patch as a nameless
+/// binary NBT compound. No bytes are an empty stack.
+module plugin.live_stack
+
+import nbt.tag.{Accounter, Tag, read_any}
+import registry.components.{ItemCodecs}
+import std.bytes.{put_u32_le, u32_le}
+
+/// Appends `stack`, as `ItemStack.CODEC` writes it, to `out`: nothing for an empty one, or one of
+/// an item the server hasn't.
+pub fn put_stack(items: ItemCodecs, stack: Tag?, out: mut List<u8>) {
+    let given = stack else return
+    let Tag.Compound(m) = given else return
+    let Tag.Str(name) = m.find("id") else return
+    let id = items.builtin_id("item", name.copy()) else return
+    let count = if let Tag.Int(n) = m.find("count") { n } else { 1 }
+    if count <= 0 { return }
+    put_u32_le(mut out, u32.wrap(id))
+    put_u32_le(mut out, u32.wrap(count))
+    let Tag.Compound(patch) = m.find("components") else return
+    if patch.is_empty() { return }
+    let start = out.len()
+    match Tag.Compound(patch.copy()).write_any(mut out) {
+        ok => {},
+        err(_) => out.truncate(start),
+    }
+}
+
+/// Appends `stack` to `out` with its length before it as a little-endian `u32`.
+pub fn put_sized_stack(items: ItemCodecs, stack: Tag?, out: mut List<u8>) {
+    let at = out.len()
+    put_u32_le(mut out, 0)
+    put_stack(items, stack, mut out)
+    let size = u32.wrap(out.len() - at - 4)
+    for i in 0..4usize {
+        out[at + i] = u8.wrap(size >> (u32.wrap(i) * 8))
+    }
+}
+
+/// The stacks in `bytes`, each with its length before it, none where they don't read.
+pub fn read_sized_stacks(items: ItemCodecs, bytes: List<u8>) -> List<Tag?>? {
+    var out = List<Tag?>()
+    var at: usize = 0
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { return none }
+        let size = usize(u32_le(bytes, at))
+        at += 4
+        if bytes.len() - at < size { return none }
+        match read_live_stack(items, bytes[at..at + size]) {
+            ok(s) => out.push(s),
+            err(_) => return none,
+        }
+        at += size
+    }
+    return some(out)
+}
+
+/// How deeply the NBT a live instance gives may nest: 512 levels, less 16 for what it's saved in,
+/// as a chunk or a player keeps a block entity, an entity and an item.
+pub const LIVE_NBT_DEPTH: i32 = 496
+
+/// A limit for reading the NBT a live instance gives.
+pub fn live_accounter() -> Accounter {
+    return Accounter.new(i64.MAX, LIVE_NBT_DEPTH)
+}
+
+/// The stack in `bytes`, as `ItemStack.CODEC` writes it, none for an empty one; fails where it
+/// isn't one, its item isn't there or its components don't read.
+pub fn read_live_stack(items: ItemCodecs, bytes: List<u8>) -> Tag? ! String {
+    if bytes.is_empty() { return none }
+    if bytes.len() < 8 { fail "a stack is at least 8 bytes" }
+    let count = i32.wrap(u32_le(bytes, 4))
+    if count <= 0 { return none }
+    if count > 99 { fail "a stack holds at most 99" }
+    let name = items.builtin_name("item", i32.wrap(u32_le(bytes, 0))) else fail "there's no such item"
+    if name == "minecraft:air" { return none }
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(name))
+    m.insert(String("count"), Tag.Int(count))
+    if bytes.len() == 8 { return some(Tag.Compound(m)) }
+    var at: usize = 8
+    var limit = live_accounter()
+    let patch = match read_any(bytes, mut at, mut limit) {
+        ok(t) => t,
+        err(_) => fail "its components aren't NBT",
+    }
+    let Tag.Compound(fields) = patch else fail "its components aren't a compound"
+    if at != bytes.len() { fail "there's something after its components" }
+    if fields.is_empty() { return some(Tag.Compound(m)) }
+    m.insert(String("components"), Tag.Compound(fields.copy()))
+    let read = items.stack(Tag.Compound(m), false) else fail "its components don't read"
+    return some(read)
+}

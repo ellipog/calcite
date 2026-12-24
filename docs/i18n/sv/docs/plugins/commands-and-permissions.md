@@ -111,9 +111,9 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `args` | En lista med dess argument, upp till 16. |
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
-| `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+| `scope` | `"region"` för bara spelare, i deras region, `"global"` för den globala instansen, även för konsolen och RCON, eller `"live"` för samma sak i pluginens [liveinstans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
-| `blocks` | En bool: kommandoblock och gruvvagnar med ett kommandoblock kör också kommandot, med scope `"global"`. `CommandInput.block` säger vilket det var, och `sender` är `Source.Console`. Spelets egna kommandon behåller sina namn där. |
+| `blocks` | En bool: kommandoblock och gruvvagnar med ett kommandoblock kör också kommandot, med scope `"global"`. `CommandInput.block` säger vilket det var, och `sender` är `Source.Console`. Tar kommandot namnet på ett av spelets kör kommandoblock också pluginens under det namnet, och spelets efter `minecraft:`. Utan `blocks` är namnet fortfarande spelets där. `block.name` är namnet det går under: namnet det har fått, `@` om det inte har något, eller namnet på entiteten som `execute as` kör kommandot som. |
 | `namespace` | En av pluginens [datamappar](data-and-config.md) med små bokstäver, till exempel `shop`: kommandot är då `/shop:<name>` i stället för `/<plugin>:<name>`. Kommandon med samma `path` och olika `namespace` är olika kommandon, och det första får det korta namnet. Kräver behörigheten `data_folder`. |
 
 Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.
@@ -214,7 +214,7 @@ En klient kompletterar och kontrollerar ett kommando utifrån det kommandoträd 
 
 | Nyckel | Innehåller |
 | --- | --- |
-| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. |
+| `commands` | En lista med handtagen som `command_register` returnerade för kommandona. Ett träd vars noder har `names` behöver ingen. |
 | `nodes` | En lista med trädets noder, med själva kommandot först. Är den tom får spelaren inte se kommandot. |
 
 En nod är ett compound:
@@ -228,6 +228,8 @@ En nod är ett compound:
 | `restricted` | Byten 1 om vissa spelare inte får använda det. Klienten frågar då innan ett klick i chatten kör det. |
 | `children` | Indexen i `nodes` för de noder som kan följa. |
 | `redirect` | Index för den nod vars barn följer efter den här, eller -1 för alla kommandon som finns, som efter `execute run`. |
+| `names` | Namnen på de kommandon som ett ord visas som, så som de står i händelsens `commands`. De kan vara vems som helst. Ett namn som ingen har visas också, men kan inte köras. |
+| `adds` | Byten 1 för att lägga nodens `children` bredvid det som kommandona redan har, i stället för att ersätta det. |
 
 Servern läser fortfarande kommandot som det registrerades, så det här avgör inte vem som får köra det. Ett träd som ingen klient kan använda, till exempel ett som går i cirkel eller har en parser som inte finns, utelämnas med en varning i loggen. Spelaren ser då de argument som kommandot registrerades med. Alla träd för en spelare kan ha 8 192 noder tillsammans.
 

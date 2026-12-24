@@ -15,7 +15,7 @@ Resuelve un ID con espacio de nombres en un registro de vanilla o de un plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ Obtiene el ID con espacio de nombres de una entrada del registro.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ Resultado: `str`. El ID con espacio de nombres.
 
 ## id_in_tag
 
-Si una entrada de un registro está en una etiqueta, tal como la definen ahora los paquetes de datos. Ninguna entrada está en una etiqueta que no existe.
+Si una entrada de un registro está en una etiqueta, tal como la definen ahora los paquetes de datos. Ninguna entrada está en una etiqueta que no existe. En una llamada live, `live_tag` tiene lo que hay en una etiqueta.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ Resuelve un estado de bloque escrito con la sintaxis de los comandos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ Devuelve el estado de bloque como texto, con el bloque y todas sus propiedades.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ Los ID de un registro, también los de un paquete de datos o un plugin, o los de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 524 | 1.23 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ Las entradas de una etiqueta, tal como la definen ahora los paquetes de datos. `
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 539 | 1.23 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ Una entrada de un registro que definen los paquetes de datos, como un encantamie
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 549 | 1.23 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Todos los bloques con sus estados y las propiedades de estos, para leerlos una v
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 580 | 1.23 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ Cómo es cada estado de bloque, esté donde esté, para leerlo una vez.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.21 | region, global, worldgen, net, storage, server | ninguna | `core` | independiente de la versión del protocolo |
+| 581 | 1.23 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultado: `bytes`. Un compuesto NBT. Por estado: las listas de bytes `light`, `map_color` y `sound`, un lugar en `sounds`, la lista de enteros `shape`, un lugar en `shapes`, y la lista de enteros `flags`. Por bloque: `hardness`, `resistance`, `push_reaction` (0 normal, 1 se destruye, 2 bloquea, 3 se ignora, 4 solo se empuja) e `item`. Una forma es una lista con la esquina más baja y la más alta de cada caja, seis números por caja. Las marcas son 1 sólido, 2 reemplazable, 4 nada con lo que chocar, 8 un cubo entero con el que chocar, 16 líquido, 32 la lava lo prende, 64 conduce redstone, 128 actualizaciones aleatorias, 256 puede ocultar las caras de al lado, 512 tiene un fluido, 1024 tiene una entidad de bloque, 2048 no suelta nada sin la herramienta adecuada, 4096 dice él mismo si asfixia, y 8192 que lo hace. Desde el bit 14, seis bits cada una: las caras, abajo, arriba, norte, sur, oeste y este, que sostienen algo entero, algo en el centro y algo rígido.
+Resultado: `bytes`. Un compuesto NBT. Por estado: las listas de bytes `light`, `map_color` y `sound`, un lugar en `sounds`, la lista de enteros `shape`, un lugar en `shapes`, y la lista de enteros `flags`. Por bloque: `hardness`, `resistance`, `push_reaction` (0 normal, 1 se destruye, 2 bloquea, 3 se ignora, 4 solo se empuja), `redstone` (1 da señal, 2 lo leen los comparadores, 3 ambas cosas) e `item`. Una forma es una lista con la esquina más baja y la más alta de cada caja, seis números por caja. Las marcas son 1 sólido, 2 reemplazable, 4 nada con lo que chocar, 8 un cubo entero con el que chocar, 16 líquido, 32 la lava lo prende, 64 conduce redstone, 128 actualizaciones aleatorias, 256 puede ocultar las caras de al lado, 512 tiene un fluido, 1024 tiene una entidad de bloque, 2048 no suelta nada sin la herramienta adecuada, 4096 dice él mismo si asfixia, y 8192 que lo hace. Desde el bit 14, seis bits cada una: las caras, abajo, arriba, norte, sur, oeste y este, que sostienen algo entero, algo en el centro y algo rígido.

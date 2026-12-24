@@ -15,7 +15,7 @@ description: calcite_v1 的 ID 相关函数。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 18 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 18 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -34,7 +34,7 @@ int32_t calcite_v1_id_resolve(uint64_t ctx, uint32_t registry, const uint8_t* na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 19 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 19 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
@@ -48,11 +48,11 @@ int32_t calcite_v1_id_name(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_
 
 ## id_in_tag
 
-注册表条目是否在某个标签中，以数据包当前的定义为准。不存在的标签中没有任何条目。
+注册表条目是否在某个标签中，以数据包当前的定义为准。不存在的标签中没有任何条目。在 live 调用中，可用 `live_tag` 获取标签的内容。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 20 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 20 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_ptr, size_t tag_len);
@@ -71,7 +71,7 @@ int32_t calcite_v1_id_in_tag(uint64_t ctx, uint64_t entry, const uint8_t* tag_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 21 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 21 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, size_t state_len, uint32_t* out);
@@ -89,7 +89,7 @@ int32_t calcite_v1_block_state_resolve(uint64_t ctx, const uint8_t* state_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 22 | 1.0 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 22 | 1.0 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -107,7 +107,7 @@ int32_t calcite_v1_block_state_name(uint64_t ctx, uint32_t state, uint8_t* out_p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 524 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 339 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 539 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 349 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 549 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 380 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 580 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,10 +178,10 @@ int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 381 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+| 581 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `bytes`. 一个 NBT 复合标签。每个状态：字节数组 `light`、`map_color` 和 `sound`（在 `sounds` 中的位置），整数数组 `shape`（在 `shapes` 中的位置），以及整数数组 `flags`。每个方块：`hardness`、`resistance`、`push_reaction`（0 正常，1 被破坏，2 阻挡，3 忽略，4 只能推）和 `item`。形状是一个列表，列出每个箱子的最低角和最高角，每个箱子六个数。标志依次为：1 固体，2 可替换，4 没有碰撞，8 碰撞为完整方块，16 液体，32 会被熔岩点燃，64 传导红石，128 随机刻，256 能遮住相邻的面，512 含有流体，1024 有方块实体，2048 没有正确的工具就不掉落，4096 自行决定是否造成窒息，8192 会造成窒息。从第 14 位起每组六位：下、上、北、南、西、东各面，分别表示能支撑完整的东西、中央的东西和刚性的东西。
+结果： `bytes`. 一个 NBT 复合标签。每个状态：字节数组 `light`、`map_color` 和 `sound`（在 `sounds` 中的位置），整数数组 `shape`（在 `shapes` 中的位置），以及整数数组 `flags`。每个方块：`hardness`、`resistance`、`push_reaction`（0 正常，1 被破坏，2 阻挡，3 忽略，4 只能推）、`redstone`（1 发出信号，2 可被比较器读取，3 两者皆是）和 `item`。形状是一个列表，列出每个箱子的最低角和最高角，每个箱子六个数。标志依次为：1 固体，2 可替换，4 没有碰撞，8 碰撞为完整方块，16 液体，32 会被熔岩点燃，64 传导红石，128 随机刻，256 能遮住相邻的面，512 含有流体，1024 有方块实体，2048 没有正确的工具就不掉落，4096 自行决定是否造成窒息，8192 会造成窒息。从第 14 位起每组六位：下、上、北、南、西、东各面，分别表示能支撑完整的东西、中央的东西和刚性的东西。

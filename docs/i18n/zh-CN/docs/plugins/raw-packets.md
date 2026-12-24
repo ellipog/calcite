@@ -77,7 +77,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 | 调用 | 能力 | 功能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+| `channel_register`, `channel_open`, `channel_close`, `player_send_payload`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 
 `connection_player` 不需要任何能力。协议转换插件所用的各个连接调用和帧调用需要的能力，见[参考文档](../../../../../docs/plugins/api/net.md)（英文）。
 
@@ -146,8 +146,10 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 | 数据包 | 拦截 |
 | --- | --- |
 | 游戏状态的 `bundle_delimiter`、`start_configuration`、`chunk_batch_start` 和 `chunk_batch_finished`，以及配置状态的 `finish_configuration` | `packet_intercept` 以 `denied` 失败。它们为前后的数据包划定边界，或让客户端进入另一个状态。 |
-| 状态（status）的 `pong_response`。配置状态的 `keep_alive`、`ping`、`registry_data`、`update_tags` 和 `update_enabled_features`。游戏状态的 `keep_alive`、`ping`、`pong_response`、`login`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`player_chat`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers` 和 `move_vehicle` | 仅在 `PRIORITY_OBSERVE` 可用。在其他优先级中 `packet_intercept` 以 `denied` 失败。服务器靠它们为连接计时、等待客户端回应它们，或保留它们告诉客户端的内容的副本，取消或更改会让两者不一致：世界和维度、玩家的位置、视野、选中的槽位、能力和视角、方块确认、命令树、Calcite 自己的界面以及载具。注册表、标签和功能决定客户端如何读取之后发送的每个注册表 ID，而更改会破坏 `player_chat` 的签名链。 |
+| 状态（status）的 `pong_response`。配置状态的 `keep_alive`、`ping`、`registry_data`、`update_tags` 和 `update_enabled_features`。游戏状态的 `keep_alive`、`ping`、`pong_response`、`respawn`、`player_position`、`set_chunk_cache_center`、`set_chunk_cache_radius`、`forget_level_chunk`、`block_changed_ack`、`set_held_slot`、`player_abilities`、`set_camera`、`commands`、`update_tags`、`game_event`、`mount_screen_open`、`container_close`、`open_sign_editor`、`set_passengers` 和 `move_vehicle` | 仅在 `PRIORITY_OBSERVE` 可用。在其他优先级中 `packet_intercept` 以 `denied` 失败。服务器靠它们为连接计时、等待客户端回应它们，或保留它们告诉客户端的内容的副本，取消或更改会让两者不一致：世界和维度、玩家的位置、视野、选中的槽位、能力和视角、方块确认、命令树、Calcite 自己的界面以及载具。注册表、标签和功能决定客户端如何读取之后发送的每个注册表 ID。 |
 | 配置状态的 `select_known_packs` 和 `code_of_conduct`。游戏状态的 `set_cursor_item`、`player_info_update`、`set_time`、`map_item_data`、`set_health`、`set_experience`、`container_set_data`、`player_rotation` 和 `player_look_at` | `packet_cancel` 以 `denied` 失败。服务器等待客户端回应它们，或保留它们告诉客户端的内容。 |
+| 游戏状态的 `login` | 不能取消，替换会保留玩家的实体 ID、世界列表、玩家所在世界的类型和 ID，以及当前和之前的游戏模式。 |
+| 游戏状态的 `player_chat` | 被取消的消息视为从未发送给该客户端。替换会保留被签名和计数的内容：消息的位置、发送者、签名、文本、时间、盐值和最后看到的签名。代替文本显示的内容、过滤掩码和聊天类型可以更改。 |
 | 游戏状态的 `level_chunk_with_light` | 不能取消，替换会保留区块坐标，服务器会将该坐标的区块记为已发送。 |
 | 配置状态的 `resource_pack_push` | 不能取消，替换会保留资源包的 UUID，客户端用它来回应。 |
 | 游戏状态的 `open_screen` 和 `container_set_content` | 不能取消，替换会保留前两个字段：容器 ID，然后是菜单类型或状态 ID。客户端每次点击时都会把它们发回。 |
@@ -217,12 +219,24 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 
 ## 注册表重映射 {#registry-remapping}
 
-模组添加了注册表条目的客户端，其编号可能与服务器不同。`registry_remap(connection, registry, mapping)` 告诉 Calcite 该连接的客户端如何为某个注册表编号，此后服务器发送给该客户端的 ID 都会被转换。`mapping` 是小端序的 `u32` 对，先是服务器的 ID，然后是客户端的 ID。未列出的 ID 原样发出。空映射会移除该连接对该注册表的重映射。
+模组添加了注册表条目的客户端，其编号可能与服务器不同。`registry_remap(connection, registry, mapping)` 告诉 Calcite 该连接的客户端如何为某个注册表编号，此后服务器发送给该客户端的 ID 都会被转换。`mapping` 是小端序的 `u32` 对，先是服务器的 ID，然后是客户端的 ID。未列出的 ID 原样发出。空映射会移除该连接对该注册表的重映射。如果配置任务重映射了带有标签的注册表，客户端会在各任务结束时再次收到标签，其中包含它现在认识的插件自有方块。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
 | `registry_remap_fallback(connection, registry, mapping)` | 为一个连接设置多对一的出站回退映射（例如将较新的方块状态映射到石头）。需要 `raw_packets`。对于 `block`，每对为 `(server_block_state_id, client_block_state_id)`；其他注册表为 `(server_id, client_id)`。传入空映射会清除。 | 注册表未知、长度不能被 8 整除、服务器 ID 重复或客户端 ID 超出范围时返回 `bad_argument`。其他连接返回 `stale_handle`。 |
+
+## 数据包注册表 {#data-pack-registries}
+
+模组可以添加自己的数据包注册表，由服务器发送给每个客户端，就像原版发送生物群系和附魔那样：在 Fabric 和 NeoForge 上，就是由模组同步的注册表。这样的客户端期望任何服务器都会发送该注册表，如果从未收到，在其中查找第一个 ID 时就会出错。`pack_registry_send(connection, registry, folder)` 用已启用的数据包发送它，其中包括插件自己的 [`data` 文件夹](packaging.md)。请在配置任务中调用它，对象是通道表明其装有该模组的客户端。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `pack_registry_send(connection, registry, folder)` | 在调用返回后发送注册表 `registry`，例如 `mymod:gem_type`，并与该调用的自定义负载保持顺序。其条目是 `data/<namespace>/<folder>/` 及其子文件夹中的 `.json` 文件。在同一次配置中对同一注册表再次调用不起作用。 | 注册表或文件夹不能作为名称时为 `bad_argument`。服务器自己会发送的注册表为 `denied`。不在配置阶段时为 `wrong_phase`。其他连接为 `stale_handle`。调用排队的更改超过 8 MiB 时为 `budget_exceeded`。 |
+
+条目的 ID 是 `<namespace>:<path>`，不含该文件夹和 `.json`。如果多个数据包都有同一个文件，以最后一个数据包的为准。条目按 ID 排序，客户端也按这个顺序为它们编号。每个条目都是文件的 JSON 转成的 NBT：整数使用能容纳它的最小类型，`true` 和 `false` 为字节，值为 null 的字段被省略。模组的编解码器读取它的方式与读取文件相同。不是 JSON、列表中含有 null 或超过 1 MiB 的文件会被省略，服务器日志会说明原因。没有文件的注册表会以空注册表发送。
+
+服务器在第一个客户端需要时读取这些文件，并在每次 `/reload` 时重新读取。已连接的客户端保留收到的内容，直到再次进入配置阶段。
 
 ## 协议转换与连接状态 {#protocol-translation-and-connection-state}
 
@@ -242,5 +256,7 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 - `connection_use_once(connection, true)` 用于看到替代方块或替代物品（而非其不认识的那一种）的已接管客户端。一次点击最多包含四次使用：主手对方块或实体、主手单独使用，然后副手依次同样进行。与服务器版本相同的客户端会在第一次被接受的使用处停止。较旧的客户端以为什么都没有发生，会继续下去，因此把一颗末影珍珠放进饰纹陶罐后又会扔出一颗，用蜜脾给铜块涂蜡后又会放下另一只手中的火把。启用后，排在被接受的使用之后的使用不起任何作用，客户端会重新收到其物品栏和被点击的方块。菜单打开时，副手的槽位以 `set_player_inventory` 发送。如果没有任何使用被接受，则轮到下一次使用。请按客户端发送的原样转发所有内容，包括移动和刻结束：除挥手或对服务器的应答之外的任何内容都会结束这次点击，超过一刻也会结束。唯一的例外是紧接在 `use_item` 之前、只重复当前位置（骑乘时可为任意位置）的移动，1.17 到 1.20.6 的客户端会发送它。请在 play 状态下调用。默认关闭，设置后一直保持，直到再次设置或连接关闭。
 - `connection_resend(connection)` 用于从现在起要以不同方式看到同样方块和物品的已接管客户端，例如在游戏中接受了资源包之后。Calcite 会将其已有的区块再发送一次，由近到远，以其接收的速度发送，并排在尚未收到的区块之后。每个区块都像其他包一样作为帧到达，因此请按现在的方式转译。在此期间客户端保留其区块，其中的变化和移动照常发送，所以在某个区块到达之前，客户端可能会在其中看到以两种方式转译的方块。其物品栏以及打开的菜单中的物品会立即发送。实体不会重新发送。请在 play 状态下调用，每次变化只调用一次，因为在尚有区块未发送时再次调用会重新开始。
 - 传入 `TRANSLATE_FLAG_CONNECTION_HEAP`（仅限原生 Calx SDK 插件；其他运行时和未导出 `calcite_sdk_frame_root` 的 C 插件会收到 `unsupported`）会在每个已接管连接的独立持久堆中运行 `CALL_KIND_FRAME` 调用，堆大小受插件的 `heap-mb` 预算限制。通过 `calcite.abi.connection_frame` 和 `ConnectionFrames` 处理器分发帧：SDK 会在首帧创建处理器并在后续帧中复用，在连接关闭、调用失败或插件卸载或禁用时释放该连接的堆。从未运行过帧的连接在关闭时不会分配连接堆。整个服务器最多同时活跃 256 个持久连接堆；超出上限的连接会按失败即关闭处理并记录警告日志，不会计为插件故障，也不会禁用插件。第一个连接会立即记录，其后一分钟内的连接会合并为一行并注明数量。
+
+带有自己的方块、菜单和负载的模组，其服务器端通常需要 [live 实例](live-instance.md#clients-with-the-mod)，它还会收到客户端在插件命名空间下任何频道上发送的内容。
 
 参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。
