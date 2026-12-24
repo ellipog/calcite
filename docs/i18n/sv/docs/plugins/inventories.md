@@ -206,7 +206,7 @@ En plugin kan öppna en behållarskärm som inte har något block bakom sig, fö
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Öppnar skärmen när anropet har lyckats och returnerar dess inventarium, som du fyller med `inventory_set` i samma anrop. `menu` är `minecraft:generic_9x1` till `minecraft:generic_9x6` (9 till 54 platser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` är en textkomponent. | `unsupported` för en annan meny. `bad_handle` för något som inte är en meny. `denied` i en `"container_open"`- eller `"container_close"`-hanterare. `bad_layout` eller `bad_argument` för titeln. |
+| `inventory_open_virtual(player, menu, title)` | Öppnar skärmen när anropet har lyckats och returnerar dess inventarium, som du fyller med `inventory_set` i samma anrop. `menu` är `minecraft:generic_9x1` till `minecraft:generic_9x6` (9 till 54 platser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` är en textkomponent. | `unsupported` för en annan meny. `bad_handle` för något som inte är en meny. `denied` i en `"container_open"`-, `"container_closing"`- eller `"container_close"`-hanterare. `bad_layout` eller `bad_argument` för titeln. |
 | `inventory_track_virtual(inventory, key)` | Ber i samma anrop om `"virtual_menu"`-händelser om den här skärmen, och returnerar dess vynummer. `key` är ett tal som pluginen väljer för att skilja sina menyer åt. | `bad_argument` för en negativ nyckel. `conflict` när den redan spåras. `denied` för en annan plugins skärm. |
 | `inventory_edit_virtual(player, view)` | En kopia av den öppna skärmens platser att ändra med `inventory_set`. Alla ändras tillsammans när anropet har lyckats. | `stale_handle` när den skärmen inte är öppen längre. `denied` för en annan plugins. `conflict` när en ändring eller stängning väntar. |
 | `inventory_set_virtual_title(inventory, title)` | Byter titel med en sådan ändring, utan att stänga skärmen. | `unsupported` för ett städ eller en tratt. `denied` för ett inventarium som inte är en ändring. |
@@ -320,6 +320,7 @@ De här händelserna kommer innan något händer i en meny eller med ett förem�
 | --- | --- |
 | `"menu_drag"`, `"creative_slot"`, `"trade_select"` | En spelare drar över platser, lägger ett föremål på en plats i kreativt läge, eller väljer en köpmans erbjudande. |
 | `"menu_result"` | Ett rutnät, ett städ, en slipsten eller ett smidesbord har gjort något. |
+| `"container_closing"` | En meny är på väg att stängas med allt kvar i den. En hanterare som tar ut något behåller det. |
 | `"inventory_close"`, `"swap_hands"` | En spelare stänger sitt eget inventarium, eller byter vad de har i händerna. |
 | `"item_damage"`, `"item_break"`, `"item_mend"` | Ett föremål slits, går sönder eller lagas av erfarenhet. |
 | `"item_move"`, `"hopper_pickup"` | En tratt, en utmatare eller en tillverkare flyttar ett föremål, eller en tratt tar upp ett från marken. |

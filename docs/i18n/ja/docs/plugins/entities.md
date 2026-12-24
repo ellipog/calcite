@@ -227,6 +227,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `show_tile` | ブロックエンティティの別のデータ。 | `pos`、`type`、`data`。 |
 | `show_crack` | 壊れかけのブロック。 | `pos`、見せるブロックごとの番号 `id`、0 から 9 の `stage`。 |
 | `show_level_event` | レベルイベント。 | `pos`、`event`、`data`。曲を取るイベントでは、`data` の代わりにそのレコードのアイテム `record`。 |
+| `show_map` | 地図の内容。 | `map`、`scale`、`locked`、それぞれ `type`、`x`、`y`、`rotation` と任意の `name` を持つ `icons`、画像の変わる部分を示す `x`、`y`、`width`、`height`、`colors`。 |
 | `show_experience` | 別の経験値バー。 | `progress`、`level`、`total`。 |
 | `show_health` | 別のハートと満腹度、または本来のもの。 | `health`、`food`、`saturation`。 |
 | `health_scale` | 満タンの体力をこのポイント数で見せます。2 ポイントでハート 1 つ分です。退出するまで続きます。 | `scale` と `on`。 |
