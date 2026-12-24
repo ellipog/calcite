@@ -13636,8 +13636,8 @@ impl Network {
     fn handed_hooks(self, con: Connection) -> HandedHooks {
         let h = con.hooks.copy()
         var out = HandedHooks { remaps: h.remap.pairs(), server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
-        // A chunk still to go once more holds what its client wasn't told of. The new server sends all of them again.
-        if not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0 { out.resend = true }
+        // A chunk still to go once more, or its light, holds what its client wasn't told of. The new server sends all of them again.
+        if not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0 or not h.resend_light.is_empty() or con.player.sender.owes_light() { out.resend = true }
         let loaded = if let dr = self.driver.value { not dr.host.plugins.is_empty() } else { false }
         if loaded or self.net_hooks.active() { out.channels = h.client_channel_list() }
         for (plugin, data) in h.plugin_state {
@@ -22060,7 +22060,7 @@ impl Network {
                         } else if self.levels[c.player.dim].reveal_reach() == none and c.player.near_at == none and c.player.near_sent.is_empty() and c.player.near_owed.is_empty() and not ray_watching(c) and not c.player.ray_away {
                             if c.registry_configuring {
                                 fast_done = true
-                            } else if not c.hooks.resend and c.hooks.resend_chunks.is_empty() and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
+                            } else if not c.hooks.resend and c.hooks.resend_chunks.is_empty() and c.hooks.resend_light.is_empty() and not c.player.sender.owes_light() and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
                                 self.levels[c.player.dim].serve(c.player.entity_id)
                                 fast_done = true
                             }
@@ -33900,6 +33900,15 @@ impl Network {
         let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
         var con = self.take_conn(slot) ?? panic("no connection {slot}")
         con.hooks.resend_chunks.extend(keys)
+        self.put_conn(slot, con)
+    }
+
+    /// Has the player `entity_id` sent the light of the chunk at `pos` once more, in its sections from
+    /// `lowest` to `highest`, as a plugin's `connection_resend_light` does.
+    pub fn resend_light_for_test(mut self, entity_id: i32, pos: ChunkPos, lowest: i32, highest: i32) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        add_light(mut con.hooks.resend_light, LightAgain { chunk: pos.pack(), lowest: lowest, highest: highest })
         self.put_conn(slot, con)
     }
 
@@ -115950,6 +115959,19 @@ impl Network {
         self.levels[d].light_to_wait_lost.clear()
     }
 
+    // Sends the client the light a plugin asked for, `connection_resend_light` (D2670), that light has
+    // by now, and asks light for the rest.
+    fn send_light_again(mut self, con: mut Connection, d: usize) {
+        con.player.sender.light_again(con.hooks.resend_light)
+        con.hooks.resend_light.clear()
+        for l in con.player.sender.next_light(mut self.levels[d]) {
+            let pos = l.pos()
+            if let light = self.levels[d].light_of_sections(pos, l.lowest, l.highest) {
+                self.send(mut con, ClientboundLightUpdate { x: pos.x, z: pos.z, light: light }, State.Play)
+            }
+        }
+    }
+
     // Sends the player the chunks due this tick that are ready, as `sendNextChunks` does, in as
     // many batches as the sender says, nearest first (D270). A chunk another player is still to
     // be sent is kept, so it's encoded once for them all.
@@ -115981,6 +116003,9 @@ impl Network {
             // And the single chunks a plugin asked for go first (D2669).
             con.player.sender.send_first_again(con.hooks.resend_chunks)
             con.hooks.resend_chunks.clear()
+        }
+        if not con.hooks.resend_light.is_empty() or con.player.sender.owes_light() {
+            self.send_light_again(mut con, d)
         }
         let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk, self.rig_trace != none)
         let (waited, lost) = self.levels[d].take_light_waited()

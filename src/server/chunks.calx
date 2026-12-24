@@ -318,6 +318,10 @@ pub struct ChunkSender {
     pending: LongOpenHashSet = LongOpenHashSet()
     // The chunks the client has that are to be sent once more, `send_again`, nearest first.
     again: Deque<i64> = Deque<i64>()
+    // The light the client is to be sent once more, `light_again`: what light hasn't been asked for
+    // yet, and what it has, with how much it has to have taken in by then.
+    light_new: List<LightAgain> = List<LightAgain>()
+    light_asked: List<(LightAgain, u64)> = List<(LightAgain, u64)>()
     pub gen: u64 = 1
     pub full_gen: u64 = 1
     pub change_seq: u64 = 0
@@ -527,6 +531,8 @@ impl ChunkSender {
     /// further than their view reaches.
     pub fn mark_all(mut self) {
         self.again.clear()
+        self.light_new.clear()
+        self.light_asked.clear()
         self.count += in_view_count(self.view)
         self.from = 0
         self.gen += 1
@@ -596,6 +602,43 @@ impl ChunkSender {
             if not keys.contains(k) { first.push_last(k) }
         }
         self.again = first
+    }
+
+    /// Queues the light in `asked`, one for each chunk, to be sent once more,
+    /// `connection_resend_light` (D2670).
+    pub fn light_again(mut self, asked: List<LightAgain>) {
+        for l in asked { add_light(mut self.light_new, l) }
+    }
+
+    /// Whether any light is still to be sent once more.
+    pub fn owes_light(self) -> bool {
+        return not self.light_new.is_empty() or not self.light_asked.is_empty()
+    }
+
+    /// The light to send now: what was asked for of light, `ask`, in an earlier tick, and which it
+    /// has taken in, `has`. Then light is asked for the rest, but for a chunk that still waits for
+    /// what was asked for before, so a block that changes each tick can't put it off. A chunk the
+    /// client no longer has is dropped.
+    pub fn next_light<L: LightSource>(mut self, lights: mut L) -> List<LightAgain> {
+        var out = List<LightAgain>()
+        var waiting = List<(LightAgain, u64)>()
+        for (l, after) in self.light_asked {
+            if not self.may_light(l) { continue }
+            if lights.has(l.pos(), after) { out.push(l) } else { waiting.push((l, after)) }
+        }
+        var left = List<LightAgain>()
+        for l in self.light_new {
+            if not self.may_light(l) { continue }
+            if waiting.any(|w| w.0.chunk == l.chunk) { left.push(l) } else { waiting.push((l, lights.ask(l.pos()))) }
+        }
+        self.light_asked = waiting
+        self.light_new = left
+        return out
+    }
+
+    fn may_light(self, l: LightAgain) -> bool {
+        let pos = l.pos()
+        return self.near(pos) and self.has(pos)
     }
 
     /// How many chunks the client has are still to be sent once more.
