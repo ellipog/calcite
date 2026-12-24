@@ -49,7 +49,7 @@ import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import world.chunk.{BlockStates, Chunk}
-import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
+import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
 import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, WHOLE_LOG_LINES, collect_effects, route}
@@ -283,6 +283,7 @@ fn capabilities() {
     inventory_effects()
     player_lookups()
     player_teleports()
+    player_moves_by()
     player_modes()
     player_messages()
     event_fields()
@@ -1315,6 +1316,63 @@ fn player_teleports() {
     let priced = h.begin(SCOPE_REGION, false, [])
     check(host.player_teleport_cost(priced, steve, spawn, 2) == STATUS_OK and host.player_teleport_cost(priced, steve, far, 2) == STATUS_OK, "paid moves accepted")
     check(collect_effects(priced_state, true).players == [PlayerChange.TeleportCost(player, spawn, 7, Fare.Levels(2)), PlayerChange.HandoffCost(player, far, 7, Fare.Levels(2))], "paid teleports capture reload epoch at enqueue time")
+    h.end()
+}
+
+// `player_move_by`: the distance travels with where it led when it was asked for, and the player's
+// turn and motion stay as they were.
+fn player_moves_by() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let other = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4 }, Placed { player: 3, dim: 0, x: 100, z: 0, simulation: 4 }]
+    var layout = Layout.new()
+    _ = layout.update(placed)
+    var bindings = Bindings.empty(none)
+    bindings.worlds = some(Shared([(overworld, String("minecraft:overworld"))]))
+    bindings.region = 1
+    bindings.region_world = overworld
+    bindings.owners = some(Shared(Owners.of_layout(layout, placed)))
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: overworld, x: 0.5, y: 64.0, z: 2.5 }, name: "Steve", region: 1, yaw: 30.0f32, pitch: 12.0f32 },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: overworld, x: 1600.0 }, name: "Alex", region: 2 },
+    ]))
+    var denied = HostBox.new("doors", CAPS_GRANTED & ~(1u64 << u64(CAP_WORLD_WRITE)), FEATURES_ALL)
+    _ = denied.attach(bindings)
+    let place: List<u8> = [0u8; 24]
+    let at = bytes_at(place)
+    let early = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_MOVE_BY, early, [player, at, 24]) == STATUS_MISSING_CAPABILITY, "moves need world_write")
+    denied.end()
+    var h = HostBox.new("doors", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    let steve = AbiHandle { raw: player }
+    var at_now = Location {}
+    let near = Vec3 { x: 3.0, y: 1.0, z: -4.0 }
+    let first = Location { world: overworld, x: 3.5, y: 65.0, z: -1.5, yaw: 30.0f32, pitch: 12.0f32 }
+    let second = Location { world: overworld, x: 6.5, y: 66.0, z: -5.5, yaw: 30.0f32, pitch: 12.0f32 }
+    check(host.player_move_by(ctx, steve, near) == STATUS_OK, "a move")
+    check(host.player_location(ctx, steve, mut at_now) == STATUS_OK and at_now == first, "a move shows inside the call: {at_now}")
+    check(host.player_move_by(ctx, steve, near) == STATUS_OK, "a second move")
+    check(host.player_location(ctx, steve, mut at_now) == STATUS_OK and at_now == second, "it goes on from the first: {at_now}")
+    check(host.player_move_by(ctx, other, near) == STATUS_OUT_OF_REGION, "a player of another region")
+    check(host.player_move_by(ctx, AbiHandle.make(HANDLE_PLAYER, 77, 1), near) == STATUS_STALE_HANDLE, "a missing player")
+    check(host.player_move_by(ctx, AbiHandle { raw: overworld }, near) == STATUS_BAD_HANDLE, "a world isn't a player")
+    for bad in [Vec3 { x: 0.0 / 0.0 }, Vec3 { y: 1.0 / 0.0 }, Vec3 { x: 30000000.0 }, Vec3 { y: -20000100.0 }] {
+        check(host.player_move_by(ctx, steve, bad) == STATUS_BAD_ARGUMENT, "a distance out of the world")
+    }
+    let away = Vec3 { x: 1600.0 }
+    check(host.player_move_by(ctx, steve, away) == STATUS_OK, "a move into another region")
+    check(host.player_location(ctx, steve, mut at_now) == STATUS_OK and at_now == second, "that one waits for its chunks")
+    let there = Location { world: overworld, x: 1606.5, y: 66.0, z: -5.5, yaw: 30.0f32, pitch: 12.0f32 }
+    check(collect_effects(state, true).players == [PlayerChange.MoveBy(player, near, first), PlayerChange.MoveBy(player, near, second), PlayerChange.HandoffBy(player, away, there)], "moves in order")
+    h.end()
+    _ = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(host.player_move_by(failed, steve, near) == STATUS_OK, "a move before a fault")
+    check(collect_effects(state, false).players.is_empty(), "a fault discards it")
     h.end()
 }
 

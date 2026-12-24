@@ -1216,6 +1216,25 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 
 Returnerar 0 vid framgång.
 
+## player_move_by
+
+Flyttar en spelare en sträcka i världen de är i, som `/tp @s ~100 ~ ~` gör. Klienten lägger till den till där den är just då och fortsätter gå och se sig omkring som förut, vilket `player_teleport` avbryter. I övrigt fungerar den som `player_teleport`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `by` | [`layout:Vec3`](types.md#vec3) | Hur långt längs varje axel. |
+
+Returnerar 0 vid framgång.
+
 ## players_known
 
 Alla med sparade data på den här servern, inloggade eller inte. Anropet läser filernas namn, så det är för en lista som någon bett om och inte för varje tick. En spelare som är här för första gången är inte med förrän spelaren har sparats.

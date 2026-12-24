@@ -1454,6 +1454,9 @@ pub enum PlayerChange {
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
+    // How far they're moved in their own world, and where that took them when it was asked for.
+    MoveBy(u64, Vec3, Location)
+    HandoffBy(u64, Vec3, Location)
     // A positive fare and submitting reload epoch travel with the request until the move succeeds.
     TeleportCost(u64, Location, u64, Fare)
     HandoffCost(u64, Location, u64, Fare)
@@ -3368,6 +3371,8 @@ impl Bindings {
             PlayerChange.Visibility(id, _, _, _, _) => id,
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Handoff(id, _) => if self.whole { id } else { return },
+            PlayerChange.MoveBy(id, _, _) => id,
+            PlayerChange.HandoffBy(id, _, _) => if self.whole { id } else { return },
             PlayerChange.SetExperience(id, _) => if self.whole { id } else { return },
             PlayerChange.Mode(id, _) => id,
             PlayerChange.Abilities(id, _) => id,
@@ -3415,9 +3420,11 @@ impl Bindings {
                 p.experience = some(status)
                 break
             }
-            let to = match change {
-                PlayerChange.Teleport(_, at) => at,
-                PlayerChange.Handoff(_, at) => at,
+            let (to, stops) = match change {
+                PlayerChange.Teleport(_, at) => (at, true),
+                PlayerChange.Handoff(_, at) => (at, true),
+                PlayerChange.MoveBy(_, _, at) => (at, false),
+                PlayerChange.HandoffBy(_, _, at) => (at, false),
                 _ => return,
             }
             if self.whole {
@@ -3435,9 +3442,11 @@ impl Bindings {
             p.snapshot.yaw = p.yaw
             p.snapshot.pitch = p.pitch
             // An absolute teleport clears motion but only settles non-gliding players.
-            p.snapshot.vx = 0.0
-            p.snapshot.vy = 0.0
-            p.snapshot.vz = 0.0
+            if stops {
+                p.snapshot.vx = 0.0
+                p.snapshot.vy = 0.0
+                p.snapshot.vz = 0.0
+            }
             if not p.gliding { p.snapshot.flags |= 1 }
             break
         }
@@ -7500,8 +7509,19 @@ fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
 }
 
 impl CoreHost {
-    // Moves the player to `to`, `player_teleport`'s, for `fare` where there's one above 0.
-    fn travel(self, player: AbiHandle, to: Location, fare: Fare?) -> i32 {
+    // Moves the player by `by` in the world they're in, `player_move_by`'s, as `travel` moves them
+    // to where that is now.
+    fn move_by(self, player: AbiHandle, by: Vec3) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if not (by.x.is_finite() and by.y.is_finite() and by.z.is_finite()) { return STATUS_BAD_ARGUMENT }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        let to = Location { world: p.info.world, x: p.info.x + by.x, y: p.info.y + by.y, z: p.info.z + by.z, yaw: p.yaw, pitch: p.pitch }
+        return self.travel(player, to, none, some(by))
+    }
+
+    // Moves the player to `to`, `player_teleport`'s, for `fare` where there's one above 0, or by
+    // `by`, which is where `to` came from.
+    fn travel(self, player: AbiHandle, to: Location, fare: Fare?, by: Vec3? = none) -> i32 {
         let world = AbiHandle { raw: to.world }
         if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
         let price = match fare {
@@ -7555,11 +7575,11 @@ impl CoreHost {
                 e.value.players.push(PlayerChange.HandoffCost(player.raw, to, epoch, fare!))
             }
         } else if local {
-            let change = PlayerChange.Teleport(player.raw, to)
+            let change = if let d = by { PlayerChange.MoveBy(player.raw, d, to) } else { PlayerChange.Teleport(player.raw, to) }
             if let current = mut s.value.bindings { current.project_player(change) }
             e.value.players.push(change)
         } else {
-            let change = PlayerChange.Handoff(player.raw, to)
+            let change = if let d = by { PlayerChange.HandoffBy(player.raw, d, to) } else { PlayerChange.Handoff(player.raw, to) }
             if let current = mut s.value.bindings { current.project_player(change) }
             e.value.players.push(change)
         }
@@ -8733,6 +8753,10 @@ impl HostV1 for CoreHost {
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
         return self.travel(player, to, none)
+    }
+
+    fn player_move_by(mut self, ctx: CtxToken, player: AbiHandle, by: Vec3) -> i32 {
+        return self.move_by(player, by)
     }
 
     fn player_teleport_cost(mut self, ctx: CtxToken, player: AbiHandle, to: Location, levels: i32) -> i32 {

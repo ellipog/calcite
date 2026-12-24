@@ -1216,6 +1216,25 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 
 Returns 0 on success.
 
+## player_move_by
+
+Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client adds it to wherever it is by then, and keeps walking and looking around as it was, which `player_teleport` stops. Otherwise it works like `player_teleport`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `by` | [`layout:Vec3`](types.md#vec3) | How far along each axis. |
+
+Returns 0 on success.
+
 ## players_known
 
 Everybody with saved data on this server, online or not. It reads the names of the files, so it's for a list somebody asked for and not for every tick. A player who's here for the first time isn't in it until they're saved.

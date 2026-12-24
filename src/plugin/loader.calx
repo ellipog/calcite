@@ -46,7 +46,7 @@ import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, Departures, GivenLine, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
-import plugin.services.{Delivery, Finder, Firing, Follows, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
+import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIND_BYTES, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.tcp_listen.{ListenOn, PortNote}
@@ -74,7 +74,7 @@ import plugin.between.{Between}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
-import plugin.abi_v1.{Location, Uuid as PluginUuid}
+import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, LOG_BYTES, LOG_LINES, INVENTORY_SERIAL_MASK, InventoryChange, LogLine, NetCall, PlayerChange, PlayerItems, WHOLE_LOG_BYTES, WHOLE_LOG_LINES, collect_effects, frame_event, log_lines, ordered_players, CallAside}
 import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, Placed, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
@@ -3549,6 +3549,73 @@ fn a_message_skipped_for_time_comes_the_next_tick() {
 }
 
 @test
+fn many_small_messages_are_spread_over_ticks_with_no_fault() {
+    var rx = Receiver<u64>()
+    var host = mail_host("spread-mail", rx.sender())
+    host.use_set_clock()
+    // 300 of 0.13 ms are 39 ms, on a budget of 10.
+    assert(host.set_call_time("mail", 130000, 0))
+    for channel in 0u32..300 { host.mail.push_last(letter(channel)) }
+    var got = List<u64>()
+    for tick in 1i64..6 {
+        host.new_tick()
+        host.global_services(tick, tick, 0, Snapshot {})
+        let now = all_got(mut rx)
+        assert(now.len() == (if tick < 5 { 70usize } else { 20 }), "tick {tick} hands over {now.len()}")
+        got.extend(now)
+    }
+    assert(got.len() == 300)
+    for (i, channel) in got.enumerate() { assert(channel == u64(i), "{channel} came as number {i}") }
+    assert(host.plugins[0].guard.faults == 0, "{host.plugins[0].guard.faults} faults")
+    // One that takes nearly all of the budget still comes each tick, and one past it is a fault.
+    assert(host.set_call_time("mail", 9500000, 0))
+    for channel in 0u32..2 { host.mail.push_last(letter(channel)) }
+    for tick in 6i64..8 {
+        host.new_tick()
+        host.global_services(tick, tick, 0, Snapshot {})
+        assert(all_got(mut rx).len() == 1, "one a tick")
+    }
+    assert(host.plugins[0].guard.faults == 0)
+    assert(host.set_call_time("mail", 10500000, 0))
+    host.mail.push_last(letter(1))
+    host.new_tick()
+    host.global_services(8, 8, 0, Snapshot {})
+    assert(host.plugins[0].guard.faults == 1, "a slow handler is still a fault")
+}
+
+@test
+fn a_plugin_far_behind_on_messages_is_told_of_its_faults() {
+    var rx = Receiver<u64>()
+    var host = mail_host("behind-mail", rx.sender())
+    host.use_set_clock()
+    // Each takes nearly all of a budget of 10 ms, so it hands over one a tick, and what waits only shrinks
+    // by one.
+    assert(host.set_call_time("mail", 9500000, 0))
+    for channel in 0..MAX_BEHIND + 2 { host.mail.push_last(letter(u32.wrap(channel))) }
+    host.new_tick()
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(all_got(mut rx) == [0] and host.late.len() == MAX_BEHIND + 1 and host.plugins[0].guard.faults == 0, "{host.late.len()} wait")
+    host.new_tick()
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(host.plugins[0].guard.faults == 1, "{host.plugins[0].guard.faults} faults with too many waiting")
+    // Fewer wait again, so the rest come one a tick without a fault.
+    assert(host.late.len() == MAX_BEHIND - 1, "{host.late.len()} wait after two more")
+    _ = all_got(mut rx)
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    assert(all_got(mut rx).len() == 1 and host.plugins[0].guard.faults == 1, "one a tick once it catches up")
+    // A few large ones take the same room.
+    host.drop_services(String("mail"))
+    for channel in 0u32..4 { host.mail.push_last(letter(channel, MAX_RETAINED_BYTES / 4)) }
+    host.new_tick()
+    host.global_services(4, 4, 0, Snapshot {})
+    assert(host.late.len() == 3 and host.plugins[0].guard.faults == 1, "{host.late.len()} large ones wait")
+    host.new_tick()
+    host.global_services(5, 5, 0, Snapshot {})
+    assert(host.plugins[0].guard.faults == 2, "{host.plugins[0].guard.faults} faults with too many bytes waiting")
+}
+
+@test
 fn messages_waiting_for_time_are_bounded() {
     var rx = Receiver<u64>()
     var host = mail_host("much-mail", rx.sender())
@@ -4235,6 +4302,8 @@ pub struct PluginHost {
     late: List<Delivery> = []
     late_bytes: usize = 0
     late_full: bool = false
+    // Whether half of the room for them was taken as this tick began.
+    late_crowded: bool = false
     // The players whose plugin data is loaded, as of the last tick.
     present: Map<Uuid, u64> = Map<Uuid, u64>()
     dimensions: List<(u64, String)> = []
@@ -6502,7 +6571,11 @@ impl PluginHost {
                 continue
             }
             // The barrier makes it, and only calls in the server scope see it till then.
-            let moves = if let PlayerChange.Handoff(_, _) = change { whole } else { false }
+            let moves = match change {
+                PlayerChange.Handoff(_, _) => whole,
+                PlayerChange.HandoffBy(_, _, _) => whole,
+                _ => false,
+            }
             if moves { self.waiting_moves.push(change.copy()) } else { self.bindings.project_player(change) }
             self.player_changes.push((owner, change.copy()))
         }
@@ -7712,8 +7785,12 @@ impl PluginHost {
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
         if self.late.is_empty() { self.late_full = false }
+        self.late_crowded = self.late.len() >= MAX_BEHIND or self.late_bytes >= MAX_BEHIND_BYTES
         // They go ahead of what was sent since, so each sender's messages stay in order.
-        while let d = self.late.pop() { self.mail.push_first(d) }
+        while let d = self.late.pop() {
+            if let i = self.find(d.message.plugin) { self.plugins[i].guard.behind = true }
+            self.mail.push_first(d)
+        }
         self.late_bytes = 0
         if not self.unload_prepared { self.publish_changes(false) }
     }
@@ -9218,7 +9295,18 @@ impl PluginHost {
             return
         }
         let scope = if d.message.target == Target.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
+        // Many small messages in a tick aren't one slow handler: after the tick's first, the rest
+        // wait once a tenth of the budget is left, before one of them takes the plugin over it. The
+        // call's record has it as one skipped, so a replay skips the same. Not for a plugin that's behind
+        // while half the room is taken: what waits would only grow until messages are dropped, also those
+        // of others, so it's told of its faults.
+        let keeps_up = not (self.late_crowded and self.plugins[i].guard.behind)
+        let puts_off = keeps_up and self.plugins[i].guard.mailed and not self.plugins[i].guard.waits and not self.plugins[i].guard.tick_below_percent(90)
+        if puts_off { self.plugins[i].guard.waits = true }
         let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        // Only what was set here, as the call itself can use up the time for holding the tick.
+        if puts_off { self.plugins[i].guard.waits = false }
+        if out.ran { self.plugins[i].guard.mailed = true }
         self.clear_region()
         if self.out_of_time(i, out) { self.hold(d) }
     }
@@ -9754,6 +9842,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
         none => -1,
     }
     inst.time_by_fuel(forced != none, fuel)
+    inst.over_after(guard.call_limits(Budget.Worldgen, ms).1)
     inst.excluded_time(init_clock, cpu_clock)
     var epoch = false
     match inst.call_export(mut host, EXPORT_ON_CALL, [token, u64(CALL_KIND_PROVIDER), target, u64(bytes)], u32.wrap(ms)) {
@@ -9764,6 +9853,7 @@ fn wasm_worker_call_with_clock(guard: mut Guard, api: own dyn HostV1, inst: mut 
         },
     }
     inst.time_by_fuel(false, -1)
+    inst.over_after(0)
     inst.excluded_time(0, 0)
     guard.end_call()
     let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
@@ -11166,7 +11256,7 @@ impl PluginHost {
 /// The network borrows the same loader that runs global callbacks and owns the guards.
 pub struct Driver {
     pub host: PluginHost
-    pub handoffs: List<(usize, u64, Location, u64, Fare?)> = []
+    pub handoffs: List<(usize, u64, Location, u64, Fare?, Vec3?)> = []
     pub disabled_during_dispatch: bool = false
     state: u32 = 0
     // The packet the server sends that the calls are for, or none for what a client sends

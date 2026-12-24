@@ -1216,6 +1216,25 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 
 成功时返回 0。
 
+## player_move_by
+
+让玩家在其所在的世界中移动一段距离，与 `/tp @s ~100 ~ ~` 相同。客户端会把这段距离加到它当时所在的位置上，并照常继续行走和转动视角，而 `player_teleport` 会使其中断。其他方面与 `player_teleport` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `by` | [`layout:Vec3`](types.md#vec3) | 沿每个轴移动的距离。 |
+
+成功时返回 0。
+
 ## players_known
 
 在此服务器上有存档数据的所有人，不论是否在线。它会读取文件名，因此适合有人请求的列表，而不是每个 tick 都调用。第一次来的玩家在保存之前不会出现。

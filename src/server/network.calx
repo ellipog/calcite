@@ -340,7 +340,7 @@ import std.fs.{Kind as FsKind, kind as fs_kind}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
-import storage.world.{join as join_path, read_compressed, write_compressed}
+import storage.world.{FirstLevel, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
 import server.i18n.{log_world_folder_slow}
 import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
@@ -1255,8 +1255,6 @@ struct Connection {
     // them.
     tab_order: i32 = 0
     sleep_ignored: bool = false
-    // What their client says it is, `minecraft:brand`.
-    brand: String? = none
 }
 
 // Whether `c` counts against `pending-connections-per-address`: its player hasn't joined, and its
@@ -11036,6 +11034,7 @@ impl ScheduledPacket {
                 Inbound.Play(PlayIn.KeepAlive(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.Pong(_)) => some(c.copy()),
                 Inbound.Play(PlayIn.ChunkBatchReceived(_)) => some(c.copy()),
+                Inbound.About(_) => some(c.copy()),
                 _ => none,
             },
             _ => none,
@@ -11079,6 +11078,8 @@ fn scheduled_packet_audit_buckets() {
 enum Inbound {
     Configuration(ConfigurationIn)
     Play(PlayIn)
+    // What a client says of itself in a custom payload, `about_client`, in either state.
+    About(ServerboundCustomPayload)
 }
 
 fn read_be_u64(b: List<u8>, off: usize) -> u64 {
@@ -12496,6 +12497,8 @@ pub struct Network {
     // The world's saved data, `data`, which command storage is read from as it's first asked
     // for, and which a replay hasn't (CAL-165).
     data_files: SavedFiles? = none
+    // What ends once the start's `level.dat` is written, `save_first`.
+    first_level: Receiver<bool>? = none
     // The world's `generated` folder, where structure blocks' templates are written and read,
     // `LevelResource.GENERATED_DIR` (CAL-415).
     generated_folder: String? = none
@@ -17264,6 +17267,35 @@ impl Network {
             ok(waker) => self.saving = some(Saving.start(players, world, waker, coalesce)),
             err(_) => self.logs.push(Entry.error("Can't save the world: there's nothing to wake the server's poll with")),
         }
+    }
+
+    /// Has the saver write the start's `level.dat` before anything else, so it's handed over as soon as
+    /// `open_saving` has started the saver (CAL-3152).
+    pub fn save_first(mut self, level: own FirstLevel) {
+        if let saving = mut self.saving {
+            self.first_level = some(level.written())
+            saving.first(level)
+        } else {
+            level.write(mut self.logs)
+        }
+    }
+
+    /// Waits till the `level.dat` that `save_first` was given is written, as what this thread writes to
+    /// the world itself comes after it (CAL-3152). There's nothing to wait for from then on.
+    pub fn wait_first_level(mut self) {
+        if let level = mut self.first_level { _ = level.wait() }
+    }
+
+    /// What the saver logged as it wrote the `level.dat` that `save_first` was given, which it waits for:
+    /// for a start that fails, as nothing else takes that in then.
+    pub fn first_level_lines(mut self) -> List<Entry> {
+        var lines = List<Entry>()
+        if self.first_level == none { return lines }
+        if let saving = mut self.saving {
+            saving.wait()
+            for logged in saving.take_done() { lines.extend(logged) }
+        }
+        return lines
     }
 
     pub fn defer_worlds(mut self, reasons: own Map<String, String>) {
@@ -39456,6 +39488,8 @@ impl Network {
         if self.players != none {
             let legacy = self.legacy_stats_path(profile.name)
             self.wait_player_saves(profile.id, legacy)
+            // A file that can't be read is copied.
+            self.wait_first_level()
         }
         let waiting = if let saving = mut self.saving { saving.waiting_player(profile.id) } else { List<u8>() }
         if let files = self.players {
@@ -39543,11 +39577,11 @@ impl Network {
             // Plugin channels go to the plugins that registered them; pongs and custom click
             // actions are for plugins, so far.
             ConfigurationIn.CustomPayload(c) => {
-                if not self.accept_debug_payload(mut con, c) { return false }
                 // What it announces is kept for any plugin that opens a channel later.
                 if self.net_hooks.active() or is_channel_list(c.channel.to_string()) {
                     self.plugin_payload(mut con, PROTOCOL_STATE_CONFIGURATION, c, millis(now))
                 }
+                self.schedule_about(con, c)
                 return not con.closing
             },
             ConfigurationIn.Pong(_) => return true,
@@ -44213,6 +44247,7 @@ impl Network {
             // Later callbacks already saw these accepted changes before any disabling fault.
             let projected = match change {
                 PlayerChange.Teleport(_, _) => true,
+                PlayerChange.MoveBy(_, _, _) => true,
                 PlayerChange.Mode(_, _) => true,
                 PlayerChange.Abilities(_, _) => true,
                 PlayerChange.Food(_, _) => true,
@@ -47066,6 +47101,7 @@ impl Network {
     }
 
     fn start_anvil_worker(mut self) {
+        self.wait_first_level()
         if self.anvil_worker == none {
             let inbox = Receiver<AnvilJob>()
             let replies = Receiver<(u64, u64, PreparedAnvil)>()
@@ -47504,6 +47540,8 @@ impl Network {
                 con.keep_alive_pending = false
                 con.registry_configuring = true
                 con.outbound = State.Configuration
+                // An older client a plugin translates may say its brand again as it logs in (CAL-3047).
+                con.debug_info = ClientDebugInfo()
                 self.registry_join_gate = true
             }
             self.put_conn(slot, con)
@@ -49603,7 +49641,8 @@ impl Network {
         }
         self.logs.extend(lines)
         lines = []
-        dim.guards = read_saved_guards(files, dim.id.to_string(), self.locale, mut self.link, mut lines)
+        var written: FirstLevel? = none
+        dim.guards = read_saved_guards(files, dim.id.to_string(), self.locale, mut self.link, mut lines, mut written)
         self.logs.extend(lines)
         lines = []
         if let data = self.dynamic_saved(files, raids_id(), mut lines) { dim.raids = Raids.load(data, mut lines, mut self.world.raid_seeds) }
@@ -52572,7 +52611,7 @@ impl Network {
         out.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(slot, con.accepted).raw)))
         out.insert(String("transferred"), Tag.Byte(if con.transferred { 1 } else { 0 }))
         if let from = con.peer { out.insert(String("port"), Tag.Int(i32(from.port))) }
-        if let name = con.brand { out.insert(String("brand"), Tag.Str(name.copy())) }
+        if let name = con.debug_info.brand { out.insert(String("brand"), Tag.Str(name.copy())) }
         if let mode = con.player.previous_mode { out.insert(String("previous_mode"), Tag.Str(mode.name())) }
         if con.peer != none { out.insert(String("raw_address"), Tag.Str(addr_string(con.peer))) }
         out.insert(String("health_scale"), Tag.Float(con.kept_scale))
@@ -54302,17 +54341,18 @@ impl Network {
             let slot = self.plugin_teleport_slot(raw) else continue
             if self.connections[slot]!.value!.player.plugin_entity == target { self.plugin_handoff(raw, to, plugin: plugin) }
         }
-        var pending = List<(usize, u64, PluginLocation, u64, Fare?)>()
+        var pending = List<(usize, u64, PluginLocation, u64, Fare?, AbiVec3?)>()
         if let driver = mut self.driver.value {
             if driver.handoffs.is_empty() { return }
             pending = driver.handoffs.copy()
             driver.handoffs.clear()
         }
-        for (owner, raw, to, epoch, fare) in pending {
+        for (owner, raw, to, epoch, fare, by) in pending {
             if not self.plugin_enabled(owner) { continue }
             if fare != none and not self.travel_authorized(owner, epoch) { continue }
             let name = self.plugin_named(owner)
-            self.plugin_handoff(raw, to, if let f = fare { some((owner, epoch, f)) } else { none }, name)
+            let there = self.moved_by(raw, to, by) else continue
+            self.plugin_handoff(raw, there, if let f = fare { some((owner, epoch, f)) } else { none }, name, by)
         }
     }
 
@@ -54321,7 +54361,19 @@ impl Network {
         return driver.host.can_charge_travel(owner, epoch)
     }
 
-    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "") {
+    // Where `by` takes the player from where they are now, turned as they are, or `to` where
+    // there's no `by`. Nowhere if they aren't in the world it was asked for any more.
+    fn moved_by(self, raw: u64, to: PluginLocation, by: AbiVec3?) -> PluginLocation? {
+        let d = by else return some(to)
+        let slot = self.plugin_teleport_slot(raw) else return none
+        let held = self.connections[slot] else return none
+        let c = held.value else return none
+        // They went to another world while the move waited, and the distance was one in this one.
+        if self.plugin_world_handle(c.player.dim) != to.world { return none }
+        return some(PluginLocation { world: to.world, x: c.player.x + d.x, y: c.player.y + d.y, z: c.player.z + d.z, yaw: c.player.y_rot, pitch: c.player.x_rot })
+    }
+
+    fn plugin_handoff(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "", by: AbiVec3? = none) {
         let d = self.plugin_world_slot(to.world) else return
         let slot = self.plugin_teleport_slot(raw) else return
         let bounds = if let cx_cb_29251 = self.connections[slot] {
@@ -54345,14 +54397,18 @@ impl Network {
         }
         if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
-        self.plugin_teleport(raw, to, charge, plugin)
+        self.plugin_teleport(raw, to, charge, plugin, by)
     }
 
-    fn plugin_teleport(mut self, raw: u64, to: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "") {
+    // Moved by a distance, `by`, all of `Relative`'s bits are set, as `/tp ~1 ~ ~` has them, so the
+    // client adds it to its own place and keeps its turn and its motion (CAL-3224).
+    fn plugin_teleport(mut self, raw: u64, asked: PluginLocation, charge: (usize, u64, Fare)? = none, plugin: String = "", by: AbiVec3? = none) {
         let slot = self.plugin_teleport_slot(raw) else return
         if self.connections[slot]!.value!.player.waiting_for_respawn { return }
+        let to = self.moved_by(raw, asked, by) else return
         let d = self.plugin_world_slot(to.world) else return
-        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge, plugin: plugin) { return }
+        let relatives = if by != none { 511 } else { 0 }
+        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, relatives, to.yaw, to.pitch, none, false, true, cause: TELEPORT_CAUSE_PLUGIN, charge: charge, plugin: plugin) { return }
     }
 
     fn plugin_at(self, id: String) -> usize? {
@@ -54516,17 +54572,24 @@ impl Network {
                 let name = self.plugin_named(owner)
                 self.plugin_teleport(raw, to, plugin: name)
             },
+            PlayerChange.MoveBy(raw, by, to) => {
+                let name = self.plugin_named(owner)
+                self.plugin_teleport(raw, to, plugin: name, by: some(by))
+            },
+            PlayerChange.HandoffBy(raw, by, to) => {
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none, some(by))) }
+            },
             PlayerChange.TeleportCost(raw, to, epoch, fare) => {
                 if not self.travel_authorized(owner, epoch) { return }
                 let name = self.plugin_named(owner)
                 self.plugin_teleport(raw, to, some((owner, epoch, fare)), name)
             },
             PlayerChange.Handoff(raw, to) => {
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none)) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, 0, none, none)) }
             },
             PlayerChange.HandoffCost(raw, to, epoch, fare) => {
                 if not self.travel_authorized(owner, epoch) { return }
-                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, some(fare))) }
+                if let driver = mut self.driver.value { driver.handoffs.push((owner, raw, to, epoch, some(fare), none)) }
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
@@ -55589,7 +55652,7 @@ impl Network {
             channels: con.hooks.client_channel_list(),
             information: some(con.information.copy()),
             transferred: con.transferred,
-            brand: con.brand.copy(),
+            brand: con.debug_info.brand.copy(),
             mods: con.debug_info.lists.copy(),
         }
     }
@@ -55980,17 +56043,36 @@ impl Network {
         self.send_bytes_as(mut con, tags, false)
     }
 
-    fn accept_debug_payload(mut self, con: mut Connection, c: ServerboundCustomPayload) -> bool {
-        if c.channel.namespace == "minecraft" and c.channel.path == "brand" {
-            var r = Reader.new(c.payload.copy())
-            if let ok(name) = r.string(32767) { con.brand = some(name) }
-            return true
+    // Leaves what `c` says of `con`'s client for the next tick, in turn with what else it sent, as
+    // vanilla's `handleCustomPayload` does since 26.4 (CAL-3047). It drops every other channel, and
+    // plugins have had theirs by now, as it was read.
+    fn schedule_about(mut self, con: Connection, c: ServerboundCustomPayload) {
+        if con.closing or not about_client(c) {
+            return
         }
-        if c.channel.namespace != "minecraft" or c.channel.path != "mod_list" { return true }
+        self.scheduled.push_last(Scheduled { conn: Conn.from_id(con.conn.id()), packet: ScheduledPacket.Other(Box(Inbound.About(c.copy()))) })
+    }
+
+    // `handleCustomPayload` of what `c` says of `con`'s client: its brand, or its mods. A second
+    // brand, or a mod's property given twice, fails and ends the connection. False where it did.
+    fn client_about(mut self, con: mut Connection, c: ServerboundCustomPayload) -> bool {
         var reader = Reader.new(c.payload.copy())
-        let mods = ModListPayload.read(mut reader)!
-        if let err(problem) = con.debug_info.append(mods) {
-            self.packet_failed(mut con, "custom_payload", String("serverbound/minecraft:custom_payload"), "java.lang.IllegalStateException: {escape_log_text(problem)}")
+        var packet = String("serverbound/minecraft:custom_payload")
+        var failed: String? = none
+        if c.channel.path == "brand" {
+            let brand = reader.string(32767)!
+            packet = "ServerboundCustomPayloadPacket[payload=BrandPayload[brand={escape_log_text(brand)}]]"
+            if let err(problem) = con.debug_info.set_brand(brand) {
+                failed = some(problem)
+            }
+        } else {
+            let mods = ModListPayload.read(mut reader)!
+            if let err(problem) = con.debug_info.append(mods) {
+                failed = some(problem)
+            }
+        }
+        if let problem = failed {
+            self.packet_failed(mut con, "custom_payload", packet, "java.lang.IllegalStateException: {escape_log_text(problem)}")
             return false
         }
         return true
@@ -63574,6 +63656,7 @@ impl Network {
         }
         let file = "{folder}/{namespace}/structure/{path}.nbt"
         let parent = file[..file.len() - last_part(file).len() - 1]
+        self.wait_first_level()
         let written = match make_dir_all(parent) {
             ok => match write_compressed(template_tag(f, t.value), file.copy()) {
                 ok => true,
@@ -132200,7 +132283,6 @@ impl Network {
             // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
             // tick waits for (CAL-1345).
             PlayIn.CustomPayload(c) => {
-                if not self.accept_debug_payload(mut con, c) { return false }
                 if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
                     return self.local_chat(mut con, c.payload)
                 }
@@ -132221,6 +132303,7 @@ impl Network {
                     self.live_payload(mut con, c.channel, c.payload)
                     if con.closing { return false }
                 }
+                self.schedule_about(con, c)
                 if self.world.settings.rig_gate {
                     if let n = gate_ack(c.channel.namespace.copy(), c.channel.path.copy()) {
                         if n > con.times_read {
@@ -141620,6 +141703,7 @@ impl Network {
                 ScheduledPacket.Other(bx) => match bx.value {
                     Inbound.Play(_) => true,
                     Inbound.Configuration(_) => false,
+                    Inbound.About(_) => false,
                 },
                 _ => true,
             }
@@ -141770,6 +141854,10 @@ impl Network {
                         },
                         ScheduledPacket.Other(bx) => match bx.value {
                             Inbound.Configuration(p) => self.configuration_packet(mut con, p, now),
+                            Inbound.About(c) => {
+                                is_play = con.phase == Phase.Play
+                                self.client_about(mut con, c)
+                            },
                             Inbound.Play(p) => {
                                 is_play = true
                                 self.client_play_packet(mut con, p, now)
@@ -144762,6 +144850,7 @@ impl Network {
         let pack: List<Member> = [Member { key: String("description"), value: given }, Member { key: String("min_format"), value: lowest }, Member { key: String("max_format"), value: Json.Number("{DATA_PACK_MAJOR}") }]
         let top: List<Member> = [Member { key: String("pack"), value: Json.Object(pack) }]
         let text = pretty_plain(Json.Object(top))
+        self.wait_first_level()
         let made = match make_dir(folder) {
             ok => match make_dir(join_path(folder, String("data"))) {
                 ok => match write_bytes(join_path(folder, String("pack.mcmeta")), text.to_bytes()) {
@@ -188201,7 +188290,13 @@ fn answers_task(p: Inbound) -> bool {
             _ => false,
         },
         Inbound.Play(_) => false,
+        Inbound.About(_) => false,
     }
+}
+
+// Whether `c` says something of the client that vanilla's server takes in, its brand or its mods.
+fn about_client(c: ServerboundCustomPayload) -> bool {
+    return c.channel.namespace == "minecraft" and (c.channel.path == "brand" or c.channel.path == "mod_list")
 }
 
 // Whether `p` ends configuration, after which vanilla reads nothing more until it's run, as its
@@ -188243,8 +188338,9 @@ fn chat_only_string(r: mut Reader) ! DecodeError {
 
 // Whether vanilla's game listener hands `p` to the server thread to run as the next tick starts:
 // all but chat and commands, which it checks as they're read and runs as tasks of their own
-// between ticks, chat's acknowledgements, the keep-alive, pongs, plugin channels and cookies
-// (CAL-150).
+// between ticks, chat's acknowledgements, the keep-alive, pongs and cookies (CAL-150). It hands
+// over custom payloads too since 26.4; here only what it takes in of them goes there,
+// `schedule_about`, as plugins get theirs as they're read (CAL-3047).
 fn on_server_thread_play(p: PlayIn) -> bool {
     return match p {
         PlayIn.Chat(_) => false,
@@ -196197,6 +196293,31 @@ fn keep_all_respawn_drops_transient_gear_effects() {
     let Tag.List(kept) = saved["active_effects"] else panic("missing saved active_effects")
     assert(kept.len() == 1 and kept[0].to_snbt().contains("regeneration") and not kept[0].to_snbt().contains("speed"))
     server.put_conn(slot, c)
+}
+
+// A move by a distance counts from where the player is once it's made, and there's none for one who
+// went to another world while it waited for its chunks (CAL-3224).
+@test
+fn a_waiting_move_by_a_distance_is_only_for_its_world() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    let player = plugin_player(c)
+    c.player.y_rot = 30.0f32
+    server.put_conn(slot, c)
+    let by = AbiVec3 { x: 100.0, y: 1.0, z: -20.0 }
+    let world = server.plugin_world_handle(0)
+    // where that led when it was asked for, before the player walked on to x 8
+    let asked = PluginLocation { world: world, x: 105.0, y: 65.0, z: -12.0 }
+    assert(server.moved_by(player, asked, some(by)) == some(PluginLocation { world: world, x: 108.0, y: 65.0, z: -12.0, yaw: 30.0f32 }))
+    assert(server.moved_by(player, asked, none) == some(asked), "a teleport is to a place")
+    let elsewhere = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, x: 105.0, y: 65.0, z: -12.0 }
+    assert(server.moved_by(player, elsewhere, some(by)) == none, "the player is in another world by now")
+    server.plugin_teleport(player, elsewhere, by: some(by))
+    let cur = server.take_conn(slot)!
+    assert(cur.player.x == 8.0 and cur.player.y == 64.0 and cur.player.z == 8.0, "they stay where they are")
+    server.put_conn(slot, cur)
 }
 
 @test

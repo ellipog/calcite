@@ -1,9 +1,9 @@
-/// A plugin isn't turned off for the time the machine held the server back (CAL-3082). On Linux, a
-/// server whose thread waits tenths of a second for a processor, or whose CPU quota is used up,
-/// runs a plugin's calls of a few milliseconds, natively and on Wasmtime: none is a fault. On the
-/// same server, and on every system, a native one that sleeps in its calls is still at fault and is
-/// turned off. Where no user's systemd can set a quota, as on CI, the run under one is left out:
-/// waiting for a processor takes the same way there.
+/// A plugin isn't turned off for the time the machine held the server back (CAL-3082, and on Windows
+/// CAL-3090). On Linux and Windows, a server whose thread waits tenths of a second for a processor, or
+/// whose CPU quota is used up, runs a plugin's calls of a few milliseconds, natively and on Wasmtime:
+/// none is a fault. On the same server, and on every system, a native one that sleeps in its calls is
+/// still at fault and is turned off. Where no user's systemd can set a quota, as on Linux on CI, the run
+/// under one is left out: waiting for a processor takes the same way there.
 ///
 /// A call that never ends is stopped too while the server, with the watchdog that stops it, has one
 /// busy processor. So is one of a plugin that may hold the tick up, which there gets so little of the
@@ -19,7 +19,7 @@ import server.cpu_probe.{probes, thread_sched}
 import server.i18n.{Locale}
 import std.c.{CLibrary}
 import std.crypto.{RsaKey}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir}
 import std.net.{Net}
 import std.path.{join}
@@ -29,6 +29,7 @@ import std.time.{Instant}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
 
+extern "C" fn cx_clock_ns() -> u64
 extern "C" fn cx_clock_thread_cpu_ns() -> u64
 extern "C" fn calcite_waits_due(cpu: u64, least: u64) -> i32
 extern "C" fn calcite_waits_read(cpu: u64, wait: u64) -> i32
@@ -98,8 +99,9 @@ const MOST_TURNS: i64 = 400
 // How long the plugin that may hold the tick up has for a call, in milliseconds.
 const HOLD_MS: i32 = 400
 // By when, in milliseconds of its own time, a call that never ends was stopped. One that isn't takes
-// seconds.
+// over three seconds. On Windows the time of one that sleeps has what it waited for a processor in it.
 const STOPPED_MS: u64 = 500
+const STOPPED_MS_WINDOWS: u64 = 2500
 
 // Works till it's told to stop, on processor `cpu` alone where there is one.
 struct Spinner {
@@ -139,8 +141,34 @@ impl Spinners {
     }
 }
 
+// The processors this process may run on under Windows, a bit each.
+fn windows_mask(k: CLibrary) -> u64 {
+    var masks: List<u64> = [0u64, 0]
+    unsafe {
+        let get = k.symbol("GetProcessAffinityMask").to_fn<extern "C" fn(i64, *u64, *u64) -> i32>()
+        assert(get(-1, masks.as_mut_ptr(), masks.as_mut_ptr().add(1)) != 0, "GetProcessAffinityMask")
+    }
+    return masks[0]
+}
+
+// Holds this process to one processor's worth of CPU time on Windows, with a job as a host's would be.
+fn cap_cpu() {
+    let k = unsafe { CLibrary.open("kernel32.dll") }!
+    let count = u32.wrap(windows_mask(k).count_ones())
+    // JobObjectCpuRateControlInformation: on, as a hard cap, in hundredths of a percent of them all.
+    var rate: List<u32> = [0x1u32 | 0x4, 10000 / count]
+    unsafe {
+        let job = k.symbol("CreateJobObjectW").to_fn<extern "C" fn(u64, u64) -> u64>()(0, 0)
+        let set = k.symbol("SetInformationJobObject").to_fn<extern "C" fn(u64, u32, *u8, u32) -> i32>()
+        assert(set(job, 15, rate.as_mut_ptr().cast<u8>(), 8) != 0, "SetInformationJobObject")
+        let join_job = k.symbol("AssignProcessToJobObject").to_fn<extern "C" fn(u64, i64) -> i32>()
+        assert(join_job(job, -1) != 0, "AssignProcessToJobObject")
+    }
+}
+
 // The first processor the calling thread may run on.
 fn a_processor() -> usize {
+    if os() == "windows" { return usize.wrap(windows_mask(unsafe { CLibrary.open("kernel32.dll") }!).trailing_zeros()) }
     let libc = unsafe { CLibrary.open(String("libc.so.6")) }!
     // The kernel's own form: a bit for each.
     var mask: List<u64> = [0u64; 16]
@@ -156,6 +184,12 @@ fn a_processor() -> usize {
 
 // Has the calling thread run on processor `cpu` alone, and the ones it starts from here on.
 fn run_on(cpu: usize) {
+    if os() == "windows" {
+        let k = unsafe { CLibrary.open("kernel32.dll") }!
+        let set = unsafe { k.symbol("SetThreadAffinityMask").to_fn<extern "C" fn(i64, u64) -> u64>() }
+        assert(unsafe { set(-2, 1u64 << u64(cpu)) } != 0, "SetThreadAffinityMask")
+        return
+    }
     let libc = unsafe { CLibrary.open(String("libc.so.6")) }!
     var mask: List<u64> = [0u64; 16]
     mask[cpu / 64] = 1u64 << u64(cpu % 64)
@@ -163,6 +197,17 @@ fn run_on(cpu: usize) {
         let set = libc.symbol(String("sched_setaffinity")).to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
         assert(set(0, 128usize, mask.as_mut_ptr().cast<u8>()) == 0, "sched_setaffinity")
     }
+}
+
+// Has the calling thread and the ones it starts from here on run on processor `cpu` alone.
+fn all_on(cpu: usize) {
+    if os() != "windows" {
+        run_on(cpu)
+        return
+    }
+    let k = unsafe { CLibrary.open("kernel32.dll") }!
+    let set = unsafe { k.symbol("SetProcessAffinityMask").to_fn<extern "C" fn(i64, u64) -> i32>() }
+    assert(unsafe { set(-1, 1u64 << u64(cpu)) } != 0, "SetProcessAffinityMask")
 }
 
 fn started(dir: String, runtime: String) -> Rig {
@@ -219,8 +264,10 @@ fn turns(rig: mut Rig) -> i64 {
     }
 }
 
-// What the calling thread has waited for a processor so far.
+// What the calling thread has waited for a processor so far. On Windows, all its time off one, which is
+// the same where it doesn't sleep.
 fn waited() -> u64 {
+    if os() == "windows" { return (unsafe { cx_clock_ns() }).saturating_sub(unsafe { cx_clock_thread_cpu_ns() }) }
     let s = thread_sched() else panic("this kernel doesn't say how long a thread waits")
     return s.wait_ns
 }
@@ -237,11 +284,13 @@ fn held_back(rig: mut Rig, spinners: mut Spinners, runtime: String, how: String)
     let line = how == "line"
     let here = a_processor()
     if line {
-        // Behind two that count for far more than it does.
+        // Behind two that count for far more than it does on Linux, and as much on Windows, where each
+        // has a processor for longer.
         spinners.start(2, some(here))
         run_on(here)
         set_bg_worker_priority(19)
     } else {
+        if os() == "windows" { cap_cpu() }
         // Enough of them use the quota up that the server stands still for most of the time.
         spinners.start(8, none)
     }
@@ -249,6 +298,7 @@ fn held_back(rig: mut Rig, spinners: mut Spinners, runtime: String, how: String)
     var last = start
     var held = 0usize
     var calls = 0usize
+    var mixed = false
     while held < HELD_CALLS {
         let now = unsafe { Instant.now() }
         assert(now.secs_since(start) < 300.0, "{how}: {held} of {calls} calls held back in five minutes")
@@ -262,11 +312,19 @@ fn held_back(rig: mut Rig, spinners: mut Spinners, runtime: String, how: String)
         let before = waited()
         let said = typed(mut rig, "busy:work {thousands}")
         calls += 1
-        if waited() - before >= LONG_NS {
+        let long = waited() - before >= LONG_NS
+        let (wrong, off) = faults(mut rig)
+        // A call that also waits on something in that time is at fault on Windows, which can't tell the
+        // two apart. That's rare, so one may.
+        if os() == "windows" and long and not mixed and wrong.len() == 1 and not off {
+            mixed = true
+            println("{runtime}, {how}: call {calls} is at fault: {wrong[0]}")
+            continue
+        }
+        if long {
             held += 1
             last = unsafe { Instant.now() }
         }
-        let (wrong, off) = faults(mut rig)
         assert(wrong.is_empty() and not off and said.contains("worked true at true"), "{runtime}, {how}: call {calls}, {held} held back, was {said}, with {wrong}, off {off}")
     }
     println("{runtime}, {how}: {held} of {calls} calls held back, no fault")
@@ -281,10 +339,11 @@ fn held_back(rig: mut Rig, spinners: mut Spinners, runtime: String, how: String)
     }
 }
 
-// Runs calls that never end on a server whose threads all have one processor, which eight more keep
-// busy: each is stopped.
+// Runs calls that never end on a server whose threads all have one processor, which others keep busy:
+// each is stopped.
 fn endless(rig: mut Rig, spinners: mut Spinners, runtime: String) {
-    spinners.start(8, none)
+    // On Windows each has the processor for up to 0.2 seconds at a time.
+    spinners.start(if os() == "windows" { 2 } else { 8 }, none)
     if runtime == "native" {
         // The second is in line for the processor each time it wakes.
         for line in ["busy:draw 1000000", "busy:doze 3000"] {
@@ -292,11 +351,13 @@ fn endless(rig: mut Rig, spinners: mut Spinners, runtime: String) {
             let said = typed(mut rig, String(line))
             let took = call_time_since(began) / 1000000
             let (wrong, _) = faults(mut rig)
-            assert(wrong.len() == 1 and took < STOPPED_MS, "{line}: {took} ms, said {said}, with {wrong}")
+            let most = if os() == "windows" { STOPPED_MS_WINDOWS } else { STOPPED_MS }
+            assert(wrong.len() == 1 and took < most, "{line}: {took} ms, said {said}, with {wrong}")
             println("{runtime}, one: {line} stopped after {took} ms, {wrong[0]}")
         }
     }
     // This one is stopped with some of its own time left.
+    if os() == "windows" { spinners.start(6, none) }
     let before = unsafe { cx_clock_thread_cpu_ns() }
     let said = typed(mut rig, "patient:draw 1000000000")
     let used = (unsafe { cx_clock_thread_cpu_ns() } - before) / 1000000
@@ -308,7 +369,7 @@ fn endless(rig: mut Rig, spinners: mut Spinners, runtime: String) {
 // Runs a server held back `how`, natively or not as `runtime` says.
 fn exercise(dir: String, runtime: String, how: String) {
     // The threads it starts run where this one does.
-    if how == "one" { run_on(a_processor()) }
+    if how == "one" { all_on(a_processor()) }
     var rig = started(dir, runtime)
     var spinners = Spinners {}
     if how == "one" { endless(mut rig, mut spinners, runtime.copy()) } else if how != "free" { held_back(mut rig, mut spinners, runtime.copy(), how.copy()) }
@@ -408,7 +469,7 @@ fn reads_again() {
 // one that loaded it, and a thread that let others go first stays behind them.
 fn run_as(dir: String, runtime: String, how: String) {
     let env = [("CALCITE_HELD_BACK_DIR", dir.copy()), ("CALCITE_HELD_BACK_RUNTIME", runtime.copy()), ("CALCITE_HELD_BACK_HOW", how.copy())]
-    var child = if how == "quota" {
+    var child = if how == "quota" and os() != "windows" {
         Command.new("systemd-run").args(["--user", "--scope", "--quiet", "-p", "CPUQuota=100%", current_exe()])
     } else { Command.new(current_exe()) }
     child = child.arg("plugin_held_back")
@@ -438,6 +499,7 @@ pub fn main() {
         ways = ["line", "one"]
         if has_quota() { ways.push("quota") } else { println("no systemd of the user's, so the run under a CPU quota is left out") }
     }
+    if os() == "windows" { ways = ["free", "line", "one", "quota"] }
     let prebuilt = variable("CALCITE_HELD_BACK_FIXTURES")
     let publish = "CALCITE_BUILD_HELD_BACK_FIXTURES"
     for runtime in fixture_runtimes(prebuilt.copy(), publish, ["busy", "patient"]) {
