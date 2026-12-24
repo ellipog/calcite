@@ -2834,6 +2834,8 @@ pub struct Entities {
     /// Whether the game's frozen this tick, `!runsNormally`, so only players and what carries one
     /// tick. Set by the server before each tick (CAL-360).
     pub frozen: bool = false
+    /// The entities that a plugin keeps from ticking, as a game that's frozen does all (CAL-2839).
+    pub stopped: OpenHashSet<i32> = OpenHashSet<i32>()
     /// The species whose AI plugins' `mob_ai` wrap or replace this tick, none mostly. Their mobs
     /// tick on the server's thread, where the claims' `act` runs as each turn begins, and follow
     /// its orders, with their goals only where those say. Set by the server before each tick
@@ -5410,7 +5412,7 @@ impl Entities {
     /// Ticks consecutive `ItemEntity` entries in `tick_list` before `before` (and before any
     /// earlier `CompactFalling`) without per-item round-trips to `Network`.
     pub fn tick_item_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, codecs: S, blocks: mut B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) -> (usize, i32, i32, i32, i32?) {
-        if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() or not self.iso_done.is_empty() {
+        if self.cut_active or self.frozen or not self.stopped.is_empty() or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() or not self.iso_done.is_empty() {
             return (0usize, -1, 0, 0, none)
         }
         if let done = self.ticking.take() {
@@ -12018,7 +12020,7 @@ impl Entities {
         let row = self.at.get(id) else return none
         let held = self.stores[self.source(row)].rows[self.offset[row]] else return none
         let own_trait: Tag? = match held.value! {
-            Entity.Mob(bx) => mob_trait(bx.value!, word),
+            Entity.Mob(bx) if word != "ticks_itself" => mob_trait(bx.value!, word),
             Entity.Stand(bx) => stand_trait(bx.value!, word),
             Entity.Cart(c) => cart_trait(c, word),
             Entity.Thrown(p) => thrown_trait(p, word),
@@ -12030,11 +12032,27 @@ impl Entities {
             Entity.Falling(p) => if word == "expires" { some(Tag.Byte(if p.lasts { 0i8 } else { 1i8 })) } else { none },
             _ => none,
         }
+        if own_trait == none and word == "ticks_itself" { return some(Tag.Byte(if self.stopped.contains(id) { 0i8 } else { 1i8 })) }
         return if own_trait != none { own_trait } else { body_trait(body_of(held.value!), word) }
     }
 
     /// Makes that `to`, and says whether it could.
     pub fn set_trait(mut self, id: i32, word: String, to: Tag) -> bool {
+        if word == "ticks_itself" and not self.is_stand(id) {
+            if not self.at.contains(id) { return false }
+            if (to.number_int() ?? 1) != 0 {
+                self.stopped.remove(id)
+                return true
+            }
+            // Those that are gone since are taken out here, where there's more.
+            var gone = List<i32>()
+            for one in self.stopped {
+                if not self.at.contains(one) { gone.push(one) }
+            }
+            for one in gone { self.stopped.remove(one) }
+            self.stopped.insert(id)
+            return true
+        }
         if let lent = if self.is_mob(id) { self.lend_mob(id) } else { none } {
             var mob = lent
             let did = set_mob_trait(mut mob, word, to) or set_body_trait(mut mob.living.body, word, to)
@@ -19790,6 +19808,13 @@ impl Entities {
         self.end_tick()
     }
 
+    /// Whether the entity `id` waits this tick: the game's frozen and it carries no player,
+    /// `isEntityFrozen` (CAL-360), or a plugin stopped it (CAL-2839).
+    pub fn waits(self, id: i32) -> bool {
+        if not self.stopped.is_empty() and self.stopped.contains(id) { return true }
+        return self.frozen and not self.carries_a_player(id)
+    }
+
     /// Whether a player rides the entity `id`, or rides what rides it, `countPlayerPassengers`
     /// (CAL-360).
     pub fn carries_a_player(self, id: i32) -> bool {
@@ -20669,7 +20694,7 @@ impl Entities {
                     let clisted = blocks.listed(ccx, ccz)
                     let cticks = clisted and blocks.ticks_entities(ccx, ccz)
                     let (_, crides, _) = riding_of(e_ref.value!)
-                    if self.frozen and not self.carries_a_player(cand_id) {
+                    if self.waits(cand_id) {
                         can_skip = true
                     } else if crides == none {
                         if idle_at(e_ref.value!, clisted, cticks, self.peaceful) {
@@ -20708,7 +20733,7 @@ impl Entities {
     /// and clear `alive` without touching any hash map; complex landings or expirations pop and
     /// return that single entry for exact on-demand promotion.
     pub fn tick_compact_falling_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, limit: u64, f: Facts, m: MovementStates, blocks: mut B, min_y: i32, can_fast_land: bool) -> (usize, i32, i32, i32, bool, CompactFalling?, bool) {
-        if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() {
+        if self.cut_active or self.frozen or not self.stopped.is_empty() or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() {
             return (0usize, -1, 0, 0, false, none, false)
         }
         if let done = self.ticking.take() {
@@ -20972,7 +20997,7 @@ impl Entities {
     /// falling block, or `entered >= before` is reached.
     /// Returns `(ran_count, kind_idx, last_cx, last_cz, land_dirty)`.
     pub fn tick_quiet_falling_streak<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, before: u64, f: Facts, m: MovementStates, blocks: mut B, min_y: i32, can_fast_land: bool, has_tracked_falling: bool, trackers: mut OpenHashMap<i32, ItemTracker>, tracked: mut OpenHashMap<i32, bool>) -> (usize, i32, i32, i32, bool) {
-        if self.cut_active or self.frozen or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() {
+        if self.cut_active or self.frozen or not self.stopped.is_empty() or self.yielded_id() != none or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.landing.is_empty() {
             return (0usize, -1, 0, 0, false)
         }
         if let done = self.ticking.take() {
@@ -21202,7 +21227,7 @@ impl Entities {
                     if h.entered >= before {
                         stop_now = true
                         hot_handled = true
-                    } else if not self.frozen and not h.has_vehicle {
+                    } else if not self.frozen and self.stopped.is_empty() and not h.has_vehicle {
                         let ccx = i32.saturate(h.x.floor()) >> 4
                         let ccz = i32.saturate(h.z.floor()) >> 4
                         let clisted = if has_last_cc and ccx == last_ccx and ccz == last_ccz {
@@ -21261,7 +21286,7 @@ impl Entities {
                         let cticks = last_ticks
                         let (_, crides, _) = riding_of(e_ref.value!)
                         var can_skip = false
-                        if self.frozen and not self.carries_a_player(cand_id) {
+                        if self.waits(cand_id) {
                             can_skip = true
                         } else if crides == none {
                             if idle_at(e_ref.value!, clisted, cticks, self.peaceful) {
@@ -21339,7 +21364,7 @@ impl Entities {
                 if not self.mob_claims.is_empty() and (m.ai_claimed or m.ai_wrapped) {
                     return true
                 }
-                if (not self.frozen or self.carries_a_player(id)) and m.living.body.vehicle == none {
+                if not self.waits(id) and m.living.body.vehicle == none {
                     for slot in m.living.equipment {
                         if let s = slot {
                             if codecs.has_enchantment_effects(s, "minecraft:tick") {
@@ -21355,7 +21380,7 @@ impl Entities {
                 if a.living.body.portal_process != none {
                     return true
                 }
-                if (not self.frozen or self.carries_a_player(id)) and a.living.body.vehicle == none {
+                if not self.waits(id) and a.living.body.vehicle == none {
                     for slot in a.living.equipment {
                         if let s = slot {
                             if codecs.has_enchantment_effects(s, "minecraft:tick") {
@@ -21430,7 +21455,7 @@ impl Entities {
             near_y: if self.places[0].near_players_ready { self.places[0].near_players_y.copy() } else { List<f64>() },
             near_z: if self.places[0].near_players_ready { self.places[0].near_players_z.copy() } else { List<f64>() },
         }
-        if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
+        if max_lanes <= 1usize or self.compact_live > 0usize or self.cut_active or self.any_boats or not self.raids.is_empty() or self.tracing or self.frozen or not self.stopped.is_empty() or self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() or not self.mob_claims.is_empty() or self.cursor >= self.end {
             return (0usize, empty_cfg)
         }
         self.iso_non_iso_cells.clear()
@@ -21986,7 +22011,7 @@ impl Entities {
                 pre_ticks = r_ticks
                 pre_own_id = r_own_id
                 pre_rides = r_rides
-                if self.frozen and not self.carries_a_player(r_own_id) {
+                if self.waits(r_own_id) {
                     skip_tick = true
                 } else if (r_rides == none or not r_ticks) and idle_at(ref_e.value!, r_listed, r_ticks, self.peaceful) {
                     if r_ticks and self.ticking == none {
@@ -22057,7 +22082,7 @@ impl Entities {
             }
         }
         // A frozen game's entities wait, but what carries a player, `isEntityFrozen` (CAL-360).
-        if self.frozen and not self.carries_a_player(own_id) {
+        if self.waits(own_id) {
             self.stores[self.home[i]].rows[self.offset[i]] = some(held_bx)
             return true
         }
@@ -38982,7 +39007,7 @@ impl Entities {
         let kind = w.value.kind_of(e.value!) else return none
         let (_, vehicle, _) = riding_of(e.value!)
         if removed_of(e.value!) or (not rides and vehicle != none) { return none }
-        if self.frozen and not self.carries_a_player(id) { return none }
+        if self.waits(id) { return none }
         let (x, _, z) = place_of(e.value!)
         return if blocks.ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) { some(kind) } else { none }
     }
@@ -38992,7 +39017,7 @@ impl Entities {
         let i = self.at.get(id) else return none
         let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
         let Entity.Custom(c) = e.value! else return none
-        if self.frozen or self.portals_due(id).is_empty() { return none }
+        if self.frozen or self.waits(id) or self.portals_due(id).is_empty() { return none }
         return some(c.kind)
     }
 

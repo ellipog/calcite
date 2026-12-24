@@ -1,0 +1,196 @@
+/// A converted plugin whose own classes extend Minecraft's mobs and which puts those into the world, on a live
+/// server (CAL-2839), as plugins with pets, mounts and morphs do: one with a tick, a way to travel and goals of
+/// its own that calls the game's too, and one whose tick calls nothing, which therefore stays as it is.
+module test.plugin_java_own_mobs
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+known class probe/Pet net/minecraft/world/entity/monster/zombie/Zombie
+known probe/Pet.<init>(Lnet/minecraft/world/level/Level;)V
+known probe/Pet.said()Ljava/lang/String;
+known class probe/Still net/minecraft/world/entity/monster/Guardian
+known probe/Still.<init>(Lnet/minecraft/world/level/Level;)V
+known probe/Still.said()Ljava/lang/String;
+field Pet pet
+field Still still
+command pet
+  ServerLevel level = (Bukkit.getWorld("world") as CraftWorld).getHandle()
+  pet = new Pet(level)
+  pet.snapTo(0.5, 100.0, 0.5, 0.0f, 0.0f)
+  log "added", level.addFreshEntity(pet)
+  log "goals", pet.getGoalSelector().getAvailableGoals().size()
+  log "kind", pet.getBukkitEntity().getType().name()
+  still = new Still(level)
+  still.snapTo(-2.5, 103.0, 0.5, 0.0f, 0.0f)
+  log "added", level.addFreshEntity(still)
+command how
+  log pet.said(), pet.getX(), pet.getZ()
+  log still.said(), still.getX(), still.getY()
+command gone
+  pet.discard()
+  still.discard()
+  log "gone"
+"#
+
+const CLASSES: str = #"
+class probe/Pet extends net/minecraft/world/entity/monster/zombie/Zombie
+version 65
+field ticks I private
+field travels I private
+method <init> (Lnet/minecraft/world/level/Level;)V public
+aload_0
+aload_1
+invokespecial net/minecraft/world/entity/monster/zombie/Zombie.<init> (Lnet/minecraft/world/level/Level;)V
+return
+end
+method registerGoals ()V protected
+return
+end
+method getAmbientSound ()Lnet/minecraft/sounds/SoundEvent; protected
+aconst_null
+areturn
+end
+method tick ()V public
+aload_0
+dup
+getfield probe/Pet.ticks I
+iconst_1
+iadd
+putfield probe/Pet.ticks I
+aload_0
+invokespecial net/minecraft/world/entity/monster/zombie/Zombie.tick ()V
+return
+end
+method travel (Lnet/minecraft/world/phys/Vec3;)V public
+aload_0
+dup
+getfield probe/Pet.travels I
+iconst_1
+iadd
+putfield probe/Pet.travels I
+aload_0
+ldc float 0.2
+invokevirtual probe/Pet.setSpeed (F)V
+aload_0
+new net/minecraft/world/phys/Vec3
+dup
+dconst_0
+dconst_0
+dconst_1
+invokespecial net/minecraft/world/phys/Vec3.<init> (DDD)V
+invokespecial net/minecraft/world/entity/monster/zombie/Zombie.travel (Lnet/minecraft/world/phys/Vec3;)V
+return
+end
+method said ()Ljava/lang/String; public
+aload_0
+getfield probe/Pet.ticks I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+ldc text "/
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+aload_0
+getfield probe/Pet.travels I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+class probe/Still extends net/minecraft/world/entity/monster/Guardian
+version 65
+field ticks I private
+method <init> (Lnet/minecraft/world/level/Level;)V public
+aload_0
+getstatic net/minecraft/world/entity/EntityTypes.GUARDIAN Lnet/minecraft/world/entity/EntityType;
+aload_1
+invokespecial net/minecraft/world/entity/monster/Guardian.<init> (Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+return
+end
+method tick ()V public
+aload_0
+dup
+getfield probe/Still.ticks I
+iconst_1
+iadd
+putfield probe/Still.ticks I
+return
+end
+method said ()Ljava/lang/String; public
+aload_0
+getfield probe/Still.ticks I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+/// The plugin as a jar.
+pub fn made() -> List<u8> {
+    return jar_of("{class_text("Mobs", PLUGIN)}{CLASSES}")
+}
+
+/// What the plugin logs of one command, in the words it says them in.
+fn said(s: mut Server, command: str) -> List<String> {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(1)
+    s.listen()
+    let lines = s.log.filter(|l| l.starts_with("[mobs] ")).map(|l| l.trim_prefix("[mobs] ").copy())
+    let nothing = "/{command} says nothing: {s.log}"
+    s.want(lines.len() > 0, nothing)
+    return lines
+}
+
+fn number(line: String, at: usize) -> f64 {
+    let words = line.split(" ")
+    return if at < words.len() { f64.parse(words[at].trim_suffix(",")) ?? -1000.0 } else { -1000.0 }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Mobs.jar")
+    write(jar, made())!
+    let told = convert(calx.copy(), [jar], join(plugins.copy(), "mobs.calcite"))
+    assert(not told.contains("it calls aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    for line in ["gamerule spawn_mobs false", "forceload add -16 -16 16 16", "fill -4 100 -4 4 104 12 air", "fill -4 99 -4 4 99 12 stone"] {
+        s.rig.console(String(line))
+    }
+    s.rig.tick_n(10)
+
+    let given = said(mut s, "pet")
+    s.want(given == ["added true", "goals 0", "kind ZOMBIE", "added true"], "both are there, the pet with no goals: {given}")
+    s.rig.tick_n(20)
+    let now = said(mut s, "how")
+    s.want(now.len() == 2, "both say how they are: {now}")
+    if now.len() == 2 {
+        let ticks = i32.parse(now[0].split("/")[0]) ?? 0
+        s.want(ticks >= 18 and ticks <= 23, "the pet ticked {ticks} times")
+        let z = number(now[0], 2)
+        s.want(z > 1.0 and (number(now[0], 1) - 0.5).abs() < 0.01, "it goes straight on: {now[0]}")
+        let still = i32.parse(now[1].split(" ")[0]) ?? 0
+        s.want(still >= 18 and still <= 23, "the still one ticked {still} times")
+        s.want(number(now[1], 2) == 103.0, "it hangs in the air: {now[1]}")
+    }
+    let gone = said(mut s, "gone")
+    s.want(gone == ["gone"], "they go: {gone}")
+    s.rig.tick_n(5)
+
+    s.stop()
+    s.listen()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
