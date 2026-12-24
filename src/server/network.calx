@@ -980,6 +980,9 @@ struct Connection {
     menu_number: i64 = 0
     menu_asked: i64 = 0
     close_reason: str = ""
+    // The number the client has of a menu a plugin closed without telling it, until it shows another or
+    // closes it, 0 for none (D2932).
+    menu_left: i32 = 0
     // What a player who died and everyone else is told of it, with their name, while plugins may still close
     // the menu they have open (CAL-2835).
     death_waits: Shared<(Component, Component)>? = none
@@ -42779,9 +42782,11 @@ impl Network {
         var sold = List<Tag>()
         var id = 0
         var last_id = 0
+        var left = false
         if let cx_menu_1 = self.connections[slot] {
             let c = cx_menu_1.value else return none
             last_id = c.player.container_counter
+            left = c.menu_left != 0
             if let open = c.player.container {
                 id = open.id
                 found = some((c.player.dim, c.menu_number, open.opening.copy(), open.menu.slots()))
@@ -42789,7 +42794,7 @@ impl Network {
                 if open.opening.kind == MERCHANT_MENU { sold = self.container_slots(c).offers.copy() }
             }
         }
-        let (d, number, opening_now, slots) = found else return some(MenuView { last_id: last_id })
+        let (d, number, opening_now, slots) = found else return some(MenuView { last_id: last_id, left: left })
         var v = self.opening_view(d, number, opening_now, slots)
         v.id = id
         v.last_id = last_id
@@ -43093,7 +43098,12 @@ impl Network {
         if let d = mut self.driver.value {
             var upto = 0usize
             for (n, op) in d.host.menu_ops.enumerate() {
-                if let MenuOp.Close(who) = op { if who == raw { upto = n + 1 } }
+                let closed = match op {
+                    MenuOp.Close(who) => who,
+                    MenuOp.Leave(who) => who,
+                    _ => 0,
+                }
+                if closed == raw { upto = n + 1 }
             }
             if upto == 0 { return }
             now = d.host.take_menus(upto)
@@ -43122,6 +43132,7 @@ impl Network {
         let raw = match op {
             MenuOp.Open(o) => o.player,
             MenuOp.Close(who) => who,
+            MenuOp.Leave(who) => who,
             MenuOp.Title(who, _) => who,
             MenuOp.Refresh(who) => who,
             MenuOp.Property(who, _, _) => who,
@@ -43159,16 +43170,8 @@ impl Network {
         var con = self.take_conn(slot) else return
         match op {
             MenuOp.Open(o) => self.open_for_plugin(mut con, o),
-            MenuOp.Close(_) => if con.player.container != none {
-                // A dead player's is as they go 20 ticks later: what the cursor carries drops, and isn't
-                // put in an inventory that's gone.
-                let was_removed = con.player.removed
-                let dead = not player_alive(con)
-                con.close_reason = if dead { "death" } else { "plugin" }
-                con.player.removed = was_removed or dead
-                self.close_and_tell(mut con)
-                con.player.removed = was_removed
-            },
+            MenuOp.Close(_) => self.close_for_plugin(mut con, true),
+            MenuOp.Leave(_) => self.close_for_plugin(mut con, false),
             MenuOp.Title(_, title) => self.retitle_menu(mut con, title),
             MenuOp.Refresh(_) => if con.player.container != none { self.send_container(mut con) } else { self.send_inventory(mut con) },
             MenuOp.Property(_, which, value) => self.set_menu_property(mut con, usize.wrap(which), value),
@@ -43216,6 +43219,29 @@ impl Network {
             MenuOp.Payload(_, _, _) => {},
         }
         self.put_conn(slot, con)
+    }
+
+    // Closes the menu a player has open, or the one only their client still shows. `tells` is whether
+    // their client hears of it (D2932).
+    fn close_for_plugin(mut self, con: mut Connection, tells: bool) {
+        let left = con.menu_left
+        let open = if let menu = con.player.container { menu.id } else { 0 }
+        if open == 0 {
+            if tells and left != 0 {
+                con.menu_left = 0
+                self.send(mut con, ClientboundContainerClose { container_id: left }, State.Play)
+            }
+            return
+        }
+        con.menu_left = if tells { 0 } else { open }
+        // A dead player's is as they go 20 ticks later: what the cursor carries drops, and isn't
+        // put in an inventory that's gone.
+        let was_removed = con.player.removed
+        let dead = not player_alive(con)
+        con.close_reason = if dead { "death" } else { "plugin" }
+        con.player.removed = was_removed or dead
+        if tells { self.close_and_tell(mut con) } else { self.close_menu(mut con) }
+        con.player.removed = was_removed
     }
 
     // Whether what plugin `plugin` sends the player `raw` waits until they're in the world it has moved
@@ -43288,6 +43314,8 @@ impl Network {
             if not self.plugin_containers.contains(key) { self.plugin_containers.insert(key, PluginContainer { slots: o.items.copy() }) }
         }
         if let made = self.opening_for(con, o) {
+            // The number it's opened with is the one after this.
+            if let MenuSource.Station(_, rules) = o.source { if rules.id != 0 { con.player.container_counter = rules.id - 1 } }
             _ = self.open_container(mut con, made)
             if con.menu_number == o.number and con.player.container != none {
                 if let MenuSource.Merchant(offers, owner, epoch) = o.source {
@@ -43296,11 +43324,6 @@ impl Network {
                         open.seller = (owner, epoch)
                     }
                     self.send_plugin_offers(mut con)
-                }
-                if let MenuSource.Station(_, _) = o.source {
-                    for n in 0..o.items.len() {
-                        if o.items[n] != none { self.set_menu_slot(mut con, n, o.items[n].copy()) }
-                    }
                 }
             }
         }
@@ -43344,7 +43367,7 @@ impl Network {
                 }
                 return found
             },
-            MenuSource.Station(at, stays) => {
+            MenuSource.Station(at, rules) => {
                 let (kind, name) = match o.menu {
                     "minecraft:crafting" => (CRAFTING_MENU, "container.crafting"),
                     "minecraft:enchantment" => (ENCHANTMENT_MENU, "container.enchant"),
@@ -43357,7 +43380,7 @@ impl Network {
                 }
                 let here = at ?? (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
                 let title = o.title.copy() ?? Component.translatable(String(name), [])
-                return some(Opening { kind: kind, menu_type: o.menu.copy(), title: title, parts: [], at: some(here), free: stays or at == none })
+                return some(Opening { kind: kind, menu_type: o.menu.copy(), title: title, parts: [], at: some(here), free: rules.stays or at == none, keeps: rules.keeps, fills: o.items.copy() })
             },
             _ => {},
         }
@@ -55134,6 +55157,7 @@ impl Network {
         self.menus_numbered += 1
         con.menu_number = if con.menu_asked != 0 { con.menu_asked } else { self.menus_numbered << 16 }
         con.menu_asked = 0
+        con.menu_left = 0
     }
 
     // The rest of `Player.openMenu` for the container `o` (CAL-144): where it's locked and their
@@ -55280,8 +55304,21 @@ impl Network {
             con.player.menu.reset_quickcraft()
         }
         let initial = if virtual_menu { con.virtual_state } else { 0 }
+        let fills = opened.fills.copy()
         con.menu_serial = con.menu_serial.wrapping_add(1)
         con.player.container = some(OpenContainer { id: id, opening: opened, menu: menu, virtual_slots: top, tracked: menu_view, state: initial, held: held, offers: offered })
+        // A plugin's items are in it before the player sees it, and what they make is asked for once.
+        if fills.any(|s| s != none) {
+            let serial = con.menu_serial
+            let was = self.asking_result
+            self.asking_result = true
+            for n in 0..fills.len() {
+                if fills[n] != none { self.set_menu_slot(mut con, n, fills[n].copy()) }
+            }
+            self.asking_result = was
+            self.asked_result(mut con, [], anyway: true)
+            if con.menu_serial != serial or con.player.container == none { return }
+        }
         // A crafter's menu's result, made as the menu's made, `addSlots`' `refreshRecipeResult`
         // (CAL-1201).
         self.crafter_refreshed(con)
@@ -58138,6 +58175,9 @@ impl Network {
         var menu = open.menu.copy()
         var fx = List<Effect>()
         var slots = Slots { inv: con.player.inventory.copy(), container: open.held.copy(), kind: open.opening.kind }
+        if open.opening.keeps {
+            for n in 0..slots.container.len() { slots.container[n] = none }
+        }
         // A dead player out of their level drops them too, as `dropOrPlaceInInventory` drops them
         // for one who's removed (D427), but for one removed as they change dimension (CAL-1109).
         if con.closing or (con.player.removed and not con.player.removed_changing) {
@@ -122888,6 +122928,7 @@ impl Network {
                     if open.virtual_slots != none and c.container_id != open.id { return true }
                 }
                 self.tell_own_closed(mut con)
+                con.menu_left = 0
                 con.close_reason = "player"
                 self.close_menu(mut con)
                 con.close_reason = ""
