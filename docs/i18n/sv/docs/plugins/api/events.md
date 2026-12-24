@@ -393,6 +393,7 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | `stack` | `item` | nej | Föremålet som `placer` håller. Skickas av värdar från 1.21. Valfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Skickas av värdar från 1.21. Valfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Skickas av värdar från 1.21. Valfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Skickas av värdar från 1.21. Valfritt. |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Skickas av värdar från 1.21. Valfritt. |
 | `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
 | `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
 
@@ -1475,6 +1477,7 @@ En båt eller en gruvvagn ska just skadas av ett anfall, en projektil eller en e
 | `entity` | [`handle:entity`](README.md#handles) | nej | Båten eller gruvvagnen. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
 | `amount` | `f32` | ja | Skadan. Ändras den när `breaks` är sant har det ingen verkan. |
 | `breaks` | `bool` | nej | Om den är på väg att gå sönder. |
 
@@ -1491,6 +1494,7 @@ En målning, en ram, en koppelknut eller en kudde ska just gå sönder, eller f�
 | `entity` | [`handle:entity`](README.md#handles) | nej | Det som hänger där. |
 | `cause` | `str` | nej | `physics` när inget håller det längre, `obstruction` när något är i vägen, `entity`, `explosion` eller `default`. |
 | `by` | [`handle:entity`](README.md#handles) | nej | Den eller det som har sönder det. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `by`, till exempel pilen. Valfritt. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen, när det skadas. Valfritt. |
 | `item` | `bool` | nej | Om bare föremålet i en ram slås ut, och ramen blir kvar. |
 

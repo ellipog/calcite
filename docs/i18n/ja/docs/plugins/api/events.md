@@ -393,6 +393,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `stack` | `item` | いいえ | `placer` が持つアイテム。1.21 以降のホストが送ります。 省略できます。 |
 | `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。1.21 以降のホストが送ります。 省略できます。 |
 | `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。1.21 以降のホストが送ります。 省略できます。 |
+| `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。1.21 以降のホストが送ります。 省略できます。 |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.21 以降のホストが送ります。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
 
@@ -1475,6 +1477,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | ボートかトロッコ。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | ダメージを与えたもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。 省略できます。 |
 | `amount` | `f32` | はい | ダメージ。`breaks` が真のときは、変えても効果はありません。 |
 | `breaks` | `bool` | いいえ | 壊れる直前かどうか。 |
 
@@ -1491,6 +1494,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 掛かっているもの。 |
 | `cause` | `str` | いいえ | 支えがなくなった `physics`、その場所に何かがある `obstruction`、`entity`、`explosion`、`default` のいずれか。 |
 | `by` | [`handle:entity`](README.md#handles) | いいえ | 壊すもの。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `by` でない場合の、当たったもの。矢など。 省略できます。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージを受ける場合の、ダメージタイプ。 省略できます。 |
 | `item` | `bool` | いいえ | 額縁のアイテムだけが落とされ、額縁は残るかどうか。 |
 

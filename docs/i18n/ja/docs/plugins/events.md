@@ -435,12 +435,12 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`? |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | いいえ | `entity`, `reason` |
-| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
+| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
 | `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -457,8 +457,8 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why` |
 | `"entity_interact"` | はい | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
-| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
 | `"entity_leash"` | はい | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | はい | `entity`, `owner` |
 | `"creeper_charge"` | はい | `entity`, `bolt`? |

@@ -393,6 +393,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `stack` | `item` | nei | Gjenstanden `placer` holder. Sendes av verter fra 1.21. Valgfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Sendes av verter fra 1.21. Valgfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Sendes av verter fra 1.21. Valgfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Sendes av verter fra 1.21. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
 
@@ -1475,6 +1477,7 @@ En båt eller en gruvevogn skal til å bli skadet av et angrep, et prosjektil el
 | `entity` | [`handle:entity`](README.md#handles) | nei | Båten eller gruvevognen. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
 | `amount` | `f32` | ja | Skaden. Endres den når `breaks` er sant, har det ingen virkning. |
 | `breaks` | `bool` | nei | Om den skal til å gå i stykker. |
 
@@ -1491,6 +1494,7 @@ Et maleri, en ramme, en knute på et bånd eller en pute skal til å gå i stykk
 | `entity` | [`handle:entity`](README.md#handles) | nei | Det som henger der. |
 | `cause` | `str` | nei | `physics` når ingenting holder det lenger, `obstruction` når noe er i veien, `entity`, `explosion` eller `default`. |
 | `by` | [`handle:entity`](README.md#handles) | nei | Den eller det som ødelegger det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `by`, for eksempel pilen. Valgfritt. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetypen, når det blir skadet. Valgfritt. |
 | `item` | `bool` | nei | Om bare gjenstanden i en ramme slås ut, og rammen blir. |
 

@@ -393,6 +393,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `stack` | `item` | 否 | `placer` 手持的物品。1.21 起的宿主会发送。 可选。 |
 | `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。1.21 起的宿主会发送。 可选。 |
 | `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。1.21 起的宿主会发送。 可选。 |
+| `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.21 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
 
@@ -1475,6 +1477,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 船或矿车。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
 | `amount` | `f32` | 是 | 伤害。`breaks` 为真时更改它没有作用。 |
 | `breaks` | `bool` | 否 | 是否即将损坏。 |
 
@@ -1491,6 +1494,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 挂在那里的实体。 |
 | `cause` | `str` | 否 | 失去支撑时为 `physics`，位置被占时为 `obstruction`，此外有 `entity`、`explosion` 和 `default`。 |
 | `by` | [`handle:entity`](README.md#handles) | 否 | 使它损坏的实体。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `by` 不同时提供，例如箭。 可选。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 受到伤害时的伤害类型。 可选。 |
 | `item` | `bool` | 否 | 是否只打落展示框中的物品，展示框本身留下。 |
 

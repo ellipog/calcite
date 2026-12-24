@@ -435,12 +435,12 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
-| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
+| `"entity_spawn"` | 是 | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`? |
 | `"entity_shear"` | 是 | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | 是 | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | 是 | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | 否 | `entity`、`reason` |
-| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`amount`*、`knockback`* |
+| `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`direct`?、`amount`*、`knockback`* |
 | `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
 | `"entity_heal"` | 是 | `entity`、`amount`*、`reason` |
 | `"effect_apply"` | 是 | `entity`、`effect`、`duration`*、`amplifier`*、`cause`、`instant`、`player`?、`potion`?、`source_uuid`?、`flags`*、`current_duration`?、`current_amplifier`?、`current_flags`?、`cloud_uuid`? |
@@ -457,8 +457,8 @@ API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。
 | `"entity_combust"` | 是 | `entity`, `seconds`*, `by`?, `why` |
 | `"entity_interact"` | 是 | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | 是 | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
-| `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"vehicle_damage"` | 是 | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"hanging_break"` | 是 | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
 | `"entity_leash"` | 是 | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | 是 | `entity`, `owner` |
 | `"creeper_charge"` | 是 | `entity`, `bolt`? |

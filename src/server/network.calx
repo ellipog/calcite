@@ -3984,6 +3984,7 @@ impl CombatCalls for CombatCaller {
             var attacker = party_handle(frame, d.cause, d.player != none)
             if attacker != 0 and d.cause != victim.id and not turn_reads(turn.value, attacker, d.cause) { attacker = 0 }
             if attacker != 0 { fields.insert(String("attacker"), Tag.Long(i64.wrap(attacker))) }
+            note_direct(mut fields, d.direct, d.cause)
             fields.insert(String("amount"), Tag.Float(amount))
             fields.insert(String("knockback"), Tag.Double(push))
             if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields, attacker) { left = hurt_left(outcome, amount, push) }
@@ -4020,12 +4021,18 @@ fn knock_fields(entity: u64, by: u64, d: Damage, k: Knock, was: (f64, f64, f64),
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
     if by != 0 { fields.insert(String("by"), Tag.Long(i64.wrap(by))) }
-    if d.direct >= 0 and d.direct != d.cause { fields.insert(String("direct"), Tag.Long(i64.wrap(mob_handle(d.direct)))) }
+    note_direct(mut fields, d.direct, d.cause)
     if d.kind >= 0 { fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(d.kind)).raw))) }
     fields.insert(String("why"), Tag.Str(String(KNOCK_WORDS[usize(k.kind.min(5))])))
     fields.insert(String("strength"), Tag.Double(k.strength))
     fields.insert(String("push"), Tag.List([Tag.Double(to.0 - was.0), Tag.Double(to.1 - was.1), Tag.Double(to.2 - was.2)]))
     return fields
+}
+
+// Puts what touched somebody, the entity `direct`, among an event's fields, where that isn't the one who
+// caused it, `cause`.
+fn note_direct(fields: mut JavaHashMap<String, Tag>, direct: i32, cause: i32) {
+    if direct >= 0 and direct != cause { fields.insert(String("direct"), Tag.Long(i64.wrap(mob_handle(direct)))) }
 }
 
 // The motion the handlers of an `entity_knockback` leave what moved as `was` and was to move as `to`:
@@ -11801,6 +11808,7 @@ pub struct Network {
     placed_asked: PlaceAsk? = none
     turns_from: i32 = -1
     dropped_by: i32 = -1
+    struck_by: i32 = -1
     place_refused: bool = false
     turn_refused: bool = false
     // What was set alight since plugins were last asked of it, `ask_lit`, and the mob they won't have
@@ -66020,7 +66028,7 @@ impl Network {
         // rest of the push shows, `BlockAttachedEntity.move` (CAL-790).
         self.send_level_events(d)
         if not knot { return self.moved_hanging(es, d, id) }
-        let (asked, may) = self.hanging_let(es, d, id, "physics", -1, -1, false)
+        let (asked, may) = self.hanging_let(es, d, id, "physics", -1, -1, -1, false)
         return if may { self.knot_gone(asked, d, id, EventSource {}) } else { asked }
     }
 
@@ -82709,12 +82717,12 @@ impl Network {
                 all.list.give_back_knot(k)
                 if not refused {
                     let by = self.cause_source(d, all.list, source)
-                    let (asked, may) = self.hanging_let(all, d, b.id, "explosion", by.id, source.kind, false)
+                    let (asked, may) = self.hanging_let(all, d, b.id, "explosion", by.id, source.direct, source.kind, false)
                     return if may { self.knot_gone(asked, d, b.id, by) } else { asked }
                 }
             }
             if power != 0.0 {
-                let (asked, may) = self.hanging_let(all, d, b.id, "explosion", -1, -1, false)
+                let (asked, may) = self.hanging_let(all, d, b.id, "explosion", -1, -1, -1, false)
                 return if may { self.knot_gone(asked, d, b.id, EventSource {}) } else { asked }
             }
             return all
@@ -82728,12 +82736,12 @@ impl Network {
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
             if damages(e) and not b.spared and not (source.mob_cause() and not self.world.mob_griefing) {
                 let by = self.cause_source(d, all.list, source)
-                let (back, may) = self.kill_hanging(all, d, b.id, source.creative, by, "explosion", source.kind)
+                let (back, may) = self.kill_hanging(all, d, b.id, source.creative, by, source.direct, "explosion", source.kind)
                 all = back
                 if not may { return all }
             }
             if power != 0.0 {
-                let (back, _) = self.kill_hanging(all, d, b.id, false, EventSource {}, "explosion", -1)
+                let (back, _) = self.kill_hanging(all, d, b.id, false, EventSource {}, -1, "explosion", -1)
                 all = back
             }
             return all
@@ -85356,7 +85364,7 @@ impl Network {
     // into, `CONVERSION`, from the level's random, and the villager gives back its places,
     // `releaseAllPois`. Either must stay, `setPersistenceRequired`. Then it's added, taking what
     // rode the old one and what that rode, and the old one's gone, its removal sent at once.
-    fn struck_into(mut self, d: usize, id: i32, species: i32) {
+    fn struck_into(mut self, d: usize, id: i32, species: i32, bolt: i32) {
         if not self.mob_facts_ready() {
             return
         }
@@ -85421,7 +85429,10 @@ impl Network {
         // A player riding it off it and on what it became (CAL-1119).
         let rode = self.rider_over(d, id, mut c)
         let pre_vehicle = self.pre_ride_vehicle(d, id, mut c)
-        if self.mob_turned(d, id, c, "lightning") { return }
+        self.struck_by = if self.plugins_listen(EVENT_ENTITY_SPAWN) { bolt } else { -1 }
+        let stays = self.mob_turned(d, id, c, "lightning")
+        self.struck_by = -1
+        if stays { return }
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         if pre_vehicle != none {
@@ -96637,6 +96648,9 @@ impl Network {
         self.dropped_by = -1
         if old >= 0 and self.entity_present(d, old) { fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old)))) }
         if dropper >= 0 and self.entity_present(d, dropper) { fields.insert(String("dropper"), Tag.Long(i64.wrap(mob_handle(dropper)))) }
+        let bolt = self.struck_by
+        self.struck_by = -1
+        if bolt >= 0 and self.entity_present(d, bolt) { fields.insert(String("bolt"), Tag.Long(i64.wrap(mob_handle(bolt)))) }
         // The player who's out of the connections is back in for as long as the plugins hear of it.
         var slot: usize? = none
         if let bx = self.spawn_lent.take() {
@@ -97095,6 +97109,7 @@ impl Network {
         if source.cause >= 0 {
             if let by = self.entity_interact_handle(source.cause) { fields.insert(String("attacker"), Tag.Long(i64.wrap(by))) }
         }
+        note_direct(mut fields, source.direct, source.cause)
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("breaks"), Tag.Byte(if breaks { 1i8 } else { 0i8 }))
         let outcome = self.located_region_event(d, EVENT_VEHICLE_DAMAGE, fields, x, z, none, 0, [(x >> 4, z >> 4)])
@@ -101782,7 +101797,7 @@ impl Network {
                     }
                 }
                 self.put_entities(d, all)
-                self.struck_into(d, id, if species == PIG { ZOMBIFIED_PIGLIN } else { WITCH })
+                self.struck_into(d, id, if species == PIG { ZOMBIFIED_PIGLIN } else { WITCH }, bolt)
                 return self.take_entities(d)
             }
             if species == MOOSHROOM {
@@ -101804,7 +101819,9 @@ impl Network {
             }
             let was = all.list.mob(id).living.body.fire
             all.list.thunder_fire_on(id)
-            self.lit(d, id, was, all.list.mob(id).living.body.fire, 160, bolt, "entity")
+            // One that wasn't burning is only a tick closer to it, and not alight.
+            let now = all.list.mob(id).living.body.fire
+            if now > was + 1 { self.lit(d, id, was, now, 160, bolt, "entity") }
             if species == CREEPER {
                 let (asked, may) = self.charge_let(all, d, id, bolt)
                 all = asked
@@ -102359,7 +102376,7 @@ impl Network {
                     var burnt = h.copy()
                     all.list.give_back_hanging(h)
                     let kind = self.damage_kind("lava")
-                    let (back, _) = self.kill_hanging(all, d, id, false, EventSource {}, "default", kind)
+                    let (back, _) = self.kill_hanging(all, d, id, false, EventSource {}, -1, "default", kind)
                     all = back
                     if not burnt.silent() {
                         let pitch = 2.0f32 + burnt.body.random.next_float() * 0.4f32
@@ -102371,7 +102388,7 @@ impl Network {
             if not h.body.is_invulnerable() and self.cushion_in_fire(d, h.body.bounding_box()) {
                 all.list.give_back_hanging(h)
                 let kind = self.damage_kind("in_fire")
-                let (back, _) = self.kill_hanging(all, d, id, false, EventSource {}, "default", kind)
+                let (back, _) = self.kill_hanging(all, d, id, false, EventSource {}, -1, "default", kind)
                 return back
             }
         }
@@ -102385,7 +102402,7 @@ impl Network {
         let (hx, hy, hz) = h.at
         let cause = if (self.levels[d].state_here(hx, hy, hz) ?? 0u32) == 0 { "physics" } else { "obstruction" }
         all.list.give_back_hanging(h)
-        let (asked, may) = self.hanging_let(all, d, id, cause, -1, -1, false)
+        let (asked, may) = self.hanging_let(all, d, id, cause, -1, -1, -1, false)
         all = asked
         if not may { return all }
         let loose = all.list.lend_hanging(id) else return all
@@ -102567,7 +102584,7 @@ impl Network {
             all.list.give_back_hanging(h)
             let lent = self.lend_player(con)
             let struck = self.damage_kind("player_attack")
-            let (asked, may) = self.hanging_let(all, d, id, "entity", con.player.entity_id, struck, not fixed and holds)
+            let (asked, may) = self.hanging_let(all, d, id, "entity", con.player.entity_id, -1, struck, not fixed and holds)
             all = asked
             self.take_lent(mut con, lent)
             if not may { return all }
@@ -102622,9 +102639,9 @@ impl Network {
     // `BlockAttachedEntity.hurtServer` or `push` of the hanging entity `id` in the level `d` with
     // nothing in its way (CAL-354), `creative` whether a player with infinite materials caused it:
     // where it's there and not a fixed frame or invulnerable, killed, its removal sent, and its
-    // drops, `dropItem`, `by` what caused it. Plugins are asked, for `cause` and the damage `kind`, as
-    // `hanging_let` has it; whether they let it go.
-    fn kill_hanging(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool, by: EventSource, cause: str, kind: i32) -> (LevelEntities, bool) {
+    // drops, `dropItem`, `by` what caused it and `direct` what touched it. Plugins are asked, for `cause`
+    // and the damage `kind`, as `hanging_let` has it; whether they let it go.
+    fn kill_hanging(mut self, es: own LevelEntities, d: usize, id: i32, creative: bool, by: EventSource, direct: i32, cause: str, kind: i32) -> (LevelEntities, bool) {
         var all = es
         let h = all.list.lend_hanging(id) else return (all, true)
         let refused = h.body.removed or (h.is_frame() and h.fixed) or (h.body.is_invulnerable() and not creative)
@@ -102632,7 +102649,7 @@ impl Network {
         if refused {
             return (all, true)
         }
-        let (asked, may) = self.hanging_let(all, d, id, cause, by.id, kind, false)
+        let (asked, may) = self.hanging_let(all, d, id, cause, by.id, direct, kind, false)
         if not may { return (asked, false) }
         return (self.hanging_killed(asked, d, id, creative, by), true)
     }
@@ -102644,9 +102661,9 @@ impl Network {
     }
 
     // Whether plugins let what hangs, the entity `id` of the level `d`, break, `hanging_break`
-    // (CAL-2835): for `cause`, by the entity `by`, -1 for none, and the damage of the kind `kind`, -1
-    // for none; or, where `item`, have what's in its frame knocked out, and stay.
-    fn hanging_let(mut self, es: own LevelEntities, d: usize, id: i32, cause: str, by: i32, kind: i32, item: bool) -> (LevelEntities, bool) {
+    // (CAL-2835): for `cause`, by the entity `by` and touched by `direct`, -1 for none, and the damage of
+    // the kind `kind`, -1 for none; or, where `item`, have what's in its frame knocked out, and stay.
+    fn hanging_let(mut self, es: own LevelEntities, d: usize, id: i32, cause: str, by: i32, direct: i32, kind: i32, item: bool) -> (LevelEntities, bool) {
         if self.dry != none or not self.plugins_listen(EVENT_HANGING_BREAK) { return (es, true) }
         let place = es.list.place(id) else return (es, true)
         self.put_entities(d, es)
@@ -102657,6 +102674,7 @@ impl Network {
         if by >= 0 {
             if let who = self.entity_interact_handle(by) { fields.insert(String("by"), Tag.Long(i64.wrap(who))) }
         }
+        note_direct(mut fields, direct, by)
         if kind >= 0 { fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(kind)).raw))) }
         fields.insert(String("item"), Tag.Byte(if item { 1i8 } else { 0i8 }))
         let may = not self.located_region_event(d, EVENT_HANGING_BREAK, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
@@ -102700,7 +102718,7 @@ impl Network {
         let stays = h.body.removed or (h.is_frame() and h.fixed)
         all.list.give_back_hanging(h)
         if stays { return all }
-        let (asked, may) = self.hanging_let(all, d, id, "physics", -1, -1, false)
+        let (asked, may) = self.hanging_let(all, d, id, "physics", -1, -1, -1, false)
         all = asked
         if not may { return all }
         let loose = all.list.lend_hanging(id) else return all
@@ -102733,7 +102751,7 @@ impl Network {
         all.list.give_back_hanging(h)
         if was_gone { return all }
         let kind = self.damage_kind("lightning_bolt")
-        let (asked, may) = self.hanging_let(all, d, id, "entity", bolt, kind, false)
+        let (asked, may) = self.hanging_let(all, d, id, "entity", bolt, -1, kind, false)
         all = asked
         if not may { return all }
         let struck = all.list.lend_hanging(id) else return all
@@ -103051,7 +103069,7 @@ impl Network {
         if self.cushion_in_fire(d, b) {
             let es2 = self.take_entities(d)
             let kind = self.damage_kind("in_fire")
-            let (after, _) = self.kill_hanging(es2, d, id, false, EventSource {}, "default", kind)
+            let (after, _) = self.kill_hanging(es2, d, id, false, EventSource {}, -1, "default", kind)
             self.put_entities(d, after)
         }
         self.levels[d].play_sound_from_source(String("entity.cushion.place"), sx, sy, sz, SOUND_BLOCKS, 0.75f32, 0.8f32)
@@ -103988,7 +104006,7 @@ impl Network {
         if not self.plugins_listen(EVENT_HANGING_BREAK) { return self.knot_gone_with(es, d, knot, mut con) }
         let lent = self.lend_player(con)
         let struck = self.damage_kind("player_attack")
-        let (asked, may) = self.hanging_let(es, d, knot, "entity", con.player.entity_id, struck, false)
+        let (asked, may) = self.hanging_let(es, d, knot, "entity", con.player.entity_id, -1, struck, false)
         self.take_lent(mut con, lent)
         return if may { self.knot_gone_with(asked, d, knot, mut con) } else { asked }
     }
@@ -146214,7 +146232,7 @@ impl Network {
             // Its sound goes out as it's played, before what the command says, `playSound`; its
             // `ENTITY_DIE` made by what caused it (CAL-961).
             let by = self.cause_source(d, all.list, source)
-            let (asked, may) = self.hanging_let(all, d, id, if explosion { "explosion" } else if by.id >= 0 { "entity" } else { "default" }, by.id, source.kind, false)
+            let (asked, may) = self.hanging_let(all, d, id, if explosion { "explosion" } else if by.id >= 0 { "entity" } else { "default" }, by.id, source.direct, source.kind, false)
             if not may { return (asked, false) }
             let back = self.knot_gone(asked, d, id, by)
             self.send_level_events(d)
@@ -146246,7 +146264,7 @@ impl Network {
             all.list.give_back_hanging(h)
             let culprit = self.cause_source(d, all.list, source)
             let cause = if explosion { "explosion" } else if culprit.id >= 0 { "entity" } else { "default" }
-            let (asked, may) = self.hanging_let(all, d, id, cause, culprit.id, source.kind, knocked)
+            let (asked, may) = self.hanging_let(all, d, id, cause, culprit.id, source.direct, source.kind, knocked)
             all = asked
             if not may { return (all, false) }
             let again = all.list.lend_hanging(id) else return (all, false)
@@ -157751,6 +157769,7 @@ impl Network {
         fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
         fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(source.kind)).raw)))
         if let a = attacker { fields.insert(String("attacker"), Tag.Long(i64.wrap(a))) }
+        note_direct(mut fields, source.direct, source.cause)
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("knockback"), Tag.Double(push))
         let queued = self.levels[con.player.dim].queue.len()

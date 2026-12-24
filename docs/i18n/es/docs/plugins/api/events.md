@@ -393,6 +393,7 @@ Una entidad está a punto de entrar en su mundo. Cancelar lo impide, y quitarla 
 | `stack` | `item` | no | El objeto que sostiene `placer`. Lo envían los servidores desde la 1.21. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | no | La entidad que se convierte en esta. `why` dice cómo: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` o `sheared`. Sigue ahí, y se queda si se cancela. Lo envían los servidores desde la 1.21. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | La entidad que lo suelta, si es un objeto. Lo envían los servidores desde la 1.21. Opcional. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | El rayo que hace que `made_of` se convierta en esta. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | La entidad atacante, si la hay. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.21. Opcional. |
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
 
@@ -1475,6 +1477,7 @@ Una barca o una vagoneta está a punto de recibir daño de un ataque, un proyect
 | `entity` | [`handle:entity`](README.md#handles) | no | La barca o la vagoneta. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Quien lo causó. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Opcional. |
 | `amount` | `f32` | sí | El daño. Un cambio no cuenta si `breaks` es verdadero. |
 | `breaks` | `bool` | no | Si está a punto de romperse. |
 
@@ -1491,6 +1494,7 @@ Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse
 | `entity` | [`handle:entity`](README.md#handles) | no | Lo que cuelga ahí. |
 | `cause` | `str` | no | `physics` si ya nada lo sostiene, `obstruction` si hay algo en su sitio, `entity`, `explosion` o `default`. |
 | `by` | [`handle:entity`](README.md#handles) | no | Quién o qué lo rompe. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `by`, como la flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño, si recibe daño. Opcional. |
 | `item` | `bool` | no | Si solo cae el objeto del marco y el marco se queda. |
 

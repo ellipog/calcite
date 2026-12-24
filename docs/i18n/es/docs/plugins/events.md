@@ -435,12 +435,12 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sí | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
+| `"entity_spawn"` | sí | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`? |
 | `"entity_shear"` | sí | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | sí | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | sí | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | no | `entity`, `reason` |
-| `"entity_damage"` | sí | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
+| `"entity_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
 | `"entity_death"` | no | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | sí | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | sí | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -457,8 +457,8 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"entity_combust"` | sí | `entity`, `seconds`*, `by`?, `why` |
 | `"entity_interact"` | sí | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | sí | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | sí | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
-| `"hanging_break"` | sí | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"vehicle_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"hanging_break"` | sí | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
 | `"entity_leash"` | sí | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | sí | `entity`, `owner` |
 | `"creeper_charge"` | sí | `entity`, `bolt`? |

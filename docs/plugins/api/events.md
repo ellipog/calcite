@@ -393,6 +393,7 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `stack` | `item` | no | The item `placer` holds. Hosts from 1.21 on send it. Optional. |
 | `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.21 on send it. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.21 on send it. Optional. |
+| `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.21 on send it. Optional. |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 
@@ -1475,6 +1477,7 @@ A boat or a minecart is about to be hurt by an attack, a projectile or an explos
 | `entity` | [`handle:entity`](README.md#handles) | no | The boat or minecart. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
 | `amount` | `f32` | yes | The damage. One changed where `breaks` is true counts for nothing. |
 | `breaks` | `bool` | no | Whether it's about to break. |
 
@@ -1491,6 +1494,7 @@ A painting, an item frame, a leash's knot or a cushion is about to break, or a f
 | `entity` | [`handle:entity`](README.md#handles) | no | What hangs there. |
 | `cause` | `str` | no | `physics` where nothing holds it any more, `obstruction` where something is in its place, `entity`, `explosion` or `default`. |
 | `by` | [`handle:entity`](README.md#handles) | no | Who or what breaks it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `by`, such as the arrow. Optional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type, where it's hurt. Optional. |
 | `item` | `bool` | no | Whether only a frame's item is knocked out, and the frame stays. |
 

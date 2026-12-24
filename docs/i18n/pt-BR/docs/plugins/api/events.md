@@ -393,6 +393,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `stack` | `item` | não | O item que `placer` segura. Enviado por hosts a partir da 1.21. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Enviado por hosts a partir da 1.21. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Enviado por hosts a partir da 1.21. Opcional. |
+| `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_remove
 
@@ -420,6 +421,7 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.21. Opcional. |
 | `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
 | `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
 
@@ -1475,6 +1477,7 @@ Um barco ou um carrinho de mina está prestes a sofrer dano de um ataque, um pro
 | `entity` | [`handle:entity`](README.md#handles) | não | O barco ou o carrinho de mina. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
 | `amount` | `f32` | sim | O dano. Mudá-lo quando `breaks` é verdadeiro não tem efeito. |
 | `breaks` | `bool` | não | Se está prestes a quebrar. |
 
@@ -1491,6 +1494,7 @@ Uma pintura, uma moldura, o nó de um laço ou uma almofada está prestes a queb
 | `entity` | [`handle:entity`](README.md#handles) | não | O que está pendurado ali. |
 | `cause` | `str` | não | `physics` quando nada mais o segura, `obstruction` quando há algo no lugar, `entity`, `explosion` ou `default`. |
 | `by` | [`handle:entity`](README.md#handles) | não | Quem ou o que o quebra. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `by`, como a flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano, quando sofre dano. Opcional. |
 | `item` | `bool` | não | Se só o item da moldura cai, e a moldura fica. |
 

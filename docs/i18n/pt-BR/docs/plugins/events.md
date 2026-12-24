@@ -435,12 +435,12 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
+| `"entity_spawn"` | sim | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`? |
 | `"entity_shear"` | sim | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | sim | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | sim | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | não | `entity`, `reason` |
-| `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `knockback`* |
+| `"entity_damage"` | sim | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
 | `"entity_death"` | não | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | sim | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -457,8 +457,8 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"entity_combust"` | sim | `entity`, `seconds`*, `by`?, `why` |
 | `"entity_interact"` | sim | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | sim | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | sim | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
-| `"hanging_break"` | sim | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"vehicle_damage"` | sim | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"hanging_break"` | sim | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
 | `"entity_leash"` | sim | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | sim | `entity`, `owner` |
 | `"creeper_charge"` | sim | `entity`, `bolt`? |
