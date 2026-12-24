@@ -510,6 +510,7 @@ En projektil är på väg att träffa en entitet eller ett block. Om du avbryter
 | `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som träffades, om någon. Valfritt. |
 | `pos` | `block_pos` | nej | Blocket som träffades, om något. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Tillagt i Calcite 1.21. Valfritt. |
 
 ## explosion
 

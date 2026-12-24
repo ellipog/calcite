@@ -510,6 +510,7 @@ Um projétil vai atingir uma entidade ou um bloco. Cancelar o impacto em uma ent
 | `projectile` | [`handle:entity`](README.md#handles) | não | O projétil. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade atingida, se houver. Opcional. |
 | `pos` | `block_pos` | não | O bloco atingido, se houver. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Adicionado no Calcite 1.21. Opcional. |
 
 ## explosion
 

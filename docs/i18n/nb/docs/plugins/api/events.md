@@ -510,6 +510,7 @@ Et prosjektil er i ferd med å treffe en entitet eller en blokk. Avbryter du et 
 | `projectile` | [`handle:entity`](README.md#handles) | nei | Prosjektilet. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eventuelt ble truffet. Valgfritt. |
 | `pos` | `block_pos` | nei | Blokken som eventuelt ble truffet. Valgfritt. |
+| `face` | [`enum:Face`](types.md#face) | nei | Siden av den blokken. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## explosion
 

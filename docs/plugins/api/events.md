@@ -510,6 +510,7 @@ A projectile is about to hit an entity or a block. Cancelling an entity hit lets
 | `projectile` | [`handle:entity`](README.md#handles) | no | The projectile. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity hit, if any. Optional. |
 | `pos` | `block_pos` | no | The block hit, if any. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Added in Calcite 1.21. Optional. |
 
 ## explosion
 

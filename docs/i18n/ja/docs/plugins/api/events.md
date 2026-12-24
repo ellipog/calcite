@@ -510,6 +510,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `projectile` | [`handle:entity`](README.md#handles) | いいえ | 飛翔体。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 命中したエンティティ（存在する場合）。 省略できます。 |
 | `pos` | `block_pos` | いいえ | 命中したブロック（存在する場合）。 省略できます。 |
+| `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。Calcite 1.21 で追加。 省略できます。 |
 
 ## explosion
 

@@ -510,6 +510,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `projectile` | [`handle:entity`](README.md#handles) | 否 | 弹射物。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 被击中的实体（如有）。 可选。 |
 | `pos` | `block_pos` | 否 | 被击中的方块（如有）。 可选。 |
+| `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。在 Calcite 1.21 中添加。 可选。 |
 
 ## explosion
 
