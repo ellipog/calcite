@@ -254,7 +254,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | `stop_sound` | Para sons. | `sound` e `category`. |
 | `game_event` | Um evento de jogo, como a chuva. | `event` e `param`. |
 
-`world_act` tem uma que faz algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`.
+`world_act` tem uma que faz algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`. Sem `source`, todos os blocos que ela quebra soltam algo. Com um, decidem as regras do jogo da TNT ou das criaturas.
 
 ### Consultas {#looks}
 

@@ -2853,7 +2853,7 @@ Un bloque musical está a punto de sonar o una campana de tocar, o una campana q
 | `instrument` | `str` | sí | El instrumento de un bloque musical, como lo llama su estado de bloque, por ejemplo `harp`. Opcional. |
 | `note` | `i32` | sí | Su nota, de 0 a 24. Opcional. |
 | `side` | [`enum:Face`](types.md#face) | no | El lado por el que se golpea una campana. Opcional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | no | Los saqueadores que van a brillar. Opcional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | sí | Los saqueadores que van a brillar. Solo se quedan los que ya estaban en la lista. Opcional. |
 | `source` | `str` | no | El tipo de la entidad que toca una campana, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien la toca, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 
@@ -3772,6 +3772,71 @@ El agua que entra o un pistón rompe un bloque, y lo que suelta está a punto de
 | `state` | `u32` | no | Su ID de estado de bloque en tiempo de ejecución. |
 | `from` | `block_pos` | no | El agua o el pistón que lo rompe. |
 | `items` | `list:item` | sí | Lo que suelta. |
+
+## block_act
+
+Un bloque hace por sí solo algo de lo que ningún otro evento avisa. Solo se puede cancelar `bloom`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque, o en `bloom` el lugar del que parte la carga. |
+| `what` | `str` | no | `beacon_on` y `beacon_off` cuando un faro empieza y deja de funcionar, `dispense_fail` para un dispensador o soltador vacío, o `bloom` para un catalizador de sculk que absorbe una carga. |
+| `effect` | `bool` | sí | Si se oye el clic de `dispense_fail`. Opcional. |
+| `from` | `block_pos` | no | El catalizador de `bloom`. Opcional. |
+| `charge` | `i32` | sí | La carga de `bloom`, 1000 como máximo. Opcional. |
+
+## block_can_build
+
+Un jugador intenta colocar un bloque y el servidor ya sabe si cabe. Se dispara antes que `block_place`, y también cuando el bloque no cabe.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | Dónde va. |
+| `state` | `u32` | no | Su ID de estado de bloque en ejecución. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene el bloque. |
+| `allowed` | `bool` | sí | Si puede ir ahí. |
+
+## block_crack
+
+Cambian las grietas de un bloque que alguien pica, o de una puerta que rompe un zombi.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `stage` | `i32` | no | Cuánto lleva, de 0 a 10, o -1 cuando las grietas desaparecen. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lo pica. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura que lo rompe. Opcional. |
+
+## spawn_change
+
+El punto de aparición de un mundo se ha movido.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está ahora. |
+| `was_world` | [`handle:world`](README.md#handles) | no | El mundo en el que estaba. |
+| `was` | `block_pos` | no | Dónde estaba. |
+| `was_yaw` | `f32` | no | Hacia dónde miraba. |
+| `was_pitch` | `f32` | no | Cuánto miraba hacia arriba o hacia abajo. |
 
 ## brew_mix
 

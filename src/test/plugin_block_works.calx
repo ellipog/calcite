@@ -1,0 +1,261 @@
+/// Checks the events of what blocks seldom do (D2975) on a live server, natively and on Wasmtime: a
+/// beacon that starts and stops, a dispenser with nothing in it, a catalyst that blooms, raiders a bell
+/// shows, the cracks in a block, a block that doesn't fit, and the world's spawn as it moves. The plugin
+/// changes or stops what it can.
+module test.plugin_block_works
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.play.{ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
+
+const WATCHER: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "acts", api: "1.23")
+pub struct Acts {
+    doings: Doings
+    rings: Rings
+    builds: Builds
+    cracks: Cracks
+    spawn: Spawn
+}
+
+fn text(e: Event, name: str) -> String {
+    if let Tag.String(said) = e.fields.find(name) { return said.copy() }
+    return String("-")
+}
+
+fn place(e: Event) -> BlockPos ! AbiError {
+    let at = e.get<BlockPos>("pos") else fail AbiError { code: -1 }
+    return at
+}
+
+
+@on("block_act")
+pub fn doings(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try place(e)
+    let what = text(e, "what")
+    try ctx.log(LOG_LEVEL_INFO, "act {what} {at.x},{at.y},{at.z} charge {e.get<i32>("charge") ?? -1}")
+    if what == "bloom" { try ctx.event_set_field("charge", to_bytes(Tag.Int(7))) }
+    if what == "dispense_fail" { try ctx.event_set_field("effect", to_bytes(Tag.Byte(0))) }
+}
+
+@on("block_ring")
+pub fn rings(ctx: RegionCtx, e: Event) ! AbiError {
+    if text(e, "what") != "resonate" { return }
+    let Tag.List(all) = e.fields.find("entities") else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "raiders {all.len()}")
+    try ctx.event_set_field("entities", to_bytes(Tag.List([])))
+}
+
+@on("block_can_build")
+pub fn builds(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try place(e)
+    let allowed = e.get<bool>("allowed") else fail AbiError { code: -1 }
+    let name = try ctx.block_state_name(e.get<u32>("state") ?? 0)
+    try ctx.log(LOG_LEVEL_INFO, "build {at.x},{at.y},{at.z} {name} {allowed}")
+    try ctx.event_set_field("allowed", to_bytes(Tag.Byte(if allowed { 0 } else { 1 })))
+}
+
+@on("block_crack")
+pub fn cracks(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try place(e)
+    try ctx.log(LOG_LEVEL_INFO, "crack {at.x},{at.y},{at.z} {e.get<i32>("stage") ?? -9} by {if e.fields.contains("player") { "a player" } else { "a mob" }}")
+}
+
+@on("spawn_change")
+pub fn spawn(ctx: GlobalCtx, e: Event) ! AbiError {
+    let was = e.get<BlockPos>("was") else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "spawn was {was.x},{was.y},{was.z}")
+}
+"#
+
+// What the server's process says of each thing that's wrong, all of which it tells at once.
+const WRONG: str = "wrong: "
+
+fn check(okay: bool, reason: String) {
+    if not okay { println("{WRONG}{reason}") }
+}
+
+fn started(dir: String, wasm: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String("acts")] }
+    settings.budgets.tick_ms = 5000
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    let (v, ready) = load_vanilla_data_for(host)
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(ready)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn listen(rig: mut Rig, lines: mut List<String>) {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, said) => lines.push(said.copy()),
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+}
+
+fn holds(rig: mut Rig, x: i32, y: i32, z: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} minecraft:{block}").contains("Test passed")
+}
+
+// Ticks till the plugin has said a line that starts with `start`, and gives it, or nothing.
+fn heard(rig: mut Rig, lines: mut List<String>, start: String, most: i32) -> String {
+    var i = 0
+    while i < most {
+        listen(mut rig, mut lines)
+        for line in lines {
+            if line.starts_with(start) { return line.copy() }
+        }
+        rig.tick_n(5)
+        i += 5
+    }
+    check(false, "nothing said of {start} in {most} ticks:\n{lines.join("\n")}")
+    return String()
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime == "wasm")
+    var lines: List<String> = []
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set noon"] { rig.console(String(c)) }
+    rig.tick_n(20)
+    let steve = rig.join(String("Steve"))
+    for c in ["op Steve", "gamemode survival Steve", "tp Steve 0.5 -60 0.5"] { rig.console(String(c)) }
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    of_blocks(mut rig, mut lines)
+    of_bells(mut rig, mut lines)
+    of_players(mut rig, steve, mut lines)
+
+    rig.console(String("setworldspawn 3 -60 4"))
+    rig.tick_n(2)
+    lines.clear()
+    rig.console(String("setworldspawn 5 -60 6"))
+    _ = heard(mut rig, mut lines, String("spawn was 3,-60,4"), 20)
+    lines.clear()
+    rig.console(String("setworldspawn 5 -60 6"))
+    rig.tick_n(5)
+    listen(mut rig, mut lines)
+    check(not lines.any(|l| l.starts_with("spawn was")), String("a spawn that stayed was told of"))
+
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("{runtime}: beacons, dispensers, catalysts, bells, cracks, placing and the spawn told of and changed")
+}
+
+fn use_on(rig: mut Rig, steve: usize, at: (i32, i32, i32), sequence: i32) {
+    rig.tick_n(3)
+    rig.send(steve, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: at.0, y: at.1, z: at.2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    rig.tick_n(3)
+}
+
+fn of_blocks(rig: mut Rig, lines: mut List<String>) {
+    rig.console(String("fill 10 -60 10 12 -60 12 minecraft:iron_block"))
+    rig.console(String("setblock 11 -59 11 minecraft:beacon"))
+    _ = heard(mut rig, mut lines, String("act beacon_on 11,-59,11 "), 400)
+    rig.console(String("setblock 11 -50 11 minecraft:stone"))
+    _ = heard(mut rig, mut lines, String("act beacon_off 11,-59,11 "), 400)
+
+    rig.console(String("setblock 5 -60 4 minecraft:dispenser[facing=east]"))
+    rig.console(String("setblock 4 -60 4 minecraft:redstone_block"))
+    _ = heard(mut rig, mut lines, String("act dispense_fail 5,-60,4 "), 40)
+
+    rig.console(String("setblock 14 -60 4 minecraft:sculk_catalyst"))
+    rig.console(String("summon minecraft:zombie 15.5 -60 5.5 \{NoAI:1b,Tags:[\"soul\"]\}"))
+    rig.tick_n(2)
+    rig.console(String("damage @e[tag=soul,limit=1] 1000 minecraft:generic"))
+    let bloomed = heard(mut rig, mut lines, String("act bloom "), 60)
+    check(bloomed.ends_with(" charge 5"), bloomed)
+}
+
+fn of_bells(rig: mut Rig, lines: mut List<String>) {
+    rig.console(String("setblock 20 -60 4 minecraft:bell"))
+    rig.console(String("summon minecraft:pillager 23.5 -60 4.5 \{NoAI:1b,Tags:[\"raider\"]\}"))
+    rig.tick_n(5)
+    rig.console(String("setblock 19 -60 4 minecraft:redstone_block"))
+    let shown = heard(mut rig, mut lines, String("raiders "), 120)
+    check(shown == "raiders 1", shown)
+    rig.tick_n(3)
+    check(not answer(mut rig, "execute if entity @e[tag=raider,nbt=\{active_effects:[\{id:\"minecraft:glowing\"\}]\}]").contains("Test passed"), String("the raider the plugin took out glows"))
+    rig.console(String("kill @e[type=!player]"))
+}
+
+fn of_players(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    // The plugin turns the answer round: stone doesn't go where it fits, and a torch floats.
+    rig.console(String("setblock 0 -60 3 minecraft:stone"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:stone 1"))
+    use_on(mut rig, steve, (0, -60, 3), 10)
+    let refused = heard(mut rig, mut lines, String("build 0,-59,3 "), 20)
+    check(refused.ends_with("minecraft:stone true"), refused)
+    check(holds(mut rig, 0, -59, 3, "air"), String("a block went where the plugin said it doesn't"))
+    rig.console(String("setblock 1 -60 3 minecraft:glass_pane"))
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:oak_sapling 1"))
+    use_on(mut rig, steve, (1, -60, 3), 11)
+    let floats = heard(mut rig, mut lines, String("build 1,-59,3 "), 20)
+    check(floats.ends_with(" false"), floats)
+    check(holds(mut rig, 1, -59, 3, "oak_sapling"), String("a block didn't go where the plugin said it does"))
+
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:air"))
+    rig.console(String("setblock 2 -60 3 minecraft:oak_log"))
+    rig.tick_n(3)
+    rig.send(steve, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 2, y: -60, z: 3 }, direction: 1, sequence: 12 }, State.Play))
+    let first = heard(mut rig, mut lines, String("crack 2,-60,3 0 "), 20)
+    check(first.ends_with("by a player"), first)
+    _ = heard(mut rig, mut lines, String("crack 2,-60,3 1 "), 40)
+    rig.send(steve, packet(ServerboundPlayerAction { action: 1, pos: BlockPos { x: 2, y: -60, z: 3 }, direction: 1, sequence: 13 }, State.Play))
+    rig.tick_n(3)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_WORKS_DIR") {
+        exercise(dir, variable("CALCITE_BLOCK_WORKS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_BLOCK_WORKS_FIXTURES")
+    let publish = "CALCITE_BUILD_BLOCK_WORKS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["acts"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "acts", String(WATCHER), "\"events\"", runtime == "wasm", "1.23"), "building acts needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_block_works").env("CALCITE_BLOCK_WORKS_DIR", dir.copy()).env("CALCITE_BLOCK_WORKS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success() and not child.text().contains(WRONG), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

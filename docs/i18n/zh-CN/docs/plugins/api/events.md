@@ -2853,7 +2853,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `instrument` | `str` | 是 | 音符盒的乐器，与方块状态中的名称相同，例如 `harp`。 可选。 |
 | `note` | `i32` | 是 | 它的音高，0 到 24。 可选。 |
 | `side` | [`enum:Face`](types.md#face) | 否 | 钟被敲击的一面。 可选。 |
-| `entities` | [`list:handle:entity`](README.md#handles) | 否 | 将会发光的袭击者。 可选。 |
+| `entities` | [`list:handle:entity`](README.md#handles) | 是 | 将会发光的袭击者。只能保留原本就在其中的。 可选。 |
 | `source` | `str` | 否 | 敲钟的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 敲钟者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
 
@@ -3772,6 +3772,71 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `state` | `u32` | 否 | 它的运行时方块状态 ID。 |
 | `from` | `block_pos` | 否 | 破坏它的水或活塞。 |
 | `items` | `list:item` | 是 | 它的掉落物。 |
+
+## block_act
+
+方块自行做了其他事件都不会告知的事。只有 `bloom` 可以取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该方块；对于 `bloom`，则是能量开始的位置。 |
+| `what` | `str` | 否 | 信标开始和停止工作时为 `beacon_on` 和 `beacon_off`，发射器或投掷器为空时为 `dispense_fail`，幽匿催发体吸收能量时为 `bloom`。 |
+| `effect` | `bool` | 是 | 是否能听到 `dispense_fail` 的咔嗒声。 可选。 |
+| `from` | `block_pos` | 否 | `bloom` 的催发体。 可选。 |
+| `charge` | `i32` | 是 | `bloom` 的能量，最多 1000。 可选。 |
+
+## block_can_build
+
+玩家正尝试放置方块，服务器已判断能否放下。它在 `block_place` 之前触发，放不下时也会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 放置的位置。 |
+| `state` | `u32` | 否 | 运行时的方块状态 ID。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。 |
+| `allowed` | `bool` | 是 | 能否放在那里。 |
+
+## block_crack
+
+正在挖掘的方块或僵尸正在破坏的门上的裂纹发生变化。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该方块。 |
+| `stage` | `i32` | 否 | 进度，从 0 到 10；裂纹消失时为 -1。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 正在挖掘的玩家。 可选。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 正在破坏它的生物。 可选。 |
+
+## spawn_change
+
+世界的出生点移动了。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 出生点现在所在的世界。 |
+| `was_world` | [`handle:world`](README.md#handles) | 否 | 出生点之前所在的世界。 |
+| `was` | `block_pos` | 否 | 之前的位置。 |
+| `was_yaw` | `f32` | 否 | 之前的朝向。 |
+| `was_pitch` | `f32` | 否 | 之前向上或向下的角度。 |
 
 ## brew_mix
 
