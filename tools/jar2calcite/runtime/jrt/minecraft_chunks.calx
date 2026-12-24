@@ -1,0 +1,217 @@
+module jrt.minecraft_chunks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.biomes.{BIOMES}
+import jrt.block_data.{block_table}
+import jrt.chunk_host.{chunk_biomes, chunk_blocks}
+import jrt.classes.{BLOCK_ENTITY_INFO, BYTE_ARRAY, CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, DECODER_EXCEPTION}
+import jrt.data.{Data}
+import jrt.iterators.{elements}
+import jrt.minecraft_blocks.{IS_AIR, IS_WET, state_ref}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_sections.{BLOCKS, put_container, put_states}
+import jrt.vm.{Vm}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, id_of, loaded}
+
+// The packet a chunk comes in. Its bytes are the chunk's place, its height maps, its sections, its block
+// entities and its light. It's taken apart once a plugin asks for what's in it, and put together again
+// as it's sent on.
+
+/// The packet's places: its data once it's taken apart, and where in its bytes the light begins.
+const DATA: usize = 0
+const LIGHT: usize = 1
+
+/// The data's: the sections, a `byte[]`, and the block entities. Its payload is the height maps' bytes.
+const BUFFER: usize = 0
+const TILES: usize = 1
+
+/// A block entity's: where in the chunk it is. Its payload is its type and its tag, as they're sent.
+const PACKED_XZ: usize = 0
+const Y: usize = 1
+
+fn bytes_in(vm: Vm, o: Ref) -> List<i8> {
+    return if let Bytes(b) = vm.objects[o.page()].value[o.slot()].data { b.copy() } else { [] }
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.getX()I = x
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.getZ()I = z
+pub fn chunk_place(vm: Vm, which: str, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    let from: usize = if which == "x" { 0 } else { 4 }
+    var n: i32 = 0
+    if let Bytes(b) = vm.objects[this.page()].value[this.slot()].data {
+        if b.len() >= 8 {
+            for i in 0..4usize {
+                n = n << 8 | i32(u8.wrap(b[from + i]))
+            }
+        }
+    }
+    return n
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.getChunkData()Lnet/minecraft/network/protocol/game/ClientboundLevelChunkPacketData;
+pub fn chunk_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, DATA)
+    if had != NULL {
+        return had
+    }
+    var r = Reader { bytes: bytes_in(vm, this).map(|b| u8.wrap(b)) }
+    r.skip(8)
+    let from = r.at
+    for _ in 0..r.varint() {
+        _ = r.varint()
+        r.skip(usize.wrap(r.varint()) * 8)
+        if r.is_over {
+            break
+        }
+    }
+    let maps = r.bytes[from..r.at].map(|b| i8.wrap(b))
+    let sections = r.some(usize.wrap(r.varint()))
+    var tiles: List<Ref> = []
+    for _ in 0..r.varint() {
+        let packed = i32(r.byte())
+        let y = i32(i16.wrap(i32(r.byte()) << 8 | i32(r.byte())))
+        let start = r.at
+        _ = r.varint()
+        r.skip_tag()
+        if r.is_over {
+            break
+        }
+        let tile = vm.new_object(BLOCK_ENTITY_INFO)
+        vm.put_i(tile, PACKED_XZ, packed)
+        vm.put_i(tile, Y, y)
+        vm.set_data(tile, Data.Bytes(r.bytes[start..r.at].map(|b| i8.wrap(b))))
+        tiles.push(tile)
+    }
+    if r.is_over {
+        fail vm.raise(DECODER_EXCEPTION, "the packet ends in the middle of its chunk")
+    }
+    let made = vm.new_object(CLIENTBOUND_LEVEL_CHUNK_PACKET_DATA)
+    vm.set_data(made, Data.Bytes(maps))
+    let buffer = try vm.new_bytes(BYTE_ARRAY, 0)
+    vm.set_data(buffer, Data.Bytes(sections))
+    vm.put_r(made, BUFFER, buffer)
+    let list = vm.new_list(tiles)
+    vm.put_r(made, TILES, list)
+    vm.put_r(this, DATA, made)
+    vm.put_i(this, LIGHT, i32.wrap(r.at))
+    if not vm.packers.any(|p| p.0 == CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET) {
+        vm.packers.push((CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, pack))
+    }
+    return made
+}
+
+// Puts a packet that was taken apart together again.
+fn pack(vm: mut Vm, this: Ref) ! Thrown {
+    let data = vm.peek_r(this, DATA)
+    if data == NULL {
+        return
+    }
+    let had = bytes_in(vm, this)
+    let buffer = vm.peek_r(data, BUFFER)
+    try vm.not_null(buffer)
+    let tiles = try elements(mut vm, vm.peek_r(data, TILES))
+    let sections = bytes_in(vm, buffer)
+    var out = Body {}
+    out.raw(had[..8].copy())
+    out.raw(bytes_in(vm, data))
+    out.varint(i32.wrap(sections.len()))
+    out.raw(sections)
+    out.varint(i32.wrap(tiles.len()))
+    for tile in tiles {
+        out.byte(try vm.get_i(tile, PACKED_XZ))
+        out.short(vm.peek_i(tile, Y))
+        out.raw(bytes_in(vm, tile))
+    }
+    let whole = out.whole()
+    let light = i32.wrap(whole.len())
+    out.raw(had[usize.wrap(vm.peek_i(this, LIGHT))..].copy())
+    vm.put_i(this, LIGHT, light)
+    vm.set_data(this, Data.Bytes(out.whole()))
+}
+
+// The parts plugins look for by name.
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.buffer:[B
+pub fn buffer(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, BUFFER)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.buffer=:[B
+pub fn set_buffer(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, BUFFER, to)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.blockEntitiesData:Ljava/util/List;
+pub fn block_entities(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TILES)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.blockEntitiesData=:Ljava/util/List;
+pub fn set_block_entities(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, TILES, to)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData$BlockEntityInfo.packedXZ:I
+pub fn packed_xz(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, PACKED_XZ)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData$BlockEntityInfo.y:I
+pub fn tile_y(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, Y)
+}
+
+// The data of a chunk as it is in its world now. It has the sections with their blocks and biomes, but no
+// height maps or block entities: only the server makes a packet of a chunk, and has those.
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.<init>(Lnet/minecraft/world/level/chunk/LevelChunk;)V
+pub fn data_of_chunk(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
+    let chunk = try vm.get_r(of, 0)
+    let world = try id_of(vm, vm.peek_r(chunk, AT))
+    let (x, z) = (vm.peek_i(chunk, CHUNK_X), vm.peek_i(chunk, CHUNK_Z))
+    try loaded(mut vm, world, x, z)
+    let table = block_table(mut vm)
+    let blocks = chunk_blocks(vm.host, table.value, world, x, z) ?? List<List<i16>>()
+    var numbers: List<i32> = []
+    var biomes: List<List<i16>> = []
+    if let (places, names) = chunk_biomes(mut vm.host, world, x, z) {
+        for name in names {
+            numbers.push(vm.host.packets.entry("biome", name) ?? 0)
+        }
+        biomes = places
+    }
+    let most = (numbers.max() ?? 0).max(i32.wrap(BIOMES.split_whitespace().len()) - 1) + 1
+    var out = Body {}
+    for (i, section) in blocks.enumerate() {
+        let states = section.map(|s| i32(u16.wrap(s)))
+        var full = 0
+        var wet = 0
+        for s in states {
+            let state = state_ref(mut vm, s)
+            full += 1 - vm.peek_i(state, IS_AIR)
+            wet += vm.peek_i(state, IS_WET)
+        }
+        if states.len() == 1 {
+            full *= i32.wrap(BLOCKS)
+            wet *= i32.wrap(BLOCKS)
+        }
+        put_states(mut out, full, wet, states, table.value.total)
+        var cells: List<i32> = []
+        if i < biomes.len() {
+            let each = biomes[i].copy()
+            for cell in 0..64usize {
+                // One for each four blocks every way, as the lowest of them has it.
+                let at = (cell >> 4) << 10 | (cell >> 2 & 3) << 6 | (cell & 3) << 2
+                cells.push(numbers[usize.wrap(each[if each.len() == 1 { 0 } else { at }])])
+            }
+        }
+        put_container(mut out, cells, most, 1, 3)
+    }
+    let held = try vm.new_bytes(BYTE_ARRAY, 0)
+    vm.set_data(held, Data.Bytes(out.whole()))
+    vm.put_r(this, BUFFER, held)
+    let none_known = vm.new_list([])
+    vm.put_r(this, TILES, none_known)
+}

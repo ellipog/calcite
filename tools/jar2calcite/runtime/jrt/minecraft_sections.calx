@@ -1,0 +1,295 @@
+module jrt.minecraft_sections
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{BYTE_ARRAY, DECODER_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION}
+import jrt.data.{Data}
+import jrt.minecraft_blocks.{IS_AIR, IS_WET, NUMBER, state_ref}
+import jrt.minecraft_packets.{Body}
+import jrt.netty.{add_bytes, next_bytes}
+import jrt.vm.{Vm}
+
+// A section of a chunk, 16 blocks each way, as chunk packets have it: how many of its blocks aren't air and
+// how many have a fluid, then its states and its biomes. Both are a palette and the places of the blocks in
+// it, packed into longs. A section here has a state for each block, or only the one they all are, and writes
+// the shortest palette there is for them. Its biomes stay the bytes they were.
+
+/// The place of the biomes, a `byte[]` or null while they're all plains, and of the state all blocks are
+/// while there's no payload.
+const BIOMES: usize = 0
+const ONE: usize = 0
+const FULL: usize = 1
+const WET: usize = 2
+
+/// How many blocks a section has, and how many biomes.
+pub const BLOCKS: usize = 4096
+const CELLS: usize = 64
+
+// Minecraft gives each world's sections a factory for their containers. Here a new section needs none.
+//@ net/minecraft/world/level/chunk/LevelChunkSection.<init>(Lnet/minecraft/world/level/chunk/PalettedContainerFactory;)V
+pub fn new_section(vm: mut Vm, this: Ref, factory: Ref) ! Thrown {
+    try vm.not_null(factory)
+    let air = block_table(mut vm).value.parse("minecraft:air") ?? 0
+    vm.put_i(this, ONE, air)
+}
+
+// Reading one.
+
+fn varint_in(vm: mut Vm, from: Ref, kept: mut List<i8>) -> i32 ! Thrown {
+    var n: u32 = 0
+    for by in [0u32, 7, 14, 21, 28] {
+        let b = (try next_bytes(mut vm, from, 1))[0]
+        kept.push(b)
+        n |= u32(u8.wrap(b) & 127) << by
+        if b >= 0 {
+            return i32.wrap(n)
+        }
+    }
+    fail vm.raise(DECODER_EXCEPTION, "VarInt too big")
+}
+
+fn short_in(vm: mut Vm, from: Ref) -> i32 ! Thrown {
+    let two = try next_bytes(mut vm, from, 2)
+    return i32(two[0]) << 8 | i32(u8.wrap(two[1]))
+}
+
+// How many bytes `count` values of `bits` each take. No value is split between two longs.
+fn bytes_for(count: usize, bits: usize) -> usize {
+    let each = 64 / bits
+    return (count + each - 1) / each * 8
+}
+
+// A container's bytes as they are, whose palette has up to `most` bits.
+fn whole_container(vm: mut Vm, from: Ref, count: usize, most: usize) -> List<i8> ! Thrown {
+    var kept = try next_bytes(mut vm, from, 1)
+    let bits = usize(u8.wrap(kept[0]))
+    if bits == 0 {
+        _ = try varint_in(mut vm, from, mut kept)
+        return kept
+    }
+    if bits <= most {
+        for _ in 0..try varint_in(mut vm, from, mut kept) {
+            _ = try varint_in(mut vm, from, mut kept)
+        }
+    }
+    kept.extend(try next_bytes(mut vm, from, i32.wrap(bytes_for(count, bits.min(64)))))
+    return kept
+}
+
+fn long_at(bytes: List<i8>, at: usize) -> u64 {
+    var word: u64 = 0
+    for i in 0..8usize {
+        word = word << 8 | u64(u8.wrap(bytes[at + i]))
+    }
+    return word
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunkSection.read(Lnet/minecraft/network/FriendlyByteBuf;)V
+pub fn read(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(from)
+    let full = try short_in(mut vm, from)
+    let wet = try short_in(mut vm, from)
+    vm.put_i(this, FULL, full)
+    vm.put_i(this, WET, wet)
+    let bits = usize(u8.wrap((try next_bytes(mut vm, from, 1))[0]))
+    var skipped: List<i8> = []
+    if bits == 0 {
+        let one = try varint_in(mut vm, from, mut skipped)
+        vm.put_i(this, ONE, one)
+        vm.set_data(this, Data.Nothing)
+    } else {
+        var palette: List<i32> = []
+        if bits <= 8 {
+            for _ in 0..try varint_in(mut vm, from, mut skipped) {
+                palette.push(try varint_in(mut vm, from, mut skipped))
+            }
+        }
+        let packed = try next_bytes(mut vm, from, i32.wrap(bytes_for(BLOCKS, bits.min(64))))
+        let each = 64 / bits.min(64)
+        let mask = (1u64 << u32.wrap(bits.min(31))) - 1
+        var states: List<i32> = []
+        states.reserve(BLOCKS)
+        var at: usize = 0
+        while states.len() < BLOCKS {
+            var word = long_at(packed, at)
+            at += 8
+            for _ in 0..each.min(BLOCKS - states.len()) {
+                let v = usize.wrap(word & mask)
+                word >>= u32.wrap(bits.min(31))
+                if bits > 8 {
+                    states.push(i32.wrap(v))
+                } else if v < palette.len() {
+                    states.push(palette[v])
+                } else {
+                    fail vm.raise(DECODER_EXCEPTION, "Missing Palette entry for index {v}.")
+                }
+            }
+        }
+        vm.set_data(this, Data.Ints(states))
+    }
+    let kept = try whole_container(mut vm, from, CELLS, 3)
+    let biomes = try vm.new_bytes(BYTE_ARRAY, 0)
+    vm.set_data(biomes, Data.Bytes(kept))
+    vm.put_r(this, BIOMES, biomes)
+}
+
+// Writing one.
+
+// How many bits it takes to tell `n` things apart.
+fn bits_for(n: usize) -> usize {
+    var bits: usize = 0
+    while 1usize << u32.wrap(bits) < n {
+        bits += 1
+    }
+    return bits
+}
+
+/// Writes a container of `values`, all of which are below `total`. Palettes have from `least` to `most`
+/// bits, and what needs more goes without.
+pub fn put_container(out: mut Body, values: List<i32>, total: i32, least: usize, most: usize) {
+    // Where each value is in the palette, one more than its place.
+    var places = [0i32; usize.wrap(total)]
+    var palette: List<i32> = []
+    for v in values {
+        let at = usize.wrap(v)
+        if places[at] == 0 {
+            palette.push(v)
+            places[at] = i32.wrap(palette.len())
+        }
+    }
+    if palette.len() < 2 {
+        out.byte(0)
+        out.varint(palette.first() ?? 0)
+        return
+    }
+    let needed = bits_for(palette.len()).max(least)
+    let has_palette = needed <= most
+    let bits = if has_palette { needed } else { bits_for(usize.wrap(total)) }
+    out.byte(i32.wrap(bits))
+    if has_palette {
+        out.varint(i32.wrap(palette.len()))
+        for v in palette {
+            out.varint(v)
+        }
+    }
+    let each = 64 / bits
+    var at: usize = 0
+    while at < values.len() {
+        var word: u64 = 0
+        let end = (at + each).min(values.len())
+        var shift: u32 = 0
+        while at < end {
+            let v = if has_palette { places[usize.wrap(values[at])] - 1 } else { values[at] }
+            word |= u64.wrap(v) << shift
+            shift += u32.wrap(bits)
+            at += 1
+        }
+        out.long(word)
+    }
+}
+
+/// Writes a section's blocks: the counts, and `states`, the only one or that of each block.
+pub fn put_states(out: mut Body, full: i32, wet: i32, states: List<i32>, total: i32) {
+    out.short(full)
+    out.short(wet)
+    put_container(mut out, states, total, 4, 8)
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunkSection.write(Lnet/minecraft/network/FriendlyByteBuf;)V
+pub fn write(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let full = try vm.get_i(this, FULL)
+    try vm.not_null(to)
+    let total = block_table(mut vm).value.total
+    var out = Body {}
+    if let Ints(states) = vm.objects[this.page()].value[this.slot()].data {
+        put_states(mut out, full, vm.peek_i(this, WET), states, total)
+    } else {
+        put_states(mut out, full, vm.peek_i(this, WET), [vm.peek_i(this, ONE)], total)
+    }
+    let biomes = vm.peek_r(this, BIOMES)
+    if biomes == NULL {
+        let plains = vm.host.packets.entry("biome", "minecraft:plains") ?? 0
+        put_container(mut out, [plains], plains + 1, 1, 3)
+    } else if let Bytes(b) = vm.objects[biomes.page()].value[biomes.slot()].data {
+        out.raw(b)
+    }
+    try add_bytes(mut vm, to, out.whole())
+}
+
+// Its blocks.
+
+fn place(vm: mut Vm, x: i32, y: i32, z: i32) -> usize ! Thrown {
+    if (x | y | z) & -16 != 0 {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "{x}, {y}, {z} isn't in a section")
+    }
+    return usize.wrap(y << 8 | z << 4 | x)
+}
+
+fn number_at(vm: Vm, this: Ref, at: usize) -> i32 {
+    return if let Ints(states) = vm.objects[this.page()].value[this.slot()].data { states[at] } else { vm.peek_i(this, ONE) }
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunkSection.getBlockState(III)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn get_state(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let at = try place(mut vm, x, y, z)
+    let number = number_at(vm, this, at)
+    return state_ref(mut vm, number)
+}
+
+// Gives the state that was there. One thread has the section here, so there's nothing to lock.
+//@ net/minecraft/world/level/chunk/LevelChunkSection.setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;
+pub fn set_state(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, state: Ref, _locks: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let to = try vm.get_i(state, NUMBER)
+    let at = try place(mut vm, x, y, z)
+    let number = number_at(vm, this, at)
+    let had = state_ref(mut vm, number)
+    if number == to {
+        return had
+    }
+    if let Ints(states) = mut vm.objects[this.page()].value[this.slot()].data {
+        states[at] = to
+    } else {
+        var states = [number; BLOCKS]
+        states[at] = to
+        vm.set_data(this, Data.Ints(states))
+    }
+    let full = vm.peek_i(this, FULL) + vm.peek_i(had, IS_AIR) - vm.peek_i(state, IS_AIR)
+    vm.put_i(this, FULL, full)
+    let wet = vm.peek_i(this, WET) - vm.peek_i(had, IS_WET) + vm.peek_i(state, IS_WET)
+    vm.put_i(this, WET, wet)
+    return had
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunkSection.hasOnlyAir()Z
+pub fn has_only_air(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, FULL)) == 0
+}
+
+// Asks about each kind of block in it once.
+//@ net/minecraft/world/level/chunk/LevelChunkSection.maybeHas(Ljava/util/function/Predicate;)Z
+pub fn maybe_has(vm: mut Vm, this: Ref, test: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    var kinds: List<i32> = [vm.peek_i(this, ONE)]
+    if let Ints(states) = vm.objects[this.page()].value[this.slot()].data {
+        kinds.clear()
+        var seen: Set<i32> = Set()
+        var last = -1
+        for v in states {
+            if v != last and not seen.contains(v) {
+                seen.insert(v)
+                kinds.push(v)
+            }
+            last = v
+        }
+    }
+    for number in kinds {
+        let state = state_ref(mut vm, number)
+        if (try (vm.hooks.test_one)(mut vm, test, state)) != 0 {
+            return true
+        }
+    }
+    return false
+}
