@@ -28,6 +28,7 @@
 /// `suggest`, the `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
 module plugin.commands
 
+import chat.component.{Component}
 import command.coordinates.{Origin}
 import command.dispatcher.{ArgType, Context, Kind, Node, PluginRun, ResourceNames, Tree, Value}
 import math.mth.{floor, wrap_degrees}
@@ -35,6 +36,7 @@ import nbt.snbt.{from_units, units_of}
 import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK}
 import plugin.escape.{clipped}
 import plugin.registries.{Def, PluginRegistries}
+import plugin.text.{read_component}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
 import protocol.wire.{MAX_STRING, Writer}
 import registry.registries.{Registries}
@@ -167,7 +169,7 @@ fn put_be(out: mut List<u8>, v: u64, bytes: usize) {
 }
 
 fn put_whole(out: mut List<u8>, key: str, v: i64, parser: String) ! String {
-    if parser == "integer" {
+    if parser != "long" {
         if v < i64(i32.MIN) or v > i64(i32.MAX) {
             fail "`{key}` {v} doesn't fit an integer"
         }
@@ -193,7 +195,7 @@ fn put_real(out: mut List<u8>, key: str, v: f64, parser: String) ! String {
 // don't fit its parser.
 fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! String {
     var out = List<u8>()
-    if parser == "integer" or parser == "long" {
+    if parser == "integer" or parser == "long" or parser == "time" {
         var min: i64? = none
         var max: i64? = none
         if let tag = tag_at(props, "min") {
@@ -275,10 +277,11 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         }
         out.push(flags)
     } else if parser == "vec2" or parser == "vec3" {
-        // Whole coordinates centred on their blocks, as vanilla's `vec3()` reads them.
-        out.push(1)
-    } else if parser == "resource" {
-        let registry = str_of(props, "registry") else fail String("a `resource` needs its `registry`")
+        // Whole coordinates centred on their blocks, as vanilla's `vec3()` reads them, unless it says not.
+        let center = if let tag = tag_at(props, "center") { try flag_of(tag, "center") } else { true }
+        out.push(if center { 1 } else { 0 })
+    } else if parser == "resource" or parser == "resource_or_tag" or parser == "resource_selector" {
+        let registry = str_of(props, "registry") else fail "a `{parser}` needs its `registry`"
         _ = try Identifier.parse(registry)
         var writer = Writer.new()
         writer.string(registry, MAX_STRING)
@@ -286,6 +289,17 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         return writer.into_bytes()
     }
     return out
+}
+
+/// The ID and the properties the commands packet has for an argument a client is only shown, of any
+/// type whose properties a plugin can give, or why it can't be shown (CAL-2839).
+pub fn shown_parser(name: String, props: LinkedMap<String, Tag>) -> (i32, List<u8>) ! String {
+    if ["pattern", "score_holder", "context_float_provider", "context_int_provider", "loot_modifier", "loot_predicate", "loot_table", "slot_source"].any(|n| name == n) {
+        fail "`{name}` can't be shown for a plugin"
+    }
+    let bytes = try properties(name, props)
+    let node = Node.argument_named(String("shown"), name, bytes.copy(), false) else fail "there's no parser `{name}`"
+    return (node.parser, bytes)
 }
 
 pub interface ArgumentParsers {
@@ -686,8 +700,8 @@ fn crate_ok(id: String) -> bool {
     return word_ok(id) and not id.contains(".")
 }
 
-// The ID of `minecraft:ask_server` in `command_suggestion_type`.
-fn ask_server() -> i32 {
+/// The ID of `minecraft:ask_server` in `command_suggestion_type`.
+pub fn ask_server() -> i32 {
     let names = suggestion_names()
     for i in 0..names.len() {
         if names[i] == "minecraft:ask_server" {
@@ -732,6 +746,17 @@ pub struct Call {
     /// The session encoded in the input, absent for console and RCON.
     pub sender_player: u64?
     pub input: List<u8>
+}
+
+/// The call of the plugin `plugin` for its own turn `number` in the queue of a command (`command_turn`),
+/// `outer` the outermost one.
+pub fn turn_call(plugin: String, number: i64, outer: String) -> Call {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("command"), Tag.String(String()))
+    m.insert(String("sender"), Tag.String(String("console")))
+    m.insert(String("turn"), Tag.Long(number))
+    if not outer.is_empty() { m.insert(String("outer"), Tag.String(outer.copy())) }
+    return Call { plugin: plugin.copy(), handle: 0, global: true, sender_player: none, input: bytes_of(Tag.Compound(m)) }
 }
 
 /// Resolves player arguments and the execution origin for this command.
@@ -858,6 +883,18 @@ impl Merged {
         return out
     }
 
+    /// The words before the arguments of the command with this handle, for each name it goes by.
+    pub fn words_before(self, handle: u64) -> List<List<String>> {
+        var out = List<List<String>>()
+        for (node, at) in self.runs {
+            if self.commands[at].handle != handle { continue }
+            var words = self.commands[at].spec.path.copy()
+            words[0] = self.labels[node].copy()
+            if not out.contains(words) { out.push(words) }
+        }
+        return out
+    }
+
     /// Whether `line` starts with a command's name.
     pub fn names(self, line: String) -> bool {
         let word = if let (first, _) = line.split_once(" ") { first } else { line.copy() }
@@ -876,7 +913,8 @@ impl Merged {
     /// The call `ctx`, a command `input` parsed to the end, makes to a plugin, or `none` where it's
     /// vanilla's: its arguments as values and as written, an `entity` argument as the player
     /// `finder` finds. A command for the console that only runs in a region is `none` too.
-    pub fn call(self, ctx: Context, input: String, sender: Source, finder: dyn PlayerFinder) -> Call? {
+    /// `outer` is the outermost command that runs, where that's another.
+    pub fn call(self, ctx: Context, input: String, sender: Source, finder: dyn PlayerFinder, outer: String = String()) -> Call? {
         let node = ctx.command else return none
         let at = self.runs.find(node) else return none
         let c = self.commands[at].copy()
@@ -938,6 +976,7 @@ impl Merged {
         let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(args))
         m.insert(String("raw"), Tag.Compound(raw))
+        if not outer.is_empty() { m.insert(String("outer"), Tag.String(outer.copy())) }
         return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, sender_player: player, input: bytes_of(Tag.Compound(m)) })
     }
 
@@ -1034,13 +1073,22 @@ fn bytes_of(t: Tag) -> List<u8> {
 /// The most suggestions taken of a plugin for one request, as many as a client is sent of all.
 const MOST_SUGGESTED: usize = 1000
 
+/// A suggestion of a plugin's, with its tooltip, and the number it is, which sorts it among others.
+pub struct Suggested {
+    pub text: String
+    pub tooltip: Component? = none
+    pub number: i32? = none
+}
+
 /// The suggestions a plugin answered a request with, and how many UTF-16 units of what was typed
 /// they come after: an NBT list of strings, which replace the whole argument, or a compound of that
 /// list, `options`, and `from`, as a plugin gives that completes one word of a line of them
-/// (CAL-2839). The first 1000 are taken, less any longer than the suggestions packet's text may be,
-/// 32767 UTF-16 units, which vanilla's `Utf8String.write` would refuse.
-pub fn read_suggestions(output: List<u8>) -> (usize, List<String>) {
-    var out = List<String>()
+/// (CAL-2839). One may be a compound of its `text`, its `tooltip`, a text component, and its
+/// `number`, as `argument_look` gives them. The first 1000 are taken, less any longer than the
+/// suggestions packet's text may be, 32767 UTF-16 units, which vanilla's `Utf8String.write` would
+/// refuse.
+pub fn read_suggestions(output: List<u8>) -> (usize, List<Suggested>) {
+    var out = List<Suggested>()
     var at: usize = 0
     let answer = match decode_any(output, mut at) {
         ok(t) => t,
@@ -1055,13 +1103,20 @@ pub fn read_suggestions(output: List<u8>) -> (usize, List<String>) {
     var taken: usize = 0
     if let Tag.List(items) = tag {
         for i in items {
+            var one = Suggested { text: String() }
             if let Tag.String(s) = i {
-                if taken < MOST_SUGGESTED {
-                    taken += 1
-                    if s.utf16_len() <= usize.wrap(MAX_STRING) {
-                        out.push(s.copy())
-                    }
+                one.text = s.copy()
+            } else if let Tag.Compound(m) = i {
+                let text = str_of(m, "text") else continue
+                one.text = text
+                if let said = tag_at(m, "tooltip") {
+                    if let ok(c) = read_component(bytes_of(said)) { one.tooltip = some(c) }
                 }
+                if let Tag.Int(n) = tag_at(m, "number") ?? Tag.End { one.number = some(n) }
+            } else { continue }
+            if taken < MOST_SUGGESTED {
+                taken += 1
+                if one.text.utf16_len() <= usize.wrap(MAX_STRING) { out.push(one) }
             }
         }
     }

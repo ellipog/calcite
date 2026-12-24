@@ -123,7 +123,7 @@ form.checkbox("gift", "Wrap it")
 
 ## Câmera e borda {#camera-and-border}
 
-A câmera recebe `world`, `pos` (três doubles) e `rotation` (guinada e inclinação, dois floats), opcional. Funciona no mesmo mundo, ao alcance e em um chunk já enviado ao jogador. A borda aceita `center` (dois doubles), `size` (double), `warning_blocks` e `warning_time` (inteiros não negativos, tempo em ticks). Com `target` (double) e `ticks` (inteiro não negativo), ela vai de `size` a `target` nessa quantidade de ticks. Os padrões são os do vanilla. Vence o maior identificador; ao ocultá-lo, volta a próxima visualização ou a do jogo. A borda real não muda.
+A câmera recebe `world`, `pos` (três doubles) e `rotation` (guinada e inclinação, dois floats), opcional. Funciona no mesmo mundo, ao alcance e em um chunk já enviado ao jogador. A borda aceita `center` (dois doubles), `size` (double), `warning_blocks` e `warning_time` (inteiros não negativos, tempo em ticks). Com `target` (double) e `ticks` (inteiro não negativo) ela vai de `size` a `target` nesse tempo. Uma mudança posterior sem eles a deixa onde ia terminar. Os padrões são os do vanilla. Vence o maior identificador; ao ocultá-lo, volta a próxima visualização ou a do jogo. A borda real não muda.
 
 ## Interface virtual {#virtual-hud}
 
