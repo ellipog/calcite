@@ -91,7 +91,7 @@ Calcite ser etter nøyaktig den stien som passer til operativsystemet og prosess
 
 ## Godkjent format og filnavn {#accepted-form-and-names}
 
-`--pack-plugin` pakker `plugin.toml`, `plugin.wasm` og mappene `native/`, `src/`, `data/` og `assets/`. Navn som begynner med `.`, for eksempel `.gitkeep`, `.DS_Store` og `.git/`, hoppes over. Pakkingen stopper hvis den finner en lenke eller en annen spesialfil som ikke hoppes over, hvis `native/` inneholder annet enn `.so`-, `.dll`- eller `.dylib`-filer direkte i mappen, eller hvis `plugin.toml` ikke er i UTF-8. La mappen være i fred til pakkingen er ferdig. Byttes en fil ut med en lenke underveis, kan filen som lenken peker på, bli med i pakken.
+`--pack-plugin` pakker `plugin.toml`, `plugin.wasm`, `pack.mcmeta` og mappene `native/`, `src/`, `data/` og `assets/`. Navn som begynner med `.`, for eksempel `.gitkeep`, `.DS_Store` og `.git/`, hoppes over. Pakkingen stopper hvis den finner en lenke eller en annen spesialfil som ikke hoppes over, hvis `native/` inneholder annet enn `.so`-, `.dll`- eller `.dylib`-filer direkte i mappen, eller hvis `plugin.toml` ikke er i UTF-8. La mappen være i fred til pakkingen er ferdig. Byttes en fil ut med en lenke underveis, kan filen som lenken peker på, bli med i pakken.
 
 Calcite laster bare inn pakker der alle stier følger disse reglene:
 
@@ -100,7 +100,7 @@ Calcite laster bare inn pakker der alle stier følger disse reglene:
 - Hver del kan være opptil 100 byte, og hele stien opptil 200 byte.
 - To stier eller mapper kan ikke ha navn der bare store og små bokstaver skiller dem. En fil kan heller ikke ha samme navn som en mappe, uansett bruk av store og små bokstaver.
 
-Pluginkatalogen godtar bare arkiver i formatet som `--pack-plugin` skriver. Arkiver fra andre zip-verktøy avvises selv om de inneholder de samme filene. I katalogen kan `version` i `plugin.toml` være opptil 128 byte. Grensene er 4 096 filer, 128 MiB (134 217 728 byte) både pakket og utpakket, og 16 KiB (16 384 byte) for `plugin.toml`. Selve `--pack-plugin` kan pakke opptil 65 534 filer på inntil 128 MiB (134 217 728 byte) hver, med en `plugin.toml` på inntil 1 MiB (1 048 576 byte). Totalgrensen er 512 MiB både pakket og utpakket. Verktøyet varsler for hver grense i katalogen som pakken overskrider.
+Pluginkatalogen godtar bare arkiver i formatet som `--pack-plugin` skriver. Arkiver fra andre zip-verktøy avvises selv om de inneholder de samme filene. I katalogen kan `version` i `plugin.toml` være opptil 128 byte. Grensene er 8 192 filer, 128 MiB (134 217 728 byte) både pakket og utpakket, og 16 KiB (16 384 byte) for `plugin.toml`. Selve `--pack-plugin` kan pakke opptil 65 534 filer på inntil 128 MiB (134 217 728 byte) hver, med en `plugin.toml` på inntil 1 MiB (1 048 576 byte). Totalgrensen er 512 MiB både pakket og utpakket. Verktøyet varsler for hver grense i katalogen som pakken overskrider.
 
 ## Installer og sjekk klareringen {#install-and-check-trust}
 
