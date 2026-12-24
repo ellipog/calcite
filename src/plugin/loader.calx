@@ -61,6 +61,7 @@ import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, FEATURE_LIVE, LIVE_CALL_START}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -71,7 +72,7 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects, frame_event, log_lines, ordered_players}
-import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange}
+import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, MAX_CALL_EDITS}
 import world.edits.{EditJob, JOB_BYTES}
@@ -3330,6 +3331,8 @@ pub struct EventOutcome {
     pub check_failed: bool = false
     /// The priorities whose skipped handlers those were, one bit each, `1 << priority`.
     pub skipped_priorities: u32 = 0
+    /// The same for each plugin with one, for an event told to all of them that none may miss.
+    pub skipped_by: List<(usize, u32)> = []
     pub suggestion_plugin: String? = none
     pub container_slots: List<(usize, Tag?)> = []
 }
@@ -3338,6 +3341,19 @@ impl EventOutcome {
     /// Whether a handler set the field `name` or left it out.
     pub fn changed(self, name: str) -> bool {
         return self.touched.contains(String(name))
+    }
+
+    // The handlers of `plugin` at the priority `bit` were skipped.
+    fn skip(mut self, plugin: usize, bit: u32) {
+        self.skipped = true
+        self.skipped_priorities = self.skipped_priorities | bit
+        for i in 0..self.skipped_by.len() {
+            if self.skipped_by[i].0 == plugin {
+                self.skipped_by[i].1 = self.skipped_by[i].1 | bit
+                return
+            }
+        }
+        self.skipped_by.push((plugin, bit))
     }
 
     /// The field `name` as the handlers left it, or none where they left it out or never set it.
@@ -4205,6 +4221,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
         EVENT_TICK_START | EVENT_TICK_END => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
     }
 }
@@ -6534,6 +6551,16 @@ impl PluginHost {
         if fuel >= 0 { unsafe { cx_fuel_set(fuel) } }
     }
 
+    /// Has the plugins' calls from now on read the worlds' state in `rows` and the game rules in
+    /// `rules`. A live call under way reads the bindings it began with, lent or its own copy, so they
+    /// go there too, and come back with those it was lent.
+    pub fn show_worlds(mut self, rows: Shared<List<WorldRow>>?, rules: Shared<Map<String, String>>?) {
+        self.bindings.world_rows = rows.copy()
+        self.bindings.game_rules = rules.copy()
+        let i = self.living else return
+        if let Backend.Native(lib) = mut self.plugins[i].backend { lib.show_worlds(rows, rules) }
+    }
+
     // Takes the bindings back from the live call of plugin `i` where it was lent them, or gives them
     // to it again.
     fn swap_living(mut self, i: usize) {
@@ -7065,8 +7092,7 @@ impl PluginHost {
                     outcome.check_failed = true
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
-                    outcome.skipped = true
-                    outcome.skipped_priorities = outcome.skipped_priorities | bit
+                    outcome.skip(plugin, bit)
                     if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
