@@ -1,0 +1,545 @@
+/// A backup of the plugins made while a plugin writes to databases of its own making (CAL-2839), which may
+/// have any name and be in any folder of its data folder. Their copies must be whole, with all that was
+/// written before the backup began, with a rollback journal and with a write-ahead log. That goes for one
+/// that's opened during the backup, one that's opened anew for each write, and a plugin that always has a
+/// call off the tick. A transaction that stays open, an unload and a server that stops may not hold the
+/// backup up, and the locks on the database must stay as they were.
+module test.plugin_databases_backup
+
+import plugin.async_io.{AsyncIo}
+import plugin.data_folder.{Ask, DataFolders}
+import plugin.db_copy.{CopyAsk, CopyAsks, Wanted}
+import plugin.sql_engine.{SqlAsk, UNDER_WAY, left_open}
+import server.i18n.{Locale}
+import server.plugin_set.{PluginPaths, check_snapshot, mark_restore, remove, restore_at_boot, snapshot}
+import std.bytes.{i32_le, u32_le}
+import std.env.{args, variable}
+import std.fs.{exists, list, make_dir_all, metadata, read, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.sqlite.{Database, Value}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+const WRITER: str = "CALCITE_BACKUP_TEST_WRITER"
+const FILE: str = "db/store.db"
+// Rows all over a table, which the plugin gives the same number.
+const SPREAD: str = "(1, 1501, 3001, 4501, 6001, 7501, 9001)"
+
+fn check(good: bool, what: String) {
+    if not good { panic("{what}") }
+}
+
+fn seconds(from: Instant) -> f64 {
+    return unsafe { Instant.now() }.secs_since(from)
+}
+
+// A server's plugins folder, with the plugin `homes`, whose data folder is `Homes`.
+struct Server {
+    root: String
+    paths: PluginPaths
+    folders: DataFolders
+    io: AsyncIo
+    asks: Receiver<CopyAsk>
+    // How many numbers the plugin gave out, each with a row added after it.
+    given: i64 = 0
+    // How many times a backup asked which databases are open.
+    asked: usize = 0
+}
+
+// A backup under way.
+struct Under {
+    dest: String
+    thread: Thread
+    heard: Receiver<String>
+}
+
+struct Backup {
+    paths: PluginPaths
+    dest: String
+    done: Sender<String>
+}
+
+impl Task for Backup {
+    fn run(own self) {
+        var me = self
+        me.done.send(match snapshot(me.paths, me.dest) {
+            ok(_) => String("ok"),
+            err(e) => e.describe(Locale.En),
+        })
+    }
+}
+
+// A database with `megabytes` that the plugin has nothing to do with.
+fn made(file: String, journal: String, megabytes: i64) {
+    let db = Database.open(file)!
+    _ = db.query("PRAGMA journal_mode = {journal}")!
+    db.execute_script("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB); INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10000) SELECT i, 0, zeroblob(300) FROM s; CREATE TABLE spare(b BLOB);")!
+    if megabytes > 0 { _ = db.execute("INSERT INTO spare WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < ?) SELECT randomblob(100000) FROM s", [Value.Int(megabytes * 10)])! }
+    db.close()!
+}
+
+fn server(journal: String, megabytes: i64 = 0) -> Server {
+    let root = temp_dir()!
+    let asks = Receiver<CopyAsk>()
+    var paths = PluginPaths.beside(join(root, "world"), join(root, "plugins"))
+    paths.databases = some(CopyAsks { to: asks.sender() })
+    make_dir_all(join(paths.plugins, "Homes/db"))!
+    write(join(paths.plugins, "homes.calcite"), "not read here".to_bytes())!
+    let io = AsyncIo.new(paths.plugins.copy(), false)
+    var folders = DataFolders.new(paths.plugins.copy(), false)
+    folders.open("homes", ["Homes"])
+    let s = Server { root: root, paths: paths, folders: folders, io: io, asks: asks }
+    made(s.at(FILE), journal, megabytes)
+    return s
+}
+
+impl Server {
+    // A file in the plugin's data folder.
+    fn at(self, path: str) -> String { return join(self.paths.plugins, "Homes/{path}") }
+
+    fn sql(mut self, ask: SqlAsk) -> List<u8> {
+        let got = self.folders.run("homes", Ask.Sql(ask.copy()))
+        check(got.status == 0, "{ask}: {got.status} {got.why}")
+        check(i32_le(got.data, 0) == 0, "{ask}: {String.from_utf8(got.data[33..].copy()) ?? ""}")
+        return got.data
+    }
+
+    fn opened(mut self, path: str) -> u32 { return u32_le(self.sql(SqlAsk.Open(String(path), 6)), 33) }
+
+    fn runs(mut self, db: u32, sql: String) { _ = self.sql(SqlAsk.Run(db, sql.to_bytes(), false)) }
+
+    // The plugin gives the next number, and adds a row.
+    fn writes(mut self, db: u32) {
+        self.given += 1
+        let n = self.given
+        self.runs(db, "UPDATE t SET n = {n} WHERE id IN {SPREAD}")
+        self.runs(db, "INSERT INTO t(pad) VALUES (zeroblob(300))")
+    }
+
+    // What the server's loop does for a backup each time round.
+    fn turn(mut self) {
+        while let ask = self.asks.next() {
+            if let Wanted.Opened(_) = ask.what { self.asked += 1 }
+            if let other = self.folders.copy_database(ask) { self.io.copy_database(other) }
+        }
+        if let other = self.folders.copy_on() { self.io.copy_database(other) }
+        self.folders.begin_tick()
+    }
+
+    // The plugin writes no more for as long as it did since `from`, and the loop goes round as it does for
+    // packets. The copy goes on in the meantime. A plugin that wrote without a pause would leave it a moment
+    // between two writes, and on a disk that takes its time over each of those that's a copy of minutes.
+    fn rests(mut self, from: Instant) {
+        let took = unsafe { Instant.now() }.nanos_since(from)
+        while unsafe { Instant.now() }.nanos_since(from) < took * 2 {
+            self.turn()
+            unsafe { sleep(200000) }
+        }
+    }
+
+    fn backs_up(self, name: String) -> Under {
+        let done = Receiver<String>()
+        let dest = join(self.root, "backups/{name}")
+        let thread = unsafe { Thread.spawn(Backup { paths: self.paths.copy(), dest: dest.copy(), done: done.sender() }) }
+        return Under { dest: dest, thread: thread, heard: done }
+    }
+
+    // Goes round till the copy of the database at `path` has begun.
+    fn part_way(mut self, under: Under, path: str) {
+        let from = unsafe { Instant.now() }
+        while not exists("{under.dest}.part/plugins/Homes/{path}") {
+            self.turn()
+            unsafe { sleep(100000) }
+            check(seconds(from) < 60.0, "{under.dest}: no copy was begun")
+        }
+    }
+
+    // Goes round till the backup is over, where the plugin writes through `db`, and gives what it says.
+    fn over(mut self, under: own Under, db: u32? = none) -> String {
+        var heard = under.heard
+        let from = unsafe { Instant.now() }
+        loop {
+            self.turn()
+            let began = unsafe { Instant.now() }
+            if let d = db { self.writes(d) }
+            self.rests(began)
+            unsafe { sleep(200000) }
+            if let said = heard.next() {
+                under.thread.join()
+                return said
+            }
+            check(seconds(from) < 120.0, "{under.dest}: still running")
+        }
+    }
+
+    fn end(mut self) {
+        self.folders.close_all()
+        self.io.stop()
+        check(left_open() == (0, 0), "{left_open()} are left open")
+        remove_dir_all(self.root)!
+    }
+}
+
+// The number that the plugin gave last in the database at `file`, which must be whole and of one moment.
+fn number_in(file: String) -> i64 {
+    let db = Database.open(file)!
+    let sound = db.query("PRAGMA integrity_check")!
+    check(sound == [[Value.Text(String("ok"))]], "{file}: {sound}")
+    let found = db.query("SELECT min(n), max(n), (SELECT count(*) FROM t) - 10000 FROM t WHERE id IN {SPREAD}")!
+    db.close()!
+    let n = found[0][1].as_int()!
+    let rows = found[0][2].as_int()!
+    check(found[0][0] == found[0][1] and (rows == n or rows + 1 == n), "{file} is of two moments: {found}")
+    return n
+}
+
+fn names(dir: String) -> String {
+    var found = list(dir)!
+    found.sort()
+    return found.join(" ")
+}
+
+// The plugin writes all the time while backups are made, one after the other. What nobody has open is
+// copied as it is.
+fn of_one_moment(journal: String, times: i64) {
+    var s = server(journal)
+    for end in ["", "-journal", "-wal"] { write("{s.at("old.db")}{end}", "old{end}".to_bytes())! }
+    let db = s.opened(FILE)
+    for i in 0..times {
+        for _ in 0..5 { s.writes(db) }
+        let before = s.given
+        let under = s.backs_up("{i}")
+        let dest = under.dest.copy()
+        let said = s.over(under, some(db))
+        check(said == "ok", "copy {i}, {journal}: {said}")
+        check_snapshot(dest.copy())!
+        let homes = join(dest, "plugins/Homes")
+        check(names(homes) == "db old.db old.db-journal old.db-wal" and names(join(homes, "db")) == "store.db", "{names(homes)}, {names(join(homes, "db"))}")
+        check(read(join(homes, "old.db-wal"))! == "old-wal".to_bytes(), "what nobody has open")
+        let kept = number_in(join(homes, FILE))
+        check(kept >= before, "copy {i}, {journal}: {before} numbers were given, and it has {kept}")
+    }
+    let last = s.given
+    s.runs(db, "PRAGMA journal_mode = DELETE")
+    s.folders.close_all()
+    check(number_in(s.at(FILE)) == last, "the database itself")
+    s.end()
+    println("ok {journal}")
+}
+
+// The plugin opens a database while the files are read, that nobody had open as the backup began.
+fn opened_meanwhile(journal: String) {
+    var s = server(journal.copy(), 20)
+    // It's read after the first one, or before it.
+    made(s.at("db/a.db"), journal.copy(), 20)
+    made(s.at("db/z.db"), journal, 20)
+    let under = s.backs_up("meanwhile")
+    let dest = under.dest.copy()
+    while s.asked == 0 { s.turn() }
+    // One number for each of them.
+    let dbs = [s.opened("db/a.db"), s.opened(FILE), s.opened("db/z.db")]
+    var heard = under.heard
+    let from = unsafe { Instant.now() }
+    var given: i64 = 0
+    var before: i64 = 0
+    var said: String? = none
+    while said == none {
+        let first = s.asked == 1
+        s.turn()
+        let began = unsafe { Instant.now() }
+        for _ in 0..3 {
+            given += 1
+            for db in dbs {
+                s.given = given - 1
+                s.writes(db)
+            }
+        }
+        s.rests(began)
+        if first { before = given }
+        said = heard.next()
+        check(seconds(from) < 120.0, "still running")
+    }
+    under.thread.join()
+    check(said == some(String("ok")), "{said}")
+    check_snapshot(dest.copy())!
+    let folder = join(dest, "plugins/Homes/db")
+    check(names(folder) == "a.db store.db z.db", names(folder))
+    for name in ["a.db", "store.db", "z.db"] {
+        // What's written after the second time it asked needn't be there.
+        let kept = number_in(join(folder, name))
+        check(kept + 3 >= before, "{name}: {before} numbers were given, and it has {kept}")
+    }
+    s.end()
+    println("ok opened meanwhile")
+}
+
+// The plugin opens the database for each write, and closes it after.
+fn opened_each_time(journal: String) {
+    var s = server(journal.copy(), 5)
+    var under = s.backs_up("each time")
+    let dest = under.dest.copy()
+    let from = unsafe { Instant.now() }
+    var said: String? = none
+    while said == none {
+        s.turn()
+        let began = unsafe { Instant.now() }
+        let db = s.opened(FILE)
+        s.runs(db, "PRAGMA busy_timeout = 3000")
+        s.writes(db)
+        _ = s.sql(SqlAsk.Close(db))
+        s.rests(began)
+        said = under.heard.next()
+        check(seconds(from) < 120.0, "still running")
+    }
+    under.thread.join()
+    check(said == some(String("ok")), "{said}")
+    _ = number_in(join(dest, "plugins/Homes/{FILE}"))
+    s.end()
+    println("ok {journal}, opened each time")
+}
+
+// A transaction that stays open: the copy has what was there before it.
+fn in_a_transaction(journal: String) {
+    var s = server(journal.copy(), 5)
+    let db = s.opened(FILE)
+    for _ in 0..3 { s.writes(db) }
+    s.runs(db, "BEGIN; UPDATE t SET n = 100 WHERE id IN {SPREAD}")
+    let under = s.backs_up("transaction")
+    let dest = under.dest.copy()
+    let said = s.over(under)
+    check(said == "ok", "{journal}: {said}")
+    check(number_in(join(dest, "plugins/Homes/{FILE}")) == 3, "{journal}: what's in the copy")
+    s.runs(db, "UPDATE t SET n = 4 WHERE id IN {SPREAD}; COMMIT")
+    s.folders.close_all()
+    check(number_in(s.at(FILE)) == 4, "{journal}: the transaction didn't go on")
+    s.end()
+    println("ok {journal}, in a transaction")
+}
+
+// The plugin always has a call off the tick, on one connection or two.
+fn off_the_tick(journal: String, connections: usize) {
+    var s = server(journal.copy(), 5)
+    var dbs = List<u32>()
+    for _ in 0..connections {
+        dbs.push(s.opened(FILE))
+        let db = dbs[dbs.len() - 1]
+        s.runs(db, "PRAGMA busy_timeout = 60000")
+    }
+    // Each one's number, with its connection's.
+    var calls = List<(u32, u32)>()
+    var done: i64 = 0
+    var under: Under? = none
+    var said: String? = none
+    let from = unsafe { Instant.now() }
+    while said == none {
+        s.turn()
+        // The tick has no more time for them after this, so its calls go on elsewhere.
+        s.folders.counted_ns = 5000000
+        _ = s.folders.run("homes", Ask.Stat("db"))
+        for db in dbs {
+            // A connection's next call has the one before it end at a lock.
+            if calls.any(|c| c.1 == db) { continue }
+            let r = s.sql(SqlAsk.Run(db, "INSERT INTO spare WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) SELECT max(i) FROM s".to_bytes(), true))
+            check(r[4] & UNDER_WAY != 0, "it isn't off the tick")
+            calls.push((u32_le(r, 33), db))
+        }
+        s.folders.counted_ns = 0
+        if under == none { under = some(s.backs_up("off the tick")) }
+        for (call, _) in calls.copy() {
+            let r = s.sql(SqlAsk.Result(call, false))
+            if r[4] & UNDER_WAY == 0 {
+                calls.retain(|c| c.0 != call)
+                done += 1
+            }
+        }
+        if let u = mut under { said = u.heard.next() }
+        check(seconds(from) < 120.0, "{journal}: still running")
+    }
+    let u = under!
+    u.thread.join()
+    check(said == some(String("ok")), "{said}")
+    check(number_in(join(u.dest, "plugins/Homes/{FILE}")) == 0, "{journal}: what's in the copy")
+    while not calls.is_empty() {
+        for (call, _) in calls.copy() {
+            let r = s.sql(SqlAsk.Result(call, false))
+            if r[4] & UNDER_WAY == 0 {
+                calls.retain(|c| c.0 != call)
+                done += 1
+            }
+        }
+        unsafe { sleep(1000000) }
+    }
+    s.folders.close_all()
+    let after = Database.open(s.at(FILE))!
+    let rows = after.query("SELECT count(*) FROM spare")!
+    after.close()!
+    check(rows == [[Value.Int(done + 50)]], "{journal}: {done} calls, {rows}")
+    s.end()
+    println("ok {journal}, off the tick, {connections}: {done} calls")
+}
+
+// The plugin is unloaded in the middle of the copy, and the backup goes on.
+fn unloaded(journal: String) {
+    var s = server(journal.copy(), 40)
+    let db = s.opened(FILE)
+    for _ in 0..3 { s.writes(db) }
+    let under = s.backs_up("unloaded")
+    let dest = under.dest.copy()
+    s.part_way(under, FILE)
+    s.runs(db, "BEGIN; UPDATE t SET n = 100")
+    s.folders.drop_plugin("homes")
+    let said = s.over(under)
+    check(said == "ok", "{said}")
+    check(number_in(join(dest, "plugins/Homes/{FILE}")) == 3, "{journal}: what's in the copy")
+    s.end()
+    println("ok {journal}, unloaded")
+}
+
+// The server stops in the middle of a copy. The backup fails and leaves nothing.
+fn stopped() {
+    var s = server("delete", 40)
+    let db = s.opened(FILE)
+    let under = s.backs_up("stopped")
+    let dest = under.dest.copy()
+    s.part_way(under, FILE)
+    s.writes(db)
+    s.folders.close_all()
+    s.io.stop()
+    let said = s.over(under)
+    check(said.contains("the server is stopping"), "{said}")
+    check(not exists(dest) and not exists("{dest}.part"), "a part of the backup is left")
+    s.end()
+    println("ok stopped")
+}
+
+// Another program that writes to the database after a backup, while the plugin's transaction is open. If
+// the backup had read the file, closing it would have dropped SQLite's locks, and the program could.
+fn locks_stay() {
+    var s = server("delete")
+    let db = s.opened(FILE)
+    s.writes(db)
+    s.runs(db, "BEGIN; UPDATE t SET n = 2 WHERE id IN {SPREAD}")
+    let under = s.backs_up("locks")
+    let said = s.over(under)
+    check(said == "ok", "{said}")
+    var writer = Command.new(current_exe())
+    if args().contains("plugin_databases_backup") { writer = writer.arg("plugin_databases_backup") }
+    let out = writer.env(WRITER, s.at(FILE)).output()!
+    check(out.status.success() and out.text().contains("locked"), "the other program: {out.text()}{out.error_text()}")
+    s.runs(db, "COMMIT")
+    s.end()
+    println("ok locks")
+}
+
+fn write_as_another(file: String) {
+    let db = Database.open(file)!
+    match db.execute("INSERT INTO spare VALUES (x'00')") {
+        ok(_) => println("it could write"),
+        err(e) => println("refused: {e.message}"),
+    }
+    db.close()!
+}
+
+struct Removal {
+    paths: PluginPaths
+    backups: String
+    done: Sender<String>
+}
+
+impl Task for Removal {
+    fn run(own self) {
+        var me = self
+        me.done.send(match remove(me.paths, me.backups, "other", true) {
+            ok(gone) => gone.snapshot.copy(),
+            err(e) => e.describe(Locale.En),
+        })
+    }
+}
+
+// Another plugin is removed, and a rollback puts all of it back as it was then.
+fn rolled_back() {
+    var s = server("wal", 5)
+    make_dir_all(join(s.paths.plugins, "other"))!
+    write(join(s.paths.plugins, "other/config.yml"), "a: 1".to_bytes())!
+    let db = s.opened(FILE)
+    for _ in 0..3 { s.writes(db) }
+    let backups = join(s.root, "backups")
+    let done = Receiver<String>()
+    let thread = unsafe { Thread.spawn(Removal { paths: s.paths.copy(), backups: backups.copy(), done: done.sender() }) }
+    let taken = s.over(Under { dest: backups.copy(), thread: thread, heard: done }, some(db))
+    let kept = number_in(join(taken, "plugins/Homes/{FILE}"))
+    check(kept >= 3, "it has {kept}")
+    for _ in 0..3 { s.writes(db) }
+    s.folders.close_all()
+    s.io.stop()
+    check(mark_restore(backups)! == some(taken), "marked")
+    match restore_at_boot(PluginPaths.beside(join(s.root, "world"), s.paths.plugins), backups, false) {
+        ok(some(_)) => {},
+        _ => panic("the rollback didn't go in"),
+    }
+    check(number_in(s.at(FILE)) == kept and exists(join(s.paths.plugins, "other/config.yml")), "what the rollback put back")
+    s.end()
+    println("ok rolled back")
+}
+
+// How long a plugin's write takes at most, a time round the loop, with a backup going on and without.
+fn timed(journal: String, megabytes: i64) {
+    var s = server(journal.copy(), megabytes)
+    let db = s.opened(FILE)
+    var alone: u64 = 0
+    for _ in 0..200 { alone = alone.max(s.timed_turn(db)) }
+    let size = metadata(s.at(FILE))!.size
+    let from = unsafe { Instant.now() }
+    var under = s.backs_up("timed")
+    var longest: u64 = 0
+    var said: String? = none
+    var times = 0
+    while said == none {
+        longest = longest.max(s.timed_turn(db))
+        times += 1
+        said = under.heard.next()
+    }
+    under.thread.join()
+    check(said == some(String("ok")), "{said}")
+    println("{journal}, {size / 1000000} MB: the backup took {seconds(from) * 1000.0:.0} ms, with {times} writes, {longest / 1000} us at most, and {alone / 1000} us with no backup")
+    s.end()
+}
+
+impl Server {
+    // A tick of 50 ms in which the plugin writes once, and how long that took.
+    fn timed_turn(mut self, db: u32) -> u64 {
+        self.turn()
+        unsafe { sleep(5000000) }
+        let from = unsafe { Instant.now() }
+        self.writes(db)
+        let took = unsafe { Instant.now() }.nanos_since(from)
+        unsafe { sleep(45000000) }
+        return took
+    }
+}
+
+pub fn main() {
+    if let file = variable(WRITER) {
+        write_as_another(file)
+        return
+    }
+    if args().len() > 1 and args()[0] == "time" {
+        for journal in ["delete", "wal"] { timed(String(journal), i64.parse(args()[1]) ?? 300) }
+        return
+    }
+    for name in ["delete", "wal"] {
+        let journal = String(name)
+        of_one_moment(journal.copy(), 6)
+        opened_meanwhile(journal.copy())
+        opened_each_time(journal.copy())
+        in_a_transaction(journal.copy())
+        off_the_tick(journal.copy(), 1)
+        off_the_tick(journal.copy(), 2)
+        unloaded(journal.copy())
+    }
+    stopped()
+    locks_stay()
+    rolled_back()
+    println("ok")
+}

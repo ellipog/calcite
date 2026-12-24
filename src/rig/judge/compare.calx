@@ -958,6 +958,66 @@ fn seconds_off(d: Diff) -> bool {
     return off
 }
 
+// Whether a text has a count of seconds in it: "12s" or "12 seconds".
+fn counts_seconds(text: String) -> bool {
+    let w = words(text)
+    for i in 0..w.len() {
+        if i64.parse(w[i].trim_suffix("s")) == none {
+            continue
+        }
+        let at = if i + 1 < w.len() and w[i + 1] == " " { i + 2 } else { i + 1 }
+        if w[i].ends_with("s") or (at < w.len() and ["s", "sec", "secs", "second", "seconds"].any(|u| w[at] == u)) {
+            return true
+        }
+    }
+    return false
+}
+
+// What a player last saw of the thing a difference is about, by the end of its step.
+fn last_seen(run: Run, d: Diff) -> String {
+    var out = String()
+    for i in run.items {
+        if i.step <= d.step and i.who == d.who and i.channel == d.channel and i.key == d.key and not i.value.ends_with(", for a moment") {
+            out = i.value.copy()
+        }
+    }
+    return out
+}
+
+// Whether it's a countdown on show, such as a boss bar's, that only stood elsewhere as the step ended.
+// A step lasts until nothing changes anymore, which may be before the next second on one server and
+// after it on the other. Who saw no change still has what was there.
+fn counts_on(d: Diff, paper: Run, other: Run) -> bool {
+    if not ["boss bar", "scoreboard", "tab list", "entities"].any(|c| d.channel == c) {
+        return false
+    }
+    var whole = d.copy()
+    if d.paper.is_empty() {
+        whole.paper = last_seen(paper, d)
+    } else if d.other.is_empty() {
+        whole.other = last_seen(other, d)
+    }
+    return seconds_off(whole) or (whole.paper == whole.other and counts_seconds(whole.paper))
+}
+
+fn spot(d: Diff) -> String {
+    return "{d.step}\t{d.who}\t{d.channel}\t{d.key}"
+}
+
+// The places of all such differences, with how full a boss bar is where its text counts.
+fn countdowns(diffs: List<Diff>, paper: Run, other: Run) -> Map<String, bool> {
+    var out = Map<String, bool>()
+    for d in diffs {
+        if counts_on(d, paper, other) {
+            out.insert(spot(d), true)
+            var bar = d.copy()
+            bar.key = d.key.replace(" text", " progress")
+            out.insert(spot(bar), true)
+        }
+    }
+    return out
+}
+
 // The key of a server's own commands, which come as one text.
 const COMMANDS: str = "the server's commands"
 
@@ -974,6 +1034,21 @@ fn only_words(d: Diff) -> Diff {
     return out
 }
 
+// The two players' IDs, which an offline server makes of their names.
+const ANNS_ID: str = "797bad90-405a-3b0c-bc6e-c386fcab7958"
+const BOBS_ID: str = "faa5dca3-c3d4-354b-ae1b-dde9e5a14b3b"
+
+// The same with the two players in each other's place.
+fn swapped(text: String) -> String {
+    return text.replace("Ann", "\u{1}").replace("Bob", "Ann").replace("\u{1}", "Bob").replace(ANNS_ID, "\u{1}").replace(BOBS_ID, ANNS_ID).replace("\u{1}", BOBS_ID)
+}
+
+// Notes a difference for both players: who of them leaves first, say, is up to the plan.
+fn note_usual(known: mut Map<String, bool>, sign: String) {
+    known.insert(swapped(sign), true)
+    known.insert(sign.copy(), true)
+}
+
 // What two servers do differently without any plugin.
 struct Usual {
     // What Paper has and the other hasn't, and the other way round.
@@ -988,7 +1063,7 @@ impl Usual {
         var out = Usual()
         for d in diffs {
             if d.channel == "order" or d.channel == "timing" {
-                out.whole.insert(mark(d, run, "{d.paper}\t{d.other}"), true)
+                note_usual(mut out.whole, mark(d, run, "{d.paper}\t{d.other}"))
                 continue
             }
             if d.key == COMMANDS {
@@ -1002,10 +1077,10 @@ impl Usual {
                 continue
             }
             if not d.paper.is_empty() {
-                out.missing.insert(mark(d, run, d.paper), true)
+                note_usual(mut out.missing, mark(d, run, d.paper))
             }
             if not d.other.is_empty() {
-                out.extra.insert(mark(d, run, d.other), true)
+                note_usual(mut out.extra, mark(d, run, d.other))
             }
         }
         return out
@@ -1110,7 +1185,7 @@ fn without_own(run: mut Run, own_log: Map<String, bool>, masks: mut Masks) {
 
 // What a server says of its plugins and players itself.
 fn housekeeping(line: String) -> bool {
-    for start in ["com.mojang.authlib.exceptions.MinecraftClientException: ", "Enabling ", "Disabling ", "Loading server plugin ", "Loading plugin ", "Loaded plugin", "UUID of player ", "Disconnecting ", "Saving ", "Loading libraries", "Loading "] {
+    for start in ["com.mojang.authlib.exceptions.MinecraftClientException: ", "You have plugins listening to the PlayerLoginEvent, ", "Commands that waited: ", "Enabling ", "Disabling ", "Loading server plugin ", "Loading plugin ", "Loaded plugin", "UUID of player ", "Disconnecting ", "Saving ", "Loading libraries", "Loading "] {
         if line.starts_with(start) {
             return true
         }
@@ -1119,7 +1194,7 @@ fn housekeeping(line: String) -> bool {
     if line.contains(" plugins loaded, 0 not, in ") {
         return true
     }
-    for part in [" issued server command: ", " lost connection: ", " logged in with entity id ", "Initialized ", "plugin.yml", "legacy plugin", "Legacy plugin", "remapp", "Remapp", "- Paper", "Bukkit plugins ("] {
+    for part in [" issued server command: ", " lost connection: ", " closed the connection after the server sent it ", " logged in with entity id ", "Initialized ", "plugin.yml", "legacy plugin", "Legacy plugin", "remapp", "Remapp", "- Paper", "Bukkit plugins ("] {
         if line.contains(part) {
             return true
         }
@@ -1738,8 +1813,9 @@ pub fn judge(recorded: String, played: String, nothing: String, nothing_played: 
     }
     // What may be luck is told, but not held against the server.
     let places = varying_places(a, b)
-    let lucky = grouped(diffs.filter(|d| paper_varies(places, d) or is_the_machines(d)))
-    diffs.retain(|d| not paper_varies(places, d) and not is_the_machines(d))
+    let counting = countdowns(diffs, a, c)
+    let lucky = grouped(diffs.filter(|d| paper_varies(places, d) or is_the_machines(d) or counting.contains(spot(d))))
+    diffs.retain(|d| not paper_varies(places, d) and not is_the_machines(d) and not counting.contains(spot(d)))
     // So is what's meant, by its heading.
     let notice = notices(a)
     var on_purpose = LinkedMap<String, List<Diff>>()
@@ -2113,6 +2189,41 @@ fn what_differs_without_plugins_is_no_ones_fault() {
     if let left = usual.without(half[0], mine) {
         assert(left.paper.is_empty() and left.other == "Home sweet home")
     }
+}
+
+@test
+fn what_differs_without_plugins_does_so_for_either_player() {
+    let paper = run_of([])
+    var left = said_in(1, "")
+    left.value = "Bob ({BOBS_ID}) left the game"
+    let (known, _) = against(paper, paper, run_of([left.copy()]))
+    let usual = Usual.of(known, paper)
+    left.who = "Bob"
+    left.value = "Ann ({ANNS_ID}) left the game"
+    let (other_way, _) = against(paper, paper, run_of([left.copy()]))
+    assert(other_way.len() == 1 and usual.without(other_way[0], paper) == none)
+    left.value = "Ann ({ANNS_ID}) fell"
+    let (fell, _) = against(paper, paper, run_of([left.copy()]))
+    assert(fell.len() == 1 and usual.without(fell[0], paper) != none)
+}
+
+fn boss_bar(step: i32, part: str, value: str) -> Item {
+    return Item { step: step, t: 0, who: "Ann", channel: "boss bar", key: "boss-bar # {part}", value: String(value) }
+}
+
+@test
+fn a_countdown_on_show_may_stand_elsewhere_as_a_step_ends() {
+    let paper = run_of([boss_bar(1, "text", "In combat: 15s"), boss_bar(1, "progress", "1.0")])
+    // Here the second step lasted three seconds longer, and in the third it began anew.
+    let other = run_of([boss_bar(1, "text", "In combat: 15s"), boss_bar(1, "progress", "1.0"), boss_bar(2, "text", "In combat: 12s"), boss_bar(2, "progress", "0.8"), boss_bar(5, "text", "In combat: 15s"), boss_bar(5, "progress", "1.0")])
+    let (diffs, _) = against(paper, paper, other)
+    let counting = countdowns(diffs, paper, other)
+    assert(diffs.len() == 4 and diffs.all(|d| counting.contains(spot(d))))
+    // Another text, a bar that's gone and a count far off are no such thing.
+    let wrong = run_of([boss_bar(1, "text", "In combat: 15s"), boss_bar(1, "progress", "1.0"), boss_bar(3, "text", "Safe"), boss_bar(6, "text", "nothing"), boss_bar(9, "text", "In combat: 4s"), boss_bar(9, "progress", "0.3")])
+    let (others, _) = against(paper, paper, wrong)
+    assert(others.len() == 4 and countdowns(others, paper, wrong).is_empty())
+    assert(counts_seconds("Wait 3 seconds") and not counts_seconds("You have 3 homes"))
 }
 
 fn commands(step: i32, value: str) -> Item {

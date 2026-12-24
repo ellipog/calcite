@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da receita, em qualquer namespace. |
-| `recipe` | `bytes` | Um composto NBT com os campos que uma receita de pacote de dados tem. O resultado é uma pilha de itens completa com quaisquer componentes. Um ingrediente pode ser um composto com `calcite:exact`, uma lista de pilhas de itens, para aceitar só essas. |
+| `recipe` | `bytes` | Um composto NBT com os campos que uma receita de pacote de dados tem. O resultado é uma pilha de itens completa com quaisquer componentes. Um ingrediente pode ser um composto com `calcite:exact`, uma lista de pilhas de itens, para aceitar só essas. O resultado de uma receita de ferraria também tem os componentes da base, a menos que `calcite:copies` seja falso. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -208,7 +208,7 @@ Resultado: `bytes`. Um composto NBT com `recipe`, o ID dela, `result`, a pilha q
 
 ## brew_mix_add
 
-Adiciona uma mistura para suportes de poções com o servidor em funcionamento. Ela usa uma unidade do ingrediente e transforma cada garrafa que aceita no resultado. As misturas vêm antes das receitas, na ordem em que foram adicionadas, e não ficam na lista de receitas. Permanece até uma reinicialização, `brew_mix_remove` ou o recarregamento dos plugins. `conflict` se já houver uma mistura com o ID, e `bad_argument` se não for uma mistura.
+Adiciona uma mistura para suportes de poções com o servidor em funcionamento. Ela usa uma unidade do ingrediente e transforma cada garrafa que aceita no resultado. As misturas vêm antes das receitas, a última adicionada primeiro. Elas não ficam na lista de receitas, mas `recipe_read` e `recipe_remove` aceitam seus IDs. Permanece até uma reinicialização, `brew_mix_remove` ou o recarregamento dos plugins. `conflict` se já houver uma mistura ou uma receita com o ID, e `bad_argument` se não for uma mistura.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

@@ -43,6 +43,7 @@ import plugin.abi_v1.{
 }
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
+import plugin.db_copy.{CopyAsk, CopyEnd, EngineCopier, Wanted}
 import plugin.sql_engine.{Engine, SqlAsk, Trouble}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
@@ -72,6 +73,9 @@ pub const LOAD_SQL_NS: u64 = 600000000000
 pub const STOP_SQL_NS: u64 = 60000000000
 /// How long databases may hold a tick up with calls that could go on off it, all plugins' together.
 pub const TICK_LATER_NS: u64 = 5000000
+/// How long a call to a database that holds nobody up may take once the tick has waited all it may. A plugin
+/// can still close what it has open then, and look for what goes on off the tick.
+const MOMENT_NS: u64 = 100000000
 /// How long a plugin may hold the server up for what it asked outside, `async_wait`, while the server
 /// starts: nobody can have joined, and Paper's watchdog doesn't look then either.
 pub const START_WAIT_NS: u64 = 60000000000
@@ -1155,6 +1159,9 @@ pub struct DataFolders {
     // plugin's ID.
     asked_for: Set<String> = Set<String>()
     notes: List<(String, String)> = []
+    // The copies of them that a backup waits for, and the files opened since it asked which are open.
+    copies: EngineCopier = EngineCopier {}
+    opened: List<String>? = none
     /// Whether the system moves, replaces and removes no file that SQLite has open, as Windows doesn't.
     pub locks_open: bool = false
     /// What the calls came to: kept in a recording, and taken from in a replay.
@@ -1198,6 +1205,8 @@ impl DataFolders {
     pub fn close_all(mut self) {
         for (_, engine) in self.databases { engine.close_all() }
         for (_, engine) in self.replaced { engine.close_all() }
+        // Their files are closed now, and the backup can remove them. Windows removes no open file.
+        self.copies.stop()
         self.databases.clear()
         self.replaced.clear()
     }
@@ -1217,6 +1226,56 @@ impl DataFolders {
         if let engine = self.databases.remove(id.copy()) { engine.close_all() }
         if let engine = old { self.databases.insert(id.copy(), engine) }
     }
+
+    fn engines(self) -> List<Engine> {
+        var out = List<Engine>()
+        for (_, engine) in self.databases { out.push(engine.copy()) }
+        for (_, engine) in self.replaced { out.push(engine.copy()) }
+        return out
+    }
+
+    /// Does what a backup asks of the databases that plugins have open here, or gives `ask` back, as that's
+    /// not one of them.
+    pub fn copy_database(mut self, ask: own CopyAsk) -> CopyAsk? {
+        // Another folder's plugins aren't here, and a replay has none open.
+        let ok(plugins) = real_path(self.plugins) else return some(ask)
+        if self.replays or ask.plugins != self.plugins { return some(ask) }
+        match ask.what.copy() {
+            Wanted.Copy(name, to) => {
+                // As `for_sqlite` names it.
+                let ok(real) = real_path(join(plugins, parent_of(name))) else return some(ask)
+                let file = join(real, name[parent_of(name).len() + 1..].copy())
+                if not self.engines().any(|e| e.has_open(file)) { return some(ask) }
+                self.copies.add(file, to, ask)
+            },
+            Wanted.Opened(since) => {
+                var files = List<String>()
+                if since {
+                    files = self.opened.take() ?? []
+                } else {
+                    for e in self.engines() { files.extend(e.files()) }
+                    self.opened = some([])
+                }
+                var names = List<String>()
+                for f in files {
+                    if let name = name_in(plugins, f) { names.push(name) }
+                }
+                var back = ask.back
+                back.send(CopyEnd.Opened(names))
+            },
+        }
+        return none
+    }
+
+    /// Goes on with the copies of databases for a backup, which the server's loop asks for each time round.
+    /// It gives one that takes a connection of its own.
+    pub fn copy_on(mut self) -> CopyAsk? {
+        if self.copies.idle() { return none }
+        return self.copies.turn(self.engines())
+    }
+
+    /// Whether a copy of a database goes on.
+    pub fn is_copying(self) -> bool { return not self.copies.idle() }
 
     /// Starts plugin `id`'s limits again for its load or unload, which has more calls and bytes than a
     /// tick. On a server that's ticking it's in a tick, with players waiting, and has what's left of
@@ -1342,7 +1401,11 @@ impl DataFolders {
         let calls = if used.loading { LOAD_CALLS } else { TICK_CALLS }
         let bytes = if used.loading { LOAD_BYTES } else { TICK_BYTES }
         let room = bytes.saturating_sub(used.bytes)
-        if (used.calls >= calls and ask.counted()) or u64(ask.written()) > room or (not used.untimed and self.wait_left_ns() == 0) {
+        // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
+        // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.
+        let here = used.untimed or used.loading or self.holding or unsafe { cx_in_plugin() } != 0
+        let is_late = not used.untimed and self.wait_left_ns() == 0
+        if (used.calls >= calls and ask.counted()) or u64(ask.written()) > room or (is_late and not self.is_moment(plugin, ask, not here)) {
             return Answer { status: STATUS_BUDGET_EXCEEDED, why: of.said(spent(String())) }
         }
         let began = unsafe { Instant.now() }
@@ -1350,10 +1413,7 @@ impl DataFolders {
         if self.holding { view.held = some(self.held.remove(plugin.copy()) ?? Held {}) }
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
         let most = if self.untimed_ns != 0 { self.untimed_ns } else if used.stops { STOP_SQL_NS } else { LOAD_SQL_NS }
-        let time = if used.untimed { most } else { self.wait_left_ns() }
-        // Before the first tick and after the last nobody waits, and as a version loads it's all in its way.
-        // In a native plugin's call Calx starts no thread and takes no queue made outside it, so there it's all done here.
-        let here = used.untimed or used.loading or self.holding or unsafe { cx_in_plugin() } != 0
+        let time = if used.untimed { most } else if is_late { MOMENT_NS } else { self.wait_left_ns() }
         let holds: u64? = if here { none } else { some(TICK_LATER_NS.saturating_sub(self.waited_ns)) }
         let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
@@ -1366,6 +1426,13 @@ impl DataFolders {
         if not used.untimed { self.waited(took) }
         self.used.insert(plugin.copy(), used)
         return answer
+    }
+
+    fn is_moment(self, plugin: String, ask: Ask, may: bool) -> bool {
+        if let Ask.Sql(sql) = ask {
+            if let engine = self.databases.find(plugin) { return engine.is_moment(sql, may) }
+        }
+        return false
     }
 
     fn act(mut self, plugin: String, view: mut View, ask: Ask, room: u64, time_ns: u64, holds_ns: u64?) -> Answer ! Failure {
@@ -1392,6 +1459,12 @@ impl DataFolders {
             file = some(try view.database(path))
         }
         if not self.databases.contains(plugin) { self.databases.insert(plugin.copy(), Engine {}) }
+        // Before it's open, as a backup may ask right after.
+        if let since = mut self.opened {
+            if let f = file {
+                if not since.contains(f) { since.push(f.copy()) }
+            }
+        }
         let engine = mut self.databases.find(plugin) else return Answer { status: STATUS_BAD_HANDLE }
         return match engine.answer(ask, file, os() != "windows", deadline, holds_ns) {
             ok(reply) => Answer { data: reply },
@@ -1450,6 +1523,14 @@ impl DataFolders {
         let replay = self.tape.replay else return none
         return if self.tape.next < replay.len() { some("the replay did not make the data folder call {replay[self.tape.next].key}") } else { none }
     }
+}
+
+// The path of `file` in the folder `plugins`, with `/` between its names. None for one that's elsewhere.
+fn name_in(plugins: String, file: String) -> String? {
+    let rest = file.trim_prefix(plugins)
+    if rest.len() == file.len() or rest.len() < 2 { return none }
+    let path = if os() == "windows" { rest.replace("\\", "/") } else { rest.copy() }
+    return if path.starts_with("/") { some(path[1..].copy()) } else { none }
 }
 
 // --- the recording ----------------------------------------------------------------------------------
