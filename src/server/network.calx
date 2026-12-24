@@ -3555,8 +3555,9 @@ impl LentEntities {
 /// `stale_handle`, and only the mob's own NBT can be read. What caused the hit it's asked about, of
 /// the handle `by`, 0 for none, is read even as it goes off, as a creeper does. A call in the server
 /// scope reads the entities of the other worlds through `rest`, there while a plugin has such calls,
-/// but not their NBT either.
+/// but not their NBT either; what a Java plugin asks, it has from the `network` by `look` (CAL-2835).
 struct TurnEntities {
+    network: u64
     rest: LentEntities? = none
     at: u64
     by: u64
@@ -3569,6 +3570,14 @@ struct TurnEntities {
 }
 
 impl LentRegionEntities for TurnEntities {
+    fn look(self, raw: u64, what: String, with: Tag) -> LiveAnswer {
+        if self.network == 0 { return LiveAnswer.Later }
+        var network = unsafe { network_at(self.network) }
+        let answer = network.value.look_in_turn(self, raw, what, with)
+        unsafe { _ = network.into_ptr() }
+        return answer
+    }
+
     fn uuid(self, raw: u64) -> Uuid? {
         if raw == self.subject.snapshot.entity { return some(Uuid.new(i64.wrap(self.subject.snapshot.uuid_most), i64.wrap(self.subject.snapshot.uuid_least))) }
         let handle = AbiHandle { raw: raw }
@@ -4427,7 +4436,7 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
         rest = some(LentEntities { network: turn.network, count: count, worlds: frame.worlds.copy(), owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() })
         unsafe { _ = network.into_ptr() }
     }
-    let entities = TurnEntities { rest: rest, at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
+    let entities = TurnEntities { network: turn.network, rest: rest, at: turn.entities, by: by, mob: mob, d: d, subject: subject, owners: owners.copy(), items: frame.codecs.copy(), custom_entities: frame.custom_entities.copy() }
     turn.asked = true
     turn.driver.host.bindings.region = subject.region
     turn.driver.host.bindings.region_world = world
@@ -12064,6 +12073,9 @@ pub struct Network {
     // Where the connections are that are out of `connections` while their players act or are hurt,
     // `conn_address`, the last taken last, for `conn_of` (CAL-2822).
     out_conns: List<u64> = List<u64>()
+    // The level whose entities a turn that asks plugins has out, and where they are, while such a
+    // plugin's look is answered, for `entities_from` (CAL-2835).
+    turn_looks: (usize, u64)? = none
     pub goal_turns_left: u64 = 0
     // What plugins change of pathfinding (CAL-2138): the table as it was read from the plugin
     // host, the edits' version and the host it was read at.
@@ -18658,6 +18670,7 @@ impl Network {
             let es = held.value else panic("empty es")
             return entities_address(es)
         }
+        if let (dim, at) = self.turn_looks { if dim == d { return at } }
         if let (at, _) = self.levels[d].navigation_notice { return notice_entities(at) }
         return self.levels[d].entities_out
     }
@@ -49935,6 +49948,76 @@ impl Network {
         return none
     }
 
+    // `handled` of an entity whose level's entities are out of the network, where they're at hand, for what
+    // only reads them, `data_lent` says why it can.
+    fn handled_out(self, raw: u64) -> Picked? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
+        let id = i32.wrap(handle.index())
+        for d in 0..self.entities.len() {
+            if self.entities_in(d) { continue }
+            let at = self.entities_from(d)
+            if at == 0 { continue }
+            let es = unsafe { level_entities_at(at) }
+            let is_there = es.value.list.picking(id) != none
+            unsafe { _ = es.into_ptr() }
+            if is_there { return some(Picked.Entity(d, id)) }
+        }
+        return none
+    }
+
+    // `plugin_look` for a plugin asked in the middle of a mob's turn or of a hit on one, `t` (CAL-2835). The
+    // mob is out of its level's list then, so its values come from where it is, and for what needs the list a
+    // copy of it goes there meanwhile.
+    fn look_in_turn(mut self, t: TurnEntities, raw: u64, what: String, with: Tag) -> LiveAnswer {
+        let is_plain = what == "attribute" or what == "body" or what == "get_data" or what == "get_near" or what == "get_state"
+        if not is_plain or self.turn_looks != none { return LiveAnswer.Later }
+        let is_subject = t.mob != 0 and raw == t.subject.snapshot.entity
+        if is_subject and what == "get_data" {
+            return if let EntityNbtRead.Value(tag) = nbt_of_mob_at(t.mob) { data_asked(tag, with) } else { LiveAnswer.Later }
+        }
+        if t.at != 0 { self.turn_looks = some((t.d, t.at)) }
+        var seated: i32? = none
+        if t.mob != 0 and (is_subject or what == "get_near") {
+            let from = self.entities_from(t.d)
+            if from != 0 {
+                let mob = unsafe { mob_at(t.mob) }
+                let id = mob.value.living.body.id
+                var es = unsafe { level_entities_at(from) }
+                if es.value.list.seat(mob.value.copy()) { seated = some(id) }
+                unsafe { _ = es.into_ptr() }
+                unsafe { _ = mob.into_ptr() }
+            }
+        }
+        let answer = self.plugin_look(raw, what, with)
+        if let id = seated {
+            var es = unsafe { level_entities_at(self.entities_from(t.d)) }
+            es.value.list.unseat(id)
+            unsafe { _ = es.into_ptr() }
+        }
+        self.turn_looks = none
+        return answer
+    }
+
+    // Puts a copy of the player whose handle as an entity is `raw` among the others, where their connection is
+    // out as they act or are hurt, and gives its slot, for `plugin_look` to take away again (CAL-2835).
+    fn seat_player(mut self, raw: u64) -> usize? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() == MOB_HANDLE_GENERATION { return none }
+        for i in 0..self.out_conns.len() {
+            let con = unsafe { conn_at(self.out_conns[self.out_conns.len() - 1 - i]) }
+            let slot = con.value.conn.slot()
+            var copied: Connection? = none
+            if con.value.player.plugin_entity == raw and slot < self.connections.len() and self.connections[slot] == none { copied = some(con.value.copy()) }
+            unsafe { _ = con.into_ptr() }
+            if let c = copied {
+                self.connections[slot] = some(Box(some(c)))
+                return some(slot)
+            }
+        }
+        return none
+    }
+
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
         if what == "argument" { return self.plugin_argument(with) }
@@ -49977,7 +50060,12 @@ impl Network {
         if what == "get_data" {
             if let saved = self.data_lent(entity) { return data_asked(saved, with) }
         }
-        let who = self.handled(entity) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
+        let who = self.handled(entity) ?? self.handled_out(entity) else {
+            let slot = self.seat_player(entity) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
+            let answer = self.plugin_look(entity, what, with)
+            self.connections[slot] = none
+            return answer
+        }
         match what {
             "body" => {
                 let body = self.plugin_body(who) else return LiveAnswer.Later
@@ -49990,13 +50078,15 @@ impl Network {
                 match who {
                     Picked.Player(slot) => state = attribute_state(self.connections[slot]!.value!.player.attributes, a),
                     Picked.Entity(d, id) => {
-                        let bx = self.entities[d] else return LiveAnswer.Later
-                        let es = bx.value else return LiveAnswer.Later
-                        if es.list.is_mob(id) {
-                            state = attribute_state(es.list.mob(id).living.attributes, a)
-                        } else if es.list.is_stand(id) {
-                            state = attribute_state(es.list.stand(id).living.attributes, a)
+                        let at = self.entities_from(d)
+                        if at == 0 { return LiveAnswer.Later }
+                        let es = unsafe { level_entities_at(at) }
+                        if es.value.list.is_mob(id) {
+                            state = attribute_state(es.value.list.mob(id).living.attributes, a)
+                        } else if es.value.list.is_stand(id) {
+                            state = attribute_state(es.value.list.stand(id).living.attributes, a)
                         }
+                        unsafe { _ = es.into_ptr() }
                     },
                 }
                 let found = state else return LiveAnswer.Refused(STATUS_NOT_FOUND, "it hasn't that attribute")
@@ -50143,9 +50233,11 @@ impl Network {
                     }
                 },
                 Picked.Entity(d, id) => {
-                    let bx = self.entities[d] else return LiveAnswer.Later
-                    let es = bx.value else return LiveAnswer.Later
-                    found = es.list.trait_of(id, word)
+                    let at = self.entities_from(d)
+                    if at == 0 { return LiveAnswer.Later }
+                    let es = unsafe { level_entities_at(at) }
+                    found = es.value.list.trait_of(id, word)
+                    unsafe { _ = es.into_ptr() }
                     if trait_is_entity(word) {
                         let named = if let value = found { value.number_int() ?? 0 } else { 0 }
                         found = if let u = self.uuid_with(d, named) { some(Tag.IntArray(u.ints())) } else { none }
@@ -50246,28 +50338,37 @@ impl Network {
                 out.insert(String("stingers"), Tag.Int(c.player.entity_data.number(STINGER_COUNT)))
                 out.insert(String("attack_ticks"), Tag.Int(c.player.attack_ticker))
                 if c.player.camera_id != c.player.entity_id and c.player.camera != none { camera = some(c.player.camera_id) }
-                if let es_box = self.entities[dim] { if let es = es_box.value { riders = es.list.passengers_of(c.player.entity_id) } }
+                let from = self.entities_from(dim)
+                if from != 0 {
+                    let es = unsafe { level_entities_at(from) }
+                    riders = es.value.list.passengers_of(c.player.entity_id)
+                    unsafe { _ = es.into_ptr() }
+                }
             },
             Picked.Entity(d, id) => {
-                let bx = self.entities[d] else return none
-                let es = bx.value else return none
-                let seen = es.list.picking(id) else return none
+                let from = self.entities_from(d)
+                if from == 0 { return none }
+                let asked = unsafe { level_entities_at(from) }
+                let found = asked.value.list.picking(id)
+                unsafe { _ = asked.into_ptr() }
+                let seen = found else return none
+                let lent = unsafe { level_entities_at(from) }
                 dim = d
                 at = (seen.x, seen.y, seen.z)
                 box = seen.bounds
                 out.insert(String("number"), Tag.Int(id))
                 out.insert(String("eyes"), Tag.Double(f64(seen.eyes)))
-                vehicle = es.list.vehicle_of(id)
-                riders = es.list.passengers_of(id)
-                if let (body, _, _, _, bits) = es.list.interaction_entity(id) {
+                vehicle = lent.value.list.vehicle_of(id)
+                riders = lent.value.list.passengers_of(id)
+                if let (body, _, _, _, bits) = lent.value.list.interaction_entity(id) {
                     out.insert(String("ticks"), Tag.Int(body.tick_count))
                     shared = bits
                     if body.in_water { flags.push(Tag.Str("water")) }
                     if body.lava > 0.0 { flags.push(Tag.Str("lava")) }
                     if body.in_powder_snow { flags.push(Tag.Str("snow")) }
                 }
-                if es.list.is_mob(id) {
-                    let mob = es.list.mob(id)
+                if lent.value.list.is_mob(id) {
+                    let mob = lent.value.list.mob(id)
                     out.insert(String("pose"), Tag.Str(pose_word(mob.living.data.number(POSE_ID))))
                     out.insert(String("last_damage"), Tag.Float(mob.living.last_hurt))
                     out.insert(String("no_damage_ticks"), Tag.Int(mob.living.damage_cooldown))
@@ -50285,6 +50386,7 @@ impl Network {
                 } else {
                     out.insert(String("pose"), Tag.Str("standing"))
                 }
+                unsafe { _ = lent.into_ptr() }
             },
         }
         out.insert(String("box"), Tag.List([Tag.Double(box.min_x), Tag.Double(box.min_y), Tag.Double(box.min_z), Tag.Double(box.max_x), Tag.Double(box.max_y), Tag.Double(box.max_z)]))
@@ -50320,9 +50422,12 @@ impl Network {
         if let slot = self.slot_of_entity(id) {
             if let bx = self.connections[slot] { if let c = bx.value { return some(player_id(c)) } }
         }
-        let bx = self.entities[d] else return none
-        let es = bx.value else return none
-        let (most, least) = es.list.uuid_of(id) else return none
+        let from = self.entities_from(d)
+        if from == 0 { return none }
+        let es = unsafe { level_entities_at(from) }
+        let found = es.value.list.uuid_of(id)
+        unsafe { _ = es.into_ptr() }
+        let (most, least) = found else return none
         return some(Uuid.new(most, least))
     }
 
@@ -50347,17 +50452,18 @@ impl Network {
                 push_box(mut boxes, b)
             }
         }
-        if let bx = self.entities[d] {
-            if let es = bx.value {
-                // The widest entities reach 8 blocks from where they are.
-                for id in es.list.box_ids(mth_floor(e[0] - 8.0), mth_floor(e[1] - 16.0), mth_floor(e[2] - 8.0), mth_floor(e[3] + 8.0), mth_floor(e[4] + 8.0), mth_floor(e[5] + 8.0)) {
-                    let p = es.list.picking(id) else continue
-                    if meets_edges(p.bounds, e) {
-                        handles.push(i64.wrap(mob_handle(id)))
-                        push_box(mut boxes, p.bounds)
-                    }
+        let from = self.entities_from(d)
+        if from != 0 {
+            let es = unsafe { level_entities_at(from) }
+            // The widest entities reach 8 blocks from where they are.
+            for id in es.value.list.box_ids(mth_floor(e[0] - 8.0), mth_floor(e[1] - 16.0), mth_floor(e[2] - 8.0), mth_floor(e[3] + 8.0), mth_floor(e[4] + 8.0), mth_floor(e[5] + 8.0)) {
+                let p = es.value.list.picking(id) else continue
+                if meets_edges(p.bounds, e) {
+                    handles.push(i64.wrap(mob_handle(id)))
+                    push_box(mut boxes, p.bounds)
                 }
             }
+            unsafe { _ = es.into_ptr() }
         }
         var out = JavaHashMap<String, Tag>()
         out.insert(String("entities"), Tag.LongArray(handles))
