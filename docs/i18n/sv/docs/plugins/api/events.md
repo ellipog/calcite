@@ -1405,7 +1405,7 @@ En entitet som inte är en spelare ska just ändra ett block: en enderman tar el
 
 ## entity_shoot
 
-En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_spawn` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå.
+En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_spawn` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå. `entity_spawn` kommer inte för en projektil som en plugin tar bort här.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

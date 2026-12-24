@@ -1405,7 +1405,7 @@ En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar e
 
 ## entity_shoot
 
-En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_spawn` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel.
+En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_spawn` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel. `entity_spawn` kommer ikke for et prosjektil som en plugin fjerner her.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

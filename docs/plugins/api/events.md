@@ -1405,7 +1405,7 @@ An entity that isn't a player is about to change a block: an enderman takes or l
 
 ## entity_shoot
 
-A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_spawn` of what it shoots. Cancelling keeps the projectile out of the world. What was drawn is used up all the same.
+A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_spawn` of what it shoots. Cancelling keeps the projectile out of the world. What was drawn is used up all the same. `entity_spawn` doesn't follow for a projectile that a plugin removes here.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

@@ -1405,7 +1405,7 @@ Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman 
 
 ## entity_shoot
 
-Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim.
+Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim. `entity_spawn` não vem para um projétil que um plugin remove aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
