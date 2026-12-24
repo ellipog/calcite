@@ -310,6 +310,7 @@ Solicita `commands`, `world_write` y `whole_world`. Lo que tiene desaparece cuan
 | `player_select_slot` | Hace que un jugador sostenga otra ranura de la barra rápida. |
 | `player_cooldown`, `player_set_cooldown` | Cuánto falta para que un jugador pueda volver a usar un objeto. |
 | `item_upgrade` | Un objeto guardado por una versión anterior del juego, tal como lo guarda esta. |
+| `item_to_packet`, `item_from_packet` | Un objeto tal como lo lleva un paquete a un cliente, para plugins que escriben o leen paquetes por su cuenta. |
 | `tag_entries` | Lo que hay en una etiqueta, como todos los troncos. |
 
 Estos eventos llegan antes de que ocurra algo en un menú o a un objeto, y un manejador puede impedirlo o cambiarlo:

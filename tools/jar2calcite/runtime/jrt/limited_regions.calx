@@ -1,0 +1,531 @@
+module jrt.limited_regions
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{new_data, state_material, state_of}
+import jrt.block_states.{coming_state, copy_to, get_state, number_of, update_with}
+import jrt.blocks as block_deeds
+import jrt.chunk_data.{data_state, get_height, put_data_state, state_for, top_of}
+import jrt.chunks.{tile_states_as}
+import jrt.classes.{CRAFT_LIMITED_REGION, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, INT_ARRAY, OWN_CHUNK, OWN_CHUNKS}
+import jrt.game.{add_to, listed, name_in, named_in, set_listed}
+import jrt.generators.{is_new, made_alone}
+import jrt.iterators.{array_items}
+import jrt.locations.{block_spot, new_location}
+import jrt.object.{new_table}
+import jrt.vm.{Vm}
+import jrt.world_deeds.{asked_of, highest_y_of, in_fours, tree_blocks}
+import jrt.worlds.{PROVIDER, get_max_height, get_min_height, id_of, loaded, new_block, new_chunk, put_there, state_in, top_block, STOPS}
+
+// `LimitedRegion`: what a populator may touch, the new chunk and those around it. The server hands over a
+// chunk that's whole, so the new one is the world's own, and so are those around it that were made before.
+// Of one that isn't made yet the plugin sees what its generator would make, and what it sets there is kept
+// until the chunk is. That's lost when the server stops first.
+
+// What a region has, after what a `CraftWorld` has.
+const WORLD: usize = 2
+const BLOCKS: usize = 3
+const X: usize = 2
+const Z: usize = 3
+const LAST_X: usize = 4
+const LAST_Z: usize = 5
+const LAST_NEW: usize = 6
+
+/// How far a region reaches past its chunk.
+const BUFFER: i32 = 16
+
+// What the one `OwnChunks` has, and one of its chunks.
+const KEPT: usize = 0
+const SEEN: usize = 1
+const CHUNK_WORLD: usize = 0
+const CHUNK_BLOCKS: usize = 1
+const CHUNK_STATES: usize = 2
+
+/// How many chunks that aren't made yet are remembered as their generator would make them.
+const REMEMBERED: usize = 16
+
+/// The region around a world's chunk.
+pub fn region_around(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref {
+    let o = vm.new_object(CRAFT_LIMITED_REGION)
+    for i in 0usize..2 {
+        let text = vm.peek_r(world, i)
+        vm.put_r(o, i, text)
+        let half = vm.peek_l(world, i)
+        vm.put_l(o, i, half)
+    }
+    vm.put_r(o, WORLD, world)
+    vm.put_i(o, X, x)
+    vm.put_i(o, Z, z)
+    return o
+}
+
+// Chunks that aren't made yet.
+
+fn key_of(id: String, x: i32, z: i32) -> String {
+    return "{x} {z} {id}"
+}
+
+fn table_of_kept(vm: mut Vm) -> Ref {
+    let one = vm.single(OWN_CHUNKS)
+    let had = vm.peek_r(one, KEPT)
+    if had != NULL { return had }
+    let made = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(one, KEPT, made)
+    return made
+}
+
+fn new_own_chunk(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref {
+    let o = vm.new_object(OWN_CHUNK)
+    vm.put_r(o, CHUNK_WORLD, world)
+    vm.put_i(o, 0, x)
+    vm.put_i(o, 1, z)
+    return o
+}
+
+// What's kept for a chunk, which begins with nothing.
+fn kept_for(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let table = table_of_kept(mut vm)
+    let key = key_of(try id_of(vm, world), x, z)
+    let had = named_in(vm, table, key)
+    if had != NULL { return had }
+    let made = new_own_chunk(mut vm, world, x, z)
+    let blocks = try vm.new_ints(INT_ARRAY, 0)
+    vm.put_r(made, CHUNK_BLOCKS, blocks)
+    let states = vm.new_list([])
+    vm.put_r(made, CHUNK_STATES, states)
+    name_in(mut vm, table, key, made)
+    return made
+}
+
+// The X, Y, Z and state of each block kept.
+fn blocks_in(vm: Vm, kept: Ref) -> List<i32> {
+    let blocks = vm.peek_r(kept, CHUNK_BLOCKS)
+    if let Ints(xs) = vm.objects[blocks.page()].value[blocks.slot()].data { return xs.copy() }
+    return []
+}
+
+fn keep(vm: mut Vm, world: Ref, at: (i32, i32, i32), state: i32) ! Thrown {
+    let kept = try kept_for(mut vm, world, at.0 >> 4, at.2 >> 4)
+    let blocks = vm.peek_r(kept, CHUNK_BLOCKS)
+    if let Ints(xs) = mut vm.objects[blocks.page()].value[blocks.slot()].data {
+        xs.extend([at.0, at.1, at.2, state])
+    }
+}
+
+fn list_of_seen(vm: mut Vm) -> Ref {
+    let one = vm.single(OWN_CHUNKS)
+    let had = vm.peek_r(one, SEEN)
+    if had != NULL { return had }
+    let made = vm.new_list([])
+    vm.put_r(one, SEEN, made)
+    return made
+}
+
+fn is_chunk(vm: Vm, one: Ref, world: Ref, x: i32, z: i32) -> bool {
+    return vm.peek_r(one, CHUNK_WORLD) == world and vm.peek_i(one, 0) == x and vm.peek_i(one, 1) == z
+}
+
+// The blocks a chunk that isn't made yet will have, as far as the plugin's own generator and populators say,
+// if somebody looked.
+fn seen(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref {
+    let list = list_of_seen(mut vm)
+    for one in listed(vm, list) {
+        if is_chunk(vm, one, world, x, z) { return vm.peek_r(one, CHUNK_BLOCKS) }
+    }
+    return NULL
+}
+
+fn look(vm: mut Vm, world: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    let had = seen(mut vm, world, x, z)
+    if had != NULL { return had }
+    let data = try made_alone(mut vm, world, x, z)
+    let table = table_of_kept(mut vm)
+    let kept = named_in(vm, table, key_of(try id_of(vm, world), x, z))
+    if kept != NULL {
+        for (bx, by, bz, state) in in_fours(blocks_in(vm, kept)) {
+            try put_data_state(mut vm, data, bx & 15, by, bz & 15, state)
+        }
+    }
+    let made = new_own_chunk(mut vm, world, x, z)
+    vm.put_r(made, CHUNK_BLOCKS, data)
+    let list = list_of_seen(mut vm)
+    var all = listed(vm, list)
+    if all.len() >= REMEMBERED { _ = all.remove(0) }
+    all.push(made)
+    set_listed(mut vm, list, all)
+    return data
+}
+
+/// Puts what was kept for a chunk into it, now that it's made.
+pub fn put_kept(vm: mut Vm, world: Ref, x: i32, z: i32) ! Thrown {
+    let list = list_of_seen(mut vm)
+    let all = listed(vm, list)
+    let others = all.filter(|one| not is_chunk(vm, one, world, x, z))
+    if others.len() != all.len() { set_listed(mut vm, list, others) }
+    let table = table_of_kept(mut vm)
+    let key = key_of(try id_of(vm, world), x, z)
+    let kept = named_in(vm, table, key)
+    if kept == NULL { return }
+    forget(mut vm, table, key)
+    for (bx, by, bz, state) in in_fours(blocks_in(vm, kept)) {
+        let block = new_block(mut vm, world, bx, by, bz)
+        try put_there(mut vm, block, state, false)
+    }
+    for state in listed(vm, vm.peek_r(kept, CHUNK_STATES)) {
+        _ = try update_with(mut vm, state, true, false)
+    }
+}
+
+fn forget(vm: mut Vm, table: Ref, name: String) {
+    let hash = name.java_hash()
+    var gone = -1
+    if let Table(t) = vm.objects[table.page()].value[table.slot()].data {
+        var node = t.first(hash)
+        while node >= 0 {
+            let held = t.key(node)
+            if let Text(s) = vm.objects[held.page()].value[held.slot()].data {
+                if s.text == name { gone = node }
+            }
+            node = t.next_same(node)
+        }
+    }
+    if gone < 0 { return }
+    if let Table(t) = mut vm.objects[table.page()].value[table.slot()].data { t.remove(gone) }
+}
+
+// What's in the region.
+
+fn is_there(vm: mut Vm, region: Ref, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let (west, north) = ((try vm.get_i(region, X)) * 16, vm.peek_i(region, Z) * 16)
+    if x < west - BUFFER or x >= west + 16 + BUFFER or z < north - BUFFER or z >= north + 16 + BUFFER { return false }
+    let world = vm.peek_r(region, WORLD)
+    return y >= (try get_min_height(mut vm, world)) and y < (try get_max_height(mut vm, world))
+}
+
+fn inside(vm: mut Vm, region: Ref, at: (i32, i32, i32)) ! Thrown {
+    if not try is_there(mut vm, region, at.0, at.1, at.2) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Coordinates {at.0}, {at.1}, {at.2} are not in the region")
+    }
+}
+
+// Whether a chunk of the region isn't made yet. One that is gets loaded.
+fn is_to_come(vm: mut Vm, region: Ref, x: i32, z: i32) -> bool ! Thrown {
+    let id = try id_of(vm, region)
+    if vm.host.chunk_loaded(id, x, z) { return false }
+    if vm.peek_i(region, LAST_NEW) != 0 and vm.peek_i(region, LAST_X) == x and vm.peek_i(region, LAST_Z) == z { return true }
+    if not is_new(vm, id, x, z) {
+        try loaded(mut vm, id, x, z)
+        return false
+    }
+    vm.put_r(region, BLOCKS, NULL)
+    vm.put_i(region, LAST_X, x)
+    vm.put_i(region, LAST_Z, z)
+    vm.put_i(region, LAST_NEW, 1)
+    return true
+}
+
+// The blocks of a chunk of the region that isn't made yet, or null for one that is.
+fn ahead(vm: mut Vm, region: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    if not try is_to_come(mut vm, region, x, z) { return NULL }
+    let had = vm.peek_r(region, BLOCKS)
+    if had != NULL { return had }
+    let world = vm.peek_r(region, WORLD)
+    let data = try look(mut vm, world, x, z)
+    vm.put_r(region, BLOCKS, data)
+    return data
+}
+
+fn region_state(vm: mut Vm, region: Ref, at: (i32, i32, i32)) -> i32 ! Thrown {
+    try inside(mut vm, region, at)
+    let data = try ahead(mut vm, region, at.0 >> 4, at.2 >> 4)
+    if data == NULL {
+        let world = vm.peek_r(region, WORLD)
+        return try state_in(mut vm, world, at)
+    }
+    return (try data_state(mut vm, data, at.0 & 15, at.1, at.2 & 15)) ?? 0
+}
+
+fn put_region_state(vm: mut Vm, region: Ref, at: (i32, i32, i32), state: i32) ! Thrown {
+    try inside(mut vm, region, at)
+    let world = vm.peek_r(region, WORLD)
+    let (x, z) = (at.0 >> 4, at.2 >> 4)
+    if not try is_to_come(mut vm, region, x, z) {
+        let block = new_block(mut vm, world, at.0, at.1, at.2)
+        try put_there(mut vm, block, state, false)
+        return
+    }
+    try keep(mut vm, world, at, state)
+    let data = seen(mut vm, world, x, z)
+    if data != NULL { try put_data_state(mut vm, data, at.0 & 15, at.1, at.2 & 15, state) }
+}
+
+// Its own methods.
+
+//@ org/bukkit/generator/LimitedRegion.getBuffer()I
+pub fn get_buffer(_this: Ref) -> i32 {
+    return BUFFER
+}
+
+//@ org/bukkit/generator/LimitedRegion.isInRegion(III)Z
+pub fn is_in(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    return try is_there(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/generator/LimitedRegion.isInRegion(Lorg/bukkit/Location;)Z
+pub fn is_in_at(vm: mut Vm, this: Ref, at: Ref) -> bool ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    return try is_there(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/generator/LimitedRegion.getWorld()Lorg/bukkit/World;
+pub fn get_world(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WORLD)
+}
+
+//@ org/bukkit/generator/LimitedRegion.getCenterChunkX()I
+pub fn center_x(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, X)
+}
+
+//@ org/bukkit/generator/LimitedRegion.getCenterChunkZ()I
+pub fn center_z(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, Z)
+}
+
+//@ org/bukkit/generator/LimitedRegion.getCenterBlockX()I
+pub fn center_block_x(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, X)) * 16
+}
+
+//@ org/bukkit/generator/LimitedRegion.getCenterBlockZ()I
+pub fn center_block_z(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, Z)) * 16
+}
+
+/// The block entities of its chunks that are made.
+//@ org/bukkit/generator/LimitedRegion.getTileEntities()Ljava/util/List;
+pub fn tile_entities(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (cx, cz) = (try vm.get_i(this, X), vm.peek_i(this, Z))
+    let world = vm.peek_r(this, WORLD)
+    var out: List<Ref> = []
+    for x in cx - 1..cx + 2 {
+        for z in cz - 1..cz + 2 {
+            if try is_to_come(mut vm, this, x, z) { continue }
+            let chunk = new_chunk(mut vm, world, x, z)
+            let all = try tile_states_as(mut vm, chunk, true)
+            out.extend(try array_items(vm, all))
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/generator/LimitedRegion.setBlockState(IIILorg/bukkit/block/BlockState;)V
+pub fn set_state(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, state: Ref) ! Thrown {
+    let number = try number_of(vm, state)
+    try put_region_state(mut vm, this, (x, y, z), number)
+    let world = vm.peek_r(this, WORLD)
+    let at = new_location(mut vm, world, (f64(x), f64(y), f64(z)), 0.0, 0.0)
+    let there = try copy_to(mut vm, state, at)
+    if try is_to_come(mut vm, this, x >> 4, z >> 4) {
+        let kept = try kept_for(mut vm, world, x >> 4, z >> 4)
+        let list = vm.peek_r(kept, CHUNK_STATES)
+        add_to(mut vm, list, there)
+    } else {
+        _ = try update_with(mut vm, there, true, false)
+    }
+}
+
+//@ org/bukkit/generator/LimitedRegion.setBlockState(Lorg/bukkit/util/Vector;Lorg/bukkit/block/BlockState;)V
+pub fn set_state_at(vm: mut Vm, this: Ref, at: Ref, state: Ref) ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    try set_state(mut vm, this, x, y, z, state)
+}
+
+/// Has a block or a fluid do what it does when it's ticked, which here is at once, where its chunk is made.
+//@ org/bukkit/generator/LimitedRegion.scheduleBlockUpdate(III)V = tick
+//@ org/bukkit/generator/LimitedRegion.scheduleFluidUpdate(III)V = fluid_tick
+pub fn tick_there(vm: mut Vm, how: str, this: Ref, x: i32, y: i32, z: i32) ! Thrown {
+    try inside(mut vm, this, (x, y, z))
+    if try is_to_come(mut vm, this, x >> 4, z >> 4) { return }
+    let world = vm.peek_r(this, WORLD)
+    let block = new_block(mut vm, world, x, y, z)
+    try block_deeds.tick(mut vm, how, block)
+}
+
+//@ org/bukkit/generator/LimitedRegion.scheduleBlockUpdate(Lorg/bukkit/util/Vector;)V = tick
+//@ org/bukkit/generator/LimitedRegion.scheduleFluidUpdate(Lorg/bukkit/util/Vector;)V = fluid_tick
+pub fn tick_there_at(vm: mut Vm, how: str, this: Ref, at: Ref) ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    try tick_there(mut vm, how, this, x, y, z)
+}
+
+// What it has as a world does.
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getType(III)Lorg/bukkit/Material;
+pub fn type_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try region_state(mut vm, this, (x, y, z))
+    return state_material(mut vm, state)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getType(Lorg/bukkit/Location;)Lorg/bukkit/Material;
+pub fn type_there(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    return try type_at(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setType(IIILorg/bukkit/Material;)V
+pub fn set_type_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, to: Ref) ! Thrown {
+    let state = try state_for(mut vm, to)
+    try put_region_state(mut vm, this, (x, y, z), state)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setType(Lorg/bukkit/Location;Lorg/bukkit/Material;)V
+pub fn set_type_there(vm: mut Vm, this: Ref, at: Ref, to: Ref) ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    try set_type_at(mut vm, this, x, y, z, to)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBlockData(III)Lorg/bukkit/block/data/BlockData;
+pub fn data_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try region_state(mut vm, this, (x, y, z))
+    return new_data(mut vm, state)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBlockData(Lorg/bukkit/Location;)Lorg/bukkit/block/data/BlockData;
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBlockData(Lorg/bukkit/util/Vector;)Lorg/bukkit/block/data/BlockData;
+pub fn data_there(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    return try data_at(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setBlockData(IIILorg/bukkit/block/data/BlockData;)V
+pub fn set_data_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, data: Ref) ! Thrown {
+    let state = try state_of(vm, data)
+    try put_region_state(mut vm, this, (x, y, z), state)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setBlockData(Lorg/bukkit/Location;Lorg/bukkit/block/data/BlockData;)V
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setBlockData(Lorg/bukkit/util/Vector;Lorg/bukkit/block/data/BlockData;)V
+pub fn set_data_there(vm: mut Vm, this: Ref, at: Ref, data: Ref) ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    try set_data_at(mut vm, this, x, y, z, data)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBlockState(III)Lorg/bukkit/block/BlockState;
+pub fn state_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try region_state(mut vm, this, (x, y, z))
+    let world = vm.peek_r(this, WORLD)
+    let block = new_block(mut vm, world, x, y, z)
+    if try is_to_come(mut vm, this, x >> 4, z >> 4) { return try coming_state(mut vm, block, state) }
+    return try get_state(mut vm, block)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBlockState(Lorg/bukkit/Location;)Lorg/bukkit/block/BlockState;
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBlockState(Lorg/bukkit/util/Vector;)Lorg/bukkit/block/BlockState;
+pub fn state_there(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    return try state_at(mut vm, this, x, y, z)
+}
+
+// A biome, which for a chunk that isn't made yet is what the plugin's provider says, or else that of the
+// nearest column that is.
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBiome(III)Lorg/bukkit/block/Biome;
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getComputedBiome(III)Lorg/bukkit/block/Biome;
+pub fn biome_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    try inside(mut vm, this, (x, y, z))
+    let world = vm.peek_r(this, WORLD)
+    var (bx, bz) = (x, z)
+    if try is_to_come(mut vm, this, x >> 4, z >> 4) {
+        let provider = vm.peek_r(world, PROVIDER)
+        if provider != NULL {
+            return try (vm.hooks.biome_at_point)(mut vm, provider, world, x & ~3, y & ~3, z & ~3, NULL)
+        }
+        let (west, north) = (vm.peek_i(this, X) * 16, vm.peek_i(this, Z) * 16)
+        bx = x.max(west).min(west + 15)
+        bz = z.max(north).min(north + 15)
+    }
+    let block = new_block(mut vm, world, bx, y, bz)
+    return try block_deeds.get_biome(mut vm, block)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getBiome(Lorg/bukkit/Location;)Lorg/bukkit/block/Biome;
+pub fn biome_there(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    return try biome_at(mut vm, this, x, y, z)
+}
+
+/// Sets one where the chunk is made. One that isn't gets its biomes from who makes it.
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setBiome(IIILorg/bukkit/block/Biome;)V
+pub fn set_biome_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, biome: Ref) ! Thrown {
+    try inside(mut vm, this, (x, y, z))
+    if try is_to_come(mut vm, this, x >> 4, z >> 4) { return }
+    let world = vm.peek_r(this, WORLD)
+    let block = new_block(mut vm, world, x, y, z)
+    try block_deeds.set_biome(mut vm, block, biome)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.setBiome(Lorg/bukkit/Location;Lorg/bukkit/block/Biome;)V
+pub fn set_biome_there(vm: mut Vm, this: Ref, at: Ref, biome: Ref) ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    try set_biome_at(mut vm, this, x, y, z, biome)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getHighestBlockYAt(II)I
+pub fn highest_y(vm: mut Vm, this: Ref, x: i32, z: i32) -> i32 ! Thrown {
+    try inside(mut vm, this, (x, 0, z))
+    let data = try ahead(mut vm, this, x >> 4, z >> 4)
+    if data != NULL { return try top_of(mut vm, data, x & 15, z & 15, "MOTION_BLOCKING") }
+    let world = vm.peek_r(this, WORLD)
+    return try top_block(mut vm, world, x, z, STOPS)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getHighestBlockYAt(Lorg/bukkit/Location;)I
+pub fn highest_y_there(vm: mut Vm, this: Ref, at: Ref) -> i32 ! Thrown {
+    let (x, _, z) = try block_spot(vm, at)
+    return try highest_y(mut vm, this, x, z)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getHighestBlockYAt(IILorg/bukkit/HeightMap;)I
+pub fn highest_y_by(vm: mut Vm, this: Ref, x: i32, z: i32, map: Ref) -> i32 ! Thrown {
+    try inside(mut vm, this, (x, 0, z))
+    let data = try ahead(mut vm, this, x >> 4, z >> 4)
+    if data != NULL { return try get_height(mut vm, data, map, x & 15, z & 15) }
+    let world = vm.peek_r(this, WORLD)
+    return try highest_y_of(mut vm, world, x, z, map)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.getHighestBlockYAt(Lorg/bukkit/Location;Lorg/bukkit/HeightMap;)I
+pub fn highest_y_there_by(vm: mut Vm, this: Ref, at: Ref, map: Ref) -> i32 ! Thrown {
+    let (x, _, z) = try block_spot(vm, at)
+    return try highest_y_by(mut vm, this, x, z, map)
+}
+
+// Trees.
+
+fn grow(vm: mut Vm, this: Ref, at: Ref, kind: Ref, takes: Ref, keeps: Ref) -> bool ! Thrown {
+    let (x, y, z) = try block_spot(vm, at)
+    try inside(mut vm, this, (x, y, z))
+    let world = vm.peek_r(this, WORLD)
+    let all = (try tree_blocks(mut vm, world, (x, y, z), kind)) else return false
+    for (bx, by, bz, to) in all {
+        if not try is_there(mut vm, this, bx, by, bz) { continue }
+        let block = new_block(mut vm, world, bx, by, bz)
+        let state = (try asked_of(mut vm, block, to, takes, keeps)) else continue
+        try put_region_state(mut vm, this, (bx, by, bz), state)
+    }
+    return true
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.generateTree(Lorg/bukkit/Location;Ljava/util/Random;Lorg/bukkit/TreeType;)Z
+pub fn grow_tree(vm: mut Vm, this: Ref, at: Ref, _random: Ref, kind: Ref) -> bool ! Thrown {
+    return try grow(mut vm, this, at, kind, NULL, NULL)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.generateTree(Lorg/bukkit/Location;Ljava/util/Random;Lorg/bukkit/TreeType;Ljava/util/function/Consumer;)Z
+pub fn grow_tree_told(vm: mut Vm, this: Ref, at: Ref, _random: Ref, kind: Ref, takes: Ref) -> bool ! Thrown {
+    return try grow(mut vm, this, at, kind, takes, NULL)
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftLimitedRegion.generateTree(Lorg/bukkit/Location;Ljava/util/Random;Lorg/bukkit/TreeType;Ljava/util/function/Predicate;)Z
+pub fn grow_tree_asked(vm: mut Vm, this: Ref, at: Ref, _random: Ref, kind: Ref, keeps: Ref) -> bool ! Thrown {
+    return try grow(mut vm, this, at, kind, NULL, keeps)
+}

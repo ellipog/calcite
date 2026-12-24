@@ -54,6 +54,21 @@ Anrop körs på flera arbetartrådar samtidigt, så leverantören får inte beh�
 
 [Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
 
+## I pluginet som körs {#in-the-running-plugin}
+
+En leverantör körs i kopior av pluginet, som inte vet något om det pluginet har i minnet. När generatorn är ett objekt i pluginet som körs, som i ett som är konverterat från Java, öppnar pluginet sin värld med [`world_open`](worlds-and-blocks.md) och anger stegen det gör självt i `made`. Då väntar chunkarbetarna på pluginet.
+
+| Anrop | Returnerar | Regler och fel |
+| --- | --- | --- |
+| `terrain_next()` | Nästa chunk som väntar, som en NBT-compound: `id`, världens namn i `name`, `x`, `z`, `stage`, `min_y`, `height`, biomen den har hittills i `biomes` och, när vanilla har gjort något av den, blocken i `blocks`. | `not_found` när ingen väntar. |
+| `terrain_make(id, blocks, biomes, again)` | Ingenting. | Block och biom kommer sektion för sektion i den form som står i [referensen](api/world.md), eller är tomma för att förbli som de är. Utan `again` får pluginet inte frågan om det här steget för världens andra chunkar. `bad_argument` för block eller biom som inte passar i världen, och då väntar chunken fortfarande. |
+
+`"terrain_wanted"` säger att chunkar väntar. Händelsen körs på serverns tråd och håller upp ticken, så gör några få och returnera: servern frågar igen direkt så länge fler väntar. `without` anger det vanilla låter bli att göra: 1 för bruset, 2 för ytan, 4 för grottor, 8 för features och det strukturer byggs av, och 16 för mobbarna en chunk kommer med.
+
+`chunk_load` kan inte vänta på en chunk som väntar på samma plugin och ger 0. Gör det som väntar och ladda den igen.
+
+Bara WASM-plugin kan göra detta, och nativa får `unsupported`. Varken `made` eller `without` sparas, så ange dem varje gång världen öppnas.
+
 ## Arbetarcache {#worker-cache}
 
 Välj `init` (3) med `provider_claim_ops(claim, 9)` vid laddningen, eller `init` och `shutdown` (4) med masken `25`. Bara chunkanspråk stöder detta; spawn och lokalisering är oförändrade. `init` får rå seed, minsta Y, höjd och världens id. Returnera upp till 64 KiB med `invocation_output`. Chunksteg läser de bytena efter åtgärdens id i `invocation_input`. Värden håller bytena oföränderliga för det anspråket i varje arbetarkopia.

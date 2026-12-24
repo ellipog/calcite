@@ -502,3 +502,39 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 | `show` | `bool` | 玩家是否立即看到。无论如何，付款都会按它们检查。 |
 
 成功时返回 0。
+
+## item_to_packet
+
+物品堆在发给客户端的数据包中的形式，供插件自己编写数据包时使用：先是数量，若不为 0，则接着是物品的编号和它另外带有的内容。无法读取时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `item` | `bytes` | NBT 形式的物品堆，没有物品则为零字节。 |
+
+结果： `bytes`. 它在数据包中的字节。
+
+## item_from_packet
+
+发给客户端的数据包中某个位置的物品堆。那里没有物品堆时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.21 | region, global, worldgen, net, storage, server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `data` | `bytes` | 数据包从该物品堆开始的字节，其后可以还有别的内容。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`item` 是 NBT 形式的物品堆，没有物品时省略；`size` 是它占用的字节数。

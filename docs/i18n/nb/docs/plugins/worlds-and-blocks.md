@@ -68,7 +68,7 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 | `storage` | Valgfri. `anvil`, som er standard, eller navnet på en [lagring en plugin har registrert](../../../../../docs/plugins/STORAGE.md). |
 | `source` | Valgfri, bare med `anvil`. Navnet på en mal som kopieres når verdenen ikke finnes ennå. |
 
-`world_open` er for kode som trenger verdenen i samme kall, som en plugin konvertert fra Java, og holder ticken oppe imens. Den tar verken `storage` eller `source`, en verden som er lagret fra før, beholder innstillingene sine uansett hva som gis, og den kjenner to nøkler til. Med `minecraft:flat` som `generator` har compounden `flat` det samme som `generator_settings` i `server.properties`. `structures` er en byte, 0 for en verden uten strukturer.
+`world_open` er for kode som trenger verdenen i samme kall, som en plugin konvertert fra Java, og holder ticken oppe imens. Den tar verken `storage` eller `source`, en verden som er lagret fra før, beholder innstillingene sine uansett hva som gis, og den kjenner fire nøkler til. Med `minecraft:flat` som `generator` har compounden `flat` det samme som `generator_settings` i `server.properties`. `structures` er en byte, 0 for en verden uten strukturer. `made` og `without` er for en verden der pluginen [lager terrenget selv](worldgen.md#in-the-running-plugin).
 
 En verden som allerede er lagret, kan bare åpnes med samme `dimension_type`, `generator`, `seed` og `storage` som den ble laget med. Spillere og terreng i en opprettet verden virker som i alle andre verdener. Etter en omstart er verdenen borte fra listen til pluginen oppretter den igjen. Da er de lagrede chunkene fortsatt der.
 

@@ -7,16 +7,19 @@ import jrt.classes.{DATE, DATE_FORMAT_SYMBOLS, GREGORIAN_CALENDAR, ILLEGAL_ARGUM
 import jrt.boxes.{long_value}
 import jrt.data.{Str}
 import jrt.date_formats.{known_words, style_pattern}
+import jrt.iterators.{array_items}
 import jrt.locales.{country_of, default_locale, language_of}
 import jrt.old_dates.{AM_PM, DATE_FIELD, DAY_OF_WEEK, DAY_OF_WEEK_IN_MONTH, DAY_OF_YEAR, DST_OFFSET, ERA, HOUR, HOUR_OF_DAY, MILLISECOND, MINUTE, MONTH, SECOND, Shown, WEEK_OF_MONTH, WEEK_OF_YEAR, YEAR, ZONE_OFFSET, calendar_clear, calendar_get, calendar_init_both, calendar_millis, calendar_set, calendar_set_lenient, calendar_week_year, calendar_zone, default_zone, fill_calendar, new_date, offsets_at, shown_at, time_zone_called, zone_equals, zone_shown, zone_table}
 import jrt.vm.{Vm}
-import jrt.words.{Width, words_in, zone_of_letters}
+import jrt.words.{Width, Words, words_in, zone_of_letters}
 
 // `java.text.SimpleDateFormat` and `DateFormat`.
 
 const ZONE: usize = 0
 const LOCALE: usize = 1
 const PATTERN: usize = 2
+/// The `DateFormatSymbols` a plugin gave it, or null for its language's words.
+const SYMBOLS: usize = 3
 const IS_LENIENT: usize = 0
 /// Where the hundred years begin that a year of two digits is in, in milliseconds since 1970.
 const CENTURY: usize = 1
@@ -125,6 +128,33 @@ pub fn init_in(vm: mut Vm, this: Ref, pattern: Ref, locale: Ref) ! Thrown {
     let text = try vm.text(pattern)
     try vm.not_null(locale)
     try set_up(mut vm, this, text, locale)
+}
+
+//@ java/text/SimpleDateFormat.<init>(Ljava/lang/String;Ljava/text/DateFormatSymbols;)V
+pub fn init_with(vm: mut Vm, this: Ref, pattern: Ref, symbols: Ref) ! Thrown {
+    let text = try vm.text(pattern)
+    try vm.not_null(symbols)
+    let locale = try default_locale(mut vm)
+    try set_up(mut vm, this, text, locale)
+    try set_symbols(mut vm, this, symbols)
+}
+
+// Both hand over a copy, so that changing one's own symbols later changes nothing.
+//@ java/text/SimpleDateFormat.setDateFormatSymbols(Ljava/text/DateFormatSymbols;)V
+pub fn set_symbols(vm: mut Vm, this: Ref, symbols: Ref) ! Thrown {
+    try vm.not_null(symbols)
+    let copy = try symbols_copy(mut vm, symbols)
+    try vm.set_r(this, SYMBOLS, copy)
+}
+
+//@ java/text/SimpleDateFormat.getDateFormatSymbols()Ljava/text/DateFormatSymbols;
+pub fn get_symbols(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, SYMBOLS)
+    if had != NULL {
+        return try symbols_copy(mut vm, had)
+    }
+    let locale = vm.peek_r(this, LOCALE)
+    return try symbols_in(mut vm, locale)
 }
 
 //@ java/text/DateFormat.<init>()V
@@ -261,26 +291,80 @@ fn offset_text(millis: i32, colon: str) -> String {
     return "{if millis < 0 { "-" } else { "+" }}{two(n / 60)}{colon}{two(n % 60)}"
 }
 
-fn write_piece(vm: mut Vm, p: Piece, s: Shown, calendar: Ref, locale: (String, String), millis: i64) -> String ! Thrown {
-    let words = words_in(locale.0)
+// The words of a format: a plugin's own where it set some, and its language's for the rest.
+struct Names {
+    words: Words
+    /// The plugin's `DateFormatSymbols`, or null.
+    symbols: Ref
+}
+
+fn names_of(vm: Vm, this: Ref) -> Names ! Thrown {
+    let symbols = vm.peek_r(this, SYMBOLS)
+    let locale = if symbols == NULL { vm.peek_r(this, LOCALE) } else { vm.peek_r(symbols, 0) }
+    return Names { words: words_in(try language_of(vm, locale)), symbols: symbols }
+}
+
+// One of the words a plugin set, or none where it set nothing of that kind. Too few of them is its own fault, as in Java.
+fn set_word(vm: Vm, symbols: Ref, kind: usize, at: i32) -> String? ! Thrown {
+    if symbols == NULL {
+        return none
+    }
+    let all = vm.peek_r(symbols, kind)
+    if all == NULL {
+        return none
+    }
+    let word = try vm.load_r(all, at)
+    return some(if word == NULL { String("null") } else { try vm.text(word) })
+}
+
+impl Names {
+    fn month(self, vm: Vm, at: i32, width: Width, alone: bool) -> String ! Thrown {
+        let kind = match width {
+            Whole => MONTHS,
+            _ => SHORT_MONTHS,
+        }
+        return (try set_word(vm, self.symbols, kind, at)) ?? self.words.month(at, width, alone)
+    }
+
+    // A day, from 0 for Monday. A plugin's have Sunday second, after one that's never used.
+    fn day(self, vm: Vm, at: i32, width: Width) -> String ! Thrown {
+        let kind = match width {
+            Whole => DAYS,
+            _ => SHORT_DAYS,
+        }
+        return (try set_word(vm, self.symbols, kind, (at + 1) % 7 + 1)) ?? self.words.day(at, width)
+    }
+
+    fn half(self, vm: Vm, is_later: bool) -> String ! Thrown {
+        let word = if is_later { self.words.pm } else { self.words.am }
+        return (try set_word(vm, self.symbols, HALVES, if is_later { 1 } else { 0 })) ?? String(word)
+    }
+
+    fn era(self, vm: Vm, is_later: bool) -> String ! Thrown {
+        let word = if is_later { self.words.ad } else { self.words.bc }
+        return (try set_word(vm, self.symbols, ERAS, if is_later { 1 } else { 0 })) ?? String(word)
+    }
+}
+
+fn write_piece(vm: mut Vm, p: Piece, s: Shown, calendar: Ref, words: Names, millis: i64) -> String ! Thrown {
     let width = if p.count >= 4 { Width.Whole } else { Width.Short }
     let zone = try calendar_zone(vm, calendar)
     return match p.letter {
         ' ' => p.text.copy(),
-        'G' => String(if s.year > 0 { words.ad } else { words.bc }),
+        'G' => try words.era(vm, s.year > 0),
         'y' | 'Y' => {
             let year = if p.letter == 'Y' { i64(try calendar_week_year(mut vm, calendar)) } else if s.year > 0 { s.year } else { 1 - s.year }
             if p.count == 2 { two(i32.wrap(year % 100)) } else { padded(year, p.count) }
         },
-        'M' | 'L' => if p.count >= 3 { words.month(s.month - 1, width, p.letter == 'L') } else { padded(i64(s.month), p.count) },
+        'M' | 'L' => if p.count >= 3 { try words.month(vm, s.month - 1, width, p.letter == 'L') } else { padded(i64(s.month), p.count) },
         'd' => padded(i64(s.day), p.count),
         'D' => padded(i64(s.day_of_year), p.count),
         'w' => padded(i64(try calendar_get(mut vm, calendar, i32.wrap(WEEK_OF_YEAR))), p.count),
         'W' => padded(i64(try calendar_get(mut vm, calendar, i32.wrap(WEEK_OF_MONTH))), p.count),
         'F' => padded(i64((s.day - 1) / 7 + 1), p.count),
-        'E' => words.day(s.weekday, width),
+        'E' => try words.day(vm, s.weekday, width),
         'u' => padded(i64(s.weekday + 1), p.count),
-        'a' => String(if s.hour < 12 { words.am } else { words.pm }),
+        'a' => try words.half(vm, s.hour >= 12),
         'H' => padded(i64(s.hour), p.count),
         'k' => padded(i64(if s.hour == 0 { 24 } else { s.hour }), p.count),
         'K' => padded(i64(s.hour % 12), p.count),
@@ -306,13 +390,14 @@ fn written(vm: mut Vm, this: Ref, millis: i64) -> String ! Thrown {
     let locale = vm.peek_r(this, LOCALE)
     let zone = vm.peek_r(this, ZONE)
     let s = try shown_at(vm, zone, millis)
-    let place = (try language_of(vm, locale), try country_of(vm, locale))
+    let country = try country_of(vm, locale)
+    let words = try names_of(vm, this)
     // Only for what depends on where weeks start.
     let calendar = vm.new_object(GREGORIAN_CALENDAR)
-    fill_calendar(mut vm, calendar, zone, place.1, millis)
+    fill_calendar(mut vm, calendar, zone, country, millis)
     var out = String()
     for p in try read_pattern(mut vm, pattern) {
-        out.push_str(try write_piece(mut vm, p, s, calendar, place, millis))
+        out.push_str(try write_piece(mut vm, p, s, calendar, words, millis))
     }
     return out
 }
@@ -484,7 +569,7 @@ fn read_zone(vm: mut Vm, r: mut Reading, p: Piece) -> bool ! Thrown {
 }
 
 // Reads one piece, and gives false where it doesn't fit.
-fn read_piece(vm: mut Vm, r: mut Reading, p: Piece, abuts: bool, language: String) -> bool ! Thrown {
+fn read_piece(vm: mut Vm, r: mut Reading, p: Piece, abuts: bool, words: Names) -> bool ! Thrown {
     if p.letter == ' ' {
         if not r.text[r.at..].starts_with(p.text) {
             // The place of the first character that differs.
@@ -503,16 +588,15 @@ fn read_piece(vm: mut Vm, r: mut Reading, p: Piece, abuts: bool, language: Strin
     if r.at >= r.text.len() {
         return false
     }
-    let words = words_in(language)
     match p.letter {
         'z' | 'Z' | 'X' => return try read_zone(mut vm, mut r, p),
         'G' => {
-            let v = r.word([String(words.bc), String(words.ad)]) else return false
+            let v = r.word([try words.era(vm, false), try words.era(vm, true)]) else return false
             r.put(ERA, v)
             return true
         },
         'a' => {
-            let v = r.word([String(words.am), String(words.pm)]) else return false
+            let v = r.word([try words.half(vm, false), try words.half(vm, true)]) else return false
             r.put(AM_PM, v)
             return true
         },
@@ -520,7 +604,7 @@ fn read_piece(vm: mut Vm, r: mut Reading, p: Piece, abuts: bool, language: Strin
             var all: List<String> = []
             for w in [Width.Whole, Width.Short] {
                 for d in 0..7 {
-                    all.push(words.day(d, w))
+                    all.push(try words.day(vm, d, w))
                 }
             }
             let v = r.word(all) else return false
@@ -531,7 +615,7 @@ fn read_piece(vm: mut Vm, r: mut Reading, p: Piece, abuts: bool, language: Strin
             var all: List<String> = []
             for (w, alone) in [(Width.Whole, false), (Width.Short, false), (Width.Whole, true), (Width.Short, true)] {
                 for m in 0..12 {
-                    all.push(words.month(m, w, alone))
+                    all.push(try words.month(vm, m, w, alone))
                 }
             }
             let v = r.word(all) else return false
@@ -573,13 +657,13 @@ fn read(vm: mut Vm, this: Ref, text: String, from: usize) -> (i64?, usize) ! Thr
     let pattern = try vm.text(try vm.get_r(this, PATTERN))
     let locale = vm.peek_r(this, LOCALE)
     let zone = vm.peek_r(this, ZONE)
-    let language = try language_of(vm, locale)
+    let words = try names_of(vm, this)
     let pieces = try read_pattern(mut vm, pattern)
     var r = Reading { text: text.copy(), at: from, fields: [], is_short_year: false }
     for (i, p) in pieces.enumerate() {
         // A number right before another one is only as long as its letters.
         let abuts = i + 1 < pieces.len() and pieces[i + 1].letter != ' ' and is_number(pieces[i + 1])
-        if not (try read_piece(mut vm, mut r, p, abuts, language)) {
+        if not (try read_piece(mut vm, mut r, p, abuts, words)) {
             return (none, r.at)
         }
     }
@@ -683,7 +767,8 @@ pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
     }
     let same_pattern = (try vm.text(vm.peek_r(this, PATTERN))) == (try vm.text(vm.peek_r(other, PATTERN)))
     let same_zone = try zone_equals(vm, vm.peek_r(this, ZONE), vm.peek_r(other, ZONE))
-    return same_pattern and same_zone and (try language_of(vm, vm.peek_r(this, LOCALE))) == (try language_of(vm, vm.peek_r(other, LOCALE)))
+    let same_words = try symbols_same(vm, vm.peek_r(this, SYMBOLS), vm.peek_r(other, SYMBOLS))
+    return same_pattern and same_zone and same_words and (try language_of(vm, vm.peek_r(this, LOCALE))) == (try language_of(vm, vm.peek_r(other, LOCALE)))
 }
 
 //@ java/text/SimpleDateFormat.hashCode()I
@@ -702,7 +787,105 @@ pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn format_init(_this: Ref) {
 }
 
-// `DateFormatSymbols`. refs: its Locale.
+// `DateFormatSymbols`. refs: its Locale, and the arrays a plugin set or null.
+
+const MONTHS: usize = 1
+const SHORT_MONTHS: usize = 2
+const DAYS: usize = 3
+const SHORT_DAYS: usize = 4
+const HALVES: usize = 5
+const ERAS: usize = 6
+
+fn copy_of_words(vm: mut Vm, all: Ref) -> Ref ! Thrown {
+    let its = try array_items(vm, all)
+    return vm.new_array_of(STRING_ARRAY, its)
+}
+
+fn symbols_copy(vm: mut Vm, of: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(DATE_FORMAT_SYMBOLS)
+    for kind in 0..7usize {
+        let had = try vm.get_r(of, kind)
+        let its = if kind == 0 or had == NULL { had } else { try copy_of_words(mut vm, had) }
+        vm.put_r(o, kind, its)
+    }
+    return o
+}
+
+// Whether two formats' symbols say the same. One that was set can say what the language has anyway, which counts as
+// something else here.
+fn symbols_same(vm: Vm, a: Ref, b: Ref) -> bool ! Thrown {
+    if a == NULL or b == NULL {
+        return a == b
+    }
+    if (try language_of(vm, vm.peek_r(a, 0))) != (try language_of(vm, vm.peek_r(b, 0))) {
+        return false
+    }
+    for kind in 1..7usize {
+        let (x, y) = (vm.peek_r(a, kind), vm.peek_r(b, kind))
+        if (x == NULL) != (y == NULL) {
+            return false
+        }
+        if x != NULL and (try shown_words(vm, x)) != (try shown_words(vm, y)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn shown_words(vm: Vm, all: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    for word in try array_items(vm, all) {
+        out.push(if word == NULL { String() } else { try vm.text(word) })
+    }
+    return out
+}
+
+fn set_words(vm: mut Vm, this: Ref, kind: usize, all: Ref) ! Thrown {
+    let its = try copy_of_words(mut vm, all)
+    try vm.set_r(this, kind, its)
+}
+
+//@ java/text/DateFormatSymbols.setMonths([Ljava/lang/String;)V
+pub fn symbols_set_months(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try set_words(mut vm, this, MONTHS, all)
+}
+
+//@ java/text/DateFormatSymbols.setShortMonths([Ljava/lang/String;)V
+pub fn symbols_set_short_months(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try set_words(mut vm, this, SHORT_MONTHS, all)
+}
+
+//@ java/text/DateFormatSymbols.setWeekdays([Ljava/lang/String;)V
+pub fn symbols_set_days(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try set_words(mut vm, this, DAYS, all)
+}
+
+//@ java/text/DateFormatSymbols.setShortWeekdays([Ljava/lang/String;)V
+pub fn symbols_set_short_days(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try set_words(mut vm, this, SHORT_DAYS, all)
+}
+
+//@ java/text/DateFormatSymbols.setAmPmStrings([Ljava/lang/String;)V
+pub fn symbols_set_halves(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try set_words(mut vm, this, HALVES, all)
+}
+
+//@ java/text/DateFormatSymbols.setEras([Ljava/lang/String;)V
+pub fn symbols_set_eras(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try set_words(mut vm, this, ERAS, all)
+}
+
+//@ java/text/DateFormatSymbols.clone()Ljava/lang/Object;
+pub fn symbols_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try symbols_copy(mut vm, this)
+}
+
+// What a plugin set of a kind, as a copy, or null where that's the language's.
+fn given_words(vm: mut Vm, this: Ref, kind: usize) -> Ref ! Thrown {
+    let had = try vm.get_r(this, kind)
+    return if had == NULL { NULL } else { try copy_of_words(mut vm, had) }
+}
 
 //@ java/text/DateFormatSymbols.<init>()V
 pub fn symbols_init(vm: mut Vm, this: Ref) ! Thrown {
@@ -740,6 +923,14 @@ fn texts(vm: mut Vm, all: List<String>) -> Ref {
 
 // The months, with an empty thirteenth as Java has it, or the days from Sunday after an empty first.
 fn names(vm: mut Vm, this: Ref, days: bool, width: Width) -> Ref ! Thrown {
+    let is_whole = match width {
+        Whole => true,
+        _ => false,
+    }
+    let given = try given_words(mut vm, this, if days { if is_whole { DAYS } else { SHORT_DAYS } } else if is_whole { MONTHS } else { SHORT_MONTHS })
+    if given != NULL {
+        return given
+    }
     let words = words_in(try language_of(vm, try vm.get_r(this, 0)))
     var all: List<String> = []
     if days {
@@ -778,12 +969,20 @@ pub fn symbols_short_days(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/text/DateFormatSymbols.getAmPmStrings()[Ljava/lang/String;
 pub fn symbols_halves(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try given_words(mut vm, this, HALVES)
+    if given != NULL {
+        return given
+    }
     let words = words_in(try language_of(vm, try vm.get_r(this, 0)))
     return texts(mut vm, [String(words.am), String(words.pm)])
 }
 
 //@ java/text/DateFormatSymbols.getEras()[Ljava/lang/String;
 pub fn symbols_eras(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try given_words(mut vm, this, ERAS)
+    if given != NULL {
+        return given
+    }
     let words = words_in(try language_of(vm, try vm.get_r(this, 0)))
     return texts(mut vm, [String(words.bc), String(words.ad)])
 }

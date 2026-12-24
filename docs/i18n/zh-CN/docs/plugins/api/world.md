@@ -798,7 +798,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 世界的 ID，可以在任何命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID 或 `minecraft:flat`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID 或 `minecraft:flat`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
 
 结果： [`handle:world`](README.md#handles). 该世界。
 
@@ -818,6 +818,41 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 该世界。 |
 | `save` | `bool` | 是否保存其中的更改。如果不保存，再次打开时它就是上次保存时的样子；服务器每隔几分钟会自动保存世界。 |
+
+成功时返回 0。
+
+## terrain_next
+
+在本插件用 `made` 打开的世界中，下一个等待本插件的区块。区块工作线程会一直等待，直到 `terrain_make` 给出回应。没有区块等待时返回 `not_found`。有区块等待时，事件 `terrain_wanted` 会通知。`chunk_load` 无法等待这样的区块，会返回 0：这时插件先生成正在等待的内容，再重新加载。原生插件会得到 `unsupported`：它们用 `worldgen` 提供者生成地形。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 393 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签：长整数 `id`，字符串 `name`（世界的 ID），整数 `x` 和 `z`，整数 `stage`（一个 `WorldgenStage`），整数 `min_y` 和 `height`，字节数组 `biomes`，以及在原版已经生成了部分内容时的字节数组 `blocks`，两者的格式都与 `terrain_make` 接受的相同。
+
+## terrain_make
+
+为 `terrain_next` 给出的区块提供方块和生物群系，并让它继续生成。区块已不再等待时返回 `not_found`；方块或生物群系不符合这个世界的区块时返回 `bad_argument`，区块会继续等待。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 394 | 1.21 | region, global, server | `dynamic_worlds` | `dynamic_worlds` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `u64` | 区块的 `id`。 |
+| `blocks` | `bytes` | 区块的方块，从最低的区块段开始依次排列；留空则不更改。每个区块段以一个字节开头：为 1 时后面是整个区块段共用的一个状态，为 0 时后面是每个方块各一个状态，索引为 `(y * 16 + z) * 16 + x`。状态是小端序的 `u32`。 |
+| `biomes` | `bytes` | 格式相同的生物群系，每个区块段 64 个，每个方向每 4 个方块一个，索引为 `(y * 4 + z) * 4 + x`；留空则不更改。 |
+| `again` | `bool` | 是否还要为世界中的其他区块向插件请求这个阶段。否则它们从此保持原样。 |
 
 成功时返回 0。
 

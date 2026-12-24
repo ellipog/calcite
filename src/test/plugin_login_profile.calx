@@ -1,0 +1,299 @@
+/// A plugin says who a client comes in as, through `login_profile` (D2904), on a live server with real
+/// clients: the bans, the whitelist, who's online and the player's file go by the new identity, only a
+/// plugin with `auth` can give one, and nobody comes in half named or past a handler that failed.
+module test.plugin_login_profile
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{STATUS_MISSING_CAPABILITY}
+import plugin.loader.{Notice}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import storage.players.{PlayerFiles}
+import test.disconnect_journal_save.{wait_saves}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{build_plugin, closed, plugin_host, run_child}
+
+const KEY: str = "CALCITE_LOGIN_PROFILE_DIR"
+const ZED: str = "11111111-2222-4333-8444-555555555555"
+
+// By the name they come with: Ann comes in as Zed, Bea as Bob, and Cat, Dan and Nil as nobody can. Eve is
+// refused. The handler for Fay fails, and the one for Ida never ends. Gil gets a skin.
+const PASSPORT: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "passport")
+pub struct Passport {
+    asked: Asked
+    checked: Checked
+}
+
+fn put(ctx: NetCtx, field: str, to: Tag) ! AbiError {
+    try ctx.event_set_field(String(field), to_bytes(to))
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+@on("login_profile")
+pub fn asked(ctx: NetCtx, e: Event) ! AbiError {
+    let name = text(e, "name")
+    try ctx.log(LOG_LEVEL_INFO, "asked {name} {text(e, "uuid")}")
+    match name {
+        "Ann" => {
+            try put(ctx, "name", Tag.String("Zed"))
+            try put(ctx, "uuid", Tag.String("11111111-2222-4333-8444-555555555555"))
+        },
+        "Bea" => {
+            try put(ctx, "name", Tag.String("Bob"))
+            try put(ctx, "uuid", Tag.String("BOBS_UUID"))
+        },
+        "Cat" => try put(ctx, "name", Tag.String("a name nobody has")),
+        "Dan" => try put(ctx, "uuid", Tag.String("not one")),
+        "Nil" => try put(ctx, "uuid", Tag.String("00000000-0000-0000-0000-000000000000")),
+        "Eve" => {
+            try put(ctx, "reason", Tag.String("no Eves today"))
+            try Event.cancel(ctx, true)
+        },
+        "Fay" => {
+            try put(ctx, "name", Tag.String("Halfway"))
+            panic("the passport office is closed")
+        },
+        "Ida" => {
+            try put(ctx, "name", Tag.String("Halfway"))
+            loop { _ = try ctx.server_tick() }
+        },
+        "Gil" => {
+            var skin = LinkedMap<String, Tag>()
+            skin.insert("name", Tag.String("textures"))
+            skin.insert("value", Tag.String("c2tpbg=="))
+            try put(ctx, "properties", Tag.List([Tag.Compound(skin)]))
+        },
+        _ => {},
+    }
+}
+
+// The one who comes in is the one the checks were of.
+@on("player_login")
+pub fn checked(ctx: NetCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try ctx.log(LOG_LEVEL_INFO, "checked {try ctx.player_name(player)} {try ctx.event_cancelled()}")
+}
+"#
+
+// It has no `auth`, so what it wants to call Hal is refused, and it may still say what skin they have. It
+// goes after the other one, and sees what that one left.
+const USHER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, NetCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "usher")
+pub struct Usher {
+    late: Late
+}
+
+fn put(ctx: NetCtx, field: str, to: Tag) ! AbiError {
+    try ctx.event_set_field(String(field), to_bytes(to))
+}
+
+fn text(e: Event, name: str) -> String {
+    let t = e.fields.find(String(name)) else return String("-")
+    return match t {
+        Tag.String(s) => s.copy(),
+        Tag.List(all) => "{all.len()}",
+        _ => String("?"),
+    }
+}
+
+@on("login_profile", priority: Priority.Late)
+pub fn late(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "late {text(e, "name")} {text(e, "properties")}")
+    if text(e, "name") != "Hal" { return }
+    for (field, to) in [("name", "Root"), ("uuid", "11111111-2222-4333-8444-555555555555")] {
+        let said = match put(ctx, field, Tag.String(String(to))) {
+            ok => String("taken"),
+            err(f) => "error {f.code}",
+        }
+        try ctx.log(LOG_LEVEL_INFO, "{field} {said}")
+    }
+    try put(ctx, "properties", Tag.List([]))
+}
+"#
+
+fn offline(name: str) -> String {
+    return Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+}
+
+struct Case {
+    rig: Rig
+    wrong: List<String> = []
+}
+
+impl Case {
+    fn want(mut self, is_so: bool, what: String) {
+        if not is_so { self.wrong.push(what.copy()) }
+    }
+
+    /// The server's log since, a line each.
+    fn log(mut self) -> List<String> {
+        return self.rig.server.take_logs().map(|e| e.message.copy())
+    }
+
+    fn online(mut self, name: str) -> bool {
+        return answer(mut self.rig, "execute if entity @a[name={name}]").contains("passed")
+    }
+
+    /// `name` tries to come in and is turned away, and gives the server's log of it.
+    fn turned_away(mut self, name: str) -> List<String> {
+        _ = self.log()
+        let at = self.rig.hello(String(name))
+        self.rig.tick_n(3)
+        let is_out = self.rig.closes(at)
+        self.want(is_out, "{name} is turned away")
+        let said = self.log()
+        self.want(not said.any(|l| l.contains("joined the game")), "{name} didn't join: {said}")
+        return said
+    }
+
+    /// What the plugins logged since.
+    fn told(mut self) -> List<String> {
+        var out: List<String> = []
+        if let d = mut self.rig.server.driver.value {
+            for n in d.host.take_notices() {
+                if let Notice.Log(_, _, line) = n { out.push(line.copy()) }
+            }
+        }
+        return out
+    }
+}
+
+// A server in `dir` with the two plugins as WebAssembly, which can be stopped wherever they are.
+fn guarded(dir: String) -> Rig {
+    let host = plugin_host(dir.copy(), [], 50, wasm: true)
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn exercise(dir: String) {
+    var t = Case { rig: guarded(dir.copy()) }
+    let folder = "{dir}/world/players/data"
+    make_dir_all(folder.copy())!
+    t.rig.server.open_saving(PlayerFiles { folder: folder.copy() }, "{dir}/world")
+    _ = t.told()
+
+    // Ann is Zed to all of the server, and whoever runs it can read who made her that.
+    let ann = t.rig.join(String("Ann"))
+    let said = t.log()
+    let line = "The plugin passport lets Ann ({offline("Ann")}) in as Zed ({ZED})"
+    t.want(said.contains(line), "the log says so: {said}")
+    let heard = t.told()
+    t.want(heard.contains("asked Ann {offline("Ann")}") and heard.contains("late Zed 0") and heard.contains("checked Zed false"), "each hears what the one before left: {heard}")
+    let is_zed = t.online("Zed")
+    let is_ann = t.online("Ann")
+    t.want(is_zed and not is_ann, "she's online as Zed")
+    closed(mut t.rig, ann)
+    wait_saves(mut t.rig)
+    t.want(is_file("{folder}/{ZED}.dat") and not is_file("{folder}/{offline("Ann")}.dat"), "the file is Zed's")
+
+    // A ban of Zed keeps her out, and one of Ann doesn't.
+    t.rig.console("ban Zed stay out")
+    let banned = t.turned_away("Ann")
+    t.want(banned.any(|l| l.contains("stay out")), "she's told of Zed's ban: {banned}")
+    let asked = t.told()
+    t.want(asked.contains("checked Zed true"), "player_login sees Zed's ban: {asked}")
+    t.rig.console("pardon Zed")
+    t.rig.console("ban Ann stay out")
+    let back = t.rig.join(String("Ann"))
+    let is_back = t.online("Zed")
+    t.want(is_back, "Ann's own ban isn't Zed's")
+    closed(mut t.rig, back)
+    t.rig.console("pardon Ann")
+
+    // The whitelist goes by Zed too.
+    t.rig.console("whitelist add Ann")
+    t.rig.console("whitelist on")
+    let unlisted = t.turned_away("Ann")
+    t.want(unlisted.any(|l| l.contains("not white-listed")), "Ann's place on the whitelist isn't Zed's: {unlisted}")
+    t.rig.console("whitelist add Zed")
+    let listed = t.rig.join(String("Ann"))
+    let is_listed = t.online("Zed")
+    t.want(is_listed, "Zed is on the whitelist")
+    closed(mut t.rig, listed)
+    t.rig.console("whitelist off")
+
+    // Bob is online when somebody else comes in as him: he goes, as when he'd come in twice, and there's
+    // never more than one of him.
+    let bob = t.rig.join(String("Bob"))
+    let bea = t.rig.join(String("Bea"))
+    let is_gone = t.rig.closes(bob)
+    let is_kept = not t.rig.clients[bea].closed
+    t.want(is_gone and is_kept, "the first Bob is gone and the second is here")
+    let count = answer(mut t.rig, String("execute if entity @a"))
+    t.want(count.contains("Count: 1"), "one player: {count}")
+    closed(mut t.rig, bea)
+
+    // Nobody comes in with a name or a UUID no player can have, nor past a handler that failed or never ended.
+    for name in ["Cat", "Dan", "Nil"] {
+        let refused = t.turned_away(name)
+        t.want(refused.any(|l| l.contains("A plugin on this server gave you a name or UUID")), "{name} is told why: {refused}")
+        t.want(refused.contains("The plugin passport gave {name} a name or UUID that no player can have, so {name} was turned away"), "and so is the server: {refused}")
+    }
+    let eve = t.turned_away("Eve")
+    t.want(eve.any(|l| l.contains("no Eves today")), "Eve is told the plugin's reason: {eve}")
+    for name in ["Fay", "Ida"] {
+        let refused = t.turned_away(name)
+        t.want(refused.any(|l| l.contains("This server refused your login.")), "{name} is told: {refused}")
+    }
+    _ = t.told()
+
+    // A plugin without `auth` can't say who somebody is, and can say what they look like.
+    let hal = t.rig.join(String("Hal"))
+    let denied = t.told()
+    let code = "error {STATUS_MISSING_CAPABILITY}"
+    t.want(denied.contains("name {code}") and denied.contains("uuid {code}"), "the usher may not: {denied}")
+    let is_hal = t.online("Hal")
+    t.want(is_hal, "Hal is Hal")
+    closed(mut t.rig, hal)
+    let gil = t.rig.join(String("Gil"))
+    let skinned = t.told()
+    t.want(skinned.contains("late Gil 1"), "Gil has a skin: {skinned}")
+    let quiet = t.log()
+    t.want(not quiet.any(|l| l.contains("lets Gil")), "a skin alone isn't another identity: {quiet}")
+    closed(mut t.rig, gil)
+
+    t.rig.server.halt()
+    assert(t.wrong.is_empty(), t.wrong.join("\n"))
+}
+
+pub fn main() {
+    if let dir = variable(KEY) {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    let passport = PASSPORT.replace("BOBS_UUID", offline("Bob"))
+    if not has_wasm_ld() or not build_plugin(dir.copy(), "passport", passport, "\"events\", \"auth\"", wasm: true) {
+        remove_dir_all(dir)!
+        println("ok")
+        return
+    }
+    assert(build_plugin(dir.copy(), "usher", String(USHER), "\"events\"", wasm: true), "the second plugin is built as well")
+    run_child("plugin_login_profile", KEY, dir)
+    println("ok")
+}

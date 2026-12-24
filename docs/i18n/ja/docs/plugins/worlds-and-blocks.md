@@ -68,7 +68,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 
-`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。さらに2つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`structures` は byte で、0 なら構造物のないワールドになります。
+`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。さらに4つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`structures` は byte で、0 なら構造物のないワールドになります。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 

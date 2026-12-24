@@ -2498,6 +2498,18 @@ En värld stängdes medan servern kör, och finns inte längre. Händelsen utlö
 | `name` | `str` | nej | Dess id. |
 | `plugin` | `str` | nej | Id för pluginen som stängde den. |
 
+## terrain_wanted
+
+Chunkar i världar som ett plugin öppnade med `made` väntar på det. Pluginet hämtar dem med `terrain_next` och svarar på var och en med `terrain_make`. Händelsen kommer mellan tickarna, och mitt i en när servern inte kommer vidare utan chunken. Ett plugin som låter chunkar vänta får frågan om dem igen en sekund senare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | Id:t för pluginet de väntar på. |
+
 ## lectern_take
 
 En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger den kvar.
@@ -2774,3 +2786,39 @@ Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad
 | `old` | `item` | nej | Det platsen innehöll. Utelämnas om den var tom. Valfritt. |
 | `item` | `item` | nej | Det platsen innehåller nu. Utelämnas om den är tom. Valfritt. |
 | `triggers` | `bool` | ja | Om framsteg som tittar på inventariet får veta det. |
+
+## player_join_place
+
+Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | ja | Världen de kommer in i. |
+| `at` | `vec3` | ja | Var i den. En plats utanför världens gränser ändrar ingenting. |
+| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta. |
+| `pitch` | `f32` | ja | Hur långt upp eller ner. |
+| `first` | `bool` | nej | Om de inte har några sparade data här, så att det är en plats vid världens startpunkt. |
+
+## login_profile
+
+Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantören, en proxy eller, i offlineläge, klientens eget namn, och inget annat har kontrollerats. Avbryts händelsen avvisas klienten med skälet. Profilen kan ändras, och då går avstängningarna, vitlistan, platsen, operatörslistan, spelarfilen och `player_login` efter den nya. En klient avvisas också om en hanterare misslyckas, eller lämnar ett namn eller UUID som ingen spelare kan ha.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. Handtaget ger namnet och UUID som de kom med. |
+| `address` | `str` | nej | Klientens adress, eller den vidarebefordrade bakom en proxy. |
+| `transferred` | `bool` | nej | Om den kom genom en överföring. |
+| `name` | `str` | ja | Namnet, 1 till 16 utskrivbara ASCII-tecken utan blanksteg. Bara ett plugin med `auth` kan ändra det. |
+| `uuid` | `str` | ja | UUID som text. Bara ett plugin med `auth` kan ändra det. |
+| `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
+| `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |

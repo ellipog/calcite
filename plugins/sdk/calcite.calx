@@ -23,7 +23,7 @@ pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// are left out count too, and `fn_info` has none for them.
 pub const FN_COUNT: u32 = 453
 /// How many events the ABI defines, those left out among them.
-pub const EVENT_COUNT: u32 = 198
+pub const EVENT_COUNT: u32 = 242
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 15
 
@@ -193,7 +193,8 @@ pub const CAP_SOCKETS: u32 = 14
 /// The `raw_packets` capability's bit. Read, change and cancel the raw packets clients send and are
 /// sent, send raw packets, and change handshakes.
 pub const CAP_RAW_PACKETS: u32 = 15
-/// The `auth` capability's bit. Decide logins as the authentication provider.
+/// The `auth` capability's bit. Decide logins as the authentication provider, or let a player in
+/// under another name or UUID.
 pub const CAP_AUTH: u32 = 16
 /// The `modded_clients` capability's bit. Register custom payload channels and configuration tasks,
 /// send custom payloads, remap registry IDs per connection, register items with no `base`, which
@@ -1463,6 +1464,11 @@ pub const EVENT_WORLD_LOAD: u32 = 170
 /// The `world_unload` event. A world was closed while the server runs, and is gone. It fires once
 /// the call that closed it is over, also for the plugin that did.
 pub const EVENT_WORLD_UNLOAD: u32 = 171
+/// The `terrain_wanted` event. Chunks of worlds that a plugin opened with `made` wait for it. The
+/// plugin takes them with `terrain_next` and answers each with `terrain_make`. It fires between
+/// ticks, and in the middle of one where the server can't go on without the chunk. A plugin that
+/// leaves chunks waiting is asked for them again a second later.
+pub const EVENT_TERRAIN_WANTED: u32 = 172
 /// The `lectern_take` event. A player is taking the book out of a lectern. Cancelling leaves it
 /// there.
 pub const EVENT_LECTERN_TAKE: u32 = 180
@@ -1517,6 +1523,17 @@ pub const EVENT_RECIPE_DISCOVER: u32 = 196
 /// whatever changed it. The server notices as it brings the player's client up to date, so a slot
 /// that changes twice before that comes once.
 pub const EVENT_INVENTORY_SLOT_CHANGE: u32 = 197
+/// The `player_join_place` event. Where a player who's joining comes into the game, before the
+/// chunks there are loaded. They aren't online yet, but their handle gives their name and UUID
+/// meanwhile. It isn't fired for a player a hot restart carried over.
+pub const EVENT_PLAYER_JOIN_PLACE: u32 = 240
+/// The `login_profile` event. It's settled who a client is, by the session server, the
+/// authentication provider, a proxy or, in offline mode, its own name, and nothing else has been
+/// checked. Cancelling turns it away with the reason. The profile can be changed, and the bans, the
+/// whitelist, the room, the operators' list, the player's file and `player_login` then go by the
+/// new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player
+/// can have.
+pub const EVENT_LOGIN_PROFILE: u32 = 241
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -4949,6 +4966,72 @@ impl AsyncWait {
     }
 }
 
+/// The size of a `DataFolderSpace` record, in bytes.
+pub const DATA_FOLDER_SPACE_SIZE: usize = 24
+
+/// What `data_folder_space` found, each in bytes.
+pub struct DataFolderSpace {
+    /// How big the disk is.
+    pub total: u64 = 0
+    /// How much of it is free, with what the system keeps back for itself.
+    pub free: u64 = 0
+    /// How much of it the server can fill.
+    pub usable: u64 = 0
+}
+
+impl DataFolderSpace {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_u64_le(mut out, self.total)
+        bytes.put_u64_le(mut out, self.free)
+        bytes.put_u64_le(mut out, self.usable)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 24 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> DataFolderSpace {
+        return DataFolderSpace { total: bytes.u64_le(b, at + 0), free: bytes.u64_le(b, at + 8), usable: bytes.u64_le(b, at + 16) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> DataFolderSpace? {
+        if b.len() != DATA_FOLDER_SPACE_SIZE {
+            return none
+        }
+        return some(DataFolderSpace.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<DataFolderSpace>? {
+        if b.len() % DATA_FOLDER_SPACE_SIZE != 0 {
+            return none
+        }
+        var out: List<DataFolderSpace> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(DataFolderSpace.read(b, at))
+            at += DATA_FOLDER_SPACE_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<DataFolderSpace>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * DATA_FOLDER_SPACE_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -8031,6 +8114,22 @@ fn do_world_close(token: u64, world: World, save: bool) ! AbiError {
     }
 }
 
+fn do_terrain_next(token: u64) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.terrain_next(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_terrain_make(token: u64, id: u64, blocks: List<u8>, biomes: List<u8>, again: bool) ! AbiError {
+    let status = abi.terrain_make(token, id, blocks, biomes, again)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 fn do_database_open(token: u64, path: String, flags: u32) -> List<u8> ! AbiError {
     var out: List<u8> = []
     let status = abi.database_open(token, path, flags, mut out)
@@ -8131,6 +8230,43 @@ fn do_async_wait(token: u64, timeout_ms: u32) -> AsyncWait ! AbiError {
         fail AbiError { code: STATUS_BAD_LAYOUT }
     }
     return decoded
+}
+
+fn do_data_folder_space(token: u64, path: String) -> DataFolderSpace ! AbiError {
+    var out: List<u8> = []
+    let status = abi.data_folder_space(token, path, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    let decoded = DataFolderSpace.decode(out) else {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return decoded
+}
+
+fn do_data_folder_set_modified(token: u64, path: String, modified: i64) ! AbiError {
+    let status = abi.data_folder_set_modified(token, path, modified)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_item_to_packet(token: u64, item: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.item_to_packet(token, item, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_item_from_packet(token: u64, data: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.item_from_packet(token, data, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
 }
 
 fn do_map_look(token: u64, map: i32, drawn: bool) -> List<u8> ! AbiError {
@@ -9714,6 +9850,22 @@ impl RegionCtx {
         return try do_block_drops(self.token, world, pos, state, how)
     }
 
+    /// The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
+    /// waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits.
+    /// The event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and
+    /// returns 0: the plugin makes what waits then, and loads it again. Native plugins get
+    /// `unsupported`: a `worldgen` provider makes terrain for those.
+    pub fn terrain_next(self) -> List<u8> ! AbiError {
+        return try do_terrain_next(self.token)
+    }
+
+    /// Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on.
+    /// Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or
+    /// biomes that aren't a chunk's of this world, which leaves it waiting.
+    pub fn terrain_make(self, id: u64, blocks: List<u8>, biomes: List<u8>, again: bool) ! AbiError {
+        try do_terrain_make(self.token, id, blocks, biomes, again)
+    }
+
     /// Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open,
     /// and they close with it.
     pub fn database_open(self, path: String, flags: u32) -> List<u8> ! AbiError {
@@ -9766,6 +9918,32 @@ impl RegionCtx {
     /// Gives the reply of a call that went on off the tick, once.
     pub fn database_result(self, call: u32, wait: bool) -> List<u8> ! AbiError {
         return try do_database_result(self.token, call, wait)
+    }
+
+    /// Says how big the disk is that a file or folder is on, and how much of it is free. The data
+    /// folder itself has an answer before it's there, and any other path returns `not_found` when
+    /// nothing is at it.
+    pub fn data_folder_space(self, path: String) -> DataFolderSpace ! AbiError {
+        return try do_data_folder_space(self.token, path)
+    }
+
+    /// Sets when a file or folder was last changed, without changing what it holds. The paths are
+    /// those `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for
+    /// a read-only file.
+    pub fn data_folder_set_modified(self, path: String, modified: i64) ! AbiError {
+        try do_data_folder_set_modified(self.token, path, modified)
+    }
+
+    /// An item stack as a packet to a client has it, for one that a plugin writes: how many, and
+    /// unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't
+    /// be read.
+    pub fn item_to_packet(self, item: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_to_packet(self.token, item)
+    }
+
+    /// The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+    pub fn item_from_packet(self, data: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_from_packet(self.token, data)
     }
 }
 
@@ -11110,6 +11288,22 @@ impl GlobalCtx {
         return try do_block_facts(self.token)
     }
 
+    /// The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
+    /// waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits.
+    /// The event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and
+    /// returns 0: the plugin makes what waits then, and loads it again. Native plugins get
+    /// `unsupported`: a `worldgen` provider makes terrain for those.
+    pub fn terrain_next(self) -> List<u8> ! AbiError {
+        return try do_terrain_next(self.token)
+    }
+
+    /// Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on.
+    /// Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or
+    /// biomes that aren't a chunk's of this world, which leaves it waiting.
+    pub fn terrain_make(self, id: u64, blocks: List<u8>, biomes: List<u8>, again: bool) ! AbiError {
+        try do_terrain_make(self.token, id, blocks, biomes, again)
+    }
+
     /// Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open,
     /// and they close with it.
     pub fn database_open(self, path: String, flags: u32) -> List<u8> ! AbiError {
@@ -11174,6 +11368,32 @@ impl GlobalCtx {
     /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
     pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
         return try do_async_wait(self.token, timeout_ms)
+    }
+
+    /// Says how big the disk is that a file or folder is on, and how much of it is free. The data
+    /// folder itself has an answer before it's there, and any other path returns `not_found` when
+    /// nothing is at it.
+    pub fn data_folder_space(self, path: String) -> DataFolderSpace ! AbiError {
+        return try do_data_folder_space(self.token, path)
+    }
+
+    /// Sets when a file or folder was last changed, without changing what it holds. The paths are
+    /// those `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for
+    /// a read-only file.
+    pub fn data_folder_set_modified(self, path: String, modified: i64) ! AbiError {
+        try do_data_folder_set_modified(self.token, path, modified)
+    }
+
+    /// An item stack as a packet to a client has it, for one that a plugin writes: how many, and
+    /// unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't
+    /// be read.
+    pub fn item_to_packet(self, item: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_to_packet(self.token, item)
+    }
+
+    /// The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+    pub fn item_from_packet(self, data: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_from_packet(self.token, data)
     }
 }
 
@@ -11443,6 +11663,18 @@ impl WorldgenCtx {
     /// What every block state is like, wherever it is, to read once.
     pub fn block_facts(self) -> List<u8> ! AbiError {
         return try do_block_facts(self.token)
+    }
+
+    /// An item stack as a packet to a client has it, for one that a plugin writes: how many, and
+    /// unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't
+    /// be read.
+    pub fn item_to_packet(self, item: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_to_packet(self.token, item)
+    }
+
+    /// The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+    pub fn item_from_packet(self, data: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_from_packet(self.token, data)
     }
 }
 
@@ -12222,6 +12454,32 @@ impl NetCtx {
     pub fn database_result(self, call: u32, wait: bool) -> List<u8> ! AbiError {
         return try do_database_result(self.token, call, wait)
     }
+
+    /// Says how big the disk is that a file or folder is on, and how much of it is free. The data
+    /// folder itself has an answer before it's there, and any other path returns `not_found` when
+    /// nothing is at it.
+    pub fn data_folder_space(self, path: String) -> DataFolderSpace ! AbiError {
+        return try do_data_folder_space(self.token, path)
+    }
+
+    /// Sets when a file or folder was last changed, without changing what it holds. The paths are
+    /// those `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for
+    /// a read-only file.
+    pub fn data_folder_set_modified(self, path: String, modified: i64) ! AbiError {
+        try do_data_folder_set_modified(self.token, path, modified)
+    }
+
+    /// An item stack as a packet to a client has it, for one that a plugin writes: how many, and
+    /// unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't
+    /// be read.
+    pub fn item_to_packet(self, item: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_to_packet(self.token, item)
+    }
+
+    /// The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+    pub fn item_from_packet(self, data: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_from_packet(self.token, data)
+    }
 }
 
 impl StorageCtx {
@@ -12462,6 +12720,18 @@ impl StorageCtx {
     /// What every block state is like, wherever it is, to read once.
     pub fn block_facts(self) -> List<u8> ! AbiError {
         return try do_block_facts(self.token)
+    }
+
+    /// An item stack as a packet to a client has it, for one that a plugin writes: how many, and
+    /// unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't
+    /// be read.
+    pub fn item_to_packet(self, item: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_to_packet(self.token, item)
+    }
+
+    /// The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+    pub fn item_from_packet(self, data: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_from_packet(self.token, data)
     }
 }
 
@@ -14506,6 +14776,22 @@ impl ServerCtx {
         try do_world_close(self.token, world, save)
     }
 
+    /// The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
+    /// waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits.
+    /// The event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and
+    /// returns 0: the plugin makes what waits then, and loads it again. Native plugins get
+    /// `unsupported`: a `worldgen` provider makes terrain for those.
+    pub fn terrain_next(self) -> List<u8> ! AbiError {
+        return try do_terrain_next(self.token)
+    }
+
+    /// Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on.
+    /// Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or
+    /// biomes that aren't a chunk's of this world, which leaves it waiting.
+    pub fn terrain_make(self, id: u64, blocks: List<u8>, biomes: List<u8>, again: bool) ! AbiError {
+        try do_terrain_make(self.token, id, blocks, biomes, again)
+    }
+
     /// Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open,
     /// and they close with it.
     pub fn database_open(self, path: String, flags: u32) -> List<u8> ! AbiError {
@@ -14570,6 +14856,32 @@ impl ServerCtx {
     /// before the first tick, a plugin has a minute. A native plugin gets `unsupported`.
     pub fn async_wait(self, timeout_ms: u32) -> AsyncWait ! AbiError {
         return try do_async_wait(self.token, timeout_ms)
+    }
+
+    /// Says how big the disk is that a file or folder is on, and how much of it is free. The data
+    /// folder itself has an answer before it's there, and any other path returns `not_found` when
+    /// nothing is at it.
+    pub fn data_folder_space(self, path: String) -> DataFolderSpace ! AbiError {
+        return try do_data_folder_space(self.token, path)
+    }
+
+    /// Sets when a file or folder was last changed, without changing what it holds. The paths are
+    /// those `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for
+    /// a read-only file.
+    pub fn data_folder_set_modified(self, path: String, modified: i64) ! AbiError {
+        try do_data_folder_set_modified(self.token, path, modified)
+    }
+
+    /// An item stack as a packet to a client has it, for one that a plugin writes: how many, and
+    /// unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't
+    /// be read.
+    pub fn item_to_packet(self, item: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_to_packet(self.token, item)
+    }
+
+    /// The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+    pub fn item_from_packet(self, data: List<u8>) -> List<u8> ! AbiError {
+        return try do_item_from_packet(self.token, data)
     }
 
     /// A map as the server has it, also one nobody has opened since the server started. `not_found`

@@ -10,7 +10,7 @@ import jrt.bags.{Bag}
 import jrt.block_host.{BlockHost}
 import jrt.block_table.{FULL_COLLISION}
 import jrt.tile_items.{items_of, with_items}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.waits.{HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
 import std.nbt.{Tag, parse_snbt}
@@ -44,6 +44,8 @@ pub struct Host {
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
     pub files: SortedMap<String, List<u8>> = SortedMap()
     pub folders: SortedMap<String, bool> = SortedMap()
+    /// When the files and folders a plugin set a time for were changed.
+    pub times: SortedMap<String, i64> = SortedMap()
     pub clock: i64 = 1700000000000
     pub random_state: u64 = 1
     pub folder: String = "/server"
@@ -96,6 +98,13 @@ pub struct Host {
     /// The plugin's own ID, and whether the worlds are in the middle of a tick, where none can come or go.
     pub id: String = "asker"
     pub worlds_busy: bool = false
+    /// The chunks that wait for the plugin to make them, those it was given with their world, X, Z and lowest
+    /// Y, and what it gave for each: its number, blocks and biomes, and whether it's to be asked for more of
+    /// the same. And biomes by the server's numbers.
+    pub terrain: List<TerrainWanted> = []
+    pub terrain_given: List<(u64, String, i32, i32, i32)> = []
+    pub terrain_made: List<(u64, List<u8>, List<u8>, bool)> = []
+    pub biome_names: List<String> = ["minecraft:plains", "minecraft:desert", "minecraft:forest"]
     pub permissions: Map<String, Granted> = Map()
     /// The commands the plugin told the server about.
     pub commands: List<String> = []
@@ -120,8 +129,11 @@ pub struct Host {
     pub bags: BagHost = BagHost()
     /// What blocks there are.
     pub blocks: BlockHost = BlockHost()
-    /// Packets.
+    /// Packets, whether the call is about one, and where the players are whose packets the plugin gets,
+    /// which is what such a call knows of it.
     pub packets: PacketHost = PacketHost()
+    pub in_packet: bool = false
+    pub places: List<(Uuid, Place)> = []
     /// Maps, for `jrt.map_host`.
     pub maps: FakeMaps = FakeMaps()
     /// Loot tables by their whole ID, for `jrt.loot_host`.
@@ -187,11 +199,26 @@ impl Host {
     }
 
     pub fn file_info(self, path: String) -> FileInfo? {
+        let modified = self.times.get(path) ?? self.clock
         if self.is_folder(path) {
-            return some(FileInfo { is_folder: true, size: 0, modified: self.clock })
+            return some(FileInfo { is_folder: true, size: 0, modified: modified })
         }
         let bytes = self.files.find(path) else return none
-        return some(FileInfo { is_folder: false, size: i64.wrap(bytes.len()), modified: self.clock })
+        return some(FileInfo { is_folder: false, size: i64.wrap(bytes.len()), modified: modified })
+    }
+
+    /// Sets when a file or folder was changed.
+    pub fn set_modified(mut self, path: String, ms: i64) ! FileError {
+        if not self.is_folder(path) and not self.files.contains(path) {
+            fail FileError.Missing
+        }
+        self.times.insert(path.copy(), ms)
+    }
+
+    /// The size of a path's disk, how much of it is free and how much the server can fill, or none if there's
+    /// nothing at the path.
+    pub fn disk_space(self, path: String) -> (i64, i64, i64)? {
+        return if self.is_folder(path) or self.files.contains(path) { some((1000000, 600000, 500000)) } else { none }
     }
 
     /// The names in a folder, sorted, or `none` if it isn't one.
@@ -797,8 +824,32 @@ impl Host {
 
     /// Where an online player is, with this call's own changes.
     pub fn place_of(self, who: Uuid) -> Place? {
+        if self.in_packet {
+            return if let kept = self.places.position(|p| p.0 == who) { some(self.places[kept].1.copy()) } else { none }
+        }
         let at = self.player_at(who) else return none
         return if self.players[at].online { some(self.players[at].place.copy()) } else { none }
+    }
+
+    /// Keeps where a player is for calls about packets, or lets go of it.
+    pub fn keep_place(mut self, who: Uuid) {
+        if let at = self.place_of(who) {
+            self.drop_place(who)
+            self.places.push((who, at))
+        }
+    }
+
+    pub fn drop_place(mut self, who: Uuid) {
+        self.places.retain(|p| p.0 != who)
+    }
+
+    /// A packet has taken the player to another world.
+    pub fn keep_world(mut self, who: Uuid, world: String) {
+        for i in 0..self.places.len() {
+            if self.places[i].0 == who {
+                self.places[i].1.world = world.copy()
+            }
+        }
     }
 
     /// Moves a player or another entity, and says whether it went. It works for a player who's dead or
@@ -1066,6 +1117,8 @@ impl Host {
         if self.chunk_loaded(id, x, z) {
             return true
         }
+        // It can't come while others of its world wait for the plugin.
+        if self.terrain.any(|one| one.world == id) { return false }
         if self.worlds[at].can_load {
             self.worlds[at].unloaded.remove((x, z))
             self.done.push("load chunk {id} {x} {z}")

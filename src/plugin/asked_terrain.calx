@@ -1,0 +1,486 @@
+/// Terrain that a plugin makes where it runs, on the server's own thread (CAL-2839). A `worldgen`
+/// provider runs in copies of its plugin on the chunk workers, which know nothing of what the plugin
+/// has in memory. A generator that's an object in the plugin can't be one. So a chunk worker asks here
+/// and waits, and the server's thread has the plugin answer between ticks, or while it waits for the
+/// chunk itself.
+module plugin.asked_terrain
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS, WORLDGEN_STAGE_TERRAIN}
+import std.net.{Waker}
+import std.palette.{PalettedContainer}
+import std.time.{Instant}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, Section}
+import worldgen.density.{DensitySource}
+import worldgen.generator.{LEAVES_CAVES, LEAVES_FEATURES, LEAVES_SURFACE, TerrainProvider, TerrainRegistries, TerrainResult}
+
+/// Which of vanilla's steps a world goes without, as `world_open` has them in `without`.
+pub const WITHOUT_NOISE: u32 = 1
+pub const WITHOUT_SURFACE: u32 = 2
+pub const WITHOUT_CAVES: u32 = 4
+pub const WITHOUT_FEATURES: u32 = 8
+pub const WITHOUT_MOBS: u32 = 16
+pub const WITHOUT_ANY: u32 = 31
+/// The stages a plugin can be asked to make.
+pub const ASKED_STAGES: u32 = (1u32 << WORLDGEN_STAGE_BIOMES) | (1u32 << WORLDGEN_STAGE_TERRAIN) | (1u32 << WORLDGEN_STAGE_SURFACE_AND_CARVERS)
+
+/// How often a waiting worker looks whether it's to go on waiting, and how long it leaves a plugin
+/// alone that doesn't answer.
+const LOOK_NS: u64 = 20000000
+const REST_NS: u64 = 1000000000
+
+/// What a plugin makes of its world itself, and what of vanilla's the world goes without.
+pub struct TerrainPlan {
+    pub plugin: String
+    pub made: u32
+    pub without: u32
+}
+
+/// What `plugin` makes and leaves out of the world that it opens with `settings`, as `world_open` has
+/// them. None where vanilla makes all of it.
+pub fn plan_of(settings: JavaHashMap<String, Tag>, plugin: String) -> TerrainPlan? {
+    let made = mask_in(settings, "made")
+    let without = mask_in(settings, "without")
+    return if made | without == 0 { none } else { some(TerrainPlan { plugin: plugin.copy(), made: made, without: without }) }
+}
+
+fn mask_in(settings: JavaHashMap<String, Tag>, part: str) -> u32 {
+    let given = settings.find(String(part)) else return 0
+    let Tag.Int(mask) = given else return 0
+    return u32.wrap(mask)
+}
+
+/// A chunk that waits for its plugin.
+pub struct TerrainAsk {
+    pub plugin: String
+    pub world: String
+    pub x: i32
+    pub z: i32
+    pub stage: u32
+    /// As it is so far, and the blocks it's of.
+    pub chunk: Chunk
+    pub table: BlockStates
+    /// Whether vanilla has put anything into it.
+    pub begun: bool
+    reply: Sender<TerrainAnswer>
+}
+
+enum TerrainAnswer {
+    /// The chunk as the plugin has it, where it changed it, and whether the plugin wants to be asked
+    /// for this stage of other chunks too.
+    Made(Chunk?, bool)
+    Refused
+}
+
+struct RoomState {
+    held: bool = false
+    /// The stages nobody's asked for any more.
+    done: u32 = 0
+    rests: Instant? = none
+}
+
+/// What the workers of one world and the server's thread both know of its asking.
+pub struct TerrainRoom {
+    state: Receiver<RoomState>
+}
+
+impl TerrainRoom {
+    pub fn new() -> TerrainRoom {
+        let room = TerrainRoom { state: Receiver<RoomState>() }
+        room.put(RoomState())
+        return room
+    }
+
+    fn take(self) -> RoomState {
+        var rx = self.state.share()
+        let hold = rx.sender()
+        let state = rx.wait()!
+        _ = hold
+        return state
+    }
+
+    fn put(self, state: own RoomState) {
+        var back = self.state.sender()
+        back.send(state)
+    }
+
+    /// Has the workers wait for no answer, as nobody will give any, until told otherwise.
+    pub fn hold(self, still: bool) {
+        var state = self.take()
+        state.held = still
+        self.put(state)
+    }
+
+    fn look(self) -> (bool, u32) {
+        let state = self.take()
+        let seen = (state.held, state.done)
+        self.put(state)
+        return seen
+    }
+
+    fn resting(self) -> bool {
+        let state = self.take()
+        let still = if let since = state.rests { unsafe { Instant.now() }.nanos_since(since) < REST_NS } else { false }
+        let held = state.held
+        self.put(state)
+        return held or still
+    }
+
+    fn rest(self) {
+        var state = self.take()
+        state.rests = some(unsafe { Instant.now() })
+        self.put(state)
+    }
+
+    fn finish(self, stage: u32) {
+        var state = self.take()
+        state.done = state.done | (1u32 << stage)
+        self.put(state)
+    }
+}
+
+/// The provider of a world whose terrain a plugin is asked for.
+pub struct AskedTerrain {
+    plan: TerrainPlan
+    world: String
+    room: Shared<TerrainRoom>
+    asks: Shared<Receiver<TerrainAsk>>
+    waker: Waker
+}
+
+pub fn asked_terrain(plan: own TerrainPlan, world: own String, desk: TerrainDesk, waker: Waker) -> AskedTerrain {
+    return AskedTerrain { plan: plan, world: world, room: Shared(TerrainRoom.new()), asks: desk.asks.copy(), waker: waker }
+}
+
+impl AskedTerrain {
+    fn makes(self, stage: u32) -> bool {
+        let (_, done) = self.room.value.look()
+        return self.plan.made & ~done & (1u32 << stage) != 0
+    }
+
+    fn lacks(self, step: u32) -> bool { return self.plan.without & step != 0 }
+
+    // The stage of the chunk as the plugin makes it, which this waits for.
+    fn made(self, stage: u32, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, begun: bool) -> TerrainResult {
+        let (held, _) = self.room.value.look()
+        if held { return TerrainResult.Unavailable }
+        var replies = Receiver<TerrainAnswer>()
+        var to = self.asks.value.sender()
+        to.send(TerrainAsk { plugin: self.plan.plugin.copy(), world: self.world.copy(), x: x, z: z, stage: stage, chunk: chunk.copy(), table: states.copy(), begun: begun, reply: replies.sender() })
+        self.waker.wake()
+        loop {
+            if let answer = unsafe { replies.wait_for(LOOK_NS) } {
+                match answer {
+                    Refused => break,
+                    Made(now, again) => {
+                        if not again { self.room.value.finish(stage) }
+                        let changed = now else return TerrainResult.Vanilla
+                        chunk = changed
+                        return TerrainResult.Replaced(self.plan.plugin.copy())
+                    },
+                }
+            }
+            let (stopped, _) = self.room.value.look()
+            if stopped { return TerrainResult.Unavailable }
+        }
+        self.room.value.rest()
+        return TerrainResult.Unavailable
+    }
+}
+
+impl TerrainProvider for AskedTerrain {
+    fn batch(self, opening: bool) { _ = opening }
+    fn queue(self, joining: bool) { _ = joining }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return self.lacks(WITHOUT_NOISE) }
+    fn capacity(self) -> bool { return not self.room.value.resting() }
+    fn hold(self, still: bool) { self.room.value.hold(still) }
+
+    fn leaves_out(self) -> u32 {
+        var out: u32 = 0
+        if self.lacks(WITHOUT_SURFACE) { out = out | LEAVES_SURFACE }
+        if self.lacks(WITHOUT_CAVES) { out = out | LEAVES_CAVES }
+        if self.lacks(WITHOUT_FEATURES) { out = out | LEAVES_FEATURES }
+        return out
+    }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk, density: DensitySource?, registries: TerrainRegistries?) -> TerrainResult {
+        _ = density
+        _ = registries
+        let nothing = TerrainResult.Replaced(self.plan.plugin.copy())
+        if not self.makes(WORLDGEN_STAGE_TERRAIN) { return nothing }
+        return match self.made(WORLDGEN_STAGE_TERRAIN, x, z, states, mut chunk, false) {
+            TerrainResult.Unavailable => TerrainResult.Unavailable,
+            _ => nothing,
+        }
+    }
+
+    fn claims_biomes(self) -> bool { return self.makes(WORLDGEN_STAGE_BIOMES) }
+
+    fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = registries
+        _ = density
+        _ = source
+        return self.made(WORLDGEN_STAGE_BIOMES, x, z, states, mut chunk, false)
+    }
+
+    fn claims_chunk_stage(self, stage: u32) -> bool {
+        return match stage {
+            WORLDGEN_STAGE_TERRAIN => not self.lacks(WITHOUT_NOISE) and self.makes(stage),
+            WORLDGEN_STAGE_SURFACE_AND_CARVERS => self.makes(stage),
+            WORLDGEN_STAGE_INITIAL_MOBS => self.lacks(WITHOUT_MOBS),
+            _ => false,
+        }
+    }
+
+    fn replace_chunk_stage(self, stage: u32, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, vanilla: mut bool, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
+        _ = registries
+        _ = density
+        _ = source
+        vanilla = stage != WORLDGEN_STAGE_INITIAL_MOBS
+        if stage == WORLDGEN_STAGE_INITIAL_MOBS { return TerrainResult.Replaced(self.plan.plugin.copy()) }
+        let result = self.made(stage, x, z, states, mut chunk, true)
+        if let TerrainResult.Replaced(_) = result { vanilla = false }
+        return result
+    }
+}
+
+struct OpenAsk {
+    id: u64
+    given: bool = false
+    ask: TerrainAsk
+}
+
+struct DeskState {
+    last: u64 = 0
+    answered: u64 = 0
+    open: List<OpenAsk> = []
+}
+
+/// Where the chunks that wait for a plugin are kept until it has answered.
+pub struct TerrainDesk {
+    asks: Shared<Receiver<TerrainAsk>>
+    state: Shared<Receiver<DeskState>>
+}
+
+impl TerrainDesk {
+    pub fn new() -> TerrainDesk {
+        let state = Receiver<DeskState>()
+        var first = state.sender()
+        first.send(DeskState())
+        return TerrainDesk { asks: Shared(Receiver<TerrainAsk>()), state: Shared(state) }
+    }
+
+    // What waits, with what was asked since.
+    fn take(self) -> DeskState {
+        var rx = self.state.value.share()
+        let hold = rx.sender()
+        var state = rx.wait()!
+        _ = hold
+        var asks = self.asks.value.share()
+        while let ask = asks.next() {
+            state.last += 1
+            state.open.push(OpenAsk { id: state.last, ask: ask })
+        }
+        return state
+    }
+
+    fn put(self, state: own DeskState) {
+        var back = self.state.value.sender()
+        back.send(state)
+    }
+
+    /// Whether a chunk waits for `plugin`, or one of `world` for any.
+    pub fn waits(self, plugin: String, world: String) -> bool {
+        let state = self.take()
+        let any = state.open.any(|one| one.ask.plugin == plugin or one.ask.world == world)
+        self.put(state)
+        return any
+    }
+
+    /// The plugins that chunks wait for.
+    pub fn waiting(self) -> List<String> {
+        let state = self.take()
+        var out: List<String> = []
+        for one in state.open {
+            if not out.contains(one.ask.plugin) { out.push(one.ask.plugin.copy()) }
+        }
+        self.put(state)
+        return out
+    }
+
+    /// How many chunks plugins have answered for so far.
+    pub fn answered(self) -> u64 {
+        let state = self.take()
+        let n = state.answered
+        self.put(state)
+        return n
+    }
+
+    /// The next chunk that waits for `plugin`, and its number to answer by.
+    pub fn next(self, plugin: String) -> (u64, TerrainAsk)? {
+        var state = self.take()
+        var found: (u64, TerrainAsk)? = none
+        for one in mut state.open {
+            if one.given or one.ask.plugin != plugin { continue }
+            one.given = true
+            found = some((one.id, one.ask.copy()))
+            break
+        }
+        self.put(state)
+        return found
+    }
+
+    /// The chunk of the number `id` that was given to `plugin`.
+    pub fn given(self, plugin: String, id: u64) -> TerrainAsk? {
+        let state = self.take()
+        var found: TerrainAsk? = none
+        for one in state.open {
+            if one.id == id and one.given and one.ask.plugin == plugin { found = some(one.ask.copy()) }
+        }
+        self.put(state)
+        return found
+    }
+
+    /// Lets the worker that waits for `id` go on with `chunk`, or with what it had.
+    pub fn answer(self, id: u64, chunk: own Chunk?, again: bool) -> bool {
+        var state = self.take()
+        let at = state.open.position(|one| one.id == id)
+        if let i = at {
+            var one = state.open.remove(i)
+            one.ask.reply.send(TerrainAnswer.Made(chunk, again))
+            state.answered += 1
+        }
+        self.put(state)
+        return at != none
+    }
+
+    /// Has the workers that wait for `plugin` ask again later, as it was told and doesn't answer.
+    pub fn refuse(self, plugin: String) { self.give_up(plugin, false) }
+
+    /// Has nobody make any chunk of `world`, which closes.
+    pub fn forget(self, world: String) { self.give_up(world, true) }
+
+    fn give_up(self, name: String, world: bool) {
+        var state = self.take()
+        var kept: List<OpenAsk> = []
+        state.open.reverse()
+        while let one = state.open.pop() {
+            var waiting = one
+            if (if world { waiting.ask.world == name } else { waiting.ask.plugin == name }) {
+                waiting.ask.reply.send(TerrainAnswer.Refused)
+            } else {
+                kept.push(waiting)
+            }
+        }
+        state.open = kept
+        self.put(state)
+    }
+}
+
+impl TerrainAsk {
+    /// What `terrain_next` says of it, by its number `id`.
+    pub fn written(self, id: u64) -> List<u8> {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("id"), Tag.Long(i64.wrap(id)))
+        fields.insert(String("name"), Tag.Str(self.world.copy()))
+        fields.insert(String("x"), Tag.Int(self.x))
+        fields.insert(String("z"), Tag.Int(self.z))
+        fields.insert(String("stage"), Tag.Int(i32.wrap(self.stage)))
+        fields.insert(String("min_y"), Tag.Int(self.chunk.min_y()))
+        fields.insert(String("height"), Tag.Int(i32.wrap(self.chunk.section_count()) * 16))
+        var biomes = List<i8>()
+        var blocks = List<i8>()
+        for i in 0..self.chunk.section_count() {
+            let low = (self.chunk.min_y() >> 2) + i32.wrap(i) * 4
+            var values = List<u32>()
+            for cell in 0..64 { values.push(self.chunk.noise_biome(cell & 3, low + (cell >> 4), (cell >> 2) & 3)) }
+            put_values(mut biomes, values)
+            if self.begun {
+                values.clear()
+                self.chunk.section(i).states().values_into(mut values)
+                put_values(mut blocks, values)
+            }
+        }
+        fields.insert(String("biomes"), Tag.ByteArray(biomes))
+        if self.begun { fields.insert(String("blocks"), Tag.ByteArray(blocks)) }
+        var out = List<u8>()
+        // Nothing in it is too long to write.
+        return if let ok = Tag.Compound(fields).write_any(mut out) { out } else { List<u8>() }
+    }
+}
+
+fn put_values(out: mut List<i8>, values: List<u32>) {
+    let alike = not values.any(|v| v != values[0])
+    out.push(if alike { 1 } else { 0 })
+    for v in values {
+        for shift in [0u32, 8, 16, 24] { out.push(i8.wrap(v >> shift)) }
+        if alike { break }
+    }
+}
+
+/// The chunk `ask` is for with other blocks and biomes, where they're given, a section after the other
+/// from the lowest: a byte that says whether one value for all of it follows or one for each block, or
+/// for each of the 64 cells of a biome, and those. `none` where they aren't the chunk's.
+pub fn chunk_of(ask: TerrainAsk, blocks: List<u8>, biomes: List<u8>) -> Chunk? {
+    let count = ask.chunk.section_count()
+    let given = sections_in(blocks, count, 4096, ask.table.len())
+    let cells = sections_in(biomes, count, 64, ask.table.biome_count())
+    if (given == none and not blocks.is_empty()) or (cells == none and not biomes.is_empty()) { return none }
+    var sections = List<Section>()
+    for i in 0..count {
+        let old = ask.chunk.section(i)
+        var held = old.biomes()
+        var noise = old.noise_biomes()
+        if let all = cells {
+            for cell in 0..64 {
+                let id = if all[i].len() == 1 { all[i][0] } else { all[i][usize.wrap(cell)] }
+                let (x, y, z) = (cell & 3, cell >> 4, (cell >> 2) & 3)
+                held.fill_region(x * 4, y * 4, z * 4, x * 4 + 3, y * 4 + 3, z * 4 + 3, id)
+                if let nb = mut noise { nb.set(x, y, z, id) }
+            }
+        }
+        var section = if let all = given {
+            let one = all[i].copy()
+            let states = if one.len() == 1 { PalettedContainer.new(one[0], ask.table.block_strategy()) } else { PalettedContainer.from_values(AIR_STATE, ask.table.block_strategy(), one) }
+            Section.from(ask.table, states, held)
+        } else {
+            Section.from(ask.table, old.states(), held)
+        }
+        section.set_noise_biomes(noise)
+        sections.push(section)
+    }
+    var next = Chunk.of(ask.chunk.min_y(), sections)
+    var kinds = List<i32>()
+    for kind in 0..HEIGHTMAP_KINDS {
+        if ask.chunk.holds_heightmap(kind) {
+            kinds.push(kind)
+            next.hold_heightmap(kind)
+        }
+    }
+    if not kinds.is_empty() { next.prime_heightmaps(ask.table, kinds) }
+    return some(next)
+}
+
+// The values of each section, one where they're all alike, each under `most`.
+fn sections_in(bytes: List<u8>, count: usize, each: usize, most: u32) -> List<List<u32>>? {
+    var out: List<List<u32>> = []
+    var at: usize = 0
+    for _ in 0..count {
+        if at >= bytes.len() or bytes[at] > 1 { return none }
+        let n: usize = if bytes[at] == 1 { 1 } else { each }
+        at += 1
+        if bytes.len() - at < n * 4 { return none }
+        var values = List<u32>()
+        values.reserve(n)
+        for i in 0..n {
+            let from = at + i * 4
+            let v = u32(bytes[from]) | (u32(bytes[from + 1]) << 8) | (u32(bytes[from + 2]) << 16) | (u32(bytes[from + 3]) << 24)
+            if v >= most { return none }
+            values.push(v)
+        }
+        at += n * 4
+        out.push(values)
+    }
+    return if at == bytes.len() { some(out) } else { none }
+}

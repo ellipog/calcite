@@ -155,3 +155,40 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | Su ruta nueva. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## data_folder_space
+
+Indica el tamaño del disco en el que está un archivo o una carpeta y cuánto está libre. La propia carpeta de datos tiene respuesta antes de existir, y cualquier otra ruta devuelve `not_found` si no hay nada en ella.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 411 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | La ruta, o vacía para la propia carpeta de datos. |
+
+Resultado: [`layout:DataFolderSpace`](types.md#datafolderspace). El espacio del disco.
+
+## data_folder_set_modified
+
+Establece cuándo cambió por última vez un archivo o una carpeta, sin cambiar su contenido. Las rutas son las que admite `data_folder_write`. Devuelve `not_found` si no hay nada ahí y `denied` si el archivo es de solo lectura.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 412 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `path` | `str` | El archivo o la carpeta. |
+| `modified` | `i64` | El momento, en milisegundos desde 1970. |
+
+Devuelve 0 si la operación se completa correctamente.

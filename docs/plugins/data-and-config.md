@@ -148,8 +148,10 @@ The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is.
 | `data_folder_make(path)` | Makes a folder and those missing on the way. 1 if it made it, 0 if it was there. |
 | `data_folder_remove(path)` | Removes a file or an empty folder. |
 | `data_folder_rename(from, to)` | Moves a file or folder. A file replaces a file. |
+| `data_folder_space(path)` | A `DataFolderSpace`: how big the disk is, how much of it is free, and how much the server can fill. |
+| `data_folder_set_modified(path, modified)` | Sets when a file or folder was last changed, in milliseconds since 1970. |
 
-They work in a region, the global instance and `NetCtx`. A path is relative to the folder, has `/` between names and is at most 512 bytes. An empty path is the folder itself, for `stat`, `list` and `make`. `write`, `append` and `rename` don't make the folder a file goes in. A failed call says why in `last_error`, such as `plugins/SetHome/homes.yml: not found`:
+They work in a region, the global instance and `NetCtx`. A path is relative to the folder, has `/` between names and is at most 512 bytes. An empty path is the folder itself, for `stat`, `list`, `make` and `space`. `write`, `append` and `rename` don't make the folder a file goes in. A failed call says why in `last_error`, such as `plugins/SetHome/homes.yml: not found`:
 
 | Status | When |
 | --- | --- |

@@ -502,3 +502,39 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 | `show` | `bool` | Whether the player sees them now. What they pay is checked against them either way. |
 
 Returns 0 on success.
+
+## item_to_packet
+
+An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 420 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `item` | `bytes` | The item stack as NBT, or no bytes for none. |
+
+Result: `bytes`. Its bytes in the packet.
+
+## item_from_packet
+
+The item stack that a packet to a client has at a place. `bad_argument` where there's none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 421 | 1.21 | region, global, worldgen, net, storage, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `data` | `bytes` | The packet's bytes from the item stack on. There can be more after it. |
+
+Result: `bytes`. An NBT compound: `item`, the item stack as NBT, left out for none, and `size`, how many of the bytes it took.

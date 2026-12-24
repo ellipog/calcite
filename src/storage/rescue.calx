@@ -13,7 +13,8 @@
 /// `u8 kind | u64 tick | u16 key length | key | u32 payload length | payload`. The first batch,
 /// sequence 0, holds one header record: the format, the level's name, the data version, the
 /// journal's random ID, the SHA-256 of `level.dat` as the journal started and when it did, as
-/// `name=value` lines. Each later record is a file of the world, its key the file's path in the
+/// `name=value` lines, and where that `level.dat` couldn't be read, its time and size in one more
+/// (CAL-3121, D2654). Each later record is a file of the world, its key the file's path in the
 /// world's folder, such as `players/data/<uuid>.dat`, its payload the file's bytes as the server
 /// writes them; or a chunk of a region file, keyed `<folder>/c.<x>.<z>.chunk`, its payload the
 /// chunk as a region file stores it: none clears an entity chunk, and leaves a chunk as saved,
@@ -70,8 +71,10 @@
 /// key a file the journal writes, its payload reading as that file (gzipped NBT with this data
 /// version, a player's own UUID, JSON for progress, a chunk with its own place), and the world's
 /// `level.dat` one the journal knows, so a world replaced or restored from a backup isn't written
-/// over. The journal knows the one there was as the saver's newest file with a hash in its header
-/// was started, the last one recorded before that, and those recorded after it (CAL-3004). Then
+/// over. The journal knows the one there was as the saver's newest file that names one in its header
+/// was started, the last one recorded before that, and those recorded after it (CAL-3004). Where it's
+/// damaged, or a crash came as it was being replaced, `level.dat_old` stands for it, as for the server.
+/// While it can't be read nothing is moved aside, and the server doesn't start (CAL-3121, D2654). Then
 /// each file's last record and each chunk's newest is written over it with D188's writers and the
 /// region writer, and each read back as `calcite --check-world` reads it (CAL-1036).
 /// Before the first change the folder of the attempt is made, `recovering-<id>/`, with its marker, as below,
@@ -159,13 +162,13 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_cant_let_go, log_rescue_empty, log_rescue_half_applied, log_rescue_level_unread, log_rescue_lost, log_rescue_matched, log_rescue_merge_failed, log_rescue_recovering, log_rescue_mkdir_failed, log_rescue_none, log_rescue_not_put_back, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_removed_unmoved, log_rescue_retiring_changed, log_rescue_retiring_finished, log_rescue_retiring_unreadable, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed, log_rescue_written_again, rescue_why_also, rescue_why_begun_anvil, rescue_why_begun_pinned, rescue_why_begun_unasked, rescue_why_begun_unnamed, rescue_why_begun_world, rescue_why_damaged, rescue_why_folder_unseen, rescue_why_move_unknown, rescue_why_not_file, rescue_why_not_retiring, rescue_why_other_world, rescue_why_pinned_anvil, rescue_why_record_kept, rescue_why_record_stuck, rescue_why_record_unknown, rescue_why_unread, rescue_why_unremovable, rescue_why_unsized}
 import server.log.{Entry}
 import server.i18n.{rescue_why_changed_record, rescue_why_corrupt_revision}
 import std.bytes.{from_hex, hex, put_u32_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{File, FsError, Kind, create, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, open_read, read, read_part, read_parts, remove_dir, remove_dir_all, remove_file, rename, rename_synced, set_modified, walk, write_parts}
+import std.fs.{File, FsError, Kind, Metadata, create, exists, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, open, open_read, read, read_part, read_parts, remove_dir, remove_dir_all, remove_file, rename, rename_synced, set_modified, walk, write_parts}
 import std.hash.{sha256}
 import std.path
 import std.thread.{Task, set_name as thread_name, sleep}
@@ -176,7 +179,7 @@ import storage.region.{External, Stored, file_name as region_file, index_of, sav
 import storage.regions.{ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{SectionEntry, decode_section_entry, validate_section_entry, wire_section_revision}
 import storage.store.{JournalReplay, JournalRevision, JournalWrite, ProviderRevision, RecordKind, RecordStore, RevisionRead, RevisionWrite, StoreId, WorldId, changed_elsewhere, keep_late, revision_start, revision_step}
-import storage.world.{join, read_gzipped, replace_file}
+import storage.world.{LEVEL_QUOTA, join, read_gzipped, replace_file}
 import world.pos.{ChunkPos}
 
 extern "C" fn cx_alloc_idle()
@@ -869,15 +872,19 @@ pub struct Header {
     /// The journal's random ID, in hex.
     pub id: String
     /// The SHA-256 of the world's `level.dat` as the journal started, in hex, or empty where it
-    /// had none.
+    /// had none, or none that could be read.
     pub level_hash: String
     /// When it started, in milliseconds since 1970.
     pub started_ms: i64
+    /// Where that `level.dat` couldn't be read, its time and size, as `level_time` has them, and
+    /// otherwise empty (CAL-3121).
+    pub level_time: String = String()
 }
 
 impl Header {
     fn text(self, format: i32) -> String {
-        return "format={format}\nlevel={self.level}\ndata-version={self.data_version}\nid={self.id}\nlevel-sha256={self.level_hash}\nstarted={self.started_ms}\n"
+        let time = if self.level_time.is_empty() { String() } else { "level-time={self.level_time}\n" }
+        return "format={format}\nlevel={self.level}\ndata-version={self.data_version}\nid={self.id}\nlevel-sha256={self.level_hash}\nstarted={self.started_ms}\n{time}"
     }
 }
 
@@ -1208,6 +1215,8 @@ fn header_of(batch: Batch, expected: i32) -> Header? {
             h.id = value
         } else if name == "level-sha256" {
             h.level_hash = value
+        } else if name == "level-time" {
+            h.level_time = value
         } else if name == "started" {
             h.started_ms = i64.parse(value) ?? 0
         }
@@ -1567,6 +1576,81 @@ pub fn file_hash(file: String) -> String {
         err(_) => String(),
     }
 }
+
+// The file that the world in `world` is read with for `key`, and its size and time. Where `level.dat` or a
+// player's file is gone, that's the one from before it, `<file>_old`: it's kept as a new one is moved into
+// place, and a crash just then leaves only that (CAL-3121). `none` where neither is there, and why not
+// where that can't be told.
+fn world_file(world: String, key: String) -> (String, Metadata)? ! String {
+    let file = file_in(world, key)
+    var names: List<String> = [file.copy()]
+    match target_of(key) {
+        some(Target.Level) => names.push("{file}_old"),
+        some(Target.Player(_)) => names.push("{file}_old"),
+        _ => {},
+    }
+    for name in names {
+        match metadata(name.copy()) {
+            ok(m) => return some((name.copy(), m)),
+            err(FsError.NotFound) => {},
+            err(e) => fail "{name} can't be read: {e}",
+        }
+    }
+    return none
+}
+
+// What a journal knows a `level.dat` by that can't be read, as where another program keeps it for itself
+// alone on Windows: when it was written, and its size, which can be told all the same (CAL-3121).
+fn level_time(m: Metadata) -> String {
+    return "{m.modified.unix_ms} {m.size}"
+}
+
+// Whether a world's `level.dat` is one that a journal knows.
+enum LevelCheck {
+    Known
+    Other
+    Missing
+    // Which file can't be read, and why.
+    Unread(String, String)
+}
+
+// Checks the `level.dat` that the world in `world` is read with against those `known`, each by its hash or
+// its time. As `load_level` does, it goes by `level.dat_old` where the other is gone, as a crash leaves it
+// that came while it was being replaced, or damaged (CAL-3121).
+fn check_level(world: String, known: Set<String>) -> LevelCheck {
+    var damaged = false
+    for name in ["level.dat", "level.dat_old"] {
+        let file = join(world.copy(), String(name))
+        let m = match metadata(file.copy()) {
+            ok(m) => m,
+            err(FsError.NotFound) => continue,
+            err(e) => return LevelCheck.Unread(file, "{e}"),
+        }
+        if m.kind != Kind.File { continue }
+        let bytes = match read(file.copy()) {
+            ok(b) => b,
+            err(e) => return LevelCheck.Unread(file, "{e}"),
+        }
+        if known.contains(hex(sha256(bytes))) or known.contains(level_time(m)) { return LevelCheck.Known }
+        var accounter = Accounter.with_quota(LEVEL_QUOTA)
+        if let ok(_) = read_gzipped(bytes, mut accounter) { return LevelCheck.Other }
+        damaged = true
+    }
+    return if damaged { LevelCheck.Other } else { LevelCheck.Missing }
+}
+
+// The same, tried for five seconds while a file can't be read, as a backup program or a virus scanner may
+// have it only for a moment.
+fn check_level_for_a_while(world: String, known: Set<String>) -> LevelCheck {
+    for _ in 1..LEVEL_TRIES {
+        let found = check_level(world, known)
+        let LevelCheck.Unread(_, _) = found else return found
+        unsafe { sleep(5000000000 / u64(LEVEL_TRIES)) }
+    }
+    return check_level(world, known)
+}
+
+const LEVEL_TRIES: u32 = 20
 
 /// Whether any journal in `rescue`, a level's rescue folder, holds a chunk of the region files in
 /// `folder`, a folder in the world's such as `dimensions/minecraft/overworld/region`. Those files
@@ -2612,14 +2696,9 @@ fn older_than_world(world: String, latest: Map<String, Latest>, order: List<Stri
             if reads { out.insert(key.copy()) }
             continue
         }
-        let file = file_in(world, key)
-        match metadata(file.copy()) {
-            ok(m) => {
-                // An empty one is as `replace_file` has it before it holds anything.
-                if m.size > 0 and m.modified.unix_ms > made { out.insert(key.copy()) }
-            },
-            err(FsError.NotFound) => {},
-            err(e) => fail "{file} can't be read: {e}",
+        if let (_, m) = try world_file(world, key) {
+            // An empty one is as `replace_file` has it before it holds anything.
+            if m.size > 0 and m.modified.unix_ms > made { out.insert(key.copy()) }
         }
     }
     return out
@@ -2765,7 +2844,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
     // Each journal read, its whole batches in order: each file's last record kept, and each
     // chunk's newest by tick, the saver's where two are of a tick.
     var problem: String? = none
-    // The hashes of the world's `level.dat` as the journals knew it, the saver's apart.
+    // The hashes, or times, of the world's `level.dat` as the journals knew it, the saver's apart.
     var known = Set<String>()
     var saver_known = Set<String>()
     var latest = Map<String, Latest>()
@@ -2828,15 +2907,16 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             problem = some("{name}: it was written at data version {h.data_version}, not {DATA_VERSION}")
             break
         }
-        if prefix == SAVER and not h.level_hash.is_empty() {
+        let named = if h.level_hash.is_empty() { h.level_time.copy() } else { h.level_hash.copy() }
+        if prefix == SAVER and not named.is_empty() {
             // As this file was started the world's `level.dat` was the one its header has, or, if
             // writing it had failed, was to be the last one before it: one from before that is a
             // backup's (CAL-3004).
             saver_known = Set<String>()
             if let last = latest.find("level.dat") { saver_known.insert(hex(sha256(last.payload))) }
-            saver_known.insert(h.level_hash.copy())
-        } else if not deferred and not h.level_hash.is_empty() {
-            known.insert(h.level_hash.copy())
+            saver_known.insert(named)
+        } else if not deferred and not named.is_empty() {
+            known.insert(named)
         }
         var past: usize? = none
         for i in 0..marks.len() {
@@ -2969,13 +3049,21 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         return Recovery.Nothing
     }
     // The world must be the one the journal was written for: its level.dat one the journal saw, unless
-    // it's written past it.
+    // it's written past it. Where that can't be read, the journal waits for a start that can.
     if problem == none and (ordinary_batches or not shared_provider_journal) {
-        let live = join(world.copy(), String("level.dat"))
-        if not is_file(live.copy()) {
-            problem = some(String("the world has no level.dat"))
-        } else if not marked and not known.contains(file_hash(live.copy())) and not saver_known.contains(file_hash(live)) {
-            problem = some(String("the world's level.dat isn't one the journal saw, so the world was replaced or restored from a backup"))
+        for name in saver_known { known.insert(name.copy()) }
+        // An attempt keeps the one it found right, and if it failed, may have put it back with another time.
+        if let a = begun { known.insert(file_hash(join(rescue.copy(), "{a.folder()}/replaced/level.dat"))) }
+        match check_level_for_a_while(world, known) {
+            LevelCheck.Known => {},
+            LevelCheck.Other => if not marked {
+                problem = some(String("the world's level.dat isn't one the journal saw, so the world was replaced or restored from a backup"))
+            },
+            LevelCheck.Missing => problem = some(String("the world has no level.dat")),
+            LevelCheck.Unread(file, why) => {
+                lines.push(Entry.error(log_rescue_level_unread(loc, rescue, file, why)))
+                return Recovery.Retry("{file} can't be read: {why}")
+            },
         }
     }
     // And what an attempt resumed writes, what it began writing.
@@ -3034,7 +3122,8 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
         }
         for file in planned {
             match file.target {
-                Target.Level => p.level = some(file.payload.copy()),
+                // The world's own is read from its folder, as it may be `level.dat_old` (CAL-3121).
+                Target.Level => if not older.contains(file.key) { p.level = some(file.payload.copy()) },
                 Target.Plugin(_) => p.plugin_data.insert(file.key.copy(), file.payload.copy()),
                 _ => {},
             }
@@ -3424,7 +3513,7 @@ fn recover_marked<S: RecoveryStores>(rescue: String, world: String, level: Strin
             lines.push(Entry.error(log_rescue_not_put_back(loc, rescue.copy(), f.copy(), key, why)))
             return Recovery.Retry(f)
         }
-        if marked { put_times_back(world, before, times, mut stores) }
+        put_times_back(world, before, times, mut stores)
         if let why = end_attempt(recovering, applied, mut stores) {
             return cant_let_go(rescue, rescue_why_also(loc, f.copy(), why), loc, mut lines)
         }
@@ -4449,7 +4538,8 @@ pub fn put_all_back<S: RecoveryStores>(world: String, before: List<(String, List
 
 // Has each file that's put back say again that it was changed when it was, `times`. Should the journal not
 // be let go of then, the next start would take it for one saved past the journal otherwise, where `mark_past`
-// said that some are (CAL-2891). A region file has its chunks' times in it.
+// said that some are (CAL-2891), or not know a `level.dat` that the journal only knows by its time
+// (CAL-3121). A region file has its chunks' times in it.
 fn put_times_back<S: RecoveryStores>(world: String, before: List<(String, List<u8>?)>, times: Map<String, Timestamp>, stores: mut S) {
     for (key, old) in before {
         if old == none { continue }
@@ -5720,11 +5810,17 @@ impl Journal {
         return if all.is_empty() { own_last } else { own_last.max(all[all.len() - 1].0) }
     }
 
-    // What a file started now starts with; one a merge makes, without the hash of the world's
-    // `level.dat`, as the players' and other files' records from before a full save aren't in it.
-    fn start_bytes(self, hashed: bool) -> List<u8> {
-        let level_hash = if hashed and not self.world.is_empty() { file_hash(join(self.world.copy(), String("level.dat"))) } else { String() }
-        let header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: level_hash, started_ms: self.setup.started_ms }
+    // What a file started now starts with, with `named` the world's `level.dat` by its hash, or by its time
+    // and size while it can't be read (CAL-3121); one a merge makes, without either, as the players' and
+    // other files' records from before a full save aren't in it.
+    fn start_bytes(self, named: bool) -> List<u8> {
+        var header = Header { level: self.setup.level.copy(), data_version: DATA_VERSION, id: self.setup.id.copy(), level_hash: String(), started_ms: self.setup.started_ms }
+        if named and not self.world.is_empty() {
+            if let ok(some((file, m))) = world_file(self.world, String("level.dat")) {
+                header.level_hash = file_hash(file)
+                if header.level_hash.is_empty() { header.level_time = level_time(m) }
+            }
+        }
         return file_start_format(header, self.format())
     }
 
