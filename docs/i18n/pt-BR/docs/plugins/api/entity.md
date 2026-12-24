@@ -378,7 +378,7 @@ O que uma entidade é agora e os dados salvos dela não dizem, inclusive um joga
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 550 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
+| 550 | 1.25 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -396,7 +396,7 @@ Um dos atributos de uma entidade, inclusive de um jogador, como um compound NBT:
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 551 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
+| 551 | 1.25 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -415,7 +415,7 @@ Retratos de todas as entidades carregadas em um mundo: primeiro os jogadores na 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 552 | 1.23 | server | nenhuma | `core` | independente da versão do protocolo |
+| 552 | 1.25 | server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Faz algo com uma entidade, inclusive um jogador, na hora, para que a próxima ch
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 553 | 1.23 | server | `world_write` | `core` | independente da versão do protocolo |
+| 553 | 1.25 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -449,11 +449,11 @@ Resultado: `bytes`. O que resultou, como um compound NBT, ou nada.
 
 ## world_act
 
-Faz algo em um mundo na hora, como `entity_act` faz com uma entidade: `explode`, e `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` e `get_saved`, que só olham. O guia de entidades diz o que cada uma precisa.
+Faz algo em um mundo na hora, como `entity_act` faz com uma entidade: `explode` e `save`, e `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` e `get_saved`, que só olham. O guia de entidades diz o que cada uma precisa.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 554 | 1.23 | server | `world_write` | `core` | independente da versão do protocolo |
+| 554 | 1.25 | server | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

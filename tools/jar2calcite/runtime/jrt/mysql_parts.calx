@@ -1,7 +1,7 @@
 module jrt.mysql_parts
 
 import jrt.mysql_binary.{Given, run_packet, text_row}
-import jrt.mysql_talk.{Answer, Column, LONG_LONG, NO_TEXT, Outcome, Rows, Served, Talk, UNSIGNED, VAR_STRING, Ways, cells}
+import jrt.mysql_talk.{Answer, Column, LONG_LONG, NO_TEXT, Outcome, Rows, STRING, Served, Talk, UNSIGNED, VAR_STRING, Ways, cells}
 import std.text.utf8.{decode_lossy}
 
 // What the objects of MySQL's driver have besides their fields, and what of it needs no machine: a
@@ -40,7 +40,7 @@ pub struct Asks {
     pub answers: List<Answer> = []
     pub at: usize = 0
     /// Whether it changed the rows that were there already, which gives one ID however many it counts.
-    pub changed_too: bool = false
+    pub keys: Keys = Keys.Counted
     /// What's known of a routine's parameters, if the statement calls one.
     pub call: Call? = none
 }
@@ -100,7 +100,11 @@ impl Found {
 
     /// Only the columns, for what its metadata says.
     pub fn head(self) -> Found {
-        return Found { columns: self.columns.copy(), rows: [] }
+        return Found.of_columns(self.columns)
+    }
+
+    pub fn of_columns(columns: List<Column>) -> Found {
+        return Found { columns: columns.copy(), rows: [] }
     }
 
     pub fn count(self) -> usize {
@@ -182,8 +186,9 @@ pub fn made(columns: List<(str, u8)>, values: List<List<String?>>) -> Found {
     return Found { columns: columns.map(|c| column_of(String(c.0), c.1)), rows: rows }
 }
 
-fn column_of(name: String, kind: u8) -> Column {
-    return Column { database: "", table: "", real_table: "", name: name.copy(), real_name: name.copy(), charset: if kind == VAR_STRING { 45 } else { NO_TEXT }, length: 255, kind: kind, flags: if kind == LONG_LONG { UNSIGNED } else { 0 }, decimals: 0 }
+/// A column that isn't a table's.
+pub fn column_of(name: String, kind: u8) -> Column {
+    return Column { database: "", table: "", real_table: "", name: name.copy(), real_name: name.copy(), charset: if kind == VAR_STRING or kind == STRING { 45 } else { NO_TEXT }, length: 255, kind: kind, flags: if kind == LONG_LONG { UNSIGNED } else { 0 }, decimals: 0 }
 }
 
 // A statement's text.
@@ -476,21 +481,42 @@ pub fn gives_no_rows(word: String) -> bool {
 }
 
 /// Whether a row that's there already is changed instead of a new one put in.
-pub fn changes_too(sql: String) -> bool {
+fn changes_too(sql: String) -> bool {
     return first_word(sql) == "INSERT" and sql.to_lower_root().contains("on duplicate key")
 }
 
-/// How many IDs a change gave out. The server says of several rows how many they were, as in
-/// `Records: 3  Duplicates: 0  Warnings: 0`, and its count alone has a row that was replaced twice.
-pub fn keys_given(o: Outcome, changed_too: bool) -> i64 {
+/// How many IDs a statement gives out: one for each row it says it changed, though MySQL counts a row that was
+/// changed or replaced twice. That's what the driver on Paper does, and a plugin only reads the first.
+pub enum Keys {
+    Counted
+    /// One each, for the statements of a batch that change rows which are there.
+    One
+    /// Of several rows only those that were new.
+    New
+}
+
+pub fn keys_of(sql: String, in_batch: bool) -> Keys {
+    return if in_batch and changes_too(sql) { Keys.One } else if first_word(sql) == "REPLACE" { Keys.New } else { Keys.Counted }
+}
+
+/// How many IDs a change gave out.
+pub fn keys_given(o: Outcome, keys: Keys) -> i64 {
     if o.id <= 0 {
         return 0
     }
-    let at = o.info.find("Records: ")
-    if changed_too or at == none {
-        return 1
+    return match keys {
+        One => 1,
+        Counted => o.count,
+        New => {
+            let rows = said_in(o.info, "Records: ") else return o.count
+            rows - (said_in(o.info, "Duplicates: ") ?? 0)
+        },
     }
-    let words = o.info[(at ?? 0) + 9..].split_whitespace()
-    let rows = if words.is_empty() { i64(1) } else { i64.parse(words[0]) ?? 1 }
-    return rows.min(o.count).max(1)
+}
+
+// A number of what the server says of several rows, as in `Records: 3  Duplicates: 0  Warnings: 0`.
+fn said_in(info: String, name: str) -> i64? {
+    let (_, rest) = info.split_once(name) else return none
+    let words = rest.split_whitespace()
+    return if words.is_empty() { none } else { i64.parse(words[0]) }
 }

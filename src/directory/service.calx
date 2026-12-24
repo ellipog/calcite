@@ -23,17 +23,34 @@
 /// the log and asks again a minute later, or ten seconds later while a publish or revoke waits
 /// for it, and clients go on with the last index until it expires.
 ///
-/// It runs behind a reverse proxy, which ends TLS and must bound what reaches the service: the
-/// HTTP server reads each request's body whole, up to the upload limit, before the service sees
-/// who sent it, and has no cap on connections. The proxy should:
+/// A request's headers come first (CAL-2028). Whoever has no key, session or token for the route
+/// is refused before their body is read, and so is a body longer than the route takes. The long
+/// bodies one account has here are at most `ACCOUNT_BODIES_MAX`, together at most as long as the
+/// longest body there is, and everyone's together at most `BODIES_ROOM` times that. An upload or
+/// an image counts from its headers until it's answered, so while it waits for the store too.
+/// Past either limit another is answered 503. Each body has a time limit to come in. Past
+/// `CONNECTIONS_MAX` connections, one that waits for its next request makes way.
+///
+/// So at the default 128 MiB the long bodies take at most 512 MiB. A CI upload that waits for the
+/// key set isn't in that count, as its account isn't known yet, and with those it's at most
+/// 768 MiB. Give the service 1.5 GiB in all, for what reading and inspecting them takes beside
+/// that.
+///
+/// A blob is sent from its file, so it isn't held while its client reads it. Only one the cache
+/// couldn't keep is. A client that takes nothing for five minutes is let go.
+///
+/// It runs behind a reverse proxy, which ends TLS. The proxy should:
 ///
 /// - refuse a body over `upload_bytes` on `POST /api/v1/uploads` and `POST /api/v1/ci/uploads`,
 ///   over `4 * ceil(50 MiB / 3) + 16 KiB` on `POST /mcp`, which takes trailers too,
 ///   over 8 MiB on `POST /api/v1/ids/<id>/media`, and over 16 KiB on every other route;
-/// - cap the connections it keeps open to the service so that one upload limit for each fits in
-///   the service's memory: 16 at the default 128 MiB need 2 GiB;
-/// - time out clients that send slowly, and limit the connections and requests from one
-///   address, to `GET /api/v1/sign-in` and `/blobs/` above all, since those need no account;
+/// - hold a body of up to 16 KiB until it's whole, so a client that sends one slowly takes none
+///   of its connections to the service, and keep fewer than `CONNECTIONS_MAX` of those, with more
+///   for the long bodies than the service takes, so what's over gets the service's answer;
+/// - end an answer its client doesn't read, since the service no longer knows of it once the
+///   proxy has it all;
+/// - limit the connections and requests from one address, to `GET /api/v1/sign-in` and `/blobs/`
+///   above all, since those need no account;
 /// - not cache `/blobs/` in a shared cache: each blob served whole counts as a download, and a
 ///   cache would hide them. Its answers say `private`, so a cache that follows them doesn't;
 /// - serve the media host at its own host name, take no body there, and cache `/media/` as its
@@ -47,8 +64,8 @@ import directory.blob_cache.{CachedBlobs, FetchedMedia, MediaFetcher}
 import directory.blob_log.{BlobLog}
 import directory.blobs.{BlobNote, DiskBlobs, MediaCopy, MediaPlace, MediaType}
 import directory.ci_gate.{FetchedKeys, KEY_SET_BYTES_MAX, KeyRing, KeyStep, key_set, trigger_ok}
-import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, official, verify_ci_token}
-import directory.limits.{Inspections, Over}
+import directory.ci_token.{CiKeys, CiToken, CiTokenProblem, ci_token_problem, official, verify_ci_token}
+import directory.limits.{Inspections, Over, Usage}
 import directory.logins.{Logins}
 import directory.media.{Intake, MediaKind, MediaLimits, MediaRefusal, alt_text}
 import directory.media_host.{ImageRequest, ImageRoute, WAITING_MAX, busy as image_busy, image_bytes, image_headers, image_route, not_found as image_not_found, preview_headers, wrong_method as image_wrong_method}
@@ -58,7 +75,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, bearer, blob, blob_head, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
+import directory.routes.{FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, decision_in, details_json, document, empty_profile, event_in, field_refusal, focus_in, forced_in, handover_page_of, handovers_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, repositories_in, review_json, route, same_site, too_busy, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -70,7 +87,7 @@ import plugin.directory_inspect.{Inspection, inspect_upload}
 import plugin.directory_listing.{field_problem}
 import plugin.directory_mcp.{Result as McpResult, Tool, field, projects, take_member, valid_said}
 import plugin.directory_review.{Decision, Review}
-import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, Download, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
+import plugin.directory_store.{CiSource, DECIDED_MAX, DayCounts, DirectoryStore, FEEDBACK_MAX, HandoverPage, LISTINGS_MAX, Listed, MediaRow, MediaStaged, PAGE_MAX, ReviewDetails, Source, Staged, StoreError, UploadDraft, feedback_problem, unix_day}
 import plugin.escape.{escaped}
 import server.i18n.{Locale, directory_admins_only, directory_log_admin_mcp, directory_bad_request, directory_bad_upload, directory_cannot_start, directory_ci_keys, directory_ci_off, directory_ci_replay, directory_ci_token, directory_ci_trigger, directory_cross_site, directory_feedback, directory_listening, directory_log_ci_key_skipped, directory_log_ci_keys, directory_log_error, directory_log_index_reset, directory_log_sign_in, directory_log_sweep_clock_behind, directory_media_blocked, directory_media_full, directory_media_off, directory_media_other_kind, directory_media_owner, directory_not_found, directory_project_exists, directory_sign_in_expired, directory_sign_in_failed, directory_signed_out, directory_stopping, directory_unavailable, directory_revision_conflict, directory_unchanged, directory_wrong_method}
 import std.bytes.{from_base64, hex}
@@ -114,6 +131,27 @@ const CI_WAITING_MAX: usize = 32
 const PAGE_SIZE: usize = 100
 // The most webhook attempts on their way at once.
 const SENDS_MAX: usize = 8
+// Connections open at once, to the service and to the media host.
+const CONNECTIONS_MAX: usize = 512
+// How many bodies over `LONG_BODY_MAX` bytes one account may have here at once, coming in or
+// not answered yet. Together they may be as long as the longest one.
+const ACCOUNT_BODIES_MAX: usize = 8
+// And how many shorter ones coming in, on the routes that take long ones too.
+const ACCOUNT_SHORT_MAX: usize = 16
+// How many times that all accounts together may have here.
+const BODIES_ROOM: usize = 4
+// What the server may hold beside those, of the short bodies and the headers coming in.
+const SHORT_ROOM: usize = 16777216
+// How long a body may take to come after its headers, in milliseconds: one of up to
+// `LONG_BODY_MAX` bytes, and a longer one.
+const SHORT_BODY_MS: u64 = 15000
+const LONG_BODY_MS: u64 = 600000
+// How long a client may take nothing of its answer, in milliseconds. That client is the proxy,
+// which reads as slowly as its own client does, and whose system says only in large steps what it
+// has read. The proxy closes one that has stopped sooner than this.
+const SEND_MS: u64 = 300000
+// What the media host, which takes no bodies, holds of the requests coming in.
+const IMAGE_BUFFERED_MAX: usize = 1048576
 
 fn unix_now() -> i64 {
     return unsafe { Timestamp.now() }.unix_ms / 1000
@@ -289,8 +327,9 @@ enum StoreAsk {
 // What the store thread answers, each with the ticket it was asked with but `Index`, `Unsigned`
 // and `Event`.
 enum StoreAnswer {
-    // The published blob or its metadata, or none when nothing is published under its digest.
-    Blob(u64, Download?)
+    // The published blob's release and where to serve it from, or its metadata, or none when
+    // nothing is published under its digest.
+    Blob(u64, (Review, MediaCopy)?)
     BlobHead(u64, (i64, String, String)?)
     Staged(u64, Staged)
     Mcp(u64, McpResult)
@@ -578,7 +617,13 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
             ok(some(d)) => {
                 // A count that fails doesn't keep the bytes from the client.
                 if let err(_) = store.count_download(d.release.copy(), now) {}
-                [StoreAnswer.Blob(t, some(d))]
+                // Its bytes were checked just now, so they're served from their file, and aren't
+                // held for as long as a client takes to read them.
+                let from = match store.blob_file(digest) {
+                    ok(some(path)) => MediaCopy.File(path),
+                    _ => MediaCopy.Bytes(d.bytes),
+                }
+                [StoreAnswer.Blob(t, some((d.release, from)))]
             },
             ok(none) => [StoreAnswer.Blob(t, none)],
             err(e) => [failed(t, e)],
@@ -1248,6 +1293,9 @@ impl Task for ImageHostTask {
         server.log = false
         // It takes no bodies.
         server.max_body = 0
+        server.max_buffered = IMAGE_BUFFERED_MAX
+        server.max_connections = CONNECTIONS_MAX
+        server.send_timeout_ms = SEND_MS
         match server.waker() {
             ok(w) => ready.send(Ready.Up(server.port, 0, w)),
             err(e) => {
@@ -1370,6 +1418,14 @@ struct Parked {
     req: Request
     loc: Locale
     rpc: Json? = none
+    held: Held? = none
+}
+
+// What's held for a request whose body is in until it's answered: how many bytes, and whose they
+// are, or none for a CI upload whose token waits for the key set.
+struct Held {
+    account: Account?
+    bytes: u64
 }
 
 // A sign-in callback, waiting for the provider: for the token while `user` is false, then for
@@ -1381,11 +1437,19 @@ struct Call {
     return_to: String
 }
 
-// A CI upload waiting for the key set, and whether its token has been retried after a fetch.
+// A CI upload waiting for the key set, whether its body has been read, and whether its token has
+// been retried after a fetch.
 struct CiWait {
     at: Parked
     token: String
+    whole: bool
     retried: bool
+}
+
+// Whose key a request to `POST /mcp` has: a creator's, or an admin's, with the key's ID.
+enum KeyHolder {
+    Creator(Account)
+    Admin(Account, String)
 }
 
 // An upload being inspected.
@@ -1476,6 +1540,14 @@ struct Outgoing {
     call: http.Request
 }
 
+// A body coming in on a route that takes ones over `LONG_BODY_MAX`, who sends it, and how many
+// bytes it may take.
+struct Coming {
+    account: Account
+    req: Request
+    bytes: u64
+}
+
 // A request waiting for the store's answer to the ask with its ticket.
 struct Waiting {
     ticket: u64
@@ -1524,6 +1596,8 @@ struct Loop {
     // The webhooks, and the attempts on their way.
     hooks: WebhookDb
     sends: List<Outgoing> = List<Outgoing>()
+    // The long bodies coming in, and those that ended since `forget_ended` looked last.
+    coming: List<Coming> = List<Coming>()
     // Image uploads being taken in, and the media host, when the settings have one.
     media_limits: MediaLimits
     // What a test starts this program with to take an image in (`take_upload`).
@@ -1560,6 +1634,9 @@ impl Loop {
         // The limits keep an upload under 4 GiB, so this loses nothing. An admin's longest write
         // fits too, however low the limit is set: the upload route checks its own.
         server.max_body = usize.wrap(settings.limits.upload_bytes).max(mcp.BODY_MAX).max(PROJECT_BODY_MAX)
+        server.max_connections = CONNECTIONS_MAX
+        server.send_timeout_ms = SEND_MS
+        server.headers_first = true
         let waker = match server.waker() {
             ok(w) => w,
             err(e) => fail "{e}",
@@ -1678,8 +1755,14 @@ impl Loop {
         loop {
             self.db.mend()
             self.hooks.mend()
-            if let ServerEvent.Request(req) = self.server.next_event(TICK_MS) {
-                self.take(req, unix_now())
+            self.server.max_buffered = self.room_to_come()
+            match self.server.next_event(TICK_MS) {
+                some(ServerEvent.Headers(req)) => self.weigh(req, unix_now()),
+                some(ServerEvent.Request(req)) => {
+                    self.forget_ended()
+                    self.take(req, unix_now())
+                },
+                _ => {},
             }
             if pending() or told.next() != none {
                 break
@@ -1835,6 +1918,255 @@ impl Loop {
         self.send(at, too_busy(loc))
     }
 
+    // A request whose body hasn't been read: refused if it would be whatever the body says, else
+    // its body read, up to what its route takes. `take` has it next, and checks it again, as a key
+    // may have been revoked while the body came.
+    fn weigh(mut self, req: own Request, now: i64) {
+        let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
+        let loc = locale_of(req.header(String("Accept-Language")))
+        let at = Parked { req: req, loc: loc }
+        match r {
+            Route.Unknown | Route.WrongMethod(_) => self.take(at.req, now),
+            // Routes for everyone, whose bodies are short.
+            Route.Keys | Route.IndexDoc | Route.Blob(_) | Route.Listings | Route.Listing(_) | Route.CountView(_) | Route.CountSave(_) | Route.Publisher(_, _) | Route.Handovers(_) | Route.SignIn | Route.Callback | Route.Featured => self.read_body(at, LONG_BODY_MAX),
+            Route.CiUpload => self.ci_upload(at, false, now),
+            Route.Mcp => {
+                match self.key_holder(at.req, loc, now) {
+                    ok(KeyHolder.Creator(account)) => self.read_long(at, account, mcp.BODY_MAX),
+                    ok(KeyHolder.Admin(_, _)) => self.read_body(at, LONG_BODY_MAX),
+                    err(res) => self.send(at, res),
+                }
+            },
+            _ => {
+                match self.session_for(at.req, r, loc, now) {
+                    ok((session, _)) => self.weigh_signed_in(at, r, session.account, now),
+                    err(res) => self.send(at, res),
+                }
+            },
+        }
+    }
+
+    // As `weigh`, for a route `account` is signed in to.
+    fn weigh_signed_in(mut self, at: own Parked, r: Route, account: Account, now: i64) {
+        if let res = self.barred(r, self.settings.is_admin(account.copy()), at.loc) {
+            self.send(at, res)
+            return
+        }
+        match r {
+            Route.Upload => self.weigh_upload(at, account, now),
+            Route.MediaUpload(_) => {
+                let what = MediaKind.of_name(param(form_decode(at.req.query.copy()), "kind")) else {
+                    self.bad_request(at)
+                    return
+                }
+                let max = self.media_limits.bytes_for(what)
+                match self.db.media_usage(account, now) {
+                    ok(usage) => {
+                        if let over = self.settings.limits.media_over(at.req.content_length() ?? 0, max, usage) {
+                            let res = over_limit(over, at.loc)
+                            self.send(at, res)
+                        } else {
+                            let least = self.encoded_max(what)
+                            self.read_long(at, account, usize.wrap(max), least)
+                        }
+                    },
+                    err(e) => {
+                        self.note("{e}")
+                        self.unavailable(at)
+                    },
+                }
+            },
+            Route.SaveProject(_) => {
+                if (at.req.content_length() ?? 0) > u64(PROJECT_BODY_MAX) {
+                    let res = field_refusal(body_problem(PROJECT_BODY_MAX), at.loc)
+                    self.send(at, res)
+                } else {
+                    self.read_long(at, account, PROJECT_BODY_MAX)
+                }
+            },
+            _ => self.read_body(at, LONG_BODY_MAX),
+        }
+    }
+
+    // The most bytes an image of this kind may have once it's encoded again, or 0 for a trailer,
+    // which stays as long as it came.
+    fn encoded_max(self, what: MediaKind) -> u64 {
+        return match what {
+            MediaKind.Trailer => 0,
+            _ => self.media_limits.output_bytes,
+        }
+    }
+
+    // What `account` has uploaded, with the uploads that aren't answered yet: one is logged when
+    // it is.
+    fn usage(self, account: Account, now: i64) -> Usage ! SqliteError {
+        var u = try self.db.usage(account, now)
+        var sizes: List<u64> = []
+        for up in self.uploads {
+            if up.account == account {
+                sizes.push(up.size)
+            }
+        }
+        for w in self.waiting {
+            match w.then {
+                Then.Staged(who, size) => {
+                    if who == account {
+                        sizes.push(size)
+                    }
+                },
+                Then.McpStaged(_, who, size) => {
+                    if who == account {
+                        sizes.push(size)
+                    }
+                },
+                _ => {},
+            }
+        }
+        for size in sizes {
+            u.last_hour += 1
+            u.last_day += 1
+            u.bytes += size
+        }
+        return u
+    }
+
+    // An upload's body read, unless `account` is over a limit already or the body is too long.
+    fn weigh_upload(mut self, at: own Parked, account: Account, now: i64) {
+        let max = usize.wrap(self.settings.limits.upload_bytes)
+        match self.usage(account, now) {
+            ok(usage) => {
+                if let over = self.settings.limits.upload_over(at.req.content_length() ?? 0, usage) {
+                    let res = over_limit(over, at.loc)
+                    self.send(at, res)
+                } else {
+                    self.read_long(at, account, max)
+                }
+            },
+            err(e) => {
+                self.note("{e}")
+                self.unavailable(at)
+            },
+        }
+    }
+
+    // As `read_body`, for a route `account` may send a body over `LONG_BODY_MAX` to, unless it
+    // has as much here as one account may already. One that may take more than it's long, as it's
+    // encoded again, counts as `least` bytes.
+    fn read_long(mut self, at: own Parked, account: Account, max: usize, least: u64 = 0) {
+        let bytes = at.req.content_length() ?? u64(max)
+        if bytes > u64(max) {
+            self.read_body(at, max)
+            return
+        }
+        let takes = bytes.max(least)
+        if not self.room_for(account, takes) {
+            self.busy(at)
+            return
+        }
+        self.coming.push(Coming { account: account.copy(), req: at.req.copy(), bytes: takes })
+        self.read_body(at, max)
+    }
+
+    // Whether there's room for a body of `account` that takes `bytes` bytes, beside those coming
+    // in and those held until they're answered. `BODIES_ROOM` accounts have to have as much here
+    // as they may before there's no room for another long one.
+    fn room_for(mut self, account: Account, bytes: u64) -> bool {
+        self.forget_ended()
+        let long = u64(LONG_BODY_MAX)
+        if bytes <= long {
+            var short: usize = 0
+            for c in self.coming {
+                if c.bytes <= long and c.account == account {
+                    short += 1
+                }
+            }
+            return short < ACCOUNT_SHORT_MAX
+        }
+        var here = self.held()
+        for c in self.coming {
+            here.push(Held { account: some(c.account.copy()), bytes: c.bytes })
+        }
+        var (count, longs) = (0usize, 0usize)
+        var (sum, all) = (bytes, bytes)
+        for b in here {
+            if b.bytes <= long {
+                continue
+            }
+            longs += 1
+            all += b.bytes
+            if b.account == some(account.copy()) {
+                count += 1
+                sum += b.bytes
+            }
+        }
+        let most = u64(self.server.max_body)
+        return count < ACCOUNT_BODIES_MAX and sum <= most and longs < BODIES_ROOM * ACCOUNT_BODIES_MAX and all <= u64(BODIES_ROOM) * most
+    }
+
+    // The most the server may hold of what's coming in: the room of the short bodies, and what
+    // those held until they're answered leave of the long ones'.
+    fn room_to_come(self) -> usize {
+        var held: u64 = 0
+        for b in self.held() {
+            held += b.bytes
+        }
+        let room = u64(BODIES_ROOM * self.server.max_body + SHORT_ROOM)
+        return usize.wrap(room - held.min(room))
+    }
+
+    // What's held for the requests that aren't answered yet.
+    fn held(self) -> List<Held> {
+        var out: List<Held> = []
+        for w in self.ci_waits {
+            if let b = w.at.held { out.push(b.copy()) }
+        }
+        for u in self.uploads {
+            if let b = u.at.held { out.push(b.copy()) }
+        }
+        for u in self.media_uploads {
+            if let b = u.at.held { out.push(b.copy()) }
+        }
+        for w in self.waiting {
+            if let b = w.at.held { out.push(b.copy()) }
+        }
+        return out
+    }
+
+    // Whether an upload of `account` whose body is in may be held until it's answered. A long one
+    // takes the room it had while it came. A short one waits for the store like other requests.
+    fn may_keep(mut self, account: Account, bytes: u64) -> bool {
+        if bytes <= u64(LONG_BODY_MAX) {
+            return self.waiting.len() < PUBLIC_WAITING_MAX
+        }
+        return self.room_for(account, bytes)
+    }
+
+    // Lets go of the bodies that have come, or won't any more. A body that has come is
+    // forgotten before its request is answered, since the next one on its connection can be
+    // anyone's: the proxy keeps its connections. If it's held on, its `Parked` says so.
+    fn forget_ended(mut self) {
+        var i: usize = 0
+        while i < self.coming.len() {
+            if self.server.reading(self.coming[i].req) {
+                i += 1
+            } else {
+                _ = self.coming.remove(i)
+            }
+        }
+    }
+
+    // The body of a request read, unless it says it's over `max` bytes.
+    fn read_body(mut self, at: own Parked, max: usize) {
+        let bytes = at.req.content_length() ?? u64(max)
+        if bytes > u64(max) {
+            let res = refusal(413, "body_too_large", directory_bad_request(at.loc))
+            self.send(at, res)
+            return
+        }
+        self.server.body_timeout_ms = if bytes > u64(LONG_BODY_MAX) { LONG_BODY_MS } else { SHORT_BODY_MS }
+        self.server.read_body(at.req, max)
+    }
+
     fn take(mut self, req: own Request, now: i64) {
         let loc = locale_of(req.header(String("Accept-Language")))
         let r = route(req.method.copy(), req.path.copy(), self.callback.copy())
@@ -1919,7 +2251,7 @@ impl Loop {
             },
             Route.SignIn => self.start_sign_in(at, now),
             Route.Callback => self.finish_sign_in(at, now),
-            Route.CiUpload => self.ci_upload(at, now),
+            Route.CiUpload => self.ci_upload(at, true, now),
             Route.Mcp => self.mcp(at, now),
             Route.Featured => {
                 let t = self.ticket()
@@ -2026,33 +2358,57 @@ impl Loop {
         }
     }
 
+    // Whose key a request to `POST /mcp` has, or its answer: it must have come from the
+    // directory's own origin or none, as JSON, with a creator's key, or an unexpired one of an
+    // account that's still an admin.
+    fn key_holder(self, req: Request, loc: Locale, now: i64) -> KeyHolder ! Response {
+        if not same_site(req.header(String("Origin")), req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
+            fail refusal(403, "cross_site", directory_cross_site(loc))
+        }
+        let token = bearer(req.header(String("Authorization"))) ?? String()
+        let holder = if token.starts_with("admin_") {
+            match self.db.admin_account(token, now) {
+                ok(some((account, key))) => KeyHolder.Admin(account, key),
+                ok(none) => fail refusal(401, "admin_key", directory_signed_out(loc)),
+                err(e) => {
+                    self.note("{e}")
+                    fail refusal(503, "unavailable", directory_unavailable(loc))
+                },
+            }
+        } else {
+            match self.db.creator_account(token) {
+                ok(some(account)) => KeyHolder.Creator(account),
+                ok(none) => fail refusal(401, "creator_key", directory_signed_out(loc)),
+                err(e) => {
+                    self.note("{e}")
+                    fail refusal(503, "unavailable", directory_unavailable(loc))
+                },
+            }
+        }
+        if let KeyHolder.Admin(account, _) = holder {
+            if not self.settings.is_admin(account.copy()) {
+                fail refusal(403, "admins_only", directory_admins_only(loc))
+            }
+        }
+        let media = (req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
+        if media != "application/json" {
+            fail refusal(415, "content_type", directory_bad_request(loc))
+        }
+        return holder
+    }
+
     fn mcp(mut self, at: own Parked, now: i64) {
         let loc = at.loc
-        if not same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy()) {
-            self.send(at, refusal(403, "cross_site", directory_cross_site(loc)))
-            return
-        }
-        let token = bearer(at.req.header(String("Authorization"))) ?? String()
-        if token.starts_with("admin_") {
-            self.admin_mcp(at, token, now)
-            return
-        }
-        let account = match self.db.creator_account(token) {
-            ok(some(a)) => a,
-            ok(none) => {
-                self.send(at, refusal(401, "creator_key", directory_signed_out(loc)))
+        let account = match self.key_holder(at.req, loc, now) {
+            ok(KeyHolder.Creator(a)) => a,
+            ok(KeyHolder.Admin(a, key)) => {
+                self.admin_mcp(at, a, key, now)
                 return
             },
-            err(e) => {
-                self.note("{e}")
-                self.unavailable(at)
+            err(res) => {
+                self.send(at, res)
                 return
             },
-        }
-        let media = (at.req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
-        if media != "application/json" {
-            self.send(at, refusal(415, "content_type", directory_bad_request(loc)))
-            return
         }
         if at.req.body.len() > mcp.BODY_MAX {
             self.send(at, refusal(413, "body_too_large", directory_bad_request(loc)))
@@ -2098,32 +2454,10 @@ impl Loop {
         }
     }
 
-    // `POST /mcp` with an admin MCP key, which came from the directory's own origin or none: the
-    // key must be unexpired and its account still an admin. Each tool runs one admin route as
-    // that account, answered as the tool's result, and goes in the operator's log.
-    fn admin_mcp(mut self, at: own Parked, token: String, now: i64) {
+    // `POST /mcp` with the MCP key of this ID of `account`, an admin: each tool runs one admin
+    // route as that account, answered as the tool's result, and goes in the operator's log.
+    fn admin_mcp(mut self, at: own Parked, account: Account, key: String, now: i64) {
         let loc = at.loc
-        let (account, key) = match self.db.admin_account(token, now) {
-            ok(some(found)) => found,
-            ok(none) => {
-                self.send(at, refusal(401, "admin_key", directory_signed_out(loc)))
-                return
-            },
-            err(e) => {
-                self.note("{e}")
-                self.unavailable(at)
-                return
-            },
-        }
-        if not self.settings.is_admin(account.copy()) {
-            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
-            return
-        }
-        let media = (at.req.header(String("Content-Type")) ?? String()).split(";")[0].trim().to_lower_root()
-        if media != "application/json" {
-            self.send(at, refusal(415, "content_type", directory_bad_request(loc)))
-            return
-        }
         if at.req.body.len() > LONG_BODY_MAX {
             self.send(at, refusal(413, "body_too_large", directory_bad_request(loc)))
             return
@@ -2156,45 +2490,57 @@ impl Loop {
         }
     }
 
-    // A route for a signed-in account: checks the session, and for a write that it came from the
-    // directory's own pages with the session's form token, and for an admin route the account.
-    fn signed_in_route(mut self, at: own Parked, r: Route, now: i64) {
-        let loc = at.loc
-        let token = cookie(at.req.header(String("Cookie")), SESSION_COOKIE) ?? String()
+    // The session a request to a route for a signed-in account has, and its cookie's token, or
+    // its answer: a write must have come from the directory's own pages with the session's form
+    // token.
+    fn session_for(self, req: Request, r: Route, loc: Locale, now: i64) -> (Session, String) ! Response {
+        let token = cookie(req.header(String("Cookie")), SESSION_COOKIE) ?? String()
         let session = match self.db.session(token.copy(), now) {
             ok(some(s)) => s,
-            ok(none) => {
-                self.send(at, refusal(401, "signed_out", directory_signed_out(loc)))
-                return
-            },
+            ok(none) => fail refusal(401, "signed_out", directory_signed_out(loc)),
             err(e) => {
                 self.note("{e}")
-                self.unavailable(at)
-                return
+                fail refusal(503, "unavailable", directory_unavailable(loc))
             },
         }
         if r.writes() {
-            let from_here = same_site(at.req.header(String("Origin")), at.req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy())
-            let form = at.req.header(String(FORM_TOKEN_HEADER)) ?? String()
+            let from_here = same_site(req.header(String("Origin")), req.header(String("Sec-Fetch-Site")), self.settings.public_url.copy())
+            let form = req.header(String(FORM_TOKEN_HEADER)) ?? String()
             if not from_here or not session.form_ok(form) {
-                self.send(at, refusal(403, "cross_site", directory_cross_site(loc)))
-                return
+                fail refusal(403, "cross_site", directory_cross_site(loc))
             }
         }
-        let admin = self.settings.is_admin(session.account.copy())
-        self.account_route(at, r, session, token, admin, now)
+        return (session, token)
+    }
+
+    // A route for a signed-in account: checks the session, and for an admin route the account.
+    fn signed_in_route(mut self, at: own Parked, r: Route, now: i64) {
+        match self.session_for(at.req, r, at.loc, now) {
+            ok((session, token)) => {
+                let admin = self.settings.is_admin(session.account.copy())
+                self.account_route(at, r, session, token, admin, now)
+            },
+            err(res) => self.send(at, res),
+        }
+    }
+
+    // The answer to a route whose account, an admin or not, can't use it, or none.
+    fn barred(self, r: Route, admin: bool, loc: Locale) -> Response? {
+        if r.admins_only() and not admin {
+            return some(refusal(403, "admins_only", directory_admins_only(loc)))
+        }
+        if r.media() and self.settings.media == none {
+            return some(refusal(404, "media_off", directory_media_off(loc)))
+        }
+        return none
     }
 
     // A route for `session`'s account, whose session cookie held `token`, checked as
     // `signed_in_route` checks it but for the admin role, checked here, and the waiting bound.
     fn account_route(mut self, at: own Parked, r: Route, session: Session, token: String, admin: bool, now: i64) {
         let loc = at.loc
-        if r.admins_only() and not admin {
-            self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
-            return
-        }
-        if r.media() and self.settings.media == none {
-            self.send(at, refusal(404, "media_off", directory_media_off(loc)))
+        if let res = self.barred(r, admin, loc) {
+            self.send(at, res)
             return
         }
         if signed_in_wait(r) and self.waiting.len() >= PUBLIC_WAITING_MAX {
@@ -2783,8 +3129,9 @@ impl Loop {
     }
 
     // A CI upload: its bearer token is checked against GitHub Actions' key set, which is fetched
-    // when the service has none it trusts, and only a tag push or a release is taken.
-    fn ci_upload(mut self, at: own Parked, now: i64) {
+    // when the service has none it trusts, and only a tag push or a release is taken. One that
+    // isn't `whole` has its body read once its token is checked.
+    fn ci_upload(mut self, at: own Parked, whole: bool, now: i64) {
         let loc = at.loc
         let ci = self.settings.ci.copy() else {
             self.send(at, refusal(403, "ci_off", directory_ci_off(loc)))
@@ -2794,7 +3141,12 @@ impl Loop {
             self.send(at, refusal(401, "ci_token", directory_ci_token(loc, String("no bearer token"))))
             return
         }
-        self.ci_check(CiWait { at: at, token: token, retried: false }, ci, now)
+        // Only a token that could be good waits for the key set.
+        if let p = ci_token_problem(token, ci.audience.copy(), now.max(self.sweep_clock.latest)) {
+            self.send(at, refusal(401, "ci_token", directory_ci_token(loc, escaped(p.describe()))))
+            return
+        }
+        self.ci_check(CiWait { at: at, token: token, whole: whole, retried: false }, ci, now)
     }
 
     // Queues a CI upload whose token waits for the key set, or answers it busy when the queue
@@ -2804,7 +3156,11 @@ impl Loop {
             self.busy(w.at)
             return false
         }
-        self.ci_waits.push(w)
+        var waits = w
+        if waits.whole {
+            waits.at.held = some(Held { account: none, bytes: u64(waits.at.req.body.len()) })
+        }
+        self.ci_waits.push(waits)
         return true
     }
 
@@ -2840,7 +3196,7 @@ impl Loop {
                     self.send(w.at, refusal(401, "ci_token", why))
                     return
                 }
-                let again = CiWait { at: w.at, token: w.token, retried: true }
+                let again = CiWait { at: w.at, token: w.token, whole: w.whole, retried: true }
                 match self.ring.unknown_key(now) {
                     KeyStep.Fetch => {
                         if self.ci_push(again) {
@@ -2866,6 +3222,10 @@ impl Loop {
         let badge = official(t.copy(), ci.workflow)
         // Uploads from CI count against the repository owner's account, as the owner's own do.
         let account = Account { provider: String("github"), account: "{t.repository_owner_id}" }
+        if not w.whole {
+            self.weigh_upload(w.at, account, now)
+            return
+        }
         self.upload(w.at, account, some(CiFacts { token: t, official: badge }), now, none, none)
     }
 
@@ -2916,7 +3276,8 @@ impl Loop {
     // on a thread of its own.
     fn upload(mut self, at: own Parked, account: Account, ci: own CiFacts?, now: i64, rpc: own McpUpload?, said: own UploadDraft?) {
         let loc = at.loc
-        let usage = match self.db.usage(account.copy(), now) {
+        let size = u64(at.req.body.len())
+        let usage = match self.usage(account, now) {
             ok(u) => u,
             err(e) => {
                 self.note("{e}")
@@ -2924,12 +3285,16 @@ impl Loop {
                 return
             },
         }
-        if let over = self.settings.limits.upload_over(u64(at.req.body.len()), usage) {
+        if let over = self.settings.limits.upload_over(size, usage) {
             if let m = rpc.copy() {
                 self.send(at, mcp.tool_error(m.id.copy(), over_code(over)))
             } else {
                 self.send(at, over_limit(over, loc))
             }
+            return
+        }
+        if not self.may_keep(account, size) {
+            self.busy(at)
             return
         }
         if let over = self.inspections.take(account.label()) {
@@ -2959,9 +3324,9 @@ impl Loop {
             }
         }
         var parked = at
-        let size = u64(parked.req.body.len())
         let bytes = parked.req.body
         parked.req.body = List<u8>()
+        parked.held = some(Held { account: some(account.copy()), bytes: size })
         let ticket = self.ticket()
         let thread = unsafe { Thread.spawn(InspectTask { ticket: ticket, bytes: bytes, out: self.inspected_to.copy(), waker: self.waker }) }
         self.uploads.push(Upload { ticket: ticket, at: parked, account: account.copy(), ci: ci, mcp: rpc, said: said, size: size, thread: thread })
@@ -3022,7 +3387,8 @@ impl Loop {
             self.send(at, refusal(404, "media_off", directory_media_off(loc)))
             return
         }
-        if self.waiting.len() >= PUBLIC_WAITING_MAX {
+        // An image looks for room of its own.
+        if name != "upload_media" and self.waiting.len() >= PUBLIC_WAITING_MAX {
             self.busy(at)
             return
         }
@@ -3119,6 +3485,12 @@ impl Loop {
             self.send(at, over_limit(over, loc))
             return
         }
+        // One to fetch may be as long as its kind may.
+        let takes = (if url.is_empty() { size } else { self.media_limits.bytes_for(what) }).max(self.encoded_max(what))
+        if not self.may_keep(account, takes) {
+            self.busy(at)
+            return
+        }
         if let over = self.inspections.take(account.label()) {
             self.send(at, over_limit(over, loc))
             return
@@ -3132,6 +3504,7 @@ impl Loop {
         var parked = at
         let bytes = parked.req.body
         parked.req.body = List<u8>()
+        parked.held = some(Held { account: some(account.copy()), bytes: takes })
         let ticket = self.ticket()
         let thread = if url.is_empty() {
             unsafe { Thread.spawn(MediaTask { ticket: ticket, what: what, bytes: bytes, limits: self.media_limits, jail: self.image_jail.copy(), start: self.image_start.copy(), out: self.taken_to.copy(), waker: self.waker }) }
@@ -3323,7 +3696,18 @@ impl Loop {
                     _ => self.unavailable(at),
                 }
             },
-            StoreAnswer.Blob(_, some(b)) => self.send(at, blob(b.bytes, b.release.id, b.release.version)),
+            StoreAnswer.Blob(_, some((release, from))) => {
+                match from {
+                    MediaCopy.Bytes(bytes) => self.send(at, blob(bytes, release.id, release.version)),
+                    MediaCopy.File(path) => {
+                        let whole = Parked { req: asking_for_all(at.req), loc: loc }
+                        if let err(e) = self.server.respond_file(whole.req, path.copy(), blob_headers(release.id, release.version)) {
+                            self.note("{path}: {e}")
+                            self.unavailable(whole)
+                        }
+                    },
+                }
+            },
             StoreAnswer.BlobHead(_, some(info)) => self.send(at, blob_head(info.0, info.1, info.2)),
             StoreAnswer.Staged(_, s) => {
                 match then {
@@ -3605,6 +3989,9 @@ fn signed_in_wait(r: Route) -> bool {
         Route.ResumeWebhook(_) => false,
         Route.RotateWebhook(_) => false,
         Route.RetryWebhook(_) => false,
+        // These look for room of their own.
+        Route.Upload => false,
+        Route.MediaUpload(_) => false,
         _ => true,
     }
 }

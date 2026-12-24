@@ -1,0 +1,163 @@
+module jrt.entry_checks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{PLAYER_PRE_LOGIN_EVENT, PLAYER_PRE_LOGIN_EVENT_RESULT, PLAYER_SERVER_FULL_CHECK_EVENT, PRE_LOGIN_RESULT, PROFILE_WHITELIST_VERIFY_EVENT}
+import jrt.enums_bukkit.{constant_at, known}
+import jrt.event_parts.{from_codes}
+import jrt.events.{is_heard, new_event}
+import jrt.game.{component, json_of}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.settings.{switch_setting}
+import jrt.vm.{Vm, int}
+
+// What Paper asks about somebody who's coming in, besides the events that have them or their connection, as
+// recorded on Paper 26.4.1 (rounds 15 and 24): whether the whitelist takes them, whether there's room, and
+// Bukkit's old question on the server's own thread.
+
+const NOT_WHITELISTED: str = ##"{"translate":"multiplayer.disconnect.not_whitelisted"}"##
+const FULL: str = ##"{"translate":"multiplayer.disconnect.server_full"}"##
+
+/// What's against somebody after the whitelist and the room are asked about: `refused` is what the server has
+/// against them, as JSON. For a ban or anything else neither is asked, and room only for one the whitelist
+/// takes. `profile` is theirs.
+pub fn checked(vm: mut Vm, who: Uuid, profile: Ref, refused: String?) -> String? {
+    let said = refused.copy() ?? ""
+    let is_off_list = said.contains("multiplayer.disconnect.not_whitelisted")
+    if refused != none and not is_off_list and not said.contains("multiplayer.disconnect.server_full") {
+        return refused.copy()
+    }
+    if is_heard(mut vm, PROFILE_WHITELIST_VERIFY_EVENT) {
+        let event = new_event(mut vm, PROFILE_WHITELIST_VERIFY_EVENT, profile)
+        let message = component(mut vm, some(String(NOT_WHITELISTED)))
+        vm.put_r(event, 2, message)
+        let has_list = switch_setting(vm, "white-list", NULL)
+        vm.put_i(event, 2, int(has_list))
+        vm.put_i(event, 3, int(not is_off_list))
+        let is_op = vm.host.is_op(who)
+        vm.put_i(event, 4, int(has_list and is_op))
+        _ = tell(mut vm, event)
+        if vm.peek_i(event, 3) == 0 {
+            let now = vm.peek_r(event, 2)
+            if is_off_list and now == message { return refused.copy() }
+            return some(shown(vm, now, NOT_WHITELISTED))
+        }
+    } else if is_off_list {
+        return refused.copy()
+    }
+    // One the server turned away for the whitelist hasn't been counted yet.
+    let is_full = if is_off_list { vm.host.online_players().len() >= usize.wrap(vm.host.max_players().max(0)) } else { refused != none }
+    if not is_heard(mut vm, PLAYER_SERVER_FULL_CHECK_EVENT) {
+        return if is_full { some(String(FULL)) } else { none }
+    }
+    let event = new_event(mut vm, PLAYER_SERVER_FULL_CHECK_EVENT, profile)
+    let message = component(mut vm, some(String(FULL)))
+    vm.put_r(event, 2, message)
+    vm.put_i(event, 2, int(not is_full))
+    _ = tell(mut vm, event)
+    if vm.peek_i(event, 2) != 0 { return none }
+    let now = vm.peek_r(event, 2)
+    return if refused != none and not is_off_list and now == message { refused.copy() } else { some(shown(vm, now, FULL)) }
+}
+
+// A message as JSON, or `usual` where there's none.
+fn shown(vm: Vm, message: Ref, usual: str) -> String {
+    let json = if let ok(j) = json_of(vm, message) { j } else { none }
+    return json ?? String(usual)
+}
+
+//@ io/papermc/paper/event/player/PlayerServerFullCheckEvent.<init>(Lcom/destroystokyo/paper/profile/PlayerProfile;Lnet/kyori/adventure/text/Component;Z)V
+pub fn new_full_check(vm: mut Vm, this: Ref, profile: Ref, message: Ref, kicks: bool) ! Thrown {
+    try vm.set_r(this, 1, profile)
+    vm.put_r(this, 2, message)
+    vm.put_i(this, 2, int(not kicks))
+}
+
+//@ io/papermc/paper/event/player/PlayerServerFullCheckEvent.deny(Lnet/kyori/adventure/text/Component;)V
+pub fn deny(vm: mut Vm, this: Ref, message: Ref) ! Thrown {
+    try vm.set_r(this, 2, message)
+    vm.put_i(this, 2, 0)
+}
+
+// Bukkit's old question, `PlayerPreLoginEvent`, which comes on the server's thread after the asynchronous one.
+
+/// Why they may not log in, as JSON, or nothing where they may. `asked` is the asynchronous event, which let
+/// them in.
+pub fn asked_again(vm: mut Vm, asked: Ref) -> String? {
+    if not is_heard(mut vm, PLAYER_PRE_LOGIN_EVENT) { return none }
+    let name = vm.peek_r(asked, 1)
+    let event = new_event(mut vm, PLAYER_PRE_LOGIN_EVENT, name)
+    let from = vm.peek_r(asked, 2)
+    vm.put_r(event, 2, from)
+    let id = vm.peek_r(asked, 3)
+    vm.put_r(event, 3, id)
+    if let err(_) = allow(mut vm, event) {}
+    let allowed = vm.peek_r(event, 4)
+    _ = tell(mut vm, event)
+    return if vm.peek_r(event, 4) == allowed { none } else { some(shown(vm, vm.peek_r(event, 5), "\"\"")) }
+}
+
+//@ org/bukkit/event/player/PlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;Ljava/util/UUID;)V
+pub fn new_asked(vm: mut Vm, this: Ref, name: Ref, from: Ref, id: Ref) ! Thrown {
+    try vm.set_r(this, 1, name)
+    vm.put_r(this, 2, from)
+    vm.put_r(this, 3, id)
+    try allow(mut vm, this)
+}
+
+//@ org/bukkit/event/player/PlayerPreLoginEvent.<init>(Ljava/lang/String;Ljava/net/InetAddress;)V
+pub fn new_asked_unknown(vm: mut Vm, this: Ref, name: Ref, from: Ref) ! Thrown {
+    try new_asked(mut vm, this, name, from, NULL)
+}
+
+//@ org/bukkit/event/player/PlayerPreLoginEvent.allow()V
+pub fn allow(vm: mut Vm, this: Ref) ! Thrown {
+    let allowed = known(mut vm, PLAYER_PRE_LOGIN_EVENT_RESULT, "ALLOWED")
+    try vm.set_r(this, 4, allowed)
+    let empty = component(mut vm, some("\"\""))
+    vm.put_r(this, 5, empty)
+}
+
+//@ org/bukkit/event/player/PlayerPreLoginEvent.disallow(Lorg/bukkit/event/player/PlayerPreLoginEvent$Result;Lnet/kyori/adventure/text/Component;)V
+pub fn disallow(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    try vm.set_r(this, 4, result)
+    vm.put_r(this, 5, message)
+}
+
+//@ org/bukkit/event/player/PlayerPreLoginEvent.disallow(Lorg/bukkit/event/player/PlayerPreLoginEvent$Result;Ljava/lang/String;)V
+pub fn disallow_text(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    let made = try from_codes(mut vm, message)
+    try disallow(mut vm, this, result, made)
+}
+
+// The asynchronous event with the old one's results, which have the same names.
+
+fn other_result(vm: mut Vm, result: Ref, class: i32) -> Ref ! Thrown {
+    if result == NULL { return NULL }
+    let place = try vm.get_i(result, 0)
+    return constant_at(mut vm, class, place)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.getResult()Lorg/bukkit/event/player/PlayerPreLoginEvent$Result;
+pub fn old_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let result = try vm.get_r(this, 4)
+    return try other_result(mut vm, result, PLAYER_PRE_LOGIN_EVENT_RESULT)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.setResult(Lorg/bukkit/event/player/PlayerPreLoginEvent$Result;)V
+pub fn set_old_result(vm: mut Vm, this: Ref, result: Ref) ! Thrown {
+    let new = try other_result(mut vm, result, PRE_LOGIN_RESULT)
+    try vm.set_r(this, 4, new)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.disallow(Lorg/bukkit/event/player/PlayerPreLoginEvent$Result;Lnet/kyori/adventure/text/Component;)V
+pub fn disallow_old(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    try set_old_result(mut vm, this, result)
+    vm.put_r(this, 5, message)
+}
+
+//@ org/bukkit/event/player/AsyncPlayerPreLoginEvent.disallow(Lorg/bukkit/event/player/PlayerPreLoginEvent$Result;Ljava/lang/String;)V
+pub fn disallow_old_text(vm: mut Vm, this: Ref, result: Ref, message: Ref) ! Thrown {
+    let made = try from_codes(mut vm, message)
+    try disallow_old(mut vm, this, result, made)
+}

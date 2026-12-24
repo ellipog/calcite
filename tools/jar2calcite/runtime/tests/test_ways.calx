@@ -3,7 +3,7 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{
-    AREA_EFFECT_CLOUD_APPLY_EVENT, ASYNC_PLAYER_SPAWN_LOCATION_EVENT, ENTITY, ENTITY_ADD_TO_WORLD_EVENT, ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT,
+    AREA_EFFECT_CLOUD_APPLY_EVENT, ASYNC_PLAYER_SPAWN_LOCATION_EVENT, ENTITY, ENTITY_ADD_TO_WORLD_EVENT, ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, ENTITY_LUNGE_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT,
     ENTITY_REMOVE_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT, ENTITY_TELEPORT_EVENT, EVENT_PRIORITY, EXP_BOTTLE_EVENT, ITEM_MERGE_EVENT, JAVA_PLUGIN, LOCATION, MERCHANT_RECIPE, OBJECT,
     PLAYER_LAUNCH_PROJECTILE_EVENT, PLAYER_PICKUP_ARROW_EVENT, PLAYER_PICKUP_EXPERIENCE_EVENT, PRE_CREATURE_SPAWN_EVENT, PRE_SPAWNER_SPAWN_EVENT, SPAWNER_SPAWN_EVENT,
     VEHICLE_MOVE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT,
@@ -19,7 +19,7 @@ import jrt.game.{listed}
 import jrt.happenings.{Happening, Reply}
 import jrt.merchants
 import jrt.object.{text_of}
-import jrt.outside.{Place}
+import jrt.outside.{Comeback, Place}
 import jrt.players
 import jrt.plugins
 import jrt.takings
@@ -36,6 +36,7 @@ const PLUGIN_YML: str = ##"
 
 fn main() {
     goings()
+    players_told()
     ways_told()
     ways_changed()
     taken()
@@ -143,7 +144,7 @@ fn shape(vm: Vm, event: Ref) -> (usize, usize) {
     for (class, refs, ints) in [
         (ENTITY_REMOVE_EVENT, 2usize, 0usize), (ENTITY_PORTAL_EVENT, 4, 3), (ENTITY_TELEPORT_EVENT, 3, 0), (ENTITY_PORTAL_ENTER_EVENT, 3, 0), (VEHICLE_MOVE_EVENT, 3, 0), (ENTITY_AIR_CHANGE_EVENT, 1, 1),
         (EXP_BOTTLE_EVENT, 4, 2), (PLAYER_PICKUP_ARROW_EVENT, 3, 2), (PLAYER_LAUNCH_PROJECTILE_EVENT, 3, 1), (PRE_SPAWNER_SPAWN_EVENT, 4, 1), (PRE_CREATURE_SPAWN_EVENT, 3, 1),
-        (ASYNC_PLAYER_SPAWN_LOCATION_EVENT, 2, 1),
+        (ASYNC_PLAYER_SPAWN_LOCATION_EVENT, 2, 1), (ENTITY_LUNGE_EVENT, 1, 1),
     ] {
         if vm.is_a(event, class) {
             return (refs, ints)
@@ -208,6 +209,70 @@ fn goings() {
     assert(saw(mut vm).lines().map(|l| l.split(" ")[..3].join(" ")).join("; ") == "EntityRemoveFromWorldEvent CraftPlayer CraftWorld\{key=minecraft:the_nether\}; EntityAddToWorldEvent CraftPlayer CraftWorld\{key=minecraft:overworld\}", "a player's trip")
 }
 
+// The events there have been, each with where: `+world` for one that came in, `-world` for one that went out.
+fn trips(vm: mut Vm) -> String {
+    var out = List<String>()
+    for l in saw(mut vm).lines() {
+        let p = l.split(" ")
+        if p.len() < 3 { continue }
+        let world = p[2].trim_prefix("CraftWorld\{key=minecraft:").trim_suffix("\}")
+        out.push(if p[0] == "EntityAddToWorldEvent" { "+{world}" } else { "-{world} {p[3..7].join(" ")}" })
+    }
+    return out.join("; ")
+}
+
+// Paper's order for a player, as recorded: they come in as they join, go out as they leave, 20 ticks after they
+// died, and between two worlds, and never twice.
+fn players_told() {
+    let gone = "valid false dead true"
+    var vm = server([ENTITY_ADD_TO_WORLD_EVENT, ENTITY_REMOVE_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT], seen)
+    let who = vm.host.online_players()[0]
+    let ann = players.player_ref(mut vm, who)
+    let bed = Place { world: "minecraft:overworld", x: 3.0, y: 64.0, z: 3.0, yaw: 0.0, pitch: 0.0 }
+    _ = plugins.player_join(mut vm, who, none)
+    same(trips(mut vm), "+overworld")
+    let died = "\{player:1L\}"
+    let from = vm.host.clock
+    // Out of the world 20 ticks later, and only once.
+    hear(mut vm, comings.falls, died)
+    vm.host.players[0].health = 0.0
+    vm.host.clock = from + 19 * 50
+    plugins.tick(mut vm)
+    same(trips(mut vm), "")
+    vm.host.clock = from + 20 * 50
+    plugins.tick(mut vm)
+    same(trips(mut vm), "-overworld {gone}")
+    plugins.tick(mut vm)
+    _ = plugins.player_respawn(mut vm, who, bed, Comeback())
+    vm.host.players[0].health = 20.0
+    same(trips(mut vm), "")
+    plugins.tick(mut vm)
+    same(trips(mut vm), "+overworld")
+    assert(entities.is_valid(mut vm, ann)!, "and valid again")
+    // Back before that, both are told, and nothing more later.
+    hear(mut vm, comings.falls, died)
+    vm.host.players[0].health = 0.0
+    _ = plugins.player_respawn(mut vm, who, bed, Comeback())
+    vm.host.players[0].health = 20.0
+    vm.host.clock = from + 60 * 50
+    plugins.tick(mut vm)
+    same(trips(mut vm), "-overworld {gone}; +overworld")
+    // One a plugin kept alive stays in.
+    hear(mut vm, comings.falls, died)
+    vm.host.clock = from + 90 * 50
+    plugins.tick(mut vm)
+    same(trips(mut vm), "")
+    // Back in another world, they're told of once.
+    hear(mut vm, comings.falls, died)
+    _ = plugins.player_respawn(mut vm, who, bed, Comeback())
+    vm.host.players[0].place = Place { world: "minecraft:the_nether", x: 0.5, y: 64.0, z: 0.5, yaw: 0.0, pitch: 0.0 }
+    hear(mut vm, comings.crossed, "\{player:1L,from:2000001L,to:2000002L\}")
+    plugins.tick(mut vm)
+    same(trips(mut vm), "-overworld {gone}; +the_nether")
+    _ = plugins.player_quit(mut vm, who, none, "DISCONNECTED")
+    same(trips(mut vm), "-the_nether {gone}")
+}
+
 fn ways_told() {
     var vm = server([VEHICLE_MOVE_EVENT, ENTITY_TELEPORT_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT], seen)
     let boat = born(mut vm, "oak_boat")
@@ -255,13 +320,15 @@ fn ways_changed() {
 }
 
 fn taken() {
-    var vm = server([ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, PLAYER_PICKUP_ARROW_EVENT, PLAYER_PICKUP_EXPERIENCE_EVENT, ITEM_MERGE_EVENT, AREA_EFFECT_CLOUD_APPLY_EVENT, EXP_BOTTLE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT], seen)
+    var vm = server([ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, ENTITY_LUNGE_EVENT, PLAYER_PICKUP_ARROW_EVENT, PLAYER_PICKUP_EXPERIENCE_EVENT, ITEM_MERGE_EVENT, AREA_EFFECT_CLOUD_APPLY_EVENT, EXP_BOTTLE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT], seen)
     let cow = born(mut vm, "cow")
     same(ask(mut vm, takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), "")
     same(saw(mut vm), "EntityAirChangeEvent CraftCow 299")
     same(ask(mut vm, takings.tired, "\{player:1L,why:\"sprint_jump\",amount:0.2f\}"), "")
     same(ask(mut vm, takings.tired, "\{player:1L,why:\"something\",amount:1.0f\}"), "")
     same(saw(mut vm), "EntityExhaustionEvent CraftPlayer JUMP_SPRINT 0.2\nEntityExhaustionEvent CraftPlayer UNKNOWN 1.0")
+    same(ask(mut vm, takings.lunged, "\{player:1L,power:2\}"), "")
+    same(saw(mut vm), "EntityLungeEvent CraftPlayer 2")
     let arrow = born(mut vm, "arrow")
     same(ask(mut vm, takings.took_arrow, "\{player:1L,entity:{arrow}L,item:\{id:\"minecraft:arrow\",count:1\}\}"), "")
     same(saw(mut vm), "PlayerPickupArrowEvent CraftPlayer CraftItem CraftArrow 0 1")
@@ -285,7 +352,7 @@ fn taken() {
     same(saw(mut vm), "VillagerAcquireTradeEvent CraftVillager \{buy:\{count:1,id:\"minecraft:emerald\"\},demand:0,maxUses:16,priceMultiplier:0.05f,rewardExp:1b,sell:\{count:6,id:\"minecraft:bread\"\},specialPrice:0,uses:0,xp:1\}")
     vm.hooks.execute_event = cancels
     for (run, fields) in [
-        (takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), (takings.tired, "\{player:1L,why:\"walk\",amount:0.2f\}"), (takings.took_arrow, "\{player:1L,entity:{arrow}L,item:\{id:\"minecraft:arrow\",count:1\}\}"),
+        (takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), (takings.tired, "\{player:1L,why:\"walk\",amount:0.2f\}"), (takings.lunged, "\{player:1L,power:2\}"), (takings.took_arrow, "\{player:1L,entity:{arrow}L,item:\{id:\"minecraft:arrow\",count:1\}\}"),
         (takings.took_orb, "\{player:1L,entity:{orb}L\}"), (takings.joined, "\{entity:{one}L,target:{two}L\}"), (takings.applied, gives), (takings.learned, sells),
     ] {
         same(ask(mut vm, run, fields), "cancelled ")
@@ -298,6 +365,8 @@ fn alters(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
         vm.put_i(event, 2, 20)
     } else if vm.is_a(event, ENTITY_EXHAUSTION_EVENT) {
         vm.put_f(event, 2, 0.5)
+    } else if vm.is_a(event, ENTITY_LUNGE_EVENT) {
+        vm.put_i(event, 2, -1)
     } else if vm.is_a(event, AREA_EFFECT_CLOUD_APPLY_EVENT) {
         let first = listed(vm, vm.peek_r(event, 2))[0]
         let left = vm.new_list([first])
@@ -312,10 +381,11 @@ fn alters(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
 }
 
 fn taken_changed() {
-    var vm = server([ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, AREA_EFFECT_CLOUD_APPLY_EVENT, EXP_BOTTLE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT], alters)
+    var vm = server([ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, ENTITY_LUNGE_EVENT, AREA_EFFECT_CLOUD_APPLY_EVENT, EXP_BOTTLE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT], alters)
     let cow = born(mut vm, "cow")
     same(ask(mut vm, takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), "air=20")
     same(ask(mut vm, takings.tired, "\{player:1L,why:\"walk\",amount:1.0f\}"), "amount=0.5f")
+    same(ask(mut vm, takings.lunged, "\{player:1L,power:2\}"), "power=-1")
     let cloud = born(mut vm, "area_effect_cloud")
     same(ask(mut vm, takings.applied, "\{entity:{cloud}L,targets:[{cow}L,1000001L]\}"), "targets=[{cow}L]")
     let bottle = born(mut vm, "experience_bottle")

@@ -1,0 +1,234 @@
+/// A converted plugin that takes a mob's own goals and gives it others by Minecraft's own classes, on a live
+/// server (CAL-2839), as plugins with pets do: a goal of the plugin's that walks the mob somewhere, two of
+/// Minecraft's that the server runs, and the mob's navigation, its move control and `Entity.move`.
+module test.plugin_java_goals
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+known class probe/Walks net/minecraft/world/entity/ai/goal/Goal
+known probe/Walks.<init>(Lnet/minecraft/world/entity/Mob;)V
+known probe/Walks.said()Ljava/lang/String;
+field Cow cow
+field PathfinderMob mob
+field Walks walks
+command born
+  World w = Bukkit.getWorld("world")
+  cow = w.spawnEntity(new Location(w, 0.5, 100.0, 0.5), EntityType.COW) as Cow
+command pet
+  CraftCreature c = cow as CraftCreature
+  mob = c.getHandle()
+  log "had", mob.getGoalSelector().getAvailableGoals().isEmpty()
+  mob.getGoalSelector().removeAllGoals((Object g) -> true)
+  log "left", mob.getGoalSelector().getAvailableGoals().size()
+  walks = new Walks(mob)
+  mob.getGoalSelector().addGoal(1, walks)
+  mob.getGoalSelector().addGoal(2, new PanicGoal(mob, 1.5))
+  mob.getGoalSelector().addGoal(3, new LookAtPlayerGoal(mob, ServerPlayer.class, 8.0f, 1.0f, false))
+  log "given", mob.getGoalSelector().getAvailableGoals().size()
+command how
+  log walks.said(), cow.getLocation().getX()
+command stays
+  mob.getGoalSelector().removeGoal(walks)
+  mob.getNavigation().stop()
+  log "one less", mob.getGoalSelector().getAvailableGoals().size(), mob.getNavigation().isDone()
+command moved
+  double x = cow.getLocation().getX()
+  mob.move(MoverType.SELF, new Vec3(-1.0, 0.0, 0.0))
+  log "moved", x, cow.getLocation().getX()
+command wants
+  mob.getMoveControl().setWantedPosition(0.5, 100.0, 0.5, 1.0)
+  log "wants", mob.getMoveControl().hasWanted(), mob.getMoveControl().getWantedX(), mob.getMoveControl().getSpeedModifier()
+command jumps
+  mob.setDeltaMovement(new Vec3(0.0, 0.6, 0.0))
+command high
+  log "high", cow.getLocation().getY()
+"#
+
+// The plugin's own goal: it takes its mob 6 blocks east, once, and counts what's asked of it.
+const WALKS: str = #"
+class probe/Walks extends net/minecraft/world/entity/ai/goal/Goal
+version 65
+field mob Lnet/minecraft/world/entity/Mob; private
+field starts I private
+field ticks I private
+field stops I private
+method <init> (Lnet/minecraft/world/entity/Mob;)V public
+aload_0
+invokespecial net/minecraft/world/entity/ai/goal/Goal.<init> ()V
+aload_0
+aload_1
+putfield probe/Walks.mob Lnet/minecraft/world/entity/Mob;
+aload_0
+getstatic net/minecraft/world/entity/ai/goal/Goal$Flag.MOVE Lnet/minecraft/world/entity/ai/goal/Goal$Flag;
+invokestatic java/util/EnumSet.of (Ljava/lang/Enum;)Ljava/util/EnumSet;
+invokevirtual probe/Walks.setFlags (Ljava/util/EnumSet;)V
+return
+end
+method canUse ()Z public
+aload_0
+getfield probe/Walks.stops I
+ifne no
+iconst_1
+ireturn
+label no
+iconst_0
+ireturn
+end
+method canContinueToUse ()Z public
+aload_0
+getfield probe/Walks.mob Lnet/minecraft/world/entity/Mob;
+invokevirtual net/minecraft/world/entity/Mob.getNavigation ()Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
+invokevirtual net/minecraft/world/entity/ai/navigation/PathNavigation.isDone ()Z
+ifne there
+iconst_1
+ireturn
+label there
+iconst_0
+ireturn
+end
+method start ()V public
+aload_0
+dup
+getfield probe/Walks.starts I
+iconst_1
+iadd
+putfield probe/Walks.starts I
+aload_0
+getfield probe/Walks.mob Lnet/minecraft/world/entity/Mob;
+invokevirtual net/minecraft/world/entity/Mob.getNavigation ()Lnet/minecraft/world/entity/ai/navigation/PathNavigation;
+ldc2_w double 6.5
+ldc2_w double 100.0
+ldc2_w double 0.5
+dconst_1
+invokevirtual net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo (DDDD)Z
+pop
+return
+end
+method tick ()V public
+aload_0
+dup
+getfield probe/Walks.ticks I
+iconst_1
+iadd
+putfield probe/Walks.ticks I
+return
+end
+method stop ()V public
+aload_0
+dup
+getfield probe/Walks.stops I
+iconst_1
+iadd
+putfield probe/Walks.stops I
+return
+end
+method said ()Ljava/lang/String; public
+aload_0
+getfield probe/Walks.starts I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+ldc text "/
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+aload_0
+getfield probe/Walks.ticks I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+ldc text "/
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+aload_0
+getfield probe/Walks.stops I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+/// The plugin as a jar.
+pub fn made() -> List<u8> {
+    return jar_of("{class_text("Goals", PLUGIN)}{WALKS}")
+}
+
+/// What the plugin logs of one command, in the words it says them in.
+fn said(s: mut Server, command: str) -> List<String> {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(1)
+    s.listen()
+    let lines = s.log.filter(|l| l.starts_with("[goals] ")).map(|l| l.trim_prefix("[goals] ").copy())
+    let nothing = "/{command} says nothing: {s.log}"
+    s.want(lines.len() > 0, nothing)
+    return lines
+}
+
+fn number(line: String, at: usize) -> f64 {
+    let words = line.split(" ")
+    return if at < words.len() { f64.parse(words[at].trim_suffix(",")) ?? -1000.0 } else { -1000.0 }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Goals.jar")
+    write(jar, made())!
+    let told = convert(calx.copy(), [jar], join(plugins.copy(), "goals.calcite"))
+    assert(not told.contains("it calls aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    // The chunks come some ticks after they are asked for, and nothing can be filled before.
+    s.rig.console("forceload add -16 -16 16 16")
+    s.rig.tick_n(20)
+    for line in ["gamerule spawn_mobs false", "fill -4 100 -4 12 104 4 air", "fill -4 99 -4 12 99 4 stone"] {
+        s.rig.console(String(line))
+    }
+    s.rig.tick_n(10)
+
+    // A mob finds no path before it stands on the ground.
+    s.rig.console("born")
+    s.rig.tick_n(5)
+    let given = said(mut s, "pet")
+    s.want(given == ["had false", "left 0", "given 3"], "a mob's goals: {given}")
+    s.rig.tick_n(20)
+    let on_its_way = said(mut s, "how")
+    s.want(on_its_way.len() == 1 and on_its_way[0].starts_with("1/") and number(on_its_way[0], 1) > 0.6, "it doesn't walk: {on_its_way}")
+    s.rig.tick_n(180)
+    let there = said(mut s, "how")
+    s.want(there.len() == 1 and there[0].split(" ")[0].ends_with("/1"), "it isn't there yet: {there}")
+    if there.len() == 1 {
+        let x = number(there[0], 1)
+        // Within a block of 6.5 is there, less what it can be off the middle of its last block.
+        s.want(x > 5.0 and x < 7.5, "it went to {x}")
+        // It ticks as often as goals choose, every other tick.
+        let words = there[0].split("/")
+        let ticks = i32.parse(words[1]) ?? 0
+        s.want(ticks > 10 and ticks < 100, "it ticked {ticks} times")
+    }
+    let less = said(mut s, "stays")
+    s.want(less == ["one less 2 true"], "after it's taken out: {less}")
+
+    let moved = said(mut s, "moved")
+    s.want(moved.len() == 1 and (number(moved[0], 1) - number(moved[0], 2) - 1.0).abs() < 0.001, "it's moved at once: {moved}")
+    let wants = said(mut s, "wants")
+    s.want(wants == ["wants true 0.5 1.0"], "where it wants to be: {wants}")
+    s.rig.console("jumps")
+    s.rig.tick_n(2)
+    let high = said(mut s, "high")
+    s.want(high.len() == 1 and number(high[0], 1) > 100.5, "it's thrown up: {high}")
+
+    s.stop()
+    s.listen()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

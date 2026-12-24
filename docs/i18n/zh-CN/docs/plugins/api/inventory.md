@@ -264,7 +264,7 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.23 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 516 | 1.25 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -282,7 +282,7 @@ int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 525 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+| 525 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -300,7 +300,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 526 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+| 526 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -318,7 +318,7 @@ int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 527 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+| 527 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -336,7 +336,7 @@ int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 528 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+| 528 | 1.25 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -358,7 +358,7 @@ int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 529 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+| 529 | 1.25 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -376,7 +376,7 @@ int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 530 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+| 530 | 1.25 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -395,7 +395,7 @@ int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 531 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+| 531 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -413,7 +413,7 @@ int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 532 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+| 532 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -432,7 +432,7 @@ int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 533 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+| 533 | 1.25 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -452,7 +452,7 @@ int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t prop
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 537 | 1.23 | server | 无 | `core` | 不绑定协议版本 |
+| 537 | 1.25 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -470,7 +470,7 @@ int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 538 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -489,7 +489,7 @@ int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t it
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 548 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+| 548 | 1.25 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -509,7 +509,7 @@ int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 620 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 620 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -527,7 +527,7 @@ int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 621 | 1.23 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 621 | 1.25 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -545,7 +545,7 @@ int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 622 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+| 622 | 1.25 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

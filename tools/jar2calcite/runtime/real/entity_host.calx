@@ -1,10 +1,10 @@
 module jrt.entity_host
 
-import calcite.{Entity, EntitySnapshot, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Vec3}
+import calcite.{Entity, EntitySnapshot, Location, REGISTRY_ENTITY_TYPE, RegistryEntry, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, Vec3}
 import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
 import jrt.bodies.{AttributeChange, AttributeState, Blow, Body, Found, Hurt, Modifier, RayHit, Seen, Times, changed, merged, respawn_in, saved_attribute, tag_at, tag_of, tag_uuid, times_in, uuid_tag, with_attribute}
-import jrt.host.{Host, theirs}
+import jrt.host.{Host, ToShow, theirs}
 import jrt.outside.{Place, Uuid}
 import jrt.potions.{effect_tag, tag_effect}
 import jrt.stack.{Effect}
@@ -59,10 +59,49 @@ fn decimal(t: Tag, key: str, other: f64) -> f64 {
 /// Has an entity do or be something, and gives what the server says came of it: `none` where it
 /// refused, and an empty compound where there's nothing to say or it's done later.
 pub fn act(h: mut Host, who: Uuid, what: str, fields: List<(str, Tag)>) -> Tag? {
-    return act_with(mut h, who, what, compound(fields))
+    let with = compound(fields)
+    if waits_to_show(mut h, who, what, none, with) {
+        return some(compound([]))
+    }
+    return act_with(mut h, who, what, with)
 }
 
-fn act_with(h: mut Host, who: Uuid, what: str, with: Tag) -> Tag? {
+// Whether only a player's client hears of it, so Java may ask for it in a call about a packet too.
+fn is_on_screen(what: String) -> bool {
+    return match what {
+        "show_tile" | "show_block" | "show_blocks" | "show_event" | "show_level_event" | "show_health" | "show_hurt" | "show_equipment" | "show_effect" | "show_crack" => true,
+        "show_dialog" | "show_links" | "show_map" | "hurt_look" | "stop_sound" | "completions" | "add_pack" | "remove_pack" | "transfer" | "store_cookie" => true,
+        _ => false,
+    }
+}
+
+// Whether that's kept for a later call, since the server doesn't have it in this one.
+fn waits_to_show(h: mut Host, who: Uuid, what: String, other: Uuid?, with: Tag) -> bool {
+    if not is_on_screen(what) {
+        return false
+    }
+    let p = h.here(who) else return false
+    if not h.shows_later(some(who)) {
+        let err(e) = h.ctx().player_entity(p) else return false
+        if e.code != STATUS_WRONG_SCOPE { return false }
+    }
+    h.show_later(some(who), ToShow.Act(who, what.copy(), other, with.copy(), show_act), to_bytes(with).len())
+    return true
+}
+
+fn show_act(h: mut Host, who: Uuid, what: String, other: Uuid?, with: Tag) {
+    if waits_to_show(mut h, who, what, other, with) {
+        return
+    }
+    var all = with.copy()
+    if let whom = other {
+        let e = handle(h, whom) else return
+        if let Compound(m) = mut all { m.insert("entity", long(e.raw)) }
+    }
+    _ = act_with(mut h, who, what, all)
+}
+
+fn act_with(h: mut Host, who: Uuid, what: String, with: Tag) -> Tag? {
     let e = handle(h, who) else return none
     match h.ctx().entity_act(e, what, to_bytes(with)) {
         ok(bytes) => {
@@ -88,6 +127,9 @@ pub fn name_word(h: mut Host, who: Uuid, word: String, other: Uuid) -> bool {
 }
 
 pub fn act_on(h: mut Host, who: Uuid, what: str, other: Uuid, fields: List<(str, Tag)>) -> Tag? {
+    if waits_to_show(mut h, who, what, some(other), compound(fields)) {
+        return some(compound([]))
+    }
     let e = handle(h, other) else return none
     var all = fields.copy()
     all.push(("entity", long(e.raw)))
@@ -607,11 +649,13 @@ pub fn strike(h: mut Host, who: Uuid, whom: Uuid) -> bool {
 }
 
 pub fn walk(h: mut Host, who: Uuid, to: (f64, f64, f64)?, speed: f64) -> bool {
-    var fields: List<(str, Tag)> = [("speed", Tag.Float(f32.nearest(speed)))]
+    var fields: List<(str, Tag)> = [("speed", Tag.Double(speed))]
     if let p = to {
         fields.push(("to", list_of(p)))
     }
-    return act(mut h, who, "walk", fields) != none
+    let said = act(mut h, who, "walk", fields) else return false
+    // Whether there's a way there.
+    return if let goes = said.get("goes") { (goes.as_int() ?? 0) != 0 } else { true }
 }
 
 pub fn look_at(h: mut Host, who: Uuid, at: (f64, f64, f64)) -> bool {
@@ -644,21 +688,15 @@ pub fn ray(h: Host, world: String, from: (f64, f64, f64), toward: (f64, f64, f64
 }
 
 pub fn own_time(h: mut Host, who: Uuid, mode: i32, ticks: i32) -> bool {
-    let p = h.here(who) else return false
-    let done = abi.player_set_time(h.token, p.raw, mode, ticks)
-    return h.did("a player's own time", done)
+    return h.own_time(who, mode, ticks)
 }
 
 pub fn own_weather(h: mut Host, who: Uuid, weather: i32) -> bool {
-    let p = h.here(who) else return false
-    let done = abi.player_set_weather(h.token, p.raw, weather)
-    return h.did("a player's own weather", done)
+    return h.own_weather(who, weather)
 }
 
 pub fn open_book(h: mut Host, who: Uuid, book: Tag) -> bool {
-    let p = h.here(who) else return false
-    let done = abi.player_open_book(h.token, p.raw, to_bytes(book))
-    return h.did("a book", done)
+    return h.open_book(who, book)
 }
 
 pub fn explode(h: mut Host, world: String, at: (f64, f64, f64), power: f32, fire: bool, breaks: bool, source: Uuid?) -> bool {

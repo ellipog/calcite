@@ -16,20 +16,21 @@ import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe}
 import test.support.hostile.{Rig, answer, leave_heard, load_vanilla_data, packet, stopped, use_on}
-import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+import test.support.plugin_fixture.{all_logged, build_plugin, fixture_runtimes, recorded_server}
 import world.pos.{BlockPos}
 
 /// It's told what to do by commands nobody has, so it registers none and the players' commands are Minecraft's.
 const RIGHTS: str = ##"
-import calcite.{AbiError, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.{AbiError, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, output, recall, remember, to_bytes, u64_le}
 import std.nbt.{Tag}
 
-@plugin(id: "rights", api: "1.23")
+@plugin(id: "rights", api: "1.25")
 pub struct Rights {
     asked: Asked
     told: Told
+    levelled: Levelled
 }
 
 /// The server asks about a node it wasn't told of.
@@ -48,20 +49,36 @@ impl Part for Asked {
 
 @on("unknown_command")
 pub fn told(token: u64, event: Event) ! AbiError {
-    let line: String? = event.get("command")
-    let words = (line ?? "").split(" ").map(|w| String(w))
+    let Tag.String(line) = event.fields["command"] else return
+    let words = line.split(" ")
     let ctx = GlobalCtx { token: token }
     if words[0] == "rights" {
         var nodes = LinkedMap<String, Tag>()
         for word in words[2..] {
-            if let (node, has) = word.split_once("=") { nodes.insert(String(node), Tag.Byte(if has == "1" { 1 } else { 0 })) }
+            if let (node, has) = word.split_once("=") { nodes.insert(node, Tag.Byte(if has == "1" { 1 } else { 0 })) }
         }
         try ctx.player_set_permissions(try ctx.player_by_name(words[1]), to_bytes(Tag.Compound(nodes)))
     } else if words[0] == "rights-ask" {
         try ctx.permission_answers(words[1] == "on")
     } else if words[0] == "rights-answer" {
         try remember(token, "answer {words[1]}", if words[2] == "1" { 1 } else { 0 })
+    } else if words[0] == "rights-follow" {
+        try remember(token, "follow", 1)
     }
+}
+
+/// Once it's told to, what it says of a player goes by whether they're an operator.
+@on("player_op_change")
+pub fn levelled(token: u64, event: Event) ! AbiError {
+    let ctx = GlobalCtx { token: token }
+    let Tag.Int(had) = event.fields["old_level"] else return
+    let Tag.Int(has) = event.fields["new_level"] else return
+    if recall(token, "follow") != some(1) { return }
+    try ctx.log(LOG_LEVEL_INFO, "Steve goes from {had} to {has}")
+    var nodes = LinkedMap<String, Tag>()
+    nodes.insert(String("minecraft.admin.command_feedback"), Tag.Byte(if has > 0 { 1 } else { 0 }))
+    nodes.insert(String("minecraft.command.me"), Tag.Byte(if has > 0 { 0 } else { 1 }))
+    try ctx.player_set_permissions(try ctx.player_by_name("Steve"), to_bytes(Tag.Compound(nodes)))
 }
 "##
 
@@ -70,8 +87,9 @@ const ASKS: str = ##"
 import calcite.{AbiError, CALL_KIND_COMMAND, GlobalCtx, LOG_LEVEL_INFO}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, Part, Text, command_spec, reply}
+import std.nbt.{Tag}
 
-@plugin(id: "asks", api: "1.23")
+@plugin(id: "asks", api: "1.25")
 pub struct Asks {
     shop: Shop
     told: Told
@@ -81,7 +99,7 @@ pub struct Shop {}
 
 impl Part for Shop {
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        _ = (target, data)
+        _ = (target, data.len())
         if kind != CALL_KIND_COMMAND { return none }
         reply(GlobalCtx { token: token }, Text.plain("the shop is open"), false)!
         return some(0)
@@ -90,11 +108,11 @@ impl Part for Shop {
 
 @on("unknown_command")
 pub fn told(token: u64, event: Event) ! AbiError {
-    let line: String? = event.get("command")
-    let words = (line ?? "").split(" ").map(|w| String(w))
+    let Tag.String(line) = event.fields["command"] else return
+    let words = line.split(" ")
     let ctx = GlobalCtx { token: token }
     if words[0] == "asks" {
-        let may = try ctx.permission_check(try ctx.player_by_name(words[1]), words[2])
+        let may = if try ctx.permission_check(try ctx.player_by_name(words[1]), words[2]) { 1 } else { 0 }
         try ctx.log(LOG_LEVEL_INFO, "{words[2]} is {may}")
     } else if words[0] == "asks-shop" {
         _ = try ctx.command_add(command_spec([String("shop")], [], 0, String("asks.shop"), "global"))
@@ -118,7 +136,8 @@ impl Game {
     }
 
     fn listen(mut self) {
-        for e in self.rig.server.take_logs() { self.logged.push(e.message.copy()) }
+        let more = all_logged(mut self.rig.server)
+        self.logged.extend(more)
     }
 
     fn console(mut self, line: String) {
@@ -262,6 +281,47 @@ fn others(g: mut Game) {
     g.console("rights Steve")
 }
 
+// Another operator level can mean other permissions: what was answered is forgotten, and what a plugin says as it
+// hears of it counts for the commands sent then and for who's told of `/op` itself.
+fn levels(g: mut Game) {
+    g.console("rights Steve")
+    g.console("rights-ask on")
+    g.console("rights-answer asks.level 1")
+    g.console("asks Steve asks.level")
+    g.console("rights-answer asks.level 0")
+    g.console("asks Steve asks.level")
+    g.console("op Steve")
+    g.console("asks Steve asks.level")
+    let said = g.logged.filter(|l| l.contains("asks.level is ")).map(|l| l[l.find("asks.level is ")!..].copy())
+    assert(said == ["asks.level is 1", "asks.level is 1", "asks.level is 0"], "answers before and after `/op`: {said}")
+    g.console("deop Steve")
+    g.console("rights-ask off")
+
+    g.console("rights-follow")
+    g.console("rights Steve minecraft.admin.command_feedback=0")
+    for op in [true, false, true, false] {
+        g.rig.tick_n(10)
+        _ = g.sent()
+        g.rig.console(if op { "op Steve" } else { "deop Steve" })
+        g.rig.tick_n(1)
+        let packets = g.sent()
+        let list_at = packets.position(|p| p.0 == "commands") ?? panic("op {op}: no commands are sent")
+        var r = Reader.new(packets[list_at].1.copy())
+        let shown = ClientboundCommands.read(mut r)!
+        assert((named(shown, "gamemode") != none) == op and (named(shown, "me") != none) == not op, "op {op}: the commands sent are those of before")
+        assert(packets.filter(|p| p.0 == "commands").len() == 1, "op {op}: they're sent more than once")
+        let told_at = packets.position(|p| p.0 == "system_chat")
+        assert((told_at != none) == op, "op {op}: Steve is told of it, {told_at}")
+        if let at = told_at { assert(at > list_at, "Steve is told of it before the commands come") }
+    }
+    g.listen()
+    let went = g.logged.filter(|l| l.contains("Steve goes from "))
+    assert(went.len() == 4 and went[0].contains("from 0 to 4") and went[1].contains("from 4 to 0"), "{went}")
+    // One of level 4 stays that.
+    g.console("deop Steve")
+    assert(g.logged.filter(|l| l.contains("Steve goes from ")).len() == 4, "nothing changed")
+}
+
 const UNKNOWN: str = "command.unknown.command"
 
 fn named(all: ClientboundCommands, name: str) -> CommandNode? {
@@ -361,7 +421,7 @@ fn exercise(dir: String, runtime: String) {
     let lines = g.logged.filter(|l| l.contains("asks.") and not l.contains("issued"))
     for want in wanted {
         while from < lines.len() and not lines[from].contains(want) { from += 1 }
-        assert(from < lines.len(), "the log hasn't {want} in its place:\n{all}")
+        assert(from < lines.len(), "the log hasn't {want} in its place:\n{all}\nof\n{g.logged.join("\n")}")
         from += 1
     }
     assert(lines.filter(|l| l.contains("asked for")).len() == 2, "it's asked again:\n{all}")
@@ -381,6 +441,7 @@ fn exercise(dir: String, runtime: String) {
     g.console("rights Steve")
     assert(g.commands().0 == before, "taken back with a plugin's command there, the commands aren't the same bytes")
     others(mut g)
+    levels(mut g)
     stopped(mut g.rig)
     println(runtime)
 }
@@ -403,7 +464,7 @@ fn exercise_strict(dir: String, runtime: String) {
     g.console("asks Steve minecraft.command.op")
     assert(g.logged.any(|l| l.contains("minecraft.command.op is 1")), "another plugin's check: {g.logged}")
     g.console("rights Steve minecraft.command.op=1 minecraft.command.weather=1")
-    let told = g.logged.filter(|l| l.contains("session_op"))
+    let told = g.logged.filter(|l| l.contains("gave a player Minecraft commands"))
     assert(told.len() == 1 and told[0].contains("Plugin rights gave a player Minecraft commands (minecraft.command.op, minecraft.command.stop, minecraft.command.time)") and told[0].contains("plugins/capabilities.toml"), "the log: {told}")
 
     // One that has `session_op`, and what the other takes away again.
@@ -436,7 +497,7 @@ pub fn main() {
         } else {
             for (id, code) in [("rights", String(RIGHTS)), ("asks", String(ASKS)), ("grants", RIGHTS.replace("rights", "grants"))] {
                 let asks = if id == "grants" { "\"events\", \"player_admin\", \"session_op\"" } else { "\"commands\", \"events\", \"persistence\", \"player_admin\"" }
-                assert(build_plugin(dir.copy(), id, code.copy(), asks, runtime == "wasm", "1.23"), "building {id} needs calx")
+                assert(build_plugin(dir.copy(), id, code.copy(), asks, runtime == "wasm", "1.25"), "building {id} needs calx")
             }
         }
         if let root = variable(publish) {

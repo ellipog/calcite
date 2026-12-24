@@ -1216,13 +1216,32 @@ int32_t calcite_v1_player_sound(uint64_t ctx, uint64_t player, const uint8_t* so
 
 成功時は 0 を返します。
 
+## player_move_by
+
+プレイヤーを、いるワールドの中で指定した距離だけ動かします。`/tp @s ~100 ~ ~` と同じです。クライアントはその時点の自分の位置に距離を足し、歩く動きも視点もそのまま続けます。`player_teleport` ではどちらも止まります。それ以外は `player_teleport` と同じです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 424 | 1.24 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `by` | [`layout:Vec3`](types.md#vec3) | 各軸に沿った距離。 |
+
+成功時は 0 を返します。
+
 ## players_known
 
 オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 514 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 514 | 1.25 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1236,7 +1255,7 @@ int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 520 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 520 | 1.25 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1255,7 +1274,7 @@ int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 521 | 1.23 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 521 | 1.25 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1276,7 +1295,7 @@ int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, cons
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.23 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 534 | 1.25 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1295,7 +1314,7 @@ int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slo
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 535 | 1.25 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1314,7 +1333,7 @@ int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t*
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.23 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 536 | 1.25 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1334,7 +1353,7 @@ int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 546 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 546 | 1.25 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1352,7 +1371,7 @@ int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 547 | 1.23 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 547 | 1.25 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);

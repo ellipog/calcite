@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.25")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -180,7 +180,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | アクション | 内容 | 受け取るもの |
 | --- | --- | --- |
 | `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
-| `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。`register` は、その種類のエンティティが持たない属性を、属性自体の既定値で与えます。 |
+| `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。`register` は、その種類のエンティティが持たない属性を、属性自体の既定値で与えます。すでに持っている属性は初期状態に戻ります。 |
 | `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。`told` を付けると、そのプラグイン自身の `"entity_damage"` ハンドラーは実行されません。 |
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
@@ -190,7 +190,16 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
 | `target`、`attack` | モブに何かを狙わせるか、1 回攻撃させます。 | `to`。`target` で省略すると、狙うのをやめます。 |
-| `walk` | モブをどこかへ歩かせます。 | `to` と `speed`。`to` がなければ止まります。 |
+| `shoot` | 撃ったり投げたりするモブに、次の番で誰かへ撃たせます。 | `entity` と、弓を引く強さの `power`。省くと 1。 |
+| `blink` | エンダーマンをテレポートさせます。`moved` を返します。 | 誰かの近くへ行かせる `entity`。省くと 32 ブロック以内のどこか。 |
+| `burst` | 投げられたポーションやウィンドチャージを、その場ではじけさせます。その後それは消えます。 | |
+| `sleep`, `wake` | 村人をベッドに寝かせるか、起こします。`slept` か `woken` を返します。 | `pos`、ベッドのブロック。 |
+| `drink` | ウィッチにポーションを飲ませます。 | `item`。 |
+| `swallow`, `ignite_cube` | 硫黄キューブにアイテムを飲み込ませるか、持っているブロックに火をつけます。`did` を返します。 | `item`、または `soon`。1 なら導火線が短くなります。 |
+| `disturb` | 誰にも怒っていないウォーデンに、ブロックを調べに行かせます。 | `pos`。 |
+| `rouse` | クリーキングをプレイヤーに向けて動き出させるか、また止まらせます。 | `entity`、または何もなし。 |
+| `school` | タラ、サケ、熱帯魚に別の魚を追わせるか、やめさせます。 | `entity`、または何もなし。 |
+| `walk` | モブをどこかへ歩かせます。 | `to` と `speed`。`to` がなければ止まります。道があるかどうかを `goes` で返します。 |
 | `look` | モブにどこかを見させます。 | `at`。`turn` は 1 ティックに回る最大の角度、`tilt` は頭を傾ける最大の角度です。 |
 | `use` | 手に持っているものを使わせます。 | `start`、`stop`、`finish` のいずれかの `do`、`hand`、残り時間の `ticks`。 |
 | `wear` | 持っているものや着ているものを、使ったときと同じように消耗させます。 | `amount` と `slot`（0 利き手、1 もう一方の手、2 から 5 足から頭、6 胴体、7 鞍）。 |
@@ -198,12 +207,12 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `shear` | モブの毛などを刈り、出るはずのものを落とさせます。 | |
 | `zombify` | 村人を村人ゾンビにします。その `uuid` を返します。 | |
 | `trades` | 村人が売るものを変えます。増えた取引の数 `added` を返します。 | `do` は `restock`、価格だけを計算し直す `demand`、`add`、`levels` のいずれか。`amount` はそのレベルの取引の数か、上げるレベルの数。`make` は、まだ誰にも聞かれていない村人か行商人に、売るものを今作らせます。`added` はその取引の数です。 |
-| `memory` | 脳を持つモブに何かをずっと覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。 |
-| `trades` | 村人が売るものを変えます。増えた取引の数 `added` を返します。 | `do` は `restock`、価格だけを計算し直す `demand`、`add`、`levels` のいずれか。`amount` はそのレベルの取引の数か、上げるレベルの数。 |
 | `memory` | 脳を持つモブに何かを覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。`ticks` は覚えている長さで、省くとずっと覚えています。 |
 | `combat` | プレイヤーやモブが今の戦いで受けたダメージの記録を変えます。死亡メッセージはこの記録から作られます。 | `reset` を 1 にするとすべて忘れます。`entries` は代わりに残す記録、`add` は追加する 1 件で、どれも `get_combat` と同じ形です。 |
-| `goals_out` | 読み込まれている間、モブからゴールを取り除きます。`name` のもの、`controls` のどれかを使うもの、またはすべてです。 | `get_goals` と同じ `name` と、`controls`（1 移動、2 視線、4 ジャンプ、8 標的の合計）。 |
-| `goal` | プラグイン自身が動かすゴールのために、モブのゴールの中に場所を取ります。`wants` で操作を持っている間、`priority` の数がより大きいゴールはその操作を得られません。 | プラグインが選ぶ番号 `id`、`priority`、`controls`、`wants`。`gone` で場所を手放します。 |
+| `goals_out` | 読み込まれている間、モブからゴールを取り除きます。`name` のもの、`controls` のどれかを使うもの、またはすべてです。 | `get_goals` と同じ `name` と、`controls`（1 移動、2 視線、4 ジャンプ、8 標的の合計）。`priority` を付けると、その優先度のものだけです。 |
+| `goal` | プラグイン自身が動かすゴールのために、モブのゴールの中に場所を取ります。`wants` で操作を持っている間、`priority` の数がより大きいゴールはその操作を得られません。 | プラグインが選ぶ番号 `id`、`priority`、`controls`、`wants`。`gone` で場所を手放します。`firm` は、動いている間ほかのゴールに操作を取らせません。`name` を付けると、`PanicGoal` のような Minecraft 自身のゴールになり、サーバーが動かします。`speed`、`interval`、`chance`、`distance`、`up`、`within`、`of` と、はい・いいえの `level`、`checks_idle`、`follows_unseen`、`alerts`、`must_see` から作られます。`of` は探す種類のリストで、`mobs` はすべてです。 |
+| `move` | 途中のブロックが許すところまで、モブをすぐに動かします。 | 3 つの double の `by`。 |
+| `travel` | モブを自身の tick と同じように、`speed` に従って水中や空中で、段差も上りながら動かします。 | 3 つの double の `by`。横、上、前の順です。 |
 
 プレイヤー用のもの：
 
@@ -255,7 +264,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `stop_sound` | 音を止めます。 | `sound` と `category`。 |
 | `game_event` | 雨などのゲームイベント。 | `event` と `param`。 |
 
-`world_act` で何かを行うものは `explode` だけです。`at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。
+`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まります。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。
 
 ### 参照 {#looks}
 
@@ -267,7 +276,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_state` | [状態の語](#states)のうち、それが持つもの。 | 語のリスト `of`。 |
 | `get_synced` | クライアントが持つ値ごとのバイト配列 `values`。順に、値の ID、既定値と違えば 1、同じなら 0、続いて `set_entity_data` と同じ形のシリアライザーの ID と値。 | |
 | `get_path` | モブがたどっている経路、または見つけるはずの経路。各点の `x`、`y`、`z` を並べた整数配列 `nodes`、次に向かう点 `next`、そこまで届くかの `reached`。なければ空です。 | `to` と、何ブロック手前でよいかの `reach`。 |
-| `get_goals` | `goals`。モブのゴールごとの compound で、`name`、またはプラグイン自身のものなら `id`、そして `priority`、`controls`、`running`。 | |
+| `get_goals` | `goals`。モブのゴールごとの compound で、`name`、またはプラグイン自身のものなら `id`、そして `priority`、`controls`、`running`。`targets` は、モブが狙う相手を選ぶゴールかどうかです。これらと並ぶ `chooses` は、次の tick でゴールが始まったり止まったりするかどうかで、1 tick おきにそうなります。 | |
+| `get_dig` | スニッファーについて。`can` は今いる場所で掘れるかどうか、`at` は掘れそうなブロックで、毎回変わり、見つからなければ省かれます。 | `at` には `finds` を 1。 |
 | `get_memory` | `value`。モブの脳がその名前で覚えているもので、何もなければ省かれます。 | `name`。 |
 | `get_combat` | プレイヤーやモブの今の戦い。`entries` は受けたダメージで、古いものが先です。`type` はダメージタイプ、`cause` と `direct` は与えた相手と実際に当たったものの UUID、`amount` は量、`distance` は落ちていた距離、`fall` は何から落ちたかで、`generic`、`ladder`、`vines`、`weeping_vines`、`twisting_vines`、`scaffolding`、`other_climbable`、`water` のどれかです。`significant` はその中で最もひどい落下の位置、`hurting` は戦いが続いているか、`fighting` は相手がいるか、`duration` は続いているティック数、`last` は最後のダメージを受けたときの年齢、`falling` は今落ちるとしたら何から落ちるかです。 | `message` を付けると、今死んだ場合の `message` も返ります。 |
 | `get_reward` | `experience`。モブが今落とす経験値です。一部は毎回ランダムに決まります。 | |
@@ -295,18 +305,18 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 ### 状態の語 {#states}
 
-アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。保存はされません。エンティティが持たない語は無視され、参照では省かれます。
+アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。次の語を除いて、保存はされません: `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`。これらは一度変更されると、エンティティとともに、`Bukkit.Aware` のような Paper での名前で保存されます。エンティティが持たない語は無視され、参照では省かれます。リスポーンしたプレイヤーは次の語を保ちます: `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`。
 
 はいといいえは 1 と 0 です。別のエンティティは、アクションではハンドル、なしなら 0、参照では UUID で、いなければその語は省かれます。
 
 | 対象 | 語 |
 | --- | --- |
-| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 |
-| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
-| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手。 |
-| モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。 |
-| モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` と `head_yaw` は体と頭の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
-| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 |
+| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。`full_regen_every` は満腹の人が回復する間隔のティック数で、通常は 10。`regen_every` は満腹に少し足りない人の間隔で、通常は 80。`starve_every` は空腹で次にダメージを受けるまでの間隔で、通常は 80。`hurt_yaw` は最後に受けた攻撃の来た向きで、向いていた方向からの角度です。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 |
+| プレイヤー、モブ、防具立て | `most_air` は息を止めていられるティック数。`collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
+| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手、`can_be_shot` は飛び道具が当たるかどうか、`lets_through` はそれでも火の玉が通り抜けるかどうか。`ticks_itself` を 0 にするとサーバーは tick せず、プラグインが変えるまでそのままです。`step_height` は上れる段差の高さで、生き物では代わりに属性が決めます。 `friction` を 0 にすると空気や地面で減速せず、1 にすると必ず減速し、-1 で種類ごとの動きになります。アイテムは水平方向の速さだけを保ち、トロッコには効きません。 `needs_sync`は1にすると、このティックのうちに動きをクライアントへ伝えます。参照のみ：`was_at`は最後のティックが始まったときにいた場所（double 3つ）、`collided`はそのときぶつかったものの合計で、壁が1、上か下にあるものが2、地面が4です。 |
+| モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。`moves_to` はまっすぐ向かう先と速さで、4 つの double です。空のリストで止まります。`behaviors` は頭脳にすることがあるかどうかで、0 ですべて取り除きます。変更専用: `strafes` は前と横に動く量で 2 つの float、`jumps` は 1 でジャンプさせます。読み取り専用: `moves` と `looks` はまっすぐ向かっているか、どこかを見ているか、`looks_to` は見ている先です。 |
+| モブ、防具立て | `arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` と `head_yaw` は体と頭の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。`forwards`、`sideways`、`upwards` は進もうとする向きで、`speed` はその速さです。`travels` を 0 にすると、向きは決めても自分では動きません。`travel` で動かすプラグインのためのものです。`hurt_ticks` はあとどれだけ傷ついて見えるか。`steps_heard` を 0 にすると足音が消えます。変更専用は、足音にする音の `step_sound`。読み取り専用は、音のない歩数の `steps`。 `fire_immune` と `fall_immune` は火と落下が効かないかどうかです。 |
+| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`、`sunlight` は燃える種類だとしたら 1 tick で日光に焼かれる確率です。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。変更専用は `ambient_sound`、`hurt_sound`、`death_sound` で、元の音の代わりにする音の ID です。空の文字列なら無音です。 `goes_in_peaceful` はピースフルで世界から消えるかどうかで、-1 なら種類のとおりです。 |
 | ウマの仲間 | `rearing`。`most_temper` は気性の上限で、100、ラマは 30。 |
 | ラマ | ついて行く相手 `caravan_head` と、ついて来る相手 `caravan_tail`。 |
 | ブタ、ストライダー | `boost_ticks` は加速が続く時間、`boosted_ticks` はそのうち過ぎた分。ストライダーには `shivering` もあります。 |
@@ -317,14 +327,17 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 村人、行商人 | `unhappy` は首を振るティック数。 |
 | アレイ | `dancing` と `can_duplicate`。`keeps_dancing` を 1 にすると、ジュークボックスがなくても踊り続けます。`jukebox` は、合わせて踊っているジュークボックスの場所で、3 つの int の配列。 |
 | 刈り取れるモブ | 読み取り専用は、いま刈り取れるものがあるかどうかの `shearable`。 |
-| スライム、マグマキューブ、サルファーキューブ | `wanders` を 0 にすると、誰も狙っていない間はその場にとどまります。 |
+| スライム、マグマキューブ、硫黄キューブ | `wanders` を 0 にすると、誰も狙っていない間はその場にとどまります。 |
 | 行商人 | `drinks_potions` と `drinks_milk` を 0 にすると、それを飲みません。 |
 | アルマジロ | `pose`: 0 通常、1 丸まる途中、2 おびえている、3 戻る途中。 |
 | スニッファー | `pose`: 0 通常、1 ごきげん、2 においを感じる、3 においをかぐ、4 探す、5 掘る、6 起き上がる。 |
 | 銅のゴーレム | `pose`: 0 通常、1 アイテムを取る、2 見つからない、3 アイテムを置く、4 置けない。 |
 | ウーパールーパー | `playing_dead`。 |
 | コウモリ | 3 つの int の配列 `flies_to`。 |
-| ミツバチ | `rolling` と、刺してからの時間 `sting_ticks`。 |
+| ミツバチ | `rolling` と、刺してからの時間 `sting_ticks`。 `keeps_rolling` は、1 で回らせ、0 で回らせず、-1 でハチに任せます。 |
+| 硫黄キューブ | 見るだけ: `can_explode`、爆発するものを持っていて、まだ火がついていないか。 |
+| ファントム | 見るだけ: `came_for`、自分から狙って来たプレイヤーの UUID。 |
+| タラ、サケ、熱帯魚 | 見るだけ: `school_size` と `school_most`、群れの数とその上限。`school_leader`、誰を追って泳ぐか。 |
 | ラクダ | `dashing`。 |
 | イルカ | 3 つの int の配列 `treasure`。 |
 | カエル | 舌で狙う相手 `tongue_target`。 |
@@ -335,7 +348,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | クリーパー | `swell` は爆発までの進み具合で、0 が始まる前、30 が爆発。`igniter` は火をつけた相手の UUID で、保存される形。 |
 | エンダーマン | `screaming` と `stared_at`。 |
 | ガスト、ヴェックス | `charging`。 |
-| ガーディアン | `moving` と、ビームの相手 `beam_target`。 |
+| ガーディアン | `moving` と、ビームの相手 `beam_target`。 `beam_ticks` はビームがダメージを与えるまでの進み具合で、-10 から 80、エルダーガーディアンでは 60 までです。 |
 | ピグリン | `charging_crossbow` と `dancing`。`barter_items` と `loved_items` は、ゲーム本来のものに加えて物々交換に応じるアイテムと欲しがるアイテムの ID のリストで、一緒に保存されます。変更専用は、今から踊る長さの `dance_ticks`。 |
 | ゾンビ | `drowning` は、ドラウンドになる途中で震えているかどうか。 |
 | 襲撃者 | `celebrating`。 |

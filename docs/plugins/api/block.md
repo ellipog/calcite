@@ -360,7 +360,7 @@ The biome, the light, the redstone signals and the climate of a block, and wheth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.23 | region, server, live | none | `core` | version-resilient |
+| 582 | 1.25 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -376,11 +376,11 @@ Result: [`layout:BlockLook`](types.md#blocklook). What it's like.
 
 ## block_act
 
-Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something else than what's here.
+Does something to a block as the game does it, when the step that made the call ends, in turn with the blocks the call sets. Returns what `block_set` does, and `bad_argument` for something else than what's here. Without `console`, `data` returns `denied` for the blocks `block_entity_nbt_merge` does.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.23 | region, server, live | `world_write` | `core` | version-resilient |
+| 583 | 1.25 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ What a block would drop if it were broken, without breaking it. What's left to c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.23 | region, server, live | none | `core` | version-resilient |
+| 584 | 1.25 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ The outline of a block state, as a player who looks at it sees it. `block_facts`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.23 | server | none | `core` | version-resilient |
+| 590 | 1.25 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Does what setting the block that's there with `flags` would do, without setting 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.23 | region, server, live | `world_write` | `core` | version-resilient |
+| 623 | 1.25 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

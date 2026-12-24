@@ -6,12 +6,13 @@ import jrt.classes.{BYTE_ARRAY, CRAFT_MAP_CANVAS, CRAFT_MAP_RENDERER, CRAFT_MAP_
 import jrt.data.{Data}
 import jrt.entity_host.{act}
 import jrt.enums_bukkit.{constant_at}
-import jrt.events.{new_event}
+import jrt.events.{ASYNC, is_heard, new_event}
 import jrt.game.{listed, log_thrown, name_in, named_in, need, set_listed}
 import jrt.happenings.{Happening}
 import jrt.images.{height, width}
 import jrt.item_meta.{put_part}
 import jrt.items.{component_tag, new_tag_text, tag_component}
+import jrt.jobs.{is_server_thread}
 import jrt.legacy.{section_component}
 import jrt.locations.{block_spot}
 import jrt.map_colors.{SIDE, colors_of, get_shade, match_color}
@@ -37,6 +38,9 @@ const RENDERERS: usize = 0
 const CANVASES: usize = 1
 const MAP: usize = 0
 const DRAWN: usize = 1
+const TOLD: usize = 2
+// How many pixels changed on its canvases so far, which wraps.
+const CHANGES: usize = 3
 
 // What a renderer has.
 const CONTEXTUAL: usize = 0
@@ -101,7 +105,8 @@ pub fn get_map(vm: mut Vm, _this: Ref, map: i32) -> Ref {
     return view_of(mut vm, map)
 }
 
-/// About the world's spawn, as large as a map a player makes and zooms out three times.
+/// About the world's spawn, as large as a map a player makes and zooms out three times. The plugin's own
+/// listeners hear of it before the call returns, and the server tells the other plugins.
 //@ org/bukkit/Server.createMap(Lorg/bukkit/World;)Lorg/bukkit/map/MapView;
 pub fn create_map(vm: mut Vm, _this: Ref, world: Ref) -> Ref ! Thrown {
     try need(mut vm, world, "World cannot be null")
@@ -114,7 +119,19 @@ pub fn create_map(vm: mut Vm, _this: Ref, world: Ref) -> Ref ! Thrown {
     made.insert("z", Tag.Int(z))
     made.insert("scale", Tag.Int(3))
     let map = vm.host.map_change(Tag.Compound(made)) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The map couldn't be made")
-    return view_of(mut vm, map)
+    let view = view_of(mut vm, map)
+    if is_heard(mut vm, MAP_INITIALIZE_EVENT) {
+        vm.put_i(view, TOLD, 1)
+        tell_of(mut vm, view)
+    }
+    return view
+}
+
+fn tell_of(vm: mut Vm, view: Ref) {
+    let event = new_event(mut vm, MAP_INITIALIZE_EVENT, NULL)
+    vm.put_r(event, 1, view)
+    if not is_server_thread(mut vm) { vm.put_i(event, ASYNC, 1) }
+    _ = tell(mut vm, event)
 }
 
 //@ org/bukkit/craftbukkit/map/CraftMapView.getId()I
@@ -147,7 +164,7 @@ fn change(vm: mut Vm, this: Ref, act_name: str, what: str, to: Tag) ! Thrown {
 //@ org/bukkit/craftbukkit/map/CraftMapView.isVirtual()Z
 pub fn is_virtual(vm: Vm, this: Ref) -> bool ! Thrown {
     let all = listed(vm, try vm.get_r(this, RENDERERS))
-    return not all.is_empty() and vm.class_at(all[0]) != CRAFT_MAP_RENDERER
+    return not all.is_empty() and (all[0] == NULL or vm.class_at(all[0]) != CRAFT_MAP_RENDERER)
 }
 
 //@ org/bukkit/craftbukkit/map/CraftMapView.getScale()Lorg/bukkit/map/MapView$Scale;
@@ -253,9 +270,10 @@ pub fn add_renderer(vm: mut Vm, this: Ref, renderer: Ref) ! Thrown {
     let list = try vm.get_r(this, RENDERERS)
     var all = listed(vm, list)
     if all.contains(renderer) { return }
-    try there(mut vm, renderer, "org.bukkit.map.MapRenderer.initialize(org.bukkit.map.MapView)", "renderer")
+    // Null is in the list by the time it's refused, as on Paper.
     all.push(renderer)
     set_listed(mut vm, list, all)
+    try there(mut vm, renderer, "org.bukkit.map.MapRenderer.initialize(org.bukkit.map.MapView)", "renderer")
     try (vm.hooks.start_renderer)(mut vm, renderer, this)
     try say_who_draws(mut vm, this)
 }
@@ -278,7 +296,7 @@ pub fn remove_renderer(vm: mut Vm, this: Ref, renderer: Ref) -> bool ! Thrown {
 
 // Tells the server once the plugin draws a map, and once only the game does again.
 fn say_who_draws(vm: mut Vm, view: Ref) ! Thrown {
-    let all = listed(vm, vm.peek_r(view, RENDERERS))
+    let all = listed(vm, vm.peek_r(view, RENDERERS)).filter(|r| r != NULL)
     let drawn = if all.len() == 1 and vm.class_at(all[0]) == CRAFT_MAP_RENDERER { 0 } else { 1 }
     if vm.peek_i(view, DRAWN) == drawn { return }
     vm.put_i(view, DRAWN, drawn)
@@ -345,6 +363,7 @@ fn drawn_for(vm: mut Vm, view: Ref, player: Ref, who: Uuid) -> (List<i8>, List<T
     for _ in 0..SIZE { out.push(0) }
     var icons: List<Tag> = []
     for renderer in listed(vm, vm.peek_r(view, RENDERERS)) {
+        if renderer == NULL { continue }
         let canvas = canvas_of(mut vm, view, renderer, who)
         let below = vm.peek_r(canvas, BELOW)
         vm.set_data(below, Data.Bytes(out.copy()))
@@ -401,10 +420,14 @@ fn show(vm: mut Vm, view: Ref, player: Ref, who: Uuid, whole: bool) ! Thrown {
     let icons_text = Tag.List(icons.copy()).to_snbt()
     var part = some((0, 0, SIDE, SIDE))
     var same_icons = false
-    if last == NULL {
+    let is_first = last == NULL
+    if is_first {
         last = vm.new_object(SENT_MAP)
         name_in(mut vm, all, key, last)
-    } else if not whole {
+    }
+    let so_far = vm.peek_i(view, CHANGES)
+    vm.put_i(last, 0, so_far)
+    if not is_first and not whole {
         part = changed(bytes_in(vm, vm.peek_r(last, 0)), colors)
         same_icons = (try vm.text(vm.peek_r(last, 1))) == icons_text
         if part == none and same_icons { return }
@@ -436,14 +459,22 @@ fn forget_the_gone(vm: mut Vm, all: Ref) ! Thrown {
     }
 }
 
+// Whether anything was drawn on a map since a player's own turn, as for another player who has it too. On
+// Paper they're drawn for again in the next tick then, and not only every fifth.
+fn is_stale(vm: mut Vm, view: Ref, who: Uuid) -> bool {
+    let all = kept_in(mut vm, SENT)
+    let last = named_in(vm, all, "{vm.peek_i(view, MAP)} {who.text()}")
+    return last != NULL and vm.peek_i(last, 0) != vm.peek_i(view, CHANGES)
+}
+
 /// Somebody has a map the plugin draws.
 //@on map_wanted +org/bukkit/map/MapRenderer +addRenderer +removeRenderer
 pub fn wanted(vm: mut Vm, e: Happening) {
     let who = e.player(vm, "player") else return
     let map = e.int("map") else return
     let whole = e.flag("whole")
-    if not whole and not e.flag("due") { return }
     let view = view_of(mut vm, map)
+    if not whole and not e.flag("due") and not is_stale(mut vm, view, who) { return }
     let player = player_ref(mut vm, who)
     if let err(why) = show(mut vm, view, player, who, whole) { log_thrown(mut vm, "ERROR", "Could not draw a map", why) }
 }
@@ -460,9 +491,11 @@ pub fn send_map(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
 pub fn ready(vm: mut Vm, e: Happening) {
     let map = e.int("map") else return
     let view = view_of(mut vm, map)
-    let event = new_event(mut vm, MAP_INITIALIZE_EVENT, NULL)
-    vm.put_r(event, 1, view)
-    _ = tell(mut vm, event)
+    if vm.peek_i(view, TOLD) != 0 {
+        vm.put_i(view, TOLD, 0)
+        return
+    }
+    tell_of(mut vm, view)
 }
 
 // Canvases.
@@ -490,7 +523,12 @@ fn is_on(x: i32, y: i32) -> bool {
 //@ org/bukkit/craftbukkit/map/CraftMapCanvas.setPixel(IIB)V
 pub fn set_pixel(vm: mut Vm, this: Ref, x: i32, y: i32, color: i8) ! Thrown {
     let pixels = try vm.get_r(this, PIXELS)
-    if is_on(x, y) { try vm.store_b(pixels, y * SIDE + x, i32(color)) }
+    if not is_on(x, y) or i8.wrap(try vm.load_b(pixels, y * SIDE + x)) == color { return }
+    try vm.store_b(pixels, y * SIDE + x, i32(color))
+    let view = vm.peek_r(this, VIEW)
+    if view == NULL { return }
+    let now = vm.peek_i(view, CHANGES).wrapping_add(1)
+    vm.put_i(view, CHANGES, now)
 }
 
 /// -1 where nothing is drawn, and 0 outside of the map.

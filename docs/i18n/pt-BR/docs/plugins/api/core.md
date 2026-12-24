@@ -210,7 +210,7 @@ Envia uma mensagem ao console: uma linha no log do servidor sem o nome do plugin
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.23 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 651 | 1.25 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -219,5 +219,23 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `message` | `bytes` | A mensagem como componente de texto NBT. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## part_running
+
+Diz qual parte do plugin roda daqui em diante nesta chamada, para um plugin feito de vários, como um pacote de plugins convertidos. Se a chamada falhar ou for parada por seu tempo, combustível ou memória, o log e o relatório dizem o nome da parte que rodava, e o da que mais usou o tempo da chamada, se for outra. Um nome vazio encerra isso, e cada chamada começa sem nenhum.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.25 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome da parte, com no máximo 256 bytes. Uma chamada pode nomear 256 partes. |
 
 Retorna 0 se a operação for bem-sucedida.

@@ -3,7 +3,7 @@ import code.{start}
 import jrt.arrays
 import jrt.blocking
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_DEQUE, ARRAY_LIST, BOOLEAN, CONCURRENT_HASH_MAP, ENUM_MAP, HASH_MAP, HASH_SET, INTEGER, LINKED_BLOCKING_DEQUE, LINKED_HASH_MAP, LINKED_HASH_SET, LINKED_LIST, OBJECT_ARRAY, PRIORITY_QUEUE, STRING, STRING_ARRAY, TREE_MAP, TREE_SET}
+import jrt.classes.{ABSTRACT_LIST, ARRAY_DEQUE, ARRAY_LIST, BOOLEAN, COLLECTION, CONCURRENT_HASH_MAP, ENUM_MAP, HASH_MAP, HASH_SET, INTEGER, LINKED_BLOCKING_DEQUE, LINKED_HASH_MAP, LINKED_HASH_SET, LINKED_LIST, LIST, OBJECT_ARRAY, PRIORITY_QUEUE, STRING, STRING_ARRAY, TREE_MAP, TREE_SET}
 import jrt.data.{Data}
 import jrt.fixed_sequences
 import jrt.fixed_trees
@@ -49,6 +49,7 @@ fn main() {
     list_iterators(mut vm)
     linked_lists(mut vm)
     sub_lists(mut vm)
+    own_lists(mut vm)!
     fixed_lists(mut vm)
     hash_order(mut vm)
     hash_maps(mut vm)
@@ -560,6 +561,99 @@ fn sub_lists(vm: mut Vm) {
     }
 }
 
+// A plugin's own list, as Kotlin's builders are: it extends `AbstractList`, has its elements in a field, and counts its
+// changes in `modCount`, which the converter puts ahead of its own fields.
+const COUNTED: str = "a/Counted"
+
+fn is_counted(vm: Vm, o: Ref) -> bool {
+    return o != NULL and vm.class_name(vm.class_at(o)) == "a.Counted"
+}
+
+fn counted_size(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    let inside = if is_counted(vm, o) { vm.peek_r(o, 0) } else { o }
+    return try (library().size)(mut vm, inside)
+}
+
+fn counted_get(vm: mut Vm, o: Ref, i: i32) -> Ref ! Thrown {
+    let inside = if is_counted(vm, o) { vm.peek_r(o, 0) } else { o }
+    return try (library().get_at)(mut vm, inside, i)
+}
+
+fn counted_add(vm: mut Vm, o: Ref, i: i32, x: Ref) ! Thrown {
+    if not is_counted(vm, o) {
+        try (library().add_at)(mut vm, o, i, x)
+        return
+    }
+    let had = try iterators.mod_count(vm, o)
+    try iterators.set_mod_count(mut vm, o, had + 1)
+    let inside = vm.peek_r(o, 0)
+    try (library().add_at)(mut vm, inside, i, x)
+}
+
+fn counted_remove(vm: mut Vm, o: Ref, i: i32) -> Ref ! Thrown {
+    if not is_counted(vm, o) {
+        return try (library().remove_at)(mut vm, o, i)
+    }
+    let had = try iterators.mod_count(vm, o)
+    try iterators.set_mod_count(mut vm, o, had + 1)
+    let inside = vm.peek_r(o, 0)
+    return try (library().remove_at)(mut vm, inside, i)
+}
+
+fn own_lists(vm: mut Vm) ! Thrown {
+    let class = vm.class_named(COUNTED)
+    vm.classes[usize.wrap(class)].refs = 1
+    vm.classes[usize.wrap(class)].prims = 2
+    for up in [ABSTRACT_LIST, LIST, COLLECTION] { vm.put_above(usize.wrap(class), usize.wrap(up)) }
+    vm.hooks.size = counted_size
+    vm.hooks.get_at = counted_get
+    vm.hooks.add_at = counted_add
+    vm.hooks.remove_at = counted_remove
+    let row = vm.new_object(class)
+    let inside = list_of(mut vm, "a b c d")
+    vm.put_r(row, 0, inside)
+    vm.put_i(row, 1, 77)
+    assert(try iterators.mod_count(vm, row) == 0, "nothing has changed yet")
+    let z = t(mut vm, "z")
+    // An iterator goes on after its own changes, and not after others'.
+    let over = iterators.list_iterator(mut vm, row, 0)
+    _ = try iterators.list_next(mut vm, over)
+    try iterators.list_remove(mut vm, over)
+    assert(try iterators.mod_count(vm, row) == 1 and vm.peek_i(row, 1) == 77, "it counts in a place of its own")
+    let second = try iterators.list_next(mut vm, over)
+    is(mut vm, second, "b", "the next after a remove")
+    try (vm.hooks.add_at)(mut vm, row, 0, z)
+    if let err(e) = iterators.list_next(mut vm, over) {
+        threw(mut vm, e, CHANGED, "an iterator over a plugin's list that changed")
+    } else {
+        panic("an iterator over a plugin's list that changed didn't throw")
+    }
+    // A part of it takes its own changes along too.
+    let part = try lists.sub_list(mut vm, row, 1, 3)
+    try (vm.hooks.add_at)(mut vm, part, 0, z)
+    assert(try (vm.hooks.size)(mut vm, part) == 3 and try iterators.mod_count(vm, row) == 3, "a part that grew")
+    is(mut vm, inside, "[z, z, b, c, d]", "goes through to the list")
+    try (vm.hooks.add_at)(mut vm, row, 0, z)
+    if let err(e) = (vm.hooks.size)(mut vm, part) {
+        threw(mut vm, e, CHANGED, "a part of a plugin's list that changed")
+    } else {
+        panic("a part of a plugin's list that changed didn't throw")
+    }
+    // What extends an ArrayList reads what that has counted.
+    let kept = list_of(mut vm, "a")
+    _ = add(mut vm, kept, z)
+    let had = try iterators.mod_count(vm, kept)
+    _ = add(mut vm, kept, z)
+    assert(try iterators.mod_count(vm, kept) == had + 1, "an ArrayList counts itself")
+    try iterators.set_mod_count(mut vm, kept, 40)
+    assert(try iterators.mod_count(vm, kept) == 40, "and can be told")
+    let h = library()
+    vm.hooks.size = h.size
+    vm.hooks.get_at = h.get_at
+    vm.hooks.add_at = h.add_at
+    vm.hooks.remove_at = h.remove_at
+}
+
 fn fixed_lists(vm: mut Vm) {
     let a = t(mut vm, "a")
     let one = lists.of_1(mut vm, a)!
@@ -1026,6 +1120,13 @@ fn trees_in_order(vm: mut Vm) {
     let m = tree(mut vm, "d=4 b=2 a=1 c=3 e=5")
     is(mut vm, m, "\{a=1, b=2, c=3, d=4, e=5\}", "a TreeMap's order")
     let b = t(mut vm, "b")
+    for key in [b, NULL] {
+        if let err(x) = trees.put_at_end(mut vm, m, key, b) {
+            threw(mut vm, x, "UnsupportedOperationException", "putting at an end")
+        } else {
+            panic("a TreeMap's order was changed")
+        }
+    }
     let bb = t(mut vm, "bb")
     let d = t(mut vm, "d")
     let got_1 = trees.floor_key(mut vm, m, bb)!

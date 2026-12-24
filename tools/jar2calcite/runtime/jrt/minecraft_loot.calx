@@ -1,0 +1,164 @@
+module jrt.minecraft_loot
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CONTEXT_KEY, CONTEXT_KEY_SET, ILLEGAL_ARGUMENT_EXCEPTION, LOOT_CONTEXT, LOOT_PARAMS, MINECRAFT_BLOCK_STATE, MINECRAFT_DAMAGE_SOURCE, MINECRAFT_ENTITY, MINECRAFT_ITEM_STACK, MINECRAFT_LOOT_TABLE, OBJECT_ARRAY, RELOADABLE_REGISTRIES, WORLD_DAMAGE}
+import jrt.damage.{new_source, type_ref}
+import jrt.entries.{entry_constant, entry_key}
+import jrt.locations.{new_location}
+import jrt.loot.{KEYS, PLACE, builder_in, copied, keys_of_kind, names_in, new_loot, random_for, roll, set_named, with_luck}
+import jrt.minecraft_edits.{as_block_data}
+import jrt.minecraft_handles.{OF, craft_of}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_items.{around, to_bukkit}
+import jrt.minecraft_places.{vec_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+
+// What loot tables give, by Minecraft's own classes. Each stands around the one Bukkit has for the same thing,
+// which `jrt.loot` rolls.
+
+/// The sets of keys that a table's kind needs, by the names of their fields.
+const SETS: str = #"
+    empty chest command selector fishing entity equipment archaeology gift piglin_barter vault
+    advancement_reward advancement_entity advancement_location block_use all_params block shearing
+    entity_interact block_interact enchanted_damage enchanted_item enchanted_location enchanted_entity
+    hit_block command_modifier
+"#
+
+//@ net/minecraft/server/MinecraftServer.reloadableRegistries()Lnet/minecraft/server/ReloadableServerRegistries$Holder;
+pub fn reloadable(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(RELOADABLE_REGISTRIES)
+}
+
+/// The table with a key. One the server doesn't have gives nothing. refs: Bukkit's.
+//@ net/minecraft/server/ReloadableServerRegistries$Holder.getLootTable(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/storage/loot/LootTable;
+pub fn table_with(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    let table = new_loot(mut vm, id)
+    let made = vm.new_object(MINECRAFT_LOOT_TABLE)
+    vm.put_r(made, 0, table)
+    return made
+}
+
+//@ net/minecraft/world/level/storage/loot/parameters/LootContextParams.*:Lnet/minecraft/util/context/ContextKey;
+pub fn key_constant(vm: mut Vm, field: String) -> Ref ! Thrown {
+    return try entry_constant(mut vm, CONTEXT_KEY, KEYS, field)
+}
+
+//@ net/minecraft/world/level/storage/loot/parameters/LootContextParamSets.*:Lnet/minecraft/util/context/ContextKeySet;
+pub fn set_constant(vm: mut Vm, field: String) -> Ref ! Thrown {
+    return try entry_constant(mut vm, CONTEXT_KEY_SET, SETS, field)
+}
+
+// What a roll goes by. refs: Bukkit's builder, and once it's made its context.
+
+//@ net/minecraft/world/level/storage/loot/LootParams$Builder.<init>(Lnet/minecraft/server/level/ServerLevel;)V
+pub fn new_builder(vm: mut Vm, this: Ref, level: Ref) ! Thrown {
+    let world = try vm.get_r(level, OF)
+    let its = try builder_in(mut vm, world)
+    vm.put_r(this, 0, its)
+}
+
+// Bukkit's for a value of Minecraft's.
+fn as_bukkit(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    if vm.is_a(value, MINECRAFT_ENTITY) {
+        return try craft_of(mut vm, value)
+    }
+    if vm.is_a(value, MINECRAFT_ITEM_STACK) {
+        return try to_bukkit(mut vm, value)
+    }
+    return if vm.is_a(value, MINECRAFT_BLOCK_STATE) { try as_block_data(mut vm, value) } else { value }
+}
+
+fn with_named(vm: mut Vm, this: Ref, key: Ref, value: Ref) ! Thrown {
+    let its = try vm.get_r(this, 0)
+    let name = (try entry_key(vm, key)).trim_prefix("minecraft:").copy()
+    var held = if value == NULL { NULL } else { try as_bukkit(mut vm, value) }
+    if name == "origin" and value != NULL {
+        let at = try vec_of(vm, value)
+        let world = try vm.get_r(vm.peek_r(its, PLACE), 0)
+        held = new_location(mut vm, world, at, 0.0, 0.0)
+        vm.put_r(its, PLACE, held)
+    }
+    try set_named(mut vm, its, name, held)
+}
+
+//@ net/minecraft/world/level/storage/loot/LootParams$Builder.withParameter(Lnet/minecraft/util/context/ContextKey;Ljava/lang/Object;)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;
+pub fn with_parameter(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try vm.not_null(value)
+    try with_named(mut vm, this, key, value)
+    return this
+}
+
+/// The same, or none of it for null.
+//@ net/minecraft/world/level/storage/loot/LootParams$Builder.withOptionalParameter(Lnet/minecraft/util/context/ContextKey;Ljava/lang/Object;)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;
+pub fn with_optional(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    try with_named(mut vm, this, key, value)
+    return this
+}
+
+//@ net/minecraft/world/level/storage/loot/LootParams$Builder.withLuck(F)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;
+pub fn builder_luck(vm: mut Vm, this: Ref, luck: f32) -> Ref ! Thrown {
+    let its = try vm.get_r(this, 0)
+    _ = try with_luck(mut vm, its, luck)
+    return this
+}
+
+/// Checks that it has all a kind of table needs, and nothing the kind has no use for.
+// ASSUMED: the words of both.
+//@ net/minecraft/world/level/storage/loot/LootParams$Builder.create(Lnet/minecraft/util/context/ContextKeySet;)Lnet/minecraft/world/level/storage/loot/LootParams;
+pub fn create(vm: mut Vm, this: Ref, set: Ref) -> Ref ! Thrown {
+    let its = try vm.get_r(this, 0)
+    let field = (try entry_key(vm, set)).trim_prefix("minecraft:").copy()
+    let kind = if field == "piglin_barter" { String("barter") } else { field.copy() }
+    if let (needed, other) = keys_of_kind(kind) {
+        let has = try names_in(vm, its)
+        let extra = has.filter(|k| not needed.contains(k) and not other.contains(k))
+        if not extra.is_empty() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Parameters not allowed in this parameter set: {extra.join(", ")}")
+        }
+        let missing = needed.filter(|k| not has.contains(k))
+        if not missing.is_empty() {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Missing required parameters: {missing.join(", ")}")
+        }
+    }
+    let made = vm.new_object(LOOT_PARAMS)
+    let context = try copied(mut vm, its, LOOT_CONTEXT)
+    vm.put_r(made, 0, context)
+    return made
+}
+
+/// What a table gives once.
+//@ net/minecraft/world/level/storage/loot/LootTable.getRandomItems(Lnet/minecraft/world/level/storage/loot/LootParams;)Lit/unimi/dsi/fastutil/objects/ObjectArrayList;
+pub fn random_items(vm: mut Vm, this: Ref, with: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, 0)
+    let context = try vm.get_r(with, 0)
+    let lot = try random_for(mut vm, NULL, context)
+    var out: List<Ref> = []
+    for one in try roll(mut vm, table, lot, context) {
+        out.push(around(mut vm, Stack.from_nbt(one)))
+    }
+    let all = vm.new_array_of(OBJECT_ARRAY, out)
+    return try (vm.hooks.object_list_around)(mut vm, all)
+}
+
+// What hurts something, made by a plugin: loot asks only that there is one. It's around Bukkit's, as
+// `jrt.minecraft_blows` has it.
+
+//@ net/minecraft/world/entity/Entity.damageSources()Lnet/minecraft/world/damagesource/DamageSources;
+pub fn damage_sources(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(WORLD_DAMAGE)
+}
+
+//@ net/minecraft/world/damagesource/DamageSources.mobAttack(Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/damagesource/DamageSource; = minecraft:mob_attack
+//@ net/minecraft/world/damagesource/DamageSources.playerAttack(Lnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/damagesource/DamageSource; = minecraft:player_attack
+pub fn attack_by(vm: mut Vm, which: str, this: Ref, who: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(MINECRAFT_DAMAGE_SOURCE)
+    let craft = if who == NULL { NULL } else { try craft_of(mut vm, who) }
+    let kind = type_ref(mut vm, String(which))
+    let source = new_source(mut vm, kind, craft, craft, NULL)
+    vm.put_r(made, 0, source)
+    return made
+}

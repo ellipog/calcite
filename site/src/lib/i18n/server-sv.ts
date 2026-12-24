@@ -92,7 +92,7 @@ export const SERVER_SV: ServerDict = {
 		start: 'Installationsguide',
 		warning: 'Bara nightly-versioner än så länge. Säkerhetskopiera världen innan du öppnar den.',
 		worlds: { title: 'Flytta en vanilla-värld', text: 'Använd en kopia av världsmappen. Datapaketen, vitlistan och server.properties fungerar som de är, utan konvertering.' },
-		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Själva spelsimuleringen körs fortfarande på en tråd.' },
+		cores: { title: 'Fler trådar', text: 'Världsgenerering, ljusberäkning och sparande körs på egna arbetstrådar. Det gör även spawning, växande och väder när spelarna är långt ifrån varandra. Entiteterna körs på en tråd.' },
 		plugins: { title: 'Stöd för pluginer', text: 'Calcite läser in native Calx-pluginer och WebAssembly-pluginer, inte Bukkit-pluginer. Prova ett spelarkommando med en behörighetskontroll.' },
 		uptime: {
 			lead: 'På Linux och macOS förblir spelarna anslutna genom omstarter och krascher. På Windows ansluter spelarna igen efter en omstart, men en krasch stoppar servern.',
@@ -280,7 +280,7 @@ export const SERVER_SV: ServerDict = {
 		coversTitle: 'Vad API:t täcker',
 		coversLead: 'Varje del av API:t har en guidesida. Native pluginer och WASM-pluginer anropar samma funktioner.',
 		whereTitle: 'Var koden körs',
-		whereLead: 'API:t skiljer arbete i en region från uppgifter för hela servern. Simuleringen körs fortfarande på en tråd.',
+		whereLead: 'API:t skiljer arbete i en region från uppgifter för hela servern. Entiteterna körs fortfarande på en tråd.',
 		samplesTitle: 'De fem exemplen',
 		samplesLead: 'De skissades först innan Calx eller API:t fanns, för att ta reda på vad båda skulle behöva. Alla fem byggs nu med SDK:t, som native bibliotek eller som WebAssembly, och Calcite testar båda byggena på en testserver.',
 		samplesTabLabel: 'Exempel på pluginer',

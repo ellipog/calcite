@@ -210,7 +210,7 @@ Envía un mensaje a la consola: una línea en el registro del servidor sin el no
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.23 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 651 | 1.25 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -219,5 +219,23 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `message` | `bytes` | El mensaje como componente de texto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## part_running
+
+Indica qué parte del plugin se ejecuta a partir de aquí en esta llamada, para un plugin hecho de varios, como un paquete de plugins convertidos. Si la llamada falla o se detiene por su tiempo, su combustible o su memoria, el registro y el informe nombran la parte que se ejecutaba, y la que más tiempo de la llamada usó si es otra. Un nombre vacío lo termina, y cada llamada empieza sin ninguno.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.25 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El nombre de la parte, de 256 bytes como máximo. Una llamada puede nombrar 256 partes. |
 
 Devuelve 0 si la operación se completa correctamente.

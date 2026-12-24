@@ -3,10 +3,11 @@ module jrt.spigot
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.chat.{BOLD, Click, Contents, Hover, HoverEntity, HoverItem, ITALIC, Node, OBFUSCATED, STRIKETHROUGH, Style, Translation, UNDERLINED}
 import jrt.chat_read.{from_json}
-import jrt.classes.{CRAFT_PLAYER, ENTITY, ENTITY_SPIGOT, LIGHTNING_SPIGOT, LIGHTNING_STRIKE, PLAYER_SPIGOT, SENDER_SPIGOT, SERVER_SPIGOT}
-import jrt.game.{elements, need}
+import jrt.classes.{CRAFT_PLAYER, ENTITY, ENTITY_SPIGOT, LIGHTNING_SPIGOT, LIGHTNING_STRIKE, PLAYER_SPIGOT, SENDER_SPIGOT, SERVER_SPIGOT, STRING_WRITER}
+import jrt.game.{elements, log_thrown, need}
 import jrt.legacy.{text_json}
 import jrt.players.{everyone, is_here, send_json, uuid_of}
+import jrt.streams_io.{string_writer_init, string_writer_text}
 import jrt.vm.{Vm}
 import std.json.{parse}
 
@@ -63,7 +64,8 @@ fn node_of(vm: mut Vm, c: Ref, depth: i32) -> Node ! Thrown {
     if c == NULL or depth > 64 {
         return Node { contents: Contents.Text("") }
     }
-    var out = Node { contents: try contents_of(mut vm, c, depth) }
+    let contents = (try contents_of(mut vm, c, depth)) else return try own_node(mut vm, c)
+    var out = Node { contents: contents }
     var style = Style()
     let color = try (vm.hooks.bungee_color)(mut vm, c)
     if color != NULL {
@@ -111,10 +113,11 @@ fn node_of(vm: mut Vm, c: Ref, depth: i32) -> Node ! Thrown {
     return out
 }
 
-fn contents_of(vm: mut Vm, c: Ref, depth: i32) -> Contents ! Thrown {
+// What a component holds, or none for a class of the plugin's own.
+fn contents_of(vm: mut Vm, c: Ref, depth: i32) -> Contents? ! Thrown {
     if is_kind(mut vm, c, "TextComponent") {
         let text = try (vm.hooks.bungee_text)(mut vm, c)
-        return Contents.Text((try text_or_none(vm, text)) ?? "")
+        return some(Contents.Text((try text_or_none(vm, text)) ?? ""))
     }
     if is_kind(mut vm, c, "TranslatableComponent") {
         let key = try (vm.hooks.bungee_translate)(mut vm, c)
@@ -126,22 +129,93 @@ fn contents_of(vm: mut Vm, c: Ref, depth: i32) -> Contents ! Thrown {
                 made.args.push(try node_of(mut vm, a, depth + 1))
             }
         }
-        return Contents.Translatable(made)
+        return some(Contents.Translatable(made))
     }
     if is_kind(mut vm, c, "KeybindComponent") {
         let key = try (vm.hooks.bungee_keybind)(mut vm, c)
-        return Contents.Keybind((try text_or_none(vm, key)) ?? "")
+        return some(Contents.Keybind((try text_or_none(vm, key)) ?? ""))
     }
     if is_kind(mut vm, c, "ScoreComponent") {
         let name = try (vm.hooks.bungee_score_name)(mut vm, c)
         let objective = try (vm.hooks.bungee_score_objective)(mut vm, c)
-        return Contents.Score((try text_or_none(vm, name)) ?? "", (try text_or_none(vm, objective)) ?? "", none)
+        return some(Contents.Score((try text_or_none(vm, name)) ?? "", (try text_or_none(vm, objective)) ?? "", none))
     }
     if is_kind(mut vm, c, "SelectorComponent") {
         let selector = try (vm.hooks.bungee_selector)(mut vm, c)
-        return Contents.Selector((try text_or_none(vm, selector)) ?? "", none)
+        return some(Contents.Selector((try text_or_none(vm, selector)) ?? "", none))
     }
-    return Contents.Text("")
+    return none
+}
+
+// One of a plugin's own class, such as the one Adventure's serializer for BungeeCord has around its component. Only the
+// class knows what it says. Adventure's writes itself with a method for that, which is asked first, whichever `Gson` the
+// plugin has. Others leave it to an adapter that the plugin has put in the chat library's `Gson`. Without either it's its
+// old text, which has no clicks and nothing that shows over it.
+fn own_node(vm: mut Vm, c: Ref) -> Node ! Thrown {
+    if let ok(json) = its_own_json(mut vm, c) {
+        if let node = said_in(json) {
+            return node
+        }
+    }
+    for version in ["V1_21_5", "V1_16"] {
+        let ok(json) = adapted_json(mut vm, c, version) else continue
+        if let node = said_in(json) {
+            return node
+        }
+    }
+    let class = vm.class_at(c)
+    let name = vm.class_name(class)
+    let is_first = not vm.unwritten.contains(class)
+    vm.unwritten.insert(class)
+    let text = match old_text(mut vm, c) {
+        ok(t) => t,
+        err(e) => {
+            if is_first {
+                log_thrown(mut vm, "WARN", "A text of the plugin's own class {name} can't say what's in it, so it's empty", e)
+            }
+            return Node.text("")
+        },
+    }
+    if is_first {
+        let how = if text.is_empty() { "it's empty" } else { "it's without clicks and hover texts" }
+        vm.host.log("WARN", "A text of the plugin's own class {name} gives no JSON, so {how}")
+    }
+    let json = try text_json(mut vm, text)
+    let ok(tree) = parse(json) else return Node.text(text)
+    let ok(node) = from_json(tree) else return Node.text(text)
+    return node
+}
+
+// What a JSON says, or none if it's no text or an empty one.
+fn said_in(json: String) -> Node? {
+    let ok(tree) = parse(json) else return none
+    let ok(node) = from_json(tree) else return none
+    return if says_nothing(node) { none } else { some(node) }
+}
+
+fn its_own_json(vm: mut Vm, c: Ref) -> String ! Thrown {
+    let to = vm.new_object(STRING_WRITER)
+    string_writer_init(mut vm, to)
+    let writer = try (vm.hooks.new_json_writer)(mut vm, to)
+    try (vm.hooks.bungee_writes)(mut vm, c, writer)
+    return try vm.text(try string_writer_text(mut vm, to))
+}
+
+fn adapted_json(vm: mut Vm, c: Ref, version: str) -> String ! Thrown {
+    let name = vm.new_text(String(version))
+    let of = try (vm.hooks.bungee_version)(mut vm, name)
+    let serializer = try (vm.hooks.bungee_serializer)(mut vm, of)
+    let json = try (vm.hooks.bungee_written_by)(mut vm, serializer, c)
+    return try vm.text(json)
+}
+
+fn old_text(vm: mut Vm, c: Ref) -> String ! Thrown {
+    let text = try (vm.hooks.bungee_old_text)(mut vm, c)
+    return (try text_or_none(vm, text)) ?? ""
+}
+
+fn says_nothing(n: Node) -> bool {
+    return n.contents == Contents.Text("") and n.extra.all(|e| says_nothing(e))
 }
 
 fn hover_of(vm: mut Vm, hover: Ref, depth: i32) -> Hover? ! Thrown {

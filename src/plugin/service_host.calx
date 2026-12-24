@@ -21,7 +21,7 @@ import plugin.abi_v1.{
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
-    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
+    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
@@ -31,8 +31,9 @@ import std.fs.{is_file, list, metadata, read_part}
 import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
+import plugin.load_packs.{LoadPacks}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
-import plugin.permissions.{Answer, MAX_GIVEN, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
+import plugin.permissions.{Answer, MAX_GIVEN, PermissionProvider, Permissions, RegionCache, command_of, default_allows, valid_node}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
@@ -45,6 +46,7 @@ import server.saving.{Save, Saving}
 import std.bytes.{u32_le}
 import std.crypto.{random_bytes}
 import protocol.wire.{Reader, Writer}
+import std.net.{Waker}
 import std.path.{join}
 import std.time.{Instant}
 
@@ -178,6 +180,8 @@ pub struct ServerFacts {
     pub online_mode: bool = false
     pub max_players: i32 = 0
     pub level_name: String = ""
+    /// Where the world's folder is, or none for a server that saves nothing.
+    pub folder: String? = none
     /// What the server's own commands are called.
     pub commands: Shared<List<String>> = Shared(List<String>())
     /// The operators and their levels, online or not.
@@ -424,6 +428,8 @@ struct Plugin {
     unsaved: bool = false
     // How long it may hold a tick up, with `hold_tick`.
     hold_ns: u64 = 0
+    // Whether it's called between two ticks (D2960).
+    between: bool = false
 }
 
 /// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
@@ -703,6 +709,8 @@ pub struct ServiceHost {
     /// may still be on its way to the disk (CAL-2839).
     pub players_folder: String? = none
     pub visited: Set<Uuid> = Set<Uuid>()
+    /// The data packs that load, for a plugin that reads them in its `on_load` (D2980).
+    pub load_packs: LoadPacks? = none
     /// What the server says of itself, once it knows (CAL-2839).
     pub facts: Shared<ServerFacts>? = none
     // Each world's own UUID, by its name, once a plugin asked.
@@ -745,6 +753,8 @@ pub struct ServiceHost {
     next_service: u64
     live_services: bool = false
     service_undos: Map<u32, List<ServiceUndo>> = Map<u32, List<ServiceUndo>>()
+    // The plugins that asked for a call between two ticks since `between_news` was last asked (D2960).
+    between_asks: List<String> = []
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
     service_owners: Map<u64, String> = Map<u64, String>()
@@ -1028,20 +1038,62 @@ impl ServiceHost {
     /// What `plugin` says of a player's permissions from now on. Gives what it said before, for a call that fails
     /// to put back.
     pub fn give_permissions(mut self, plugin: String, player: u64, nodes: own Map<String, bool>) -> Map<String, bool> {
-        if not self.told_in_vain.contains(plugin) {
-            let vain = self.permissions.in_vain(plugin, nodes, self.world.op_level(player))
-            if not vain.is_empty() {
-                self.told_in_vain.insert(plugin.copy())
-                self.in_vain.push((plugin.copy(), vain))
-            }
-        }
+        self.note_in_vain(plugin, player, nodes)
         return self.permissions.give(plugin, player, nodes)
+    }
+
+    /// Whether the yes of `plugin`, the permissions provider, for the node of a command counts.
+    pub fn takes_yes(mut self, plugin: String, player: u64, node: String) -> bool {
+        if self.permissions.may_give(plugin, node) { return true }
+        // The log names the command, also where the node is for a part of it.
+        var given = Map<String, bool>()
+        given.insert(command_of(node), true)
+        self.note_in_vain(plugin, player, given)
+        return false
+    }
+
+    // Has the log say once that a plugin gives players commands in vain.
+    fn note_in_vain(mut self, plugin: String, player: u64, nodes: Map<String, bool>) {
+        if self.told_in_vain.contains(plugin) { return }
+        let vain = self.permissions.in_vain(plugin, nodes, self.world.op_level(player))
+        if not vain.is_empty() {
+            self.told_in_vain.insert(plugin.copy())
+            self.in_vain.push((plugin.copy(), vain))
+        }
     }
 
     /// Says that plugin `id` may take `ms` over a tick, with `hold_tick`.
     pub fn may_hold(mut self, id: String, ms: i32) {
         if let p = mut self.plugins.find(id) { p.hold_ns = u64.wrap(ms.max(0)) * 1000000 }
     }
+
+    /// Says that plugin `id` is called between two ticks (D2960).
+    pub fn call_between(mut self, id: String) {
+        if let p = mut self.plugins.find(id) { p.between = true }
+        self.io.call_between(id)
+        self.folders.call_between(id)
+    }
+
+    /// What wakes the server's loop when something came for such a plugin.
+    pub fn wake_on(mut self, waker: Waker) {
+        self.io.wake_on(waker)
+        self.folders.wake_on(waker)
+    }
+
+    /// The plugins that have something to do between two ticks since this was last asked: something came for
+    /// them, or they asked for a call.
+    pub fn between_news(mut self) -> List<String> {
+        var out = self.between_asks.copy()
+        self.between_asks.clear()
+        out.extend(self.io.between_news())
+        out.extend(self.folders.between_news())
+        return out
+    }
+
+    /// Begins a call between two ticks that may go on for `ns` from `began`, or ends it.
+    pub fn begin_between(mut self, began: Instant, ns: u64) { self.folders.span = some((began, ns)) }
+
+    pub fn end_between(mut self) { self.folders.span = none }
 
     // An old invocation must never acquire a replacement plugin's grants or publish its exports.
     fn invalidate_calls(mut self, id: String) {
@@ -1526,7 +1578,7 @@ impl ServiceHost {
     /// their commands at once, and a plugin that's told of it asks whether they're an operator (CAL-2835).
     pub fn level_changed(mut self, player: u64, level: i32) {
         self.world.level_changed(player, level)
-        self.permissions.changed()
+        self.permissions.forget_answers(player)
     }
 
     /// Makes `world` what the services ask about handles from now on, as the server hands over
@@ -1897,6 +1949,12 @@ impl ServiceHost {
 
     /// Does what the plugin of call `ctx` asks of its data folder (CAL-2839).
     pub fn data_folder(mut self, ctx: CtxToken, ask: FolderAsk) -> FolderAnswer {
+        if ask.is_of_world() {
+            if let facts = self.facts.copy() {
+                self.folders.world = facts.value.folder.copy()
+                self.folders.open_worlds = facts.value.worlds.map(|w| w.name.copy())
+            }
+        }
         let answer = self.folders.run(self.plugin_of(ctx), ask)
         for (id, note) in self.folders.take_notes() { self.logs.push((id.copy(), 3, note.copy())) }
         return answer
@@ -1939,9 +1997,10 @@ impl ServiceHost {
         return self.scheduler.due_for_play(self.task_tick(), awaiting_play)
     }
 
-    /// The tick's cut: the async completions since the last, through `tape`, the input log.
-    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
-        return self.io.cut(mut tape)
+    /// The tick's cut: the async completions since the last, through `tape`, the input log. With `only` it's
+    /// one between two ticks, for that plugin.
+    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none) -> List<Completion> {
+        return self.io.cut(mut tape, only)
     }
 
     /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
@@ -2152,6 +2211,11 @@ impl ServiceHost {
             return true
         }
         return self.store.load(self.files, plugin, owner) == none
+    }
+
+    /// Reads the world `name`'s UUID again the next time it's asked for.
+    pub fn forget_world_uuid(mut self, name: String) {
+        _ = self.world_uuids.remove(name)
     }
 
     /// The own UUID of the world `handle`: the one Bukkit left in `uid.dat`, or the one made for it.
@@ -3167,6 +3231,30 @@ impl HostV1 for ServiceHost {
         }
         self.folders.record(key, w.into_bytes())
         return STATUS_OK
+    }
+
+    fn between_ask(mut self, ctx: CtxToken) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let is_called = if let p = self.plugins.find(plugin) { p.between } else { false }
+        if not is_called { return STATUS_UNSUPPORTED }
+        if not self.between_asks.contains(plugin) { self.between_asks.push(plugin) }
+        return STATUS_OK
+    }
+
+    // How long is left goes by the clock, so it's recorded among the data folder's calls.
+    fn between_left(mut self, ctx: CtxToken) -> i32 {
+        if self.folders.span == none { return 0 }
+        let key = "{self.plugin_of(ctx)} between"
+        if self.folders.tape.replay != none or self.files.replay {
+            let kept = self.folders.recorded(key) else return 0
+            var r = Reader.new(kept)
+            return if let ok(us) = r.i32() { us } else { 0 }
+        }
+        let us = i32.wrap(self.folders.span_left_ns() / 1000)
+        var w = Writer.new()
+        w.i32(us)
+        self.folders.record(key, w.into_bytes())
+        return us
     }
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {

@@ -162,7 +162,7 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 611 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+| 612 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -192,3 +192,39 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 | `modified` | `i64` | 时间，自 1970 年起的毫秒数。 |
 
 成功时返回 0。
+
+## world_folder_stat
+
+返回服务器世界文件夹中的路径是文件还是文件夹、其大小以及最后修改时间。供像 Bukkit 插件那样查找世界的插件使用：`dimensions/minecraft/the_nether` 是下界的文件夹。已打开的世界即使尚未保存任何内容，也有 `region`、`entities`、`poi` 和 `data` 文件夹；由插件创建且已关闭的世界也是如此。在 `dimensions` 之外，只返回直接位于该文件夹中的内容。不提供文件的内容。路径不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 路径；留空表示世界文件夹本身。 |
+
+结果： [`layout:DataFolderStat`](types.md#datafolderstat). 该路径的信息。
+
+## world_folder_list
+
+列出服务器世界文件夹内某个文件夹中的名称，按字节排序，规则与 `world_folder_stat` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件夹；留空表示世界文件夹本身。 |
+
+结果： `str`. 以零字节分隔的名称；空文件夹返回空内容。

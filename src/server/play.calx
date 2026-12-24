@@ -4,6 +4,7 @@
 /// needs, how chat is shown, and players' names as vanilla shows them.
 module server.play
 
+import gpu.service.{CardSettings, CardSetup, Standing}
 import pack.data.{Data}
 import pack.repository.{Setup}
 import random.xoroshiro.{mix_stafford13}
@@ -35,6 +36,7 @@ import plugin.registries.{PluginRegistries}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression}
 import storage.symlinks.{AllowList}
+import storage.world_gen.{debug_stem, flat_stem, noise_stem}
 import world.advancements.{Advancements}
 import world.border.{Border, BorderSettings}
 import world.boss_bars.{BossBars}
@@ -71,6 +73,7 @@ import world.collision.{CollisionStates}
 import world.stopwatches.{Stopwatches}
 import world.weather.{Weather, WeatherLevels}
 import worldgen.biome_manager.{obfuscate_seed}
+import worldgen.biome_source.{read_source}
 import worldgen.facts.{Facts}
 import worldgen.flat_gen.{FlatGen, spawn_height}
 import worldgen.generator.{GenSetup, RegistryGenTables}
@@ -78,6 +81,16 @@ import worldgen.secret.{Keyed, SEQUENCES, WorldSecret}
 import worldgen.structure_world.{DEBUG_GEN_DEPTH, DEBUG_GEN_MIN_Y, DEBUG_GEN_SEA_LEVEL, FLAT_GEN_DEPTH, FLAT_GEN_MIN_Y}
 import worldgen.providers.{FloatProvider, IntProvider}
 import worldgen.temperature.{Temperatures}
+
+/// `gen`, with the graphics card's part in it where `settings` says one's used (D2619).
+pub fn with_card(gen: own GenSetup?, settings: PlaySettings) -> GenSetup? {
+    var given = gen ?? { return none }
+    given.card = match settings.gpu_worldgen {
+        some(card) => some(CardSetup { settings: card.copy(), standing: Shared(Standing.new(card.verdict.copy())) }),
+        none => none,
+    }
+    return some(given)
+}
 
 /// What every player is told of the world as they join, from server.properties and the
 /// registries.
@@ -107,6 +120,9 @@ pub struct PlaySettings {
     /// `chunk-workers` from calcite.properties: the threads chunks are generated on, 0 for one
     /// fewer than the processors (D251).
     pub chunk_workers: i32 = 0
+    /// `gpu-worldgen` and `gpu-worldgen-device` from calcite.properties, or none where no graphics
+    /// card's used (D2619).
+    pub gpu_worldgen: CardSettings? = none
     /// `rig-gate` from calcite.properties: whether each tick waits for the players' clients to say
     /// they've read the time packets they were sent (CAL-539).
     pub rig_gate: bool = false
@@ -271,6 +287,8 @@ pub struct Dimension {
     /// Whether its generator is the debug world's, `DebugLevelSource` (CAL-499); the debug
     /// world's spawn is 80 over the origin, in `flat_spawn`, which isn't searched for.
     pub debug: bool = false
+    /// Its type and generator, as `world_gen_settings.dat` has them, where that's known.
+    pub stem: Tag? = none
     /// Its raids, as its saved data has them, or fresh, `computeIfAbsent` (CAL-170).
     pub raids: Raids = Raids()
     /// What plugins guarded in it when it was saved, until they're given it.
@@ -762,6 +780,7 @@ impl World {
             let weathered = sky_light and not t.ceiling and name != "minecraft:the_end"
             let environment = try environment_of(registries.value, type_id, weathered)
             var dim = Dimension { id: id, type_id: type_id, context: some(context), ground: ground, min_y: min_y, height: height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale, weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: sky_light, default_clock: t.default_clock, dragon_fight: t.dragon_fight }
+            if let Tag.Compound(written) = stem_named(stems, name.copy()) { dim.stem = some(Tag.Compound(written.copy())) }
             try spawning_of_type(registries.value, type_id, mut dim)
             match generator {
                 StemGen.Flat(written) => try flat_dimension(registries, table, light, blocks.biome, world.settings.difficulty, seed, name, written, mut dim),
@@ -1166,73 +1185,26 @@ impl DynamicDimensions {
     /// One with noise has the `biome` everywhere, where it's given one. `minecraft:debug` is the debug
     /// world's generator.
     pub fn build(self, id: Identifier, dimension_type: String, noise: String, seed: i64, flat: Tag?, biome: String? = none) -> Dimension ! String {
-        let registries = self.registries.copy()
-        let base = self.base.copy()
-        let type_id = try synced_id_named(registries.value, "dimension_type", dimension_type)
-        let t = try type_data(registries.value, type_id)
-        let name = id.to_string()
-        if noise == "minecraft:flat" {
-            let written = flat else fail String("a flat world needs its layers")
-            return try self.build_level(id, type_id, t, seed, some(written.copy()))
-        }
-        if noise == "minecraft:debug" { return try self.build_level(id, type_id, t, seed, none) }
-        let settings = if noise == "minecraft:normal" or noise == "minecraft:noise" { String("minecraft:overworld") } else { (try Identifier.parse(noise)).to_string() }
-        let data = self.data.copy()
-        if not noise_ids(registries.value).contains(settings.copy()) {
-            fail "unknown noise generator {settings}"
-        }
-        let source = if settings == "minecraft:end" { source_json("minecraft:the_end", none) } else if settings == "minecraft:nether" { source_json("minecraft:multi_noise", some("minecraft:nether")) } else { source_json("minecraft:multi_noise", some("minecraft:overworld")) }
-        var context = base.copy()
-        context.dimension = some(name.copy())
-        context.generator = some(String("minecraft:noise"))
-        context.min_section = t.min_y >> 4
-        context.sections = t.height >> 4
-        context.sky_light = t.sky
-        context.biome_seed = obfuscate_seed(seed)
-        let light = base.light.copy() ?? LightStates.with_table(some(base.table.copy()))
-        context.light = some(light.copy())
-        var gen = try gen_setup(registries.value, base.table.copy(), settings.copy(), seed)
-        gen.source = some(source)
-        if let everywhere = biome {
-            let one = (try Identifier.parse(everywhere)).to_string()
-            _ = try synced_id_named(registries.value, "worldgen/biome", one)
-            gen.source = some(Json.Object([Member { key: String("type"), value: Json.Str(String("minecraft:fixed")) }, Member { key: String("biome"), value: Json.Str(one) }]))
-        }
-        gen.data = data.copy()
-        gen.min_y = t.min_y
-        gen.height = t.height
-        gen.sky_light = t.sky
-        gen.ceiling = t.ceiling
-        gen.registries = some(registries.copy())
-        gen.mob_facts = some(try mob_facts_of(registries.value))
-        gen.difficulty = self.difficulty
-        gen.dimension = name
-        gen.custom_blocks = self.custom_blocks.copy()
-        let (min, depth) = noise_shape(data, settings, none, t.min_y, t.height)
-        let weathered = t.sky and not t.ceiling
-        let environment = try environment_of(registries.value, type_id, weathered)
-        let ground = FlatWorld.empty_lit(base.table, t.min_y, t.height >> 4, (try flat_blocks(registries.value)).biome, light)
-        var dim = Dimension { id: id.copy(), type_id: type_id, context: some(context), gen: some(gen), ground: ground,
-            sea_level: noise_sea_level(data, settings, none), flat: false, gen_min_y: min, gen_depth: depth,
-            min_y: t.min_y, height: t.height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale,
-            weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: t.sky, default_clock: t.default_clock }
-        let (stone, deep, below) = noise_stones(data, settings, none, min, depth)
-        dim.stone = stone
-        dim.deep_stone = deep
-        dim.deep_below = below
-        try spawning_of_type(registries.value, type_id, mut dim)
-        return dim
+        return try self.build_stem(id, try asked_stem(dimension_type, noise, flat, biome), seed)
     }
 
-    // The same of a flat level with the settings `written`, `flat_dimension`, or without any of the
-    // debug world's, `debug_dimension`.
-    fn build_level(self, id: Identifier, type_id: i32, t: TypeData, seed: i64, written: Tag?) -> Dimension ! String {
+    /// A level of the type and generator `stem` has, as a data pack's `dimension` file and a world's
+    /// `world_gen_settings.dat` write them.
+    pub fn build_stem(self, id: Identifier, stem: Tag, seed: i64) -> Dimension ! String {
         let registries = self.registries.copy()
-        let table = self.base.table.copy()
+        let known = noise_ids(registries.value)
+        try self.check_stem(stem, known)
         let name = id.to_string()
+        var stems = JavaHashMap<String, Tag>()
+        stems.insert(name.copy(), stem.copy())
+        let (type_name, generator) = stem_of(stems, name.copy(), known)
+        let type_id = try synced_id_named(registries.value, "dimension_type", type_name)
+        let t = try type_data(registries.value, type_id)
+        let table = self.base.table.copy()
+        let data = self.data.copy()
         var context = self.base.copy()
         context.dimension = some(name.copy())
-        context.generator = some(String(if written == none { "minecraft:debug" } else { "minecraft:flat" }))
+        context.generator = some(match generator { StemGen.Flat(_) => String("minecraft:flat"), StemGen.Debug => String("minecraft:debug"), _ => String("minecraft:noise") })
         context.min_section = t.min_y >> 4
         context.sections = t.height >> 4
         context.sky_light = t.sky
@@ -1242,23 +1214,92 @@ impl DynamicDimensions {
         let weathered = t.sky and not t.ceiling
         let environment = try environment_of(registries.value, type_id, weathered)
         let plains = (try flat_blocks(registries.value)).biome
-        let ground = FlatWorld.empty_lit(table, t.min_y, t.height >> 4, plains, light)
+        let ground = FlatWorld.empty_lit(table.copy(), t.min_y, t.height >> 4, plains, light)
         var dim = Dimension { id: id.copy(), type_id: type_id, context: some(context), ground: ground,
             min_y: t.min_y, height: t.height, logical_height: t.logical_height, ceiling: t.ceiling, scale: t.scale,
-            weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: t.sky, default_clock: t.default_clock }
+            weathered: weathered, environment: environment, fixed_time: t.fixed_time, sky_light: t.sky, default_clock: t.default_clock,
+            stem: some(stem.copy()) }
         try spawning_of_type(registries.value, type_id, mut dim)
-        if let layers = written {
-            try flat_dimension(registries, table, light, plains, self.difficulty, seed, name, layers, mut dim)
-        } else {
-            try debug_dimension(registries, table, seed, name, mut dim)
+        match generator {
+            StemGen.Flat(written) => try flat_dimension(registries, table, light, plains, self.difficulty, seed, name, written, mut dim),
+            StemGen.Debug => try debug_dimension(registries, table, seed, name, mut dim),
+            StemGen.Noise(noise, source, inline) => {
+                var gen = try gen_setup(registries.value, table.copy(), noise.copy(), seed)
+                gen.source = some(source.copy())
+                gen.inline_settings = inline.copy()
+                gen.min_y = t.min_y
+                gen.height = t.height
+                gen.sky_light = t.sky
+                gen.registries = some(registries.copy())
+                gen.mob_facts = some(try mob_facts_of(registries.value))
+                gen.difficulty = self.difficulty
+                gen.dimension = name.copy()
+                dim.gen = some(gen)
+                dim.sea_level = noise_sea_level(data, noise, inline)
+                let (min, depth) = noise_shape(data, noise, inline, t.min_y, t.height)
+                dim.gen_min_y = min
+                dim.gen_depth = depth
+                let (stone, deep, below) = noise_stones(data, noise, inline, min, depth)
+                dim.stone = stone
+                dim.deep_stone = deep
+                dim.deep_below = below
+                dim.flat = false
+            },
         }
         var gen = dim.gen.take() else fail "{name} has no generator"
         gen.ceiling = t.ceiling
-        gen.data = self.data.copy()
+        gen.data = data
         gen.custom_blocks = self.custom_blocks.copy()
         dim.gen = some(gen)
         return dim
     }
+
+    // Whether a level can be made of `stem`, whose generator's noise settings are among `known`:
+    // `stem_of` has vanilla's in place of what it can't read, which a caller has to hear of.
+    fn check_stem(self, stem: Tag, known: List<String>) ! String {
+        let Tag.Compound(fields) = stem else fail String("a dimension needs its type and generator")
+        let Tag.Str(_) = field(fields, "type") else fail String("a dimension needs its type")
+        let Tag.Compound(generator) = field(fields, "generator") else fail String("a dimension needs its generator")
+        let Tag.Str(given) = field(generator, "type") else fail String("a generator needs its type")
+        let kind = (try Identifier.parse(given)).to_string()
+        if kind == "minecraft:debug" { return }
+        if kind == "minecraft:flat" {
+            let Tag.Compound(_) = field(generator, "settings") else fail String("a flat world needs its layers")
+            return
+        }
+        if kind != "minecraft:noise" { fail "unknown generator {kind}" }
+        match field(generator, "settings") {
+            Tag.Compound(_) => {},
+            Tag.Str(settings) => {
+                let id = (try Identifier.parse(settings)).to_string()
+                if not known.contains(id.copy()) { fail "unknown noise generator {id}" }
+            },
+            _ => fail String("a noise generator needs its settings"),
+        }
+        let Tag.Compound(source) = field(generator, "biome_source") else fail String("a noise generator needs its biome source")
+        if let Tag.Str(everywhere) = field(source, "biome") {
+            _ = try synced_id_named(self.registries.value, "worldgen/biome", (try Identifier.parse(everywhere)).to_string())
+        }
+        if let data = self.data {
+            let r = self.registries.value.find(String("worldgen/biome")) else fail String("there's no biome registry")
+            _ = try read_source(data.value, self.registries.value.synced[r], Tag.Compound(source.copy()).to_json())
+        }
+    }
+}
+
+/// The stem of a level a plugin asks for by its type, its noise settings, `minecraft:flat` or
+/// `minecraft:debug`, and a flat one's settings: with the biomes vanilla has with those noise settings,
+/// or the one `biome`.
+pub fn asked_stem(dimension_type: String, noise: String, flat: Tag?, biome: String?) -> Tag ! String {
+    let kind = (try Identifier.parse(dimension_type)).to_string()
+    if noise == "minecraft:flat" {
+        let written = flat.copy() else fail String("a flat world needs its layers")
+        return flat_stem(kind, written)
+    }
+    if noise == "minecraft:debug" { return debug_stem(kind) }
+    let settings = if noise == "minecraft:normal" or noise == "minecraft:noise" { String("minecraft:overworld") } else { (try Identifier.parse(noise)).to_string() }
+    let everywhere = if let given = biome { some((try Identifier.parse(given)).to_string()) } else { none }
+    return noise_stem(kind, settings, everywhere)
 }
 
 impl World {
@@ -1282,16 +1323,21 @@ impl World {
     pub fn twin(self, id: Identifier, like: String) -> Dimension ! String {
         let ok(named) = Identifier.parse(like.copy()) else fail "{like} isn't a world's name"
         let d = self.dimension_of(named) else fail "the world {like} isn't loaded"
+        return try self.twin_of(id, self.dims[d])
+    }
+
+    /// The same of `from`, a dimension of this world as it is or was.
+    pub fn twin_of(self, id: Identifier, from: Dimension) -> Dimension ! String {
+        let like = from.id.to_string()
         let registries = self.registries else fail String("world registries are unavailable")
-        let made = self.dims[d].gen.copy() ?? self.dims[d].place_gen.copy() else fail "the world {like} has no generator"
-        let read = self.dims[d].context.copy() else fail "the world {like} has no chunk format"
+        let made = from.gen.copy() ?? from.place_gen.copy() else fail "the world {like} has no generator"
+        let read = from.context.copy() else fail "the world {like} has no chunk format"
         var gen = made
         gen.dimension = id.to_string()
         var context = read
         context.dimension = some(id.to_string())
         let light = context.light.copy() ?? LightStates.with_table(some(context.table.copy()))
         context.light = some(light.copy())
-        let from = self.dims[d].copy()
         let ground = FlatWorld.empty_lit(context.table, from.min_y, from.height >> 4, (try flat_blocks(registries.value)).biome, light)
         return Dimension { id: id.copy(), type_id: from.type_id, context: some(context), gen: some(gen), ground: ground,
             sea_level: from.sea_level, flat: from.flat, gen_min_y: from.gen_min_y, gen_depth: from.gen_depth, stone: from.stone.copy(),
@@ -1299,7 +1345,7 @@ impl World {
             logical_height: from.logical_height, ceiling: from.ceiling, scale: from.scale, weathered: from.weathered,
             environment: from.environment.copy(), fixed_time: from.fixed_time, sky_light: from.sky_light, default_clock: from.default_clock,
             type_attributes: from.type_attributes.copy(), light_test: from.light_test.copy(), block_light_limit: from.block_light_limit,
-            ambient_light: from.ambient_light, debug: from.debug, infiniburn: from.infiniburn.copy() }
+            ambient_light: from.ambient_light, debug: from.debug, stem: from.stem.copy(), infiniburn: from.infiniburn.copy() }
     }
 
     /// How `minecraft:chat` is shown.

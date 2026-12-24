@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.23 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
+| 610 | 1.25 | global, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.23 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
+| 614 | 1.25 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -199,3 +199,31 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | 回调编号。 |
 
 结果： [`handle:async_op`](README.md#handles). 监听操作。`async_cancel` 会关闭端口。
+
+## between_ask
+
+请求在服务器两刻之间一有空闲时进行一次 `between` 调用。在它到来之前再次请求不会有任何变化。对 `plugin.toml` 中没有 `between_ticks = true` 的插件返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.25 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_between_ask(uint64_t ctx);
+```
+
+成功时返回 0。
+
+## between_left
+
+`between` 调用还能持续多久，与输入日志中的记录一致。工作做不完的插件在各步骤之间查看它，然后请求下一次调用。超出的时间会从它之后的调用中扣除。在其他调用中为 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.25 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_between_left(uint64_t ctx);
+```
+
+返回数量。 剩余时间，单位为微秒。

@@ -6,6 +6,8 @@ import jrt.bukkit_text.{quoted}
 import jrt.buffers.{capacity, get_byte_at}
 import jrt.classes.{BYTE_ARRAY, NBT_BYTE, NBT_BYTES, NBT_COMPOUND, NBT_END, NBT_INT, NBT_INTS, NBT_LIST, NBT_LONG, NBT_LONGS, NBT_OPS, NBT_STRING, REGISTRY_OPS, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.data.{Data, Items}
+import jrt.iterators.{elements}
+import jrt.maps.{pairs_of}
 import jrt.minecraft_codecs.{AROUND, fault}
 import jrt.minecraft_nbt.{HELD, child, copy_of, end, names_in, new_byte, new_compound, new_double, new_float, new_int, new_long, new_short, new_string, new_tag, new_yes_or_no, put, remove, tag_in, written}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, table_entries}
@@ -265,39 +267,42 @@ fn joins_array(vm: Vm, list: Ref, value: Ref) -> bool {
     return (is(vm, list, NBT_BYTES) and is(vm, value, NBT_BYTE)) or (is(vm, list, NBT_INTS) and is(vm, value, NBT_INT)) or (is(vm, list, NBT_LONGS) and is(vm, value, NBT_LONG))
 }
 
-/// Another list with the tag at its end. Nothing is a list of none. An array stays one while what's put to
-/// it is of its kind, unless it's empty.
+// A list's tags with more behind them, or `none` for what's no list. An array stays one while what's put to it is
+// of its kind, unless it's empty.
+fn longer(vm: mut Vm, list: Ref, more: List<Ref>) -> Ref? ! Thrown {
+    let had: List<Ref>? = if is(vm, list, NBT_END) { some([]) } else { try parts_of(mut vm, list) }
+    var all = had else return none
+    if not all.is_empty() and more.all(|v| joins_array(vm, list, v)) {
+        var tag = try tag_in(vm, list)
+        for value in more {
+            let one = try tag_in(vm, value)
+            match mut tag {
+                ByteArray(xs) => { if let Byte(x) = one { xs.push(x) } },
+                IntArray(xs) => { if let Int(x) = one { xs.push(x) } },
+                LongArray(xs) => { if let Long(x) = one { xs.push(x) } },
+                _ => {},
+            }
+        }
+        return some(try new_tag(mut vm, tag))
+    }
+    all.extend(more)
+    return some(list_with(mut vm, all))
+}
+
+/// Another list with the tag at its end. Nothing is a list of none.
 //@ net/minecraft/nbt/NbtOps.mergeToList(Ljava/lang/Object;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
 pub fn merge_to_list(vm: mut Vm, _this: Ref, list: Ref, value: Ref) -> Ref ! Thrown {
-    let had: List<Ref>? = if is(vm, list, NBT_END) { some([]) } else { try parts_of(mut vm, list) }
-    var all = had else return try bad(mut vm, "mergeToList called with not a list", list)
-    if not all.is_empty() and joins_array(vm, list, value) {
-        let longer = match (try tag_in(vm, list), try tag_in(vm, value)) {
-            (ByteArray(xs), Byte(x)) => {
-                var more = xs.copy()
-                more.push(x)
-                Tag.ByteArray(more)
-            },
-            (IntArray(xs), Int(x)) => {
-                var more = xs.copy()
-                more.push(x)
-                Tag.IntArray(more)
-            },
-            (LongArray(xs), Long(x)) => {
-                var more = xs.copy()
-                more.push(x)
-                Tag.LongArray(more)
-            },
-            _ => Tag.End,
-        }
-        let made = try new_tag(mut vm, longer)
-        return try good(mut vm, made)
-    }
-    all.push(value)
-    let made = list_with(mut vm, all)
+    let made = (try longer(mut vm, list, [value])) else return try bad(mut vm, "mergeToList called with not a list", list)
     return try good(mut vm, made)
 }
 
+/// The same with every tag of a list, which makes one also where there are none.
+//@ net/minecraft/nbt/NbtOps.mergeToList(Ljava/lang/Object;Ljava/util/List;)Lcom/mojang/serialization/DataResult;
+pub fn merge_all_to_list(vm: mut Vm, _this: Ref, list: Ref, more: Ref) -> Ref ! Thrown {
+    let values = try elements(mut vm, more)
+    let made = (try longer(mut vm, list, values)) else return try bad(mut vm, "mergeToList called with not a list", list)
+    return try good(mut vm, made)
+}
 // Another compound with the same tags in it, not copies of them.
 fn same_values(vm: mut Vm, compound: Ref) -> Ref ! Thrown {
     let made = vm.new_object(NBT_COMPOUND)
@@ -321,6 +326,46 @@ pub fn merge_to_map(vm: mut Vm, _this: Ref, map: Ref, key: Ref, value: Ref) -> R
     let made = try same_values(mut vm, map)
     let name = vm.peek_r(key, HELD)
     _ = try put(mut vm, made, name, value)
+    return try good(mut vm, made)
+}
+
+/// The same with every pair of a map, which makes a compound also where there are none: an item nobody changed is
+/// written as an empty one.
+//@ net/minecraft/nbt/NbtOps.mergeToMap(Ljava/lang/Object;Ljava/util/Map;)Lcom/mojang/serialization/DataResult;
+pub fn merge_all_to_map(vm: mut Vm, _this: Ref, map: Ref, more: Ref) -> Ref ! Thrown {
+    if not is(vm, map, NBT_COMPOUND) and not is(vm, map, NBT_END) {
+        return try bad(mut vm, "mergeToMap called with not a map", map)
+    }
+    let made = try same_values(mut vm, map)
+    for (key, value) in try pairs_of(mut vm, more) {
+        if not is(vm, key, NBT_STRING) {
+            return try bad(mut vm, "key is not a string", key)
+        }
+        let name = vm.peek_r(key, HELD)
+        _ = try put(mut vm, made, name, value)
+    }
+    return try good(mut vm, made)
+}
+
+/// The same with what the library calls a map, such as another compound it reads.
+//@ net/minecraft/nbt/NbtOps.mergeToMap(Ljava/lang/Object;Lcom/mojang/serialization/MapLike;)Lcom/mojang/serialization/DataResult;
+//~ pausable
+pub fn merge_like_to_map(vm: mut Vm, _this: Ref, map: Ref, more: Ref) -> Ref ! Thrown {
+    if not is(vm, map, NBT_COMPOUND) and not is(vm, map, NBT_END) {
+        return try bad(mut vm, "mergeToMap called with not a map", map)
+    }
+    let stream = try (vm.hooks.map_like_entries)(mut vm, more)
+    let all = try to_list(mut vm, stream)
+    let made = try same_values(mut vm, map)
+    for pair in try vm.items(all) {
+        let key = try (vm.hooks.pair_first)(mut vm, pair)
+        let value = try (vm.hooks.pair_second)(mut vm, pair)
+        if not is(vm, key, NBT_STRING) {
+            return try bad(mut vm, "key is not a string", key)
+        }
+        let name = vm.peek_r(key, HELD)
+        _ = try put(mut vm, made, name, value)
+    }
     return try good(mut vm, made)
 }
 

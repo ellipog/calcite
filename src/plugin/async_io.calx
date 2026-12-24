@@ -22,6 +22,8 @@
 ///   a result of the port's.
 /// - **Waiting.** `async_wait` gives a call the next result at once, where it may hold the server up
 ///   (`ServiceHost.async_wait`). It's recorded with the data folder's calls, whose order it's in.
+/// - **Between two ticks.** The driver tells the server's loop when something came for a plugin that's
+///   called between ticks (D2960), which has a cut of its own there.
 /// - **Results.** An NBT compound: `ok`; an HTTP response's `status`, `headers` and `body`; a
 ///   file's `data`, a folder's names as lines; a query's `rows`, each value a compound of `int`,
 ///   `real`, `text` or `blob`, or empty for null, and `last_insert_id`; a socket message's `data`;
@@ -668,6 +670,10 @@ enum Command {
     Cancel(u64)
     Collect(Sender<Collected>)
     Await(Sender<Collected>, Limit)
+    // An operation whose plugin wants to hear between two ticks that something came of it, before it's
+    // started, and how the server's loop is told so.
+    Watch(u64)
+    Tell(Line<bool>)
     Stop(Sender<bool>)
 }
 
@@ -923,6 +929,11 @@ struct DriverState {
     job_results: Receiver<(u64, List<u8>)>
     jobs_out: usize
     wanted: Set<u64> = Set<u64>()
+    // The operations whose plugins are called between two ticks (D2960), what tells the server's loop that
+    // something came of one, and whether that's been told since the results were last handed over.
+    watched: Set<u64> = Set<u64>()
+    tells: Line<bool>? = none
+    has_told: bool = false
     // The roots HTTPS requests trust in place of the system's, empty for the system's.
     trust: List<String>
 }
@@ -978,6 +989,7 @@ impl Task for Driver {
             }
             s.poll(ms)
             s.answer()
+            s.tell()
         }
     }
 }
@@ -1008,8 +1020,23 @@ impl DriverState {
         return some(limit.left())
     }
 
+    // Tells the server's loop once that something came of an operation that's watched, or somebody to a
+    // port that is.
+    fn tell(mut self) {
+        if self.has_told or self.watched.is_empty() { return }
+        if not self.done.any(|d| self.watched.contains(d.0)) and not self.ports.has_news_of(self.watched) { return }
+        if let to = mut self.tells {
+            to.send(true)
+            self.has_told = true
+        }
+    }
+
     fn hand_over(mut self, reply: own Sender<Collected>) {
-        for (h, _, _) in self.done { _ = self.pack_files.remove(h) }
+        self.has_told = false
+        for (h, _, ends) in self.done {
+            _ = self.pack_files.remove(h)
+            if ends { self.watched.remove(h) }
+        }
         var to = reply
         to.send(Collected { done: self.done.copy(), waiting: self.ports.waiting(), unsent: self.ports.unsent() })
         self.done.clear()
@@ -1083,6 +1110,8 @@ impl DriverState {
                 }
             },
             Command.CopyDb(file, to, back) => self.job(Job.CopyDb(file, to, back), reports: false),
+            Command.Watch(h) => self.watched.insert(h),
+            Command.Tell(to) => self.tells = some(to),
             Command.Socket(h, k, address) => self.open(h, k, address),
             Command.Port(h, on, old) => self.open_port(h, on, old),
             Command.Admit(key, h) => {
@@ -1097,6 +1126,7 @@ impl DriverState {
                 let waiting = self.wanted.contains(h)
                 self.done.retain(|item| item.0 != h)
                 self.wanted.remove(h)
+                self.watched.remove(h)
                 if not waiting { self.drop_pack(h) }
                 self.close(h)
             },
@@ -1737,6 +1767,11 @@ struct Op {
     ended: bool
 }
 
+// Whether an operation is that plugin's, or any where none is named.
+fn is_of(op: Op, only: String?) -> bool {
+    return if let id = only { op.plugin == id } else { true }
+}
+
 /// A completion to hand to a plugin: the plugin, the operation's handle, its callback, and its
 /// result for `async_result`.
 pub struct Completion {
@@ -1952,6 +1987,11 @@ pub struct AsyncIo {
     early: List<(u64, List<u8>, bool)> = []
     // One-offs whose result such a call got, dropped at the next of its plugin's or the next cut.
     awaited: List<u64> = []
+    // The plugins that are called between two ticks, what wakes the server's loop for them, and what the
+    // driver tells it by, once it has been given that (D2960).
+    between: Set<String> = Set<String>()
+    wakes: Waker? = none
+    news: Shared<Receiver<bool>>? = none
     holding: bool = false
     held: List<(u64, Submission)> = []
     // One budget per plugin, shared by guarded calls, regions and the held list.
@@ -2105,6 +2145,7 @@ impl AsyncIo {
             return
         }
         if self.replays { return }
+        self.watch(h)
         match submission {
             Submission.Http(ask) => self.tell(Command.Http(h, ask)),
             Submission.Socket(kind_of, address) => self.tell(Command.Socket(h, kind_of, address)),
@@ -2134,6 +2175,57 @@ impl AsyncIo {
         }
     }
 
+    /// Has plugin `id` told of between two ticks, `between_news`, when something comes of what it asks for
+    /// from now on (D2960).
+    pub fn call_between(mut self, id: String) { self.between.insert(id.copy()) }
+
+    /// What wakes the server's loop for that.
+    pub fn wake_on(mut self, waker: Waker) {
+        self.wakes = some(waker)
+        if self.to != none and not self.between.is_empty() { self.give_line() }
+    }
+
+    fn give_line(mut self) {
+        if self.news != none or self.wakes == none { return }
+        let news = Receiver<bool>()
+        let line = Line { to: news.sender(), waker: self.wakes }
+        self.news = some(Shared(news))
+        self.tell(Command.Tell(line))
+    }
+
+    // Whether that plugin has an operation, or any where none is named.
+    fn has_of(self, only: String?) -> bool {
+        for (_, op) in self.ops {
+            if is_of(op, only) { return true }
+        }
+        return false
+    }
+
+    // Has the driver say when something comes of operation `h`, if its plugin is called between two ticks.
+    fn watch(mut self, h: u64) {
+        if self.between.is_empty() { return }
+        let is_for = if let op = self.ops.find(h) { not op.ended and self.between.contains(op.plugin) } else { false }
+        if not is_for { return }
+        self.give_line()
+        self.tell(Command.Watch(h))
+    }
+
+    /// The plugins called between two ticks that something has come for since this was last asked. It's kept
+    /// for their next cut.
+    pub fn between_news(mut self) -> List<String> {
+        var out = List<String>()
+        var news = if let line = self.news { line.value.share() } else { return out }
+        if news.next() == none { return out }
+        // The driver tells it once until it has handed something over.
+        self.early = self.gather(some(Limit { began: unsafe { Instant.now() }, ns: 0 }))
+        for (h, _, _) in self.early {
+            if let op = self.ops.find(h) {
+                if self.between.contains(op.plugin) and not out.contains(op.plugin) { out.push(op.plugin.copy()) }
+            }
+        }
+        return out
+    }
+
     fn count_of(self, plugin: String) -> usize {
         var n: usize = 0
         for (_, op) in self.ops {
@@ -2152,6 +2244,16 @@ impl AsyncIo {
             }
         }
         return n
+    }
+
+    /// The plugins with a TCP port open, each once and in the order of their names.
+    pub fn plugins_with_ports(self) -> List<String> {
+        var out = List<String>()
+        for (_, op) in self.ops {
+            if op.listens == LISTEN_TCP and not op.ended and not out.contains(op.plugin) { out.push(op.plugin.copy()) }
+        }
+        out.sort()
+        return out
     }
 
     // How many connections to `plugin`'s ports are open.
@@ -3074,6 +3176,7 @@ impl AsyncIo {
             self.ops[h].untold_by = w.listener
             out.push((w.listener, came_from(h, w.from), false))
             self.tell(Command.Admit(w.key, h))
+            self.watch(h)
             any = true
         }
         return any
@@ -3137,28 +3240,46 @@ impl AsyncIo {
 
     /// The cut, as the tick starts: what completed since the last, live or from the input log, each
     /// a call to hand its plugin, in operation order. Nothing is recorded when nothing is in
-    /// flight, so a server whose plugins use no I/O logs nothing.
-    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+    /// flight, so a server whose plugins use no I/O logs nothing. With `only` it's a cut between two ticks
+    /// (D2960), of what came for that plugin. The rest stays as it is for the tick's.
+    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none) -> List<Completion> {
         if self.holding { return [] }
-        self.packs.keep_lock()
+        if only == none { self.packs.keep_lock() }
+        var others = List<u64>()
         for h in self.finished.copy() {
             var gone = false
             if let op = self.ops.find(h) {
+                if not is_of(op, only) {
+                    others.push(h)
+                    continue
+                }
                 gone = not op.socket or op.ended
             }
             if gone {
                 _ = self.ops.remove(h)
             }
         }
-        self.finished = []
-        self.awaited = []
+        self.finished = others
+        var awaited = List<u64>()
+        for h in self.awaited {
+            if let op = self.ops.find(h) { if not is_of(op, only) { awaited.push(h) } }
+        }
+        self.awaited = awaited
         if self.ops.is_empty() {
             self.early = []
             return []
         }
+        if not self.has_of(only) { return [] }
         var live = List<Tag>()
         if not tape.tape_replays() and not self.replays {
-            for (h, bytes, ends) in self.gather() {
+            // Datagrams to a listener are the tick's, as for a call that waits.
+            let came = if only == none { self.gather() } else { self.gather(some(Limit { began: unsafe { Instant.now() }, ns: 0 })) }
+            for (h, bytes, ends) in came {
+                let is_others = if let op = self.ops.find(h) { not is_of(op, only) } else { false }
+                if is_others {
+                    self.early.push((h, bytes.copy(), ends))
+                    continue
+                }
                 // A recording or replay must never receive a live datagram,
                 // including a late completion queued just before a cancel.
                 if not self.ops.contains(h) or ((self.ops[h].listens != 0 or self.ops[h].came) and not tape.allows_live_services()) { continue }

@@ -44,6 +44,8 @@ pub struct FakePort {
 pub struct Host {
     /// What the plugin did, a line each, for tests to compare.
     pub done: List<String> = []
+    /// Whether it notes which of a bundle's plugins runs, for the test of that.
+    pub tells_parts: bool = false
     /// The commands the server doesn't have.
     pub no_commands: Set<String> = Set()
     /// The lines that can't be read, each with what's wrong.
@@ -87,6 +89,10 @@ pub struct Host {
     /// tick.
     pub answers_after: i64 = 20
     pub held_most: i64 = 5000
+    /// How much longer a call between two ticks may go on, in microseconds, and how many are gone each time the
+    /// library looks.
+    pub gap: i64 = 0
+    pub gap_step: i64 = 0
     /// Who can be connected to, by name or address and port, and what each says to what: first what the plugin sends
     /// in one write, or nothing as it connects, and then what comes back. With a `\u{4}` at the end of that, the
     /// connection is over. Nobody else is there.
@@ -118,6 +124,8 @@ pub struct Host {
     pub told: List<Made> = []
     /// Whose push is being told. It goes on from the speed they had, so what's written of that is lost.
     pub knocked: Uuid? = none
+    /// The creeper whose blast is being told, which is dead by then, though its health says otherwise.
+    pub blowing: Uuid? = none
     /// The health of those it has taken away.
     pub left_health: List<(Uuid, f32)> = []
     /// Whom the plugin has hidden from whom, or shown, that its listeners heard of before the server tells of it.
@@ -195,6 +203,8 @@ pub struct Host {
     pub packets: PacketHost = PacketHost()
     pub in_packet: bool = false
     pub places: List<(Uuid, Place)> = []
+    /// Whether this call has named a plugin that runs.
+    pub has_part: bool = false
     /// What answers SQL, in a test that has SQLite: a WebAssembly program can't.
     pub answer_sql: (fn(SqlAsk) -> List<u8> ! FileError)? = none
 }
@@ -207,6 +217,12 @@ impl Host {
     /// Writes to the server's log. `level` is `INFO`, `WARN` or `ERROR`.
     pub fn log(mut self, level: str, text: String) {
         self.done.push("log {level} {text}")
+    }
+
+    /// Tells the server which plugin of several runs from here on, or none.
+    pub fn run_part(mut self, name: String) {
+        self.has_part = true
+        if self.tells_parts { self.done.push("part {name}") }
     }
 
     pub fn now_millis(self) -> i64 {
@@ -396,6 +412,12 @@ impl Host {
         self.held_most -= took
         self.clock += took
         return (took, if took == takes { Held.Came } else if most == millis { Held.TimeUp } else { Held.Limit })
+    }
+
+    /// How much longer this call between two ticks may go on, in microseconds.
+    pub fn time_left(mut self) -> i64 {
+        self.gap = (self.gap - self.gap_step).max(0)
+        return self.gap
     }
 
     /// Lets go of a request nobody waits for any more.
@@ -978,6 +1000,11 @@ impl Host {
         return if self.players[at].online { some(self.players[at].place.copy()) } else { none }
     }
 
+    /// Sends a player's client all that they have, once the server can.
+    pub fn resend_bags(mut self, who: Uuid) {
+        self.bags.resend(who)
+    }
+
     /// Keeps where a player is for calls about packets, or lets go of it.
     pub fn keep_place(mut self, who: Uuid) {
         if let at = self.place_of(who) {
@@ -1127,6 +1154,11 @@ impl Host {
         self.arriving = some(who)
     }
 
+    /// Whoever was logging in has joined.
+    pub fn has_arrived(mut self) {
+        self.arriving = none
+    }
+
     pub fn is_arriving(self, who: Uuid) -> bool {
         return self.arriving == some(who)
     }
@@ -1235,6 +1267,42 @@ impl Host {
         let at = self.world_at(id) else return WorldDone.Refused(String("it isn't there"))
         self.done.push("close {id} {save}")
         _ = self.worlds.remove(at)
+        return WorldDone.Done
+    }
+
+    // The folder of the world `id`, from the server's.
+    fn world_folder(self, id: String) -> String {
+        return "{self.level}/dimensions/{id.replace(":", "/")}"
+    }
+
+    /// Deletes the folder of a world that isn't open.
+    pub fn remove_world(mut self, id: String) -> WorldDone {
+        if self.worlds_busy { return WorldDone.NotNow }
+        if self.worlds_refused { return WorldDone.Refused(String("this server has no world folder")) }
+        self.done.push("remove {id}")
+        let root = self.world_folder(id)
+        var files: SortedMap<String, List<u8>> = SortedMap()
+        for (p, bytes) in self.files { if not p.starts_with("{root}/") { files.insert(p.copy(), bytes.copy()) } }
+        var folders: SortedMap<String, bool> = SortedMap()
+        for (p, _) in self.folders { if p != root and not p.starts_with("{root}/") { folders.insert(p.copy(), true) } }
+        self.files = files
+        self.folders = folders
+        return WorldDone.Done
+    }
+
+    /// Copies the folder of a world to a new name.
+    pub fn clone_world(mut self, from: String, to: String) -> WorldDone {
+        if self.worlds_busy { return WorldDone.NotNow }
+        if self.worlds_refused { return WorldDone.Refused(String("this server has no world folder")) }
+        self.done.push("clone {from} {to}")
+        let root = self.world_folder(from)
+        let target = self.world_folder(to)
+        var files: List<(String, List<u8>)> = []
+        for (p, bytes) in self.files { if p.starts_with("{root}/") { files.push((p[root.len()..].copy(), bytes.copy())) } }
+        for (p, bytes) in files { self.files.insert("{target}{p}", bytes.copy()) }
+        var folders: List<String> = []
+        for (p, _) in self.folders { if p == root or p.starts_with("{root}/") { folders.push(p[root.len()..].copy()) } }
+        for p in folders { self.folders.insert("{target}{p}", true) }
         return WorldDone.Done
     }
 

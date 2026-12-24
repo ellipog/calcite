@@ -55,7 +55,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_rollback(world)` | ワールドをアンロードし、スナップショットに戻します。 | 同上。 |
 | `world_delete(world)` | ワールドをアンロードし、ワールドとそのスナップショットを削除します。テンプレートは残ります。 | 同上。 |
 | `world_open(name, settings)` | 呼び出しの間に、任意の名前空間のワールドを開きます。なければ作成します。ハンドルはすぐに使えます。 | 開いている、または開く途中のワールドでは `conflict`。`bad_argument` は `world_create` と同じ。作成も読み込みもできなければ `io_error`。ロード中、サービス呼び出しの中、およびひとりでに変化するブロックのイベントのようなワールドに関する別の処理の途中では `wrong_phase`。ネイティブプラグインと、入力の記録中や再生中は `unsupported`。 |
-| `world_close(world, save)` | プラグインが開いたワールドを、呼び出しの間に閉じます。`save` がなければ、最後の保存以降の変更は捨てられます。同じ呼び出しで別のワールドへ送ったプレイヤーは、先にそこから出ます。 | ワールドにプレイヤーがいる間は `conflict`。サーバー自身のワールドでは `denied`。保存できなければ `io_error`。それ以外は `world_open` と同じ。 |
+| `world_close(world, save)` | プラグインが開いたワールドを、呼び出しの間に閉じます。`save` がなければ、最後の保存以降の変更は捨てられます。同じ呼び出しで別のワールドへ送ったプレイヤーは、先にそこから出ます。 | ワールドにプレイヤーがいる間は `conflict`。オーバーワールドと、プラグインに `whole_world` がない場合のサーバー自身のネザーとエンドでは `denied`。保存できなければ `io_error`。それ以外は `world_open` と同じ。 |
+| `world_remove(name)` | 開いていないワールドのフォルダーを、呼び出しの間に削除します。 | 開いているか開く途中のワールド、フォルダー内に別のワールドかリンクがあるワールドは `conflict`。オーバーワールドと、プラグインに `whole_world` がない場合のサーバーが作っていないフォルダーは `denied`。なければ `not_found`。ディスクの操作に失敗すれば `io_error`。それ以外は `world_open` と同じ。 |
+| `world_clone(from, to)` | ワールドをチャンク、モブ、データ、設定ごと、呼び出しの間に新しい名前でコピーします。コピーは `world_open` で開きます。開いているワールドは先に保存されます。 | 新しい名前が使われていれば `conflict`。それ以外は `world_remove` と同じ。 |
 
 `settings` は NBT コンパウンドです：
 
@@ -68,7 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 
-`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。さらに5つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`minecraft:debug` なら、すべてのブロック状態が並ぶワールドになります。`biome` は、ノイズ設定を使うワールド全体に使う1つのバイオームの ID です。`structures` は byte で、0 なら構造物のないワールドになります。`temporary` は byte で、1 なら閉じたとき、またはクラッシュ後の次回の起動時に削除されるワールドになり、`world_load` と `world_unload` はこのワールドについては発火しません。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になり、`world_look` の `spawn` で分かります。
+`world_open` は、Java から変換したプラグインのように、同じ呼び出しの中でワールドが必要なコードのためのもので、その間ティックを止めます。`storage` と `source` は受け取りません。保存済みのワールドは、渡された設定に関係なく元の設定を保ちます。その設定はワールドの `data/minecraft/world_gen_settings.dat` にあり、ワールドを閉じている間にプラグインがそこで変更した内容は反映されます。さらに6つのキーを使えます。`generator` が `minecraft:flat` のとき、コンパウンド `flat` は `server.properties` の `generator_settings` と同じ内容です。`minecraft:debug` なら、すべてのブロック状態が並ぶワールドになります。`biome` は、ノイズ設定を使うワールド全体に使う1つのバイオームの ID です。`stem` は、データパックのディメンションと同じ形でワールドの `type` と `generator` を持つコンパウンドで、`dimension_type`、`generator`、`flat` の代わりに使います。`structures` は byte で、0 なら構造物のないワールドになります。`temporary` は byte で、1 なら閉じたとき、またはクラッシュ後の次回の起動時に削除されるワールドになり、`world_load` と `world_unload` はこのワールドについては発火しません。`made` と `without` は、プラグインが[地形を自分で生成する](worldgen.md#in-the-running-plugin)ワールドのためのものです。新しいワールドのスポーン地点は、プラグインが地形の一部を生成する場合を除き、バニラが新しいワールドに選ぶ場所になり、`world_look` の `spawn` で分かります。
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 
@@ -166,7 +168,28 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## ルール、時刻、天候 {#rules-time-and-weather}
 
-次の呼び出しも、読み込まれている任意のワールドに対してグローバルインスタンスで実行します。`world_write` が必要で、呼び出し成功後のティックバリアで適用されます：
+次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを読み取れます。ケイパビリティは不要で、API 1.23 で加わりました。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `world_state(world)` | `WorldState`。時計の `time`、何日目かを示す `day`、1 日の長さ `day_length`、月相 `moon_phase`、難易度 `difficulty`、そして雨、雷、PvP、モブのスポーンなどの `WORLD_FLAG_` ビットです。 | 読み込まれていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`。ワールドのものではないハンドルは `bad_handle`。プラグインの読み込み中は `wrong_phase`。 |
+| `world_game_rule(world, rule)` | `/gamerule` の表示と同じルールの値。`true`、`false`、または数値です。`pvp` と `spawn_mobs` は、プラグインが設定したワールドではそのワールド独自の値になります。 | 上と同じものに加え、サーバーにないルールは `not_found`。 |
+
+どちらも、同じ呼び出しの中で下の呼び出しにより変えた内容をすでに反映します。ただし月は、新しい時刻が適用されてから追従します。`WORLD_FLAG_TIME_RUNNING` は `/tick freeze` の間も立ったままです。よくある問いには `calcite.worlds` がこれらを使って答えます：
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+これらが変わると、[`"world_state_change"` と `"game_rule_change"`](events.md#world) がプラグインに知らせます。
+
+これらを変更する呼び出しは、読み込まれている任意のワールドに対してグローバルインスタンスで実行します。`world_write` が必要で、呼び出し成功後のティックバリアで適用されます：
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |

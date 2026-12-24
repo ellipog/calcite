@@ -66,12 +66,26 @@ Bare den globale instansen kan starte `async_udp_listen` og `async_tcp_listen`. 
 | `async_result(op)` | Henter resultatet fra inndataloggen. `@io` leser det for deg. For en enkeltoperasjon er resultatet tilgjengelig til neste innsamling, for en socket til neste melding. Bruk `kit.result`. | `pending` før operasjonen er ferdig, `stale_handle` når den er borte, og `not_found` for operasjoner som tilhører en annen plugin. |
 | `async_cancel(op)` | Avbryter en operasjon eller lukker en socket. Resultater som kommer senere, forkastes. Bruk `kit.cancel_io`. | `stale_handle` når operasjonen er borte, og `not_found` hvis den tilhører en annen plugin. |
 | `async_wait(timeout_ms)` | Holder serveren igjen til en av pluginens operasjoner har et resultat eller en av dens socketer en melding, eller til tiden er ute, og sier hvilken. `async_result` leser det deretter, til pluginen venter igjen eller til neste innsamling. `@io` kalles ikke for det. Et resultat for en annen plugin blir liggende til innsamlingen. Bare den globale instansen til en WebAssembly-plugin, eller kall som når hele serveren, kan vente. Krever [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), som begrenser hvor lenge. | `unsupported` i en native plugin. At tiden går ut, er ingen feil: `end` sier fra om det. |
+| `between_ask()` | Ber om et `@on_between`-kall så snart det er tid [mellom to tick](#between-two-ticks). Å be en gang til før det kommer, endrer ingenting. | `unsupported` uten `between_ticks = true` i `plugin.toml`. |
+| `between_left()` | Hvor mange mikrosekunder turen mellom to tick fortsatt kan ta. 0 i alle andre kall. | |
+
+Alle plugins deler tråden som kjører setningene, så hver setning kan bruke 500 ms CPU-tid og ta 5 sekunder totalt. En som går over en av grensene, mislykkes med `interrupted`. I en transaksjon sender du `ROLLBACK` etterpå. Har SQLite allerede rullet den tilbake, mislykkes det uten å gjøre skade.
 
 Databasen til en plugin er begrenset til sin egen fil, så `ATTACH`, `VACUUM` og pragmaer mislykkes. Bare `PRAGMA journal_mode = WAL`, sendt alene og uten parametere, slipper gjennom. Den gir databasen en write-ahead-logg, som gjør små skrivinger mye raskere, og svarer med én rad, `wal`. Filen beholder loggen fra da av, så det holder å be om den én gang. Å be om den på nytt gjør ingen skade, og en plugin kan ikke slå den av. Et strømbrudd kan da føre til at de siste skrivingene går tapt, men det skader ikke databasen. Setningen mislykkes i en transaksjon og mens et annet program bruker filen, og da fortsetter databasen som før. En eldre server avviser den alltid.
 
 Med loggen ligger de nyeste skrivingene i `plugin.sqlite-wal` til SQLite flytter dem til `plugin.sqlite`. Etter én stor transaksjon beholder loggen den størrelsen til pluginen lastes ut eller serveren stopper. Stopp serveren før du kopierer databasen for hånd eller åpner den i et annet program. Kopier av de to filene fra ulike tidspunkter passer ikke sammen, og et annet program kan fjerne loggen mens serveren fortsatt skriver til den. Etter et krasj kan loggen inneholde de siste skrivingene, så kopier begge filene.
 
 `async_send`, `async_result` og `async_cancel` gir disse feilene med en gang, også i en region, og alle tre gir `bad_handle` for et handle som ikke viser til en operasjon. Det en region ber om, skjer ved barrieren, men pluginens kall ser det før det: kallet selv med en gang, og alle senere kall når det har lyktes. En operasjon som ble startet i denne ticken, er `pending`, en socket som ble åpnet i denne ticken, godtar sendinger, og en avbrutt operasjon gir `stale_handle`. Hvis en socket er lukket når barrieren kommer, forkastes sendingene som ventet på den, og serveren logger en advarsel.
+
+## Mellom to tick {#between-two-ticks}
+
+Vanligvis venter et resultat til neste tick starter. Ti spørsmål som hver trenger svaret på det forrige, tar derfor ti tick. Med `between_ticks = true` i `plugin.toml` får en plugin resultater også mellom to tick, så snart de kommer, og det den da ber om, sendes med en gang.
+
+Etter `@io`-funksjonene kaller serveren pluginens `@on_between`-funksjon, `fn name(ctx: GlobalCtx)`, hvis den har en. Pluginen kan også be om det kallet selv med `between_ask`.
+
+- Én tur, altså `@io`-funksjonene og `@on_between` til sammen, kan ta 10 ms, og `between_left` sier hvor mye som er igjen. Alle plugins har til sammen 30 ms mellom to tick. Det en tur bruker for mye, trekkes fra de neste.
+- Serveren behandler spillernes pakker mellom to turer, så verdenen kan ha endret seg siden sist. Oppgaver, datagrammer til en UDP-lytter og en tilkobling til en TCP-port som ikke har andre åpne, kommer fortsatt med ticken.
+- En server der tickene tar alle sine 50 ms, har ingen tid mellom dem. Da kommer resultatene når neste tick starter, som uten nøkkelen.
 
 ## Opptak og avspilling {#recording-and-replay}
 

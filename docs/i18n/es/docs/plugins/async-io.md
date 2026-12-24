@@ -66,12 +66,26 @@ Solo la instancia global puede iniciar `async_udp_listen` y `async_tcp_listen`. 
 | `async_result(op)` | El resultado que grabó el registro de entradas. `@io` lo lee por ti. El de una operación única dura hasta la siguiente recogida, y el de un socket hasta su siguiente mensaje. `kit.result` la envuelve. | `pending` antes de que se complete. `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
 | `async_cancel(op)` | Cancela una operación o cierra un socket. Un resultado que llega después se descarta. `kit.cancel_io` la envuelve. | `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
 | `async_wait(timeout_ms)` | Detiene el servidor hasta que una de las operaciones del plugin tiene un resultado o uno de sus sockets un mensaje, o hasta que se acaba el tiempo, y dice cuál. Después lo lee `async_result`, hasta que el plugin vuelve a esperar o hasta la siguiente recogida. No se llama a `@io` por él. Un resultado de otro plugin se queda para la recogida. Solo pueden esperar la instancia global de un plugin WebAssembly o las llamadas que alcanzan todo el servidor. Necesita [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), que limita cuánto. | `unsupported` en un plugin nativo. Que se acabe el tiempo no es un fallo: lo dice `end`. |
+| `between_ask()` | Pide una llamada a `@on_between` en cuanto haya tiempo [entre dos ticks](#between-two-ticks). Pedirla otra vez antes de que llegue no cambia nada. | `unsupported` sin `between_ticks = true` en `plugin.toml`. |
+| `between_left()` | Cuántos microsegundos puede durar todavía el turno entre dos ticks. 0 en cualquier otra llamada. | |
+
+Todos los plugins comparten el hilo que ejecuta las sentencias, así que cada una puede usar 500 ms de tiempo de CPU y tardar 5 segundos en total. La que supera cualquiera de los dos límites falla con `interrupted`. Dentro de una transacción, envía después `ROLLBACK`. Si SQLite ya la ha revertido, falla sin causar ningún daño.
 
 La base de datos de un plugin está limitada a su archivo, así que `ATTACH`, `VACUUM` y los pragmas fallan. Solo se acepta `PRAGMA journal_mode = WAL`, enviado solo y sin parámetros. Da a la base de datos un registro de escritura anticipada (WAL), que hace mucho más rápidas las escrituras pequeñas, y responde con una fila, `wal`. El archivo conserva el registro a partir de entonces, así que basta con pedirlo una vez. Pedirlo de nuevo no hace daño, y un plugin no puede desactivarlo. A cambio, un corte de luz puede hacer que se pierdan las últimas escrituras, aunque no daña la base de datos. La sentencia falla dentro de una transacción y mientras otro programa usa el archivo, y entonces la base de datos sigue como estaba. Un servidor más antiguo siempre la rechaza.
 
 Con el registro, las escrituras más recientes están en `plugin.sqlite-wal` hasta que SQLite las pasa a `plugin.sqlite`. Tras una transacción grande, el registro conserva ese tamaño hasta que el plugin se descarga o el servidor se detiene. Detén el servidor antes de copiar la base de datos a mano o de abrirla con otro programa. Las copias de los dos archivos hechas en momentos distintos no encajan entre sí, y otro programa puede quitar el registro mientras el servidor aún escribe en él. Tras un cierre inesperado, el registro puede contener las últimas escrituras, así que copia los dos archivos.
 
 `async_send`, `async_result` y `async_cancel` dan estos errores al momento, también en una región, y las tres dan `bad_handle` para un handle que no es de una operación. Lo que pide una región ocurre en la barrera, pero las llamadas del plugin lo ven antes: la propia llamada, y todas las posteriores una vez que termina bien. Una operación iniciada en este tick está en `pending`, un socket abierto en este tick acepta envíos y una operación cancelada da `stale_handle`. Si un socket ya se ha cerrado al llegar a la barrera, los envíos que lo esperaban se descartan y el servidor registra una advertencia.
+
+## Entre dos ticks {#between-two-ticks}
+
+Normalmente un resultado espera al inicio del siguiente tick, así que diez preguntas que necesitan cada una la respuesta de la anterior tardan diez ticks. Con `between_ticks = true` en su `plugin.toml`, un plugin recibe resultados también entre dos ticks, en cuanto llegan, y lo que pide entonces sale enseguida.
+
+Después de sus funciones `@io`, el servidor llama a la función `@on_between` del plugin, `fn name(ctx: GlobalCtx)`, si la tiene. El plugin también puede pedir esa llamada con `between_ask`.
+
+- Un turno, es decir, las funciones `@io` y `@on_between` juntas, puede durar 10 ms, y `between_left` dice cuánto queda. Todos los plugins juntos tienen 30 ms entre dos ticks. Lo que un turno tarda de más se descuenta de los siguientes.
+- El servidor atiende los paquetes de los jugadores entre dos turnos, así que el mundo puede haber cambiado desde el último. Las tareas, los datagramas para un receptor UDP y una conexión a un puerto TCP que no tiene otra abierta siguen llegando con el tick.
+- Un servidor cuyos ticks duran sus 50 ms completos no tiene tiempo entre ellos. Los resultados llegan entonces al inicio del siguiente tick, como sin la clave.
 
 ## Grabación y reproducción {#recording-and-replay}
 

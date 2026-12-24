@@ -15,6 +15,9 @@
 /// (CAL-3049): one full save's at a time, and what comes with files after it waits for them, once
 /// it's in the journal.
 ///
+/// As a world is opened again, its `level.dat` is written by the saver too, before anything else, the
+/// journal among it, whose first file names the one there is (CAL-3152, D2670).
+///
 /// What the disk refuses waits in memory and is tried again (CAL-2891). A batch that didn't reach
 /// the journal goes in the next one that does, and the files of its saves are written after that. A
 /// file that couldn't be written is written later, while the journal has what goes in it.
@@ -53,7 +56,7 @@ import storage.regions.{encode_tag}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Record, SAVER, dimension_of as storage_dimension, is_chunk_key, mark_all_past, mark_past, remove_journals, shared_provider_record, shared_record_problem, shared_section_record, spatial_key}
 import storage.saved.{SavedFiles}
 import storage.store.{Checkpointed, Given, JournalRevision, JournalWrite, MUTATE_BATCH_BYTES, MUTATE_BATCH_MAX, NO_ROOM, Prepared, ProviderCheckpoint, RecordKind, checkpoint_contents}
-import storage.world.{gzipped, join, replace_file, save_level_bytes_checked}
+import storage.world.{FirstLevel, gzipped, join, replace_file, save_level_bytes_checked}
 import world.advancements.{Advancements, PlayerAdvancements, TimeOffsets}
 import world.entities.{DeferredEntityItem, materialize_deferred_entity_tags}
 import world.pos.{ChunkPos}
@@ -136,11 +139,12 @@ impl TakesChunks for SaverChunks {
     }
 }
 
-// What the saver's handed: a save, with the tick it was handed on; the journal to open; a
+// What the saver's handed: a start's `level.dat`; a save, with the tick it was handed on; the journal to open; a
 // snapshot for the journal alone, of a tick; a full save that's to reach the disk, after which
 // the journal starts again, with its number among them (CAL-1976); and a clean stop's end, after
 // which it's removed, unless `true` says it's to stay.
 enum Ask {
+    First(FirstLevel)
     Live(Save, u64)
     Open(JournalSetup, LiveJournal?)
     Snapshot(u64, u64, List<Save>, List<Save>, u64?)
@@ -240,8 +244,10 @@ pub struct StoreReaders {
     pub entities: EntityGate? = none
 }
 
-// How long chunks that an IO thread handed over wait for a batch of something else to go with.
+// How long chunks that an IO thread handed over wait for a batch of something else to go with, and how
+// often, with nothing asked, what the stores keep in memory alone is looked at to put it in the journal.
 const HANDED_WAIT_NANOS: u64 = 1000000000
+const ASIDE_WAIT_NANOS: u64 = 1000000000
 
 // A record of a provider's, staged for the journal's next batch, with the tick it's of where that
 // isn't the batch's, and whether an IO thread handed it over.
@@ -252,8 +258,16 @@ struct Staged {
     contents: Contents
     tick: u64?
     handed: bool = false
-    // A newer save of the record couldn't be made, so the record isn't saved once this one is.
+    // A newer save of the record couldn't be made, or was lost, so the record isn't saved once this one is.
     outdated: bool = false
+    // It waited in its store's memory, where it still is if it can't be saved now either.
+    aside: bool = false
+}
+
+impl Staged {
+    // Whether an older save of the record, which may wait in its store's memory, is outdated once this one
+    // is lost. What an IO thread handed over it hands over again.
+    fn newer(self) -> bool { return self.outdated or not (self.aside or self.handed) }
 }
 
 // A chunk that the IO thread of `dimension` handed over, and its number there.
@@ -626,30 +640,68 @@ impl Task for Saver {
 impl Saver {
     // The next ask, or none once nobody is left to ask. Till it comes, memory nothing uses is let go
     // of, what the disk refused is tried again once it's time to, and what IO threads handed over is
-    // saved once it has waited long enough.
+    // saved once it has waited long enough, as is what the stores keep in memory alone.
     fn next_ask(mut self, dirty_mem: mut bool) -> Ask? {
+        // When it last did something, from which on the memory is unused.
+        var worked = unsafe { Instant.now() }
         loop {
             var due = self.owed.left()
             if let left = self.handed_due() { due = some(left.min(due ?? left)) }
+            // Whether the journal may have them changes by itself, as the provider takes others again, and
+            // nobody tells of it.
+            let (aside, _) = self.kept_aside()
+            if aside > 0 { due = some(ASIDE_WAIT_NANOS.min(due ?? ASIDE_WAIT_NANOS)) }
             let trims = self.save_cache != none or dirty_mem
             if not trims and due == none { return self.asks.wait() }
-            let nanos = if trims { self.idle_nanos.min(due ?? self.idle_nanos) } else { due! }
             let began = unsafe { Instant.now() }
+            var nanos = due ?? self.idle_nanos
+            if trims { nanos = nanos.min(self.idle_nanos.saturating_sub(began.nanos_since(worked))) }
             if let ask = unsafe { self.asks.wait_for(nanos) } { return some(ask) }
             // None before then: nobody is left to ask.
             if unsafe { Instant.now() }.nanos_since(began) < nanos { return none }
             if self.owed.left() == some(0) {
                 self.retry()
                 dirty_mem = true
-            } else if self.handed_due() == some(0) {
+                worked = unsafe { Instant.now() }
+                continue
+            }
+            if self.handed_due() == some(0) {
                 _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
                 dirty_mem = true
-            } else if trims {
+                worked = unsafe { Instant.now() }
+                continue
+            }
+            if trims and unsafe { Instant.now() }.nanos_since(worked) >= self.idle_nanos {
                 self.save_cache = none
                 dirty_mem = false
                 self.trim_idle()
             }
+            // A batch takes them along, but none may come, as while the server is paused with nobody on it.
+            let (before, goes) = self.kept_aside()
+            if goes and unsafe { Instant.now() }.nanos_since(began) >= ASIDE_WAIT_NANOS {
+                _ = self.flush(0, 0, 0, 0, [], Deque<(Ask, bool, usize?)>())
+                self.tell_notes()
+                if self.kept_aside().0 != before {
+                    dirty_mem = true
+                    worked = unsafe { Instant.now() }
+                }
+            }
         }
+    }
+
+    // How many saves the stores keep in memory alone, for the journal, and whether that may have some of
+    // them now. While it can't be written they wait for the retry.
+    fn kept_aside(mut self) -> (usize, bool) {
+        var aside: usize = 0
+        var goes = false
+        if self.ended or self.owed.journal or self.journal == none { return (aside, goes) }
+        for provider in mut self.providers.values() {
+            if not provider.shared_journal { continue }
+            let count = provider.waiting()
+            aside += count.aside
+            goes = goes or count.goes
+        }
+        return (aside, goes)
     }
 
     // What the disk refused, tried again with nothing handed over since.
@@ -757,6 +809,12 @@ impl Saver {
         var by_itself = false
         while let ask = asks.pop_first() {
             match ask {
+                Ask.First(level) => {
+                    var lines = List<Entry>()
+                    level.write(mut lines)
+                    // By the thread that vanilla writes it on.
+                    self.reply(lines.map(|e| e.copy().on("ServerMain")))
+                },
                 Ask.Live(save, t) => {
                     var journaled = false
                     var entry_idx: usize? = none
@@ -1647,13 +1705,19 @@ impl Saver {
             let staged = self.provider_staged.remove(key) else continue
             var kept = Checkpointed.Saved
             let outdated = staged.outdated
+            let newer = staged.newer()
             let room = if staged.handed { Room.Half } else { Room.All }
             if let provider = mut self.providers.find(staged.dimension) { kept = provider.put_aside(staged.kind, staged.pos, staged.contents, room, mut self.notes) }
+            let marked = match kept {
+                Checkpointed.Saved => outdated,
+                _ => newer,
+            }
+            if marked { self.outdated_aside.insert(key.copy()) } else { self.outdated_aside.remove(key) }
             if staged.handed {
                 // What an IO thread handed over it's told of, and that tells of it.
                 _ = self.handed_why.remove(key)
                 match kept {
-                    Checkpointed.Saved => if outdated { self.outdated_aside.insert(key.copy()) },
+                    Checkpointed.Saved => {},
                     Checkpointed.Dropped => self.handed_why.insert(key.copy(), String(NO_ROOM)),
                     Checkpointed.Failed(why) => self.handed_why.insert(key.copy(), why),
                     Checkpointed.Ended(why) => {
@@ -1671,7 +1735,6 @@ impl Saver {
                         _ = self.unsaved.remove(key)
                         continue
                     }
-                    self.outdated_aside.insert(key.copy())
                 },
                 Checkpointed.Dropped => self.lost(key, String(NO_ROOM)),
                 Checkpointed.Failed(why) => self.not_saved(key, why),
@@ -1955,7 +2018,7 @@ impl Saver {
             if self.provider_staged.contains(key) { continue }
             let outdated = self.outdated_aside.contains(key)
             self.outdated_aside.remove(key)
-            self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents.copy(), tick: none, handed: handed, outdated: outdated })
+            self.provider_staged.insert(key, Staged { dimension: dimension.copy(), kind: kind, pos: pos, contents: contents.copy(), tick: none, handed: handed, outdated: outdated, aside: true })
         }
     }
 
@@ -2000,6 +2063,7 @@ impl Saver {
         }
         // What an IO thread handed over it's told of, and that tells of it.
         for (key, why) in problems {
+            if self.provider_staged[key].newer() { self.outdated_aside.insert(key.copy()) }
             if self.provider_staged[key].handed {
                 self.handed_why.insert(key.copy(), why.copy())
             } else {
@@ -2008,6 +2072,7 @@ impl Saver {
             }
         }
         for key in dropped {
+            if self.provider_staged[key].newer() { self.outdated_aside.insert(key.copy()) }
             if self.provider_staged[key].handed {
                 self.handed_why.insert(key.copy(), String(NO_ROOM))
             } else {
@@ -2702,6 +2767,14 @@ impl Saving {
         self.record_player_save(save, leaves)
         self.to.send(Ask.Live(save, self.tick))
         self.pending += 1
+    }
+
+    /// Hands over the start's `level.dat`, which must come before anything else is handed over
+    /// (CAL-3152).
+    pub fn first(mut self, level: own FirstLevel) {
+        self.issued += 1
+        self.pending += 1
+        self.to.send(Ask.First(level))
     }
 
     /// Opens the rescue journal as `setup` says, from now on (CAL-1039).

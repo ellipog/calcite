@@ -66,12 +66,26 @@ Only the global instance can start `async_udp_listen` and `async_tcp_listen`. Th
 | `async_result(op)` | The result the input log recorded. `@io` reads it for you. A one-off's lasts until the next collection, a socket's until its next message. `kit.result` wraps it. | `pending` before it completes. `stale_handle` once it's gone. `not_found` for another plugin's operation. |
 | `async_cancel(op)` | Cancels an operation or closes a socket. A result that arrives afterwards is dropped. `kit.cancel_io` wraps it. | `stale_handle` once it's gone. `not_found` for another plugin's operation. |
 | `async_wait(timeout_ms)` | Holds the server up until one of the plugin's operations has a result or one of its sockets a message, or the time is over, and says which. `async_result` then reads it, until the plugin waits again or the next collection. `@io` isn't called for it. A result for another plugin stays for the collection. Only a WebAssembly plugin's global instance or whole-server calls can wait. Needs [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), which limits how long. | `unsupported` in a native plugin. Time that runs out isn't a failure: `end` says so. |
+| `between_ask()` | Asks for an `@on_between` call as soon as there's time [between two ticks](#between-two-ticks). Asking again before it comes changes nothing. | `unsupported` without `between_ticks = true` in `plugin.toml`. |
+| `between_left()` | How many microseconds the turn between two ticks may still take. 0 in any other call. | |
+
+All plugins share the thread that runs statements, so each statement can use 500 ms of CPU time and take 5 seconds in all. One that goes over either limit fails with `interrupted`. In a transaction, send `ROLLBACK` next. If SQLite has rolled it back already, that fails and does no harm.
 
 A plugin's database is confined to its file, so `ATTACH`, `VACUUM` and pragmas fail. Only `PRAGMA journal_mode = WAL`, sent alone and without parameters, is let through. It gives the database a write-ahead log, which makes small writes much quicker, and answers with one row, `wal`. The file keeps the log from then on, so asking once is enough. Asking again does no harm, and a plugin can't turn it off. A power cut can then lose the last writes, though it doesn't damage the database. The statement fails in a transaction and while another program uses the file, and the database then goes on as it was. An older server always refuses it.
 
 With the log, the newest writes are in `plugin.sqlite-wal` until SQLite moves them into `plugin.sqlite`. After one large transaction the log stays that large until the plugin is unloaded or the server stops. Stop the server before you copy the database by hand or open it in another program. Copies of the two files from different moments don't fit together, and another program can take the log away while the server still writes to it. After a crash the log can hold the last writes, so copy both files.
 
 `async_send`, `async_result` and `async_cancel` give these errors at once, in a region too, and all three give `bad_handle` for a handle that isn't an operation's. What a region asks for happens at the barrier, but the plugin's calls see it before that: the call itself does, and every later one once it succeeds. An operation started this tick is `pending`, a socket opened this tick takes sends, and a cancelled operation is `stale_handle`. If a socket has closed by the barrier, the sends waiting for it are dropped and the server logs a warning.
+
+## Between two ticks
+
+A result normally waits for the start of the next tick, so ten questions that each need the answer before them take ten ticks. With `between_ticks = true` in its `plugin.toml`, a plugin gets results between two ticks too, as soon as they come, and what it asks for then goes out at once.
+
+After its `@io` handlers the server calls the plugin's `@on_between` function, `fn name(ctx: GlobalCtx)`, if it has one. The plugin can also ask for that call with `between_ask`.
+
+- One turn, the `@io` handlers and `@on_between` together, may take 10 ms, and `between_left` says how much of that is left. All plugins together have 30 ms between two ticks. What a turn takes beyond its time comes off the next ones.
+- The server handles players' packets between two turns, so the world can have changed since the last one. Tasks, datagrams to a UDP listener, and a connection to a TCP port that has no other open still come with the tick.
+- A server whose ticks take all of their 50 ms has no time between them. Results then come at the start of the next tick, as they do without the key.
 
 ## Recording and replay
 

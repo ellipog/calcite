@@ -1,0 +1,243 @@
+// XPath over documents, by the examples and the rules of the W3C's recommendation, and as plugins ask Maven's files.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DOUBLE, INPUT_SOURCE, SAXPARSE_EXCEPTION, STRING_READER}
+import jrt.object.{text_of}
+import jrt.streams_io
+import jrt.throwable.{get_cause}
+import jrt.vm.{Vm}
+import jrt.xml_dom
+import jrt.xml_read
+import jrt.xpath
+
+const POM: str = #"
+<?xml version="1.0"?>
+<!DOCTYPE project>
+<!-- a comment -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xml:lang="en-GB">
+  <groupId>org.example</groupId>
+  <version>1.10</version>
+  <dependencies>
+    <dependency id="a"><artifactId>one</artifactId><scope>compile</scope></dependency>
+    <dependency id="b"><artifactId>two</artifactId></dependency>
+    <dependency id="c"><artifactId>three</artifactId><scope>test</scope><optional>true</optional></dependency>
+  </dependencies>
+  <m:info xmlns:m="urn:more" m:kind="k">x<![CDATA[y]]>z<?go on?></m:info>
+</project>
+"#
+
+fn main() {
+    var vm = start()
+    passes(mut vm, asked)
+    passes(mut vm, functions)
+    passes(mut vm, with_namespaces)
+    passes(mut vm, given)
+    passes(mut vm, mistakes)
+    println("xpath: all passed")
+}
+
+fn passes(vm: mut Vm, part: fn(mut Vm) ! Thrown) {
+    if let err(e) = part(mut vm) { panic(told(mut vm, e)) }
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return text_of(mut vm, o)!
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+// The document, whose namespaces don't count, as a DocumentBuilderFactory gives it unless it's told to.
+fn pom(vm: mut Vm) -> Ref ! Thrown {
+    let factory = xml_read.new_factory(mut vm)
+    let builder = try xml_read.new_builder(mut vm, factory)
+    return try parsed(mut vm, builder)
+}
+
+fn parsed(vm: mut Vm, builder: Ref) -> Ref ! Thrown {
+    let source = try source_of(mut vm, POM)
+    return try xml_read.parse_source(mut vm, builder, source)
+}
+
+fn new_xpath(vm: mut Vm) -> Ref ! Thrown {
+    let factory = xpath.new_factory(mut vm)
+    return try xpath.new_xpath(mut vm, factory)
+}
+
+fn says(vm: mut Vm, node: Ref, words: str) -> String ! Thrown {
+    let x = try new_xpath(mut vm)
+    let expression = t(mut vm, words)
+    let got = try xpath.evaluate_text(mut vm, x, expression, node)
+    return try vm.text(got)
+}
+
+fn is(vm: mut Vm, node: Ref, words: str, want: str) ! Thrown {
+    let got = try says(mut vm, node, words)
+    assert(got == want, "{words}: {got} and not {want}")
+}
+
+fn nodes(vm: mut Vm, node: Ref, words: str) -> List<Ref> ! Thrown {
+    let x = try new_xpath(mut vm)
+    let expression = t(mut vm, words)
+    let kind = try xpath.kind_named(mut vm, "NODESET")
+    let list = try xpath.evaluate(mut vm, x, expression, node, kind)
+    var out: List<Ref> = []
+    for i in 0..try xpath.list_length(vm, list) { out.push(try xpath.list_item(vm, list, i)) }
+    assert(try xpath.list_item(vm, list, i32.wrap(out.len())) == NULL and try xpath.list_item(vm, list, -1) == NULL, "null past either end")
+    return out
+}
+
+fn asked(vm: mut Vm) ! Thrown {
+    let d = try pom(mut vm)
+    try is(mut vm, d, "/project/groupId", "org.example")
+    try is(mut vm, d, "/project/dependencies/dependency[scope='compile' or not(scope)][2]/artifactId/text()", "two")
+    try is(mut vm, d, "//dependency[last()]/@id", "c")
+    try is(mut vm, d, "//dependency[optional = 'true']/artifactId", "three")
+    try is(mut vm, d, "string(//scope[2])", "")
+    try is(mut vm, d, "(//scope)[2]", "test")
+    try is(mut vm, d, "//artifactId[. = 'two']/../@id", "b")
+    try is(mut vm, d, "//dependency[@id='c']/preceding-sibling::*[1]/@id", "b")
+    try is(mut vm, d, "name(//dependency[@id='a']/ancestor::*[last()])", "project")
+    try is(mut vm, d, "count(//dependency/following::*)", "7")
+    try is(mut vm, d, "count(//dependency[@id='c']/preceding::artifactId)", "2")
+    try is(mut vm, d, "count(//scope | //dependency[scope]/scope | //optional)", "3")
+    try is(mut vm, d, "count(/node())", "2")
+    try is(mut vm, d, "count(//@*)", "5")
+    try is(mut vm, d, "/project/nothing", "")
+    // Texts beside each other are one, however they're written, and an instruction isn't in it.
+    try is(mut vm, d, "count(//info/text())", "1")
+    try is(mut vm, d, "//info/text()", "xyz")
+    try is(mut vm, d, "//processing-instruction('go')", "on")
+    try is(mut vm, d, "normalize-space(/comment())", "a comment")
+    // They come in the order they're in the document, whichever way they were found.
+    let found = try nodes(mut vm, d, "//optional | //artifactId | //dependency[@id='b']")
+    var names: List<String> = []
+    for n in found { names.push(try vm.text(try xml_dom.node_name(vm, n))) }
+    assert(names == ["artifactId", "dependency", "artifactId", "artifactId", "optional"], "{names}")
+    // From a node, what's below it.
+    let second = (try nodes(mut vm, d, "//dependency"))[1]
+    try is(mut vm, second, "artifactId", "two")
+    try is(mut vm, second, "/project/version", "1.10")
+    try is(mut vm, second, "following-sibling::dependency/artifactId", "three")
+    try is(mut vm, d, "/project/version > 1.09 and /project/version < 1.11", "true")
+    try is(mut vm, d, "//scope = 'test'", "true")
+    try is(mut vm, d, "//scope != 'test'", "true")
+    try is(mut vm, d, "//nothing = //nothing", "false")
+}
+
+fn functions(vm: mut Vm) ! Thrown {
+    let d = try pom(mut vm)
+    // The recommendation's own examples.
+    try is(mut vm, d, "substring('12345', 2, 3)", "234")
+    try is(mut vm, d, "substring('12345', 2)", "2345")
+    try is(mut vm, d, "substring('12345', 1.5, 2.6)", "234")
+    try is(mut vm, d, "substring('12345', 0, 3)", "12")
+    try is(mut vm, d, "substring('12345', 0 div 0, 3)", "")
+    try is(mut vm, d, "substring('12345', 1, 0 div 0)", "")
+    try is(mut vm, d, "substring('12345', -42, 1 div 0)", "12345")
+    try is(mut vm, d, "substring('12345', -1 div 0, 1 div 0)", "")
+    try is(mut vm, d, "translate('bar','abc','ABC')", "BAr")
+    try is(mut vm, d, "translate('--aaa--','abc-','ABC')", "AAA")
+    try is(mut vm, d, "substring-before('1999/04/01','/')", "1999")
+    try is(mut vm, d, "substring-after('1999/04/01','/')", "04/01")
+    try is(mut vm, d, "concat('a', 1, true())", "a1true")
+    try is(mut vm, d, "starts-with('abc', 'ab') and contains('abc', 'c')", "true")
+    try is(mut vm, d, "string-length('a\u{e6}\u{1f600}')", "4")
+    try is(mut vm, d, "5 mod 2 + -5 mod 2 + 5 mod -2", "1")
+    try is(mut vm, d, "1 div 0", "Infinity")
+    try is(mut vm, d, "0 div 0", "NaN")
+    try is(mut vm, d, "7 div 2", "3.5")
+    try is(mut vm, d, "round(-1.5) - round(2.5)", "-4")
+    try is(mut vm, d, "floor(2.6) + ceiling(2.2)", "5")
+    try is(mut vm, d, "number(' 12 ') + number('x1')", "NaN")
+    try is(mut vm, d, "sum(//dependency[1]/@id)", "NaN")
+    try is(mut vm, d, "boolean(//scope) and not(//nothing)", "true")
+    try is(mut vm, d, "//dependency[position() = 2]/@id", "b")
+    try is(mut vm, d, "boolean(//scope[lang('en')]) and not(//scope[lang('e')])", "true")
+    try is(mut vm, d, "1 = 1 = true()", "true")
+    try is(mut vm, d, "'1.0' = 1", "true")
+    try is(mut vm, d, "3 > 2 > 1", "false")
+}
+
+fn with_namespaces(vm: mut Vm) ! Thrown {
+    let factory = xml_read.new_factory_aware(mut vm)
+    let builder = try xml_read.new_builder(mut vm, factory)
+    let d = try parsed(mut vm, builder)
+    try is(mut vm, d, "count(/project)", "0")
+    try is(mut vm, d, "/*[local-name()='project']/*[local-name()='groupId']", "org.example")
+    try is(mut vm, d, "namespace-uri(//*[local-name()='info'])", "urn:more")
+    try is(mut vm, d, "name(//*[local-name()='info']/@*)", "m:kind")
+    // With what says which prefix is which.
+    vm.hooks.namespace_uri = space_of_prefix
+    let x = try new_xpath(mut vm)
+    let context = t(mut vm, "stands for a NamespaceContext")
+    try xpath.set_spaces(mut vm, x, context)
+    for (words, want) in [("/p:project/p:version", "1.10"), ("//q:info/@q:kind", "k"), ("count(//q:*)", "1"), ("count(//p:dependency)", "3")] {
+        let expression = t(mut vm, words)
+        let compiled = try xpath.compile(mut vm, x, expression)
+        let got = try xpath.expression_text(mut vm, compiled, d)
+        assert((try vm.text(got)) == want, "{words}: {try vm.text(got)}")
+    }
+}
+
+fn space_of_prefix(vm: mut Vm, _context: Ref, prefix: Ref) -> Ref ! Thrown {
+    let name = try vm.text(prefix)
+    return vm.new_text(if name == "p" { "http://maven.apache.org/POM/4.0.0" } else if name == "q" { "urn:more" } else { "" })
+}
+
+// As each type that can be asked for.
+fn given(vm: mut Vm) ! Thrown {
+    let d = try pom(mut vm)
+    let x = try new_xpath(mut vm)
+    let words = t(mut vm, "//dependency")
+    let node = try xpath.kind_named(mut vm, "NODE")
+    let first = try xpath.evaluate(mut vm, x, words, d, node)
+    try is(mut vm, first, "@id", "a")
+    let nobody = t(mut vm, "//nobody")
+    assert(try xpath.evaluate(mut vm, x, nobody, d, node) == NULL, "no node is null")
+    let number = try xpath.kind_named(mut vm, "NUMBER")
+    let sum = t(mut vm, "1 + 2")
+    let three = try xpath.evaluate(mut vm, x, sum, NULL, number)
+    assert(vm.class_at(three) == DOUBLE and vm.peek_d(three, 0) == 3.0, "a Double, of nothing at all")
+    // Out of a source, whose namespaces count.
+    let source = try source_of(mut vm, "<a xmlns='urn:x'><b>2</b></a>")
+    let there = t(mut vm, "count(/a) + count(/*/*)")
+    let one = try xpath.evaluate_source_text(mut vm, x, there, source)
+    assert((try vm.text(one)) == "1", "{try vm.text(one)}")
+}
+
+fn source_of(vm: mut Vm, text: str) -> Ref ! Thrown {
+    let reader = vm.new_object(STRING_READER)
+    let words = t(mut vm, text)
+    try streams_io.string_reader_init(mut vm, reader, words)
+    let source = vm.new_object(INPUT_SOURCE)
+    try xml_read.source_reader(mut vm, source, reader)
+    return source
+}
+
+fn mistakes(vm: mut Vm) ! Thrown {
+    let d = try pom(mut vm)
+    let x = try new_xpath(mut vm)
+    for (words, want) in [
+        ("", "Empty expression!"), ("//a[", "A location path was expected, but the following token was encountered:  the end"), ("a b", "Extra illegal tokens: 'b'"), ("nothing()", "Could not find function: nothing"),
+        ("p:a", "Prefix must resolve to a namespace: p"), ("count(1)", "Can not convert #NUMBER to a NodeList!"), ("$v", "resolveVariable for variable v returning null"),
+    ] {
+        let expression = t(mut vm, words)
+        if let err(e) = xpath.evaluate_text(mut vm, x, expression, d) {
+            let got = told(mut vm, e)
+            assert(got == "javax.xml.xpath.XPathExpressionException: javax.xml.transform.TransformerException: {want}", "{words}: {got}")
+        } else {
+            panic("{words} is no mistake")
+        }
+    }
+    let source = try source_of(mut vm, "<a>")
+    let all = t(mut vm, "/")
+    if let err(e) = xpath.evaluate_source_text(mut vm, x, all, source) {
+        let o = vm.caught(e)
+        assert(vm.is_a(try get_cause(vm, o), SAXPARSE_EXCEPTION), "what was wrong with the document is its cause")
+    } else {
+        panic("half a document")
+    }
+}

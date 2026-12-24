@@ -1,0 +1,263 @@
+// What Paper asks about somebody who's coming in, and what it says once a connection is gone, as recorded on Paper
+// 26.4.1 in rounds 15 and 24 (CAL-2839).
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_CONNECTION_CLOSE_EVENT, PLAYER_HANDSHAKE_EVENT, PLAYER_PRE_LOGIN_EVENT, PLAYER_PRE_LOGIN_EVENT_RESULT, PLAYER_QUIT_EVENT, PLAYER_SERVER_FULL_CHECK_EVENT, PRE_LOGIN_RESULT, PROFILE_WHITELIST_VERIFY_EVENT}
+import jrt.closed_connections
+import jrt.component.{component_from_json}
+import jrt.entry_checks
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{json_of}
+import jrt.handshakes
+import jrt.happenings.{Happening, Reply}
+import jrt.jobs.{is_main_thread}
+import jrt.login_events
+import jrt.object.{text_of}
+import jrt.outside.{Uuid}
+import jrt.plugins
+import jrt.text_tags.{tag_json}
+import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
+import std.nbt.{Tag}
+
+fn main() {
+    lists_and_room()
+    old_question()
+    gone()
+    hands_shaken()
+    println("entry_checks: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String("name: Server\nversion: 1.0\nmain: a.Main\n").to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    _ = vm.host.add_player("Bob", 10.0, 70.0, 10.0)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.connections.insert(7, (String("play.example.org:25565"), String("10.0.0.1")))
+    vm.host.done.clear()
+    return vm
+}
+
+// Shakes hands as somebody new, and gives what comes of it and of their profile after that.
+fn shaken(vm: mut Vm, does: str) -> String {
+    vm.host.words.insert("does", String(does))
+    vm.host.done.clear()
+    var all = LinkedMap<String, Tag>()
+    all.insert("connection", Tag.Long(7))
+    all.insert("name", Tag.String("Cid"))
+    all.insert("address", Tag.String("203.0.113.9"))
+    var first = Reply()
+    handshakes.shaken(mut vm, Happening { fields: all.copy() }, mut first)
+    all.insert("player", Tag.Long(1))
+    all.insert("uuid", Tag.String("000101c1-0000-4000-8000-000000000001"))
+    all.insert("properties", Tag.List([]))
+    all.insert("transferred", Tag.Byte(0))
+    var then = Reply()
+    handshakes.told_who(mut vm, Happening { fields: all.copy() }, mut then)
+    login_events.pre_login(mut vm, Happening { fields: all }, mut then)
+    return "{told(first)}, {told(then)} {vm.host.done}"
+}
+
+// A plugin reads who somebody is out of the handshake, or turns them away. Nothing counts while the event is cancelled,
+// as it comes.
+fn hands_shaken() {
+    var vm = server()
+    listen(mut vm, PLAYER_HANDSHAKE_EVENT)
+    listen(mut vm, PLAYER_PRE_LOGIN_EVENT)
+    let old = "old Cid /203.0.113.9 ALLOWED true"
+    for (does, want) in [
+        ("", "as it was, as it was [shaken play.example.org 203.0.113.9 11, {old}]"),
+        ("fails", "cancelled reason=\"no entry\", as it was [shaken play.example.org 203.0.113.9 11, {old}]"),
+        ("fails but cancelled", "as it was, as it was [shaken play.example.org 203.0.113.9 11, {old}]"),
+        ("knows", #"as it was, as it was uuid="00000000-0000-0001-0000-000000000002" properties=[{"name":"textures","value":"abc"}] [shaken play.example.org 203.0.113.9 11, {old}]"#.replace("\{old\}", old)),
+        ("knows wrong", "as it was, as it was uuid=\"00000000-0000-0001-0000-000000000002\" [shaken play.example.org 203.0.113.9 11, log WARN The properties a plugin gave the profile of Cid aren't a list of names and values, {old}]"),
+    ] {
+        let got = shaken(mut vm, does)
+        assert(got == want, "{does}: {got}")
+    }
+    let made = vm.new_object(PLAYER_HANDSHAKE_EVENT)
+    let host = vm.new_text("play.example.org")
+    handshakes.new_handshake(mut vm, made, host, false)!
+    assert(field(mut vm, made, 2) == "127.0.0.1" and vm.peek_i(made, 0) == 1 and vm.peek_i(made, 1) == 0, "one of a plugin's own")
+}
+
+fn hears_handshake(vm: mut Vm, event: Ref, does: String) ! Thrown {
+    let (host, from) = (field(mut vm, event, 1), field(mut vm, event, 2))
+    vm.host.done.push("shaken {host} {from} {vm.peek_i(event, 0)}{vm.peek_i(event, 1)}")
+    if does == "" { return }
+    if does != "fails but cancelled" { vm.put_i(event, 1, 0) }
+    if does.starts_with("fails") {
+        vm.put_i(event, 2, 1)
+        let why = try component_from_json(mut vm, String("\"no entry\""))
+        vm.put_r(event, 7, why)
+        return
+    }
+    let id = new_uuid(mut vm, Uuid { most: 1, least: 2 })
+    let properties = vm.new_text(if does == "knows" { #"[{"name":"textures","value":"abc"}]"# } else { #"[{"name":"textures"}]"# })
+    vm.put_r(event, 5, id)
+    vm.put_r(event, 6, properties)
+}
+
+fn listen(vm: mut Vm, class: i32) {
+    vm.hooks.execute_event = heard
+    let name = vm.new_text("Server")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+fn text(vm: mut Vm, o: Ref) -> String {
+    return text_of(mut vm, o)!
+}
+
+fn field(vm: mut Vm, event: Ref, at: usize) -> String {
+    let held = vm.peek_r(event, at)
+    return text(mut vm, held)
+}
+
+fn message(vm: Vm, event: Ref, at: usize) -> String {
+    return json_of(vm, vm.peek_r(event, at))! ?? "null"
+}
+
+// `vm.host.words["does"]` is what the listener does with the event.
+fn heard(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_at(event)
+    let does = vm.host.words.find("does")?.copy() ?? ""
+    if class == PROFILE_WHITELIST_VERIFY_EVENT {
+        let said = message(vm, event, 2)
+        vm.host.done.push("list {vm.peek_i(event, 2)}{vm.peek_i(event, 3)}{vm.peek_i(event, 4)} {said.contains("not_whitelisted")}")
+        if does == "white" { vm.put_i(event, 3, 1) }
+        if does == "black" { vm.put_i(event, 3, 0) }
+        if does == "wordless" {
+            vm.put_i(event, 3, 0)
+            vm.put_r(event, 2, NULL)
+        }
+    } else if class == PLAYER_SERVER_FULL_CHECK_EVENT {
+        let said = message(vm, event, 2)
+        vm.host.done.push("room {vm.peek_i(event, 2)} {said.contains("server_full")}")
+        if does == "full" {
+            let why = try component_from_json(mut vm, String("\"no room\""))
+            try entry_checks.deny(mut vm, event, why)
+        }
+        if does == "room" { vm.put_i(event, 2, 1) }
+    } else if class == PLAYER_PRE_LOGIN_EVENT {
+        let name = field(mut vm, event, 1)
+        let from = field(mut vm, event, 2)
+        let result = field(mut vm, event, 4)
+        vm.host.done.push("old {name} {from} {result} {is_main_thread(mut vm)}")
+        if does == "sync" {
+            let full = known(mut vm, PLAYER_PRE_LOGIN_EVENT_RESULT, "KICK_FULL")
+            let why = vm.new_text("not now")
+            try entry_checks.disallow_text(mut vm, event, full, why)
+        }
+    } else if class == PLAYER_HANDSHAKE_EVENT {
+        try hears_handshake(mut vm, event, does)
+    } else if class == PLAYER_CONNECTION_CLOSE_EVENT {
+        let name = field(mut vm, event, 2)
+        let from = field(mut vm, event, 3)
+        let ip = try closed_connections.closed_ip(mut vm, event)
+        let shown = text(mut vm, ip)
+        vm.host.done.push("gone {name} {from} {shown}")
+    } else {
+        vm.host.done.push(String("quit"))
+    }
+}
+
+fn login(reason: String?) -> Happening {
+    var all = LinkedMap<String, Tag>()
+    all.insert("connection", Tag.Long(7))
+    all.insert("player", Tag.Long(1))
+    all.insert("address", Tag.String("203.0.113.9"))
+    all.insert("transferred", Tag.Byte(0))
+    if let key = reason {
+        var why = LinkedMap<String, Tag>()
+        why.insert("translate", Tag.String(key.copy()))
+        all.insert("reason", Tag.Compound(why))
+    }
+    return Happening { fields: all, is_cancelled: reason != none }
+}
+
+fn told(reply: Reply) -> String {
+    var out = String(if let c = reply.cancelled { if c { "cancelled" } else { "let in" } } else { "as it was" })
+    for (name, value) in reply.changes { out.push_str(" {name}={tag_json(value) ?? "none"}") }
+    return out
+}
+
+// What comes of a login the server has `reason` against, by both of the events there are for it, and what was heard.
+fn tried(vm: mut Vm, does: str, reason: str) -> String {
+    vm.host.words.insert("does", String(does))
+    vm.host.done.clear()
+    let against: String? = if reason == "" { none } else { some(String(reason)) }
+    var first = Reply()
+    login_events.logging_in(mut vm, login(against), mut first)
+    var then = Reply()
+    login_events.entering(mut vm, login(against), mut then)
+    let heard_all = vm.host.done.join(", ")
+    assert(told(first) == told(then) or told(then) == "as it was", "{does}: {told(first)} but {told(then)}")
+    return "{told(first)} [{heard_all}]"
+}
+
+fn lists_and_room() {
+    var vm = server()
+    listen(mut vm, PROFILE_WHITELIST_VERIFY_EVENT)
+    listen(mut vm, PLAYER_SERVER_FULL_CHECK_EVENT)
+    let off = "multiplayer.disconnect.not_whitelisted"
+    let full = "multiplayer.disconnect.server_full"
+    for (does, reason, want) in [
+        ("", "", "as it was [list 010 true, room 1 true, list 010 true, room 1 true]"),
+        ("", "multiplayer.disconnect.banned.reason", "as it was []"),
+        ("", off, "as it was [list 000 true, list 000 true]"),
+        ("white", off, "let in [list 000 true, room 1 true, list 000 true, room 1 true]"),
+        ("black", "", #"cancelled reason={"translate":"multiplayer.disconnect.not_whitelisted"} [list 010 true, list 010 true]"#),
+        ("wordless", "", #"cancelled reason={"translate":"multiplayer.disconnect.not_whitelisted"} [list 010 true, list 010 true]"#),
+        ("", full, "as it was [list 010 true, room 0 true, list 010 true, room 0 true]"),
+        ("room", full, "let in [list 010 true, room 0 true, list 010 true, room 0 true]"),
+        ("full", "", #"cancelled reason="no room" [list 010 true, room 1 true, list 010 true, room 1 true]"#),
+    ] {
+        let got = tried(mut vm, does, reason)
+        assert(got == want, "{does} {reason}: {got}")
+    }
+}
+
+fn old_question() {
+    var vm = server()
+    listen(mut vm, PLAYER_PRE_LOGIN_EVENT)
+    var reply = Reply()
+    login_events.pre_login(mut vm, login(none), mut reply)
+    assert(told(reply) == "as it was" and vm.host.done.join(", ") == "old Ann /203.0.113.9 ALLOWED true", "{told(reply)} {vm.host.done}")
+    vm.host.words.insert("does", String("sync"))
+    login_events.pre_login(mut vm, login(none), mut reply)
+    assert(told(reply) == "cancelled reason=\"not now\"", "{told(reply)}")
+
+    // The asynchronous event takes the old one's results too.
+    let event = events.new_event(mut vm, PLAYER_PRE_LOGIN_EVENT, NULL)
+    let banned = known(mut vm, PLAYER_PRE_LOGIN_EVENT_RESULT, "KICK_BANNED")
+    entry_checks.set_old_result(mut vm, event, banned)!
+    let theirs = known(mut vm, PRE_LOGIN_RESULT, "KICK_BANNED")
+    assert(vm.peek_r(event, 4) == theirs and entry_checks.old_result(mut vm, event)! == banned, "the results of both")
+}
+
+fn gone() {
+    var vm = server()
+    listen(mut vm, PLAYER_CONNECTION_CLOSE_EVENT)
+    listen(mut vm, PLAYER_QUIT_EVENT)
+    let ann = vm.host.online_players()[0]
+    _ = plugins.player_quit(mut vm, ann, none, "DISCONNECTED")
+    assert(vm.host.done.join(", ") == "quit, gone Ann /192.0.2.7:50000 /192.0.2.7", "{vm.host.done}")
+    let got = tried(mut vm, "", "multiplayer.disconnect.banned.reason")
+    assert(got == "as it was [gone Ann /203.0.113.9:50000 /203.0.113.9, gone Ann /203.0.113.9:50000 /203.0.113.9]", "one who's refused: {got}")
+    let plain = vm.new_object(PLAYER_CONNECTION_CLOSE_EVENT)
+    let odd = vm.new_object(OBJECT)
+    closed_connections.new_closed(mut vm, plain, NULL, NULL, odd, true)!
+    let ip = closed_connections.closed_ip(mut vm, plain)!
+    assert(text(mut vm, ip) == "/127.0.0.1" and vm.peek_i(plain, 0) == 1, "one of no internet address")
+}

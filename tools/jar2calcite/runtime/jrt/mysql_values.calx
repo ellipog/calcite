@@ -1,0 +1,240 @@
+module jrt.mysql_values
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal
+import jrt.boxes.{parse_double}
+import jrt.charsets.{text_of_units}
+import jrt.classes.{BIG_DECIMAL, CJ_CONVERSION_EXCEPTION, CJ_RANGE_EXCEPTION, CJ_READ_EXCEPTION, SQLDATA_EXCEPTION, SQLEXCEPTION}
+import jrt.mysql_cell.{Cell}
+import jrt.mysql_talk.{BIT, DATE, DATE_TIME, DECIMAL, LONG_LONG, OLD_DECIMAL, TIME, TIMESTAMP, YEAR, ZEROS_ARE_NULL, ZEROS_ROUND}
+import jrt.sql.{init_code_cause}
+import jrt.vm.{Vm}
+
+// How MySQL's driver reads a value into Java's types, and what it says of one it can't: what Paper's own
+// said of the same values.
+
+const WRONG_USE: str = "S1009"
+const NO_CONVERSION: str = "22018"
+
+/// A value's text for `getString`. A floating number is written as Java writes it.
+pub fn string(cell: Cell) -> String {
+    return if cell.is_float() { "{cell.double()}" } else { cell.text() }
+}
+
+/// A value as a whole number for one of Java's types, `name`.
+pub fn whole(vm: mut Vm, cell: Cell, low: i64, high: i64, name: str) -> i64 ! Thrown {
+    if cell.is_moment() {
+        fail unsupported(mut vm, cell, name)
+    }
+    if name == "java.lang.Byte" and not cell.is_number() and not cell.bytes.is_empty() {
+        // A text is a number here only if it's one byte, and then that byte.
+        if cell.bytes.len() > 1 {
+            fail out_of_range(mut vm, shown(cell), name)
+        }
+        return i64(i8.wrap(cell.bytes[0]))
+    }
+    let text = cell.text().trim().copy()
+    if text.is_empty() {
+        return 0
+    }
+    if not cell.is_float() {
+        if let n = i64.parse(text) {
+            if n < low or n > high {
+                fail out_of_range(mut vm, text, name)
+            }
+            return n
+        }
+    }
+    let d = try number(mut vm, cell, name)
+    if d < f64.nearest(low) or d > f64.nearest(high) {
+        fail out_of_range(mut vm, grouped(cell, d), name)
+    }
+    return i64.saturate(d)
+}
+
+/// A value as a floating number. No text at all is 0.
+pub fn number(vm: mut Vm, cell: Cell, name: str) -> f64 ! Thrown {
+    if cell.is_float() {
+        return cell.double()
+    }
+    if cell.is_moment() {
+        fail unsupported(mut vm, cell, name)
+    }
+    let text = cell.text().trim().copy()
+    if text.is_empty() {
+        return 0.0
+    }
+    if not cell.is_number() and not is_whole(text) and not has_point(text) {
+        // Anything with an `e` is a number to it, until Java can't read it.
+        if not text.contains("e") and not text.contains("E") {
+            fail not_a_value(mut vm, cell)
+        }
+        let s = vm.new_text(text)
+        return try parse_double(mut vm, s)
+    }
+    return f64.parse(text) ?? 0.0
+}
+
+pub fn decimal(vm: mut Vm, cell: Cell) -> Ref ! Thrown {
+    if cell.is_moment() {
+        fail unsupported(mut vm, cell, "java.math.BigDecimal")
+    }
+    let text = cell.text().trim().copy()
+    if not cell.is_float() and (is_whole(text) or has_point(text)) {
+        let s = vm.new_text(text)
+        let d = vm.new_object(BIG_DECIMAL)
+        try big_decimal.init(mut vm, d, s)
+        return d
+    }
+    if text.is_empty() {
+        return big_decimal.value_of(mut vm, 0)
+    }
+    let d = try number(mut vm, cell, "java.math.BigDecimal")
+    return try big_decimal.value_of_double(mut vm, d)
+}
+
+/// A number is true unless it's 0 or less, but for -1, and a text by what it says.
+pub fn boolean(vm: mut Vm, cell: Cell) -> bool ! Thrown {
+    if cell.is_moment() {
+        fail unsupported(mut vm, cell, "java.lang.Boolean")
+    }
+    if not cell.is_number() {
+        match cell.text().to_lower_root() {
+            "y" | "yes" | "t" | "true" => return true,
+            "n" | "no" | "f" | "false" | "" => return false,
+            _ => {},
+        }
+    }
+    let n = try number(mut vm, cell, "java.lang.Boolean")
+    return n > 0.0 or n == -1.0
+}
+
+/// A value's date and time as text, where either can be missing, or none for a date of zeros that's NULL. `name` is
+/// the class that's asked for, and `zeros` what the settings make of a date of zeros.
+pub fn moment(vm: mut Vm, cell: Cell, name: str, zeros: u8) -> (String, String)? ! Thrown {
+    let text = cell.text().trim().copy()
+    if cell.kind == YEAR {
+        return some(("{text}-01-01", String()))
+    }
+    if cell.is_number() or text.is_empty() {
+        fail unsupported(mut vm, cell, name)
+    }
+    if text.starts_with("0000-00-00") {
+        if zeros == ZEROS_ARE_NULL {
+            return none
+        }
+        if zeros == ZEROS_ROUND {
+            return some((String("0001-01-01"), String("00:00:00")))
+        }
+        if name != "java.sql.Time" and name != "java.time.LocalTime" {
+            fail refused(mut vm, SQLEXCEPTION, CJ_READ_EXCEPTION, "Zero date value prohibited", WRONG_USE)
+        }
+    }
+    let (date, time) = parts_of(text) else fail refused(mut vm, SQLDATA_EXCEPTION, CJ_CONVERSION_EXCEPTION, "Cannot convert string '{shown(cell)}' to {name} value", NO_CONVERSION)
+    return some((date, time))
+}
+
+/// The date and the time in a text, where either can be missing, or none if it has neither.
+pub fn parts_of(text: String) -> (String, String)? {
+    var date = text.copy()
+    var time = String()
+    if let (before, after) = text.split_once(" ") ?? text.split_once("T") {
+        date = before.copy()
+        time = after.copy()
+    } else if text.contains(":") {
+        date = String()
+        time = text.copy()
+    }
+    if not date.is_empty() and (date.split("-").len() != 3 or date.split("-").any(|p| not is_whole(p.copy()))) {
+        return none
+    }
+    if not time.is_empty() {
+        let clock = time.trim_prefix("-").split(".")[0].split(":")
+        if clock.len() < 2 or clock.any(|p| not is_whole(p.copy())) {
+            return none
+        }
+    }
+    return some((date, time))
+}
+
+/// What it says of a value that's no whole number, in the column `at`.
+pub fn not_whole(vm: mut Vm, cell: Cell, at: i32) -> Thrown {
+    return refused(mut vm, SQLEXCEPTION, NULL_CLASS, "Bad format for BigInteger '{at}' in column {string(cell)}.", WRONG_USE)
+}
+
+// No class for a cause.
+const NULL_CLASS: i32 = -1
+
+// An error with the driver's own one as its cause, which says the same.
+fn refused(vm: mut Vm, class: i32, cause: i32, words: String, state: str) -> Thrown {
+    let message = vm.new_text(words.copy())
+    let its_state = vm.new_text(String(state))
+    let its_cause = if cause == NULL_CLASS {
+        NULL
+    } else {
+        let raised = vm.raise(cause, words)
+        vm.caught(raised)
+    }
+    let e = vm.new_object(class)
+    init_code_cause(mut vm, e, message, its_state, 0, its_cause)
+    return Thrown.Ex(e)
+}
+
+fn unsupported(vm: mut Vm, cell: Cell, name: str) -> Thrown {
+    let from = match cell.kind {
+        DATE => "DATE",
+        TIME => "TIME",
+        DATE_TIME => "DATETIME",
+        TIMESTAMP => "TIMESTAMP",
+        BIT => "BIT",
+        DECIMAL | OLD_DECIMAL => "DECIMAL",
+        LONG_LONG => if i64.parse(cell.text()) == none { "BIGINT" } else { "LONG" },
+        _ => if cell.is_float() { "DOUBLE" } else { "LONG" },
+    }
+    return refused(mut vm, SQLDATA_EXCEPTION, CJ_CONVERSION_EXCEPTION, "Unsupported conversion from {from} to {name}", NO_CONVERSION)
+}
+
+fn out_of_range(vm: mut Vm, text: String, name: str) -> Thrown {
+    return refused(mut vm, SQLDATA_EXCEPTION, CJ_RANGE_EXCEPTION, "Value '{text}' is outside of valid range for type {name}", "22003")
+}
+
+fn not_a_value(vm: mut Vm, cell: Cell) -> Thrown {
+    return refused(mut vm, SQLDATA_EXCEPTION, CJ_CONVERSION_EXCEPTION, "Cannot determine value type from string '{shown(cell)}'", NO_CONVERSION)
+}
+
+// A value's text in an error. Bytes that are no text are shown one letter each.
+fn shown(cell: Cell) -> String {
+    return if cell.is_bytes and not cell.is_number() { text_of_units(cell.bytes.map(|b| u16(b))) } else { cell.text() }
+}
+
+fn is_whole(text: String) -> bool {
+    let digits = text.trim_prefix("-")
+    return not digits.is_empty() and not digits.to_bytes().any(|b| b < b'0' or b > b'9')
+}
+
+// Whether it's digits with a point among them.
+fn has_point(text: String) -> bool {
+    let (before, after) = text.trim_prefix("-").split_once(".") else return false
+    return (is_whole(before.copy()) or before.is_empty()) and (is_whole(after.copy()) or after.is_empty()) and before.len() + after.len() > 0
+}
+
+// A number too large for its type, in groups of three digits.
+fn grouped(cell: Cell, d: f64) -> String {
+    let text = if cell.is_float() { "{d:.3}" } else { cell.text() }
+    let point = text.find(".") ?? text.len()
+    let fraction = text[(point + 1).min(text.len())..]
+    let digits = text[..point].trim_prefix("-")
+    var out = String(if text.starts_with("-") { "-" } else { "" })
+    for i in 0..digits.len() {
+        if i > 0 and (digits.len() - i) % 3 == 0 {
+            out.push_str(",")
+        }
+        out.push_str(digits[i..i + 1])
+    }
+    // At most three digits after the point, and none that's a nought at the end.
+    var kept = fraction.len().min(3)
+    while kept > 0 and fraction[kept - 1..kept] == "0" {
+        kept -= 1
+    }
+    return if kept == 0 { out } else { "{out}.{fraction[..kept]}" }
+}

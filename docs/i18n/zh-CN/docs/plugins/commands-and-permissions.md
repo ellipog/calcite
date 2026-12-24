@@ -246,7 +246,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Op, level: n` | `op_level_1` 到 `op_level_4` | 等级 `n` 及以上的管理员。未给出 `level` 时为 1。 |
 | `default: Access.Nobody` | `nobody` | 任何人都没有，直到权限提供者授予。 |
 
-声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。
+声明了权限提供者的插件可以为任何玩家授予或拒绝任何节点。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。提供者无意见时，使用默认值。见[提供者](providers.md)。没有任何插件注册的节点只有等级 4 的管理员拥有。
 
 带有 `requires` 的命令不会出现在发送给缺少该节点的玩家的命令树中，这些玩家也无法运行它。当玩家可用的内容发生变化时（注册了节点、插件加载或卸载、权限提供者通过 `permission_invalidate` 通知，或玩家的管理员等级变化），服务器会向其发送新的命令树。控制台和 RCON 可以运行所有全局命令，不论其节点，但不能运行任何区域命令。
 
@@ -254,7 +254,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 ### Minecraft 的命令 {#minecrafts-commands}
 
-拥有 `player_admin` 的插件还可以用 `player_set_permissions` 把 Minecraft 自己的命令给予玩家，或收回所有人都有的命令。这些节点采用 Paper 的名称：`minecraft.command.` 加上命令名，例如 `minecraft.command.time`。其中也包括 `minecraft.command.op`：得到它的人可以运行 `/op`，从而让自己成为管理员。请只把 `player_admin` 授予你信得过的插件。默认情况下，与 Paper 一样，`player_admin` 足以给予任何命令。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点只有来自同时拥有 `session_op` 的插件时才有效。收回命令时仍只需要 `player_admin`，日志会说明一次哪个插件需要授权。
+拥有 `player_admin` 的插件还可以用 `player_set_permissions` 把 Minecraft 自己的命令给予玩家，或收回所有人都有的命令。这些节点采用 Paper 的名称：`minecraft.command.` 加上命令名，例如 `minecraft.command.time`。其中也包括 `minecraft.command.op`：得到它的人可以运行 `/op`，从而让自己成为管理员。请只把 `player_admin` 授予你信得过的插件。默认情况下，与 Paper 一样，`player_admin` 足以给予任何命令。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点或 `minecraft.commandblock` 只有来自同时拥有 `session_op` 的插件时才有效。收回命令时仍只需要 `player_admin`，日志会说明一次哪个插件需要授权。
 
 - 需要管理员等级的命令，有该等级或有该节点的玩家都能使用。收回节点不会让管理员失去任何东西。
 - `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help` 和 `/list` 不需要等级。一旦有插件说明了它们的节点，就只看节点，对管理员也是如此。`/tell` 和 `/w` 使用 `minecraft.command.msg`，`/help` 使用 `bukkit.command.help`。
@@ -267,7 +267,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个小写字母、数字、`_`、`-` 或 `.`（第一个词前面可以有一个 `/`）、参数超过 16 个、两个参数同名、`message` 参数的名称超过 16 个字符、限制与解析器不符，或使用了插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
+| `command_register(spec)` | 根据 NBT 规格注册一条命令：其字面路径、参数及其解析器、第一个可选参数、权限节点和作用域。返回命令的句柄。`@command` 会调用它。仅限全局实例的加载阶段。需要 `commands`。 | 规格无法读取时返回 `bad_layout`，原因写入服务器日志：路径超过 8 个词、某个词不是 1 到 64 个字节，或含有空格、控制字符、`:` 或 `A` 到 `Z` 的字母、参数超过 16 个、两个参数同名、`message` 参数的名称超过 16 个字符、限制与解析器不符，或使用了插件命令不能使用的解析器。插件已注册过该路径，或同一位置上有同名的字面量和参数时返回 `conflict`。插件 ID 含有 `.`（不能用作命令前缀）时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `command_reply(text, failure)` | 回复当前命令的运行者，`failure` 为 true 时显示为红色。`text` 是 NBT 文本组件。回复在调用返回时按顺序发送，调用失败时丢弃。区域或全局实例。 | `text` 不是文本组件或超过 1 MiB 时返回 `bad_argument`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
 | `command_run_console(line)` | 将不带 `/` 的命令加入队列，在同步屏障处以控制台身份执行。失败的回调所排入的命令会被丢弃。在 `"player_quit"` 中请求的命令会在玩家仍在场时执行，它对玩家的改动会被保存。全局实例。需要 `console`，它可以运行任何现有的命令，因此设为 `require-trusted-plugins=true` 时，管理员必须[授予它](capabilities-and-budgets.md#capabilities)或信任该插件。 | 空行或包含换行符时返回 `bad_argument`；调用耗尽效果预算时返回 `budget_exceeded`。 |
 | `command_add(spec)` | 在插件加载完成后注册命令，规格与 `command_register` 接受的相同。玩家最迟在下一个 tick 即可使用。失败的回调不会注册任何命令。全局实例。 | 与 `command_register` 相同；超过 4096 条命令时返回 `budget_exceeded`。 |

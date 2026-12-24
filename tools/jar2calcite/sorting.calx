@@ -1,7 +1,7 @@
 module tools.jar2calcite.sorting
 
 import tools.jar2calcite.classfile.{ClassFile}
-import tools.jar2calcite.group.{Called, PluginJar, called, load_order}
+import tools.jar2calcite.group.{Called, PluginJar, called, folded, load_order}
 import tools.jar2calcite.jar.{PluginInfo}
 import tools.jar2calcite.loaders.{LibraryJar}
 
@@ -9,10 +9,16 @@ import tools.jar2calcite.loaders.{LibraryJar}
 // apart they can't reach each other's Java objects. Everybody else gets one alone: in a bundle they'd share
 // their time and memory, and what stops one stops all.
 //
-// Two belong together if one depends on the other, or if its code names a class that only the other has. That
-// one only likes the other (`softdepend`) isn't enough, as many like a dozen plugins for the order they load
-// in. Who belongs with somebody belongs with all of theirs: a shop that asks Vault for the money has to be
-// with the plugin that Vault gets it from, though neither names the other.
+// Two belong together if one depends on the other, or if its code names a class of the other's. That one only
+// likes the other (`softdepend`) isn't enough, as many like a dozen plugins for the order they load in. Who
+// belongs with somebody belongs with all of theirs: a shop that asks Vault for the money has to be with the
+// plugin that Vault gets it from, though neither names the other.
+//
+// Many jars have libraries in them, whole or in part, and others name classes of the same libraries without
+// having them: a logger that's only used if it's there, or an annotation, which Java doesn't miss. On Paper
+// such a class is found in whichever plugin has it, but that's nobody's plan. So a class only ties a plugin to
+// one that it says it knows, that it calls by name somewhere in its code, or whose own the class is by its
+// package. An annotation ties nobody.
 
 /// What there's to know of a plugin to sort it, without its code.
 pub struct Card {
@@ -22,9 +28,18 @@ pub struct Card {
     pub info: PluginInfo
     /// The classes in its jar, with those in the jars it opens itself.
     has: Set<String>
-    /// Those it names that aren't, and that Paper hasn't got either, in order.
+    /// Those of them that are annotations, or that only hold some.
+    marks: Set<String>
+    /// Those it names that aren't there, and that Paper hasn't got either, in order.
     names: List<String>
+    /// The texts in its code that could be a plugin's name, as Bukkit compares those.
+    texts: Set<String>
 }
+
+const ANNOTATION: u16 = 0x2000
+
+/// The most plugins that are named as what a bundle is together for.
+const MOST_SHOWN: usize = 8
 
 /// Two plugins that belong together: `from` can't do without what `to` has.
 pub struct Tie {
@@ -54,12 +69,27 @@ pub fn card(path: String, p: PluginJar, held: List<LibraryJar>, is_papers: Fn(St
         }
     }
     var named = Set<String>()
+    var marks = Set<String>()
+    var texts = Set<String>()
     for c in p.jar.classes {
-        note(mut named, has, c)
+        note(mut named, has, mut marks, mut texts, c)
     }
     for l in held {
         for c in l.classes() {
-            note(mut named, has, c)
+            note(mut named, has, mut marks, mut texts, c)
+        }
+    }
+    // A class that others are in can be there for its annotations alone, as JetBrains' `ApiStatus` is.
+    var holds = Map<String, bool>()
+    for name in has {
+        if let at = name.find_last("$") {
+            let outer = name[..at]
+            holds.insert(outer.copy(), marks.contains(name) and (holds.get(outer) ?? true))
+        }
+    }
+    for (outer, only) in holds {
+        if only {
+            marks.insert(outer.copy())
         }
     }
     var names: List<String> = []
@@ -69,10 +99,16 @@ pub fn card(path: String, p: PluginJar, held: List<LibraryJar>, is_papers: Fn(St
         }
     }
     names.sort()
-    return Card { path: path.copy(), file: p.file.copy(), info: p.info.copy(), has: has, names: names }
+    return Card { path: path.copy(), file: p.file.copy(), info: p.info.copy(), has: has, marks: marks, names: names, texts: texts }
 }
 
-fn note(named: mut Set<String>, has: Set<String>, c: ClassFile) {
+fn note(named: mut Set<String>, has: Set<String>, marks: mut Set<String>, texts: mut Set<String>, c: ClassFile) {
+    if c.flags & ANNOTATION != 0 {
+        marks.insert(c.name.copy())
+    }
+    for text in c.short_texts() {
+        texts.insert(folded(text))
+    }
     for all in [c.classes_named(), c.classes_in_texts()] {
         for name in all {
             if not has.contains(name) and not named.contains(name) {
@@ -88,6 +124,9 @@ pub fn ties(all: List<Card>) -> List<Tie> {
     var homes = Map<String, List<usize>>()
     for (i, c) in all.enumerate() {
         for name in c.has {
+            if c.marks.contains(name) {
+                continue
+            }
             if let there = mut homes.find(name) {
                 there.push(i)
             } else {
@@ -113,7 +152,7 @@ pub fn ties(all: List<Card>) -> List<Tie> {
             var k: usize? = first.find(|f| there.contains(f))
             // One with Paper's own file only finds the classes of those it says it joins.
             if k == none and c.info.file != "paper-plugin.yml" {
-                k = some(there[0])
+                k = there.find(|t| c.calls(all[t].info) or is_own(name, all[t].info))
             }
             if let one = k {
                 if not tied.contains(one) {
@@ -124,6 +163,24 @@ pub fn ties(all: List<Card>) -> List<Tie> {
         }
     }
     return out
+}
+
+impl Card {
+    // Whether its code has the name of that plugin.
+    fn calls(self, other: PluginInfo) -> bool {
+        return self.texts.contains(folded(other.name)) or other.provides.any(|n| self.texts.contains(folded(n)))
+    }
+}
+
+// Whether a class is a plugin's own, and not a library's in its jar: it's in the package that the plugin's main
+// class is in, by the first three words of that, as `com.sk89q.worldedit` is WorldEdit's.
+fn is_own(name: String, info: PluginInfo) -> bool {
+    let parts = info.main.split("/")
+    if parts.len() < 2 {
+        return false
+    }
+    let most = if parts.len() - 1 < 3 { parts.len() - 1 } else { 3 }
+    return name.starts_with("{parts[..most].join("/")}/")
 }
 
 // The plugins a plugin's code looks in first.
@@ -173,6 +230,35 @@ pub fn sorted(all: List<Card>, those: List<usize>) -> List<Bunch> {
         out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs })
     }
     return out
+}
+
+/// Whom the plugins of a big bundle need, and how many of them need each, the most needed first. `names` are the
+/// plugins' by their numbers.
+pub fn why_together(names: List<String>, holds: List<Tie>) -> String {
+    var needed: List<(usize, usize)> = []
+    for t in holds {
+        if let at = needed.position(|n| n.0 == t.to) {
+            needed[at].1 += 1
+        } else {
+            needed.push((t.to, 1))
+        }
+    }
+    // Those that as many need stay in the order of their files' names.
+    needed.sort_by(|x, y| if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) })
+    let shown = if needed.len() < MOST_SHOWN { needed.len() } else { MOST_SHOWN }
+    var said: List<String> = []
+    for (who, count) in needed[..shown] {
+        said.push(if said.is_empty() { "{names[who]}: {count} plugin{if count == 1 { "" } else { "s" }}" } else { "{names[who]}: {count}" })
+    }
+    return "{said.join(", ")}{if needed.len() > shown { " and {needed.len() - shown} more" } else { "" }}"
+}
+
+@test
+fn a_big_bundle_says_why_it_is_one() {
+    let names: List<String> = ["Bank", "Homes", "Shop", "Vault", "WorldEdit"]
+    let tie = |from: usize, to: usize| Tie { from: from, to: to, class: "" }
+    assert(why_together(names, [tie(0, 3), tie(1, 4), tie(1, 3), tie(2, 3), tie(2, 0)]) == "Vault: 3 plugins, Bank: 1, WorldEdit: 1")
+    assert(why_together(names, [tie(0, 3)]) == "Vault: 1 plugin")
 }
 
 // The plugin that the most of `members` can't do without, by way of others too, and the one that loads first of

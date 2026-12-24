@@ -1,0 +1,356 @@
+module jrt.minecraft_steering
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_LIVING_ENTITY, CRAFT_PLAYER, MINECRAFT_INPUT}
+import jrt.entities.{add_passenger, get_ticks_lived, here, is_frozen, remove, set_freeze_ticks}
+import jrt.entity_host.{kill}
+import jrt.entity_links.{get_passengers, is_under_water}
+import jrt.entity_values.{saved_flag, saved_int, set_saved_flag}
+import jrt.minecraft_alive.{WAS_BODY, WAS_HEAD, WAS_PITCH, WAS_X, WAS_YAW, WAS_Y, WAS_Z, kept_of, want_turns}
+import jrt.minecraft_entities.{get_x_rot, get_y_rot}
+import jrt.minecraft_handles.{craft_of, handle_of, own_state}
+import jrt.minecraft_living.{body_yaw, custom_name, distance_square, get_x_of, get_y_of, get_z_of, head_yaw, set_yes_or_no, turn_to}
+import jrt.minecraft_math.{table_cos, table_sin}
+import jrt.minecraft_moving.{push}
+import jrt.minecraft_places.{vec_of}
+import jrt.minecraft_rest.{walk_animation}
+import jrt.player_client.{current_input, keys_text}
+import jrt.traits.{set_state, set_state_flag, state_of}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What a class of a plugin's that is one of Minecraft's mobs reads and writes of itself as it moves: a mount
+// that goes where its rider steers, a pet that follows.
+
+// How it was as its tick began.
+
+/// Where it was. A player's is where they are now.
+//@ net/minecraft/world/entity/Entity.xo:D = x
+//@ net/minecraft/world/entity/Entity.yo:D = y
+//@ net/minecraft/world/entity/Entity.zo:D = z
+//@ net/minecraft/world/entity/Entity.xOld:D = x
+//@ net/minecraft/world/entity/Entity.yOld:D = y
+//@ net/minecraft/world/entity/Entity.zOld:D = z
+pub fn was_at(vm: mut Vm, axis: str, this: Ref) -> f64 ! Thrown {
+    if (try own_state(vm, this)) == NULL {
+        let kept = try kept_of(mut vm, this, false)
+        if kept != NULL { return vm.peek_d(kept, place_of(axis)) }
+        let craft = try craft_of(mut vm, this)
+        if let List(at) = (try state_of(mut vm, craft, "was_at")) ?? Tag.End {
+            let n = place_of(axis) - WAS_X
+            if n < at.len() { return at[n].as_float() ?? 0.0 }
+        }
+    }
+    return match axis {
+        "x" => try get_x_of(mut vm, this),
+        "y" => try get_y_of(mut vm, this),
+        _ => try get_z_of(mut vm, this),
+    }
+}
+
+fn place_of(axis: str) -> usize {
+    return match axis {
+        "x" => WAS_X,
+        "y" => WAS_Y,
+        _ => WAS_Z,
+    }
+}
+
+/// Only one of a class of the plugin's has it as it's put here, and until its next tick, as in the game.
+//@ net/minecraft/world/entity/Entity.xo=:D = x
+//@ net/minecraft/world/entity/Entity.yo=:D = y
+//@ net/minecraft/world/entity/Entity.zo=:D = z
+//@ net/minecraft/world/entity/Entity.xOld=:D = x
+//@ net/minecraft/world/entity/Entity.yOld=:D = y
+//@ net/minecraft/world/entity/Entity.zOld=:D = z
+pub fn set_was_at(vm: mut Vm, axis: str, this: Ref, to: f64) ! Thrown {
+    if (try own_state(vm, this)) != NULL { return }
+    let kept = try kept_of(mut vm, this, true)
+    if kept != NULL { vm.put_d(kept, place_of(axis), to) }
+}
+
+/// Which way it looked. The server only knows it of one of a class of the plugin's: of any other it's which
+/// way it looks now.
+//@ net/minecraft/world/entity/Entity.yRotO:F = yaw
+//@ net/minecraft/world/entity/Entity.xRotO:F = pitch
+//@ net/minecraft/world/entity/LivingEntity.yBodyRotO:F = body
+//@ net/minecraft/world/entity/LivingEntity.yHeadRotO:F = head
+pub fn was_turned(vm: mut Vm, which: str, this: Ref) -> f32 ! Thrown {
+    if (try own_state(vm, this)) == NULL {
+        let kept = try kept_of(mut vm, this, false)
+        if kept != NULL {
+            if which == "body" or which == "head" { try want_turns(mut vm, kept) }
+            return vm.peek_f(kept, angle_of(which))
+        }
+    }
+    return match which {
+        "yaw" => try get_y_rot(mut vm, this),
+        "pitch" => try get_x_rot(mut vm, this),
+        "body" => try body_yaw(mut vm, this),
+        _ => try head_yaw(mut vm, this),
+    }
+}
+
+fn angle_of(which: str) -> usize {
+    return match which {
+        "yaw" => WAS_YAW,
+        "pitch" => WAS_PITCH,
+        "body" => WAS_BODY,
+        _ => WAS_HEAD,
+    }
+}
+
+//@ net/minecraft/world/entity/Entity.yRotO=:F = yaw
+//@ net/minecraft/world/entity/Entity.xRotO=:F = pitch
+//@ net/minecraft/world/entity/LivingEntity.yBodyRotO=:F = body
+//@ net/minecraft/world/entity/LivingEntity.yHeadRotO=:F = head
+pub fn set_was_turned(vm: mut Vm, which: str, this: Ref, to: f32) ! Thrown {
+    if (try own_state(vm, this)) != NULL { return }
+    let kept = try kept_of(mut vm, this, true)
+    if kept == NULL { return }
+    if which == "body" or which == "head" { try want_turns(mut vm, kept) }
+    vm.put_f(kept, angle_of(which), to)
+}
+
+/// What it ran into as it last moved.
+//@ net/minecraft/world/entity/Entity.horizontalCollision:Z = 1
+//@ net/minecraft/world/entity/Entity.verticalCollision:Z = 2
+//@ net/minecraft/world/entity/Entity.verticalCollisionBelow:Z = 4
+pub fn ran_into(vm: mut Vm, which: str, this: Ref) -> bool ! Thrown {
+    if (try own_state(vm, this)) != NULL { return false }
+    let craft = try craft_of(mut vm, this)
+    let all = ((try state_of(mut vm, craft, "collided")) ?? Tag.End).as_int() ?? 0
+    return all & (i64.parse(which) ?? 0) != 0
+}
+
+// Moving.
+
+/// Has it go that much faster the way it's steered: `by` is to its left, up and forwards of where it looks.
+//@ net/minecraft/world/entity/Entity.moveRelative(FLnet/minecraft/world/phys/Vec3;)V
+pub fn move_relative(vm: mut Vm, this: Ref, speed: f32, by: Ref) ! Thrown {
+    try vm.not_null(by)
+    let (x, y, z) = try vec_of(vm, by)
+    let square = x * x + y * y + z * z
+    if square < 1.0e-7 { return }
+    let one = f64(speed) / (if square > 1.0 { square.sqrt() } else { 1.0 })
+    let (left, up, on) = (x * one, y * one, z * one)
+    let turn = f64((try get_y_rot(mut vm, this)) * 0.017453292f32)
+    let (s, c) = (f64(table_sin(turn)), f64(table_cos(turn)))
+    try push(mut vm, this, left * c - on * s, up, on * c + left * s)
+}
+
+//@ net/minecraft/world/entity/Entity.setRot(FF)V
+pub fn set_rot(vm: mut Vm, this: Ref, yaw: f32, pitch: f32) ! Thrown {
+    try turn_to(mut vm, this, yaw % 360.0f32, pitch % 360.0f32)
+}
+
+/// Swings its legs as far as it has gone since its tick began. Clients work that out themselves.
+//@ net/minecraft/world/entity/LivingEntity.calculateEntityAnimation(Z)V
+pub fn swing_legs(vm: mut Vm, this: Ref, flies: bool) ! Thrown {
+    let x = (try get_x_of(mut vm, this)) - (try was_at(mut vm, "x", this))
+    let z = (try get_z_of(mut vm, this)) - (try was_at(mut vm, "z", this))
+    let y = if flies { (try get_y_of(mut vm, this)) - (try was_at(mut vm, "y", this)) } else { 0.0 }
+    let far = (f32.nearest((x * x + y * y + z * z).sqrt()) * 4.0f32).min(1.0f32)
+    let legs = try walk_animation(mut vm, this)
+    let fast = vm.peek_f(legs, 0) + (far - vm.peek_f(legs, 0)) * 0.4f32
+    vm.put_f(legs, 0, fast)
+    let far_on = vm.peek_f(legs, 1) + fast
+    vm.put_f(legs, 1, far_on)
+}
+
+// What else it has.
+
+//@ net/minecraft/world/entity/Entity.persist:Z = saved
+//@ net/minecraft/world/entity/LivingEntity.collides:Z = collides
+//@ net/minecraft/world/entity/Entity.needsSync:Z = needs_sync
+pub fn has_state(vm: mut Vm, word: str, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let said = (try state_of(mut vm, craft, word)) else return word != "needs_sync"
+    return said.as_int() != some(0)
+}
+
+//@ net/minecraft/world/entity/Entity.persist=:Z = saved
+//@ net/minecraft/world/entity/LivingEntity.collides=:Z = collides
+//@ net/minecraft/world/entity/Entity.needsSync=:Z = needs_sync
+pub fn give_state(vm: mut Vm, word: str, this: Ref, on: bool) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_state_flag(mut vm, word, craft, on)
+}
+
+/// How many ticks it has had.
+//@ net/minecraft/world/entity/Entity.tickCount:I
+pub fn tick_count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if (try own_state(vm, this)) != NULL { return 0 }
+    let craft = try craft_of(mut vm, this)
+    return try get_ticks_lived(mut vm, craft)
+}
+
+//@ net/minecraft/world/entity/Entity.tickCount=:I
+pub fn set_tick_count(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_state(mut vm, craft, "ticks", Tag.Int(to))
+}
+
+//@ net/minecraft/world/entity/Entity.isUnderWater()Z
+pub fn is_under(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try is_under_water(mut vm, craft)
+}
+
+//@ net/minecraft/world/entity/Entity.distanceTo(Lnet/minecraft/world/entity/Entity;)F
+pub fn distance_to(vm: mut Vm, this: Ref, other: Ref) -> f32 ! Thrown {
+    return f32.nearest(try distance_square(mut vm, this, other)).sqrt()
+}
+
+//@ net/minecraft/world/entity/Entity.hasCustomName()Z
+pub fn has_name(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try custom_name(mut vm, this)) != NULL
+}
+
+//@ net/minecraft/world/entity/Entity.isCustomNameVisible()Z = CustomNameVisible
+//@ net/minecraft/world/entity/Entity.isSilent()Z = Silent
+//@ net/minecraft/world/entity/Entity.isNoGravity()Z = NoGravity
+//@ net/minecraft/world/entity/Entity.isInvulnerable()Z = Invulnerable
+pub fn is_saved_as(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try saved_flag(mut vm, what, craft)
+}
+
+//@ net/minecraft/world/entity/Entity.setSilent(Z)V
+pub fn set_silent(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try set_yes_or_no(mut vm, "4", this, on)
+}
+
+//@ net/minecraft/world/entity/Entity.setInvulnerable(Z)V
+pub fn set_invulnerable(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_saved_flag(mut vm, "Invulnerable", craft, on)
+}
+
+//@ net/minecraft/world/entity/Entity.getTicksFrozen()I
+pub fn frozen_ticks(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try saved_int(mut vm, "TicksFrozen", craft)
+}
+
+//@ net/minecraft/world/entity/Entity.setTicksFrozen(I)V
+pub fn set_frozen_ticks(vm: mut Vm, this: Ref, to: i32) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try set_freeze_ticks(mut vm, craft, to.max(0))
+}
+
+//@ net/minecraft/world/entity/Entity.isFullyFrozen()Z
+pub fn is_fully_frozen(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    return try is_frozen(mut vm, craft)
+}
+
+/// Holds it so until something it does has it hold itself in another way.
+//@ net/minecraft/world/entity/Entity.setPose(Lnet/minecraft/world/entity/Pose;)V
+pub fn set_pose(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(to)
+    let craft = try craft_of(mut vm, this)
+    let n = vm.peek_i(to, 0)
+    try set_state(mut vm, craft, "stance", Tag.Int(n))
+}
+
+/// What lives dies as `/kill` has it, and anything else is gone.
+//@ net/minecraft/world/entity/Entity.kill(Lnet/minecraft/server/level/ServerLevel;)V
+pub fn kill_it(vm: mut Vm, this: Ref, _level: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    if not vm.is_a(craft, CRAFT_LIVING_ENTITY) {
+        try remove(mut vm, craft)
+        return
+    }
+    if let who = try here(mut vm, craft) { _ = kill(mut vm.host, who, "minecraft:generic_kill") }
+}
+
+// Riding.
+
+//@ net/minecraft/world/entity/Entity.getFirstPassenger()Lnet/minecraft/world/entity/Entity;
+pub fn first_passenger(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let list = try get_passengers(mut vm, craft)
+    let all = try vm.items(list)
+    return if all.is_empty() { NULL } else { try handle_of(mut vm, all[0]) }
+}
+
+//@ net/minecraft/world/entity/Entity.hasPassenger(Lnet/minecraft/world/entity/Entity;)Z
+pub fn has_passenger(vm: mut Vm, this: Ref, one: Ref) -> bool ! Thrown {
+    try vm.not_null(one)
+    let craft = try craft_of(mut vm, this)
+    let list = try get_passengers(mut vm, craft)
+    let rider = try craft_of(mut vm, one)
+    return (try vm.items(list)).contains(rider)
+}
+
+/// One of a plugin's own class is asked as it gets on.
+//@ net/minecraft/world/entity/Entity.startRiding(Lnet/minecraft/world/entity/Entity;)Z
+pub fn start_riding(vm: mut Vm, this: Ref, on: Ref) -> bool ! Thrown {
+    try vm.not_null(on)
+    if on == this { return false }
+    let craft = try craft_of(mut vm, this)
+    let vehicle = try craft_of(mut vm, on)
+    return try add_passenger(mut vm, vehicle, craft)
+}
+
+// What a player presses. prims: a bit for each key.
+
+//@ net/minecraft/server/level/ServerPlayer.getLastClientInput()Lnet/minecraft/world/entity/player/Input;
+pub fn last_input(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    if not vm.is_a(craft, CRAFT_PLAYER) { return new_input(mut vm, 0) }
+    let theirs = try current_input(mut vm, craft)
+    let keys = vm.peek_i(theirs, 0)
+    return new_input(mut vm, keys)
+}
+
+fn new_input(vm: mut Vm, keys: i32) -> Ref {
+    let o = vm.new_object(MINECRAFT_INPUT)
+    vm.put_i(o, 0, keys)
+    return o
+}
+
+//@ net/minecraft/world/entity/player/Input.EMPTY:Lnet/minecraft/world/entity/player/Input;
+pub fn no_input(vm: mut Vm) -> Ref {
+    return vm.single(MINECRAFT_INPUT)
+}
+
+//@ net/minecraft/world/entity/player/Input.<init>(ZZZZZZZ)V
+pub fn init_input(vm: mut Vm, this: Ref, forward: bool, backward: bool, left: bool, right: bool, jump: bool, shift: bool, sprint: bool) {
+    var keys = 0
+    for (n, on) in [forward, backward, left, right, jump, shift, sprint].enumerate() {
+        if on { keys |= 1 << u32.wrap(n) }
+    }
+    vm.put_i(this, 0, keys)
+}
+
+//@ net/minecraft/world/entity/player/Input.forward()Z = 0
+//@ net/minecraft/world/entity/player/Input.backward()Z = 1
+//@ net/minecraft/world/entity/player/Input.left()Z = 2
+//@ net/minecraft/world/entity/player/Input.right()Z = 3
+//@ net/minecraft/world/entity/player/Input.jump()Z = 4
+//@ net/minecraft/world/entity/player/Input.shift()Z = 5
+//@ net/minecraft/world/entity/player/Input.sprint()Z = 6
+pub fn presses(vm: Vm, which: str, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) >> (u32.parse(which) ?? 0) & 1 != 0
+}
+
+//@ net/minecraft/world/entity/player/Input.equals(Ljava/lang/Object;)Z
+pub fn input_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return other != NULL and vm.is_a(other, MINECRAFT_INPUT) and (try vm.get_i(this, 0)) == vm.peek_i(other, 0)
+}
+
+//@ net/minecraft/world/entity/player/Input.hashCode()I
+pub fn input_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let keys = try vm.get_i(this, 0)
+    var hash = 0
+    for n in 0u32..7 { hash = hash.wrapping_mul(31).wrapping_add(if keys >> n & 1 != 0 { 1231 } else { 1237 }) }
+    return hash
+}
+
+//@ net/minecraft/world/entity/player/Input.toString()Ljava/lang/String;
+pub fn input_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let keys = try vm.get_i(this, 0)
+    return vm.new_text(keys_text(keys))
+}

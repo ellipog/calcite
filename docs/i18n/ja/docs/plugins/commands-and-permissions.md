@@ -246,7 +246,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Op, level: n` | `op_level_1` から `op_level_4` | レベル `n` 以上の OP。`level` は指定しなければ 1 です。 |
 | `default: Access.Nobody` | `nobody` | パーミッションプロバイダーが付与するまで、誰も持ちません。 |
 
-パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
+パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
 
 `requires` を持つコマンドは、ノードを持たない各プレイヤーに送るツリーから除かれ、そのプレイヤーは実行できません。プレイヤーが使えるものが変わったとき（ノードが登録された、プラグインが読み込まれたかアンロードされた、パーミッションプロバイダーが `permission_invalidate` でそう伝えた、またはプレイヤーの OP レベルが変わったとき）、サーバーはそのプレイヤーに新しいツリーを送ります。コンソールと RCON は、ノードに関係なくすべてのグローバルコマンドを実行でき、リージョンのコマンドは実行できません。
 
@@ -254,7 +254,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 ### Minecraft のコマンド {#minecrafts-commands}
 
-`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、Minecraft のコマンドのノードを true にしても、有効なのは `session_op` もあるプラグインが設定したときだけです。コマンドを取り上げるのは、その場合も `player_admin` だけでできます。付与が必要なプラグインは、ログに一度だけ出ます。
+`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、Minecraft のコマンドのノードや `minecraft.commandblock` を true にしても、有効なのは `session_op` もあるプラグインが設定したときだけです。コマンドを取り上げるのは、その場合も `player_admin` だけでできます。付与が必要なプラグインは、ログに一度だけ出ます。
 
 - OP レベルが必要なコマンドは、そのレベルかノードのどちらかを持つプレイヤーが使えます。ノードを取り上げても、OP は何も失いません。
 - `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help`、`/list` にレベルは必要ありません。プラグインがそのノードについて何か指定すると、OP に対してもノードだけで決まります。`/tell` と `/w` は `minecraft.command.msg`、`/help` は `bukkit.command.help` に従います。
@@ -267,7 +267,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 文字の小文字の英字、数字、`_`、`-`、`.` でない語（最初の語だけは、その前に `/` を付けられます）、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
+| `command_register(spec)` | NBT の仕様からコマンドを登録します：リテラルのパス、パーサー付きの引数、最初の省略可能な引数、パーミッションノード、スコープ。コマンドのハンドルを返します。`@command` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。`commands` が必要です。 | 読み取れない仕様は `bad_layout` で、理由はサーバーログに出ます：9 語以上のパス、1 から 64 バイトでない語、または空白、制御文字、`:`、`A` から `Z` の文字を含む語、17 個以上の引数、同じ名前の 2 つの引数、名前が 16 文字を超える `message` 引数、パーサーに合わない範囲、プラグインのコマンドが使えないパーサー。プラグインがすでに登録したパス、または同じ位置にある同じ名前のリテラルと引数は `conflict`。`.` を含むプラグイン ID は、コマンドの接頭辞にできないため `bad_argument`。読み込み後は `wrong_phase`。 |
 | `command_reply(text, failure)` | 現在のコマンドを実行した相手に応答します。`failure` が true の場合は赤字です。`text` は NBT のテキストコンポーネントです。応答は呼び出しが戻ったときに順番に送られ、呼び出しが失敗した場合は破棄されます。リージョンまたはグローバルインスタンス。 | `text` がテキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
 | `command_run_console(line)` | `/` なしのコマンドをキューに入れ、バリアでコンソールとして実行します。失敗した呼び出しのコマンドは破棄されます。`"player_quit"` の中で求めたコマンドは、プレイヤーがまだいる間に実行され、プレイヤーへの変更は保存されます。グローバルインスタンス。`console` が必要です。この権限はあらゆるコマンドを実行できるため、`require-trusted-plugins=true` の場合は、サーバー管理者が[付与する](capabilities-and-budgets.md#capabilities)か、プラグインを信頼する必要があります。 | 空行または改行を含む場合は `bad_argument`。呼び出しの効果予算を使い切った場合は `budget_exceeded`。 |
 | `command_add(spec)` | プラグインの読み込み後に、`command_register` と同じ仕様でコマンドを登録します。プレイヤーは遅くとも次のティックから使えます。失敗した呼び出しでは登録されません。グローバルインスタンス。 | `command_register` と同じ。コマンドが 4096 個を超えると `budget_exceeded`。 |

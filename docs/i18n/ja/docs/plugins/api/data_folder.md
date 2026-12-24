@@ -162,7 +162,7 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 611 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.23 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 612 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -192,3 +192,39 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 | `modified` | `i64` | 日時。1970 年からのミリ秒数。 |
 
 成功時は 0 を返します。
+
+## world_folder_stat
+
+サーバーのワールドフォルダー内のパスがファイルかフォルダーか、サイズ、最終更新日時を返します。Bukkit のプラグインのようにワールドを探すプラグインのためのものです。`dimensions/minecraft/the_nether` はネザーのフォルダーです。開いているワールドには、まだ何も保存されていなくても `region`、`entities`、`poi`、`data` フォルダーがあります。プラグインが作って閉じたワールドも同じです。`dimensions` の外では、フォルダー直下にあるものだけが分かります。ファイルの中身は返しません。何もなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | パス。空ならワールドフォルダー自体。 |
+
+結果: [`layout:DataFolderStat`](types.md#datafolderstat). そこにあるものの情報。
+
+## world_folder_list
+
+サーバーのワールドフォルダー内にあるフォルダーの名前を、バイト順で一覧にします。`world_folder_stat` と同じ規則に従います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.25 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | フォルダー。空ならワールドフォルダー自体。 |
+
+結果: `str`. ゼロバイトで区切った名前。空のフォルダーでは空。

@@ -1,0 +1,168 @@
+module jrt.minecraft_signs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, MINECRAFT_COMPONENT, MINECRAFT_SIGN_TEXT, NBT_COMPOUND, NO_SUCH_FIELD_ERROR, SIGN_CODEC, MINECRAFT_SIGN_BUILDER}
+import jrt.component_values.{fields_of, new_value, put_field, value_tag}
+import jrt.entries.{entry_key}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.minecraft_nbt.{tag_in}
+import jrt.minecraft_packets.{Body, fill}
+import jrt.minecraft_patches.{tree_with}
+import jrt.minecraft_places.{long_of, pos_of}
+import jrt.minecraft_registries.{BLOCK_ENTITY_TYPES, thing_in}
+import jrt.minecraft_text.{text_tag}
+import jrt.object.{text_of}
+import jrt.packet_ids as packets
+import jrt.stack.{listed_tags}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What's written on a sign, its data in a packet, and the packet that has a client write on one. A side's text
+// has its lines, its colour and whether it glows, as the server saves them.
+
+const LINES: usize = 4
+
+fn plain_side() -> Tag {
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    m.insert("messages", Tag.List([Tag.String(""), Tag.String(""), Tag.String(""), Tag.String("")]))
+    m.insert("color", Tag.String("black"))
+    m.insert("has_glowing_text", Tag.Byte(0))
+    return Tag.Compound(m)
+}
+
+//@ net/minecraft/world/level/block/entity/SignText.EMPTY:Lnet/minecraft/world/level/block/entity/SignText;
+pub fn no_text(vm: mut Vm) -> Ref {
+    return new_value(mut vm, MINECRAFT_SIGN_TEXT, plain_side())
+}
+
+//@ net/minecraft/world/level/block/entity/SignText.asMutable()Lnet/minecraft/world/level/block/entity/SignText$Mutable;
+pub fn as_mutable(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try value_tag(vm, this)
+    return new_value(mut vm, MINECRAFT_SIGN_BUILDER, had)
+}
+
+//@ net/minecraft/world/level/block/entity/SignText$Mutable.asImmutable()Lnet/minecraft/world/level/block/entity/SignText;
+pub fn as_immutable(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try value_tag(vm, this)
+    return new_value(mut vm, MINECRAFT_SIGN_TEXT, had)
+}
+
+//@ net/minecraft/world/level/block/entity/SignText$Mutable.setLine(ILnet/minecraft/network/chat/Component;)Lnet/minecraft/world/level/block/entity/SignText$Mutable;
+pub fn set_line(vm: mut Vm, this: Ref, at: i32, text: Ref) -> Ref ! Thrown {
+    if at < 0 or usize.wrap(at) >= LINES {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {at} out of bounds for length {LINES}")
+    }
+    try vm.not_null(text)
+    let line = try text_tag(vm, try vm.cast(text, MINECRAFT_COMPONENT))
+    let had = try fields_of(vm, this)
+    var all = listed_tags(had.find("messages")?.copy())
+    all[usize.wrap(at)] = line
+    try put_field(mut vm, this, "messages", Tag.List(alike(all)))
+    return this
+}
+
+// The lines as a list has them, whose tags are all of one kind: texts where they're only that, and compounds
+// otherwise.
+fn alike(lines: List<Tag>) -> List<Tag> {
+    if lines.all(|t| t.as_str() != none) {
+        return lines.copy()
+    }
+    var out: List<Tag> = []
+    for line in lines {
+        if let Compound(_) = line {
+            out.push(line.copy())
+            continue
+        }
+        var m: LinkedMap<String, Tag> = LinkedMap()
+        if let List(parts) = line {
+            m.insert("text", Tag.String(""))
+            m.insert("extra", Tag.List(parts.copy()))
+        } else {
+            m.insert("text", line.copy())
+        }
+        out.push(Tag.Compound(m))
+    }
+    return out
+}
+
+//@ net/minecraft/world/level/block/entity/SignText.CODEC:Lcom/mojang/serialization/Codec;
+pub fn sign_codec(vm: mut Vm) -> Ref {
+    return vm.single(SIGN_CODEC)
+}
+
+//@ calcite/SignCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_sign(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var tag = Tag.End
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            tag = try read(vm, input)
+        }
+    }
+    if not nbt {
+        tag = json_tag(try text_of(mut vm, input))
+    }
+    // ASSUMED: the words of both.
+    let Compound(given) = tag else return try fault(mut vm, "Not a map: {tag.to_snbt()}")
+    let lines = listed_tags(given.find("messages")?.copy())
+    if lines.len() != LINES {
+        return try fault(mut vm, "Input is not a list of {LINES} elements")
+    }
+    let Compound(plain) = plain_side() else return NULL
+    var parts = plain.copy()
+    for name in ["messages", "color", "has_glowing_text"] {
+        if let its = given.find(name) {
+            parts.insert(String(name), its.copy())
+        }
+    }
+    let made = new_value(mut vm, MINECRAFT_SIGN_TEXT, Tag.Compound(parts))
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}
+
+//@ calcite/SignCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_sign(vm: mut Vm, _this: Ref, text: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    let tag = try value_tag(vm, try vm.cast(text, MINECRAFT_SIGN_TEXT))
+    let tree = try tree_with(mut vm, nbt, tag)
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+// In packets.
+
+//@ net/minecraft/world/level/block/entity/BlockEntityTypes.*:Lnet/minecraft/world/level/block/entity/BlockEntityType;
+pub fn tile_type(vm: mut Vm, field: String) -> Ref ! Thrown {
+    let id = "minecraft:{field.to_lower_root()}"
+    if not vm.host.bags.has_name("block_entity_type", id) {
+        fail vm.raise(NO_SUCH_FIELD_ERROR, field)
+    }
+    return thing_in(mut vm, BLOCK_ENTITY_TYPES, id)
+}
+
+/// What a client is to have in the block entity at a place.
+//@ net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.<init>(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/minecraft/nbt/CompoundTag;)V
+pub fn new_tile_data(vm: mut Vm, this: Ref, at: Ref, kind: Ref, tag: Ref) ! Thrown {
+    try vm.not_null(at)
+    try vm.not_null(kind)
+    let id = try entry_key(vm, kind)
+    let number = vm.host.bags.registry_names("block_entity_type", false).position(|k| k == id) ?? 0
+    let (x, y, z) = pos_of(vm, at)
+    var body = Body {}
+    body.long(u64.wrap(long_of(x, y, z)))
+    body.varint(i32.wrap(number))
+    body.tag(try tag_in(vm, try vm.cast(tag, NBT_COMPOUND)))
+    fill(mut vm, this, packets.CLIENTBOUND_BLOCK_ENTITY_DATA, body)
+}
+
+/// Has a client write on the sign it has at a place.
+//@ net/minecraft/network/protocol/game/ClientboundOpenSignEditorPacket.<init>(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/SignTextSlot;)V
+pub fn new_open_sign(vm: mut Vm, this: Ref, at: Ref, slot: Ref) ! Thrown {
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    var body = Body {}
+    body.long(u64.wrap(long_of(x, y, z)))
+    body.varint(try vm.get_i(slot, 0))
+    fill(mut vm, this, packets.CLIENTBOUND_OPEN_SIGN_EDITOR, body)
+}

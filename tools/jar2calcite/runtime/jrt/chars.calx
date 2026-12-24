@@ -1,10 +1,11 @@
 module jrt.chars
 
-import java.categories.{DECIMAL_DIGIT_NUMBER, LETTER_NUMBER, OTHER_NUMBER, SPACE_SEPARATOR, category, is_alphabetic, is_identifier_ignorable, is_ideographic, is_java_identifier_part, is_java_identifier_start, is_letter_or_digit, is_lower_case, is_mirrored, is_unicode_identifier_part, is_unicode_identifier_start, is_upper_case}
+import java.categories.{DECIMAL_DIGIT_NUMBER, SPACE_SEPARATOR, category, is_alphabetic, is_identifier_ignorable, is_ideographic, is_java_identifier_part, is_java_identifier_start, is_letter_or_digit, is_lower_case, is_mirrored, is_unicode_identifier_part, is_unicode_identifier_start, is_upper_case}
 import java.character.{is_whitespace}
 import java.regex.{lower, upper}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CHARACTER, CHAR_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, NO_SUCH_METHOD_ERROR, STRING, STRING_BUFFER, STRING_BUILDER, STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION}
+import jrt.char_tables.{direction, number}
+import jrt.classes.{CHARACTER, CHAR_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, STRING, STRING_BUFFER, STRING_BUILDER, STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION}
 import jrt.data.{Data, Halves, Str}
 import jrt.object.{shared_box, text_of}
 import jrt.vm.{Vm}
@@ -20,7 +21,7 @@ pub fn is_low(c: u16) -> bool {
     return c >= 0xDC00 and c <= 0xDFFF
 }
 
-fn pair(high: u16, low: u16) -> u32 {
+pub fn pair(high: u16, low: u16) -> u32 {
     return 0x10000 + ((u32(high) - 0xD800) << 10) + (u32(low) - 0xDC00)
 }
 
@@ -77,6 +78,68 @@ pub fn byte_of(text: String, unit: i32) -> (usize, bool) {
     return (at, false)
 }
 
+// The byte where the character with this unit starts, and whether the unit is its second, counted from the character at
+// the unit `from`, which starts at the byte `start`. Whoever goes over a text from one end to the other gets each in a
+// step or two.
+fn byte_from(text: String, unit: i32, from: i32, start: usize) -> (usize, bool) {
+    if unit < from / 2 {
+        return byte_of(text, unit)
+    }
+    var at = start
+    var n = from
+    while n > unit {
+        at -= 1
+        while text.byte_at(at) & 0xC0 == 0x80 {
+            at -= 1
+        }
+        n -= if text.byte_at(at) < 0xF0 { 1 } else { 2 }
+    }
+    while n < unit {
+        let b = text.byte_at(at)
+        if b >= 0xF0 and n + 1 == unit {
+            return (at, true)
+        }
+        at += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        n += if b < 0xF0 { 1 } else { 2 }
+    }
+    return (at, false)
+}
+
+// How long a text with more than ASCII in it can be for its characters to be counted from its start each time.
+const SHORT: i32 = 48
+
+// Whether each unit is found without going over others, or over few.
+fn is_direct(s: Str) -> bool {
+    return s.is_ascii() or s.units <= SHORT or not s.exact.is_empty()
+}
+
+/// How long a String or a builder is, and its unit at `i`, or -1 past its ends.
+pub fn unit_there(vm: mut Vm, o: Ref, i: i32) -> (i32, i32) ! Thrown {
+    let (n, unit) = try looked(vm, o, |s| (s.units, if i < 0 or i >= s.units { -1 } else if is_direct(s) { i32(unit_at(s, i)) } else { -2 }))
+    if unit != -2 {
+        return (n, unit)
+    }
+    // A builder changes, so nothing's kept of it.
+    if vm.class_at(o) != STRING {
+        return (n, i32(try looked(vm, o, |s| unit_at(s, i))))
+    }
+    let (last, unit_then, start) = vm.last_look
+    let (from, byte) = if last == o { (unit_then, start) } else { (0, 0usize) }
+    let (at, second) = try looked(vm, o, |s| byte_from(s.text, i, from, byte))
+    vm.last_look = (o, if second { i - 1 } else { i }, at)
+    return (n, i32(try looked(vm, o, |s| unit_of(s.text, at, second))))
+}
+
+// The unit of the character that starts at a byte, its second if `second`.
+fn unit_of(text: String, at: usize, second: bool) -> u16 {
+    for c in text[at..].chars() {
+        if not second or is_low(u16(c)) {
+            return u16(c)
+        }
+    }
+    return 0
+}
+
 pub fn unit_at(s: Str, i: i32) -> u16 {
     if not s.exact.is_empty() {
         return s.exact.at(usize.wrap(i))
@@ -85,12 +148,7 @@ pub fn unit_at(s: Str, i: i32) -> u16 {
         return u16(s.text.byte_at(usize.wrap(i)))
     }
     let (at, second) = byte_of(s.text, i)
-    for c in s.text[at..].chars() {
-        if not second or is_low(u16(c)) {
-            return u16(c)
-        }
-    }
-    return 0
+    return unit_of(s.text, at, second)
 }
 
 /// The code point at `i`, a pair's if one starts there.
@@ -103,6 +161,42 @@ pub fn point_at(s: Str, i: i32) -> u32 {
         }
     }
     return u32(c)
+}
+
+/// The code point at `i` among units, of which those from `end` on don't count.
+pub fn point_among(units: List<u16>, i: i32, end: i32) -> u32 {
+    let c = units[usize.wrap(i)]
+    if is_high(c) and i + 1 < end {
+        let d = units[usize.wrap(i + 1)]
+        if is_low(d) {
+            return pair(c, d)
+        }
+    }
+    return u32(c)
+}
+
+/// The one before `i`, where those before `start` don't count.
+pub fn point_before_among(units: List<u16>, i: i32, start: i32) -> u32 {
+    let c = units[usize.wrap(i - 1)]
+    if is_low(c) and i - 2 >= start {
+        let d = units[usize.wrap(i - 2)]
+        if is_high(d) {
+            return pair(d, c)
+        }
+    }
+    return u32(c)
+}
+
+/// How many code points there are from `from` to `end`.
+pub fn points_among(units: List<u16>, from: i32, end: i32) -> i32 {
+    var n = 0
+    var i = from
+    while i < end {
+        let is_pair = is_high(units[usize.wrap(i)]) and i + 1 < end and is_low(units[usize.wrap(i + 1)])
+        i += if is_pair { 2 } else { 1 }
+        n += 1
+    }
+    return n
 }
 
 /// The code points, with a lone half as itself.
@@ -189,6 +283,25 @@ pub fn looked<R, F: Fn(Str) -> R>(vm: Vm, o: Ref, look: F) -> R ! Thrown {
     try vm.not_null(o)
     let Text(s) = vm.objects[o.page()].value[o.slot()].data else fail Thrown.BadCast(vm.class_at(o), STRING)
     return look(s)
+}
+
+// The same of any character sequence. One of another class says what's in it.
+fn looked_at<R, F: Fn(Str) -> R>(vm: mut Vm, o: Ref, look: F) -> R ! Thrown {
+    try vm.not_null(o)
+    let class = try vm.class_of(o)
+    if class == STRING or class == STRING_BUILDER or class == STRING_BUFFER {
+        return try looked(vm, o, look)
+    }
+    let s = Str.new(try text_of(mut vm, o))
+    return look(s)
+}
+
+/// What `look` says of an array of chars, without a copy of it: whoever reads a long one character by character would
+/// have all of it copied for each.
+pub fn looked_in<R, F: Fn(List<u16>) -> R>(vm: Vm, o: Ref, look: F) -> R ! Thrown {
+    try vm.not_null(o)
+    let Chars(xs) = vm.objects[o.page()].value[o.slot()].data else fail Thrown.BadCast(vm.class_at(o), CHAR_ARRAY)
+    return look(xs)
 }
 
 pub fn set_text(vm: mut Vm, o: Ref, s: own Str) {
@@ -414,16 +527,16 @@ pub fn reverse_bytes(c: u16) -> u16 {
 
 //@ java/lang/Character.codePointAt(Ljava/lang/CharSequence;I)I
 pub fn code_point_at(vm: mut Vm, text: Ref, i: i32) -> i32 ! Thrown {
-    let s = try sequence(mut vm, text)
-    try check_index(mut vm, i, s.units)
-    return i32.wrap(point_at(s, i))
+    let (n, point) = try looked_at(mut vm, text, |s| (s.units, if i >= 0 and i < s.units { point_at(s, i) } else { 0u32 }))
+    try check_index(mut vm, i, n)
+    return i32.wrap(point)
 }
 
 //@ java/lang/Character.codePointBefore(Ljava/lang/CharSequence;I)I
 pub fn code_point_before(vm: mut Vm, text: Ref, i: i32) -> i32 ! Thrown {
-    let s = try sequence(mut vm, text)
-    try check_index(mut vm, i - 1, s.units)
-    return i32.wrap(point_before(s, i))
+    let (n, point) = try looked_at(mut vm, text, |s| (s.units, if i > 0 and i <= s.units { point_before(s, i) } else { 0u32 }))
+    try check_index(mut vm, i - 1, n)
+    return i32.wrap(point)
 }
 
 pub fn point_before(s: Str, i: i32) -> u32 {
@@ -439,20 +552,20 @@ pub fn point_before(s: Str, i: i32) -> u32 {
 
 //@ java/lang/Character.codePointAt([CI)I
 pub fn code_point_in(vm: Vm, array: Ref, i: i32) -> i32 ! Thrown {
-    let units = try chars_at(vm, array)
-    if i < 0 or i >= i32.wrap(units.len()) {
-        fail Thrown.Bounds(i, i32.wrap(units.len()))
+    let n = try vm.array_length(array)
+    if i < 0 or i >= n {
+        fail Thrown.Bounds(i, n)
     }
-    return i32.wrap(point_at(from_units(units), i))
+    return i32.wrap(try looked_in(vm, array, |units| point_among(units, i, n)))
 }
 
 //@ java/lang/Character.codePointCount(Ljava/lang/CharSequence;II)I
 pub fn code_point_count(vm: mut Vm, text: Ref, from: i32, to: i32) -> i32 ! Thrown {
-    let s = try sequence(mut vm, text)
-    if from < 0 or from > to or to > s.units {
-        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {s.units}")
+    let (n, points) = try looked_at(mut vm, text, |s| (s.units, if from >= 0 and from <= to and to <= s.units { points_of(part(s, from, to)).len() } else { 0usize }))
+    if from < 0 or from > to or to > n {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Range [{from}, {to}) out of bounds for length {n}")
     }
-    return i32.wrap(points_of(part(s, from, to)).len())
+    return i32.wrap(points)
 }
 
 // What a character is. Each has one function for a unit and one for a code point.
@@ -753,25 +866,22 @@ pub fn for_digit(v: i32, radix: i32) -> u16 {
     return u16.wrap(if v < 10 { 48 + v } else { 87 + v })
 }
 
-fn numeric_value(vm: mut Vm, c: u32) -> i32 ! Thrown {
-    let v = digit_value(c)
-    if v >= 0 {
-        return v
-    }
-    // Fractions, Roman numerals and circled numbers have values the tables don't hold.
-    let kind = category(c)
-    if kind == LETTER_NUMBER or kind == OTHER_NUMBER {
-        fail vm.raise(NO_SUCH_METHOD_ERROR, "Character.getNumericValue of U+{c:04X}")
-    }
-    return -1
-}
-
 //@ java/lang/Character.getNumericValue(C)I
-pub fn get_numeric_value_c(vm: mut Vm, c: u16) -> i32 ! Thrown {
-    return try numeric_value(mut vm, u32(c))
+pub fn get_numeric_value_c(c: u16) -> i32 {
+    return number(u32(c))
 }
 
 //@ java/lang/Character.getNumericValue(I)I
-pub fn get_numeric_value_i(vm: mut Vm, c: i32) -> i32 ! Thrown {
-    return try numeric_value(mut vm, u32.wrap(c))
+pub fn get_numeric_value_i(c: i32) -> i32 {
+    return if is_valid_code_point(c) { number(u32.wrap(c)) } else { -1 }
+}
+
+//@ java/lang/Character.getDirectionality(C)B
+pub fn get_direction_c(c: u16) -> i8 {
+    return direction(u32(c))
+}
+
+//@ java/lang/Character.getDirectionality(I)B
+pub fn get_direction_i(c: i32) -> i8 {
+    return if is_valid_code_point(c) { direction(u32.wrap(c)) } else { -1 }
 }

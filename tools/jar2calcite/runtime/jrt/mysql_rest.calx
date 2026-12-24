@@ -2,15 +2,18 @@ module jrt.mysql_rest
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.charsets.{text_of_units}
-import jrt.classes.{HASH_MAP, MYSQL_XML, PROPERTIES, SQLCLIENT_INFO_EXCEPTION, SQLEXCEPTION}
+import jrt.classes.{HASH_MAP, MARIA_PARAMETERS, MYSQL_COLUMNS, MYSQL_XML, PROPERTIES, SQLCLIENT_INFO_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION}
+import jrt.data.{Data}
 import jrt.maps
-import jrt.mysql.{CLIENT, TYPES, is_open}
-import jrt.mysql_asks.{MOST_BYTES, put_null, put_text, set_number}
+import jrt.mysql.{CLIENT, Question, TYPES, answer, is_open, taken}
+import jrt.mysql_asks.{MOST_BYTES, RESULT, is_usable, put_null, put_text, set_number, text_with_marks}
 import jrt.mysql_clobs.{new_reader, stream, units, writer}
+import jrt.mysql_kin.{is_maria, new_kin}
+import jrt.mysql_parts.{Found, Part, first_word, gives_rows}
 import jrt.mysql_rows.{find, get_object, get_string}
 import jrt.object.{new_table}
 import jrt.properties
-import jrt.sql.{info_init_state, sql_error}
+import jrt.sql.{info_init_state, init_code, sql_error}
 import jrt.streams_io.{new_input}
 import jrt.vm.{Vm}
 
@@ -125,7 +128,8 @@ pub fn set_cursor(vm: Vm, this: Ref, _name: Ref) ! Thrown {
 
 //@ com/mysql/cj/jdbc/StatementImpl.getMaxFieldSize()I
 pub fn get_most_bytes(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return try vm.get_i(this, MOST_BYTES)
+    let most = try vm.get_i(this, MOST_BYTES)
+    return if most == 0 and not is_maria(vm, this) { 16777216 } else { most }
 }
 
 //@ com/mysql/cj/jdbc/StatementImpl.setMaxFieldSize(I)V
@@ -133,14 +137,62 @@ pub fn set_most_bytes(vm: mut Vm, this: Ref, bytes: i32) ! Thrown {
     try set_number(mut vm, this, MOST_BYTES, bytes, "setMaxFieldSize")
 }
 
-// What's known of a parameter, whose reference is null and whose number is how many there are. The server is
+/// A query's columns, from what it gave last. The server is asked for those of one that hasn't run yet.
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.getMetaData()Ljava/sql/ResultSetMetaData;
+//~ pausable
+pub fn prepared_facts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try is_usable(mut vm, this)
+    var head: Found? = none
+    let r = vm.peek_r(this, RESULT)
+    if r != NULL {
+        if let MySql(b) = vm.objects[r.page()].value[r.slot()].data {
+            if let Found(f) = b.value {
+                head = some(f.head())
+            }
+        }
+    } else if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Asks(a) = b.value {
+            if let served = a.served {
+                head = some(Found.of_columns(served.columns))
+            }
+        }
+    }
+    let sql = text_with_marks(vm, this)
+    if head == none and gives_rows(first_word(sql)) {
+        try answer(mut vm, c, NULL, Question.Prepare(sql))
+        for a in taken(mut vm, c) {
+            if let Ready(ready) = a {
+                head = some(Found.of_columns(ready.columns))
+                not_needed(mut vm, c, ready.id)
+            }
+        }
+    }
+    let found = head else return NULL
+    if found.columns.is_empty() {
+        return NULL
+    }
+    let m = new_kin(mut vm, this, MYSQL_COLUMNS)
+    vm.set_data(m, Data.MySql(Box(Part.Found(found))))
+    return m
+}
+
+// The server drops what it prepared before the next question.
+fn not_needed(vm: mut Vm, c: Ref, id: u32) {
+    if let MySql(b) = mut vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = mut b.value {
+            t.unneeded.push(id)
+        }
+    }
+}
+
+// What's known of the parameters, whose numbers are how many there are and which connection's. The server is
 // only asked once the whole statement is there.
 
 //@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterClassName(I)Ljava/lang/String;
 //@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterTypeName(I)Ljava/lang/String;
 pub fn parameter_text(vm: mut Vm, this: Ref, _at: i32) -> Ref ! Thrown {
     try vm.not_null(this)
-    fail unknown(mut vm)
+    fail unknown(mut vm, this)
 }
 
 //@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterType(I)I
@@ -149,13 +201,13 @@ pub fn parameter_text(vm: mut Vm, this: Ref, _at: i32) -> Ref ! Thrown {
 //@ com/mysql/cj/jdbc/MysqlParameterMetadata.isNullable(I)I
 pub fn parameter_number(vm: mut Vm, this: Ref, _at: i32) -> i32 ! Thrown {
     try vm.not_null(this)
-    fail unknown(mut vm)
+    fail unknown(mut vm, this)
 }
 
 //@ com/mysql/cj/jdbc/MysqlParameterMetadata.isSigned(I)Z
 pub fn parameter_signed(vm: mut Vm, this: Ref, _at: i32) -> bool ! Thrown {
     try vm.not_null(this)
-    fail unknown(mut vm)
+    fail unknown(mut vm, this)
 }
 
 /// All go in.
@@ -165,7 +217,15 @@ pub fn parameter_mode(vm: Vm, this: Ref, _at: i32) -> i32 ! Thrown {
     return 1
 }
 
-fn unknown(vm: mut Vm) -> Thrown {
+fn unknown(vm: mut Vm, this: Ref) -> Thrown {
+    if vm.class_at(this) == MARIA_PARAMETERS {
+        let e = vm.new_object(SQLFEATURE_NOT_SUPPORTED_EXCEPTION)
+        let number = vm.peek_i(this, 1)
+        let words = vm.new_text("(conn={number}) Getting parameter type metadata are not supported")
+        let state = vm.new_text("0A000")
+        init_code(mut vm, e, words, state, -1)
+        return Thrown.Ex(e)
+    }
     return sql_error(mut vm, SQLEXCEPTION, "Parameter metadata not available for the given statement", "S1C00")
 }
 

@@ -67,6 +67,8 @@ pub struct Kinds {
     pub bit_is_boolean: bool = false
     pub year_is_date: bool = true
     pub is_stamp: bool = false
+    /// Whether it's MariaDB's driver, which has names of its own for some types.
+    pub is_maria: bool = false
 }
 
 pub const ZEROS_FAIL: u8 = 0
@@ -142,9 +144,7 @@ pub const GEOMETRY: u8 = 255
 pub const NOT_NULL: u16 = 1
 pub const PRIMARY: u16 = 2
 pub const UNSIGNED: u16 = 32
-const ENUM_FLAG: u16 = 256
 pub const COUNTS_UP: u16 = 512
-const SET_FLAG: u16 = 2048
 /// The character set of what isn't text.
 pub const NO_TEXT: u16 = 63
 
@@ -166,8 +166,37 @@ impl Column {
         return self.kind == TINY and not self.is_unsigned() and self.kinds.tiny_is_bit
     }
 
+    // What MariaDB's driver says otherwise: its type in `java.sql.Types`, its name and the class of its values.
+    // Most of it is what the driver answered on Paper, and the unsigned small ones, `MEDIUMINT` and `LONGBLOB` are
+    // GUESSED.
+    fn of_maria(self) -> (i32, str, str)? {
+        if self.is_bool() {
+            return some(if not self.kinds.bit_is_boolean { (-7, "BIT", "java.lang.Boolean") } else if self.kind == TINY { (16, "BOOLEAN", "java.lang.Boolean") } else { (16, "BIT", "java.lang.Boolean") })
+        }
+        return match self.kind {
+            LONG => some((4, "INTEGER", if self.is_unsigned() { "java.lang.Long" } else { "java.lang.Integer" })),
+            SHORT => some((5, "SMALLINT", if self.is_unsigned() { "java.lang.Integer" } else { "java.lang.Short" })),
+            MEDIUM => some((4, "MEDIUMINT", "java.lang.Integer")),
+            BIT => some((-7, "BIT", "byte[]")),
+            TINY_BLOB | BLOB | MEDIUM_BLOB | LONG_BLOB => {
+                let (text, bytes) = match self.length {
+                    0..256 => ("TINYTEXT", "TINYBLOB"),
+                    256..262141 => ("TEXT", "BLOB"),
+                    262141..67108861 => ("MEDIUMTEXT", "MEDIUMBLOB"),
+                    _ => ("LONGTEXT", "LONGBLOB"),
+                }
+                let is_long = text == "LONGTEXT"
+                if self.is_bytes() { some((if is_long { -4 } else { -3 }, bytes, "java.sql.Blob")) } else { some((if is_long { -1 } else { 12 }, text, "java.lang.String")) }
+            },
+            _ => none,
+        }
+    }
+
     /// Its type in `java.sql.Types`, as MySQL's manual has them side by side.
     pub fn sql_type(self) -> i32 {
+        if self.kinds.is_maria {
+            if let its = self.of_maria() { return its.0 }
+        }
         if self.is_bool() {
             return if self.kind == TINY and self.kinds.bit_is_boolean { 16 } else { -7 }
         }
@@ -199,6 +228,11 @@ impl Column {
 
     /// What MySQL calls its type.
     pub fn type_name(self) -> String {
+        if self.kinds.is_maria {
+            if let its = self.of_maria() {
+                return if self.is_unsigned() and [LONG, SHORT, MEDIUM].contains(self.kind) { "{its.1} UNSIGNED" } else { String(its.1) }
+            }
+        }
         let name = match self.kind {
             OLD_DECIMAL | DECIMAL => "DECIMAL",
             TINY => if self.is_bool() { return if self.kinds.bit_is_boolean { "BOOLEAN" } else { "BIT" } } else { "TINYINT" },
@@ -217,8 +251,7 @@ impl Column {
             BIT => return "BIT",
             JSON => return "JSON",
             GEOMETRY => return "GEOMETRY",
-            ENUM => return "ENUM",
-            SET => return "SET",
+            ENUM | SET => return "CHAR",
             TINY_BLOB => return if self.is_bytes() { "TINYBLOB" } else { "TINYTEXT" },
             // The server calls them all by one name, and how long one can be tells them apart.
             BLOB | MEDIUM_BLOB | LONG_BLOB => {
@@ -230,15 +263,7 @@ impl Column {
                 }
                 return "{size}{if self.is_bytes() { "BLOB" } else { "TEXT" }}"
             },
-            STRING => {
-                if self.flags & ENUM_FLAG != 0 {
-                    return "ENUM"
-                }
-                if self.flags & SET_FLAG != 0 {
-                    return "SET"
-                }
-                return if self.is_bytes() { "BINARY" } else { "CHAR" }
-            },
+            STRING => return if self.is_bytes() { "BINARY" } else { "CHAR" },
             _ => return if self.is_bytes() { "VARBINARY" } else { "VARCHAR" },
         }
         return if self.is_unsigned() { "{name} UNSIGNED" } else { String(name) }
@@ -246,6 +271,9 @@ impl Column {
 
     /// The class `getObject` gives a value as, by its Java name.
     pub fn class_name(self) -> str {
+        if self.kinds.is_maria {
+            if let its = self.of_maria() { return its.2 }
+        }
         if self.is_bool() {
             return "java.lang.Boolean"
         }

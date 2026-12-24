@@ -1,0 +1,135 @@
+/// Checks that what plugins change of an entity is saved and read again under the names Paper has for it, and
+/// that one nobody changed is saved as before (CAL-2835).
+module test.kept_traits
+
+import world.living.{ArmorStand}
+import world.traits.{body_trait, mob_trait, set_body_trait, set_mob_trait, set_stand_trait}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import world.chunk.{BlockStates}
+import world.living.{LivingFacts}
+import world.mob.{Mob}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+fn check(got: bool, what: String) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn entity_kind(name: str) -> u32 {
+    let entries = builtin_entries(7)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return u32.wrap(i)
+        }
+    }
+    panic("no entity_type {name}")
+}
+
+fn load(lf: LivingFacts, mf: MobFacts, name: str, id: i32, text: str) -> Mob {
+    let Tag.Compound(tag) = parse(String(text))! else panic("not a compound: {text}")
+    var lines = List<Entry>()
+    let mob = Mob.loaded(lf, mf, entity_kind(name), id, i64(id), tag.copy(), mut lines) ?? panic("{name} didn't load: {text}")
+    check(lines.is_empty(), "{name} logged while loading: {text}")
+    return mob
+}
+
+const NAMES: [str; 8] = ["Bukkit.Aware", "Bukkit.MaxAirSupply", "Paper.DespawnInPeacefulOverride", "Paper.FreezeLock", "Paper.FrictionState", "Paper.ShouldBurnInDay", "Paper.CanTickOverride", "Paper.FireOverride"]
+
+// Which of the names `saved` has, with what.
+fn kept(saved: Tag) -> String {
+    let Tag.Compound(t) = saved else panic("not a compound")
+    var out: List<String> = []
+    for name in NAMES { if t.contains(name) { out.push("{name}:{t[name].to_snbt()}") } }
+    return out.join(" ")
+}
+
+pub fn main() {
+    let lf = LivingFacts.new(facts())
+    let mf = MobFacts.vanilla(64, List<i32>(), List<i32>())
+    let on = Tag.Byte(1i8)
+    let off = Tag.Byte(0i8)
+
+    var zombie = load(lf, mf, "zombie", 1, #"{id:"minecraft:zombie"}"#)
+    check(kept(zombie.saved()) == "", "one nobody changed: {kept(zombie.saved())}")
+    for (word, to) in [("aware", off.copy()), ("burns_in_day", off.copy()), ("goes_in_peaceful", off.copy()), ("most_air", Tag.Int(500))] {
+        check(set_mob_trait(mut zombie, word, to), word)
+    }
+    for (word, to) in [("freeze_locked", on.copy()), ("friction", Tag.Int(0))] {
+        check(set_body_trait(mut zombie.living.body, word, to), word)
+    }
+    let all = #"Bukkit.Aware:0b Bukkit.MaxAirSupply:500 Paper.DespawnInPeacefulOverride:"FALSE" Paper.FreezeLock:1b Paper.FrictionState:"FALSE" Paper.ShouldBurnInDay:0b"#
+    let first = kept(zombie.saved())
+    check(first == all, "changed: {first}")
+
+    let Tag.Compound(tag) = zombie.saved() else panic("not a compound")
+    var lines = List<Entry>()
+    var again = Mob.loaded(lf, mf, entity_kind("zombie"), 2, 2i64, tag.copy(), mut lines) ?? panic("it didn't load")
+    check(kept(again.saved()) == all, "saved again: {kept(again.saved())}")
+    check(again.unaware and not again.burns and again.peaceful_says == some(false) and again.living.max_air == 500, "a mob's own, read")
+    check(again.living.body.freeze_held and again.living.body.friction_says == some(false), "every entity's, read")
+
+    for (word, to) in [("aware", on.copy()), ("goes_in_peaceful", Tag.Int(-1))] { check(set_mob_trait(mut again, word, to), word) }
+    for (word, to) in [("freeze_locked", off.copy()), ("friction", Tag.Int(-1))] { check(set_body_trait(mut again.living.body, word, to), word) }
+    check(kept(again.saved()) == "Bukkit.MaxAirSupply:500 Paper.ShouldBurnInDay:0b", "back as it was: {kept(again.saved())}")
+
+    // As Paper saves one nobody changed, and one with what isn't a word of its.
+    let plain = load(lf, mf, "zombie", 3, #"{id:"minecraft:zombie",Bukkit.Aware:1b,Paper.ShouldBurnInDay:1b,Paper.FrictionState:"NOT_SET"}"#)
+    check(kept(plain.saved()) == "" and not plain.unaware and plain.burns, "one from Paper: {kept(plain.saved())}")
+    let odd = load(lf, mf, "zombie", 4, #"{id:"minecraft:zombie",Bukkit.Aware:"x",Paper.ShouldBurnInDay:"x",Paper.FreezeLock:"x",Paper.FrictionState:3b,Paper.FireOverride:"odd",Bukkit.MaxAirSupply:-9}"#)
+    check(body_trait(odd.living.body, "friction") == some(Tag.Int(-1)) and mob_trait(odd, "most_air") == some(Tag.Int(-9)), "odd ones")
+    check(not odd.unaware and odd.burns and not odd.living.body.freeze_held and kept(odd.saved()) == "Bukkit.MaxAirSupply:-9", "odd ones: {kept(odd.saved())}")
+    check(set_mob_trait(mut again, "most_air", Tag.Int(300)) and kept(again.saved()) == "Paper.ShouldBurnInDay:0b", "as much air as usual")
+
+    // Fire that's seen where nothing burns, and fire that burns unseen.
+    let seen = load(lf, mf, "cow", 7, #"{id:"minecraft:cow",HasVisualFire:1b,Paper.FireOverride:"TRUE"}"#)
+    check(seen.living.body.fire_shown() and kept(seen.saved()) == "", "fire that's seen")
+    let unseen = load(lf, mf, "cow", 8, #"{id:"minecraft:cow",Fire:100s,Paper.FireOverride:"FALSE"}"#)
+    check(not unseen.living.body.fire_shown() and unseen.living.body.fire == 100 and kept(unseen.saved()) == #"Paper.FireOverride:"FALSE""#, "fire that isn't")
+
+    // What it did in its last tick, which nobody can change.
+    var moved = load(lf, mf, "zombie", 9, #"{id:"minecraft:zombie",Pos:[1.5d,64.0d,-2.5d]}"#)
+    moved.living.body.x = 3.0
+    moved.living.body.horizontal_collision = true
+    moved.living.body.vertical_below = true
+    check(body_trait(moved.living.body, "was_at") == some(Tag.List([Tag.Double(1.5), Tag.Double(64.0), Tag.Double(-2.5)])), "where it was")
+    check(body_trait(moved.living.body, "collided") == some(Tag.Int(5)), "what it ran into")
+    check(not set_body_trait(mut moved.living.body, "was_at", Tag.Int(1)) and not set_body_trait(mut moved.living.body, "collided", Tag.Int(0)), "only to look at")
+    check(set_body_trait(mut moved.living.body, "needs_sync", off.copy()) and body_trait(moved.living.body, "needs_sync") == some(off.copy()), "told to clients")
+
+    let Tag.Compound(of_stand) = parse(String(#"{id:"minecraft:armor_stand"}"#))! else panic("not a compound")
+    var stand = ArmorStand.loaded(lf, entity_kind("armor_stand"), 5, 5i64, of_stand.copy(), mut lines) ?? panic("the stand didn't load")
+    check(kept(stand.saved()) == "" and not stand.no_ticks, "a stand nobody changed")
+    check(set_stand_trait(mut stand, "ticks_itself", off.copy()), "ticks_itself")
+    let Tag.Compound(still) = stand.saved() else panic("not a compound")
+    let other = ArmorStand.loaded(lf, entity_kind("armor_stand"), 6, 6i64, still.copy(), mut lines) ?? panic("the stand didn't load again")
+    check(kept(other.saved()) == "Paper.CanTickOverride:0b" and other.no_ticks, "a stand that doesn't tick: {kept(other.saved())}")
+    println("ok")
+}

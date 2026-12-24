@@ -210,7 +210,7 @@ Skickar konsolen ett meddelande: en rad i serverloggen utan pluginens namn framf
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.23 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 651 | 1.25 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -219,5 +219,23 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `message` | `bytes` | Meddelandet, som en NBT-textkomponent. |
+
+Returnerar 0 vid framgång.
+
+## part_running
+
+Säger vilken del av pluginen som körs härifrån i det här anropet, för en plugin som består av flera, så som ett paket med konverterade plugins gör. Om anropet misslyckas eller stoppas för sin tid, sitt bränsle eller sitt minne står namnet på delen som kördes i loggen och rapporten, och den som tog mest av anropets tid om det är en annan. Ett tomt namn avslutar det, och varje anrop börjar utan något.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.25 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Delens namn, högst 256 byte. Ett anrop kan namnge 256 delar. |
 
 Returnerar 0 vid framgång.

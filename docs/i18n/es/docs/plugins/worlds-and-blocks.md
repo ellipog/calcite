@@ -55,7 +55,9 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | `world_rollback(world)` | Descarga el mundo y restaura la instantánea. | Lo mismo. |
 | `world_delete(world)` | Descarga el mundo y lo elimina junto con su instantánea. La plantilla se conserva. | Lo mismo. |
 | `world_open(name, settings)` | Abre un mundo en cualquier espacio de nombres mientras la llamada espera, y lo crea si no existe. El identificador sirve de inmediato. | `conflict` para un mundo abierto o que se está abriendo. `bad_argument` como en `world_create`. `io_error` si no se pudo crear o leer. `wrong_phase` durante la carga, en una llamada de servicio y en medio de otro trabajo con los mundos, como en un evento de un bloque que cambia por sí solo. `unsupported` en un plugin nativo y mientras se graba o se reproduce la entrada. |
-| `world_close(world, save)` | Cierra un mundo que abrió un plugin mientras la llamada espera. Sin `save`, se descarta lo que cambió en él desde la última vez que se guardó. Los jugadores que la misma llamada envió a otro mundo salen antes. | `conflict` mientras haya un jugador en el mundo. `denied` para uno propio del servidor. `io_error` si no se pudo guardar. Por lo demás, como `world_open`. |
+| `world_close(world, save)` | Cierra un mundo que abrió un plugin mientras la llamada espera. Sin `save`, se descarta lo que cambió en él desde la última vez que se guardó. Los jugadores que la misma llamada envió a otro mundo salen antes. | `conflict` mientras haya un jugador en el mundo. `denied` para el Overworld, y para el Nether o el End del servidor si el plugin no tiene `whole_world`. `io_error` si no se pudo guardar. Por lo demás, como `world_open`. |
+| `world_remove(name)` | Elimina la carpeta de un mundo que no está abierto, mientras la llamada espera. | `conflict` para un mundo abierto o en camino, o con otro mundo o un enlace en su carpeta. `denied` para el Overworld, y para una carpeta que no creó el servidor si el plugin no tiene `whole_world`. `not_found` si no existe. `io_error` si falla el disco. En los demás casos, como `world_open`. |
+| `world_clone(from, to)` | Copia un mundo con un nombre nuevo mientras la llamada espera, con sus chunks, criaturas, datos y ajustes. `world_open` abre la copia. Un mundo abierto se guarda antes. | `conflict` si el nombre nuevo está ocupado. En los demás casos, como `world_remove`. |
 
 `settings` es un compuesto NBT:
 
@@ -68,7 +70,7 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | `storage` | Opcional. `anvil`, el valor por defecto, o el nombre de la [reclamación de almacenamiento](../../../../../docs/plugins/STORAGE.md) de un plugin. |
 | `source` | Opcional, solo con `anvil`. El nombre de una plantilla que copiar cuando el mundo aún no existe. |
 
-`world_open` es para código que necesita el mundo en la misma llamada, como un plugin convertido desde Java, y mientras tanto detiene el tick. No acepta `storage` ni `source`, un mundo ya guardado conserva sus ajustes sin importar los que se den, y conoce cinco claves más. Con `minecraft:flat` como `generator`, el compuesto `flat` contiene lo mismo que `generator_settings` en `server.properties`, y `minecraft:debug` crea el mundo con todos los estados de bloque. `biome` es el ID del único bioma de un mundo con ajustes de ruido. `structures` es un byte, 0 para un mundo sin estructuras. `temporary` es un byte, 1 para un mundo que se borra al cerrarse, o en el siguiente arranque tras un fallo del servidor, y del que `world_load` y `world_unload` no avisan. `made` y `without` son para un mundo cuyo terreno [genera el propio plugin](worldgen.md#in-the-running-plugin). Un mundo nuevo recibe su punto de aparición donde vanilla pondría el de un mundo nuevo, a menos que el plugin genere parte del terreno, y `world_look` lo tiene como `spawn`.
+`world_open` es para código que necesita el mundo en la misma llamada, como un plugin convertido desde Java, y mientras tanto detiene el tick. No acepta `storage` ni `source`, un mundo ya guardado conserva sus ajustes sin importar los que se den, y conoce seis claves más. Esos ajustes están en `data/minecraft/world_gen_settings.dat` del mundo, así que cuenta lo que un plugin cambie ahí mientras el mundo está cerrado. Con `minecraft:flat` como `generator`, el compuesto `flat` contiene lo mismo que `generator_settings` en `server.properties`, y `minecraft:debug` crea el mundo con todos los estados de bloque. `biome` es el ID del único bioma de un mundo con ajustes de ruido. `stem` es un compuesto con el `type` y el `generator` del mundo como los tiene una dimensión en un paquete de datos, en lugar de `dimension_type`, `generator` y `flat`. `structures` es un byte, 0 para un mundo sin estructuras. `temporary` es un byte, 1 para un mundo que se borra al cerrarse, o en el siguiente arranque tras un fallo del servidor, y del que `world_load` y `world_unload` no avisan. `made` y `without` son para un mundo cuyo terreno [genera el propio plugin](worldgen.md#in-the-running-plugin). Un mundo nuevo recibe su punto de aparición donde vanilla pondría el de un mundo nuevo, a menos que el plugin genere parte del terreno, y `world_look` lo tiene como `spawn`.
 
 Un mundo que ya está guardado solo se abre con los `dimension_type`, `generator`, `seed` y `storage` con los que se creó. Los jugadores y el terreno de un mundo creado funcionan como en cualquier otro. Tras un reinicio, el mundo desaparece de la lista hasta que el plugin lo crea otra vez, con sus chunks guardados.
 
@@ -166,7 +168,28 @@ A diferencia del [borde virtual](virtual-objects.md#camera-and-border), el real 
 
 ## Reglas, hora y clima {#rules-time-and-weather}
 
-Estas también se ejecutan en la instancia global sobre cualquier mundo cargado, requieren `world_write` y se aplican en la barrera del tick después de que la llamada termine con éxito:
+Estas leen cualquier mundo cargado, desde una región o la instancia global, y no requieren ninguna capacidad. Llegaron con la API 1.23.
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `world_state(world)` | Un `WorldState`: la hora (`time`) del reloj, el día (`day`), la duración del día (`day_length`), la fase lunar (`moon_phase`), la dificultad (`difficulty`) y bits `WORLD_FLAG_` para lluvia, tormenta, PvP, aparición de mobs y más. | `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo e `io_error` para uno que no se pudo abrir. `bad_handle` para un handle que no es de un mundo. `wrong_phase` mientras el plugin se carga. |
+| `world_game_rule(world, rule)` | El valor de la regla como lo muestra `/gamerule`: `true`, `false` o un número. `pvp` y `spawn_mobs` son los propios del mundo donde un plugin los haya fijado. | Lo mismo, y `not_found` para una regla que el servidor no tiene. |
+
+Ambas muestran ya lo que la misma llamada cambió con las de abajo, salvo la luna, que sigue la nueva hora una vez aplicada. `WORLD_FLAG_TIME_RUNNING` sigue activo durante `/tick freeze`. `calcite.worlds` responde con ellas a las preguntas habituales:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` y `"game_rule_change"`](events.md#world) avisan a un plugin cuando algo de esto cambia.
+
+Las llamadas que los cambian se ejecutan en la instancia global sobre cualquier mundo cargado, requieren `world_write` y se aplican en la barrera del tick después de que la llamada termine con éxito:
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |

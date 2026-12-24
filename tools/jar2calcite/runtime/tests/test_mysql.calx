@@ -16,8 +16,11 @@ import jrt.mysql_facts as facts
 import jrt.mysql_lists as lists
 import jrt.mysql_more as more
 import jrt.mysql_binary.{Given, quoted, run_packet, text_row}
-import jrt.mysql_parts.{Run, changes_too, first_word, joined_rows, keys_given, routine_in, split}
+import jrt.mysql_objects as objects
+import jrt.mysql_parts.{Run, first_word, joined_rows, keys_given, keys_of, routine_in, split}
 import jrt.mysql_rows as rows
+import jrt.mysql_settings as of_source
+import jrt.mysql_source as of_mysql
 import jrt.mysql_served as served
 import jrt.mysql_updates as updates
 import jrt.mysql_warnings as warnings
@@ -89,6 +92,7 @@ fn on_the_servers_thread(vm: mut Vm) {
     setting_up(mut vm, w)
     by_marias_names(mut vm, w)
     at_the_server(mut vm, w)
+    a_source(mut vm)
 
     // The settings say how long it waits, or the server does.
     vm.host.held_most = 60000
@@ -115,7 +119,8 @@ fn coming_back(vm: mut Vm, w: Ref) {
         // The third time goes well, and otherwise the third is the last. A rest is two seconds.
         ("third/homes?autoReconnect=true", 4000, "", "third third third"),
         ("nobody/homes?autoReconnect=true", 4000, "{gives_up} 3 times. Giving up. 08001 0", "nobody nobody nobody"),
-        ("nobody/homes?autoReconnectForPools=true&maxReconnects=2&initialTimeout=1", 1000, "{gives_up} 2 times. Giving up. 08001 0", "nobody nobody"),
+        ("nobody/homes?autoReconnect=true&maxReconnects=2&initialTimeout=1", 1000, "{gives_up} 2 times. Giving up. 08001 0", "nobody nobody"),
+        ("nobody/homes?autoReconnectForPools=true&maxReconnects=2", 0, String(link), "nobody"),
         ("nobody/homes?autoReconnect=false&maxReconnects=2", 0, String(link), "nobody"),
         // What the driver can't do it doesn't try again.
         ("tls.far/homes?autoReconnect=true", 0, "SQLNonTransientConnectionException: {bare("203.0.113.9")} 08001 0", "tls.far"),
@@ -161,13 +166,45 @@ fn coming_back(vm: mut Vm, w: Ref) {
     is("{asks.update(mut vm, s, sql)!}", "3", "a question once it's back")
     is(heard_since(from), "  hears hang up\n  logs in to other\n  hears SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED\n  hears hang up\n  logs in to other\n  hears SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED\n  hears update homes set x = 1", "what it heard")
 
-    // With a transaction open there's nothing to go on with.
+    // With a transaction open there's nothing to go on with until that's over.
     mysql.set_commits_itself(mut vm, c, false)!
-    for closes in [false, true] {
-        if let ok(_) = asks.execute(mut vm, s, ends) {
-            panic("an answer")
+    let before = heard()
+    for _ in 0..3 {
+        match asks.execute(mut vm, s, ends) {
+            ok(_) => panic("an answer"),
+            err(e) => assert(shown_error(vm, vm.caught(e)).starts_with("CommunicationsException: "), "it stays lost"),
         }
-        assert(mysql.is_closed(vm, c)! == closes, "it stays lost")
+        assert(not mysql.is_closed(vm, c)! and not mysql.commits_itself(mut vm, c)!, "it isn't closed")
+    }
+    match mysql.rollback(mut vm, c) {
+        ok => panic("a rollback of nothing"),
+        err(e) => is(shown_error(vm, vm.caught(e)), "SQLNonTransientConnectionException: Communications link failure during rollback(). Transaction resolution unknown. 08007 0", "its rollback"),
+    }
+    mysql.set_commits_itself(mut vm, c, true)!
+    is("{asks.update(mut vm, s, sql)!}", "3", "a question once the transaction is over")
+    is("{heard_since(before).split("logs in to").len() - 1}", "1", "how often it came back")
+
+    // One that doesn't come back is closed at once, and its statement with it, but not by an update.
+    for closes in [true, false] {
+        let plain = connect(mut vm, w, "jdbc:mysql://loud/homes?jdbcCompliantTruncation=false", "me", "secret")!
+        let st = mysql.statement(mut vm, plain)!
+        var words = String()
+        if closes {
+            if let err(e) = asks.execute(mut vm, st, ends) {
+                words = shown_error(vm, vm.caught(e))
+            }
+        } else if let err(e) = asks.update(mut vm, st, ends) {
+            words = shown_error(vm, vm.caught(e))
+        }
+        assert(words.starts_with("CommunicationsException: "), "it's lost: {words}")
+        assert(mysql.is_closed(vm, plain)! == closes and asks.is_closed(vm, st)! == closes, "closed by what it was asked: {closes}")
+        assert(mysql.commits_itself(mut vm, plain)!, "it commits by itself")
+        words.clear()
+        if let err(e) = asks.update(mut vm, st, sql) {
+            words = shown_error(vm, vm.caught(e))
+        }
+        assert(words.starts_with(if closes { "SQLException: No operations allowed after statement closed. S1009" } else { "CommunicationsException: " }), "the next question: {words}")
+        assert(mysql.is_closed(vm, plain)!, "it's closed")
     }
 
     // One that isn't valid any more is over, and another one takes its place.
@@ -186,7 +223,7 @@ fn setting_up(vm: mut Vm, w: Ref) {
     let cases: List<(str, str, List<str>, str)> = [
         ("loud/homes", "homes", [mode], ""),
         ("loud/homes?jdbcCompliantTruncation=false", "homes", [], ""),
-        ("loud/homes?sessionVariables=sql_mode%3D'ANSI,TRADITIONAL',@a%3Dconcat('x',%20'y');wait_timeout%3D9", "homes", ["SET SESSION sql_mode='ANSI,TRADITIONAL', @a=concat('x', 'y'), SESSION wait_timeout=9"], ""),
+        ("loud/homes?sessionVariables=sql_mode%3D'ANSI,TRADITIONAL',@a%3Dconcat('x',%20'y');wait_timeout%3D9", "homes", ["SET SESSION sql_mode='ANSI,TRADITIONAL', @a=concat('x', 'y'), SESSION wait_timeout=9", mode], ""),
         ("loud/ho`mes?createDatabaseIfNotExist=true&connectionCollation=utf8mb4_bin&jdbcCompliantTruncation=false", "", ["CREATE DATABASE IF NOT EXISTS `ho``mes`", "USE `ho``mes`", "SET collation_connection=utf8mb4_bin"], ""),
         ("loud.off/homes", "homes", [mode, "SET autocommit=1"], ""),
         ("loud/homes?serverTimezone=UTC&forceConnectionTimeZoneToSession=true", "homes", [mode, "SET SESSION time_zone='+00:00'"], ""),
@@ -434,7 +471,7 @@ fn calling(vm: mut Vm, c: Ref) {
     assert(not calls.was_null(mut vm, p)!)
     if let err(e) = calls.run_calls(mut vm, p) { wrong_call(mut vm, e, "SQLException: Can't call executeBatch() on CallableStatement with OUTPUT parameters S1009 0") } else { panic("a batch") }
     let its_text = asks.describe(mut vm, p)!
-    is(vm.text(its_text)!, "com.mysql.cj.jdbc.CallableStatement: CALL homes.swap(5, 'it''s', ** NOT SPECIFIED **)", "as a text")
+    is(vm.text(its_text)!, "com.mysql.cj.jdbc.CallableStatement: CALL homes.swap(5, 'it's', ** NOT SPECIFIED **)", "as a text")
 
     from = heard()
     let grow = t(mut vm, "\{ ? = call grow(?) \}")
@@ -470,16 +507,78 @@ fn routines() {
     }
 }
 
+// A `MysqlDataSource` with settings of its own, as a pool sets them by a plugin's configuration.
+fn a_source(vm: mut Vm) {
+    let from = vm.new_object(MYSQL_SOURCE)
+    of_mysql.source_init(mut vm, from)!
+    let empty = of_mysql.get_source_address(mut vm, from)!
+    is(vm.text(empty)!, "jdbc:mysql://:3306/", "an address of nothing")
+    assert(of_mysql.get_source_port(vm, from)! == 3306 and of_mysql.get_source_writer(vm, from)! == NULL)
+    assert(not of_source.get_cache_prep_stmts(mut vm, from)! and of_source.get_use_ssl(mut vm, from)! and of_source.get_prep_stmt_cache_size(mut vm, from)! == 25)
+    let behavior = of_source.get_zero_date_time_behavior(mut vm, from)!
+    is(vm.text(behavior)!, "EXCEPTION", "what nobody set")
+    assert(of_source.get_session_variables(mut vm, from)! == NULL)
+    of_source.set_cache_prep_stmts(mut vm, from, true)!
+    of_source.set_use_ssl(mut vm, from, false)!
+    of_source.set_prep_stmt_cache_size(mut vm, from, 250)!
+    of_source.set_slow_query_threshold_nanos(mut vm, from, 5000000000)!
+    of_source.set_create_database_if_not_exist(mut vm, from, true)!
+    let variables = t(mut vm, "sql_mode='ANSI,TRADITIONAL',wait_timeout=9")
+    of_source.set_session_variables(mut vm, from, variables)!
+    assert(of_source.get_cache_prep_stmts(mut vm, from)! and not of_source.get_use_ssl(mut vm, from)! and of_source.get_prep_stmt_cache_size(mut vm, from)! == 250)
+    assert(of_source.get_slow_query_threshold_nanos(mut vm, from)! == 5000000000)
+    let server_name = t(mut vm, "loud")
+    let database = t(mut vm, "homes")
+    of_mysql.set_source_server(mut vm, from, server_name)!
+    of_mysql.set_source_database(mut vm, from, database)!
+    let me = t(mut vm, "me")
+    let secret = t(mut vm, "secret")
+    let since = heard()
+    if let err(e) = of_mysql.source_connect_as(mut vm, from, me, secret) {
+        panic(shown_error(vm, vm.caught(e)))
+    }
+    is(heard_since(since), "  logs in to \n  hears CREATE DATABASE IF NOT EXISTS `homes`\n  hears USE `homes`\n  hears SET SESSION sql_mode='ANSI,TRADITIONAL', SESSION wait_timeout=9", "what the settings had it ask")
+    // Nothing's what it is without being set.
+    of_source.set_session_variables(mut vm, from, NULL)!
+    assert(of_source.get_session_variables(mut vm, from)! == NULL)
+}
+
 // MariaDB's driver, which is the same one with its own classes, addresses and settings.
 fn by_marias_names(vm: mut Vm, w: Ref) {
     let driver = vm.new_object(MARIA_DRIVER)
-    for (url, takes) in [("jdbc:mariadb://a/b", true), ("jdbc:mariadb:sequential://a:1,b:2/c", true), ("jdbc:mariadb://address=(host=a)(port=1)(type=primary)/b", true), ("jdbc:mariadb:a", false), ("jdbc:mysql://a/b", false), ("jdbc:mysql://a/b?permitMysqlScheme", true), ("jdbc:sqlite:a", false)] {
+    for (url, takes) in [("jdbc:mariadb://a/b", true), ("jdbc:mariadb:sequential://a:1,b:2/c", true), ("jdbc:mariadb://address=(host=a)(port=1)(type=primary)/b", true), ("jdbc:mariadb:a", true), ("jdbc:mysql://a/b", false), ("jdbc:mysql://a/b?permitMysqlScheme", true), ("jdbc:sqlite:a", false)] {
         let text = t(mut vm, url)
         assert(mariadb.accepts(vm, driver, text)! == takes, url)
     }
     let known = info(mut vm, "me", "secret")
     let other = t(mut vm, "jdbc:mysql://loud/homes")
     assert(mariadb.connect(mut vm, driver, other, known)! == NULL, "an address of MySQL's")
+    match mariadb.parent_logger(mut vm, driver) {
+        ok(_) => panic("it has a logger"),
+        err(e) => {
+            let raised = vm.caught(e)
+            is(text_of(mut vm, raised)!, "java.sql.SQLFeatureNotSupportedException: Use logging parameters for enabling logging.", "its logger")
+        },
+    }
+
+    // What it can't read, in the driver's words.
+    for (url, want) in [
+        ("jdbc:mariadb:a", "SQLException: error parsing url: url parsing error : '//' is not present in the url jdbc:mariadb:a"),
+        ("jdbc:mariadb:nonsense://a/b", "SQLException: error parsing url: wrong failover parameter format in connection String jdbc:mariadb:nonsense://a/b"),
+        ("jdbc:mariadb://a:abc/b", "SQLException: Incorrect port value : abc"), ("jdbc:mariadb://me:secret@a:3306/b", "SQLException: Incorrect port value : secret@a"),
+        ("jdbc:mariadb:///b", "SQLException: host, pipe or local socket must be set to connect socket"),
+        ("jdbc:mariadb://a/b?connectTimeout=abc", "SQLException: error parsing url: Optional parameter connectTimeout must be Integer, was 'abc'"),
+        ("jdbc:mariadb://a/b?AutoCommit=abc", "SQLException: error parsing url: Optional parameter autocommit must be boolean (true/false or 0/1) was 'abc'"),
+        ("jdbc:mariadb://a/b?sslMode=PREFERRED", "SQLException: error parsing url: Wrong argument value 'PREFERRED' for SslMode"),
+        ("jdbc:mariadb://a/b?transactionIsolation=nonsense", "SQLException: error parsing url: Wrong argument value 'nonsense' for TransactionIsolation"),
+    ] {
+        let text = t(mut vm, url)
+        let came = match mariadb.connect(mut vm, driver, text, known) {
+            ok(_) => String("a connection"),
+            err(e) => shown_error(vm, vm.caught(e)),
+        }
+        assert(came == "{want} null 0", "{url}: {came}")
+    }
 
     // It never warns or refuses unless the settings ask for encryption, as this driver says nothing of it itself.
     vm.host.held_most = 60000
@@ -522,6 +621,9 @@ fn by_marias_names(vm: mut Vm, w: Ref) {
     is(heard_since(from), "  logs in to homes\n  hears update homes set x = 1", "what it hears")
     let mark = t(mut vm, "select ?")
     let p = served.prepare(mut vm, c, mark)!
+    is(vm.text(mariadb.describe(mut vm, p)!)!, "ClientPreparedStatement\{sql:'select ?', parameters:[]\}", "a statement's text before its value")
+    asks.put_text(mut vm, p, 1, "it's")!
+    is(vm.text(mariadb.describe(mut vm, p)!)!, "ClientPreparedStatement\{sql:'select ?', parameters:['it\\'s']\}", "a statement's text")
     let facts_of = mysql.facts(mut vm, c)!
     let r = lists.super_tables(mut vm, facts_of, NULL, NULL, NULL)!
     let clob = more.make_clob(mut vm, c)!
@@ -532,7 +634,7 @@ fn by_marias_names(vm: mut Vm, w: Ref) {
     for o in [c, s, p, r, columns, facts_of, values, blob, clob] {
         names.push(vm.class_name(vm.class_at(o)).trim_prefix("org.mariadb.jdbc.").copy())
     }
-    is(names.join(" "), "Connection Statement ClientPreparedStatement client.result.CompleteResult client.result.ResultSetMetaData DatabaseMetaData SimpleParameterMetaData MariaDbBlob MariaDbClob", "the classes")
+    is(names.join(" "), "Connection Statement ClientPreparedStatement client.result.CompleteResult client.result.ResultSetMetaData DatabaseMetaData ParameterMetaData MariaDbBlob MariaDbClob", "the classes")
     assert(vm.is_a(c, MYSQL_CONNECTION) and w != NULL, "it's the other driver's kind")
     let wrong = t(mut vm, "nonsense")
     let said = refusal(mut vm, s, wrong)
@@ -843,15 +945,25 @@ fn texts() {
     is(first_word("  /* hi */ -- there\n (select 1)"), "SELECT", "the first word")
     joining()
     routines()
-    let several = String("&Records: 3  Duplicates: 0  Warnings: 0")
-    is("{keys_given(Outcome { count: 1, id: 7 }, false)}", "1", "one row's ID")
-    is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, false)}", "3", "the IDs of several rows")
-    is("{keys_given(Outcome { count: 2, id: 7, info: several.copy() }, false)}", "2", "the IDs with a row left out")
-    is("{keys_given(Outcome { count: 5, id: 7, info: several.copy() }, false)}", "3", "the IDs with rows replaced")
-    is("{keys_given(Outcome { count: 2, id: 7 }, false)}", "1", "the ID of a row that's replaced")
-    is("{keys_given(Outcome { count: 3, id: 7, info: several.copy() }, true)}", "1", "the ID of rows that may be changed")
-    is("{keys_given(Outcome { count: 3, id: 0, info: several.copy() }, false)}", "0", "no IDs")
-    is("{changes_too("insert into a values (1) ON DUPLICATE KEY UPDATE b = 1")} {changes_too("select 'on duplicate key'")}", "true false", "what changes rows that are there")
+    // As a plugin got them on Paper.
+    let insert = "insert into a values (1)"
+    let changes = "insert into a values (1) ON DUPLICATE KEY UPDATE b = 1"
+    let keys: List<(str, bool, i64, i64, str, i64)> = [
+        (insert, false, 1, 7, "", 1),
+        (insert, false, 3, 7, "Records: 3  Duplicates: 0  Warnings: 0", 3),
+        (insert, false, 2, 7, "Records: 3  Duplicates: 1  Warnings: 1", 2),
+        (insert, false, 3, 0, "Records: 3  Duplicates: 0  Warnings: 0", 0),
+        (changes, false, 2, 7, "", 2),
+        (changes, false, 4, 7, "Records: 3  Duplicates: 1  Warnings: 0", 4),
+        (changes, true, 2, 7, "", 1),
+        ("replace into a values (1)", false, 5, 7, "Records: 3  Duplicates: 2  Warnings: 0", 1),
+        ("replace into a values (1)", false, 10, 7, "Records: 5  Duplicates: 5  Warnings: 0", 0),
+        ("replace into a values (1)", true, 2, 7, "", 2),
+    ]
+    for (text, in_batch, count, id, said, wanted) in keys {
+        let given = keys_given(Outcome { count: count, id: id, info: String(said) }, keys_of(text, in_batch))
+        assert(given == wanted, "{text}, {count} rows, {said}: {given} IDs, not {wanted}")
+    }
 }
 
 fn joining() {
@@ -1141,7 +1253,7 @@ fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
             try big_decimal.init(mut vm, decimal, text)
             let seven = box_int(mut vm, 7)
             try asks.set_string(mut vm, p, 1, name)
-            try asks.set_object(mut vm, p, 2, seven)
+            try objects.set_object(mut vm, p, 2, seven)
             try asks.set_double(mut vm, p, 3, 1.5)
             try asks.set_stamp(mut vm, p, 4, stamp)
             try asks.set_bytes(mut vm, p, 5, bytes)
@@ -1252,17 +1364,17 @@ fn step(vm: mut Vm, w: Ref, at: i64) ! Thrown {
             }
         },
         38 => {
-            let source = vm.new_object(MYSQL_SOURCE)
-            try mysql.source_init(mut vm, source)
+            let given = vm.new_object(MYSQL_SOURCE)
+            try of_mysql.source_init(mut vm, given)
             let server_name = t(mut vm, "native")
             let database = t(mut vm, "homes")
             let user = t(mut vm, "me")
             let password = t(mut vm, "secret")
-            try mysql.set_source_server(mut vm, source, server_name)
-            try mysql.set_source_database(mut vm, source, database)
-            try mysql.set_source_user(mut vm, source, user)
-            try mysql.set_source_password(mut vm, source, password)
-            let made = try mysql.source_connect(mut vm, source)
+            try of_mysql.set_source_server(mut vm, given, server_name)
+            try of_mysql.set_source_database(mut vm, given, database)
+            try of_mysql.set_source_user(mut vm, given, user)
+            try of_mysql.set_source_password(mut vm, given, password)
+            let made = try of_mysql.source_connect(mut vm, given)
             vm.put_r(w, MAIN, made)
             let url = try mysql.facts_address(vm, try mysql.facts(mut vm, made))
             tell("connected to {vm.text(url)!}")
@@ -1346,11 +1458,11 @@ connected once it was asked another way
 [id:INT/4, small:BIT/-7, price:DECIMAL/3, d:DOUBLE/8, big:BIGINT UNSIGNED/-5, name:VARCHAR/12, at:DATETIME/93, seen:TIMESTAMP/93, day:DATE/91, clock:TIME/92, y:YEAR/91, data:BLOB/-4] [Integer 7, Boolean true, BigDecimal 12.50, Double 2.5, BigInteger 18446744073709551615, String Notch, LocalDateTime 2024-02-29T12:30, Timestamp 2024-02-29 12:30:00.25, Date 2024-02-29, Time 23:59:59, Date 2024-01-01, bytes] [Integer 8, null, null, null, null, null, null, null, null, null, null, null]
 SQLException: Operation not allowed for a result set of type ResultSet.TYPE_FORWARD_ONLY. S1000 0
 7 7 true 2024-02-29 12:30:00.0 2024-02-29 12:30:00 2024-02-29 12:30:00 true
-SQLDataException: Cannot determine value type from string 'Notch' S1009 0
-SQLException: Column 'nowhere' not found. S0022 0
-SQLException: Column Index out of range, 99 > 12. S1009 0
+SQLDataException: Cannot determine value type from string 'Notch' 22018 0
+SQLSyntaxErrorException: Column 'nowhere' not found. 42S22 0
+SQLException: Column Index out of range, 99 > 12.  S1009 0
 changed 3, 3
-SQLException: Statement.executeUpdate() or Statement.executeLargeUpdate() cannot issue statements that produce result sets. S1009 0
+SQLException: Statement.executeUpdate() or Statement.executeLargeUpdate() cannot issue statements that produce result sets. 01S03 0
 SQLException: Statement.executeQuery() cannot issue statements that do not produce result sets. S1009 0
 SQLSyntaxErrorException: You have an error in your SQL syntax near 'nonsense' at line 1 42000 1064
 SQLIntegrityConstraintViolationException: Duplicate entry '1' for key 'PRIMARY' 23000 1062
@@ -1358,9 +1470,9 @@ MysqlDataTruncation: Data truncation: Data too long for column 'name' at row 1 2
 MySQLTransactionRollbackException: Deadlock found when trying to get lock; try restarting transaction 40001 1213
 com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values (** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **, ** NOT SPECIFIED **)
 SQLException: No value specified for parameter 1 07001 0
-com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it''s \\ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
+com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it's \ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
   the server hears insert into homes (name, x, y, at, data, d, b) values ('it''s \\ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
-com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it''s \\ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
+com.mysql.cj.jdbc.ClientPreparedStatement: insert into homes (name, x, y, at, data, d, b) values ('it's \ here?', 7, 1.5, '2024-02-29 12:30:00.5', x'00FF', 12.50, 1)
 changed 1
 [GENERATED_KEY:BIGINT UNSIGNED/-5] [BigInteger 9]
 SQLException: Parameter index out of range (8 > number of parameters, which is 7). S1009 0
@@ -1383,12 +1495,12 @@ true
 [2:BIGINT/-5] [Long 2]
 false -1
 CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
-CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+SQLException: No operations allowed after statement closed. S1009 0
 closed: true, valid: false
 SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
   by com.mysql.cj.exceptions.ConnectionIsClosedException: No operations allowed after connection closed.
   by com.mysql.cj.exceptions.CJCommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago.
-  by java.io.IOException: Socket is closed.
+  by java.io.EOFException: Can not read response from server. Expected to read 4 bytes, read 0 bytes before connection was unexpectedly lost.
 connected to jdbc:mysql://native:3306/homes
 closed: true
 SQLNonTransientConnectionException: Calcite can't encrypt a connection to a database yet, and the settings ask for it with sslMode=VERIFY_CA 08S01 0
@@ -1404,14 +1516,16 @@ SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
 SQLNonTransientConnectionException: the server's public key can't be read 08001 0
 SQLNonTransientConnectionException: Public Key Retrieval is not allowed 08001 0
 SQLNonTransientConnectionException: Unable to load authentication plugin 'mysql_clear_password'. 08001 0
-SQLNonTransientConnectionException: No operations allowed after connection closed. 08003 0
+SQLException: No operations allowed after statement closed. S1009 0
 the third time goes well: 3
   logs in to homes
   hears SET SESSION sql_mode=''
+  hears SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))
   hears hang up
-CommunicationsException: Communications link failure//The last packet successfully received from the server was 50 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
+CommunicationsException: Communications link failure//The last packet successfully received from the server was 0 milliseconds ago. The last packet sent successfully to the server was 50 milliseconds ago. 08S01 0
   logs in to homes
   hears SET SESSION sql_mode=''
+  hears SET sql_mode=IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))
   hears update homes set x = 1
 changed 3
   logs in to homes

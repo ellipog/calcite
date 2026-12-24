@@ -2,14 +2,18 @@
 /// permissions counts for the other's commands and for Minecraft's (D2927), with an attachment and with an
 /// object of its own in the place of the player's. What they send the console is there without a name before
 /// it, and what they answer RCON with goes there alone (D2928). A message somebody joins with is sent to them
-/// too if a plugin set it (D2929).
+/// too if a plugin set it (D2929). One that takes over a player's permissions as they log in is asked about them,
+/// and what it says of an operator counts as soon as somebody is one or isn't any more. One that leaves what it has
+/// no rule for to Paper takes nothing away that everybody has there.
 module test.plugin_java_rights
 
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
 import protocol.play.{ClientboundCommands, ClientboundSystemChat, NodeKind}
 import protocol.wire.{Reader}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
-import test.support.hostile.{leave_heard}
+import test.support.hostile.{leave_heard, packet}
 import test.support.java_class.{jar_of}
 import test.support.java_lines.{class_text, plugin_jar}
 import test.support.java_server.{Server, convert}
@@ -18,6 +22,10 @@ import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 const RANKS: str = #"
 known class ranks/Perms org/bukkit/permissions/PermissibleBase
 known ranks/Perms.<init>(Lorg/bukkit/permissions/ServerOperator;)V
+known class ranks/ByOp org/bukkit/permissions/PermissibleBase
+known ranks/ByOp.<init>(Lorg/bukkit/permissions/ServerOperator;)V
+known class ranks/Falls org/bukkit/permissions/PermissibleBase
+known ranks/Falls.<init>(Lorg/bukkit/permissions/ServerOperator;)V
 field PermissionAttachment kept
 command attach
   kept = Bukkit.getPlayer("Ann").addAttachment(this)
@@ -41,6 +49,26 @@ command speak
   sender.sendMessage("§afor who asked\n§bin two lines")
   sender.sendMessage(sender.getName())
   log "a line of the log"
+command dispatch
+  Bukkit.dispatchCommand(Bukkit.getConsoleSender(), String.join(" ", Arrays.asList(args)))
+command theirs
+  for PermissionAttachmentInfo i : Bukkit.getPlayer("Finn").getEffectivePermissions()
+    log "Finn's", i.getPermission(), i.getValue(), i.getAttachment()
+  end
+command finns
+  String node = Arrays.asList(args).get(0) as String
+  log "asked", node, Bukkit.getPlayer("Finn").hasPermission(node), Bukkit.getPlayer("Finn").isPermissionSet(node)
+on PlayerLoginEvent
+  if e.getPlayer().getName().equals("Finn")
+    Field h = CraftHumanEntity.class.getDeclaredField("perm")
+    h.setAccessible(true)
+    h.set(e.getPlayer(), new Falls(e.getPlayer()))
+  end
+  if e.getPlayer().getName().equals("Eva")
+    Field g = CraftHumanEntity.class.getDeclaredField("perm")
+    g.setAccessible(true)
+    g.set(e.getPlayer(), new ByOp(e.getPlayer()))
+  end
 on PlayerJoinEvent
   if e.getPlayer().getName().equals("Ann")
     e.setJoinMessage("§eWelcome back, Ann")
@@ -76,6 +104,59 @@ end
 endclass
 "##
 
+/// One that gives operators everything, and others `/me` alone.
+const BY_OP: str = ##"
+class ranks/ByOp extends org/bukkit/permissions/PermissibleBase
+method <init> (Lorg/bukkit/permissions/ServerOperator;)V public
+aload_0
+aload_1
+invokespecial org/bukkit/permissions/PermissibleBase.<init> (Lorg/bukkit/permissions/ServerOperator;)V
+return
+end
+method hasPermission (Ljava/lang/String;)Z public
+aload_0
+invokevirtual org/bukkit/permissions/PermissibleBase.isOp ()Z
+ifne yes
+aload_1
+ldc text "minecraft.command.me
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ireturn
+label yes
+iconst_1
+ireturn
+end
+method isPermissionSet (Ljava/lang/String;)Z public
+iconst_1
+ireturn
+end
+endclass
+"##
+
+/// One that has a rule for `/time` alone, and leaves the rest to what it extends.
+const FALLS: str = ##"
+class ranks/Falls extends org/bukkit/permissions/PermissibleBase
+method <init> (Lorg/bukkit/permissions/ServerOperator;)V public
+aload_0
+aload_1
+invokespecial org/bukkit/permissions/PermissibleBase.<init> (Lorg/bukkit/permissions/ServerOperator;)V
+return
+end
+method hasPermission (Ljava/lang/String;)Z public
+aload_1
+ldc text "minecraft.command.time
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifne yes
+aload_0
+aload_1
+invokespecial org/bukkit/permissions/PermissibleBase.hasPermission (Ljava/lang/String;)Z
+ireturn
+label yes
+iconst_1
+ireturn
+end
+endclass
+"##
+
 const SHOPS: str = #"
 enable
   getCommand("shop").setPermission("shops.open")
@@ -83,6 +164,8 @@ command shop
   sender.sendMessage("the shop is open")
 command may
   log Arrays.asList(args).get(0), Bukkit.getPlayer("Ann").hasPermission(Arrays.asList(args).get(0) as String)
+command evas
+  log "Eva", Bukkit.getPlayer("Eva").hasPermission(Arrays.asList(args).get(0) as String)
 on PlayerJoinEvent
   log "joins with", e.getJoinMessage()
 "#
@@ -129,6 +212,15 @@ fn may(s: mut Server, ann: usize, line: str, when: str, refusal: str = "") {
     let told = s.run(ann, String(line)).join(" ")
     let fine = if refusal.is_empty() { not told.is_empty() and not told.contains("command.unknown") } else { told.contains(refusal) }
     s.want(fine, "{when}, /{line}: {told}")
+}
+
+// The same for one that others hear as chat, which comes as another packet than what the server says.
+fn is_heard(s: mut Server, at: usize, line: str, when: str) {
+    _ = s.sent(at)
+    s.rig.send(at, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    s.rig.tick_n(3)
+    let heard = s.sent(at).map(|p| p.0.copy())
+    s.want(heard.any(|n| n == "disguised_chat" or n == "player_chat"), "{when}, /{line}: {heard}")
 }
 
 fn console(s: mut Server, line: str) -> String {
@@ -229,6 +321,65 @@ fn with_its_own(s: mut Server, was: usize) {
     may(mut s, ann, "shop", "once they came back", UNKNOWN)
 }
 
+fn by_op(s: mut Server) {
+    // It takes over as she logs in, when the server hears nothing of permissions yet.
+    let (eva, _) = come(mut s, "Eva")
+    let refused = s.whole.filter(|l| l.contains("refused"))
+    s.want(refused.is_empty(), "as Eva logs in: {refused}")
+    let what = ["evas shops.a", "evas shops.b"]
+    for op in [true, false, true, false] {
+        let when = if op { "as an operator" } else { "as a player" }
+        _ = s.sent(eva)
+        s.rig.console(if op { "op Eva" } else { "deop Eva" })
+        s.rig.tick_n(1)
+        let packets = s.sent(eva)
+        let names = listed(packets) ?? List<String>()
+        s.want(names.contains(String("weather")) == op and names.contains(String("list")) == op and names.contains(String("me")), "op {op}, Eva's commands: {names}")
+        let told = chat(packets)
+        s.want(told.any(|m| m.contains("op.success")) == op, "op {op}, Eva is told {told}")
+        s.log.clear()
+        for asks in what { _ = console(mut s, asks) }
+        let heard = s.log.copy()
+        s.want(heard.filter(|l| l.contains("Eva {op}")).len() == 2, "op {op}, the other bundle sees {heard}")
+        may(mut s, eva, "weather clear", when, if op { "" } else { UNKNOWN })
+    }
+    // A plugin's call can bring it about too. Then it's heard once the call is over.
+    for op in [true, false] {
+        _ = console(mut s, if op { "dispatch op Eva" } else { "dispatch deop Eva" })
+        _ = s.sent(eva)
+        s.rig.console("time set 100")
+        s.rig.tick_n(1)
+        let told = chat(s.sent(eva))
+        s.want(told.any(|m| m.contains("chat.type.admin")) == op, "a plugin's op {op}, Eva is told {told}")
+    }
+}
+
+/// What Finn, no operator, has on Paper 26.4.1 with nothing said of it.
+const EVERYBODYS: str = "bukkit.broadcast.user bukkit.command.help bukkit.command.plugins bukkit.command.version minecraft.command.help minecraft.command.me minecraft.command.msg minecraft.command.teammsg minecraft.command.trigger minecraft.nbt.copy"
+
+fn falls_back(s: mut Server) {
+    let (finn, _) = come(mut s, "Finn")
+    let when = "with one that falls back to Paper"
+    for line in ["help", "time query gametime"] { may(mut s, finn, line, when) }
+    for line in ["me waves", "msg Finn hello"] { is_heard(mut s, finn, line, when) }
+    for line in ["ban Ann", "weather clear"] { may(mut s, finn, line, when, UNKNOWN) }
+    s.log.clear()
+    _ = console(mut s, "theirs")
+    var has = List<String>()
+    for line in s.log {
+        if let at = line.find("Finn's ") { has.push(line[at + 7..]) }
+    }
+    has.sort()
+    let wanted = EVERYBODYS.split(" ").map(|n| "{n} true null")
+    s.want(has == wanted, "Finn's permissions: {has}")
+    s.log.clear()
+    for asks in ["finns minecraft.command.help", "finns minecraft.command.ban", "finns minecraft.command.time", "finns nobody.made.it"] { _ = console(mut s, asks) }
+    let said = s.log.join("\n")
+    for line in ["minecraft.command.help true true", "minecraft.command.ban false false", "minecraft.command.time true false", "nobody.made.it false false"] {
+        s.want(said.contains("asked {line}"), "wanted {line}: {said}")
+    }
+}
+
 pub fn main() {
     let calx = test_calx() ?? String()
     if calx.is_empty() or not has_wasm_ld() {
@@ -238,7 +389,7 @@ pub fn main() {
     let dir = temp_dir()!
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins)!
-    for (name, jar) in [("Ranks", jar_of("{class_text("Ranks", RANKS)}{PERMS}")), ("Shops", plugin_jar("Shops", SHOPS))] {
+    for (name, jar) in [("Ranks", jar_of("{class_text("Ranks", RANKS)}{PERMS}\n{BY_OP}\n{FALLS}")), ("Shops", plugin_jar("Shops", SHOPS))] {
         let from = join(dir.copy(), "{name}.jar")
         write(from, jar)!
         let told = convert(calx, [from], join(plugins, "{name}.calcite"))
@@ -250,6 +401,8 @@ pub fn main() {
     speaks(mut s)
     attached(mut s, ann)
     with_its_own(mut s, ann)
+    by_op(mut s)
+    falls_back(mut s)
     s.stop()
     s.all_well()
     remove_dir_all(dir)!

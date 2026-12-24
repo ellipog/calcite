@@ -237,7 +237,7 @@ calx rig/runner/sessions.calx --compare-only --show 0
 
 `--config-file FILE` names the configurations in a file, one a line, and `--jobs N` runs N at once. `--server-bin` and `--bot-bin` use a Calcite and a bot already built. `--per-config-dir DIR` writes each configuration's output to a file of its own there as it finishes, and `--done-file FILE` adds a line to FILE for each (CAL-1429).
 
-`--setting NAME=VALUE`, given once for each, puts that line at the end of Calcite's `calcite.properties`, so any session can run with a setting that's off by default, such as `--setting parallel-regions=true` (CAL-2988). Vanilla's side is the same with it as without, so its cached recordings still count.
+`--setting NAME=VALUE`, given once for each, puts that line at the end of Calcite's `calcite.properties`, so any session can run with a setting other than its default, such as `--setting parallel-regions=false` (CAL-2988). Vanilla's side is the same with it as without, so its cached recordings still count.
 
 #### What both servers are given
 
@@ -1346,9 +1346,9 @@ calx rig/lockstep.calx --regroup       # three busy regions that keep joining an
 calx rig/lockstep.calx --mob-ai        # with plugins that wrap mob AI loaded
 ```
 
-[`lockstep.calx`](lockstep.calx) records Calcite's release build as bots walk into new terrain, then plays the input log back on one thread with `--replay`. Any packet or line that differs fails, with where it first was (`G5.3`, [D283](../docs/decisions.md)). Each session after the first carries on in the world the last one left, with the bots seeing 2 chunks further, so it finishes the chunks the last left part-way. `--bots`, `--seconds`, `--workers` and `--sessions` change the run, and `--server` and `--swarm` use builds you already have.
+[`lockstep.calx`](lockstep.calx) records Calcite's release build as bots walk into new terrain, then plays the input log back on one thread with `--replay`. Any packet or line that differs fails, with where it first was (`G5.3`, [D283](../docs/decisions.md)). Each session after the first carries on in the world the last one left, with the bots seeing 2 chunks further, so it finishes the chunks the last left part-way. The second also teleports a bot 1,024 blocks away, so the world has two regions. `--bots`, `--seconds`, `--workers` and `--sessions` change the run, and `--server` and `--swarm` use builds you already have.
 
-`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away from spawn, so the world has more than one region. `--actors` turns on `parallel-regions`, which is off by default, for the recording, and the replays take it from there. `--regroup` turns on all three, in a flat world with mobs and redstone at five sites, and teleports three groups of bots so their regions join or part every 1.5 seconds, for at least 40 seconds. It fails if they didn't join and part four times.
+`--raw` also compares the full packet bytes, and replays on `--pool` workers (4) as well as on one. `--split` teleports a bot away in every session. `parallel-regions` is on in the recording, and the replays take it from there; `--one-pass` turns it off. `--gpu` records with `gpu-worldgen=always`, and the replays make every chunk on the processor, so they only match where the graphics card's chunks are the same ([D2619](../docs/decisions/D2619.md)). `--regroup` compares raw packets in a flat world with mobs and redstone at five sites, and teleports three groups of bots so their regions join or part every 1.5 seconds, for at least 40 seconds. It fails if they didn't join and part four times.
 
 One flag at a time runs it with a plugin loaded, or a scene set up, that a replay has to repeat: `--terrain`, `--mob-ai`, `--hooks`, `--virtual`, `--combat`, `--block-rules`, `--redstone-power`, `--physics`, `--pathfinding`, `--fluid-rules`, `--spawning`, `--raids`, `--trades` and `--portal-riders`. The script's header says what each loads.
 

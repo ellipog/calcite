@@ -15,6 +15,7 @@ import plugin.abi_v1.{
     CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MAX_PEERS, MAX_PLUGIN_LISTENERS, MemoryTape, PEER_BATCH_MESSAGES, UdpInbox, host_port, http_result, read_request, sandboxed}
+import plugin.local_sql.{Database}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
@@ -32,7 +33,7 @@ import std.path
 import std.process.{Command, current_exe, which}
 import std.sqlite.{Database as Sqlite}
 import std.thread.{sleep}
-import std.time.{Instant, Timestamp}
+import std.time.{Instant, Timestamp, ThreadClock}
 import test.support.self_signed.{self_signed}
 
 fn check(good: bool, what: String) {
@@ -553,7 +554,7 @@ fn bound_sql_result(host: mut ServiceHost, ctx: CtxToken, sql: String, params: L
     var op = AbiHandle { raw: 0 }
     same(host.async_sql(ctx, sql, params, 33, mut op), STATUS_OK, "SQL submitted")
     var tape = MemoryTape.recording()
-    for _ in 0..5000 {
+    for _ in 0..20000 {
         let batch = host.cut(mut tape)
         if not batch.is_empty() {
             return snbt(batch[0].result)
@@ -660,6 +661,54 @@ fn confined_sql(dir: String) {
         check(linked.seen[0].contains("ok:0b") and not exists(outside), String("linked database refused"))
         linked.io.stop()
     }
+}
+
+// Runs a statement on `db` as the worker does. `want` is its rows, or its error.
+fn runs(db: Database, sql: String, want: str, what: str) {
+    let got = match db.query(sql, [], Receiver<bool>(), MAX_BYTES) {
+        ok(rows) => "{rows}",
+        err(e) => e,
+    }
+    check(got == want, "{what}: {got}, not {want}")
+}
+
+// How long a statement may hold the worker (CAL-3170): one the machine only keeps waiting runs, one
+// that works without end is stopped, and so is one that waits for too long.
+fn statement_limits(dir: String) {
+    let forever = String("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n) SELECT sum(x) FROM n")
+    var db = Database.open("{dir}/limits/plugin.sqlite")!
+    // The machine stands still for longer than a statement may run, before its first step.
+    db.stall_for_test(700000000)
+    runs(db, "SELECT 73 AS n", "[[73]]", "a short query on a stalled machine")
+    runs(db, "CREATE TABLE writes AS SELECT 73 AS n", "[]", "a short write on a stalled machine")
+    runs(db, "SELECT n FROM writes", "[[73]]", "what it wrote")
+
+    // A query that never ends is stopped once it ran for that long.
+    db.stall_for_test(0)
+    let from = unsafe { ThreadClock.now() }
+    runs(db, forever, "interrupted", "a query without end")
+    let ran = unsafe { ThreadClock.now() }.nanos_since(from)
+    check(ran >= 500000000 and ran < 2000000000, "a query without end ran for {ran} ns")
+
+    // One that waits is stopped by the time that passed, though it hardly ran.
+    db.limits_for_test(60000, 200)
+    db.stall_for_test(400000000)
+    runs(db, "SELECT 73 AS n", "interrupted", "a query that waits for too long")
+    db.stall_for_test(0)
+    runs(db, forever, "interrupted", "a query without end, by the time that passed")
+
+    // A read that's stopped leaves its transaction open, and a write takes it back. A plugin can send
+    // `ROLLBACK` after either, and the database goes on.
+    db.limits_for_test(100, 60000)
+    for (sql, after) in [(forever.copy(), "[]"), ("INSERT INTO writes {forever}", "cannot rollback - no transaction is active")] {
+        runs(db, "BEGIN", "[]", "a transaction")
+        runs(db, "INSERT INTO writes VALUES (74)", "[]", "a write in it")
+        runs(db, sql.copy(), "interrupted", "a statement without end in a transaction")
+        runs(db, "ROLLBACK", after, "rolling back")
+        check(not db.in_transaction(), String("the transaction is over"))
+        runs(db, "SELECT n FROM writes", "[[73]]", "after the transaction")
+    }
+    db.close()
 }
 
 // Whether a database's file says it has a write-ahead log, by the format version at byte 18.
@@ -778,7 +827,6 @@ fn sockets_gate(dir: String) {
     _ = host.end(chat)
     host.stop()
 }
-
 
 // Has `r` send a GET to `srv`'s /secure and cuts till it completes: the server never gets it, and
 // it fails in the TLS handshake.
@@ -2137,6 +2185,7 @@ pub fn main() {
     task_clock(dir)
     guarded_requests(dir)
     confined_sql(dir)
+    statement_limits(dir)
     write_ahead(dir)
     sockets_gate(dir)
     canceled_results(dir)

@@ -210,7 +210,7 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.23 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 651 | 1.25 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -219,5 +219,23 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `message` | `bytes` | 消息，使用 NBT 文本组件。 |
+
+成功时返回 0。
+
+## part_running
+
+说明本次调用从这里起运行的是插件的哪一部分，用于由多个部分组成的插件，例如由多个转换后的插件组成的包。如果调用失败，或因时间、燃料或内存而被停止，日志和报告会写出当时运行的部分；如果占用本次调用时间最多的是另一部分，也会写出它。空名称表示结束，每次调用开始时都没有名称。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.25 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 该部分的名称，最多 256 字节。一次调用最多可以命名 256 个部分。 |
 
 成功时返回 0。

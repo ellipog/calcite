@@ -1,0 +1,128 @@
+// A plugin that tries each of the calls `old_calls.calx` listed, in the instructions of a plugin that has them.
+module tools.jar2calcite.every.old_plugin
+
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.every.plugin_text.{boxed, call_method, class_in, long_form, switch}
+
+/// What isn't tried: it changes how the server starts, puts a player out or ends the server.
+const NEVER: [str; 3] = ["warnAndDelayStartupMigration", "kick", "restart"]
+/// Paper's own classes behind the API. What they'd do with real values is no plugin's business here, so they're only
+/// linked.
+const INSIDE: [str; 9] = ["io/papermc/paper/world/", "io/papermc/paper/threadedregions/", "io/papermc/paper/FeatureHooks", "io/papermc/paper/antixray/", "io/papermc/paper/util/", "io/papermc/paper/configuration/", "io/papermc/paper/plugin/provider/", "io/papermc/paper/command/brigadier/PaperCommands", "io/papermc/paper/adventure/"]
+
+/// One of the listed calls.
+pub struct Old {
+    pub how: String
+    pub owner: String
+    pub name: String
+    pub desc: String
+}
+
+pub struct Tries {
+    /// The text of the plugin, with `ask` for its package, `NAME` for its name and `API` for the line of its version.
+    pub text: String
+    /// Each try's number, `link` or `call`, and which of the calls it is.
+    pub plan: List<(str, usize)>
+}
+
+/// The plugin for `calls`. Each is tried twice. The first time every object is a null: Java looks for a method before
+/// it looks at what it's called on, so a `NullPointerException` says it's there and a `NoSuchMethodError` that it isn't.
+/// The second time it's called on a real object, where `objects` has one, for what comes back.
+pub fn tries(calls: List<Old>, plugin: String, objects: String) -> Tries {
+    let made = read_objects(objects)
+    var bodies: List<String> = []
+    var plan: List<(str, usize)> = []
+    for (i, call) in calls.enumerate() {
+        if NEVER.any(|x| x == call.name) { continue }
+        let nothing = Map<String, String>()
+        if let text = one_call(call, nothing) {
+            plan.push(("link", i))
+            bodies.push(text)
+        }
+        let needs_one = not call.how.starts_with("static") and call.how != "getstatic" and call.how != "new"
+        if INSIDE.any(|x| call.owner.starts_with(x)) or (needs_one and not made.contains(call.owner)) or call.how == "getstatic" { continue }
+        // Without an object to take, it's the same call again.
+        if not needs_one and not call.desc[..call.desc.find(")") ?? 0].contains(";") { continue }
+        if let text = one_call(call, made) {
+            plan.push(("call", i))
+            bodies.push(text)
+        }
+    }
+    var out: List<String> = ["file plugin.yml\nname: NAME\nversion: '1.0'\nmain: ask.Main\nAPIendfile\n"]
+    for line in plugin.lines() { out.push(long_form(line)) }
+    out.push("class ask/Calls\nversion 52\nmethod count ()I public static\nldc_w int {bodies.len()}\nireturn\nend\n")
+    out.push("method run (I)V public static\niload_0\n{switch(0, bodies.len(), |k| "invokestatic ask/C{k}.c{k} ()V", "frame I\n")}end\nmethod later (I)V public static\nreturn\nend\nendclass\n")
+    // Each in a class of its own, since Java and Paper take a class whole or not at all. A static method of an
+    // interface needs a 52, and what has a frame can't be a 49: Paper gives up on changing such a class. The classes
+    // that are 49 have branches and no frames.
+    for (k, text) in bodies.enumerate() { out.push("class ask/C{k}\nversion 52\n{call_method(k, text)}endclass\n") }
+    out.push("class ask/Eater implements org/bukkit/util/Consumer\nversion 49\nmethod <init> ()V public\naload_0\ninvokespecial java/lang/Object.<init> ()V\nreturn\nend\nmethod accept (Ljava/lang/Object;)V public\nreturn\nend\nendclass\n")
+    return Tries { text: out.join(""), plan: plan }
+}
+
+// The lines that make an object, by its type.
+fn read_objects(text: String) -> Map<String, String> {
+    var out: Map<String, String> = Map()
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let (type_name, how) = line.split_once(" = ") else continue
+        out.insert(type_name.copy(), how.split(" | ").map(|l| long_form(l)).join(""))
+    }
+    return out
+}
+
+// The instructions of one call, on nulls and noughts where `made` has nothing else.
+fn one_call(call: Old, made: Map<String, String>) -> String? {
+    let owner = call.owner.copy()
+    let ready: str = "invokestatic ask/Say.ready ()V\n"
+    if not call.desc.starts_with("(") {
+        let gave = "{boxed(call.desc)}invokestatic ask/Say.gave (Ljava/lang/Object;)V\n"
+        return match call.how {
+            "getstatic" => some("{ready}getstatic {owner}.{call.name} {call.desc}\n{gave}"),
+            "get" => some("{object(owner, made)}{ready}getfield {owner}.{call.name} {call.desc}\n{gave}"),
+            _ => none,
+        }
+    }
+    let ok(sig) = signature(call.desc) else return none
+    let is_new = call.name == "<init>"
+    var text = String()
+    if is_new {
+        text.push_str("new {owner}\ndup\n")
+    } else if not call.how.starts_with("static") {
+        text.push_str(object(owner, made))
+    }
+    for p in sig.params {
+        text.push_str(match p.byte_at(0) {
+            b'J' => String("ldc2_w long 1\n"),
+            b'D' => String("ldc2_w double 1.0\n"),
+            b'F' => String("ldc_w float 1.0\n"),
+            b'L' | b'[' => object(class_in(p), made),
+            _ => String("iconst_1\n"),
+        })
+    }
+    text.push_str(ready)
+    let named = "{owner}.{call.name} {call.desc}"
+    text.push_str(match call.how {
+        "special" => "invokespecial {named}\n",
+        "static" => "invokestatic {named}\n",
+        "static interface" => "invokestatic {named} interface\n",
+        "iface" => "invokeinterface {named}\n",
+        _ => "invokevirtual {named}\n",
+    })
+    if sig.result == "V" and not is_new { return some("{text}invokestatic ask/Say.done ()V\n") }
+    return some("{text}{if is_new { String() } else { boxed(sig.result) }}invokestatic ask/Say.gave (Ljava/lang/Object;)V\n")
+}
+
+// A real one of the class if there is one, and a null if not.
+fn object(class: String, made: Map<String, String>) -> String {
+    if not made.contains(class) { return "aconst_null\n" }
+    let is_text = class == "java/lang/String" or class == "java/lang/Object"
+    return if is_text { made[class].copy() } else { "{made[class]}checkcast {class}\n" }
+}
+
+/// `text` as the plugin `name` in a package of its own, for the API version `api`, or for none that's said.
+pub fn as_plugin(text: String, name: String, api: String) -> String {
+    let said = if api.is_empty() { String() } else { "api-version: '{api}'\n" }
+    let package = name.to_lower_root()
+    return text.replace("name: NAME\n", "name: {name}\n").replace("\nAPIendfile\n", "\n{said}endfile\n").replace("main: ask.Main", "main: {package}.Main").replace("ask/", "{package}/")
+}

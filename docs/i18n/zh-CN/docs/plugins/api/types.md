@@ -329,6 +329,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
 | `frame` | 14 | 此插件通过 `connection_translate` 接管的连接上的原始协议帧，或其关闭或登录获准通知。`target` 打包了协议状态（`target & 0xFF`）、`FrameDirection`（`(target >> 8) & 0xFF`：0 为发往服务端，1 为发往客户端，2 为关闭，3 为获准）以及线上包 ID（`target >> 16`，`closed` 和 `accepted` 时为 0）。输入（`packet_read` 或 `invocation_input`）为不含长度与包 ID 的包体，`closed` 时为空，`accepted` 时为最终 NBT 档案。可用 `packet_cancel` 丢弃、`packet_replace` 保留原 ID 替换包体、`frame_replace` 同时替换 ID 与包体、`frame_emit` 向任意方向额外发送帧（`accepted` 时仅限 `clientbound`）。`closed` 调用只读。若 `frame` 调用失败，Calcite 按失败即关闭断开客户端。 |
 | `live` | 15 | 对插件的 live 实例的一次调用。目标是一个 `LiveCall`，输入由该调用规定。 |
+| `between` | 16 | 服务器在两刻之间有空闲，并且插件的操作有了结果，或插件用 `between_ask` 请求了这次调用。仅用于 `plugin.toml` 中有 `between_ticks = true` 的插件。目标为 0，没有输入。到来的结果已在此前逐一交给各自的回调。`between_left` 给出这次调用还能持续多久。 |
 
 ### LiveCall
 
@@ -725,6 +726,49 @@ description: calcite_v1 的枚举及批量记录布局。
 | --- | --- | --- |
 | `ordinary` | 0 | 使用管理员的设置。 |
 | `strict_rays` | 1 | 视线从玩家眼睛当前所在的位置发出，而不是从即将到达的位置发出。 |
+
+### WorldFlag
+
+世界中成立的情况，即 `WorldState.flags` 的各个位。 位集合。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `raining` | 1 | 正在下雨，与 `weather_change` 的值一致。玩家会看到雨势在大约五秒内逐渐变大。 |
+| `thundering` | 2 | 雷暴已开启，与 `weather_change` 的值一致。只有同时下雨时才会表现出来。 |
+| `has_weather` | 4 | 该世界可以有天气。没有此位时既不下雨也不打雷。 |
+| `has_clock` | 8 | 该世界有一个决定其时间的时钟。 |
+| `fixed_time` | 16 | 该世界的类型使天空固定在某一时间，如下界和末地。末地的时钟仍会走动。 |
+| `time_running` | 32 | 时钟在走动：未暂停，且游戏规则 `advance_time` 已开启。`/tick freeze` 不影响此位，尽管那时时钟是停着的。 |
+| `hardcore` | 64 | 服务器的世界为极限模式。 |
+| `pvp` | 128 | 玩家可以互相伤害。 |
+| `spawning` | 256 | 生物会自行生成。 |
+
+### WorldStateField
+
+`world_state_change` 事件所涉及的内容，也就是其 `before` 和 `after` 的含义。以后的版本可能会增加更多。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `time` | 0 | `WorldState.time`，因时间流逝以外的原因改变。 |
+| `weather` | 1 | `WorldFlag` 的 `raining` 和 `thundering` 位：0 晴天，1 下雨，3 雷暴，2 为没有下雨的雷暴，玩家看到的是晴天。 |
+| `difficulty` | 2 | `WorldState.difficulty`。 |
+| `pvp` | 3 | 玩家是否可以互相伤害，0 或 1。 |
+| `spawning` | 4 | 生物是否会自行生成，0 或 1。 |
+| `time_running` | 5 | 时钟是否走动，0 或 1，`/tick freeze` 不会改变它。 |
+
+### StateCause
+
+改变世界状态或游戏规则的原因。以后的版本可能会增加更多。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `command` | 0 | 命令，无论由谁执行。 |
+| `sleep` | 1 | 玩家睡过了夜晚。 |
+| `cycle` | 2 | 天气自身的周期。 |
+| `plugin` | 3 | 插件的 `world_set_*` 调用。 |
+| `client` | 4 | 管理员在其游戏菜单中操作。 |
+| `management` | 5 | 管理服务器。 |
+| `test` | 6 | 游戏测试的环境。 |
 
 ### SoundSource
 
@@ -1708,6 +1752,21 @@ live 调用 `menu_click`、`menu_button` 和 `menu_close` 的输入。 24 字节
 | --- | --- | --- | --- |
 | `memory_bytes` | `u64` | 0 | 它最多可以使用的内存，以字节计。需要更多内存的插件会被停止。 |
 | `stack_bytes` | `u64` | 8 | 一次调用可以使用的栈，以字节计。原生插件的调用使用服务器自己的栈，因此为 0。调用得更深时会被停止。 |
+
+### WorldState
+
+已加载世界的时间、天气和设置。 48 字节，按 8 字节对齐。
+
+| 字段 | 类型 | 偏移量 | 含义 |
+| --- | --- | --- | --- |
+| `time` | `i64` | 0 | 其时钟已走过的刻数，没有时钟时为 0。 |
+| `day` | `i64` | 8 | `time` 所含的天数，`day_length` 为 0 时为 0。 |
+| `dimension_type` | `u64` | 16 | 其维度类型的 `registry_entry` 句柄。 |
+| `day_length` | `u32` | 24 | 其时钟一天的刻数，原版主世界时钟为 24000，没有天数概念的时钟为 0。 |
+| `moon_phase` | `u32` | 28 | 0 满月，1 亏凸月，2 下弦月，3 残月，4 新月，5 蛾眉月，6 上弦月，7 盈凸月。 |
+| `difficulty` | `u32` | 32 | 0 和平，1 简单，2 普通，3 困难。 |
+| `flags` | `u32` | 36 | `WorldFlag` 位。 |
+| `reserved` | `u32[2]` | 40 | 零。 |
 
 ### DataFolderStat
 
