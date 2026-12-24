@@ -90,6 +90,33 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
 
+## Minecraft's own classes
+
+What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. What isn't there says so with the method's name when it's called, and the rest of the plugin goes on.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A block that a plugin sets in steps, as WorldEdit does, has its neighbors and their shapes changed in the middle of the plugin's call, by the step that asks for it. | They change once the call is over, all with the block's last state. A block that the plugin reads later in the same call is still as it was before its neighbors heard. | Letting the server do redstone and the like in the middle of a call of a plugin. |
+| `Block.updateFromNeighbourShapes` works out which shape a block would take before it's set. WorldEdit calls it if somebody switches its side effect `validation` on, which is off at first. | It throws. | A function of the server that shapes a block without setting it. |
+| A `LevelChunkSection` of a loaded chunk can be written to, past light, clients and neighbors. | It can be read, and writing throws. Setting through the chunk or the level works. | Nothing planned: the players wouldn't see it on Paper either until they come back. |
+| An item can be used on a block with no player there, as by WorldEdit's `//brush apply` with an item. | It throws. | A function of the server that uses an item for a plugin. |
+| A chunk can be made again beside the world, step by step, and a tree, a feature or a structure be placed by its name, as for WorldEdit's `//regen`, `//feature` and `//structure`. | It throws. | Functions of the server that make a chunk or a feature for a plugin without putting it in the world. |
+| `DedicatedServer.options` has what the server was started with. | It's null. | Nothing planned: Calcite's own options have other names. |
+
+## Connections and their packets
+
+A plugin's handlers in the pipeline of a connection, as PacketEvents and ProtocolLib put them there.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A handler gets the packets of the login as they come and go, and what it changes in one or holds back takes effect. | It gets them together once the login is over, just before the first packet of the configuration, made from what came of the login: the client's name and UUID, the encryption, the compression, the profile and the client's answer to it. The same goes for the packets that take a client on to the configuration, to the game and back. What a handler changes in one of those or holds back isn't done, and the log says so once for each plugin and kind of packet. | Letting plugins hold up a login. |
+| The packets of the encryption have the server's key, its verify token and the client's shared secret. | The server's ID, its key, the token and the salt are empty or 0, and the client's secret and its proof are zeros. The plugin sees that the connection is encrypted and whether the account is checked. The session's ID in the profile's packet is one of the plugin's own, the same for everybody. | Nothing: no plugin should have those. |
+| The login's first packet has the name and the UUID the client sent. | It has those the login ended with. | The server telling plugins what the client sent. |
+| A plugin on a server in offline mode can check a paid account itself, by sending the client a request for encryption in the login. | It can't, so a plugin that signs players in goes by passwords only. | A way for a plugin to have the server check an account as the login starts, by the client's name. The event `login_profile` comes after that would be decided. |
+| A plugin can send a packet to a client at any time from the handshake on, and answers the request of a login plugin of its own. | Before somebody is in the game a packet only goes out while one of the plugin's handlers has a packet of theirs, after the login. Any other is left out, and the log says so. | Taking packets for connections in the configuration from anywhere, and requests of plugins in the login. |
+| The channel of a player who leaves is closed by the time of `PlayerQuitEvent`. | It's closed at the end of that tick. | Telling the plugin of the closed connection before the event. |
+| `Channel.localAddress()` is the server's address the client came in at. | It's the address in `server-ip`, or `127.0.0.1` where that's empty. | The server telling plugins the address of its end of each connection. |
+
 ## Numbers
 
 | On Paper | In a converted plugin | What the same would take |
