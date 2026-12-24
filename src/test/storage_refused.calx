@@ -33,6 +33,7 @@ import storage.store.{DimensionStores, InstanceFactory, InstanceRead, RecordKind
 import storage.store.{JournalRevision, JournalWrite, Prepared, ProviderCheckpoint, RevisionRead, RevisionWrite, revision_step}
 import storage.unsynced.{Unsynced}
 import storage.world.{gzipped}
+import test.support.whole_journal.{WholeJournal}
 import world.pos.{ChunkPos}
 
 const DIMENSION: str = "minecraft:overworld"
@@ -54,7 +55,8 @@ fn compound(entries: List<(str, Tag)>) -> Tag {
     return Tag.Compound(m)
 }
 
-fn at(x: i32) -> ChunkPos {
+/// The chunk at `x`, 0.
+pub fn at(x: i32) -> ChunkPos {
     return ChunkPos { x: x, z: 0 }
 }
 
@@ -64,7 +66,8 @@ fn named(pos: ChunkPos, name: String) -> Tag {
     return compound([("Position", Tag.IntArray(place)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([compound([("CustomName", Tag.Str(name.copy()))])]))])
 }
 
-fn nbt_of(pos: ChunkPos, name: String) -> List<u8> {
+/// The entity chunk at `pos` with one entity named `name`, as a provider has it.
+pub fn nbt_of(pos: ChunkPos, name: String) -> List<u8> {
     var nbt = List<u8>()
     named(pos, name).write_unnamed(mut nbt)
     return nbt
@@ -170,7 +173,8 @@ impl Provider {
         return calls
     }
 
-    fn has(self, kind: RecordKind, x: i32) -> List<u8>? { return self.nbt_at(kind, at(x)) }
+    /// The NBT it has of the record at `x`, 0, none where it has none.
+    pub fn has(self, kind: RecordKind, x: i32) -> List<u8>? { return self.nbt_at(kind, at(x)) }
 
     /// The NBT it has of the record at `pos`, none where it has none.
     pub fn nbt_at(self, kind: RecordKind, pos: ChunkPos) -> List<u8>? {
@@ -439,13 +443,19 @@ impl InstanceFactory for MemoryFactory {
     }
 }
 
-// A crash recovery's way to the provider.
-struct MemoryStores {
+/// A crash recovery's way to the provider.
+pub struct MemoryStores {
     provider: Provider
     by_section: bool
     named: String
     owners: StoreOwners
-    opened: DimensionStores?
+    opened: DimensionStores? = none
+}
+
+impl MemoryStores {
+    pub fn new(provider: Provider, by_section: bool, world: String) -> MemoryStores {
+        return MemoryStores { provider: provider.copy(), by_section: by_section, named: world.copy(), owners: StoreOwners.new() }
+    }
 }
 
 impl RecoveryStores for MemoryStores {
@@ -464,34 +474,38 @@ impl RecoveryStores for MemoryStores {
     fn before_change(mut self) {}
 }
 
-fn setup_of(case: String, prefix: str, provider: bool) -> JournalSetup {
+/// A journal in the rescue folder of `case`, whose files' names start with `prefix`.
+pub fn setup_of(case: String, prefix: str, provider: bool) -> JournalSetup {
     var setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String(prefix) }
     setup.provider_records = provider
     return setup
 }
 
-fn new_world(case: String) {
+/// Makes the world of `case`.
+pub fn new_world(case: String) {
     make_dir_all("{case}/world/players/data")!
     write("{case}/world/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION)), ("Time", Tag.Long(1))]))])))!
 }
 
-// A dimension a provider keeps, with a journal of its own, as the server has a world's.
-struct World {
-    case: String
-    provider: Provider
-    id: StoreId
-    source: LiveJournal
+/// A dimension a provider keeps, with a journal of its own, as the server has a world's.
+pub struct World {
+    pub case: String
+    pub provider: Provider
+    pub id: StoreId
+    pub source: LiveJournal
     owners: StoreOwners
-    stores: DimensionStores
-    entities: RecordStore
+    pub stores: DimensionStores
+    pub entities: RecordStore
     by_section: bool
     // The store's own journal, till the store closes: Windows moves no folder with an open file in it.
-    journal: LiveProviderJournal?
+    pub journal: LiveProviderJournal?
     // What the store of entities has logged.
     lines: List<Entry> = List<Entry>()
 }
 
-fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true) -> World {
+/// Opens one in a new world, its journal of `most` bytes before it's too big. With `whole` the journal
+/// keeps what a flush covers.
+pub fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 1 << 20, retry: u64 = RETRY, raw: bool = true, most: u64 = 1 << 30, whole: bool = false) -> World {
     let case = "{dir}/{name}"
     new_world(case)
     let folder = "{case}/world"
@@ -499,19 +513,26 @@ fn open_world(dir: String, name: String, by_section: bool = false, limit: u64 = 
     let id = StoreId { world: pin.world.to_string(), dimension: String(DIMENSION) }
     let source = LiveJournal.new("world", id.world)
     var lines = List<Entry>()
-    let journal = LiveProviderJournal.open(setup_of(case, "entities-provider-minecraft_overworld", true), folder.copy(), id.dimension, source.copy(), mut lines)!
+    var setup = setup_of(case, "entities-provider-minecraft_overworld", true)
+    setup.max_bytes = most
+    let journal = LiveProviderJournal.open(setup, folder.copy(), id.dimension, source.copy(), mut lines)!
     let provider = Provider.new()
     var owners = StoreOwners.new()
     owners.set_retries_for_test(limit, retry)
-    var stores = owners.open_pinned(folder, pin.world, id.dimension, MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }, journal.copy())!
+    let factory = MemoryFactory { provider: provider.copy(), by_section: by_section, raw: raw }
+    var stores = if whole {
+        owners.open_pinned(folder, pin.world, id.dimension, factory, WholeJournal { of: journal.copy() })!
+    } else {
+        owners.open_pinned(folder, pin.world, id.dimension, factory, journal.copy())!
+    }
     check(stores.open_provider(mut lines) == none and lines.is_empty(), "{name}: the provider opens: {lines}")
     let entities = stores.take(RecordKind.Entities)!
     return World { case: case, provider: provider, id: id, source: source, owners: owners, stores: stores, entities: entities, by_section: by_section, journal: some(journal) }
 }
 
 impl World {
-    // Saves the entity chunk at `x`, which must count as saved.
-    fn save(mut self, x: i32, name: String) {
+    /// Saves the entity chunk at `x`, which must count as saved.
+    pub fn save(mut self, x: i32, name: String) {
         let failed = self.entities.write([(at(x), some(record(at(x), name)))], 1, mut self.lines)
         check(failed.all_written(), "the save of {x} failed: {failed.failed}, {self.lines}")
     }
@@ -525,10 +546,17 @@ impl World {
         }
     }
 
-    // Waits till the store has logged each of `want` since it opened, in their order.
-    fn told(mut self, want: List<str>, what: str) { told(mut self.entities, want, what, mut self.lines) }
+    /// Waits till the store has logged each of `want` since it opened, in their order.
+    pub fn told(mut self, want: List<str>, what: str) { told(mut self.entities, want, what, mut self.lines) }
 
-    fn close(mut self) -> String? {
+    /// Saves it, where the provider's instance may end meanwhile: why it failed.
+    pub fn save_failed(mut self, x: i32, name: String) -> String? {
+        let given = self.entities.write([(at(x), some(record(at(x), name)))], 1, mut self.lines)
+        return if given.all_written() { none } else { some("{given.failed}") }
+    }
+
+    /// Closes the store: why, where it doesn't have everything.
+    pub fn close(mut self) -> String? {
         self.journal = none
         let why = self.entities.close()
         var all = why
@@ -547,10 +575,13 @@ impl World {
     }
 
     // The next start: what a crash recovery comes to.
-    fn start(self, stamp: str, lines: mut List<Entry>) -> Recovery {
-        var stores = MemoryStores { provider: self.provider.copy(), by_section: self.by_section, named: self.id.world.copy(), owners: StoreOwners.new(), opened: none }
-        return recover_through("{self.case}/rescue", "{self.case}/world", String("world"), self.id.world.copy(), "2026-12-22_{stamp}", none, Locale.En, mut stores, mut lines)
-    }
+    fn start(self, stamp: str, lines: mut List<Entry>) -> Recovery { return next_start(self.case, self.id.world, self.provider, self.by_section, stamp, mut lines) }
+}
+
+/// The next start of the world in `case`, `world` by its ID: what a crash recovery comes to.
+pub fn next_start(case: String, world: String, provider: Provider, by_section: bool, stamp: str, lines: mut List<Entry>) -> Recovery {
+    var stores = MemoryStores.new(provider, by_section, world)
+    return recover_through("{case}/rescue", "{case}/world", String("world"), world.copy(), "2026-12-22_{stamp}", none, Locale.En, mut stores, mut lines)
 }
 
 // The store's lines of what a provider refused, by a word for each.
@@ -566,6 +597,7 @@ fn events(lines: List<Entry>) -> List<String> {
                 StoreEvent.SaveDropped(x, _) => out.push("dropped {x}"),
                 StoreEvent.RecordForeign(x, _) => out.push("foreign {x}"),
                 StoreEvent.SavesLost(n) => out.push("lost {n}"),
+                StoreEvent.JournalStays => out.push(String("stays")),
                 _ => out.push("{line.event}"),
             }
         }
@@ -666,10 +698,17 @@ fn refused_reads(dir: String) {
     let bits = w.entities.presence(at(0), mut w.lines)
     check(bits.len() == 16 and bits[0] == 0b110, "the chunks saved aren't said to be there: {bits}")
     check(w.entities.regions() == [at(0)], "the region of the chunks saved isn't listed")
+    // The journal lets go of them once they're flushed.
+    w.provider.refuse(["flush"])
+    let began = unsafe { Instant.now() }
+    while w.provider.has(RecordKind.Entities, 1) != some(nbt_of(at(1), "on what is known")) or w.provider.has(RecordKind.Entities, 2) != some(nbt_of(at(2), "unknown")) {
+        check(unsafe { Instant.now() }.nanos_since(began) < 20000000000, "the provider never got both")
+        unsafe { thread.sleep(500000) }
+    }
+    check(w.source.snapshot(w.id)!.len() == 3, "the save kept in memory never got in the journal")
     w.provider.refuse([])
     w.told(["refused", "in memory", "taken"], "reads answered again")
-    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "on what is known")) and w.provider.has(RecordKind.Entities, 2) == some(nbt_of(at(2), "unknown")), "the provider doesn't have both")
-    check(w.source.snapshot(w.id)!.len() == 3, "the save kept in memory never got in the journal")
+    check(w.source.snapshot(w.id)!.is_empty(), "the journal keeps what was flushed")
     check(w.close() == none, "the store didn't close")
 }
 
@@ -703,7 +742,8 @@ fn refused_flushes(dir: String) {
     check(w.close() == none, "the store didn't close")
 }
 
-fn sections_with(values: List<(u32, u8)>) -> SectionState {
+/// A chunk with those sections, each full of one byte.
+pub fn sections_with(values: List<(u32, u8)>) -> SectionState {
     var state = SectionState()
     for (y, v) in values { state.sections.insert(y, [v; 64]) }
     return state
@@ -742,7 +782,7 @@ fn refused_sections(dir: String, raw: bool) {
     // Nothing changed is no save at all.
     _ = w.provider.calls()
     check(chunks.write([(at(3), some(last.encode_snapshot()!))], 1, mut lines).all_written(), "an unchanged chunk failed")
-    check(saves_in(w.provider.calls()).is_empty() and w.source.snapshot(w.id)!.len() == 4, "an unchanged chunk was saved")
+    check(saves_in(w.provider.calls()).is_empty() and w.source.snapshot(w.id)!.is_empty(), "an unchanged chunk was saved")
     check(chunks.close() == none and w.close() == none, "the store didn't close")
 }
 
@@ -784,7 +824,8 @@ fn first_saves_through_a_crash(dir: String) {
     for x in 1..=2 { holds_chunk(w.provider, x, states[x], "the start after a crash") }
 }
 
-fn holds_chunk(provider: Provider, x: i32, want: SectionState, what: str) {
+/// The provider must have the chunk at `x`, 0 as `want` has it.
+pub fn holds_chunk(provider: Provider, x: i32, want: SectionState, what: String) {
     let has = provider.sections_of(x) else panic("storage_refused: {what} lost the chunk at {x}")
     check(has.sections == want.sections and has.metadata == want.metadata, "{what} has another chunk at {x}")
 }
@@ -1001,7 +1042,7 @@ fn past_the_limit(dir: String) {
     w.provider.refuse([])
     w.told(["refused", "in memory", "no room", "taken"], "going on after the limit")
     check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 002")), "the save kept in memory isn't the provider's")
-    check(w.source.snapshot(w.id)!.len() == 4, "the save kept in memory never got in the journal")
+    check(w.source.snapshot(w.id)!.is_empty(), "the journal keeps what was flushed")
     w.save(1, "save 003")
     check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 003")), "saves don't go on after the limit")
     check(w.close() == none, "the store didn't close")
@@ -1023,7 +1064,7 @@ fn unflushed_past_the_limit(dir: String) {
     w.reads(1, "save 001", "past the limit of what isn't flushed")
     w.provider.refuse([])
     w.told(["refused", "in memory", "taken"], "going on after a flush")
-    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 001")) and w.source.snapshot(w.id)!.len() == 4, "the save kept in memory isn't the provider's")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "save 001")) and w.source.snapshot(w.id)!.is_empty(), "the save kept in memory isn't the provider's, or the journal keeps what was flushed")
     check(w.close() == none, "the store didn't close")
 }
 
@@ -1075,7 +1116,7 @@ fn lost_at_the_stop(dir: String) {
 // gives its provider none of them. Once it can they go in it and to the provider by themselves, and
 // one that can't to the last says what is lost (CAL-2891).
 fn waits_for_its_journal(dir: String) {
-    var w = open_world(dir, "own-journal")
+    var w = open_world(dir, "own-journal", whole: true)
     w.save(1, "first")
     w.journal!.fail_syncs(ALWAYS)
     for name in ["second", "third"] { w.save(1, name) }
@@ -1104,7 +1145,7 @@ fn waits_for_its_journal(dir: String) {
 // Chunks by section, one of them saved for the first time, which goes to the journal as bytes: they
 // wait in memory just the same, and go to the provider once the journal has them.
 fn sections_wait_for_the_journal(dir: String) {
-    var w = open_world(dir, "own-journal-sections", by_section: true)
+    var w = open_world(dir, "own-journal-sections", by_section: true, whole: true)
     var chunks = w.stores.take(RecordKind.Chunk)!
     var lines = List<Entry>()
     let first = sections_with([(0, 1u8), (1, 1u8)])
@@ -1574,7 +1615,7 @@ fn saver_keeps_what_is_not_flushed(dir: String) {
 // The next start of a server with its records in the saver's journal, which must go well.
 fn start_shared(case: String, provider: Provider, world: String, stamp: str) {
     var lines = List<Entry>()
-    var stores = MemoryStores { provider: provider.copy(), by_section: false, named: world.copy(), owners: StoreOwners.new(), opened: none }
+    var stores = MemoryStores.new(provider, false, world)
     match recover_shared("{case}/rescue", "{case}/world", String("world"), "2026-12-22_{stamp}", none, Locale.En, mut stores, mut lines, Set<String>()) {
         Recovery.Done(_) => {},
         other => panic("storage_refused: the start after it came to {other}: {lines}"),
