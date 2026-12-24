@@ -351,7 +351,7 @@ Um jogador está retirando o resultado de uma fabricação.
 
 ## entity_spawn
 
-Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servidor ainda não dispara este evento.
+Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar impede que ela chegue. Ela ainda não está lá: só os manipuladores do evento podem lê-la, e o que eles pedem é feito quando ela já está. O que volta com um chunk salvo ou com um jogador, o que passa por um portal e os próprios jogadores não o disparam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ Uma entidade está prestes a surgir. Cancelar impede que ela apareça. O servido
 
 ## entity_remove
 
-Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ainda não dispara este evento.
+Uma entidade se foi de vez: morreu, foi descartada ou desapareceu. É disparado depois dos turnos dos mobs daquele tick, e só os manipuladores dele ainda podem ler a entidade, como ela era ao sair. O que é descarregado com o chunk ou com o jogador, o que passa por um portal e os jogadores não o disparam.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ Uma entidade foi removida por morte, descarte ou desaparecimento. O servidor ain
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
-| `reason` | `str` | não | O motivo de remoção do jogo vanilla, como `killed` ou `discarded`. |
+| `reason` | `str` | não | O motivo de remoção do jogo vanilla: `killed`, também com `/kill`, ou `discarded` para todo o resto. |
 
 ## entity_damage
 

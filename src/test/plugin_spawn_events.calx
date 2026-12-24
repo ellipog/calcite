@@ -1,0 +1,1078 @@
+/// `entity_spawn` and `entity_remove`, natively and on Wasmtime (CAL-2896): each way an entity comes to
+/// a level is asked about once before it's there, with why it comes; cancelled, it doesn't come, what
+/// it would have come of stays where that can stay, and it isn't asked about again the next tick. What
+/// goes for good is told once, killed or discarded. What a chunk or a player brings back, and what goes
+/// through a portal, is neither. What a handler asks for is done once the step is, and a handler that
+/// spawns something for each thing that spawns can't hold a tick up.
+/// A session of it all replays the same, and with a world's mobs split by region it's told in the same
+/// order on 1 worker and with live actors on 4. A plugin that hears both and does nothing leaves a
+/// player's packets as they'd be with none, and one that hears only what goes leaves the regions' mobs
+/// as sealed as with none.
+module test.plugin_spawn_events
+
+import nbt.snbt.{parse}
+import plugin.async_io.{IoTape}
+import plugin.bundle.{native_ext}
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{LiveInputs}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundInteract, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, is_file, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, answer, load_nether, load_vanilla_data, load_vanilla_data_for, open_server, open_server_on, packet, stopped, use_item, use_on}
+import test.support.hurt_crowd.{same_run, scene}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, published, run_child_on}
+import world.digging.{DROP_ITEM}
+import world.level_queue.{LATE_SPAWNS, MAX_SPAWN_CHAIN}
+import world.pos.{BlockPos}
+
+// Whatever lives glows once it's there. The plugin lets nothing come north of z = 0 but what a command
+// summons, and that not in lane -1 either. In lane 2 no zombie comes and in lane 3 no pig. In lanes 5
+// and -5 it counts the players, and looks for what comes where it will be. In lane 24 it puts a marker
+// and a block of gold where a pig comes. In lane 40 it spawns a marker for each one that comes, and in
+// lane 41 300 interactions for a marker and an item display for each of those. In lane 42 it hurts what
+// comes, and spawns a pig for each that's hurt. What comes by itself south of z = 0 is in none of these.
+const GATE: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_MOB_EFFECT, RegionCtx, RegistryEntry, SPAWN_REASON_COMMAND, SPAWN_REASON_NATURAL, Vec3}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Source, Text, str_required}
+
+@plugin(id: "gate", api: "1.20")
+pub struct Gate {
+    asked: Asked
+    seen: Seen
+    hurt: Hurt
+    gone: Gone
+    put: Put
+}
+
+const REASONS: [str; 10] = ["natural", "spawner", "spawn_egg", "breeding", "command", "plugin", "chunk_generation", "structure", "conversion", "other"]
+
+fn kind_of(ctx: RegionCtx, kind: u64) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: kind })).replace("minecraft:", "")
+}
+
+fn spawn(ctx: RegionCtx, kind: str, at: Vec3) ! AbiError {
+    _ = try ctx.entity_spawn(try ctx.world_by_name(String("minecraft:overworld")), try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}"), at, [])
+}
+
+@on("entity_spawn")
+pub fn asked(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else fail AbiError { code: -1 }
+    let reason = e.get<i32>("reason") else fail AbiError { code: -1 }
+    let at = try ctx.entity_snapshot(Entity { raw: raw })
+    let kind = try kind_of(ctx, at.kind)
+    let lane = if u32.wrap(reason) == SPAWN_REASON_NATURAL and at.z >= 0.0 { 0 } else { i32.saturate(at.z.floor()) }
+    if lane == -1 or (lane < 0 and u32.wrap(reason) != SPAWN_REASON_COMMAND) { try Event.cancel(ctx, true) }
+    if (lane == 2 and kind == "zombie") or (lane == 3 and kind == "pig") { try Event.cancel(ctx, true) }
+    let place = Vec3 { x: at.x, y: at.y, z: at.z }
+    if at.flags & 64 != 0 { try ctx.entity_add_effect(Entity { raw: raw }, try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:glowing"), 6000, 0, 0u32) }
+    if lane == 5 or lane == -5 {
+        let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+        let world = try ctx.world_by_name(String("minecraft:overworld"))
+        let box = BlockBox { min_x: x - 1, min_y: y - 1, min_z: z - 1, max_x: x + 1, max_y: y + 2, max_z: z + 1 }
+        // What a block turns into is asked about where no other entity can be read.
+        if let ok(near) = ctx.entities_in_box(world, box) {
+            assert(kind != "tnt" and not near.any(|n| n.entity == raw))
+        } else {
+            assert(kind == "tnt")
+        }
+        try ctx.log(LOG_LEVEL_INFO, "{(try ctx.server_players()).len()} there")
+    }
+    if lane == 24 and kind == "pig" {
+        try spawn(ctx, "marker", place)
+        let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+        try ctx.block_set(try ctx.world_by_name(String("minecraft:overworld")), BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(at.y.floor()) + 4, z: lane }, gold, 3u32)
+    }
+    if lane == 40 { try spawn(ctx, "marker", place) }
+    if lane == 41 and kind == "marker" {
+        for _ in 0..300 { try spawn(ctx, "interaction", place) }
+    }
+    if lane == 41 and kind == "interaction" { try spawn(ctx, "item_display", place) }
+    if lane == 42 { try ctx.entity_damage(Entity { raw: raw }, 1.0f32, try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic"), none) }
+}
+
+@on("entity_damage")
+pub fn hurt(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    // Not for `/kill`, which hurts too.
+    if i32.saturate(at.z.floor()) == 42 and e.get<f32>("amount") == some(1.0f32) { try spawn(ctx, "pig", Vec3 { x: at.x, y: at.y, z: at.z }) }
+}
+
+@on("entity_spawn", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let kind = try kind_of(ctx, at.kind)
+    try ctx.log(LOG_LEVEL_INFO, "{kind} {REASONS[usize.wrap(e.get<i32>("reason")!)]} {try ctx.event_cancelled()}")
+    if kind.contains("golem") or kind == "wither" or kind == "falling_block" or kind == "tnt" { try ctx.log(LOG_LEVEL_INFO, "as {at.uuid_most} {at.uuid_least} {at.health}") }
+}
+
+@on("entity_remove")
+pub fn gone(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let ok(reason) = str_required(e.fields, ["reason"]) else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{try kind_of(ctx, at.kind)} gone {reason}")
+}
+
+/// A pig in lane `z`.
+@command("put")
+pub fn put(ctx: RegionCtx, _src: Source, z: i32) -> Text ! Text {
+    try spawn(ctx, "pig", Vec3 { x: 6.5, y: -60.0, z: f64(z) + 0.5 })
+    return Text.plain("put")
+}
+"#
+
+// It hears both and leaves everything as it is.
+const IDLE: str = #"
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "idle", api: "1.20")
+pub struct Idle {
+    comes: Comes
+    goes: Goes
+}
+
+@on("entity_spawn")
+pub fn comes(ctx: RegionCtx, e: Event) ! AbiError {
+    assert((try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })).kind != 0)
+}
+
+@on("entity_remove")
+pub fn goes(ctx: RegionCtx, e: Event) ! AbiError {
+    assert((try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })).kind != 0)
+}
+"#
+
+// It hears only what goes.
+const MOURNS: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, str_required}
+
+@plugin(id: "mourns", api: "1.20")
+pub struct Mourns {
+    goes: Goes
+}
+
+@on("entity_remove")
+pub fn goes(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let ok(reason) = str_required(e.fields, ["reason"]) else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{(try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")} {reason} at {at.x > 1000.0}")
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic("failed: {reason}") }
+}
+
+// The host of the plugin `id` in `dir`, what it reads of the disk recorded on `tape` or read from it.
+fn host_of<T: IoTape>(id: str, dir: String, universe: String, tape: mut T, replays: bool = false) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: universe.copy(), trusted: [String(id)], fault_limit: 5, replays: replays }
+    settings.budgets.tick_ms = 5000
+    if not is_file(join(dir.copy(), "plugins/{id}.{native_ext()}")) {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    }
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    for n in host.take_notices() {
+        if let Notice.Refused(refused, problem) = n { panic("{refused}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+fn lines(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}, after {out}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+// What the plugin logged since it was last asked.
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines(d.host.take_notices())
+}
+
+// Ticks till each of `rows` was heard, at most `most` times. All that was heard, in order.
+fn hears(rig: mut Rig, trace: mut List<String>, rows: List<String>, most: i32) -> List<String> {
+    var got = heard(mut rig)
+    for _ in 0..most {
+        if rows.all(|r| got.contains(r)) { break }
+        rig.tick()
+        got.extend(heard(mut rig))
+    }
+    for row in rows { check(got.contains(row), "no {row} in {most} ticks: {got}") }
+    trace.extend(got)
+    return got
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let got = answer(mut rig, "execute {test}")
+    check(got.contains("Test passed"), "{test}: {got}")
+}
+
+// What `data get` answers of `what` ends with `want`.
+fn reads(rig: mut Rig, what: String, want: String) {
+    let got = answer(mut rig, "data get {what}")
+    check(got.ends_with(want), "{what}, not {want}: {got}")
+}
+
+fn counted(rig: mut Rig, who: String) -> i32 {
+    let got = answer(mut rig, "execute if entity {who}")
+    return if got.contains("Count: ") { i32.parse(got.split("Count: ")[1].trim())! } else { 0 }
+}
+
+// The middle of lane `z`.
+fn mid(z: i32) -> f64 { return f64(z) + 0.5 }
+
+// The ones of `kind` in lane `z`, or in the whole half of the test's place it's in.
+fn at(kind: str, z: i32) -> String {
+    return "@e[type={kind},x=0,y=-64,z={z},dx=12,dy=300,dz=0]"
+}
+
+fn half(kind: str, z: i32) -> String {
+    return if z > 0 { "@e[type={kind},x=-60,y=-64,z=0.01,dx=120,dy=300,dz=60]" } else { "@e[type={kind},x=-60,y=-64,z=-60,dx=120,dy=300,dz=59]" }
+}
+
+// All but the players gone, and what was built. All that came and lives glows, as the plugin asked for before
+// it was there, but for a dragon and a wither, which take no effect.
+fn clear(rig: mut Rig, trace: mut List<String>) {
+    rig.tick()
+    let dull = answer(mut rig, "execute as @e[type=!player,type=!item,type=!experience_orb,type=!ender_dragon,type=!wither,nbt=!\{active_effects:[\{id:\"minecraft:glowing\"\}]\}] if data entity @s Health run data get entity @s")
+    check(dull.is_empty(), "it doesn't glow: {dull}")
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    rig.console("fill 1 -60 -44 12 -48 0 minecraft:air")
+    rig.console("fill 1 -60 1 12 -48 44 minecraft:air")
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(3)
+    trace.extend(heard(mut rig))
+    let left = counted(mut rig, String("@e[type=!player]"))
+    check(left == 0, "/kill left {left}")
+}
+
+fn steve_to(rig: mut Rig, steve: usize, x: f64, z: i32) {
+    rig.console("tp Steve {x} -60 {mid(z)}")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+}
+
+// A dispenser in lane `z` with one `item`, turned `facing`, that's set off.
+fn dispenses(rig: mut Rig, z: i32, item: str, facing: str = "up") {
+    rig.console("setblock 6 -60 {z} minecraft:dispenser[facing={facing}]\{Items:[\{Slot:0b,id:\"minecraft:{item}\",count:1\}]\}")
+    rig.console("setblock 5 -60 {z} minecraft:redstone_block")
+}
+
+// --- Each way one comes -----------------------------------------------------------------------
+
+fn commanded(rig: mut Rig, trace: mut List<String>) {
+    let came = answer(mut rig, "summon pig 6.5 -60 1.5")
+    check(came.contains("Summoned new Pig"), came)
+    let refused = answer(mut rig, "summon pig 6.5 -60 -0.5")
+    check(refused == "Unable to summon entity", refused)
+    rig.console("execute positioned 8.5 -60 1.5 summon cow run tag @s add made")
+    rig.console("execute positioned 8.5 -60 -0.5 summon cow run say made")
+    let got = heard(mut rig)
+    check(got.join(", ") == "pig command false, pig command true, cow command false, cow command true", "{got}")
+    passes(mut rig, "if entity {at("pig", 1)} if entity @e[type=cow,tag=made]")
+    check(counted(mut rig, String("@e[type=!player]")) == 2, String("what was refused is there"))
+    clear(mut rig, mut trace)
+
+    // What rides and what's ridden, one by one.
+    for z in [2, 3] { rig.console("summon pig 6.5 -60 {mid(z)} \{Passengers:[\{id:\"minecraft:zombie\"\}]\}") }
+    let riders = heard(mut rig)
+    check(riders.join(", ") == "pig command false, zombie command true, pig command true, zombie command false", "{riders}")
+    passes(mut rig, "if entity {at("pig", 2)} unless entity {at("zombie", 2)}")
+    passes(mut rig, "if entity {at("zombie", 3)} unless entity {at("pig", 3)}")
+    passes(mut rig, "as {at("zombie", 3)} unless entity @s[nbt=\{RootVehicle:\{\}\}]")
+    clear(mut rig, mut trace)
+}
+
+fn hatched(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [5, -5] {
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:pig_spawn_egg")
+        rig.send(steve, use_on(BlockPos { x: 6, y: -61, z: z }, 1))
+        let got = hears(mut rig, mut trace, ["pig spawn_egg {z < 0}"], 3)
+        check(got.len() == 2 and got[0] == "1 there", "{got}")
+        check(counted(mut rig, at("pig", z)) == (if z > 0 { 1 } else { 0 }), "the pig of an egg in lane {z}")
+        passes(mut rig, "unless items entity Steve weapon.mainhand *")
+    }
+    for z in [6, -6] { dispenses(mut rig, z, "pig_spawn_egg") }
+    _ = hears(mut rig, mut trace, ["pig spawn_egg false", "pig spawn_egg true"], 10)
+    for z in [6, -6] { passes(mut rig, "unless items block 6 -60 {z} container.* *") }
+    clear(mut rig, mut trace)
+}
+
+fn bred(rig: mut Rig, trace: mut List<String>) {
+    for z in [7, -7] {
+        for x in [6, 8] { rig.console("summon cow {x}.0 -60 {mid(z)} \{InLove:600\}") }
+    }
+    _ = hears(mut rig, mut trace, ["cow breeding false", "cow breeding true", "experience_orb other false", "experience_orb other true"], 400)
+    check(counted(mut rig, half("cow", 1)) == 3 and counted(mut rig, half("cow", -1)) == 2, String("the calves"))
+    let after = quiet(mut rig, mut trace, 40)
+    check(not after.any(|l| l.contains("breeding")), "refused, its parents go on: {after}")
+    clear(mut rig, mut trace)
+}
+
+// What's heard in `n` ticks.
+fn quiet(rig: mut Rig, trace: mut List<String>, n: i32) -> List<String> {
+    rig.tick_n(n)
+    let got = heard(mut rig)
+    trace.extend(got.copy())
+    return got
+}
+
+fn from_spawners(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    let pig = "\{entity:\{id:\"minecraft:pig\"\}\}"
+    for z in [20, -20] {
+        rig.console("setblock 6 -60 {z} minecraft:spawner\{SpawnData:{pig},Delay:2s,MinSpawnDelay:200s,MaxSpawnDelay:200s,SpawnCount:1s,SpawnRange:2s,RequiredPlayerRange:40s,MaxNearbyEntities:6s\}")
+    }
+    _ = hears(mut rig, mut trace, ["pig spawner false", "pig spawner true"], 400)
+    let after = quiet(mut rig, mut trace, 40)
+    check(not after.any(|l| l.contains("spawner")), "a spawner didn't wait: {after}")
+    check(counted(mut rig, half("pig", 1)) == 1 and counted(mut rig, half("pig", -1)) == 0, String("a spawner's pigs"))
+    clear(mut rig, mut trace)
+
+    // A trial spawner, which waits as long after one that was refused and doesn't count it. It works only
+    // where mobs come by themselves, and by day no monster does.
+    steve_to(mut rig, steve, 3.5, 0)
+    rig.console("time set day")
+    rig.console("gamerule spawn_mobs true")
+    for z in [10, -10] {
+        rig.console("setblock 6 -60 {z} minecraft:trial_spawner\{normal_config:\{spawn_potentials:[\{weight:1,data:{pig}\}],total_mobs:2f,simultaneous_mobs:1f,ticks_between_spawn:30,spawn_range:2f\}\}")
+    }
+    _ = hears(mut rig, mut trace, ["pig spawner false", "pig spawner true"], 400)
+    var tries = List<i32>()
+    for tick in 0..80 {
+        rig.tick()
+        let got = heard(mut rig)
+        if got.contains("pig spawner true") { tries.push(tick) }
+        trace.extend(got)
+    }
+    check(tries.len() >= 2 and tries[1] - tries[0] >= 30, "when a refused mob of a trial spawner is asked about again: {tries}")
+    passes(mut rig, String("if data block 6 -60 10 current_mobs[0]"))
+    passes(mut rig, String("unless data block 6 -60 -10 current_mobs[0]"))
+
+    // A bee that's refused stays in its hive, which has had its nectar.
+    rig.console("setblock 6 -60 -14 minecraft:beehive[facing=south]\{bees:[\{entity_data:\{id:\"minecraft:bee\",HasNectar:1b\},ticks_in_hive:2399,min_ticks_in_hive:2400\}]\}")
+    _ = hears(mut rig, mut trace, ["bee other true"], 20)
+    passes(mut rig, String("if block 6 -60 -14 minecraft:beehive[honey_level=1]"))
+    passes(mut rig, String("if data block 6 -60 -14 bees[\{min_ticks_in_hive:600\}]"))
+    passes(mut rig, String("unless data block 6 -60 -14 bees[0].entity_data.HasNectar"))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("time set midnight")
+    clear(mut rig, mut trace)
+}
+
+// `kind` in lanes 8 and -8 with `block` about it, about to turn into `into` with `nbt`: in the first it
+// does and goes, in the other it stays as it is and isn't asked about again.
+fn turns(rig: mut Rig, trace: mut List<String>, kind: str, block: str, nbt: str, into: str) {
+    for z in [8, -8] {
+        tank(mut rig, 6, z, block)
+        rig.console("summon {kind} 6.5 -60 {mid(z)} \{Tags:[\"old\"],PersistenceRequired:1b\}")
+    }
+    rig.tick_n(3)
+    for z in [8, -8] { rig.console("data merge entity {at(kind, z).replace("]", ",limit=1]")} \{{nbt}\}") }
+    let got = hears(mut rig, mut trace, ["{into} conversion false", "{into} conversion true", "{kind} gone discarded"], 60)
+    check(got.filter(|l| l == "{kind} gone discarded").len() == 1, "{kind}: {got}")
+    let after = quiet(mut rig, mut trace, 20)
+    check(not after.any(|l| l.contains("conversion") or l.starts_with("{kind} gone")), "a {kind} asked about again: {after}")
+    check(counted(mut rig, half(into, 1)) == 1 and counted(mut rig, half(into, -1)) == 0, "what a {kind} turned into")
+    check(counted(mut rig, "@e[type={kind},tag=old]") == 1 and counted(mut rig, half(kind, -1)) == 1, "the {kind} that stays")
+}
+
+// A pillar of `block` for a mob to stand in at x and z, glass about it.
+fn tank(rig: mut Rig, x: i32, z: i32, block: str) {
+    rig.console("fill {x - 1} -60 {z - 1} {x + 1} -57 {z + 1} minecraft:glass")
+    rig.console("fill {x} -60 {z} {x} -57 {z} minecraft:{block}")
+}
+
+fn converted(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    let kinds: List<(str, str, str, str)> = [
+        ("zombie", "water", "DrownedConversionTime:1", "drowned"),
+        ("husk", "water", "DrownedConversionTime:1", "zombie"),
+        ("skeleton", "powder_snow", "StrayConversionTime:1", "stray"),
+        ("zombie_villager", "air", "ConversionTime:1", "villager"),
+        ("piglin", "air", "TimeInOverworld:299", "zombified_piglin"),
+        ("hoglin", "air", "TimeInOverworld:299", "zoglin"),
+        ("tadpole", "air", "Age:23999", "frog"),
+    ]
+    for (kind, block, nbt, into) in kinds {
+        turns(mut rig, mut trace, kind, block, nbt, into)
+        if kind == "zombie" { reads(mut rig, "entity @e[tag=old,limit=1] DrownedConversionTime", ": -1") }
+        if kind == "zombie_villager" { reads(mut rig, "entity @e[tag=old,limit=1] ConversionTime", ": -1") }
+        clear(mut rig, mut trace)
+    }
+
+    // A villager a zombie kills, which dies as others do where it may not turn.
+    for z in [8, -8] {
+        rig.console("summon villager 6.5 -60 {mid(z)} \{NoAI:1b\}")
+        rig.console("summon zombie 8.5 -60 {mid(z)} \{NoAI:1b,IsBaby:0b\}")
+        rig.console("damage {at("villager", z).replace("]", ",limit=1]")} 100 minecraft:mob_attack by {at("zombie", z).replace("]", ",limit=1]")}")
+    }
+    let bitten = hears(mut rig, mut trace, ["zombie_villager conversion false", "villager gone discarded", "zombie_villager conversion true", "villager gone killed"], 25)
+    check(bitten.filter(|l| l.contains("conversion")).len() == 2, "{bitten}")
+    check(counted(mut rig, at("zombie_villager", 8)) == 1 and counted(mut rig, at("zombie_villager", -8)) == 0, String("the bitten"))
+    clear(mut rig, mut trace)
+
+    // A pig struck by lightning, which hurts it where it may not turn.
+    for z in [8, -8] {
+        rig.console("summon pig 6.5 -60 {mid(z)} \{NoAI:1b\}")
+        rig.console("summon lightning_bolt 6.5 -60 {mid(z)}")
+    }
+    _ = hears(mut rig, mut trace, ["lightning_bolt command false", "zombified_piglin conversion false", "zombified_piglin conversion true", "pig gone discarded"], 5)
+    check(counted(mut rig, at("zombified_piglin", 8)) == 1 and counted(mut rig, at("pig", 8)) == 0, String("the pig that turned"))
+    check(counted(mut rig, at("zombified_piglin", -8)) == 0 and counted(mut rig, at("pig", -8)) == 1, String("the pig that stayed"))
+    passes(mut rig, "unless entity {at("pig", -8).replace("]", ",nbt=\{Health:10f\}]")}")
+    clear(mut rig, mut trace)
+
+    // A mooshroom sheared by a dispenser and by a player.
+    for z in [8, -8] {
+        rig.console("summon mooshroom 7.5 -60 {mid(z)} \{NoAI:1b\}")
+        dispenses(mut rig, z, "shears", "east")
+    }
+    _ = hears(mut rig, mut trace, ["cow conversion false", "cow conversion true", "mooshroom gone discarded"], 10)
+    check(counted(mut rig, at("mooshroom", 8)) == 0 and counted(mut rig, at("mooshroom", -8)) == 1 and counted(mut rig, half("cow", -8)) == 0, String("the sheared"))
+    clear(mut rig, mut trace)
+    for z in [5, -5] {
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:shears")
+        rig.console("summon mooshroom 6.5 -60 {mid(z)} \{NoAI:1b\}")
+        rig.tick_n(5)
+        _ = heard(mut rig)
+        let shown = rig.clients[steve].seen.len()
+        let cow = rig.clients[steve].seen[shown - 1]
+        rig.send(steve, packet(ServerboundInteract { entity_id: cow, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        let got = hears(mut rig, mut trace, ["cow conversion {z < 0}"], 3)
+        check(got[0] == "1 there", "{got}")
+        check(counted(mut rig, at("mooshroom", z)) == (if z < 0 { 1 } else { 0 }), "a mooshroom sheared in lane {z}")
+    }
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:air")
+    clear(mut rig, mut trace)
+}
+
+// --- Of blocks ----------------------------------------------------------------------------------
+
+// The ID and the health the last `kind` of `got` was shown with, `as`, are those of the one in lane `z`.
+fn as_shown(rig: mut Rig, got: List<String>, kind: str, z: i32, living: bool = true) {
+    let at_row = got.position(|l| l == "{kind} other false") ?? panic("no {kind}: {got}")
+    let told = got[at_row + 1].split(" ")
+    let (most, least) = (u64.parse(told[1])!, u64.parse(told[2])!)
+    let parts = [most >> 32, most, least >> 32, least].map(|n| "{i32.wrap(n)}")
+    let one = at(kind, z).replace("]", ",limit=1]")
+    reads(mut rig, "entity {one} UUID", ": [I; {parts.join(", ")}]")
+    if living { reads(mut rig, "entity {one} Health", ": {told[3]}f") }
+}
+
+fn fallen(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [10, -10] { rig.console("setblock 6 -50 {z} minecraft:sand") }
+    let got = hears(mut rig, mut trace, ["falling_block other false", "falling_block other true"], 5)
+    as_shown(mut rig, got, "falling_block", 10, false)
+    let landed = quiet(mut rig, mut trace, 30)
+    check(landed.join(", ") == "falling_block gone discarded", "{landed}")
+    passes(mut rig, String("if block 6 -60 10 minecraft:sand if block 6 -50 10 minecraft:air if block 6 -50 -10 minecraft:sand"))
+    clear(mut rig, mut trace)
+
+    // TNT that's powered, blown up, and lit by a player.
+    for z in [10, -10] {
+        rig.console("setblock 6 -50 {z} minecraft:tnt")
+        rig.console("setblock 7 -50 {z} minecraft:redstone_block")
+    }
+    let primed = hears(mut rig, mut trace, ["tnt other false", "tnt other true"], 5)
+    as_shown(mut rig, primed, "tnt", 10, false)
+    passes(mut rig, String("if block 6 -50 10 minecraft:air if block 6 -50 -10 minecraft:tnt"))
+    clear(mut rig, mut trace)
+    for z in [12, -12] {
+        rig.console("setblock 6 -50 {z} minecraft:tnt")
+        rig.console("summon creeper 7.5 -50 {mid(z)} \{ignited:1b,Fuse:1s,ExplosionRadius:2b,NoGravity:1b\}")
+    }
+    let blown = hears(mut rig, mut trace, ["tnt other false", "tnt other true", "creeper gone discarded"], 8)
+    check(blown.filter(|l| l.starts_with("tnt other")).len() == 2, "{blown}")
+    passes(mut rig, String("if block 6 -50 12 minecraft:air if block 6 -50 -12 minecraft:tnt"))
+    clear(mut rig, mut trace)
+    for z in [5, -5] {
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("setblock 6 -60 {z} minecraft:tnt")
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:flint_and_steel")
+        rig.send(steve, use_on(BlockPos { x: 6, y: -60, z: z }, 2))
+        let lit = hears(mut rig, mut trace, ["tnt other {z < 0}"], 3)
+        check(lit[0] == "1 there", "{lit}")
+        passes(mut rig, "{if z > 0 { "unless" } else { "if" }} block 6 -60 {z} minecraft:tnt")
+    }
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:air")
+    clear(mut rig, mut trace)
+}
+
+// A golem or a wither of the `blocks` in lane `z`, the last put there by a dispenser over it where it's
+// `dispensed`.
+fn builds(rig: mut Rig, z: i32, blocks: List<(i32, i32, str)>, dispensed: bool) {
+    for (x, y, block) in blocks { rig.console("setblock {x} {y} {z} minecraft:{block}") }
+    if dispensed {
+        rig.console("setblock 6 -57 {z} minecraft:dispenser[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:wither_skeleton_skull\",count:1\}]\}")
+        rig.console("setblock 6 -56 {z} minecraft:redstone_block")
+    }
+}
+
+fn built(rig: mut Rig, trace: mut List<String>) {
+    let all: List<(str, List<(i32, i32, str)>)> = [
+        ("snow_golem", [(6, -60, "snow_block"), (6, -59, "snow_block"), (6, -58, "carved_pumpkin")]),
+        ("iron_golem", [(6, -60, "iron_block"), (5, -59, "iron_block"), (6, -59, "iron_block"), (7, -59, "iron_block"), (6, -58, "carved_pumpkin")]),
+        ("copper_golem", [(6, -60, "copper_block"), (6, -59, "carved_pumpkin")]),
+        ("wither", [(6, -60, "soul_sand"), (5, -59, "soul_sand"), (6, -59, "soul_sand"), (7, -59, "soul_sand"), (5, -58, "wither_skeleton_skull"), (7, -58, "wither_skeleton_skull")]),
+    ]
+    for (kind, blocks) in all {
+        for z in [13, -13] { builds(mut rig, z, blocks, kind == "wither") }
+        let got = hears(mut rig, mut trace, ["{kind} other false", "{kind} other true"], 10)
+        as_shown(mut rig, got, kind, 13)
+        check(counted(mut rig, half(kind, -1)) == 0, "a refused {kind}")
+        for (x, y, block) in blocks {
+            passes(mut rig, "if block {x} {y} -13 minecraft:{block}")
+            if kind != "copper_golem" { passes(mut rig, "if block {x} {y} 13 minecraft:air") }
+        }
+        clear(mut rig, mut trace)
+    }
+}
+
+// --- What's dropped, thrown and placed -------------------------------------------------------------
+
+fn dropped(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [15, -15] {
+        rig.console("setblock 6 -60 {z} minecraft:dirt")
+        rig.console("setblock 6 -60 {z} minecraft:air destroy")
+    }
+    _ = hears(mut rig, mut trace, ["item other false", "item other true"], 1)
+    check(counted(mut rig, half("item", 1)) == 1 and counted(mut rig, half("item", -1)) == 0, String("the dirt"))
+    clear(mut rig, mut trace)
+
+    let shots: List<(str, str)> = [("experience_bottle", "experience_bottle"), ("arrow", "arrow"), ("armor_stand", "armor_stand"), ("firework_rocket", "firework_rocket")]
+    for (item, kind) in shots {
+        for z in [16, -16] { dispenses(mut rig, z, item) }
+        _ = hears(mut rig, mut trace, ["{kind} other false", "{kind} other true"], 10)
+        check(counted(mut rig, half(kind, -1)) == 0, "a refused {kind}")
+        for z in [16, -16] { passes(mut rig, "unless items block 6 -60 {z} container.* *") }
+        if item == "experience_bottle" { _ = hears(mut rig, mut trace, ["experience_orb other false", "experience_bottle gone discarded"], 100) }
+        clear(mut rig, mut trace)
+    }
+
+    for z in [5, -5] {
+        steve_to(mut rig, steve, 4.5, z)
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:snowball 2")
+        rig.send(steve, use_item(3, 0.0f32, -90.0f32))
+        let thrown = hears(mut rig, mut trace, ["snowball other {z < 0}"], 3)
+        check(thrown[0] == "1 there", "{thrown}")
+        rig.send(steve, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        _ = hears(mut rig, mut trace, ["item other {z < 0}"], 3)
+        passes(mut rig, "unless items entity Steve weapon.mainhand *")
+        check(counted(mut rig, half("snowball", z)) == (if z > 0 { 1 } else { 0 }), "a snowball thrown in lane {z}")
+        rig.console("kill @e[type=!player]")
+        rig.tick_n(2)
+        trace.extend(heard(mut rig))
+    }
+    clear(mut rig, mut trace)
+}
+
+fn put_there(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    for z in [18, -18] {
+        steve_to(mut rig, steve, 4.5, z)
+        rig.send(steve, packet(ServerboundChatCommand { command: "gate:put {z}" }, State.Play))
+        _ = hears(mut rig, mut trace, ["pig plugin {z < 0}"], 3)
+        check(counted(mut rig, at("pig", z)) == (if z > 0 { 1 } else { 0 }), "a plugin's pig in lane {z}")
+    }
+    clear(mut rig, mut trace)
+    for z in [28, -40] {
+        rig.console("place template minecraft:igloo/bottom 2 -58 {z}")
+        _ = hears(mut rig, mut trace, ["villager structure {z < 0}", "zombie_villager structure {z < 0}"], 5)
+        check(counted(mut rig, half("villager", z)) == (if z > 0 { 1 } else { 0 }), "a structure's villager from lane {z}")
+    }
+    clear(mut rig, mut trace)
+}
+
+// --- What handlers ask for --------------------------------------------------------------------------
+
+fn asked_for(rig: mut Rig, trace: mut List<String>) {
+    rig.console("summon pig 6.5 -60 24.5 \{NoAI:1b\}")
+    let got = heard(mut rig)
+    check(got.join(", ") == "pig command false, marker plugin false", "{got}")
+    passes(mut rig, "if block 6 -56 24 minecraft:gold_block if entity {at("marker", 24)}")
+    clear(mut rig, mut trace)
+
+    // One for each, a chain that ends.
+    _ = rig.server.take_logs()
+    rig.console("summon marker 6.5 -60 40.5")
+    var told: List<usize> = [heard(mut rig).len()]
+    for _ in 0..30 {
+        rig.tick()
+        told.push(heard(mut rig).len())
+    }
+    var sum = 0usize
+    for n in told { sum += n }
+    check(told[0] == 2 and not told[1..].any(|n| n > 1) and sum == usize(MAX_SPAWN_CHAIN) + 1, "a chain of handlers: {told}")
+    check(counted(mut rig, at("marker", 40)) == i32.wrap(sum), String("the markers of a chain"))
+    let said = rig.server.take_logs().filter(|l| l.message.contains("entity_spawn handlers asked for"))
+    check(said.len() == 1 and said[0].message.starts_with("Skipped 1 "), "{said.map(|l| l.message.copy())}")
+
+    // Many at once, whose own wait for the ticks after, so many a tick.
+    rig.console("summon marker 6.5 -60 41.5")
+    var many: List<usize> = [heard(mut rig).len()]
+    for _ in 0..4 {
+        rig.tick()
+        many.push(heard(mut rig).len())
+    }
+    check(many == [301, LATE_SPAWNS, 300 - LATE_SPAWNS, 0, 0], "300 at once and one for each: {many}")
+    clear(mut rig, mut trace)
+
+    // By way of another event: each pig is hurt as it comes, and one more comes for each that's hurt.
+    _ = rig.server.take_logs()
+    rig.console("summon pig 6.5 -60 42.5 \{NoAI:1b\}")
+    var hurt: List<usize> = [heard(mut rig).len()]
+    for _ in 0..30 {
+        rig.tick()
+        hurt.push(heard(mut rig).len())
+    }
+    var pigs = 0usize
+    for n in hurt { pigs += n }
+    check(hurt[0] == 1 and not hurt[1..].any(|n| n > 1) and pigs == usize(MAX_SPAWN_CHAIN) / 2 + 1, "a chain through entity_damage: {hurt}")
+    let warned = rig.server.take_logs().filter(|l| l.message.contains("entity_spawn handlers asked for"))
+    // The last one's hurt and glow, which `clear` looks for.
+    rig.console("effect give @e[type=pig] minecraft:glowing 300")
+    check(warned.len() == 1 and warned[0].message.starts_with("Skipped 2 "), "{warned.map(|l| l.message.copy())}")
+    trace.push("{told} {many} {hurt}")
+    clear(mut rig, mut trace)
+}
+
+// --- What goes, and what's neither -------------------------------------------------------------------
+
+fn went(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    steve_to(mut rig, steve, 3.5, 26)
+    clear(mut rig, mut trace)
+    let killed: List<(str, str)> = [("pig", "\{NoAI:1b\}"), ("item", "\{Item:\{id:\"minecraft:stick\"\}\}"), ("oak_boat", "\{\}"), ("minecart", "\{\}"), ("armor_stand", "\{\}"), ("end_crystal", "\{\}"), ("arrow", "\{\}"), ("ender_dragon", "\{NoAI:1b\}")]
+    for (kind, nbt) in killed {
+        rig.console("summon {kind} 6.5 -60 30.5 {nbt}")
+        rig.console("kill @e[type={kind}]")
+        let got = hears(mut rig, mut trace, ["{kind} gone killed"], 210)
+        check(got.filter(|l| l.contains(" gone ") and l.starts_with(kind)).len() == 1, "{kind}: {got}")
+        clear(mut rig, mut trace)
+    }
+    // One no player is near.
+    rig.console("summon zombie 6.5 200 30.5")
+    let far = hears(mut rig, mut trace, ["zombie gone discarded"], 5)
+    check(far.len() == 2, "{far}")
+    // One that falls out of the world is killed.
+    rig.console("summon pig 6.5 -200 30.5")
+    _ = hears(mut rig, mut trace, ["pig gone killed"], 60)
+    clear(mut rig, mut trace)
+}
+
+// Steve leaves on a horse and comes back on it, and a pig goes through to the Nether and back.
+fn neither(rig: mut Rig, trace: mut List<String>, steve: usize) -> usize {
+    steve_to(mut rig, steve, 4.5, 30)
+    rig.console("summon horse 6.5 -60 30.5 \{NoAI:1b,Tame:1b\}")
+    rig.console("summon pig 8.5 -60 32.5 \{NoAI:1b,Tags:[\"goes\"]\}")
+    rig.console("ride Steve mount @e[type=horse,limit=1]")
+    rig.tick_n(3)
+    trace.extend(heard(mut rig))
+    rig.console("execute in minecraft:the_nether run tp @e[tag=goes] 4.5 120 4.5")
+    rig.tick_n(2)
+    passes(mut rig, "in minecraft:the_nether positioned 4 120 4 if entity @e[tag=goes,distance=..3]")
+    rig.console("execute in minecraft:overworld run tp @e[tag=goes] 8.5 -60 32.5")
+    closed(mut rig, steve)
+    check(counted(mut rig, String("@e[type=horse]")) == 0, String("the horse stayed"))
+    let back = rig.join("Steve")
+    rig.accept_pending(back)
+    rig.tick_n(3)
+    check(counted(mut rig, String("@e[type=horse]")) == 1, String("the horse came back"))
+    let got = heard(mut rig)
+    check(got.is_empty(), "what goes with a player or through a portal: {got}")
+    clear(mut rig, mut trace)
+    return back
+}
+
+// Mobs that come by themselves, about a player at night, till some came to either side.
+fn natural(rig: mut Rig, trace: mut List<String>, steve: usize) {
+    steve_to(mut rig, steve, 0.5, 0)
+    // Whether monsters come goes by both rules as `spawn_monsters` was last set.
+    for c in ["gamerule spawn_mobs true", "gamerule spawn_monsters false", "gamerule spawn_monsters true"] { rig.console(String(c)) }
+    var got = List<String>()
+    for _ in 0..600 {
+        rig.tick()
+        got.extend(heard(mut rig))
+        if got.contains("zombie natural false") and got.any(|l| l.ends_with(" natural true")) { break }
+    }
+    rig.console("gamerule spawn_mobs false")
+    check(got.contains("zombie natural false") and got.any(|l| l.ends_with(" natural true")), "nothing came by itself: {got}")
+    // What they shot or dropped as well.
+    let came = got.filter(|l| l.ends_with(" false")).len()
+    let went_off = got.filter(|l| l.contains(" gone ")).len()
+    check(counted(mut rig, String("@e[type=!player]")) == i32.wrap(came) - i32.wrap(went_off), "{came} came and {went_off} went: {got}")
+    trace.extend(got)
+    clear(mut rig, mut trace)
+}
+
+fn session(rig: mut Rig) -> List<String> {
+    var trace = List<String>()
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set midnight", "difficulty hard"] { rig.console(String(c)) }
+    let steve = rig.join("Steve")
+    rig.clients[steve].listening = true
+    steve_to(mut rig, steve, 0.5, 0)
+    rig.console("gamemode survival Steve")
+    rig.console("effect give Steve minecraft:resistance infinite 4 true")
+    load_nether(mut rig)
+    rig.tick_n(20)
+    clear(mut rig, mut trace)
+    commanded(mut rig, mut trace)
+    hatched(mut rig, mut trace, steve)
+    bred(mut rig, mut trace)
+    from_spawners(mut rig, mut trace, steve)
+    converted(mut rig, mut trace, steve)
+    fallen(mut rig, mut trace, steve)
+    built(mut rig, mut trace)
+    dropped(mut rig, mut trace, steve)
+    put_there(mut rig, mut trace, steve)
+    asked_for(mut rig, mut trace)
+    went(mut rig, mut trace, steve)
+    let back = neither(mut rig, mut trace, steve)
+    natural(mut rig, mut trace, back)
+    return trace
+}
+
+// --- Replays --------------------------------------------------------------------------------
+
+fn recorded(dir: String) {
+    set_workers(case_workers())
+    let home = join(dir.copy(), "recorded")
+    make_dir_all(home.copy())!
+    copy_dir_all(join(dir.copy(), "plugins"), join(home.copy(), "plugins"))!
+    let net = Net.new()!
+    var link = Link.record(net)
+    let (vanilla, host) = load_vanilla_data_for(host_of("gate", home, home, mut link))
+    var server = open_server_on(vanilla, link, join(home.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // Steve comes back as they left. A replay reads that from the log.
+    let players = join(home.copy(), "world/players/data")
+    make_dir_all(players.copy())!
+    rig.server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(PlayerFiles { folder: players.copy() }))
+    rig.server.open_saving(PlayerFiles { folder: players }, join(home.copy(), "world"))
+    rig.server.reseed_levels(0, 2896)
+    let trace = session(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write_text(join(dir.copy(), "spawns.txt"), trace.join("\n"))!
+    write(join(dir.copy(), "spawns.log"), rig.server.take_log())!
+}
+
+fn replayed(dir: String) {
+    set_workers(case_workers())
+    let home = join(dir.copy(), "recorded")
+    var link = Link.replay(read(join(dir.copy(), "spawns.log"))!)!
+    let (vanilla, host) = load_vanilla_data_for(host_of("gate", home, join(home.copy(), "replay-universe"), mut link, true))
+    var replay = open_server_on(vanilla, link, join(home.copy(), "replay"), true, false)
+    replay.install_plugins(host)
+    replay.reseed_levels(0, 2896)
+    let report = replay.replay_all()
+    check(report.same(), "replayed: {report.to_string()}")
+}
+
+// --- Split owners --------------------------------------------------------------------------
+
+const APART: i32 = 2000
+
+// Two players far apart on a server split by region, with the plugin `id`: on 1 worker with nothing at
+// once, and with live actors on 4.
+fn apart(dir: String, id: str) -> (Rig, usize, usize) {
+    let threads = case_workers()
+    set_workers(threads)
+    var tape = LiveInputs {}
+    let (vanilla, host) = load_vanilla_data_for(host_of(id, dir, join(dir.copy(), "split-{threads}"), mut tape))
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir.copy(), "split-world-{threads}"), true)
+    server.install_plugins(host)
+    if threads > 1 { server.enable_live_actors() } else { server.split_entities_for_test() }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let west = rig.join("West")
+    let east = rig.join("East")
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set midnight", "gamemode creative West", "gamemode creative East"] { rig.console(String(c)) }
+    rig.console("tp West 0.5 -60 0.5")
+    rig.console("tp East {APART}.5 -60 0.5")
+    for c in [west, east] { rig.accept_pending(c) }
+    rig.tick_n(20)
+    let from = rig.game_time()
+    rig.server.reseed_levels(i64(from) + 2, 2896)
+    rig.tick_n(3)
+    let (regions, _) = rig.server.lockstep_region_counts()
+    check(regions == 2, "{regions} regions")
+    _ = heard(mut rig)
+    return (rig, west, east)
+}
+
+// What comes and goes in the turns of mobs in both regions at once, and of what's ticked beside them.
+fn split(dir: String) {
+    let threads = case_workers()
+    let (made, west, east) = apart(dir.copy(), "gate")
+    var rig = made
+    for c in [west, east] { rig.clients[c].play_bytes = some([]) }
+    for x in [APART, 0] {
+        for z in [16, -16] {
+            rig.console("summon slime {x + 6}.5 -60 {mid(z)} \{Size:3,Health:1f,Fire:200s\}")
+            rig.console("summon chicken {x + 9}.5 -60 {mid(z)} \{EggLayTime:3,NoAI:0b\}")
+            rig.console("summon pig {x + 12}.5 -60 {mid(z)} \{NoAI:1b,Health:1f,Fire:200s\}")
+            tank(mut rig, x + 2, z, "water")
+            rig.console("summon zombie {x + 2}.5 -60 {mid(z)} \{DrownedConversionTime:5\}")
+            rig.console("setblock {x + 6} -50 {z + 3} minecraft:sand")
+            rig.console("setblock {x + 9} -50 {z + 3} minecraft:tnt")
+            rig.console("setblock {x + 10} -50 {z + 3} minecraft:redstone_block")
+            rig.console("setblock {x + 6} -60 {z + 6} minecraft:spawner\{SpawnData:\{entity:\{id:\"minecraft:zombie\"\}\},Delay:5s,MinSpawnDelay:200s,MaxSpawnDelay:200s,SpawnCount:2s,SpawnRange:2s,RequiredPlayerRange:40s,MaxNearbyEntities:6s\}")
+        }
+    }
+    var trace = List<String>()
+    for tick in 0..60 {
+        rig.tick()
+        trace.push("tick {tick}: {heard(mut rig).join(", ")}")
+    }
+    let told = trace.join(", ")
+    for want in ["slime other false", "slime other true", "item other false", "item other true", "pig gone killed", "slime gone killed", "drowned conversion false", "drowned conversion true", "zombie gone discarded", "falling_block other false", "falling_block other true", "tnt other true", "zombie spawner false", "zombie spawner true"] {
+        check(told.split(want).len() >= 3, "{threads} workers: no {want} in both regions:\n{trace.join("\n")}")
+    }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for c in [west, east] {
+        if let sent = rig.clients[c].play_bytes {
+            for (id, body) in sent { trace.push("{rig.clients[c].name} {names[usize.wrap(id)]} {sha256(body)}") }
+        }
+    }
+    let (a, b) = rig.server.peek_level_random_for_test(0)
+    trace.push("level random {a} {b}")
+    write_text(join(dir, "split-{threads}.txt"), trace.join("\n"))!
+    stopped(mut rig)
+}
+
+// Mobs that die in both regions, heard of by a plugin that hears nothing else: the regions stay sealed as
+// they tick. With the plugin off nothing's noted.
+fn mourned(dir: String) {
+    let (made, west, east) = apart(dir, "mourns")
+    var rig = made
+    let (at_west, at_east) = (rig.clients[west].id, rig.clients[east].id)
+    for x in [APART, 0] { rig.console("summon pig {x + 6}.5 -60 6.5 \{NoAI:1b,Health:1f,Fire:200s\}") }
+    var got = List<String>()
+    for tick in 0..50 {
+        rig.tick()
+        check(rig.server.entities_told_for_test(0) == (false, true, 0), "what's told in tick {tick}: {rig.server.entities_told_for_test(0)}")
+        check(rig.server.mob_home_sealed(0, at_west) and rig.server.mob_home_sealed(0, at_east), "not sealed in tick {tick}, after {got}")
+        got.extend(heard(mut rig))
+    }
+    check(got.contains("pig killed at false") and got.contains("pig killed at true"), "{got}")
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    rig.console("summon item 6.5 -60 6.5 \{Item:\{id:\"minecraft:stick\"\}\}")
+    rig.tick_n(3)
+    rig.console("kill @e[type=item]")
+    check(rig.server.entities_told_for_test(0) == (false, false, 0), "told with nobody to hear it: {rig.server.entities_told_for_test(0)}")
+    stopped(mut rig)
+}
+
+// --- Chunks ----------------------------------------------------------------------------------
+
+// Vanilla's data on an Overworld of plains, which come with animals.
+fn plains(v: Vanilla) -> Vanilla {
+    var props = ServerProperties.defaults()
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let seed = 20261224i64
+    var gen = WorldGenSettings.new_world(seed, false, String("minecraft:normal"))
+    gen.dimensions.insert("minecraft:overworld", parse(#"{type:"minecraft:overworld",generator:{type:"minecraft:noise",settings:"minecraft:overworld",biome_source:{type:"minecraft:fixed",biome:"minecraft:plains"}}}"#)!)
+    var world = World.load(props, seed, v.registries.copy(), v.chat_types.copy(), gen.dimensions, none, v.lang.copy())!
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    return Vanilla {
+        registries: v.registries.copy(),
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: v.advancements.copy(),
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+// Ticks till the chunks from 60 to 67 by -4 to 3 are loaded, or till none is.
+fn until_loaded(rig: mut Rig, loaded: bool) {
+    for _ in 0..4000 {
+        rig.tick()
+        rig.wait_step()
+        var there = 0
+        for (x, z) in [(960, -64), (1087, -64), (960, 63), (1087, 63), (1024, 0)] {
+            if answer(mut rig, "execute if loaded {x} 0 {z}").contains("Test passed") { there += 1 }
+        }
+        if there == (if loaded { 5 } else { 0 }) { return }
+    }
+    panic("the chunks never were {if loaded { "loaded" } else { "gone" }}")
+}
+
+// The animals new chunks come with are asked about; those that come back with a saved chunk aren't, nor
+// are they told of as it goes.
+fn generated(dir: String) {
+    set_workers(case_workers())
+    var tape = LiveInputs {}
+    let (v, host) = load_vanilla_data_for(host_of("gate", dir, join(dir.copy(), "generated"), mut tape))
+    let net = Net.new()!
+    var server = open_server(plains(v), net, RsaKey.generate(1024), join(dir, "generated-world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs true")
+    rig.console("tick freeze")
+    rig.console("forceload add 960 -64 1087 63")
+    until_loaded(mut rig, true)
+    rig.tick_n(5)
+    let got = heard(mut rig)
+    // Animals, and the carts of a mineshaft beneath them.
+    let came = got.filter(|l| l.ends_with(" chunk_generation false") or l.ends_with(" structure false")).len()
+    let refused = got.filter(|l| l.ends_with(" chunk_generation true") or l.ends_with(" structure true")).len()
+    check(got.any(|l| l.ends_with(" chunk_generation false")) and refused > 0 and came + refused == got.len(), "what 64 chunks came with: {got}")
+    let here = "x=900,y=-64,dx=250,dy=383"
+    let (south, north) = (counted(mut rig, "@e[{here},z=0.01,dz=130]"), counted(mut rig, "@e[{here},z=-130,dz=129]"))
+    check(south == i32.wrap(came) and north == 0, "{came} came and {refused} didn't, {south} and {north} are there: {got}")
+    for c in ["gamerule spawn_mobs false", "tick unfreeze", "forceload remove all"] { rig.console(String(c)) }
+    until_loaded(mut rig, false)
+    let gone = heard(mut rig).filter(|l| l.contains(" gone "))
+    check(gone.is_empty(), "told of as their chunks went: {gone}")
+    rig.console("tick freeze")
+    rig.console("forceload add 960 -64 1087 63")
+    until_loaded(mut rig, true)
+    rig.tick_n(5)
+    let again = heard(mut rig)
+    check(again.is_empty(), "asked about as they came back: {again}")
+    check(counted(mut rig, "@e[{here},z=0.01,dz=130]") > 0, String("nothing came back"))
+    stopped(mut rig)
+}
+
+// --- A plugin that does nothing ---------------------------------------------------------------
+
+// What's left of a crowd that breeds, shoots, lays, dies and spawns, with the plugin in `dir` or with none,
+// its mobs split by region where `by_region` is.
+fn crowds(dir: String, plugins: bool, by_region: bool) {
+    set_workers(case_workers())
+    var tape = LiveInputs {}
+    let name = "crowd-{plugins}-{by_region}-{case_workers()}"
+    let world = join(dir.copy(), "{name}-world")
+    let more: List<String> = [
+        "gamerule spawn_mobs true", "summon cow -20 -60 4 \{InLove:600\}", "summon cow -21 -60 4 \{InLove:600\}",
+        "setblock -20 -60 -12 minecraft:spawner\{SpawnData:\{entity:\{id:\"minecraft:zombie\"\}\},Delay:5s,MinSpawnDelay:20s,MaxSpawnDelay:40s,SpawnCount:2s,SpawnRange:2s,RequiredPlayerRange:40s,MaxNearbyEntities:12s\}",
+        "summon skeleton 18 -60 14", "summon iron_golem 22 -60 14", "summon chicken -4 -60 14 \{EggLayTime:9\}",
+        "summon zombie 20 -60 -14 \{DrownedConversionTime:20\}", "summon witch 24 -60 -4",
+    ]
+    let left = if plugins {
+        let (vanilla, host) = load_vanilla_data_for(host_of("idle", dir, join(dir.copy(), "idle"), mut tape))
+        scene(vanilla, world, some(host), by_region, more)
+    } else {
+        scene(load_vanilla_data(), world, none, by_region, more)
+    }
+    write_text(join(dir, "{name}.txt"), left.join("\n"))!
+}
+
+fn left_alone(dir: String) {
+    for (unheard, hears_all, by_region, threads) in [("CALCITE_SPAWNS_SPLIT_UNHEARD", "CALCITE_SPAWNS_SPLIT_HEARD", true, 1usize), ("CALCITE_SPAWNS_SPLIT_UNHEARD", "CALCITE_SPAWNS_SPLIT_HEARD", true, 4usize), ("CALCITE_SPAWNS_WHOLE_UNHEARD", "CALCITE_SPAWNS_WHOLE_HEARD", false, 4usize)] {
+        for key in [unheard, hears_all] { run_child_on("plugin_spawn_events", key, dir.copy(), threads, true) }
+        let tail = "{by_region}-{threads}.txt"
+        same_run(text_of(dir, "crowd-false-{tail}"), text_of(dir, "crowd-true-{tail}"), "split {by_region} on {threads} workers, with no plugin and with one that does nothing")
+    }
+}
+
+fn text_of(dir: String, name: String) -> List<String> {
+    let text = read_text(join(dir.copy(), name.copy()))! ?? panic("{name} isn't text")
+    return text.split("\n")
+}
+
+// A new folder with just the plugin `id` of those in `built`.
+fn just(built_in: String, id: str) -> String {
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    for file in ["{id}.toml", "{id}.wasm", "{id}.{native_ext()}"] {
+        let from = join(built_in.copy(), "plugins/{file}")
+        if exists(from.copy()) { copy(from, join(dir.copy(), "plugins/{file}"))! }
+    }
+    return dir
+}
+
+pub fn main() {
+    let cases: List<(str, fn(String))> = [
+        ("CALCITE_SPAWNS_RECORD", recorded), ("CALCITE_SPAWNS_REPLAY", replayed), ("CALCITE_SPAWNS_SPLIT", split), ("CALCITE_SPAWNS_MOURNED", mourned), ("CALCITE_SPAWNS_GENERATED", generated),
+    ]
+    for (key, case) in cases {
+        if let dir = variable(key) {
+            case(dir)
+            return
+        }
+    }
+    for (key, plugins, by_region) in [("CALCITE_SPAWNS_SPLIT_HEARD", true, true), ("CALCITE_SPAWNS_SPLIT_UNHEARD", false, true), ("CALCITE_SPAWNS_WHOLE_HEARD", true, false), ("CALCITE_SPAWNS_WHOLE_UNHEARD", false, false)] {
+        if let dir = variable(key) {
+            crowds(dir, plugins, by_region)
+            return
+        }
+    }
+
+    let prebuilt = variable("CALCITE_SPAWNS_FIXTURES")
+    let publish = "CALCITE_BUILD_SPAWNS_FIXTURES"
+    var seen = Map<String, List<String>>()
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["gate", "idle", "mourns"]) {
+        let made = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(made.copy(), "plugins"))!
+        } else {
+            for (id, code) in [("gate", GATE), ("idle", IDLE), ("mourns", MOURNS)] {
+                check(build_plugin(made.copy(), id, String(code), "\"events\", \"world_write\", \"commands\"", runtime == "wasm", "1.20"), "building {id} needs calx")
+            }
+        }
+        if published(made.copy(), publish, runtime) { continue }
+        let dir = just(made, "gate")
+        // On Wasmtime all of it has to come out as it did natively, so the split on 4 workers is
+        // enough there.
+        var runs: List<(str, usize)> = [("CALCITE_SPAWNS_SPLIT", 4), ("CALCITE_SPAWNS_RECORD", 4), ("CALCITE_SPAWNS_REPLAY", 1)]
+        if runtime == "native" { runs.extend([("CALCITE_SPAWNS_SPLIT", 1), ("CALCITE_SPAWNS_GENERATED", 4)]) }
+        for (key, threads) in runs { run_child_on("plugin_spawn_events", key, dir.copy(), threads, true) }
+        for (name, file) in [("spawns", "spawns.txt"), ("split", "split-4.txt")] {
+            let got = text_of(dir, String(file))
+            if let natively = seen.find(String(name)) { same_run(natively, got, "{name}, natively and on Wasmtime") }
+            seen.insert(String(name), got)
+        }
+        if runtime == "native" { same_run(text_of(dir, "split-1.txt"), seen["split"], String("split, on 1 worker and on 4")) }
+        remove_dir_all(dir)!
+        // The server does the same for either runtime where nothing's asked of it, so once is enough.
+        if runtime == "native" {
+            for threads in [1usize, 4usize] { run_child_on("plugin_spawn_events", "CALCITE_SPAWNS_MOURNED", just(made, "mourns"), threads) }
+            let still = just(made, "idle")
+            left_alone(still)
+            remove_dir_all(still)!
+        }
+        remove_dir_all(made)!
+        println("{runtime}: {seen["spawns"].len()} heard, recorded, replayed and split")
+    }
+    println("ok")
+}

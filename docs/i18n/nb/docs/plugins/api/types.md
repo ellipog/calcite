@@ -613,16 +613,16 @@ Hvorfor en entitet spawnet.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `natural` | 0 | Naturlig spawning. |
+| `natural` | 0 | Naturlig spawning, medregnet patruljer, phantoms, beleiringer, katter og omreisende handelsmenn. |
 | `spawner` | 1 | En spawner eller trial spawner. |
 | `spawn_egg` | 2 | Et spawnegg. |
-| `breeding` | 3 | Avl. |
+| `breeding` | 3 | Avl, klekking, eller en shulker eller allay som lager en til. |
 | `command` | 4 | En kommando. |
 | `plugin` | 5 | En plugin. |
-| `chunk_generation` | 6 | Generering av chunker. |
-| `structure` | 7 | En struktur. |
+| `chunk_generation` | 6 | Generering av chunker, medregnet strukturene i dem. |
+| `structure` | 7 | En struktur som settes inn i verdenen, for eksempel med `/place`. |
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
-| `other` | 9 | Andre årsaker. |
+| `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
 
 ### WorldgenStage
 

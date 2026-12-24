@@ -184,7 +184,7 @@ import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDA
 import world.light.{CompactLayer, CompactLight, LightStates, SkySources, expand_compact_layer}
 import world.mob.{ChestAt, GoalAnswer, GoalCalls, Mob, MobLight, bed_wake, held_name}
 import world.paths.{PathTypeCache}
-import world.block_rules.{BlockRuleCalls, BlockRules, NeighborAsk, PowerAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
+import world.block_rules.{BlockMakes, BlockRuleCalls, BlockRules, MakeAnswer, NeighborAsk, PowerAsk, RULE_NEIGHBOR, RULE_RANDOM_TICK, RandomTickAsk, RuleAction, RuleAsk, RuleCall, RuleSkips}
 import world.goals.{Grazed, PluginGoal}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.entity_facts.{AMBIENT, CREATURE, MONSTER}
@@ -3238,8 +3238,12 @@ pub enum Dropped {
     HeartBroken((i64, i64), i32)
     HeartBlown((i64, i64), Damage)
     /// Reserves an entity ID for `FallingBlockEntity.fall` ahead of `setBlockAndUpdate`, so items
-    /// popped when the block is removed take IDs after the falling block (CAL-1421).
-    ReserveFalling
+    /// popped when the block is removed take IDs after the falling block (CAL-1421); or has the ID and
+    /// the seed plugins were shown it with (CAL-2896).
+    ReserveFalling((i32, i64)?)
+    /// The entity ID and the seed plugins were shown the golem or the wither with that's built next
+    /// (CAL-2896).
+    Built(i32, i64)
     /// A falling block, the block x, y, z falling as `state` (CAL-243), hurting what it lands on
     /// by so much a block fallen and at most, where it does, `setHurtsEntities`.
     Falling(i32, i32, i32, u32, (f32, i32)?)
@@ -3292,6 +3296,8 @@ pub struct Primed {
     /// Whether a dispenser put it there, whose `ENTITY_PLACE` it makes in place of `PRIME_FUSE`
     /// (CAL-654).
     pub dispensed: bool = false
+    /// The entity ID and the seed plugins were shown it with (CAL-2896).
+    pub given: (i32, i64)? = none
 }
 
 /// Row-cached live chunk handle held across contiguous `x` iterations of `fill_command`.
@@ -4717,6 +4723,14 @@ pub struct Level {
     neighbour_hooks: bool = false
     pub physics_events: bool = false
     pub wire_power_events: bool = false
+    /// Whether plugins are asked before a block of it falls or its TNT's primed, `entity_spawn`; never
+    /// on a worker's or a dry run's view of it (CAL-2896).
+    pub spawn_events: bool = false
+    // The TNT `may_prime` asked about that isn't primed yet, and its block: more than one where taking
+    // the first one's block primes another.
+    prime_told: List<((i32, i32, i32), Primed)> = []
+    // The entity ID and the seed `may_build` just showed plugins what's being built with.
+    built_told: (i32, i64)? = none
     power_claimed: bool = false
     /// What calls the claimed ops, which the network sets on a live level with claims while a
     /// phase of the tick runs; none otherwise, and always on a worker's or a dry run's view of it
@@ -7035,6 +7049,35 @@ impl Level {
     pub fn set_physics_events(mut self, listening: bool) {
         self.physics_events = listening
         self.neighbour_hooks = self.rule_claims.on or listening
+    }
+
+    // What plugins say of what the level is about to make of its block at `x`, `y`, `z` (CAL-2896).
+    fn ask_make(self, x: i32, y: i32, z: i32, makes: BlockMakes) -> MakeAnswer {
+        let calls = self.rule_calls else return MakeAnswer.Unasked
+        let here = unsafe { u64(addr_of(self).addr()) }
+        return calls.ask_make(here, x, y, z, makes)
+    }
+
+    // What plugins were shown what's built with, dropped ahead of it.
+    fn drop_told(mut self) {
+        if let (id, seed) = self.built_told.take() {
+            self.dropped.push(Dropped.Built(id, seed))
+            self.dropped_heard.push(self.events.len())
+        }
+    }
+
+    // The TNT at `x`, `y`, `z` primed as `prime_tnt` primes it, its turn drawn, and its fuse where it's
+    // `short`.
+    fn primed_at(mut self, x: i32, y: i32, z: i32, owner: (i64, i64)?, short: bool) -> Primed {
+        let turn = if not short and self.drawn_tnt_at < self.drawn_tnt_turns.len() {
+            let drawn = self.drawn_tnt_turns[self.drawn_tnt_at]
+            self.drawn_tnt_at += 1
+            drawn
+        } else {
+            self.next_double()
+        }
+        let fuse: i32? = if short { some(short_fuse(DEFAULT_FUSE, mut self)) } else { none }
+        return Primed { x: f64(x) + 0.5, y: f64(y), z: f64(z) + 0.5, turn: turn, owner: owner, fuse: fuse }
     }
 
     pub fn set_wire_power_events(mut self, enabled: bool) {
@@ -13430,7 +13473,7 @@ impl Level {
     pub fn only_deferrable_drops_from(self, from: usize) -> bool {
         for i in from..self.dropped.len() {
             let deferrable = match self.dropped[i] {
-                Dropped.ReserveFalling => true,
+                Dropped.ReserveFalling(_) => true,
                 Dropped.Falling(_, _, _, _, _) => true,
                 Dropped.Item(_, _, _, _) => true,
                 _ => false,
@@ -13714,13 +13757,13 @@ impl Level {
             if last_st_blk == t.kind and (below == AIR_STATE or falling_free(f, below)) and t.y >= min_y {
                 let falls = if last_waterlog { f.try_bool(state, String("waterlogged"), false) } else { state }
                 let left = if last_waterlog and f.is_water(state) { f.default_state(f.ids.water) } else { AIR_STATE }
-                self.begin_fall()
+                let hurts: (f32, i32)? = if last_anvil { some((2.0f32, 40)) } else { none }
+                if not self.begin_fall(t.x, t.y, t.z, falls, hurts) { continue }
                 if got_fast and left == AIR_STATE and fast_write_env and last_plain_rem and last_st_no_be and last_st_poi_air {
                     _ = self.set_plain_falling_block_fast(f, t.x, t.y, t.z, fast_li, k, AIR_STATE, 0)
                 } else {
                     _ = self.set_block_limited(t.x, t.y, t.z, left, 3, UPDATE_LIMIT)
                 }
-                let hurts: (f32, i32)? = if last_anvil { some((2.0f32, 40)) } else { none }
                 self.fall_block(t.x, t.y, t.z, falls, hurts)
                 if self.has_events() or self.queue.waiting() {
                     break
@@ -36699,20 +36742,24 @@ impl BlockLevel for Level {
         if not self.tnt_explodes {
             return false
         }
-        let (tx, ty, tz) = (f64(x) + 0.5, f64(y), f64(z) + 0.5)
-        let turn = if not short and self.drawn_tnt_at < self.drawn_tnt_turns.len() {
-            let drawn = self.drawn_tnt_turns[self.drawn_tnt_at]
-            self.drawn_tnt_at += 1
-            drawn
-        } else {
-            self.next_double()
-        }
-        var fuse: i32? = none
-        if short {
-            fuse = some(short_fuse(DEFAULT_FUSE, mut self))
-        }
-        self.dropped.push(Dropped.Tnt(Primed { x: tx, y: ty, z: tz, turn: turn, owner: owner, fuse: fuse }))
+        if self.spawn_events and not self.prime_told.any(|t| t.0 == (x, y, z)) and not self.may_prime(x, y, z, owner, short) { return false }
+        let told = self.prime_told.position(|t| t.0 == (x, y, z))
+        let primed = if let i = told { self.prime_told.remove(i).1 } else { self.primed_at(x, y, z, owner, short) }
+        self.dropped.push(Dropped.Tnt(primed))
         self.dropped_heard.push(self.events.len())
+        return true
+    }
+
+    fn may_prime(mut self, x: i32, y: i32, z: i32, owner: (i64, i64)?, short: bool) -> bool {
+        if not self.spawn_events or not self.tnt_explodes { return true }
+        if let i = self.prime_told.position(|t| t.0 == (x, y, z)) { _ = self.prime_told.remove(i) }
+        var p = self.primed_at(x, y, z, owner, short)
+        match self.ask_make(x, y, z, BlockMakes.Tnt(p.turn, owner, p.fuse)) {
+            MakeAnswer.Refused => return false,
+            MakeAnswer.Made(id, seed) => p.given = some((id, seed)),
+            MakeAnswer.Unasked => {},
+        }
+        self.prime_told.push(((x, y, z), p))
         return true
     }
 
@@ -36742,9 +36789,18 @@ impl BlockLevel for Level {
         return self.spread_vines
     }
 
-    fn begin_fall(mut self) {
-        self.dropped.push(Dropped.ReserveFalling)
+    fn begin_fall(mut self, x: i32, y: i32, z: i32, state: u32, hurts: (f32, i32)?) -> bool {
+        var given: (i32, i64)? = none
+        if self.spawn_events {
+            match self.ask_make(x, y, z, BlockMakes.Falling(state, hurts)) {
+                MakeAnswer.Refused => return false,
+                MakeAnswer.Made(id, seed) => given = some((id, seed)),
+                MakeAnswer.Unasked => {},
+            }
+        }
+        self.dropped.push(Dropped.ReserveFalling(given))
         self.dropped_heard.push(self.events.len())
+        return true
     }
 
     fn fall_block(mut self, x: i32, y: i32, z: i32, state: u32, hurts: (f32, i32)?) {
@@ -37320,12 +37376,25 @@ impl BlockLevel for Level {
         return true
     }
 
+    fn may_build(mut self, which: usize, x: f64, y: f64, z: f64, yaw: f32) -> bool {
+        self.built_told = none
+        if not self.spawn_events { return true }
+        match self.ask_make(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), BlockMakes.Built(which, (x, y, z), yaw)) {
+            MakeAnswer.Refused => return false,
+            MakeAnswer.Made(id, seed) => self.built_told = some((id, seed)),
+            MakeAnswer.Unasked => {},
+        }
+        return true
+    }
+
     fn build_golem(mut self, kind: i32, x: f64, y: f64, z: f64) {
+        self.drop_told()
         self.dropped.push(Dropped.Golem(kind, x, y, z))
         self.dropped_heard.push(self.events.len())
     }
 
     fn build_wither(mut self, x: f64, y: f64, z: f64, yaw: f32) {
+        self.drop_told()
         self.dropped.push(Dropped.Wither(x, y, z, yaw))
         self.dropped_heard.push(self.events.len())
     }

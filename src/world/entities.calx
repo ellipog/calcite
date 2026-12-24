@@ -2483,6 +2483,12 @@ pub struct Entities {
     /// of each taken out since the last barrier and whether it was destroyed (CAL-2714).
     pub tell_removed: bool = false
     pub removed: List<((i64, i64), bool)> = List<((i64, i64), bool)>()
+    /// Whether plugins hear of what goes for good, `entity_remove`, and what went since they last
+    /// heard, in order (CAL-2896).
+    pub tell_gone: bool = false
+    pub gone_told: List<GoneTold> = List<GoneTold>()
+    /// The entity `remove` takes out next as killed, `RemovalReason.KILLED`, whose body doesn't say so.
+    pub killing: i32? = none
     /// The scoreboard teams, by their serials, of the entities on one, by their UUIDs' high halves
     /// then their low ones; each team's collision rule and whether it allows friendly fire, by its
     /// serial; and the players in the level by their UUIDs with their teams; as the level read them
@@ -4940,7 +4946,7 @@ impl Entities {
     }
 
     pub fn can_use_compact_falling(self) -> bool {
-        return self.width == 1 and not self.check_entities
+        return self.width == 1 and not self.check_entities and not self.tell_gone
     }
 
     pub fn compact_falling_live_accessible(self) -> usize {
@@ -10217,6 +10223,7 @@ impl Entities {
                 if self.tell_removed { self.removed.push((uuid, destroyed)) }
             }
         }
+        if self.tell_gone and not self.unloading { self.note_told(i, id) }
         if self.noting and not self.unloading { self.note_gone(i) }
         let last = match self.stores[self.source(i)].rows[self.offset[i]] {
             some(eb) => match eb.value! {
@@ -10296,6 +10303,18 @@ impl Entities {
         self.gone_shown.push(self.shown.len())
     }
 
+    // Keeps what plugins are told of the entity `id` in the place `i` as it goes for good, not through a
+    // portal, as it is (CAL-2896).
+    fn note_told(mut self, i: usize, id: i32) {
+        let told = {
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else return
+            if moved_away_of(e.value!) { return }
+            let killed = self.killing == some(id) or read_body(e.value!, |b| b.killed)
+            GoneTold { id: id, sight: sight_of_entity(e.value!), killed: killed }
+        }
+        self.gone_told.push(told)
+    }
+
     // Keeps what custom blocks are asked of the last tick of the one in the place `i`, as it goes.
     fn keep_asks(mut self, i: usize, id: i32) {
         if self.unloading { return }
@@ -10336,6 +10355,7 @@ impl Entities {
             self.unscored.push((id, uuid))
         }
         if self.tell_removed { self.removed.push((uuid, not self.unloading)) }
+        if self.tell_gone and not self.unloading { self.note_told(i, id) }
         if self.by_uuid.get(uuid) == some(id) {
             _ = self.by_uuid.remove(uuid)
         }
@@ -11610,19 +11630,8 @@ impl Entities {
         }
         let e = self.stores[self.source(row)].rows[self.offset[row]] else return none
         if removed_of(e.value!) and not gone { return none }
-        let body = read_body(e.value!, |b| bearing_of(b))
-        let (health, on_fire, shared): (f32?, bool, i8) = match e.value! {
-            Entity.Mob(__mb109) => {
-                let m = __mb109.value else panic("empty mob")
-                (some(m.living.health()), m.living.on_fire(), m.living.data.byte(SHARED_FLAGS))
-            },
-            Entity.Stand(__sb110) => {
-                let s = __sb110.value else panic("empty stand")
-                (some(s.living.health()), s.living.on_fire(), s.living.data.byte(SHARED_FLAGS))
-            },
-            _ => (none, read_body(e.value!, |b| b.burning(false)), shared_flags_of(e.value!)),
-        }
-        return some((body, type_name_of(e.value!), health, on_fire, i32(shared)))
+        let s = sight_of_entity(e.value!)
+        return some((s.body, s.kind, s.health, s.on_fire, s.shared))
     }
 
     /// Number of live (non-removed) entities currently held in this level (CAL-1546).
@@ -38335,7 +38344,50 @@ pub struct Bearing {
     pub box: Aabb
 }
 
-fn bearing_of(b: Body) -> Bearing {
+/// What plugins are shown of an entity: where it is and how it moves, its type's name, its health where
+/// it's living, whether it's on fire and its shared flags.
+pub struct EntitySight {
+    pub body: Bearing
+    pub kind: String
+    pub health: f32?
+    pub on_fire: bool
+    pub shared: i32
+}
+
+pub fn sight_of_entity(e: Entity) -> EntitySight {
+    return match e {
+        Entity.Mob(__mb109) => {
+            let m = __mb109.value else panic("empty mob")
+            sight_of_mob(m)
+        },
+        Entity.Stand(__sb110) => {
+            let a = __sb110.value else panic("empty stand")
+            sight_of_stand(a)
+        },
+        _ => EntitySight { body: read_body(e, |b| bearing_of(b)), kind: type_name_of(e), health: none, on_fire: read_body(e, |b| b.burning(false)), shared: i32(shared_flags_of(e)) },
+    }
+}
+
+pub fn sight_of_mob(m: Mob) -> EntitySight {
+    return living_sight(m.living, String(type_name(m.species)))
+}
+
+pub fn sight_of_stand(a: ArmorStand) -> EntitySight {
+    return living_sight(a.living, String("minecraft:armor_stand"))
+}
+
+fn living_sight(l: Living, kind: own String) -> EntitySight {
+    return EntitySight { body: bearing_of(l.body), kind: kind, health: some(l.health()), on_fire: l.on_fire(), shared: i32(l.data.byte(SHARED_FLAGS)) }
+}
+
+/// An entity that went for good, `id`, as it was then, and whether it was killed (CAL-2896).
+pub struct GoneTold {
+    pub id: i32
+    pub sight: EntitySight
+    pub killed: bool
+}
+
+pub fn bearing_of(b: Body) -> Bearing {
     return Bearing { uuid: b.uuid, x: b.x, y: b.y, z: b.z, vx: b.vx, vy: b.vy, vz: b.vz, y_rot: b.y_rot, x_rot: b.x_rot, on_ground: b.on_ground, box: b.bounding_box() }
 }
 

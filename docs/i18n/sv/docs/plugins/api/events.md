@@ -351,7 +351,7 @@ En spelare tar ett tillverkningsresultat.
 
 ## entity_spawn
 
-En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den här händelsen ännu.
+En entitet är på väg in i en värld, vad den än kommer av. Att avbryta håller den borta. Den är inte där ännu: bara händelsens hanterare kan läsa den, och det de ber om görs när den är på plats. Det som kommer tillbaka med en sparad chunk eller en spelare, det som går genom en portal och spelare utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -364,7 +364,7 @@ En entitet ska just spawna. Att avbryta stoppar den. Servern utlöser inte den h
 
 ## entity_remove
 
-En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte den här händelsen ännu.
+En entitet är borta för gott: dödad, kasserad eller despawnad. Händelsen utlöses efter mobbarnas turer i den ticken, och bara dess hanterare kan fortfarande läsa entiteten, som den var när den försvann. Det som laddas ur med sin chunk eller spelare, det som går genom en portal och spelare utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ En entitet togs bort: dödad, kasserad eller despawnad. Servern utlöser inte de
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
-| `reason` | `str` | nej | Vanillas orsak till borttagningen, som `killed` eller `discarded`. |
+| `reason` | `str` | nej | Vanillas orsak till borttagningen: `killed`, även med `/kill`, eller `discarded` för allt annat. |
 
 ## entity_damage
 
