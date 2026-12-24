@@ -3,26 +3,29 @@
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
-import jrt.classes.{BLOCK_WITH_ENTITY, BOOLEAN, BOOLEAN_PROPERTY, CLEARABLE_BLOCK_ENTITY, CLIENTBOUND_BLOCK_ENTITY_DATA_PACKET, ENUM_PROPERTY, INTEGER_PROPERTY, MINECRAFT_BLOCK, MINECRAFT_BLOCK_ENTITY, MINECRAFT_DIRECTION, MINECRAFT_FULL_CHUNK_STATUS, PROBLEM_COLLECTOR, PROPERTY_VALUE, STRUCTURE_BLOCK_ENTITY, TREE_FEATURE}
+import jrt.classes.{BLOCK_WITH_ENTITY, BOOLEAN, BOOLEAN_PROPERTY, CLEARABLE_BLOCK_ENTITY, CLIENTBOUND_BLOCK_ENTITY_DATA_PACKET, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, HEIGHTMAP, HEIGHTMAP_TYPES, ENUM_PROPERTY, INTEGER_PROPERTY, MINECRAFT_BLOCK, MINECRAFT_BLOCK_ENTITY, MINECRAFT_DIRECTION, MINECRAFT_FULL_CHUNK_STATUS, PROBLEM_COLLECTOR, PROPERTY_VALUE, STRUCTURE_BLOCK_ENTITY, TREE_FEATURE}
 import jrt.component.{each}
 import jrt.entries.{entry_key}
-import jrt.enums_bukkit.{constant_at, constant_name}
+import jrt.enums_bukkit.{constant_at, constant_name, known}
+import jrt.maps
 import jrt.minecraft_biomes as climates
 import jrt.minecraft_blocks as blocks
 import jrt.minecraft_boxes as boxes
+import jrt.minecraft_chunks as packets
 import jrt.minecraft_edits as edits
 import jrt.minecraft_ids.{id_in, identifier}
 import jrt.minecraft_levels as levels
 import jrt.minecraft_nbt.{compound_with, tag_in}
-import jrt.minecraft_packets.{Reader, bytes_of}
+import jrt.minecraft_packets.{Reader, bytes_of, send_to}
 import jrt.minecraft_places.{long_of, new_block_pos, pos_of}
 import jrt.minecraft_registries as registries
+import jrt.minecraft_resends as resends
 import jrt.minecraft_states as states
 import jrt.minecraft_tags as tags
 import jrt.minecraft_tiles as tiles
 import jrt.object.{box_bool, box_int}
 import jrt.optionals.{or_else}
-import jrt.outside.{Look}
+import jrt.outside.{Look, Uuid}
 import jrt.streams.{to_list}
 import jrt.vm.{MESSAGE, Vm}
 import jrt.worlds.{world_ref}
@@ -39,6 +42,7 @@ fn main() {
         ("a_block_set_in_steps", a_block_set_in_steps),
         ("a_neighbor_by_itself", a_neighbor_by_itself),
         ("a_chunk", a_chunk),
+        ("a_chunk_sent_again", a_chunk_sent_again),
         ("a_block_entity", a_block_entity),
         ("one_of_a_plugins_own", one_of_a_plugins_own),
         ("the_registry_of_blocks", the_registry_of_blocks),
@@ -259,15 +263,60 @@ fn a_chunk(faults: mut List<String>) {
     let (eighth, ninth) = (vm.load_r(sections, 8)!, vm.load_r(sections, 9)!)
     want(mut faults, edits.state_in_section(mut vm, eighth, 3, 6, 5)! == state(mut vm, "minecraft:stone"), "a section shows the block")
     want(mut faults, not edits.section_is_air(mut vm, eighth)! and edits.section_is_air(mut vm, ninth)!, "which are air")
-    if let ok(_) = edits.set_in_section(mut vm, eighth, 0, 0, 0, NULL, false) {
-        faults.push("a section of a chunk was written")
-    }
+    let (stone, air) = (state(mut vm, "minecraft:stone"), state(mut vm, "minecraft:air"))
+    want(mut faults, edits.set_in_section(mut vm, eighth, 3, 6, 5, air, false)! == stone and edits.section_is_air(mut vm, eighth)!, "a block taken out of a section")
+    _ = did(mut vm)
+    want(mut faults, edits.set_in_section(mut vm, eighth, 0, 1, 2, stone, false)! == air and not edits.section_is_air(mut vm, eighth)!, "a block put into a section")
+    let set = did(mut vm)
+    want(mut faults, set.len() == 2 and set[0] == "lay {WORLD} 0 65 2 16", "which tells nobody: {set}")
+    want(mut faults, edits.set_in_section(mut vm, eighth, 0, 1, 2, stone, false)! == stone and did(mut vm).is_empty(), "the same block again")
     let status = edits.full_status(mut vm, chunk)!
     let border = constant_at(mut vm, MINECRAFT_FULL_CHUNK_STATUS, 1)
     let ticks = constant_at(mut vm, MINECRAFT_FULL_CHUNK_STATUS, 2)
     let all = constant_at(mut vm, MINECRAFT_FULL_CHUNK_STATUS, 3)
     want(mut faults, constant_name(vm, ticks)! == "BLOCK_TICKING" and vm.class_at(status) == MINECRAFT_FULL_CHUNK_STATUS and edits.is_or_after(vm, ticks, ticks)!, "how much goes on: {constant_name(vm, status)!}")
     want(mut faults, edits.is_or_after(vm, all, ticks)! and not edits.is_or_after(vm, border, ticks)!, "which come after others")
+}
+
+// What AxAPI does once it has put blocks into sections.
+fn a_chunk_sent_again(faults: mut List<String>) {
+    var vm = start()
+    let level = world(mut vm)
+    let chunk = levels.chunk_at(mut vm, level, 0, 0)!
+    let (ann, bob) = (Uuid { most: 1, least: 1 }, Uuid { most: 2, least: 2 })
+    let at = vm.host.world_at(WORLD)!
+    vm.host.worlds[at].viewers.insert((0, 0), [ann, bob])
+    for (x, z) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+        vm.host.worlds[at].viewers.insert((x, z), [ann])
+    }
+    vm.host.worlds[at].unloaded.insert((900, 5))
+    let source = edits.chunk_source(mut vm, level)!
+    let map = climates.chunk_map(mut vm, source)!
+    want(mut faults, resends.holder_at(mut vm, map, 5 << 32 | 900)! == NULL, "a chunk that isn't loaded")
+    let holder = resends.holder_at(mut vm, map, 0)!
+    let place = resends.holder_place(mut vm, holder)!
+    let who = resends.who_provides(vm, holder)!
+    let all = resends.players_with(mut vm, who, place, false)!
+    let last = resends.players_with(mut vm, who, place, true)!
+    want(mut faults, who == map and vm.items(all)!.len() == 2 and vm.items(last)! == [vm.items(all)![1]], "who has the chunk")
+
+    let light = edits.light_engine(mut vm, source)!
+    let packet = vm.new_object(CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET)
+    resends.new_chunk_packet_of_papers(mut vm, packet, chunk, light, NULL, NULL, false)!
+    _ = did(mut vm)
+    send_to(mut vm, ann, packet)!
+    send_to(mut vm, bob, packet)!
+    let sent = did(mut vm)
+    want(mut faults, sent.len() == 1 and sent[0].contains("resend"), "the chunk goes out once: {sent}")
+    want(mut faults, if let ok(_) = packets.chunk_data(mut vm, packet) { false } else { true }, "its data")
+
+    let maps_all = resends.height_maps(mut vm, chunk)!
+    let kind = known(mut vm, HEIGHTMAP_TYPES, "MOTION_BLOCKING")
+    let heights = maps.get(mut vm, maps_all, kind)!
+    let stone = state(mut vm, "minecraft:stone")
+    want(mut faults, vm.class_at(heights) == HEIGHTMAP and not resends.update_heights(vm, heights, 0, 70, 0, stone)!, "a height map")
+    want(mut faults, resends.relight(mut vm, light, all, NULL, NULL)! == 2, "how many were lit")
+    want(mut faults, resends.lowest_section(mut vm, level)! == -4 and resends.highest_section(mut vm, level)! == 19 and resends.sections_high(mut vm, level)! == 24 and resends.index_of_section(mut vm, level, 0)! == 4, "a world's sections")
 }
 
 fn a_block_entity(faults: mut List<String>) {
