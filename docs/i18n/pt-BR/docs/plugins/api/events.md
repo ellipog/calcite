@@ -386,6 +386,13 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `kind` | `str` | não | O tipo dela, como `minecraft:zombie`. Enviado por hosts a partir da 1.21. Opcional. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo dela. Enviado por hosts a partir da 1.21. Opcional. |
 | `at` | `vec3` | não | Onde ela surge. Enviado por hosts a partir da 1.21. Opcional. |
+| `placer` | [`handle:player`](README.md#handles) | não | O jogador que a coloca, para o que é colocado a partir de um item: uma pintura, uma moldura, um barco, um carrinho de mina, um suporte de armaduras, um cristal do End ou uma almofada. Enviado por hosts a partir da 1.21. Opcional. |
+| `on` | `block_pos` | não | O bloco em que `placer` a coloca. Enviado por hosts a partir da 1.21. Opcional. |
+| `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Enviado por hosts a partir da 1.21. Opcional. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Enviado por hosts a partir da 1.21. Opcional. |
+| `stack` | `item` | não | O item que `placer` segura. Enviado por hosts a partir da 1.21. Opcional. |
+| `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Enviado por hosts a partir da 1.21. Opcional. |
+| `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_remove
 
@@ -511,7 +518,7 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 
 ## entity_target
 
-Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este evento.
+Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -521,6 +528,8 @@ Uma criatura está escolhendo um novo alvo. O servidor ainda não dispara este e
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
 | `target` | [`handle:entity`](README.md#handles) | sim | O novo alvo. É omitido se não houver nenhum. Opcional. |
+| `was` | [`handle:entity`](README.md#handles) | não | O alvo que ela tem. É omitido se não houver nenhum. Enviado por hosts a partir da 1.21. Opcional. |
+| `why` | `str` | não | Por quê: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` ou `reinforcement_target`, ou então `forgot_target` ou `target_died` quando ela desiste de um. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## portal_use
 
@@ -1346,6 +1355,21 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 | `item` | `item` | não | O que ele come. Opcional. |
 | `why` | `str` | não | `eat`, `hunger` ou `effect`. |
 
+## entity_combust
+
+Uma criatura ou um jogador pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 85 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | Quem queima. |
+| `seconds` | `f32` | sim | Por quanto tempo, antes de a armadura encurtar. |
+| `by` | [`handle:entity`](README.md#handles) | não | A entidade que causou isso, como um zumbi em chamas, uma flecha ou um raio. Opcional. |
+| `why` | `str` | não | `entity`, `fire`, `lava` ou `sun`. |
+
 ## player_fish
 
 Um jogador lança uma vara de pescar ou a recolhe. Cancelar um lançamento impede que o anzol entre no mundo, e cancelar o resto deixa o anzol onde está.
@@ -1407,6 +1431,128 @@ Um plugin escondeu um jogador ou uma entidade de um jogador, ou volta a mostrar.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador de quem é escondido. |
 | `uuid` | `str` | não | O UUID de quem ou do que é escondido, em minúsculas e com hífens. |
 | `hidden` | `bool` | não | Se o jogador não pode mais ver. |
+
+## entity_interact
+
+Uma entidade que não é um jogador está prestes a acionar um bloco por estar sobre ele, dentro dele ou junto a ele. Cancelar mantém o bloco como está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 90 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `how` | `str` | não | O que ela faz: pisar em uma placa de pressão (`plate`), apertar um botão de madeira (`button`), puxar uma linha de armadilha (`tripwire`), inclinar uma plantaforma (`dripleaf`), acender um minério (`ore`), abrir uma porta (`door`), pisotear terra arada (`trample`) ou pisar em um ovo (`egg`). |
+
+## entity_mount
+
+Uma entidade ou um jogador monta em outra entidade ou desmonta dela. Cancelar impede isso quando `asked` é verdadeiro. Caso contrário, acontece de qualquer forma ou já aconteceu.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 91 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | Quem monta. |
+| `vehicle` | [`handle:entity`](README.md#handles) | não | O que é montado. |
+| `on` | `bool` | não | Se está montando. |
+| `asked` | `bool` | não | Se cancelar impede isso. |
+
+## vehicle_damage
+
+Um barco ou um carrinho de mina está prestes a sofrer dano de um ataque, um projétil ou uma explosão. Se isso o quebra, o evento vem uma segunda vez com `breaks`, e cancelar esse o mantém inteiro.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 92 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O barco ou o carrinho de mina. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
+| `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
+| `amount` | `f32` | sim | O dano. Mudá-lo quando `breaks` é verdadeiro não tem efeito. |
+| `breaks` | `bool` | não | Se está prestes a quebrar. |
+
+## hanging_break
+
+Uma pintura, uma moldura, o nó de um laço ou uma almofada está prestes a quebrar, ou o item de uma moldura prestes a cair. Cancelar mantém tudo como está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 94 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O que está pendurado ali. |
+| `cause` | `str` | não | `physics` quando nada mais o segura, `obstruction` quando há algo no lugar, `entity`, `explosion` ou `default`. |
+| `by` | [`handle:entity`](README.md#handles) | não | Quem ou o que o quebra. Opcional. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano, quando sofre dano. Opcional. |
+| `item` | `bool` | não | Se só o item da moldura cai, e a moldura fica. |
+
+## entity_leash
+
+O laço de uma entidade está prestes a ser preso em algo, ou se solta. Cancelar impede isso quando é um jogador que o faz. Caso contrário, já aconteceu.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 96 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade presa no laço. |
+| `holder` | [`handle:entity`](README.md#handles) | não | Em quem ou em que ela fica presa: um jogador ou o nó de uma cerca. É omitido quando o laço se solta. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que faz isso. Opcional. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que ele usa. Opcional. |
+| `why` | `str` | não | `tie`, ou `player`, `distance` ou `holder_gone` quando se solta. |
+
+## entity_tame
+
+Um jogador domesticou uma criatura. Cancelar a mantém selvagem, como se não tivesse funcionado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 97 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `owner` | [`handle:player`](README.md#handles) | não | O jogador. |
+
+## creeper_charge
+
+Um raio está prestes a carregar um creeper. Cancelar o deixa como está, mas ele ainda sofre dano.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 98 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O creeper. |
+| `bolt` | [`handle:entity`](README.md#handles) | não | O raio. Opcional. |
+
+## entity_knockback
+
+Um golpe ou uma explosão está prestes a empurrar uma criatura ou um jogador. Cancelar mantém o movimento como está. Não é disparado quando o empurrão não muda nada, como ao ser resistido, nem para suportes de armaduras.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 99 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | Quem é empurrado. |
+| `by` | [`handle:entity`](README.md#handles) | não | Quem causou isso: quem golpeou ou quem atirou o que acertou. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `by`, como a flecha. Opcional. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano do golpe de que faz parte. Opcional. |
+| `why` | `str` | não | `hurt` para o empurrão de qualquer golpe, `attack` para o que uma corrida ou um encantamento acrescenta, `sweep`, `shield`, `projectile` para o da própria flecha, ou `explosion`. |
+| `strength` | `f64` | não | A força dele, antes da resistência. |
+| `push` | `vec3` | sim | O que ele acrescenta ao movimento, em blocos por tick. |
 
 ## client_payload
 
@@ -1976,6 +2122,228 @@ A água ou a lava está prestes a fluir de um bloco para o próximo.
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 | `from` | `block_pos` | não | O bloco de onde vem, se houver. Opcional. |
+
+## structure_grow
+
+Algo está prestes a crescer em muitos blocos de uma vez: uma árvore, um cogumelo ou fungo gigante, ou o que a farinha de osso faz. Nenhum deles está lá ainda.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 157 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que cresce. |
+| `feature` | `str` | não | A feature que é, como `minecraft:fancy_oak`, ou vazio se não for nenhuma. |
+| `meal` | `bool` | não | Se é a farinha de osso que faz isso. |
+| `states` | `nbt` | sim | `blocks`, quatro inteiros para cada bloco que muda: seu x, y e z e o ID de estado de bloco em execução que ele passa a ter. O que um handler tira fica como está. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## block_dispense
+
+Um ejetor ou liberador está prestes a fazer algo com um item. Cancelar deixa o item dentro dele. O que um liberador move para um contêiner dispara `item_move` em vez disso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 158 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O ejetor ou liberador. |
+| `item` | `item` | sim | Um do item que ele sorteou. Outro que faz o mesmo é usado no lugar, em troca de um do que foi sorteado. Um que faz outra coisa é usado por si só: o evento dispara de novo para ele, e nada é gasto. |
+| `slot` | `i32` | não | O espaço em que está, de 0 a 8. |
+| `count` | `i32` | não | Quantos há no slot. |
+| `behavior` | `str` | não | O que é feito com ele, como `minecraft:shoot_projectile` ou `minecraft:drop_item`. |
+| `to` | `block_pos` | não | O bloco à frente dele. |
+| `dropper` | `bool` | não | Se é um liberador. |
+| `velocity` | `vec3` | sim | A velocidade com que o item sai, só quando ele é solto. Opcional. |
+| `wearer` | `nbt` | não | Quem o vestiria, só quando há alguém, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## sign_change
+
+Um jogador está prestes a escrever em uma placa. Cancelar deixa o texto que ela tinha.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 159 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A placa. |
+| `front` | `bool` | não | Se é a frente da placa. |
+| `lines` | `nbt` | sim | `lines`, suas quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
+
+## portal_create
+
+Um portal está prestes a se formar: aceso em sua moldura, construído onde outro leva, ou a plataforma do End. Quem passaria por um que não é construído fica onde está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 160 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O canto mais baixo do interior de um portal do Nether, ou o meio da plataforma. |
+| `reason` | `str` | não | `fire`, `nether_pair` ou `end_platform`. |
+| `states` | `nbt` | sim | `blocks`, quatro inteiros para cada bloco que muda: seu x, y e z e o ID de estado de bloco em execução que ele passa a ter. O que um handler tira fica como está. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## sponge_absorb
+
+Uma esponja está prestes a absorver a água ao redor. Cancelar deixa a água, e a esponja seca.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 161 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | A esponja. |
+| `states` | `nbt` | sim | `blocks`, quatro inteiros para cada bloco que muda: seu x, y e z e o ID de estado de bloco em execução que ele passa a ter. O que um handler tira fica como está. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## cauldron_change
+
+Um caldeirão está prestes a encher ou esvaziar. Cancelar o deixa como está, e também o item usado nele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 162 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O caldeirão. |
+| `was` | `u32` | não | O ID de estado de bloco em execução que ele tem agora. |
+| `state` | `u32` | sim | O ID de estado de bloco em execução que ele passa a ter. |
+| `reason` | `str` | não | `bucket_fill`, `bucket_empty`, `bottle_fill`, `bottle_empty`, `banner_wash`, `armor_wash`, `shulker_wash`, `extinguish` por quem queimava nele, ou `natural_fill`. O que se enche ou se esvazia é o balde ou a garrafa, não o caldeirão. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## tnt_prime
+
+Um bloco de TNT está prestes a ser aceso. Cancelar deixa o bloco, ou só o TNT sem acender quando o bloco some de qualquer forma.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 163 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O TNT. |
+| `reason` | `str` | não | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` ou `dispenser`. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+| `from` | `block_pos` | não | O ejetor que o acendeu, se foi um. Opcional. |
+
+## chunk_view
+
+Um jogador recebeu chunks, ou deixou para trás alguns que o cliente dele esquece. Vem no fim do tick, então o que um plugin enviar por conta própria nessa hora chega depois deles.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que os chunks estão. |
+| `sent` | `bool` | não | Se foram enviados, e não deixados para trás. |
+| `chunks` | `nbt` | não | `chunks`, com dois inteiros para cada um: o X e o Z dele, em chunks. |
+
+## game_event
+
+Aconteceu algo que sensores de sculk, wardens e allays podem ouvir, como um passo ou um bloco colocado. Cancelar impede que qualquer um deles ouça, e o que aconteceu fica como está. Vem com muita frequência: faça pouco nele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco em que acontece. |
+| `at` | `vec3` | não | O lugar exato. |
+| `event` | `str` | não | O evento de jogo, como `minecraft:step`. |
+| `radius` | `i32` | sim | Até onde se ouve, em blocos. No máximo 128. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## rule_change
+
+Um comando, um jogador ou um plugin está prestes a mudar uma regra de jogo. Cancelar a deixa como está. O que plugins mudam dispara quando o tick termina.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo de quem a muda. A regra muda em todos os mundos. |
+| `rule` | `str` | não | A regra, como `keep_inventory`. |
+| `was` | `i32` | não | O que vale agora. Uma regra de sim ou não é 1 ou 0. |
+| `value` | `i32` | sim | O que vai valer. Um valor que a regra não aceita vira o mais próximo que ela aceita. |
+| `reason` | `str` | não | `command`, `screen` para a tela de regras de um cliente, ou `plugin`. |
+| `actor` | `nbt` | não | O jogador ou a entidade que a muda, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## time_skip
+
+O relógio de um mundo está prestes a saltar, por um comando, um plugin ou porque todos dormiram. Cancelar deixa o relógio como está. O que plugins mudam dispara quando o tick termina.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo cujos jogadores dormiram ou que um plugin muda, ou o de quem executou o comando. |
+| `clock` | `str` | não | O relógio, como `minecraft:overworld`. |
+| `reason` | `str` | não | `command`, `sleep` ou `plugin`. |
+| `time` | `i64` | não | Os ticks que o relógio tem agora. |
+| `amount` | `i64` | sim | Quantos ticks ele salta, para trás se for menor que 0. |
+
+## chunk_entities
+
+As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sair dele com o chunk. Elas podem chegar alguns ticks depois de `chunk_load`, e dispara também para um chunk sem nenhuma.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `x` | `i32` | não | O X do chunk, em chunks. |
+| `z` | `i32` | não | O Z do chunk, em chunks. |
+| `loaded` | `bool` | não | Se entraram, e não estão saindo. |
+| `entities` | [`list:handle:entity`](README.md#handles) | não | As entidades que estão nele. |
+
+## fluid_change
+
+Água ou lava que não recebe mais está prestes a baixar ou secar. Cancelar a mantém na altura em que está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O fluido. |
+| `was` | `u32` | não | O ID de estado de bloco em execução dele. |
+| `state` | `u32` | sim | O ID de estado de bloco em execução que ele passa a ter. |
+| `cause` | `i32` | não | O que o faz, com os números de causa de `world_guards_set`. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 
 ## lectern_take
 

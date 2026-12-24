@@ -685,7 +685,7 @@ int32_t calcite_v1_world_sound(uint64_t ctx, uint64_t world, const uint8_t* soun
 
 ## world_look
 
-读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含其时钟的刻数 `time`（没有时钟时为 0）、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat` 和 `weather`，可以下雨时后者为 1。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
+读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。`time` 包含所依据的时钟 `clock`（如果有）、该时钟的刻数 `time`（没有时钟时为 0）、`game_time`、昼夜不变时的 `fixed`，以及天空亮到无法睡觉时的 `bright`。`weather` 包含 `raining`、`thundering`，以及晴天 `clear`、降雨 `rain` 和雷暴 `thunder` 还会持续的刻数。`rules` 包含服务器的游戏规则，开关类规则为 byte。`settings` 包含 `seed`、`difficulty`、`hardcore`、`pvp`、`spawning`、`sea_level`、`logical_height`、`scale`、`ambient_light`、`sky_light`、`ceiling`、`flat` 和 `weather`，可以下雨时后者为 1。`border` 包含超出 `buffer` 后每个方块的 `damage`、`warning_distance`，以及以刻为单位的 `warning_time`。`spawn` 包含 `pos`、`yaw` 和 `pitch`；未给该世界设置时只有 `height`，即其生成器会放置它的 Y。`chunks` 包含已加载的区块 `loaded` 和保持加载的区块 `forced`，按 `x & 0xFFFFFFFF | z << 32` 打包。对其他部分返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

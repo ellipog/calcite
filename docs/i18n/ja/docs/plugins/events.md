@@ -435,7 +435,7 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
@@ -453,10 +453,27 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | はい | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
-| `"entity_target"` | はい | `entity`, `target`*? |
+| `"entity_target"` | はい | `entity`, `target`*?, `was`?, `why`? |
+| `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_interact"` | はい | `entity`, `world`, `pos`, `how` |
+| `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked` |
+| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
+| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"entity_leash"` | はい | `entity`, `holder`?, `player`?, `hand`?, `why` |
+| `"entity_tame"` | はい | `entity`, `owner` |
+| `"creeper_charge"` | はい | `entity`, `bolt`? |
+| `"entity_knockback"` | はい | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
 | `"portal_use"` | はい | `entity`, `from`, `to` |
 
-`"entity_spawn"`、`"entity_remove"`、`"entity_target"` は、ハンドラーを読み込めますが、まだ発火しません。
+`"entity_remove"` は、ハンドラーを読み込めますが、まだ発火しません。
+
+`"entity_spawn"` は、エンティティがワールドに入るときに発火します。どのプレイヤーにもまだ見えておらず、ハンドルを使って変更できます。キャンセルすると、エンティティはワールドに入りません。その場合、別のモブに変わるはずだったモブは元のまま残り、エンティティを置くために使ったアイテムは減りません。チャンクと一緒に保存または生成されたものと、ほかのディメンションから来たものでは発火しません。
+
+`"entity_target"`、`"entity_combust"`、`"entity_interact"`、`"entity_tame"`、`"creeper_charge"`、`"vehicle_damage"`、`"hanging_break"` は、実際に起きる前に発火するため、キャンセルするとすべて元のままです。同じことがすぐにまた起きる場合があります。火の中に立つモブは毎ティック燃える時間が延び、ターゲットを持てなかったモブはまた探します。これらのハンドラーは短時間で終わるようにしてください。
+
+`"entity_mount"` と `"entity_leash"` は、始まるときと終わるときの両方で発火します。死んだ乗り手と、伸びすぎたリードは、ハンドラーの結果にかかわらず外れます。
+
+`"entity_knockback"` は、攻撃や爆発がモブやプレイヤーを押す前に発火します。1回の攻撃で、攻撃そのものと、ダッシュやエンチャントとで2回押すことがあり、そのたびに発火します。動きに加わる量を変えるには `push` を設定します。
 
 `"entity_damage"` は、プレイヤーかモブがダメージを受ける直前に発火します。その攻撃に対する無敵はなく、盾、防具、ダメージクールダウンはまだ何も処理していません。キャンセルすると攻撃はなかったことになり、ダメージ、押し出し、音、クールダウンのどれも生じません。`amount` は、盾と防具で軽減される前のダメージです。`knockback` はダメージに伴う押し出しで、0.4 か 0 です。ダッシュ、エンチャント、爆発による追加の押し出しは含みません。どちらにも 0 以上の有限の値を設定します。クールダウンが無視する攻撃では発火しないので、溶岩の中にいてもティックごとには発火しません。クールダウン中のより強い攻撃では、`amount` は前回の攻撃を超えた分だけです。その後の攻撃は、ハンドラーが何を変えても、届いたときの攻撃と比べられます。プラグインが `entity_damage` で与えるダメージでも発火します。`/kill` と奈落でも発火するので、すべての攻撃をキャンセルするハンドラーはこれらも止めます。`attacker` は攻撃を引き起こしたエンティティ（矢なら射手など）で、ハンドラーから読み取れます。誰も射ていない矢では、矢自身が `attacker` です。攻撃を引き起こしたものがないか、すでに存在しない場合、このフィールドはありません。プラグインが `invulnerability` を取得していると、判断がその後になるため、プレイヤーへの攻撃ではクールダウン中にも発火します。防具立て、ボート、トロッコ、掛けるエンティティ、エンドクリスタル、アイテム、カスタムエンティティでは発火しません。カスタムエンティティには専用の [`hurt` コールバック](registries.md)があります。防具、盾、クールダウンを変更するには、[`"combat"` プロバイダー](providers.md#combat)を取得します。
 
@@ -530,9 +547,22 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"block_fade"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_grow"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"fluid_flow"` | はい | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"structure_grow"` | はい | `world`, `pos`, `feature`, `meal`, `states`*, `source`, `actor`? |
+| `"block_dispense"` | はい | `world`, `pos`, `item`*, `slot`, `count`, `behavior`, `to`, `dropper`, `velocity`*?, `wearer`? |
+| `"sign_change"` | はい | `player`, `world`, `pos`, `front`, `lines`* |
+| `"portal_create"` | はい | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
+| `"sponge_absorb"` | はい | `world`, `pos`, `states`*, `source`, `actor`? |
+| `"cauldron_change"` | はい | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
+| `"tnt_prime"` | はい | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
 | `"redstone_change"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | はい | `world`, `raining`*, `thundering`*, `was_raining`?, `was_thundering`?, `cause`? |
+| `"chunk_view"` | いいえ | `player`, `world`, `sent`, `chunks` |
+| `"game_event"` | はい | `world`, `pos`, `at`, `event`, `radius`*, `actor`? |
+| `"rule_change"` | はい | `world`, `rule`, `was`, `value`*, `reason`, `actor`? |
+| `"time_skip"` | はい | `world`, `clock`, `reason`, `time`, `amount`* |
+| `"chunk_entities"` | いいえ | `world`, `x`, `z`, `loaded`, `entities` |
+| `"fluid_change"` | はい | `world`, `pos`, `was`, `state`*, `cause`, `source`, `actor`? |
 
 `"brew_start"` は醸造台が新しい醸造に燃料を使うと一度発火します。`ticks` の初期値には燃料による速度が反映されています。1 から 32767 の整数を指定すると、醸造時間と進捗バーを一緒に更新できます。保存済みの醸造を再開する際は発火しません。`"brew"` の直前にレシピを再確認します。
 
@@ -560,11 +590,15 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 `"block_ignite"`、`"block_burn"`、`"block_spread"`、`"block_form"`、`"block_fade"`、`"block_grow"`、`"fluid_flow"` は、ブロックがひとりでに変わる前に、そのブロックのリージョンで tick 予算を使って実行されます。キャンセルするとブロックはそのままで、何もドロップしません。`state` を変えると、その状態になります。`cause` の番号は [`world_guards_set`](api/world.md#world_guards_set) と同じです。燃え広がる火では `"block_ignite"`、続いて `"block_spread"` が発火します。プラグインやコマンドによる変更と、隣の変更に伴う変化では、どれも発火しません。いずれかを購読するプラグインがある間、ランダムティックは1つのスレッドで実行されます。
 
+`"structure_grow"`、`"portal_create"`、`"sponge_absorb"` は、`states` のどのブロックも変わる前に、ブロックのリージョンでティックの予算を使って実行されます。ハンドラーはブロックを取り除いたり、状態を変えたり、追加したりでき、残ったものだけが変わります。`"block_dispense"`、`"cauldron_change"`、`"tnt_prime"`、`"sign_change"` も、ブロックやアイテムが変わる前に同じ場所で実行されます。プラグインが最初の3つのどれかを購読している間、ランダムティックは1つのスレッドで実行されます。
+
 `"redstone_change"` は、通常と実験的な評価器のどちらでも、レッドストーンダストの信号強度が変わる前に、そのダストのリージョンでティック予算を使って実行されます。変更後の `new_power` は 0～15 に収められ、下流のダストにも反映されます。他のレッドストーン部品ではこのイベントは発火しません。
 
 `whole_world` を持つプラグインは、どちらのイベントでも、すべてのワールドのブロックとエンティティ、プレイヤーの NBT とインベントリを扱えます。木のボタンに当たった矢や草を食べるヒツジのように、感圧板とトリップワイヤー以外の方法でエンティティがイベントを発生させた場合は、読み取れるエンティティがプレイヤーだけになることがあります。このとき `entities_in_box` は `wrong_phase` を、ハンドルでの読み取りは `stale_handle` を返し、プレイヤーの NBT には、乗っているものとエンダーパールは含まれません。
 
 `"weather_change"` は、天候サイクル、コマンド、プラグインによるワールド設定、または睡眠で雨や雷が変わる前に、グローバルインスタンスでサーバーのティック予算を使って実行されます。キャンセルすると以前のフラグが保持されますが、自然の天候サイクルではタイマーと乱数の消費は変わりません。`raining` と `thundering` は編集でき、タイマーだけの変更では発火しません。
+
+`"rule_change"` と `"time_skip"` は、ルールや時計が変わる前に、グローバルインスタンスでサーバーのティック予算を使って実行されます。プラグイン自身による変更では、ティックの終了後に発火します。`"game_event"` と `"fluid_change"` は、ブロックのリージョンでティックの予算を使って実行されます。`"game_event"` はほぼすべての足音とブロックの変化で発火するため、最初に `event` を確認してください。`"chunk_view"` は、そのティックでチャンクが変わったプレイヤーごとに、ティックの最後に発火します。`"chunk_entities"` は、保存されていたチャンクのエンティティがワールドに入ったときと、保存されて出る前に発火します。
 
 `/weather` は共有の天候を変更し、イベントにはオーバーワールドが渡されます。キャンセルすると成功メッセージなしでコマンドが失敗し、`execute store success` は `0` を保存します。時間指定の晴れを雨や雷に変更すると、その天候に指定された時間が使われます。
 
@@ -601,4 +635,4 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 再読み込みが確定すると、`reason` が `reload` の`"plugin_disabled"`、続いて`"plugin_enabled"`が届きます。読み込みや置き換えが拒否された場合、有効化や再読み込みの通知は届きません。障害で無効になった場合、時間または燃料の上限超過は `budget`、パニックやエラーの戻り値は `faults` です。通知は失敗した呼び出しを抜けた後、次のティック、または再読み込みや停止の前に届きます。リスナーの障害による通知は現在の通知が終わるまで待ちます。最終停止は逆順で行い、まだ動作しているリスナーだけに `unload` を通知します。取り消し可能な引き継ぎではアンロードを通知しません。
 
-現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_ignite"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_spread"`、`"book_edit"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_use"`、`"chunk_load"`、`"chunk_unload"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"datapack_reload"`、`"effect_apply"`、`"enchant_item"`、`"enchant_offers"`、`"entity_change_block"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"lectern_take"`、`"menu_drag"`、`"menu_result"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_hide"`、`"player_hit_block"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_slot_change"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"server_started"`、`"server_stopping"`、`"status_ping"`、`"swap_hands"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"trade_select"`、`"unknown_command"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_burn"`、`"block_dispense"`、`"block_fade"`、`"block_form"`、`"block_grow"`、`"block_ignite"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"block_spread"`、`"book_edit"`、`"brew"`、`"brew_fuel"`、`"brew_start"`、`"bucket_use"`、`"cauldron_change"`、`"chunk_entities"`、`"chunk_load"`、`"chunk_unload"`、`"chunk_view"`、`"client_channels"`、`"client_options"`、`"client_payload"`、`"command_preprocess"`、`"commands_sent"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"creative_slot"`、`"creeper_charge"`、`"datapack_reload"`、`"effect_apply"`、`"enchant_item"`、`"enchant_offers"`、`"entity_change_block"`、`"entity_combust"`、`"entity_damage"`、`"entity_death"`、`"entity_heal"`、`"entity_interact"`、`"entity_knockback"`、`"entity_leash"`、`"entity_mount"`、`"entity_shear"`、`"entity_shoot"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"explosion"`、`"explosion_blocks"`、`"falling_block_land"`、`"fluid_change"`、`"fluid_flow"`、`"furnace_burn"`、`"furnace_extract"`、`"furnace_smelt"`、`"furnace_start"`、`"game_event"`、`"hanging_break"`、`"hopper_pickup"`、`"hot_restart_adopt"`、`"inventory_click"`、`"inventory_close"`、`"item_break"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_move"`、`"item_pickup"`、`"item_pickup_committed"`、`"lectern_take"`、`"menu_drag"`、`"menu_result"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_attack_entity"`、`"player_bed"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_world"`、`"player_chat"`、`"player_crafted"`、`"player_death"`、`"player_dig_abort"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_fish"`、`"player_food"`、`"player_hide"`、`"player_hit_block"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_quit"`、`"player_release_item"`、`"player_respawn"`、`"player_slot_change"`、`"player_step"`、`"player_swing"`、`"player_teleport"`、`"player_toggle"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_create"`、`"portal_use"`、`"pre_auth"`、`"projectile_hit"`、`"redstone_change"`、`"resource_pack_status"`、`"restart_handoff"`、`"rule_change"`、`"server_started"`、`"server_stopping"`、`"sign_change"`、`"sponge_absorb"`、`"status_ping"`、`"structure_grow"`、`"swap_hands"`、`"tab_complete"`、`"tick_end"`、`"tick_start"`、`"time_skip"`、`"tnt_prime"`、`"trade_select"`、`"unknown_command"`、`"vehicle_damage"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`。サーバーはほかのイベントをまだ発火しません。

@@ -8,9 +8,9 @@ import jrt.bags.{Bag}
 import jrt.block_host.{BlockHost}
 import jrt.block_table.{FULL_COLLISION}
 import jrt.tile_items.{items_of, with_items}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldInfo}
+import jrt.waits.{HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
-import jrt.waits.{HttpAsk, HttpResult}
 import std.nbt.{Tag, parse_snbt}
 
 // Everything outside the machine, with plain Calx types. This one is a stand-in for tests: it keeps
@@ -31,8 +31,8 @@ pub struct Host {
     pub done: List<String> = []
     /// What every block drops.
     pub falls: List<Tag> = []
-    /// The state of what's replaced where a player places a block.
-    pub replaced: i32 = 0
+    /// The blocks the plugin sees another way while an event goes on.
+    shown: List<Shown> = []
     /// The boxes a state is outlined with, where those are more than what there is to bump into.
     pub outlines: Map<i32, List<f64>> = Map()
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
@@ -45,6 +45,9 @@ pub struct Host {
     pub zone: String = "UTC"
     /// What the web answers, by URL. A test puts it there, before or after the plugin asks.
     pub web: SortedMap<String, HttpResult> = SortedMap()
+    /// Whether anything else fails as it does on a server without internet. Otherwise its answer never comes.
+    pub no_web: bool = false
+
     /// Every request the plugin has made, and when.
     pub asked: List<HttpAsk> = []
     asked_at: List<i64> = []
@@ -275,7 +278,7 @@ impl Host {
         for (i, a) in self.asked.enumerate() {
             if not self.answered.contains(i) {
                 is_asked = true
-                is_coming = is_coming or self.web.contains(a.url)
+                is_coming = is_coming or self.no_web or self.web.contains(a.url)
             }
         }
         for s in self.sockets {
@@ -304,7 +307,7 @@ impl Host {
         if let speak = self.other_end {
             speak(mut s)
         } else if self.peers.contains(address) {
-            s.news.push(SocketNews.Opened)
+            s.news.push(SocketNews.Opened("127.0.0.1"))
             s.news.extend(self.said_to(address, String()))
         } else {
             s.news.push(SocketNews.Ended("closed"))
@@ -367,6 +370,10 @@ impl Host {
             if self.web.contains(self.asked[at].url) {
                 self.answered.insert(at)
                 return self.web[self.asked[at].url].copy()
+            }
+            if self.no_web {
+                self.answered.insert(at)
+                return HttpResult.Failed(HttpFailure.UnknownHost)
             }
         }
         return HttpResult.Waiting
@@ -1044,10 +1051,25 @@ impl Host {
         if y < info.min_y or y >= info.min_y + info.height {
             return some("minecraft:void_air")
         }
+        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+            return some(s.text.copy())
+        }
         if let state = self.worlds[at].blocks.find((x, y, z)) {
             return some(state.copy())
         }
         return some("minecraft:air")
+    }
+
+    /// Shows the plugin a block in the state it's about to have, till `take_shown`.
+    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32) {
+        self.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.blocks.table().value.text(state) })
+    }
+
+    /// The blocks that were shown, as the plugin left them, and shows them no more.
+    pub fn take_shown(mut self) -> List<Shown> {
+        let all = self.shown.copy()
+        self.shown.clear()
+        return all
     }
 
     /// Sets a block, in its default state where `state` leaves a property out. `physics` tells the
@@ -1056,6 +1078,12 @@ impl Host {
         let at = self.world_at(id) else return false
         if (self.block(id, x, y, z) ?? "minecraft:void_air") == "minecraft:void_air" {
             return false
+        }
+        if let i = self.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            self.shown[i].state = self.blocks.table().value.parse(state) ?? 0
+            self.shown[i].text = state.copy()
+            self.shown[i].is_changed = true
+            return true
         }
         // Another block starts with its own slots, and with nothing of what the last one had.
         let kind = block_name(state)
@@ -1104,9 +1132,11 @@ impl Host {
         return self.blocks.table().value.parse(state)
     }
 
-    /// The state of what a block being placed takes the place of.
-    pub fn state_replaced(self, _id: String, _x: i32, _y: i32, _z: i32) -> i32 {
-        return self.replaced
+    /// The state the world still has of a block that's shown in another.
+    pub fn state_replaced(mut self, id: String, x: i32, y: i32, z: i32) -> i32 {
+        let at = self.world_at(id) else return 0
+        let state = if let there = self.worlds[at].blocks.find((x, y, z)) { there.copy() } else { "minecraft:air" }
+        return self.blocks.table().value.parse(state) ?? 0
     }
 
     /// Sets a block to a state by its number, as `set_block` does.

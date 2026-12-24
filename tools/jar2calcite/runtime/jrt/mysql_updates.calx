@@ -1,0 +1,668 @@
+module jrt.mysql_updates
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MYSQL_NOT_UPDATABLE, MYSQL_PREPARED, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION}
+import jrt.data.{Data}
+import jrt.mysql.{ask_all, has_plain_backslashes}
+import jrt.mysql_asks as asks
+import jrt.mysql_more as more
+import jrt.mysql_parts.{Asks, Part, quoted, quoted_bytes}
+import jrt.mysql_rows.{CAN_CHANGE, CHANGES, ON_NEW, STATEMENT, find, is_number, is_open, look}
+import jrt.mysql_talk.{Column, PRIMARY}
+import jrt.sql.{sql_error}
+import jrt.vm.{Vm}
+
+// Rows that are changed, put in and taken out by the result they're in, of a statement made with
+// `CONCUR_UPDATABLE`. What a row is set to is kept as a prepared statement keeps its parameters, and becomes
+// an `UPDATE` or `INSERT` of the one table the result is from.
+
+const GENERAL: str = "S1000"
+const NOT_UPDATABLE: str = "Result Set not updatable.This result set must come from a statement that was created with a result set type of ResultSet.CONCUR_UPDATABLE, the query must select only one table, can not use functions and must select all primary keys from that table. See the JDBC 2.1 API Specification, section 5.6 for more details."
+
+fn cannot(vm: mut Vm) -> Thrown {
+    return sql_error(mut vm, MYSQL_NOT_UPDATABLE, NOT_UPDATABLE, GENERAL)
+}
+
+// A name as a statement has it.
+fn named(name: String) -> String {
+    return "`{name.replace("`", "``")}`"
+}
+
+// A value of the row it's at as a statement has it.
+fn literal(vm: Vm, this: Ref, at: usize, plain_backslashes: bool) -> String {
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            let bytes = f.value(at) else return "NULL"
+            return if f.columns[at].is_bytes() and not is_number(f.columns[at].kind) and is_binary(f.columns[at]) {
+                quoted_bytes(bytes)
+            } else {
+                quoted(f.text(at) ?? String(), plain_backslashes)
+            }
+        }
+    }
+    return "NULL"
+}
+
+// Whether it's bytes, and not a date or a time, which have no letters either.
+fn is_binary(c: Column) -> bool {
+    return c.sql_type() < 0
+}
+
+fn columns(vm: Vm, this: Ref) -> List<Column> {
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            return f.columns.copy()
+        }
+    }
+    return []
+}
+
+// The table all of a result's columns are from, if there's one and the result has a part of its primary key.
+fn table_of(all: List<Column>) -> String? {
+    if all.is_empty() or not all.any(|c| c.flags & PRIMARY != 0) {
+        return none
+    }
+    for c in all {
+        if c.real_table.is_empty() or c.real_name.is_empty() or c.real_table != all[0].real_table or c.database != all[0].database {
+            return none
+        }
+    }
+    return some("{named(all[0].database)}.{named(all[0].real_table)}")
+}
+
+// The statement that keeps what the row is set to, for a column that's about to be.
+fn changing(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let all = columns(vm, this)
+    if vm.peek_i(this, CAN_CHANGE) == 0 or table_of(all) == none {
+        fail cannot(mut vm)
+    }
+    if vm.peek_i(this, ON_NEW) == 0 {
+        _ = try look(mut vm, this, at)
+    }
+    let kept = vm.peek_r(this, CHANGES)
+    if kept != NULL {
+        return kept
+    }
+    let s = vm.new_object(MYSQL_PREPARED)
+    let c = vm.peek_r(vm.peek_r(this, STATEMENT), 0)
+    vm.put_r(s, 0, c)
+    var values: List<String?> = []
+    for _ in all {
+        values.push(none)
+    }
+    vm.set_data(s, Data.MySql(Box(Part.Asks(Asks { values: values }))))
+    vm.put_r(this, CHANGES, s)
+    return s
+}
+
+// What the row's columns are set to, those that are.
+fn changes(vm: Vm, this: Ref) -> List<String?> {
+    let s = vm.peek_r(this, CHANGES)
+    if s != NULL {
+        if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+            if let Asks(a) = b.value {
+                return a.values.copy()
+            }
+        }
+    }
+    return []
+}
+
+fn is_writable(vm: mut Vm, this: Ref) -> (Ref, List<Column>, String) ! Thrown {
+    try is_open(mut vm, this)
+    let all = columns(vm, this)
+    if vm.peek_i(this, CAN_CHANGE) == 0 {
+        fail cannot(mut vm)
+    }
+    let table = table_of(all) else fail cannot(mut vm)
+    let c = vm.peek_r(vm.peek_r(this, STATEMENT), 0)
+    return (c, all, table)
+}
+
+// The condition that a row is the one it's at, and that the result has all of the table's primary key,
+// without which there could be more like it.
+fn is_this(vm: Vm, this: Ref, c: Ref, all: List<Column>, values: List<String?>) -> String {
+    let plain = has_plain_backslashes(vm, c)
+    var parts: List<String> = []
+    var keys = 0
+    for (i, column) in all.enumerate() {
+        if column.flags & PRIMARY != 0 {
+            keys += 1
+            let now = if i < values.len() { values[i].copy() } else { none }
+            parts.push("{named(column.real_name)} = {now ?? literal(vm, this, i, plain)}")
+        }
+    }
+    let database = quoted(all[0].database, plain)
+    let table = quoted(all[0].real_table, plain)
+    parts.push("(SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {database} AND TABLE_NAME = {table} AND INDEX_NAME = 'PRIMARY') = {keys}")
+    return parts.join(" AND ")
+}
+
+fn chosen(all: List<Column>) -> String {
+    return all.map(|c| named(c.real_name)).join(", ")
+}
+
+// Runs a change and a query for the row it made, and gives that row.
+//~ pausable
+fn change_and_read(vm: mut Vm, c: Ref, change: String, query: String) -> List<u8> ! Thrown {
+    let both = [change.copy(), query.copy()].filter(|sql| not sql.is_empty())
+    let (counts, answers, why) = try ask_all(mut vm, c, NULL, both)
+    if why != NULL {
+        fail Thrown.Ex(why)
+    }
+    if not change.is_empty() and (counts[0] ?? 0) == 0 {
+        fail cannot(mut vm)
+    }
+    for a in answers {
+        if let Rows(r) = a {
+            if r.rows.len() == 1 {
+                return r.rows[0].copy()
+            }
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "The row that was changed isn't there any more", GENERAL)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateRow()V
+//~ pausable
+pub fn update_row(vm: mut Vm, this: Ref) ! Thrown {
+    let (c, all, table) = try is_writable(mut vm, this)
+    if vm.peek_i(this, ON_NEW) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Can not call updateRow() when on insert row.", GENERAL)
+    }
+    let values = changes(vm, this)
+    var sets: List<String> = []
+    for (i, v) in values.enumerate() {
+        if let sql = v {
+            sets.push("{named(all[i].real_name)} = {sql}")
+        }
+    }
+    if sets.is_empty() {
+        return
+    }
+    _ = try look(mut vm, this, 1)
+    let change = "UPDATE {table} SET {sets.join(", ")} WHERE {is_this(vm, this, c, all, [])}"
+    let query = "SELECT {chosen(all)} FROM {table} WHERE {is_this(vm, this, c, all, values)}"
+    let row = try change_and_read(mut vm, c, change, query)
+    replace_row(mut vm, this, row)
+    vm.put_r(this, CHANGES, NULL)
+}
+
+fn replace_row(vm: mut Vm, this: Ref, row: own List<u8>) {
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = mut b.value {
+            f.replace_row(row)
+        }
+    }
+}
+
+/// Reads the row it's at once more.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.refreshRow()V
+//~ pausable
+pub fn refresh_row(vm: mut Vm, this: Ref) ! Thrown {
+    let (c, all, table) = try is_writable(mut vm, this)
+    if vm.peek_i(this, ON_NEW) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Can not call refreshRow() when on insert row.", GENERAL)
+    }
+    _ = try look(mut vm, this, 1)
+    let query = "SELECT {chosen(all)} FROM {table} WHERE {is_this(vm, this, c, all, [])}"
+    let row = try change_and_read(mut vm, c, "", query)
+    replace_row(mut vm, this, row)
+}
+
+/// Takes the row it's at out of the table and the result, which is at the one before it then.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.deleteRow()V
+//~ pausable
+pub fn delete_row(vm: mut Vm, this: Ref) ! Thrown {
+    let (c, all, table) = try is_writable(mut vm, this)
+    if vm.peek_i(this, ON_NEW) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Can not call deleteRow() when on insert row.", GENERAL)
+    }
+    _ = try look(mut vm, this, 1)
+    let change = "DELETE FROM {table} WHERE {is_this(vm, this, c, all, [])}"
+    let (counts, _, why) = try ask_all(mut vm, c, NULL, [change])
+    if why != NULL {
+        fail Thrown.Ex(why)
+    }
+    if (counts[0] ?? 0) == 0 {
+        fail cannot(mut vm)
+    }
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = mut b.value {
+            f.remove_row()
+        }
+    }
+    vm.put_r(this, CHANGES, NULL)
+}
+
+/// Goes to a row that isn't there yet. What it isn't set to gets the table's own default.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.moveToInsertRow()V
+pub fn to_new_row(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try is_writable(mut vm, this)
+    vm.put_i(this, ON_NEW, 1)
+    vm.put_r(this, CHANGES, NULL)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.moveToCurrentRow()V
+pub fn to_current_row(vm: mut Vm, this: Ref) ! Thrown {
+    _ = try is_writable(mut vm, this)
+    if vm.peek_i(this, ON_NEW) != 0 {
+        vm.put_i(this, ON_NEW, 0)
+        vm.put_r(this, CHANGES, NULL)
+    }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.cancelRowUpdates()V
+pub fn forget_changes(vm: mut Vm, this: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    vm.put_r(this, CHANGES, NULL)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.insertRow()V
+//~ pausable
+pub fn insert_row(vm: mut Vm, this: Ref) ! Thrown {
+    let (c, all, table) = try is_writable(mut vm, this)
+    if vm.peek_i(this, ON_NEW) == 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Not on insert row", GENERAL)
+    }
+    let values = changes(vm, this)
+    var names: List<String> = []
+    var given: List<String> = []
+    for (i, v) in values.enumerate() {
+        if let sql = v {
+            names.push(named(all[i].real_name))
+            given.push(sql.copy())
+        }
+    }
+    // The row's key is what it was set to, or what the server counted up.
+    var parts: List<String> = []
+    for (i, column) in all.enumerate() {
+        if column.flags & PRIMARY != 0 {
+            let its = if i < values.len() { values[i].copy() } else { none }
+            parts.push("{named(column.real_name)} = {its ?? "LAST_INSERT_ID()"}")
+        }
+    }
+    let change = "INSERT INTO {table} ({names.join(", ")}) VALUES ({given.join(", ")})"
+    let query = "SELECT {chosen(all)} FROM {table} WHERE {parts.join(" AND ")}"
+    let row = try change_and_read(mut vm, c, change, query)
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = mut b.value {
+            f.add_row(row)
+        }
+    }
+    vm.put_r(this, CHANGES, NULL)
+}
+
+/// MySQL's driver can't tell.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.rowUpdated()Z
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.rowInserted()Z
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.rowDeleted()Z
+pub fn row_changed(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try is_open(mut vm, this)
+    fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "", "S1C00")
+}
+
+// What the row is set to, by a column's number and by its name.
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNull(I)V
+pub fn update_null(vm: mut Vm, this: Ref, at: i32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_null(mut vm, s, at, 0)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNull(Ljava/lang/String;)V
+pub fn update_null_of(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_null(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBoolean(IZ)V
+pub fn update_boolean(vm: mut Vm, this: Ref, at: i32, v: bool) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_boolean(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBoolean(Ljava/lang/String;Z)V
+pub fn update_boolean_of(vm: mut Vm, this: Ref, name: Ref, v: bool) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_boolean(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateByte(IB)V
+pub fn update_byte(vm: mut Vm, this: Ref, at: i32, v: i8) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_byte(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateByte(Ljava/lang/String;B)V
+pub fn update_byte_of(vm: mut Vm, this: Ref, name: Ref, v: i8) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_byte(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateShort(IS)V
+pub fn update_short(vm: mut Vm, this: Ref, at: i32, v: i16) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_short(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateShort(Ljava/lang/String;S)V
+pub fn update_short_of(vm: mut Vm, this: Ref, name: Ref, v: i16) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_short(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateInt(II)V
+pub fn update_int(vm: mut Vm, this: Ref, at: i32, v: i32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_int(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateInt(Ljava/lang/String;I)V
+pub fn update_int_of(vm: mut Vm, this: Ref, name: Ref, v: i32) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_int(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateLong(IJ)V
+pub fn update_long(vm: mut Vm, this: Ref, at: i32, v: i64) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_long(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateLong(Ljava/lang/String;J)V
+pub fn update_long_of(vm: mut Vm, this: Ref, name: Ref, v: i64) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_long(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateFloat(IF)V
+pub fn update_float(vm: mut Vm, this: Ref, at: i32, v: f32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_float(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateFloat(Ljava/lang/String;F)V
+pub fn update_float_of(vm: mut Vm, this: Ref, name: Ref, v: f32) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_float(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateDouble(ID)V
+pub fn update_double(vm: mut Vm, this: Ref, at: i32, v: f64) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_double(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateDouble(Ljava/lang/String;D)V
+pub fn update_double_of(vm: mut Vm, this: Ref, name: Ref, v: f64) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_double(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBigDecimal(ILjava/math/BigDecimal;)V
+pub fn update_decimal(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_decimal(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBigDecimal(Ljava/lang/String;Ljava/math/BigDecimal;)V
+pub fn update_decimal_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_decimal(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateString(ILjava/lang/String;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNString(ILjava/lang/String;)V
+pub fn update_string(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_string(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateString(Ljava/lang/String;Ljava/lang/String;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNString(Ljava/lang/String;Ljava/lang/String;)V
+pub fn update_string_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_string(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBytes(I[B)V
+pub fn update_bytes(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_bytes(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBytes(Ljava/lang/String;[B)V
+pub fn update_bytes_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_bytes(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateDate(ILjava/sql/Date;)V
+pub fn update_date(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_date(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateDate(Ljava/lang/String;Ljava/sql/Date;)V
+pub fn update_date_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_date(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateTime(ILjava/sql/Time;)V
+pub fn update_time(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_time(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateTime(Ljava/lang/String;Ljava/sql/Time;)V
+pub fn update_time_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_time(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateTimestamp(ILjava/sql/Timestamp;)V
+pub fn update_stamp(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_stamp(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateTimestamp(Ljava/lang/String;Ljava/sql/Timestamp;)V
+pub fn update_stamp_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_stamp(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateObject(ILjava/lang/Object;)V
+pub fn update_object(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_object(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateObject(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn update_object_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_object(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateObject(ILjava/lang/Object;I)V
+pub fn update_typed(vm: mut Vm, this: Ref, at: i32, v: Ref, kind: i32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_typed(mut vm, s, at, v, kind)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateObject(Ljava/lang/String;Ljava/lang/Object;I)V
+pub fn update_typed_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, kind: i32) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_typed(mut vm, this, at, v, kind)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateAsciiStream(ILjava/io/InputStream;)V
+pub fn update_ascii(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.set_ascii(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateAsciiStream(Ljava/lang/String;Ljava/io/InputStream;)V
+pub fn update_ascii_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_ascii(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateAsciiStream(ILjava/io/InputStream;I)V
+pub fn update_ascii_sized(vm: mut Vm, this: Ref, at: i32, v: Ref, len: i32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.set_ascii_sized(mut vm, s, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateAsciiStream(Ljava/lang/String;Ljava/io/InputStream;I)V
+pub fn update_ascii_sized_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, len: i32) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_ascii_sized(mut vm, this, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateAsciiStream(ILjava/io/InputStream;J)V
+pub fn update_ascii_part(vm: mut Vm, this: Ref, at: i32, v: Ref, len: i64) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.set_ascii_part(mut vm, s, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateAsciiStream(Ljava/lang/String;Ljava/io/InputStream;J)V
+pub fn update_ascii_part_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, len: i64) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_ascii_part(mut vm, this, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBinaryStream(ILjava/io/InputStream;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBlob(ILjava/io/InputStream;)V
+pub fn update_stream(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_stream(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBinaryStream(Ljava/lang/String;Ljava/io/InputStream;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBlob(Ljava/lang/String;Ljava/io/InputStream;)V
+pub fn update_stream_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_stream(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBinaryStream(ILjava/io/InputStream;I)V
+pub fn update_stream_sized(vm: mut Vm, this: Ref, at: i32, v: Ref, len: i32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_stream_sized(mut vm, s, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBinaryStream(Ljava/lang/String;Ljava/io/InputStream;I)V
+pub fn update_stream_sized_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, len: i32) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_stream_sized(mut vm, this, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBinaryStream(ILjava/io/InputStream;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBlob(ILjava/io/InputStream;J)V
+pub fn update_stream_part(vm: mut Vm, this: Ref, at: i32, v: Ref, len: i64) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_stream_part(mut vm, s, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBinaryStream(Ljava/lang/String;Ljava/io/InputStream;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBlob(Ljava/lang/String;Ljava/io/InputStream;J)V
+pub fn update_stream_part_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, len: i64) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_stream_part(mut vm, this, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateCharacterStream(ILjava/io/Reader;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNCharacterStream(ILjava/io/Reader;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateClob(ILjava/io/Reader;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNClob(ILjava/io/Reader;)V
+pub fn update_reader(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_reader(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateCharacterStream(Ljava/lang/String;Ljava/io/Reader;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNCharacterStream(Ljava/lang/String;Ljava/io/Reader;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateClob(Ljava/lang/String;Ljava/io/Reader;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNClob(Ljava/lang/String;Ljava/io/Reader;)V
+pub fn update_reader_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_reader(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateCharacterStream(ILjava/io/Reader;I)V
+pub fn update_reader_sized(vm: mut Vm, this: Ref, at: i32, v: Ref, len: i32) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.set_reader_sized(mut vm, s, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateCharacterStream(Ljava/lang/String;Ljava/io/Reader;I)V
+pub fn update_reader_sized_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, len: i32) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_reader_sized(mut vm, this, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateCharacterStream(ILjava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNCharacterStream(ILjava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateClob(ILjava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNClob(ILjava/io/Reader;J)V
+pub fn update_reader_part(vm: mut Vm, this: Ref, at: i32, v: Ref, len: i64) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.set_reader_part(mut vm, s, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateCharacterStream(Ljava/lang/String;Ljava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNCharacterStream(Ljava/lang/String;Ljava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateClob(Ljava/lang/String;Ljava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNClob(Ljava/lang/String;Ljava/io/Reader;J)V
+pub fn update_reader_part_of(vm: mut Vm, this: Ref, name: Ref, v: Ref, len: i64) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_reader_part(mut vm, this, at, v, len)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBlob(ILjava/sql/Blob;)V
+pub fn update_blob(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try asks.set_blob(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateBlob(Ljava/lang/String;Ljava/sql/Blob;)V
+pub fn update_blob_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_blob(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateClob(ILjava/sql/Clob;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNClob(ILjava/sql/NClob;)V
+pub fn update_clob(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.set_clob(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateClob(Ljava/lang/String;Ljava/sql/Clob;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateNClob(Ljava/lang/String;Ljava/sql/NClob;)V
+pub fn update_clob_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_clob(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateArray(ILjava/sql/Array;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateRef(ILjava/sql/Ref;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateRowId(ILjava/sql/RowId;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateSQLXML(ILjava/sql/SQLXML;)V
+pub fn update_none_such(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    let s = try changing(mut vm, this, at)
+    try more.no_such_parameter(mut vm, s, at, v)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateArray(Ljava/lang/String;Ljava/sql/Array;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateRef(Ljava/lang/String;Ljava/sql/Ref;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateRowId(Ljava/lang/String;Ljava/sql/RowId;)V
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.updateSQLXML(Ljava/lang/String;Ljava/sql/SQLXML;)V
+pub fn update_none_such_of(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try find(mut vm, this, name)
+    try update_none_such(mut vm, this, at, v)
+}

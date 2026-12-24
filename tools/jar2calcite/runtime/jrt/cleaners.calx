@@ -1,0 +1,129 @@
+module jrt.cleaners
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLEANABLE_REFERENCE, CLEANER, CLEANER_IMPL, REFERENCE_QUEUE, THREAD}
+import jrt.data.{Data, Items}
+import jrt.references.{clear, init_queue, queue_init, remove as next_of}
+import jrt.threads.{thread_init_both, thread_set_daemon, thread_start}
+import jrt.vm.{Vm}
+import jrt.waits.{CLEANER_FRAME, CLEAN_FRAME}
+
+// `Cleaner`. It has a thread that waits for what it was given to go, which the collector says by a
+// queue, and runs what's to be done then. A plugin often does that itself first, with `clean`.
+
+// Where the cleaner's thread keeps its queue. Its payload is what's still to be cleaned.
+const QUEUE: usize = 0
+// After a `Reference`'s own: what's to be done, and the thread's part of the cleaner.
+const WORK: usize = 2
+const OF: usize = 3
+
+fn new_impl(vm: mut Vm) -> Ref {
+    let queue = vm.new_object(REFERENCE_QUEUE)
+    queue_init(mut vm, queue)
+    let made = vm.new_with(CLEANER_IMPL, Data.Items(Items { list: [] }))
+    vm.put_r(made, QUEUE, queue)
+    return made
+}
+
+fn add(vm: mut Vm, inner: Ref, o: Ref, work: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(CLEANABLE_REFERENCE)
+    let queue = vm.peek_r(inner, QUEUE)
+    init_queue(mut vm, made, o, queue)
+    vm.put_r(made, WORK, work)
+    vm.put_r(made, OF, inner)
+    try vm.list_room(inner, 1)
+    if let Items(xs) = mut vm.objects[inner.page()].value[inner.slot()].data {
+        xs.list.push(made)
+    }
+    return made
+}
+
+// The cleaner is one of those it waits for, so its thread ends once nobody has it and all is done.
+fn begin(vm: mut Vm, inner: Ref, thread: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(CLEANER)
+    vm.put_r(made, 0, inner)
+    _ = try add(mut vm, inner, made, NULL)
+    try thread_start(mut vm, thread)
+    return made
+}
+
+//@ java/lang/ref/Cleaner.create()Ljava/lang/ref/Cleaner;
+pub fn create(vm: mut Vm) -> Ref ! Thrown {
+    let inner = new_impl(mut vm)
+    let holder = vm.single(CLEANER)
+    let number = vm.peek_i(holder, 0)
+    vm.put_i(holder, 0, number + 1)
+    let name = vm.new_text("Cleaner-{number}")
+    let thread = vm.new_object(THREAD)
+    try thread_init_both(mut vm, thread, inner, name)
+    try thread_set_daemon(mut vm, thread, true)
+    return try begin(mut vm, inner, thread)
+}
+
+//@ java/lang/ref/Cleaner.create(Ljava/util/concurrent/ThreadFactory;)Ljava/lang/ref/Cleaner;
+pub fn create_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
+    try vm.not_null(factory)
+    let inner = new_impl(mut vm)
+    let thread = try (vm.hooks.new_thread)(mut vm, factory, inner)
+    try vm.not_null(thread)
+    return try begin(mut vm, inner, thread)
+}
+
+//@ java/lang/ref/Cleaner.register(Ljava/lang/Object;Ljava/lang/Runnable;)Ljava/lang/ref/Cleaner$Cleanable;
+pub fn register(vm: mut Vm, this: Ref, o: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(o)
+    try vm.not_null(work)
+    let inner = try vm.get_r(this, 0)
+    return try add(mut vm, inner, o, work)
+}
+
+// Takes one off the list, and gives what's to be done for it, or null if that was done before.
+fn take_off(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let inner = try vm.get_r(this, OF)
+    var had = false
+    if let Items(xs) = mut vm.objects[inner.page()].value[inner.slot()].data {
+        if let at = xs.list.position(|c| c == this) {
+            _ = xs.list.remove(at)
+            had = true
+        }
+    }
+    try clear(mut vm, this)
+    return if had { vm.peek_r(this, WORK) } else { NULL }
+}
+
+/// Only the first call does anything.
+//@ java/lang/ref/Cleaner$Cleanable.clean()V
+//~ pausable
+pub fn clean(vm: mut Vm, this: Ref) ! Thrown {
+    let work = if let f = vm.back_to(CLEAN_FRAME) { f.refs[0] } else { try take_off(mut vm, this) }
+    if work == NULL {
+        return
+    }
+    if let err(e) = (vm.pausable.run)(mut vm, work) {
+        fail vm.leave(e, CLEAN_FRAME, [work], [])
+    }
+}
+
+/// The thread. What one of them throws is ignored.
+//@ jdk/internal/ref/CleanerImpl.run()V
+//~ pausable
+pub fn run(vm: mut Vm, this: Ref) ! Thrown {
+    let queue = try vm.get_r(this, QUEUE)
+    let since = vm.began()
+    loop {
+        if vm.is_full() {
+            vm.clean(since, [])
+        }
+        let one = if let f = vm.back_to(CLEANER_FRAME) { f.refs[0] } else { try next_of(mut vm, queue) }
+        if let err(e) = clean(mut vm, one) {
+            if e == Thrown.Waiting {
+                fail vm.leave(e, CLEANER_FRAME, [one], [])
+            }
+        }
+        if let Items(xs) = vm.objects[this.page()].value[this.slot()].data {
+            if xs.list.is_empty() {
+                return
+            }
+        }
+    }
+}

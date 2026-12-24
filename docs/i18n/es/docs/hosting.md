@@ -118,6 +118,7 @@ Un ajuste modificado antes del reinicio, o una compilación nueva, puede hacer q
 | `motd`, `server-icon.png` | Los datos del servidor |
 | `bug-report-link` | Los enlaces del servidor |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | Se retira el paquete anterior y se ofrece el nuevo. Rechazar un paquete obligatorio desconecta, igual que al entrar |
+| El paquete creado con las carpetas `assets/` de los plugins, `plugin-resource-pack-assets` | Si cambió su contenido, se retira el paquete anterior y se ofrece el nuevo. Si no, los jugadores conservan el que tienen |
 | `max-world-size`, el borde del mundo | El borde del mundo |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Sus chunks otra vez, primero los más cercanos: tantos datos como al entrar. Con `hide-ores-decoys` activado pasa en cada reinicio en caliente, porque cada proceso coloca sus propias menas falsas |
 | Etiquetas, recetas y avances, de datapacks o una compilación nueva | Las etiquetas, recetas, el libro de recetas y los avances |
@@ -368,7 +369,7 @@ Qué cuesta, medido con 20 bots caminando y unos cuantos chunks cambiando por se
 | Entidades cerca de un jugador o que cambiaron de chunk: mascotas, objetos tirados, marcos de objetos, vagonetas | alrededor de un cuarto de segundo |
 | Posición y estado de otras entidades, como un mob deambulando dentro de su chunk | 10 segundos |
 
-Una escritura llega más tarde cuando han cambiado más chunks de los que un tick tiene tiempo de copiar, o cuando las dos anteriores aún no están en el disco. Con 100 jugadores, 99 de cada 100 escrituras llegaron como máximo 6 ticks (0.3 segundos) después de la anterior, y como máximo 8 (0.4 segundos) mientras entraban todos. El intervalo más largo fue de 40 ticks (2 segundos), durante un autoguardado, al que el diario tiene que esperar. Con un tercio del tiempo para copiar, para representar una máquina más lenta, 99 de cada 100 llegaron como máximo a los 7 ticks, y a los 10 mientras entraban todos, y el intervalo más largo fue de 17.
+Una escritura llega más tarde cuando han cambiado más chunks de los que un tick tiene tiempo de copiar, o cuando las dos anteriores aún no están en el disco. Con 100 jugadores, 99 de cada 100 escrituras llegaron como máximo 6 ticks (0.3 segundos) después de la anterior, y como máximo 8 (0.4 segundos) mientras entraban todos. Los intervalos más largos se deben al disco: en una máquina ocupada con otras tareas, una escritura tardó 3 segundos. Un autoguardado apenas los alarga, ya que el diario sigue escribiendo mientras se guardan sus archivos. Con un tercio del tiempo para copiar, para representar una máquina más lenta, 99 de cada 100 llegaron como máximo a los 7 ticks, y a los 10 mientras entraban todos, y el intervalo más largo fue de 17.
 
 Con `rescue-journal=false` un fallo pierde lo mismo que en vanilla: unos 10 segundos de bloques, todo lo demás desde el último autoguardado (hasta 5 minutos), y los objetos movidos a un cofre en los últimos minutos reaparecen en ambos sitios. Las cifras medidas, con y sin diario, están en [Qué le cuesta un fallo a un jugador](#what-a-crash-costs-a-player).
 

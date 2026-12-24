@@ -104,6 +104,163 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
 
+## 面向整个服务器 {#for-the-whole-server}
+
+获得 [`whole_world`](calling-the-host.md#the-whole-world) 的插件可以在服务器作用域的调用中做更多事情：读取实体的更多状态，并对实体执行游戏能执行的大部分操作。这些调用接受任何世界中的实体，也接受玩家，读取的是服务器此刻的状态。在其他地方，它们返回 `wrong_phase`。
+
+| 调用 | 作用 | 失败时返回 |
+| --- | --- | --- |
+| `entity_body(entity)` | 实体保存的数据里没有的当前状态，以 NBT 复合标签返回，内容见下文。 | `stale_handle`。 |
+| `entity_attribute(entity, attribute)` | 以 NBT 复合标签返回一个属性：`base`、计入所有修饰符的 `value`，以及 `modifiers`，每个修饰符有 `id`、`amount` 和 `operation`。 | 实体没有该属性时返回 `not_found`。 |
+| `world_entities(world)` | 世界中每个已加载实体的 `EntitySnapshot`：先是按加入顺序排列的玩家，再是按实体 ID 排列的其他实体。 | 世界未加载时返回 `stale_handle`。 |
+| `entity_act(entity, act, with)` | 对实体执行下文的一个[操作](#acts)。 | 没有该操作时返回 `bad_argument`。实体受 `set_guards` 保护时返回 `denied`。 |
+| `world_act(world, act, with)` | 执行一个针对世界的操作。 | `bad_argument`。 |
+
+`entity_act` 和 `world_act` 需要 `world_write`。下面的命令会扣掉一名玩家两颗心，无论其穿着什么，执行命令的人就是攻击者：
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### 实体的状态 {#what-an-entity-is}
+
+`entity_body` 有以下键，与该实体无关的键会省略：
+
+| 键 | 内容 |
+| --- | --- |
+| `number` | 它在数据包中的 ID。 |
+| `box` | 它的碰撞箱：先是最低角的 `x`、`y`、`z`，再是最高角的。 |
+| `eyes` | 眼睛离脚的高度。 |
+| `pose` | 它的姿势，例如 `standing`。 |
+| `ticks` | 它存在了多少游戏刻。 |
+| `vehicle`、`passengers` | 它骑乘的对象和骑乘它的对象，以 UUID 表示。 |
+| `target` | 生物正在追击的目标，以 UUID 表示。 |
+| `killer` | 最后伤害它、会被计为击杀者的玩家，以 UUID 表示。 |
+| `camera` | 旁观者正以谁的视角观看，以 UUID 表示。 |
+| `item`、`hand`、`using`、`used` | 正在使用的物品，使用的手（0 为主手，1 为副手），剩余的游戏刻，对玩家还有已经过的游戏刻。 |
+| `last_damage`、`no_damage_ticks` | 上次受到的伤害，以及不超过它的攻击在多少游戏刻内无效。 |
+| `attack_ticks` | 玩家上次攻击后经过的游戏刻。数值小时下一次攻击较弱。 |
+| `arrows`、`stingers` | 身上插着的箭和蜂刺的数量。 |
+| `flags` | 符合的状态列表：`water`、`lava`、`rain`、`snow`、`bubbles`、`climbing`、`gliding`、`swimming`、`sneaking`、`sprinting`、`jumping`、`blocking`、`glowing` 和 `invisible`。 |
+
+### 操作 {#acts}
+
+一个操作由一个词和一个装有所需内容的 NBT 复合标签组成，没有特别说明的键都可以省略。其中，实体用它的句柄表示，类型为 long；`at` 和 `to` 是三个 double 的列表；`pos` 是三个 int 的数组；文本是组件的 NBT。
+
+操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
+
+在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。原生插件的操作总是等到调用结束后才执行。
+
+以下操作适用于任何实体：
+
+| 操作 | 作用 | 接受 |
+| --- | --- | --- |
+| `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，要移除的键的列表。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。 |
+| `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。 |
+| `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。 |
+| `kill` | 杀死它。 | `type`。 |
+| `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 |
+| `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。 |
+| `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；以及 `no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`。 |
+| `swing` | 挥动一只手。 | `hand`。 |
+| `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
+| `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它。 | `on`，0 或 1。 |
+| `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
+| `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。 |
+| `look` | 让生物看向某处。 | `at`。 |
+
+以下操作适用于玩家：
+
+| 操作 | 作用 | 接受 |
+| --- | --- | --- |
+| `kick` | 断开玩家的连接。 | `reason`。 |
+| `say` | 像玩家自己输入一样在聊天中发言，插件会得知。 | `text`，最多 256 个字符。 |
+| `respawn` | 让死亡的玩家重生。 | |
+| `respawn_point` | 设置重生位置，或清除它。 | `pos`、`dimension`、`yaw`、`pitch` 和 `forced`。 |
+| `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |
+| `sleep_ignored` | 不等该玩家入睡也能度过夜晚。 | `on`。 |
+| `camera` | 让旁观者以某个对象的视角观看。 | `to`，不带则恢复自己的视角。 |
+| `stat` | 设置一项统计。 | `kind`、`value` 和 `count`。 |
+| `cooldown` | 设置物品多久不能使用。 | `group` 和 `ticks`。 |
+| `mend` | 用经验修补玩家穿戴的物品。返回剩余的经验 `left`。 | `amount`。 |
+| `active` | 对 `player-idle-timeout` 而言，算作玩家做了某事。 | |
+| `save` | 立即保存玩家。 | |
+| `commands` | 重新向玩家发送命令。 | |
+| `hide` | 对玩家隐藏或显示另一名玩家或实体。 | `uuid` 和 `on`。 |
+| `list` | 让某名玩家不出现或出现在该玩家的玩家列表中。 | `uuid` 和 `on`。 |
+| `tab_name`、`tab_order` | 设置玩家在玩家列表中的名字或位置。 | `name` 或 `order`。 |
+| `tab_text` | 设置玩家列表上方和下方的文本。 | `header` 和 `footer`。 |
+| `transfer` | 将玩家转到另一台服务器。 | `host` 和 `port`。 |
+| `store_cookie` | 在玩家的客户端存放字节。 | `key` 和 `value`，最多 5120 字节。 |
+| `completions` | 更改聊天为玩家补全的内容。 | `action`，0 添加、1 移除、2 设置，以及 `words`。 |
+| `add_pack`、`remove_pack` | 提供一个资源包，或移除一个。 | `id`、`url`、`hash`、`required` 和 `prompt`。不带 `id` 时移除全部。 |
+
+以下操作只更改玩家客户端显示的内容，直到服务器下次发送真实内容：
+
+| 操作 | 显示 | 接受 |
+| --- | --- | --- |
+| `show_block`、`show_blocks` | 其他方块。 | `pos` 和 `state`；或 `blocks`，一个 int 数组，依次为每个方块的 `x`、`y`、`z` 和状态。 |
+| `show_tile` | 方块实体的其他数据。 | `pos`、`type` 和 `data`。 |
+| `show_crack` | 正在被破坏的方块。 | `pos`；`id`，每个所显示方块各用一个数字；`stage`，0 到 9。 |
+| `show_level_event` | 世界事件。 | `pos`、`event` 和 `data`。 |
+| `show_experience` | 其他经验条。 | `progress`、`level` 和 `total`。 |
+| `show_health` | 其他生命值和饥饿值，或恢复玩家自己的。 | `health`、`food` 和 `saturation`。 |
+| `health_scale` | 把满生命值显示为这么多点，两点为一颗心，持续到玩家离开。 | `scale` 和 `on`。 |
+| `compass` | 指南针指向的另一个位置。 | `pos`、`dimension` 和 `yaw`。 |
+| `show_effect` | 一个效果，带 `gone` 时则没有效果。 | `entity`、`id`、`amplifier`、`duration` 和 `flags`。 |
+| `show_event`、`show_hurt` | 实体事件，或受伤时的晃动。 | `entity`，以及 `event` 或 `yaw`。 |
+| `show_equipment` | 实体手持和穿戴的物品。 | `entity` 和 `slots`，物品的复合标签。 |
+| `stop_sound` | 停止声音。 | `sound` 和 `category`。 |
+| `game_event` | 游戏事件，例如下雨。 | `event` 和 `param`。 |
+
+`world_act` 只有一个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。
+
+### 查询 {#looks}
+
+名字以 `get_` 开头的操作只查看并返回所找到的内容，在事件的处理函数中也是如此。对原生插件，它们返回 `wrong_phase`。
+
+| 查询 | 返回 | 接受 |
+| --- | --- | --- |
+| `get_data` | 实体保存的数据。 | `keys`，一个列表，只要其中的键。 |
+| `get_viewers` | `viewers`，客户端中有它的玩家的 UUID，以及 `by_default`。 | |
+| `get_guards` | `guards`，各种防护会从某次伤害中减去多少。 | `type` 和 `amount`。 |
+| `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
+| `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。 | |
+| `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
+| `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
+
+对于世界，使用 `world_act`：
+
+| 查询 | 返回 | 接受 |
+| --- | --- | --- |
+| `get_ray` | 一条线最先碰到的方块：`at`、`block` 和 `face`。 | `from`；`to`；`solid`，1 表示只看阻挡移动的方块；`fluids`，1 表示液体源，2 表示任何液体。 |
+| `get_near` | `entities`，一个区域内所有对象的句柄；`boxes`，每个对象六个 double。 | `box`，六个 double。 |
+| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+
 ## 自定义实体类型 {#custom-entity-types}
 
 插件[注册](registries.md)的实体类型由 `entity_spawn` 生成；如果它是 `summonable`，也可以由 `/summon` 生成。它的实体有位置、朝向、标签以及每个实体都有的其他内容，大小是该类型的大小，可以是 0 × 0。它会停在原处，除非该类型有 [`physics` 回调](registries.md#callbacks)，由该回调在每个游戏刻移动它。保存时，它会保留服务器不读取的每个键，比如插件自己的键。如果已保存实体的插件没有加载，它会在所在区块加载时被丢弃，就像原版丢弃它不认识类型的实体一样。

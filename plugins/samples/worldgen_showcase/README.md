@@ -2,6 +2,10 @@
 
 New Overworld chunks have granite ridges with seeded diorite seams. The plugin replaces the terrain stage. Biomes, structures and decoration still run as usual. Try it on a new test world so old chunks do not interrupt the ridges.
 
+## Draw it
+
+From the Calcite checkout's root, `calcite --render-generator plugins/samples/worldgen_showcase` draws a map of the ridges without a server. [Maps of worlds and generators](../../../docs/guide/maps.md) has the options.
+
 ## Package for WASM
 
 From this directory, run `calx build --target wasm32 --release worldgen_showcase.calx -o plugin.wasm`. Stage the bundle with this layout:

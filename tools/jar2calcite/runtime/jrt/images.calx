@@ -1,0 +1,470 @@
+module jrt.images
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, BUFFERED_IMAGE, GRAPHICS_IMPL, IIOEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, NO_SUCH_METHOD_ERROR, RASTER_FORMAT_EXCEPTION, STRING_ARRAY}
+import jrt.data.{Data}
+import jrt.files.{file_path, read_path, write_path}
+import jrt.net.{open_stream}
+import jrt.streams_io.{drain, put_bytes}
+import jrt.vm.{Vm}
+import std.image.png
+import std.math.{pow}
+
+// `BufferedImage`, what `ImageIO` reads into one, and drawing one image onto another. A plugin has them for
+// height maps, for pictures of players' heads and for maps. It has an `int[]` with a number for each pixel:
+// what `getRGB` gives, or in a gray image how light it is, from 0 to 255.
+
+const PIXELS: usize = 0
+const WIDTH: usize = 0
+const HEIGHT: usize = 1
+const TYPE: usize = 2
+/// Where its first pixel is, and how far on the one below that.
+const FIRST: usize = 3
+const ACROSS: usize = 4
+
+// The types an image can have, by `BufferedImage`'s numbers. The rest pack pixels in fewer bits than these,
+// or have their alpha worked into their colors.
+const CUSTOM: i32 = 0
+const INT_RGB: i32 = 1
+const INT_ARGB: i32 = 2
+const INT_BGR: i32 = 4
+const BYTES_BGR: i32 = 5
+const BYTES_ABGR: i32 = 6
+const GRAY: i32 = 10
+const WIDE_GRAY: i32 = 11
+const FEW_COLORS: i32 = 12
+const INDEXED: i32 = 13
+
+// What a picture can't do here, as the call of a method that isn't there is told of.
+fn cannot(vm: mut Vm, what: String) -> Thrown {
+    return vm.raise(NO_SUCH_METHOD_ERROR, what)
+}
+
+fn is_gray(kind: i32) -> bool {
+    return kind == GRAY or kind == WIDE_GRAY
+}
+
+fn is_solid(kind: i32) -> bool {
+    return kind == INT_RGB or kind == INT_BGR or kind == BYTES_BGR
+}
+
+fn new_image(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, pixels: Ref) {
+    vm.put_i(this, WIDTH, w)
+    vm.put_i(this, HEIGHT, h)
+    vm.put_i(this, TYPE, kind)
+    vm.put_i(this, FIRST, 0)
+    vm.put_i(this, ACROSS, w)
+    vm.put_r(this, PIXELS, pixels)
+}
+
+// All of an image's pixels, row by row.
+fn pixels_of(vm: Vm, this: Ref) -> List<i32> {
+    let array = vm.peek_r(this, PIXELS)
+    let w = usize.wrap(vm.peek_i(this, WIDTH))
+    var out = List<i32>()
+    if let Ints(xs) = vm.objects[array.page()].value[array.slot()].data {
+        for row in 0..usize.wrap(vm.peek_i(this, HEIGHT)) {
+            let at = usize.wrap(vm.peek_i(this, FIRST)) + row * usize.wrap(vm.peek_i(this, ACROSS))
+            out.extend(xs[at..at + w])
+        }
+    }
+    return out
+}
+
+//@ java/awt/image/BufferedImage.<init>(III)V
+pub fn init(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32) ! Thrown {
+    if w <= 0 or h <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Width ({w}) and height ({h}) must be > 0")
+    }
+    if i64(w) * i64(h) > i64(i32.MAX) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) are too large")
+    }
+    if kind < INT_RGB or kind > INDEXED {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown image type {kind}")
+    }
+    if not is_solid(kind) and kind != INT_ARGB and kind != BYTES_ABGR and kind != GRAY {
+        fail cannot(mut vm, "a java/awt/image/BufferedImage of the type {kind}")
+    }
+    let empty: i32 = if is_solid(kind) { i32.wrap(0xff000000u32) } else { 0 }
+    // The machine says how much memory there is before that much is taken.
+    let ints = vm.class_named("[I")
+    let pixels = try vm.new_ints(ints, w * h)
+    if empty != 0 {
+        if let Ints(xs) = mut vm.objects[pixels.page()].value[pixels.slot()].data {
+            for i in 0..xs.len() { xs[i] = empty }
+        }
+    }
+    new_image(mut vm, this, w, h, kind, pixels)
+}
+
+//@ java/awt/image/BufferedImage.getWidth()I
+pub fn width(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, WIDTH)
+}
+
+//@ java/awt/image/BufferedImage.getHeight()I
+pub fn height(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, HEIGHT)
+}
+
+//@ java/awt/image/BufferedImage.getWidth(Ljava/awt/image/ImageObserver;)I
+pub fn width_for(vm: Vm, this: Ref, _observer: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, WIDTH)
+}
+
+//@ java/awt/image/BufferedImage.getHeight(Ljava/awt/image/ImageObserver;)I
+pub fn height_for(vm: Vm, this: Ref, _observer: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, HEIGHT)
+}
+
+//@ java/awt/image/BufferedImage.getType()I
+pub fn image_type(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, TYPE)
+}
+
+// The place of a pixel.
+fn place(vm: mut Vm, this: Ref, x: i32, y: i32) -> usize ! Thrown {
+    let w = try vm.get_i(this, WIDTH)
+    if x < 0 or y < 0 or x >= w or y >= vm.peek_i(this, HEIGHT) {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Coordinate out of bounds!")
+    }
+    return usize.wrap(vm.peek_i(this, FIRST) + y * vm.peek_i(this, ACROSS) + x)
+}
+
+fn pixel(vm: Vm, this: Ref, at: usize) -> i32 {
+    let array = vm.peek_r(this, PIXELS)
+    if let Ints(xs) = vm.objects[array.page()].value[array.slot()].data {
+        return if at < xs.len() { xs[at] } else { 0 }
+    }
+    return 0
+}
+
+fn gray(v: i32) -> i32 {
+    return i32.wrap(0xff000000u32) | (v << 16) | (v << 8) | v
+}
+
+/// A gray image's values are those of a linear scale, as `ColorSpace.CS_GRAY` says, and a color's are sRGB's,
+/// so a gray of 128 is a color of 188.
+fn as_color(v: i32) -> i32 {
+    let c = f64(v) / 255.0
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 1.0 / 2.4) - 0.055 }
+    return gray(i32.saturate(s * 255.0 + 0.5))
+}
+
+//@ java/awt/image/BufferedImage.getRGB(II)I
+pub fn get_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> i32 ! Thrown {
+    let at = try place(mut vm, this, x, y)
+    let v = pixel(vm, this, at)
+    return if is_gray(vm.peek_i(this, TYPE)) { as_color(v) } else { v }
+}
+
+//@ java/awt/image/BufferedImage.setRGB(III)V
+pub fn set_color(vm: mut Vm, this: Ref, x: i32, y: i32, v: i32) ! Thrown {
+    let at = try place(mut vm, this, x, y)
+    let kind = vm.peek_i(this, TYPE)
+    if is_gray(kind) or kind == FEW_COLORS or kind == INDEXED {
+        fail cannot(mut vm, "java/awt/image/BufferedImage.setRGB(III)V in an image of the type {kind}")
+    }
+    put(mut vm, this, at, if is_solid(kind) { v | i32.wrap(0xff000000u32) } else { v })
+}
+
+fn put(vm: mut Vm, this: Ref, at: usize, v: i32) {
+    let array = vm.peek_r(this, PIXELS)
+    if let Ints(xs) = mut vm.objects[array.page()].value[array.slot()].data {
+        if at < xs.len() { xs[at] = v }
+    }
+}
+
+/// Part of a picture as one of its own. They have the same pixels, so what's drawn on one is on the other.
+//@ java/awt/image/BufferedImage.getSubimage(IIII)Ljava/awt/image/BufferedImage;
+pub fn part_of(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) -> Ref ! Thrown {
+    let across = try vm.get_i(this, WIDTH)
+    let down = vm.peek_i(this, HEIGHT)
+    if w <= 0 or h <= 0 or x < 0 or y < 0 or i64(x) + i64(w) > i64(across) or i64(y) + i64(h) > i64(down) {
+        fail vm.raise(RASTER_FORMAT_EXCEPTION, "{w} by {h} pixels from {x}, {y} aren't all in a picture of {across} by {down}")
+    }
+    let made = vm.new_like(BUFFERED_IMAGE, this)
+    let first = vm.peek_i(this, FIRST) + y * vm.peek_i(this, ACROSS) + x
+    vm.put_i(made, WIDTH, w)
+    vm.put_i(made, HEIGHT, h)
+    vm.put_i(made, FIRST, first)
+    return made
+}
+
+// Where a pixel of a rectangle is in the array it's copied to or from, as Java's documentation has it.
+fn place_in(vm: Vm, array: Ref, at: i64) -> i32 ! Thrown {
+    let n = try vm.array_length(array)
+    if at < 0 or at >= i64(n) {
+        fail Thrown.Bounds(i32.wrap(at), n)
+    }
+    return i32.wrap(at)
+}
+
+//@ java/awt/image/BufferedImage.getRGB(IIII[III)[I
+pub fn get_colors(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, to: Ref, first: i32, scan: i32) -> Ref ! Thrown {
+    var out = to
+    if out == NULL {
+        let ints = vm.class_named("[I")
+        out = try vm.new_ints(ints, first + h * scan)
+    }
+    for row in 0..h {
+        for column in 0..w {
+            let v = try get_color(mut vm, this, x + column, y + row)
+            let at = try place_in(vm, out, i64(first) + i64(row) * i64(scan) + i64(column))
+            try vm.store_i(out, at, v)
+        }
+    }
+    return out
+}
+
+//@ java/awt/image/BufferedImage.setRGB(IIII[III)V
+pub fn set_colors(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, from: Ref, first: i32, scan: i32) ! Thrown {
+    for row in 0..h {
+        for column in 0..w {
+            let at = try place_in(vm, from, i64(first) + i64(row) * i64(scan) + i64(column))
+            let v = try vm.load_i(from, at)
+            try set_color(mut vm, this, x + column, y + row, v)
+        }
+    }
+}
+
+// Drawing.
+
+//@ java/awt/image/BufferedImage.createGraphics()Ljava/awt/Graphics2D;
+//@ java/awt/image/BufferedImage.getGraphics()Ljava/awt/Graphics;
+pub fn graphics(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(GRAPHICS_IMPL)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+/// Nothing's drawn after this.
+//@ java/awt/Graphics.dispose()V
+pub fn dispose(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_r(this, 0, NULL)
+}
+
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IILjava/awt/image/ImageObserver;)Z
+pub fn draw(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, observer: Ref) -> bool ! Thrown {
+    if from == NULL {
+        try vm.not_null(this)
+        return true
+    }
+    let w = try vm.get_i(from, WIDTH)
+    let h = vm.peek_i(from, HEIGHT)
+    return try draw_scaled(mut vm, this, from, x, y, w, h, observer)
+}
+
+// `over` drawn on `under`, by how solid it is.
+fn mixed(over: i32, under: i32) -> i32 {
+    let a = (over >> 24) & 0xff
+    let b = (under >> 24) & 0xff
+    if a == 255 or b == 0 {
+        return over
+    }
+    if a == 0 {
+        return under
+    }
+    // What's left of the one below, and how solid both are together, in parts of 255 * 255.
+    let left = b * (255 - a)
+    let whole = a * 255 + left
+    var out = (whole + 127) / 255
+    for shift in [16u32, 8, 0] {
+        let v = (((over >> shift) & 0xff) * a * 255 + ((under >> shift) & 0xff) * left + whole / 2) / whole
+        out = (out << 8) | v
+    }
+    return out
+}
+
+/// Each pixel is that of the other image its middle falls on, which is what Java does unless it's told of
+/// a better way.
+//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIILjava/awt/image/ImageObserver;)Z
+pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: i32, _observer: Ref) -> bool ! Thrown {
+    let to = try vm.get_r(this, 0)
+    if from == NULL or to == NULL or w == 0 or h == 0 {
+        return true
+    }
+    let kind = vm.peek_i(to, TYPE)
+    let gray_from = is_gray(try vm.get_i(from, TYPE))
+    if is_gray(kind) and not gray_from {
+        fail cannot(mut vm, "java/awt/Graphics.drawImage of a color image onto a gray one")
+    }
+    if w < 0 or h < 0 {
+        fail cannot(mut vm, "java/awt/Graphics.drawImage with a size below 0")
+    }
+    let (across, down) = (vm.peek_i(from, WIDTH), vm.peek_i(from, HEIGHT))
+    let (most_x, most_y) = (vm.peek_i(to, WIDTH), vm.peek_i(to, HEIGHT))
+    let source = pixels_of(vm, from)
+    let (first, stride) = (usize.wrap(vm.peek_i(to, FIRST)), usize.wrap(vm.peek_i(to, ACROSS)))
+    let array = vm.peek_r(to, PIXELS)
+    if let Ints(xs) = mut vm.objects[array.page()].value[array.slot()].data {
+        for row in 0.max(y)..most_y.min(y.saturating_add(h)) {
+            let its_row = (2 * i64(row - y) + 1) * i64(down) / (2 * i64(h))
+            for column in 0.max(x)..most_x.min(x.saturating_add(w)) {
+                let its_column = (2 * i64(column - x) + 1) * i64(across) / (2 * i64(w))
+                let v = source[usize.wrap(its_row * i64(across) + its_column)]
+                let at = first + usize.wrap(row) * stride + usize.wrap(column)
+                // Drawn onto colors, a gray stays the number it is.
+                xs[at] = if is_gray(kind) { v } else { mixed(if gray_from { gray(v) } else { v }, xs[at]) }
+            }
+        }
+    }
+    return true
+}
+
+// Reading.
+
+/// What `read` can.
+//@ javax/imageio/ImageIO.getReaderFileSuffixes()[Ljava/lang/String;
+//@ javax/imageio/ImageIO.getReaderFormatNames()[Ljava/lang/String;
+pub fn suffixes(vm: mut Vm) -> Ref {
+    let png_only = vm.new_text("png")
+    return vm.new_array_of(STRING_ARRAY, [png_only])
+}
+
+// The type Java gives a PNG, by how its file has the pixels.
+fn type_in(bytes: List<u8>) -> i32 {
+    let depth = bytes[24]
+    return match bytes[25] {
+        0 => if depth == 16 { WIDE_GRAY } else if depth == 8 { GRAY } else { FEW_COLORS },
+        3 => if depth == 8 { INDEXED } else { FEW_COLORS },
+        2 => if depth == 16 { CUSTOM } else { BYTES_BGR },
+        6 => if depth == 16 { CUSTOM } else { BYTES_ABGR },
+        _ => CUSTOM,
+    }
+}
+
+// What Java reads and this can't: there's no reader for them that runs in WebAssembly.
+fn other_kind(bytes: List<u8>) -> str? {
+    if bytes.len() < 4 { return none }
+    return if bytes[..3] == [0xff, 0xd8, 0xff] { some("JPEG") } else if bytes[..4] == [71, 73, 70, 56] { some("GIF") } else if bytes[..2] == [66, 77] { some("BMP") } else { none }
+}
+
+// The image in a file's bytes, or null if they aren't of any kind there's a reader for.
+fn read_bytes(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    if let kind = other_kind(bytes) {
+        fail vm.raise(IIOEXCEPTION, "Calcite can't read a {kind}, only a PNG")
+    }
+    if bytes.len() < 26 or bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10] {
+        return NULL
+    }
+    let image = match png.decode(bytes, MOST_PIXELS) {
+        ok(i) => i,
+        err(why) => fail vm.raise(IIOEXCEPTION, "Error reading PNG image data: {why}"),
+    }
+    let kind = type_in(bytes)
+    let n = image.channels
+    var pixels = List<i32>()
+    pixels.reserve(image.width * image.height)
+    for i in 0..image.width * image.height {
+        let p = image.pixels[i * n..(i + 1) * n]
+        pixels.push(match n {
+            1 => if is_gray(kind) { i32(p[0]) } else { gray(i32(p[0])) },
+            2 => (gray(i32(p[0])) & 0xffffff) | (i32(p[1]) << 24),
+            3 => i32.wrap(0xff000000u32) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]),
+            _ => (i32(p[3]) << 24) | (i32(p[0]) << 16) | (i32(p[1]) << 8) | i32(p[2]),
+        })
+    }
+    let made = vm.new_object(BUFFERED_IMAGE)
+    let ints = vm.class_named("[I")
+    let array = vm.new_with(ints, Data.Ints(pixels))
+    new_image(mut vm, made, i32.wrap(image.width), i32.wrap(image.height), kind, array)
+    return made
+}
+
+/// 32 MiB of pixels. Reading one takes about three times that, of the 256 MiB a plugin can have.
+const MOST_PIXELS: u64 = 8388608
+
+fn check_input(vm: mut Vm, input: Ref) ! Thrown {
+    if input == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "input == null!")
+    }
+}
+
+//@ javax/imageio/ImageIO.read(Ljava/io/File;)Ljava/awt/image/BufferedImage;
+pub fn read_file(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    try check_input(mut vm, file)
+    let path = try file_path(vm, file)
+    match read_path(mut vm, path) {
+        ok(bytes) => return try read_bytes(mut vm, bytes),
+        err(_) => fail vm.raise(IIOEXCEPTION, "Can't read input file!"),
+    }
+}
+
+/// The stream stays open, as in Java.
+//@ javax/imageio/ImageIO.read(Ljava/io/InputStream;)Ljava/awt/image/BufferedImage;
+pub fn read_stream(vm: mut Vm, stream: Ref) -> Ref ! Thrown {
+    try check_input(mut vm, stream)
+    let bytes = try drain(mut vm, stream)
+    return try read_bytes(mut vm, bytes.map(|b| u8.wrap(b)))
+}
+
+//@ javax/imageio/ImageIO.read(Ljava/net/URL;)Ljava/awt/image/BufferedImage;
+//~ boundary
+pub fn read_url(vm: mut Vm, url: Ref) -> Ref ! Thrown {
+    try check_input(mut vm, url)
+    let hidden = vm.pin()
+    match open_stream(mut vm, url) {
+        ok(stream) => {
+            vm.unpin(hidden)
+            return try read_stream(mut vm, stream)
+        },
+        err(_) => {
+            vm.unpin(hidden)
+            fail vm.raise(IIOEXCEPTION, "Can't get input stream from URL!")
+        },
+    }
+}
+
+// Writing.
+
+// A PNG's bytes, or none for a kind nobody writes. Java's writers go by names such as `png` and `JPG`.
+fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
+    for (o, what) in [(image, "im"), (format, "formatName"), (to, "output")] {
+        if o == NULL {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{what} == null!")
+        }
+    }
+    let name = (try vm.text(format)).to_lower_root()
+    if ["jpg", "jpeg", "gif", "bmp"].any(|k| name == k) {
+        fail vm.raise(IIOEXCEPTION, "Calcite can't write a {name.to_upper_root()}, only a PNG")
+    }
+    if name != "png" {
+        return none
+    }
+    let kind = try vm.get_i(image, TYPE)
+    let n: usize = if is_gray(kind) { 1 } else if is_solid(kind) { 3 } else { 4 }
+    var pixels = List<u8>()
+    for v in pixels_of(vm, image) {
+        if n == 1 {
+            pixels.push(u8.wrap(v))
+            continue
+        }
+        for shift in [16u32, 8, 0] { pixels.push(u8.wrap(v >> shift)) }
+        if n == 4 { pixels.push(u8.wrap(v >> 24)) }
+    }
+    return some(png.encode(usize.wrap(vm.peek_i(image, WIDTH)), usize.wrap(vm.peek_i(image, HEIGHT)), n, pixels))
+}
+
+//@ javax/imageio/ImageIO.write(Ljava/awt/image/RenderedImage;Ljava/lang/String;Ljava/io/File;)Z
+pub fn write_file(vm: mut Vm, image: Ref, format: Ref, file: Ref) -> bool ! Thrown {
+    let bytes = (try written(mut vm, image, format, file)) else return false
+    let path = try file_path(vm, file)
+    try write_path(mut vm, path, bytes, false)
+    return true
+}
+
+/// The stream stays open, as in Java.
+//@ javax/imageio/ImageIO.write(Ljava/awt/image/RenderedImage;Ljava/lang/String;Ljava/io/OutputStream;)Z
+pub fn write_stream(vm: mut Vm, image: Ref, format: Ref, stream: Ref) -> bool ! Thrown {
+    let bytes = (try written(mut vm, image, format, stream)) else return false
+    try put_bytes(mut vm, stream, bytes.map(|b| i8.wrap(b)))
+    return true
+}
+
+/// There's nothing of it anywhere else to let go of.
+//@ java/awt/Image.flush()V
+pub fn flush(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}

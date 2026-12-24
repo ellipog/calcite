@@ -546,10 +546,19 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 82u
 #define CALCITE_V1_EVENT_PLAYER_TOGGLE 83u
 #define CALCITE_V1_EVENT_PLAYER_FOOD 84u
+#define CALCITE_V1_EVENT_ENTITY_COMBUST 85u
 #define CALCITE_V1_EVENT_PLAYER_FISH 86u
 #define CALCITE_V1_EVENT_ENTITY_SHEAR 87u
 #define CALCITE_V1_EVENT_PLAYER_BED 88u
 #define CALCITE_V1_EVENT_PLAYER_HIDE 89u
+#define CALCITE_V1_EVENT_ENTITY_INTERACT 90u
+#define CALCITE_V1_EVENT_ENTITY_MOUNT 91u
+#define CALCITE_V1_EVENT_VEHICLE_DAMAGE 92u
+#define CALCITE_V1_EVENT_HANGING_BREAK 94u
+#define CALCITE_V1_EVENT_ENTITY_LEASH 96u
+#define CALCITE_V1_EVENT_ENTITY_TAME 97u
+#define CALCITE_V1_EVENT_CREEPER_CHARGE 98u
+#define CALCITE_V1_EVENT_ENTITY_KNOCKBACK 99u
 #define CALCITE_V1_EVENT_CLIENT_PAYLOAD 100u
 #define CALCITE_V1_EVENT_CLIENT_CHANNELS 101u
 #define CALCITE_V1_EVENT_UNKNOWN_COMMAND 102u
@@ -586,6 +595,19 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_FADE 154u
 #define CALCITE_V1_EVENT_BLOCK_GROW 155u
 #define CALCITE_V1_EVENT_FLUID_FLOW 156u
+#define CALCITE_V1_EVENT_STRUCTURE_GROW 157u
+#define CALCITE_V1_EVENT_BLOCK_DISPENSE 158u
+#define CALCITE_V1_EVENT_SIGN_CHANGE 159u
+#define CALCITE_V1_EVENT_PORTAL_CREATE 160u
+#define CALCITE_V1_EVENT_SPONGE_ABSORB 161u
+#define CALCITE_V1_EVENT_CAULDRON_CHANGE 162u
+#define CALCITE_V1_EVENT_TNT_PRIME 163u
+#define CALCITE_V1_EVENT_CHUNK_VIEW 164u
+#define CALCITE_V1_EVENT_GAME_EVENT 165u
+#define CALCITE_V1_EVENT_RULE_CHANGE 166u
+#define CALCITE_V1_EVENT_TIME_SKIP 167u
+#define CALCITE_V1_EVENT_CHUNK_ENTITIES 168u
+#define CALCITE_V1_EVENT_FLUID_CHANGE 169u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
 
@@ -3307,8 +3329,8 @@ CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t
  * eyes are; `pose`; `vehicle` and `passengers`, by UUID; `flags`, a list of what's so of `water`,
  * `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`,
  * `invisible`, `climbing` and `blocking`; `ticks`, how long it has lived; and, where it has them,
- * `target`, `killer`, `hand` and `using` for the item it's using, `ready`, how far its next hit is
- * loaded, and `last_damage`. (ID 350)
+ * `target`, `killer`, `hand` and `using` for the item it's using, and `last_damage`. The entities
+ * guide lists every key. (ID 350)
  */
 CALCITE_V1_IMPORT("entity_body") int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 /* One of an entity's attributes, a player's too, as an NBT compound: `base`, `value`, with every
@@ -3325,11 +3347,12 @@ CALCITE_V1_IMPORT("world_entities") int32_t calcite_v1_world_entities(uint64_t c
  * sets off no plugin's events: the caller knows what it did. In an event's handler the server is
  * in the middle of a step, so there it's done as the step ends, and the answer is `{later: 1b}`.
  * What a native plugin asks for always waits like that. An act whose name starts with `get_` only
- * looks, so it answers there too. The acts are listed in the entities guide. (ID 353)
+ * looks, so it answers in a handler too, but returns `wrong_phase` to a native plugin. The acts
+ * are listed in the entities guide. (ID 353)
  */
 CALCITE_V1_IMPORT("entity_act") int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Does something in a world at once, as `entity_act` does to an entity: `explode`, and `get_ray`,
- * which only looks. The entities guide lists what each needs. (ID 354)
+ * `get_near` and `get_saved`, which only look. The entities guide lists what each needs. (ID 354)
  */
 CALCITE_V1_IMPORT("world_act") int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
 /* Every block with its states and their properties, to read once: with it a plugin can work with
@@ -3356,17 +3379,17 @@ CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64
  */
 CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
 /* Reads one part of a loaded world, with what this call and those before it did to it counted in.
- * `time` has `time`, its clock's ticks, or 0 without one, `game_time`, `fixed` where the day
- * stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has
- * `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder`
- * still last. `rules` has the server's game rules, a flag as a byte. `settings` has `seed`,
- * `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`,
- * `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which is 1 where it can rain.
- * `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in
- * ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it
- * at, where the world was given none. `chunks` has the chunks that are `loaded` and those that are
- * `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part. (ID
- * 385)
+ * `time` has `clock`, the clock it goes by, where it has one, `time`, that clock's ticks, or 0
+ * without one, `game_time`, `fixed` where the day stands still, and `bright` where the sky is
+ * light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the
+ * `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a
+ * flag as a byte. `settings` has `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`,
+ * `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which
+ * is 1 where it can rain. `border` has `damage` for each block past `buffer`, `warning_distance`
+ * and `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its
+ * generator would have it at, where the world was given none. `chunks` has the chunks that are
+ * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
+ * `bad_argument` for another part. (ID 385)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`

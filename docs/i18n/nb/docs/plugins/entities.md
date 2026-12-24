@@ -104,6 +104,163 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 
 Den trenger `events` og `world_write`. Nær kanten av en region kan boksen stikke utenfor, og da gir `entities_in_box` feilen `out_of_region`.
 
+## For hele serveren {#for-the-whole-server}
+
+En plugin som har fått [`whole_world`](calling-the-host.md#the-whole-world), kan be om mer i kallene sine i serverkonteksten: mer om hva en entitet er, og det meste av det spillet gjør med en. Disse kallene tar en entitet i en hvilken som helst verden, også en spiller, og leser serveren slik den er akkurat nå. Alle andre steder gir de `wrong_phase`.
+
+| Kall | Hva det gjør | Mulige feil |
+| --- | --- | --- |
+| `entity_body(entity)` | Det entiteten er som de lagrede dataene ikke sier, som en sammensatt NBT-tagg. Se nedenfor. | `stale_handle`. |
+| `entity_attribute(entity, attribute)` | Et attributt som en sammensatt NBT-tagg: `base`, `value`, med alle modifikatorer, og `modifiers`, hver med `id`, `amount` og `operation`. | `not_found` for et attributt entiteten ikke har. |
+| `world_entities(world)` | En `EntitySnapshot` av hver entitet som er lastet i verdenen: spillere i innloggingsrekkefølge, deretter de andre sortert etter entitets-ID. | `stale_handle` for en verden som ikke er lastet. |
+| `entity_act(entity, act, with)` | Gjør en av [handlingene](#acts) nedenfor med entiteten. | `bad_argument` for en handling som ikke finnes. `denied` for en entitet som `set_guards` beskytter. |
+| `world_act(world, act, with)` | Gjør en handling som gjelder en verden. | `bad_argument`. |
+
+`entity_act` og `world_act` krever `world_write`. Denne kommandoen tar to hjerter fra en spiller uansett hva spilleren har på seg, og den som kjører kommandoen, er angriperen:
+
+```calx
+import calcite.{Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+pub struct StrikePlugin {
+    strike: Strike
+}
+
+@command("strike")
+pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
+    let me = src.player() else fail Text.plain("Only players can strike.")
+    var with = LinkedMap<String, Tag>()
+    with.insert(String("type"), Tag.String(String("minecraft:player_attack")))
+    with.insert(String("amount"), Tag.Float(4.0f32))
+    with.insert(String("final"), Tag.Float(4.0f32))
+    with.insert(String("by"), Tag.Long(i64.wrap((try ctx.player_entity(me)).raw)))
+    let answer = try ctx.entity_act(try ctx.player_entity(target), String("hurt"), to_bytes(Tag.Compound(with)))
+    let name = try ctx.player_name(target)
+    if let Tag.Compound(said) = try from_bytes(answer) {
+        if let Tag.Byte(1) = said["dead"] { return Text.plain("{name} is dead.") }
+    }
+    return Text.plain("{name} was struck.")
+}
+```
+
+### Hva en entitet er {#what-an-entity-is}
+
+`entity_body` har disse nøklene og utelater dem som ikke gjelder entiteten:
+
+| Nøkkel | Innhold |
+| --- | --- |
+| `number` | ID-en entiteten har i pakker. |
+| `box` | Boksen rundt den: `x`, `y` og `z` for det laveste hjørnet, deretter for det høyeste. |
+| `eyes` | Hvor høyt øynene er over føttene. |
+| `pose` | Hvordan den står, for eksempel `standing`. |
+| `ticks` | Hvor lenge den har levd, i tick. |
+| `vehicle`, `passengers` | Hva den rir på, og hva som rir på den, med UUID. |
+| `target` | Hvem en mob er ute etter, med UUID. |
+| `killer` | Spilleren som sist skadet den og ville fått æren for å ha drept den, med UUID. |
+| `camera` | Hva en tilskuer ser ut fra, med UUID. |
+| `item`, `hand`, `using`, `used` | Itemet den bruker, hånden, 0 hovedhånd og 1 andre hånd, tickene som gjenstår, og for en spiller tickene som har gått. |
+| `last_damage`, `no_damage_ticks` | Hvor hardt den sist ble skadet, og i hvor mange tick et slag som ikke er hardere, ikke gjør noe. |
+| `attack_ticks` | Tickene siden en spiller sist slo. Det neste slaget er svakere hvis de er få. |
+| `arrows`, `stingers` | Hvor mange som sitter i den. |
+| `flags` | En liste over det som stemmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `climbing`, `gliding`, `swimming`, `sneaking`, `sprinting`, `jumping`, `blocking`, `glowing` og `invisible`. |
+
+### Handlinger {#acts}
+
+En handling er et ord og en sammensatt NBT-tagg med det den trenger. Nøklene kan utelates der ikke noe annet står. En entitet i den er handlet som en long, `at` og `to` er lister med tre doubler, `pos` er en int-array med tre tall, og en tekst er NBT-en til en komponent.
+
+En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
+
+I en håndterer for en hendelse er serveren midt i et steg. Der utføres en handling når steget er ferdig, og svaret er `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` og `"player_join"` er unntak: Der utføres handlinger med en gang. Handlingene til en native plugin venter alltid til kallet er ferdig.
+
+Disse er for alle entiteter:
+
+| Handling | Hva den gjør | Hva den tar |
+| --- | --- | --- |
+| `set` | Endrer de lagrede dataene. | `patch`, en sammensatt tagg som flettes inn, og `remove`, en liste over nøkler som fjernes. For en spiller bare det spillet lagrer utenom items, steder og evner, for eksempel `Health`, `Fire`, `Air`, `Tags` og `data`. |
+| `attribute` | Endrer et attributt. | `attribute` og en av `base`, en double, `reset`, `add`, ID-en til en modifikator med `amount` og `operation`, eller `remove`, ID-en til en modifikator. En modifikator som legges til med `keep` 0, lagres ikke. |
+| `hurt` | Gir skade. Svarer med `hurt` og `dead`. | `amount`, `type`, en skadetype, `by`, angriperen, `direct`, det som traff, for eksempel en pil, og `at`, hvor det kom fra. `final` er det som trekkes fra til slutt, uansett beskyttelse. |
+| `kill` | Dreper den. | `type`. |
+| `effect`, `remove_effect` | Gir en mob-effekt eller fjerner en. Svarer med `changed`. | `id`, `duration` i tick, `amplifier` og `flags`, som i `entity_add_effect`. `remove_effect` uten `id` fjerner alle. |
+| `ride` | Setter den på noe eller får den av. Gir `conflict` der det ikke går. | `on`, eller ingenting for å gå av. |
+| `state` | Endrer hva den holder på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` og `visual_only` for lyn, 0 eller 1, og `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` og `stingers`. |
+| `swing` | Svinger en hånd. | `hand`. |
+| `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
+| `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem. | `on`, 0 eller 1. |
+| `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
+| `walk` | Får en mob til å gå et sted. | `to` og `speed`. Uten `to` stopper den. |
+| `look` | Får en mob til å se et sted. | `at`. |
+
+Disse er for spillere:
+
+| Handling | Hva den gjør | Hva den tar |
+| --- | --- | --- |
+| `kick` | Kobler spilleren fra. | `reason`. |
+| `say` | Sier noe i chatten som om spilleren skrev det, så pluginer får vite om det. | `text`, opptil 256 tegn. |
+| `respawn` | Får en død spiller til å respawne. | |
+| `respawn_point` | Setter hvor spilleren respawner, eller glemmer det. | `pos`, `dimension`, `yaw`, `pitch` og `forced`. |
+| `sleep`, `wake` | Legger spilleren til sengs eller vekker spilleren. `sleep` svarer med `slept`. | `pos`, og `forced` for å sove uansett når på døgnet det er. |
+| `sleep_ignored` | Lar natten gå uten spilleren. | `on`. |
+| `camera` | Får en tilskuer til å se ut fra noe. | `to`, eller ingenting for egne øyne. |
+| `stat` | Setter en statistikk. | `kind`, `value` og `count`. |
+| `cooldown` | Setter hvor lenge et item ikke kan brukes. | `group` og `ticks`. |
+| `mend` | Reparerer det spilleren har på seg, med erfaring. Svarer med hvor mye som er igjen, `left`. | `amount`. |
+| `active` | Regnes som noe spilleren gjorde, for `player-idle-timeout`. | |
+| `save` | Lagrer spilleren nå. | |
+| `commands` | Sender spilleren kommandoene på nytt. | |
+| `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. | `uuid` og `on`. |
+| `list` | Holder en spiller utenfor spillerens spillerliste, eller tar med spilleren der. | `uuid` og `on`. |
+| `tab_name`, `tab_order` | Setter spillerens navn eller plass i spillerlisten. | `name` eller `order`. |
+| `tab_text` | Setter teksten over og under spillerlisten. | `header` og `footer`. |
+| `transfer` | Sender spilleren til en annen server. | `host` og `port`. |
+| `store_cookie` | Legger igjen byte hos klienten. | `key` og `value`, opptil 5120 byte. |
+| `completions` | Endrer hva chatten foreslår for spilleren. | `action`, 0 legg til, 1 fjern og 2 sett, og `words`. |
+| `add_pack`, `remove_pack` | Tilbyr en ressurspakke eller tar en bort. | `id`, `url`, `hash`, `required` og `prompt`. Uten `id` fjernes alle. |
+
+Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender det som er riktig:
+
+| Handling | Hva den viser | Hva den tar |
+| --- | --- | --- |
+| `show_block`, `show_blocks` | Andre blokker. | `pos` og `state`, eller `blocks`, en int-array med `x`, `y`, `z` og tilstand for hver. |
+| `show_tile` | Andre data i en blokkentitet. | `pos`, `type` og `data`. |
+| `show_crack` | En blokk som brytes. | `pos`, `id`, et tall for hver blokk som vises, og `stage`, 0 til 9. |
+| `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`. |
+| `show_experience` | En annen erfaringslinje. | `progress`, `level` og `total`. |
+| `show_health` | Andre hjerter og annen mat, eller spillerens egne igjen. | `health`, `food` og `saturation`. |
+| `health_scale` | Full helse som så mange poeng, to per hjerte, til spilleren logger ut. | `scale` og `on`. |
+| `compass` | Et annet sted kompass skal peke mot. | `pos`, `dimension` og `yaw`. |
+| `show_effect` | En effekt, eller ingen med `gone`. | `entity`, `id`, `amplifier`, `duration` og `flags`. |
+| `show_event`, `show_hurt` | En entitetshendelse eller rykningen ved skade. | `entity`, og `event` eller `yaw`. |
+| `show_equipment` | Hva en entitet holder og har på seg. | `entity` og `slots`, en sammensatt tagg med items. |
+| `stop_sound` | Stopper lyder. | `sound` og `category`. |
+| `game_event` | En spillhendelse, for eksempel regn. | `event` og `param`. |
+
+`world_act` har én handling som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`.
+
+### Oppslag {#looks}
+
+En handling som begynner med `get_`, ser bare etter og svarer med det den fant, også i en håndterer for en hendelse. En native plugin får `wrong_phase`.
+
+| Oppslag | Svar | Hva det tar |
+| --- | --- | --- |
+| `get_data` | De lagrede dataene til entiteten. | `keys`, en liste, for å få bare dem. |
+| `get_viewers` | `viewers`, UUID-ene til spillerne som har den i klienten, og `by_default`. | |
+| `get_guards` | `guards`, hva hver type beskyttelse ville tatt av for en skade. | `type` og `amount`. |
+| `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
+| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. | |
+| `get_respawn` | Hvor sengen eller ankeret til spilleren ville latt spilleren respawne: `dimension`, `at`, `yaw` og `pitch`. | |
+| `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` og `value`, eller `group`. |
+
+Og for en verden, med `world_act`:
+
+| Oppslag | Svar | Hva det tar |
+| --- | --- | --- |
+| `get_ray` | Den første blokken en linje treffer: `at`, `block` og `face`. | `from`, `to`, `solid`, 1 for bare det som hindrer bevegelse, og `fluids`, 1 for kilder og 2 for alle. |
+| `get_near` | `entities`, handlene til det som er i en boks, og `boxes`, seks doubler for hver. | `box`, seks doubler. |
+| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
+
 ## Egendefinerte entitetstyper {#custom-entity-types}
 
 En entitetstype som en plugin [registrerer](registries.md), kan spawnes med `entity_spawn` og med `/summon` hvis typen er `summonable`. Entiteten har posisjon, rotasjon, tagger og alt annet entiteter har. Størrelsen bestemmes av typen og kan være 0 × 0. Entiteten blir stående der den er, med mindre typen har en [`physics`-callback](registries.md#callbacks), som flytter den i hver tick. Ved lagring beholdes alle nøkler serveren ikke leser, for eksempel pluginens egne. Er pluginen ikke lastet inn når chunken lastes inn, forkastes den lagrede entiteten slik vanilla forkaster entiteter av ukjent type.

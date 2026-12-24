@@ -355,6 +355,24 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
+## 更多方块、区块和世界调用 {#more-about-blocks-chunks-and-worlds}
+
+自 API 1.21 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
+
+| 调用 | 作用 |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | 所有方块及其状态和属性，只需读取一次：有了它，插件就能自己处理状态编号。 |
+| [`block_facts()`](api/id.md#block_facts) | 每个方块状态的特性，与所在位置无关，只需读取一次。 |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | 方块的生物群系、光照、红石信号和气候，以及某个状态能否留在那里。 |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | 方块状态的轮廓，即注视它的玩家所看到的样子。 |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | 方块被破坏时会掉落什么，但不破坏它。 |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | 像游戏那样对方块做某件事，在发起调用的步骤结束时执行，与该调用设置的方块按顺序进行。 |
+| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 某个 feature（例如一棵树）在某处会放置什么，但不实际放置。 |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | 在不加载区块的情况下读取它当前状况的一部分。 |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | 一次调用返回整个已加载区块的方块、生物群系或光照。 |
+| [`world_look(world, part)`](api/world.md#world_look) | 读取已加载世界的一个部分，并计入本次调用和之前的调用对它所做的更改。 |
+| [`world_change(world, act)`](api/world.md#world_change) | 在调用成功后的刻屏障更改已加载世界的某个方面。 |
+
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。

@@ -23,8 +23,10 @@
 ///   plugin asks again once something of its own has run.
 /// - **Off the tick.** A commit waits for the disk, which can take longer than a tick. A call whose
 ///   plugin can do without its reply for now goes to a thread its connection has for that (`Desk`). What's
-///   done soon is a reply like any other. The rest has `UNDER_WAY` and a number, by which `result` gives
-///   the reply once it's there. Any other call on that connection waits for it.
+///   done soon is a reply like any other. The rest has `UNDER_WAY` and a number, by which `Result` gives
+///   the reply once it's there. Any other call on that connection waits for it, as SQLite takes a connection
+///   on one thread at a time, so `answer` is the only way in. Closing waits for it too. An engine that ends
+///   closes all it has, and stops what only reads.
 /// - It depends on nothing but `std`, so the converter's tests run it too.
 module plugin.sql_engine
 
@@ -71,8 +73,10 @@ pub const MOST_STATEMENTS: usize = 8192
 const MOST_CALLS: usize = 1024
 /// How long a statement took the last time that isn't worth another thread, in nanoseconds.
 const QUICK_NS: u64 = 200000
-/// How long a call off the tick may go on as its plugin unloads, in nanoseconds.
+/// How long a change off the tick may go on as its plugin unloads, and how long goes by between looks at
+/// whether it's done, in nanoseconds.
 const CLOSING_NS: u64 = 10000000000
+const CLOSING_LOOK_NS: u64 = 200000
 
 /// The longest text, blob, row or statement.
 const MOST_LENGTH: i32 = 67108864
@@ -163,6 +167,7 @@ extern "C" {
 }
 
 extern "C" fn calcite_sqlite_config(config: u64, db: u64, option: i32, on: i32) -> i32
+extern "C" fn calcite_sqlite_left(which: i32, more: i64) -> i64
 extern "C" fn cx_clock_ns() -> u64
 
 // --- what SQLite asks back --------------------------------------------------------------------------
@@ -171,7 +176,9 @@ extern "C" fn cx_clock_ns() -> u64
 // the connection is moved about: when what's running is to stop, or 0, the busy timeout, whether the
 // database is in memory, whose size `max_page_count` keeps down, whether it asked to wait for a lock,
 // whether what it compiles is an `ATTACH` of the server's own making, whether somebody waits for what's
-// off the tick, and when that began to wait for a lock.
+// off the tick, when that began to wait for a lock, and whether it's a query, which changes nothing. When to
+// stop and whether somebody waits are told to a call that's on another thread, so those are read and written
+// as one.
 const CELL_DEADLINE: usize = 0
 const CELL_BUSY: usize = 1
 const CELL_MEMORY: usize = 2
@@ -179,13 +186,28 @@ const CELL_ASKED: usize = 3
 const CELL_ATTACHES: usize = 4
 const CELL_HURRY: usize = 5
 const CELL_SINCE: usize = 6
+const CELL_READS: usize = 7
 
-/// Whether what's running is past its deadline: SQLite asks every so many steps.
+// In `CELL_HURRY`: somebody waits for the call, it has tried for a lock once more since, or its connection
+// closes, after which nobody can have its reply.
+const WANTED: u64 = 1
+const TRIED: u64 = 2
+const CLOSES: u64 = 3
+
+/// Whether what's running is past its deadline, or a query that nobody can have the rows of any more: SQLite
+/// asks every so many steps.
 @export_c("calcite_sql_progress")
 fn sql_progress(cells: *const u64) -> i32 {
     unsafe {
-        let deadline = cells.read_at(CELL_DEADLINE)
-        return if deadline != 0 and cx_clock_ns() > deadline { 1 } else { 0 }
+        if cells.read_at(CELL_READS) != 0 and cells.add(CELL_HURRY).atomic_load_relaxed() == CLOSES { return 1 }
+        return if is_late(cells) { 1 } else { 0 }
+    }
+}
+
+unsafe fn is_late(cells: *const u64) -> bool {
+    unsafe {
+        let deadline = cells.add(CELL_DEADLINE).atomic_load_relaxed()
+        return deadline != 0 and cx_clock_ns() > deadline
     }
 }
 
@@ -199,20 +221,21 @@ fn sql_busy(cells: *u64, turn: i32) -> i32 {
 
 /// Whether to try for a lock again off the tick, where a wait holds nobody up: until the busy timeout is
 /// over, or somebody wants the connection. It tries once more then, and notes that it gave up, as whoever
-/// has the lock may be waiting for them.
+/// has the lock may be waiting for them. Where all close, the lock comes free by itself.
 @export_c("calcite_sql_wait")
 fn sql_wait(cells: *u64, turn: i32) -> i32 {
     unsafe {
         let now = cx_clock_ns()
         if turn == 0 { cells.write_at(CELL_SINCE, now) }
         if now.saturating_sub(cells.read_at(CELL_SINCE)) >= cells.read_at(CELL_BUSY) * 1000000 { return 0 }
-        let hurry = cells.read_at(CELL_HURRY)
-        if hurry > 1 {
+        let hurry = cells.add(CELL_HURRY).atomic_load_relaxed()
+        if hurry == TRIED {
             cells.write_at(CELL_ASKED, 1)
             return 0
         }
-        if hurry == 1 {
-            cells.write_at(CELL_HURRY, 2)
+        if hurry == CLOSES and (cells.read_at(CELL_READS) != 0 or is_late(cells)) { return 0 }
+        if hurry == WANTED {
+            cells.add(CELL_HURRY).atomic_store_relaxed(TRIED)
         } else {
             sleep(u64.wrap(turn.min(9) + 1) * 1000000)
         }
@@ -327,6 +350,14 @@ impl Line {
         }
     }
 
+    // Notes whether a statement is a query, with nothing `last` after it, which can be stopped without a loss.
+    fn note_kind(self, statement: u64, last: bool) {
+        unsafe {
+            let reads = last and sqlite3_stmt_readonly(statement) != 0 and sqlite3_column_count(statement) > 0
+            cells_at(self.cells).write_at(CELL_READS, if reads { 1 } else { 0 })
+        }
+    }
+
     // Whether the call met a lock that SQLite would have waited for, and didn't.
     fn own_lock(self) -> u8 {
         return if unsafe { cells_at(self.cells).read_at(CELL_ASKED) } != 0 { OWN_LOCK } else { 0 }
@@ -341,6 +372,11 @@ unsafe fn cells_at(address: u64) -> *u64 {
 impl Base {
     fn line(self) -> Line {
         return Line { raw: self.raw, cells: unsafe { u64(self.cells.as_ptr().addr()) }, waits: self.waits }
+    }
+
+    // Tells a call of it that's on another thread.
+    fn tell(self, cell: usize, value: u64) {
+        unsafe { cells_at(self.line().cells).add(cell).atomic_store_relaxed(value) }
     }
 
     // Every file it has open, or may have where it's off the tick.
@@ -450,9 +486,76 @@ struct Call {
 }
 
 /// The databases one plugin has open, and its statements. Each has a number, which the plugin gives
-/// with its calls. Whoever lets go of it calls `close_all` first, which rolls back a transaction left open.
-/// A copy, as in a snapshot of the services a test makes, has the same databases, and isn't to be asked.
+/// with its calls. A copy, as in a snapshot of the services a test makes, has the same ones. The end of the
+/// last closes them all, which rolls back a transaction left open.
 pub struct Engine {
+    keeper: Shared<Keeper>? = none
+}
+
+// The address of what's open, since nothing can change what's in a `Shared`.
+@handle
+struct Keeper {
+    open: u64
+}
+
+impl Keeper {
+    fn drop(mut self) {
+        var open = unsafe { open_at(self.open) }
+        open.value.close_all()
+    }
+}
+
+unsafe fn open_at(address: u64) -> Box<Open> {
+    let cell: [u64; 1] = [address]
+    return unsafe { cell.as_ptr().cast<*Open>().read().to_box() }
+}
+
+impl Engine {
+    /// Does what's asked, with the file it names at `file`, by `deadline`. A call that may go on off the
+    /// tick does after `holds` nanoseconds, and without `holds` nothing does.
+    pub fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64, holds: u64? = none) -> List<u8> ! Trouble {
+        if self.keeper == none { self.keeper = some(Shared(Keeper { open: unsafe { u64(Box(Open {}).into_ptr().addr()) } })) }
+        var open = unsafe { open_at(self.keeper!.value.open) }
+        var trouble: Trouble? = none
+        var reply = List<u8>()
+        match open.value.answer(ask, file, no_follow, deadline, holds) {
+            ok(r) => reply = r,
+            err(t) => trouble = some(t),
+        }
+        unsafe { _ = open.into_ptr() }
+        if let t = trouble { fail t }
+        return reply
+    }
+
+    /// Closes every database, with what's left of their statements, once what's off the tick is done. A
+    /// query there is stopped at once, as nobody can have its rows any more. A change is not, as it's to be
+    /// in the file: it has until a limit, and a lock it waits for comes free as the others close.
+    pub fn close_all(self) {
+        let k = self.keeper else return
+        var open = unsafe { open_at(k.value.open) }
+        open.value.close_all()
+        unsafe { _ = open.into_ptr() }
+    }
+
+    pub fn is_empty(self) -> bool {
+        let k = self.keeper else return true
+        let open = unsafe { open_at(k.value.open) }
+        let empty = open.value.bases.is_empty()
+        unsafe { _ = open.into_ptr() }
+        return empty
+    }
+
+    /// Whether any of its databases is this file, whose name Windows takes in letters of any size.
+    pub fn has_open(self, file: String) -> bool {
+        let k = self.keeper else return false
+        let open = unsafe { open_at(k.value.open) }
+        let found = open.value.has_open(file)
+        unsafe { _ = open.into_ptr() }
+        return found
+    }
+}
+
+struct Open {
     bases: Map<u32, Base> = Map<u32, Base>()
     statements: Map<u32, Prepared> = Map<u32, Prepared>()
     calls: Map<u32, Call> = Map<u32, Call>()
@@ -584,27 +687,52 @@ fn is_word(b: u8) -> bool {
 /// SQLite's own version, such as `3.54.1`.
 pub fn sqlite_version() -> String { return version() }
 
-impl Engine {
-    /// Closes every database, with what's left of their statements, once what's off the tick is done.
-    pub fn close_all(mut self) {
+/// How many of SQLite's connections there are in the whole process, every plugin's, and how many calls go on
+/// off the tick. Once the plugins are gone there's none of either: one that's left keeps its file locked on
+/// Windows.
+pub fn left_open() -> (i64, i64) { return unsafe { (calcite_sqlite_left(0, 0), calcite_sqlite_left(1, 0)) } }
+
+unsafe fn open_line(path: *const u8, db: *u64, flags: i32) -> i32 {
+    unsafe {
+        let code = sqlite3_open_v2(path, db, flags, 0)
+        // One that didn't open has to be closed too.
+        if db.read() != 0 { _ = calcite_sqlite_left(0, 1) }
+        return code
+    }
+}
+
+unsafe fn close_line(db: u64) -> i32 {
+    unsafe {
+        let code = sqlite3_close(db)
+        if db != 0 and code == SQLITE_OK { _ = calcite_sqlite_left(0, -1) }
+        return code
+    }
+}
+
+impl Open {
+    fn close_all(mut self) {
         let deadline = unsafe { cx_clock_ns() } + CLOSING_NS
-        var all = List<u32>()
-        for (id, _) in self.bases { all.push(id) }
-        for id in all { self.settle(id, deadline) }
-        for (_, s) in self.statements { unsafe { _ = sqlite3_finalize(s.raw) } }
         for (_, b) in self.bases {
-            leave(b.desk)
-            unsafe { _ = sqlite3_close(b.raw) }
+            b.tell(CELL_DEADLINE, deadline)
+            b.tell(CELL_HURRY, CLOSES)
+        }
+        loop {
+            var all = List<u32>()
+            for (id, _) in self.bases { all.push(id) }
+            for id in all {
+                self.take_in(id, false)
+                if self.bases[id].away == 0 {
+                    if let b = self.bases.remove(id) { let_go(b) }
+                }
+            }
+            if self.bases.is_empty() { break }
+            unsafe { sleep(CLOSING_LOOK_NS) }
         }
         self.statements.clear()
-        self.bases.clear()
         self.calls.clear()
     }
 
-    pub fn is_empty(self) -> bool { return self.bases.is_empty() }
-
-    /// Whether any of its databases is this file, whose name Windows takes in letters of any size.
-    pub fn has_open(self, file: String) -> bool {
+    fn has_open(self, file: String) -> bool {
         let folds = os() == "windows"
         for (_, b) in self.bases {
             if b.files().any(|f| f == file or (folds and f.to_lower_root() == file.to_lower_root())) { return true }
@@ -612,9 +740,7 @@ impl Engine {
         return false
     }
 
-    /// Does what's asked, with the file it names at `file`, by `deadline`. A call that may go on off the
-    /// tick does after `holds` nanoseconds, and without `holds` nothing does.
-    pub fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64, holds: u64? = none) -> List<u8> ! Trouble {
+    fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64, holds: u64?) -> List<u8> ! Trouble {
         if let id = self.used_by(ask) { self.settle(id, deadline) }
         return match ask {
             SqlAsk.Open(_, flags) => try self.open(file, flags, no_follow),
@@ -696,13 +822,17 @@ impl Engine {
             base.cells[CELL_HURRY] = 0
             base.waits = Waits.AtDesk
             var desk = unsafe { desk_at(base.desk) }
-            if let jobs = mut desk.value.jobs { jobs.send(Work { line: base.line(), what: what }) }
+            if let jobs = mut desk.value.jobs {
+                _ = unsafe { calcite_sqlite_left(1, 1) }
+                jobs.send(Work { line: base.line(), what: what })
+            }
             if ns > 0 { soon = unsafe { desk.value.done.wait_for(ns) } }
             unsafe { _ = desk.into_ptr() }
         } else {
             fail Trouble.NoDatabase
         }
         if let came = soon {
+            _ = unsafe { calcite_sqlite_left(1, -1) }
             self.note(statement, came.took)
             if came.reply == none { fail Trouble.Malformed }
             return came.reply ?? refused()
@@ -728,6 +858,7 @@ impl Engine {
             base.away = 0
         }
         let c = came else return
+        _ = unsafe { calcite_sqlite_left(1, -1) }
         var statement: u32 = 0
         if let had = mut self.calls.find(call) {
             statement = had.statement
@@ -738,17 +869,17 @@ impl Engine {
 
     // Waits for what a connection has off the tick, which stops at `deadline`, and before that at a lock.
     fn settle(mut self, id: u32, deadline: u64) {
-        if let base = mut self.bases.find(id) {
+        if let base = self.bases.find(id) {
             if base.away == 0 { return }
-            base.cells[CELL_DEADLINE] = deadline
-            base.cells[CELL_HURRY] = 1
+            base.tell(CELL_DEADLINE, deadline)
+            base.tell(CELL_HURRY, WANTED)
         }
         self.take_in(id, true)
     }
 
-    /// The reply of the call off the tick with this number, once. While it's under way it's that again,
-    /// unless the plugin is to `wait`.
-    pub fn result(mut self, call: u32, wait: bool, deadline: u64) -> List<u8> ! Trouble {
+    // The reply of the call off the tick with this number, once. While it's under way it's that again,
+    // unless the plugin is to `wait`.
+    fn result(mut self, call: u32, wait: bool, deadline: u64) -> List<u8> ! Trouble {
         var under: u32 = 0
         if let had = self.calls.find(call) {
             if had.reply == none { under = had.base }
@@ -765,10 +896,10 @@ impl Engine {
         return taken.reply ?? refused()
     }
 
-    /// Opens the database at `file`, a path of the system's that's right for a plugin to have, or one
-    /// in memory where it's `none`, by SQLite's open flags. `no_follow` has SQLite refuse a link on the
-    /// way, which it can't on Windows. Gives the database's number as a `u32`.
-    pub fn open(mut self, file: String?, flags: i32, no_follow: bool) -> List<u8> ! Trouble {
+    // Opens the database at `file`, a path of the system's that's right for a plugin to have, or one
+    // in memory where it's `none`, by SQLite's open flags. `no_follow` has SQLite refuse a link on the
+    // way, which it can't on Windows. Gives the database's number as a `u32`.
+    fn open(mut self, file: String?, flags: i32, no_follow: bool) -> List<u8> ! Trouble {
         if self.bases.len() >= MOST_DATABASES { fail Trouble.TooMany("a plugin can have {MOST_DATABASES} databases open") }
         let name = if let f = file { f.copy() } else { String() }
         var path = if file == none { String(":memory:") } else { name.copy() }
@@ -778,16 +909,16 @@ impl Engine {
         if no_follow { how |= OPEN_NOFOLLOW }
         path.push_str("\0")
         var raw: u64 = 0
-        let code = unsafe { sqlite3_open_v2(path.as_ptr(), addr_of(mut raw), how, 0) }
+        let code = unsafe { open_line(path.as_ptr(), addr_of(mut raw), how) }
         if code != SQLITE_OK {
             var out = started()
             unsafe {
                 finished(mut out, raw, sqlite3_extended_errcode(raw), 0)
-                _ = sqlite3_close(raw)
+                _ = close_line(raw)
             }
             return out
         }
-        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0, 0, 0, 0] }
+        var base = Base { raw: raw, file: name, cells: [0, 0, if file == none { 1 } else { 0 }, 0, 0, 0, 0, 0] }
         unsafe {
             _ = sqlite3_extended_result_codes(raw, 1)
             _ = sqlite3_limit(raw, LIMIT_LENGTH, MOST_LENGTH)
@@ -813,8 +944,8 @@ impl Engine {
         return out
     }
 
-    /// Closes a database, with what's left of its statements.
-    pub fn close(mut self, id: u32) -> List<u8> ! Trouble {
+    // Closes a database, with what's left of its statements.
+    fn close(mut self, id: u32) -> List<u8> ! Trouble {
         let base = self.bases.remove(id) else fail Trouble.NoDatabase
         var gone = List<u32>()
         for (s, p) in self.statements {
@@ -824,7 +955,7 @@ impl Engine {
             if let p = self.statements.remove(s) { unsafe { _ = sqlite3_finalize(p.raw) } }
         }
         var out = started()
-        let code = unsafe { sqlite3_close(base.raw) }
+        let code = unsafe { close_line(base.raw) }
         if code == SQLITE_OK {
             leave(base.desk)
             var left = List<u32>()
@@ -840,10 +971,10 @@ impl Engine {
         return out
     }
 
-    /// Runs every statement in `sql` to its end, without its rows, as `sqlite3_exec` does. Gives how many
-    /// bytes of it are done with (`u32`), which is up to the statement that failed. It stops at
-    /// `deadline`, by the clock `cx_clock_ns` reads, unless that's 0.
-    pub fn run(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
+    // Runs every statement in `sql` to its end, without its rows, as `sqlite3_exec` does. Gives how many
+    // bytes of it are done with (`u32`), which is up to the statement that failed. It stops at
+    // `deadline`, by the clock `cx_clock_ns` reads, unless that's 0.
+    fn run(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
         return run_all(try self.ready(id, deadline), sql)
     }
 
@@ -873,10 +1004,10 @@ impl Engine {
         return out
     }
 
-    /// Compiles the first statement in `sql`. Gives its number, or 0 where there's none in it, how many
-    /// parameters it has (`u32`), whether it only reads (`u8`), how many columns its rows have (`u32`)
-    /// and each one's name.
-    pub fn prepare(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
+    // Compiles the first statement in `sql`. Gives its number, or 0 where there's none in it, how many
+    // parameters it has (`u32`), whether it only reads (`u8`), how many columns its rows have (`u32`)
+    // and each one's name.
+    fn prepare(mut self, id: u32, sql: List<u8>, deadline: u64) -> List<u8> ! Trouble {
         if self.statements.len() >= MOST_STATEMENTS { fail Trouble.TooMany("a plugin can have {MOST_STATEMENTS} statements") }
         let line = try self.ready(id, deadline)
         let db = line.raw
@@ -910,18 +1041,18 @@ impl Engine {
         return out
     }
 
-    /// Runs a statement on, from its start where `params` are given, one value for each parameter. Gives
-    /// how many columns its rows have and how many rows it came to (`u32` each), and the rows, each
-    /// column's value after the other. It stops once those are `most` bytes, and the reply's code is then
-    /// `SQLITE_ROW`: there may be more. `SQLITE_DONE` is its end.
-    pub fn step(mut self, id: u32, params: List<u8>?, most: usize, deadline: u64) -> List<u8> ! Trouble {
+    // Runs a statement on, from its start where `params` are given, one value for each parameter. Gives
+    // how many columns its rows have and how many rows it came to (`u32` each), and the rows, each
+    // column's value after the other. It stops once those are `most` bytes, and the reply's code is then
+    // `SQLITE_ROW`: there may be more. `SQLITE_DONE` is its end.
+    fn step(mut self, id: u32, params: List<u8>?, most: usize, deadline: u64) -> List<u8> ! Trouble {
         let s = self.statements.get(id) else fail Trouble.NoStatement
         return try step_on(try self.ready(s.base, deadline), s.raw, params, most)
     }
 
-    /// Has a statement go back to its start, giving up its locks, or drops it. The reply's code is what
-    /// its last step came to, as SQLite's own is.
-    pub fn reset(mut self, id: u32, finish: bool) -> List<u8> ! Trouble {
+    // Has a statement go back to its start, giving up its locks, or drops it. The reply's code is what
+    // its last step came to, as SQLite's own is.
+    fn reset(mut self, id: u32, finish: bool) -> List<u8> ! Trouble {
         let s = self.statements.get(id) else fail Trouble.NoStatement
         let db = try self.at(s.base)
         if finish { _ = self.statements.remove(id) }
@@ -931,9 +1062,9 @@ impl Engine {
         return out
     }
 
-    /// Changes a setting of a connection and gives what it was, an `i64`. A limit can't be put over the
-    /// server's own, and a negative value only asks.
-    pub fn set(mut self, id: u32, what: u32, value: i64) -> List<u8> ! Trouble {
+    // Changes a setting of a connection and gives what it was, an `i64`. A limit can't be put over the
+    // server's own, and a negative value only asks.
+    fn set(mut self, id: u32, what: u32, value: i64) -> List<u8> ! Trouble {
         let base = mut self.bases.find(id) else fail Trouble.NoDatabase
         var was: i64 = 0
         if what == SET_BUSY_TIMEOUT {
@@ -961,10 +1092,10 @@ impl Engine {
         return base.raw
     }
 
-    /// Says where each column of a statement's rows comes from: how many there are (`u32`), and for each
-    /// `NOT_NULL`, `PRIMARY_KEY` and `COUNTS_UP` (`u8`), its type as the table was made with it, and the
-    /// table, both empty for a column that isn't straight from one.
-    pub fn columns(self, id: u32) -> List<u8> ! Trouble {
+    // Says where each column of a statement's rows comes from: how many there are (`u32`), and for each
+    // `NOT_NULL`, `PRIMARY_KEY` and `COUNTS_UP` (`u8`), its type as the table was made with it, and the
+    // table, both empty for a column that isn't straight from one.
+    fn columns(self, id: u32) -> List<u8> ! Trouble {
         let s = self.statements.get(id) else fail Trouble.NoStatement
         let db = try self.at(s.base)
         var out = started()
@@ -979,9 +1110,9 @@ impl Engine {
         return out
     }
 
-    /// Copies the connection's database `name` into the file at `file`, or with `restore` the file into
-    /// the database, page by page, as `sqlite3_backup_step` does. Gives how many pages it has (`u32`).
-    pub fn copy_file(mut self, id: u32, name: String, file: String, restore: bool, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
+    // Copies the connection's database `name` into the file at `file`, or with `restore` the file into
+    // the database, page by page, as `sqlite3_backup_step` does. Gives how many pages it has (`u32`).
+    fn copy_file(mut self, id: u32, name: String, file: String, restore: bool, no_follow: bool, deadline: u64) -> List<u8> ! Trouble {
         let db = (try self.ready(id, deadline)).raw
         var path = file.copy()
         path.push_str("\0")
@@ -994,7 +1125,7 @@ impl Engine {
         var pages: u32 = 0
         var out = started()
         unsafe {
-            var code = sqlite3_open_v2(path.as_ptr(), addr_of(mut other), how, 0)
+            var code = open_line(path.as_ptr(), addr_of(mut other), how)
             if code == SQLITE_OK {
                 let to = if restore { db } else { other }
                 let from = if restore { other } else { db }
@@ -1019,7 +1150,7 @@ impl Engine {
                 set_i32_le(mut out, 0, code)
                 words(mut out, text_at(sqlite3_errstr(code)))
             }
-            _ = sqlite3_close(other)
+            _ = close_line(other)
         }
         return out
     }
@@ -1053,6 +1184,20 @@ fn leave(desk: u64) {
     if let thread = held.value.thread.take() { thread.join() }
 }
 
+// Closes a connection that has nothing off the tick.
+fn let_go(base: Base) {
+    leave(base.desk)
+    unsafe {
+        // SQLite closes none that still has a statement.
+        loop {
+            let s = sqlite3_next_stmt(base.raw, 0)
+            if s == 0 { break }
+            _ = sqlite3_finalize(s)
+        }
+        _ = close_line(base.raw)
+    }
+}
+
 // Runs every statement in `sql`, as `Engine.run` says.
 fn run_all(line: Line, sql: List<u8>) -> List<u8> {
     let db = line.raw
@@ -1074,12 +1219,13 @@ fn run_all(line: Line, sql: List<u8>) -> List<u8> {
             code = sqlite3_prepare_v2(db, from, i32.wrap(text.len() - at), addr_of(mut raw), addr_of(mut rest))
             if code != SQLITE_OK { break }
             line.arm()
+            let ran = usize.wrap(rest - u64(from.addr()))
             if raw != 0 {
+                line.note_kind(raw, text[at + ran..].all(|b| b <= b' '))
                 while sqlite3_step(raw) == SQLITE_ROW {}
                 code = sqlite3_finalize(raw)
                 if code != SQLITE_OK { break }
             }
-            let ran = usize.wrap(rest - u64(from.addr()))
             if ran == 0 { break }
             at += ran
         }
@@ -1107,6 +1253,7 @@ fn step_on(line: Line, raw: u64, params: List<u8>?, most: usize) -> List<u8> ! T
             return out
         }
     }
+    line.note_kind(raw, true)
     let room = most.min(usize.wrap(MOST_LENGTH))
     var code = SQLITE_ROW
     var columns = 0
@@ -1347,8 +1494,8 @@ fn origins(db: u64, stmt: u64) -> List<Origin> {
         let sql = String.from_utf8(without_parameters(text_at(sqlite3_sql(stmt)))) else return out
         var mirror: u64 = 0
         let place = ":memory:\0"
-        if sqlite3_open_v2(place.as_ptr(), addr_of(mut mirror), OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY, 0) == SQLITE_OK { fill_origins(db, mirror, sql, mut out) }
-        _ = sqlite3_close(mirror)
+        if open_line(place.as_ptr(), addr_of(mut mirror), OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY) == SQLITE_OK { fill_origins(db, mirror, sql, mut out) }
+        _ = close_line(mirror)
     }
     return out
 }

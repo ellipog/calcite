@@ -355,6 +355,24 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
 
+## Mer om block, chunkar och världar {#more-about-blocks-chunks-and-worlds}
+
+Sedan API 1.21. Varje anrops referens säger vad det tar, vad det ger och vad det misslyckas med.
+
+| Anrop | Gör |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | Alla block med sina tillstånd och egenskaper, att läsa en gång: med dem kan ett tillägg räkna med tillståndsnummer självt. |
+| [`block_facts()`](api/id.md#block_facts) | Hur varje blocktillstånd är, var det än står, att läsa en gång. |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | Ett blocks biom, ljus, redstonesignaler och klimat, och om ett tillstånd skulle kunna stå där. |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | Gör något med ett block så som spelet gör det, när steget som gjorde anropet är klart, i tur och ordning med blocken anropet sätter. |
+| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | Läser en del av hur en chunk är just nu, utan att läsa in den. |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | Blocken, biomen eller ljuset i en hel inläst chunk i ett anrop. |
+| [`world_look(world, part)`](api/world.md#world_look) | Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. |
+| [`world_change(world, act)`](api/world.md#world_change) | Ändrar något hos en inläst värld vid tickbarriären efter ett lyckat anrop. |
+
 ## Spegla och vrida ett urval {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` tar bytes som `blocks_read` gav för en låda, speglar dem, vrider dem sedan och ger tillbaka bytes för `blocks_write`. Trappor, dörrar och liknande vrids med lådan, som i vanillas strukturer. Anropet ändrar inga block. Blockentiteter och entiteter finns inte med i dessa bytes, så en kista blir tom.

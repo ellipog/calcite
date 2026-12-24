@@ -3,7 +3,8 @@
 /// tick gives them; that they're on the disk at once while a version hasn't taken over, with what the
 /// plugin did to their files before (D2598); and that a replay has the same answers from the log alone.
 /// Then a plugin built as WebAssembly and as a native library makes one, and finds its rows after a
-/// restart and a live reload. What SQLite does with them is `test.plugin_sql_engine`'s.
+/// restart and a live reload. Nothing's left open after any of it, which Windows would keep the files for.
+/// What SQLite does with them is `test.plugin_sql_engine`'s.
 module test.plugin_databases
 
 import plugin.abi_v1.{SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK}
@@ -11,7 +12,7 @@ import plugin.bundle.{native_ext, target}
 import plugin.data_folder.{Ask, DataFolders, TICK_CALLS}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
-import plugin.sql_engine.{SqlAsk, UNDER_WAY}
+import plugin.sql_engine.{Engine, SqlAsk, UNDER_WAY, left_open}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import server.link.{PlayerFileTape}
@@ -27,6 +28,12 @@ import test.support.crash_child.{with_crash_dir}
 
 fn check(good: bool, what: String) {
     if not good { panic(what) }
+}
+
+// How many databases are open in this process, once nothing goes on in one.
+fn still_open(after: str, want: i64) {
+    let left = left_open()
+    check(left == (want, 0), "after {after}: {left.0} databases open, {left.1} calls under way")
 }
 
 // What a reply has: SQLite's code, its words, and what the call gives.
@@ -343,6 +350,8 @@ const GUEST: str = #"
 import calcite.abi
 import std.bytes.{i32_le, i64_le, u32_le}
 
+const UNDER_WAY: u8 = 4
+
 fn said(status: i32, r: List<u8>) -> String {
     if status < 0 { return "status {status}" }
     let words = usize(u32_le(r, 29))
@@ -374,14 +383,27 @@ fn on_load(ctx: u64) -> i32 {
         return -1
     }
     let sql = "create table if not exists loads (at integer); insert into loads values (1)"
-    return if abi.database_run(ctx, 1, sql.to_bytes(), false, mut r) < 0 or i32_le(r, 0) != 0 { -2 } else { 0 }
+    if abi.database_run(ctx, 1, sql.to_bytes(), false, mut r) < 0 or i32_le(r, 0) != 0 { return -2 }
+    // With this table there it gives up, and leaves its database open.
+    return if abi.database_prepare(ctx, 1, "select v from gives_up".to_bytes(), mut r) == 0 and i32_le(r, 0) == 0 { -3 } else { 0 }
 }
 
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) < 0 { return -1 }
-    return abi.invocation_output(ctx, numbers(ctx, String.from_utf8(input) ?? String()).to_bytes())
+    let sql = String.from_utf8(input) ?? String()
+    return abi.invocation_output(ctx, if sql == "forever" { forever(ctx) } else { numbers(ctx, sql) }.to_bytes())
+}
+
+// Leaves a query that never ends under way, in a second database.
+fn forever(ctx: u64) -> String {
+    var r = List<u8>()
+    if abi.database_open(ctx, "", 0, mut r) < 0 { return "not opened" }
+    let db = u32_le(r, 33)
+    let sql = "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"
+    let status = abi.database_run(ctx, db, sql.to_bytes(), true, mut r)
+    return if status == 0 and r[4] == UNDER_WAY { "under way" } else { said(status, r) }
 }
 
 @export_c("calcite_v1_on_unload")
@@ -406,7 +428,11 @@ fn build(dir: String, calx: String) {
     }
 }
 
+// Says where a step is, straight to standard error, so one that hangs until it's ended has said it.
+fn note(what: String) { eprintln("  {what}") }
+
 fn answers(host: mut PluginHost, sql: str, want: str) {
+    note("asks `{sql}`")
     let i = host.find("homes") else panic("it isn't loaded: {host.take_notices()}")
     let out = host.call(i, "script", SCOPE_GLOBAL, Budget.Tick, 2, 40, sql.to_bytes())
     let got = String.from_utf8(host.output(i))!
@@ -423,6 +449,7 @@ fn started(dir: String, library: String, wasm: bool) -> PluginHost {
     let built = join(dir, "guest")
     if wasm { zip.add("plugin.wasm", read(join(built, "plugin.wasm"))!) } else { zip.add("native/{target()}.{native_ext()}", read(join(built, "guest.{native_ext()}"))!) }
     write(join(s.dir, "homes.calcite"), zip.finish())!
+    note("starts the plugin")
     var host = PluginHost.start(s, [])
     host.new_tick()
     return host
@@ -432,26 +459,61 @@ fn first_start(dir: String, library: String, wasm: bool) {
     var host = started(dir, library, wasm)
     answers(mut host, "select count(*), sum(at) from loads", "101: 1 1")
     answers(mut host, "select none from loads", "1 no such column: none")
+    still_open("the start", 1)
+    note("stops")
     host.shutdown()
+    still_open("the stop", 0)
 }
 
 fn next_start(dir: String, library: String, wasm: bool) {
     var host = started(dir, library, wasm)
     answers(mut host, "select sum(at) from loads", "101: 12")
+    // Nobody can have what it comes to once the plugin has unloaded, so nothing waits for it, neither as
+    // the plugin reloads, with the server standing still, nor as the server stops.
+    answers(mut host, "forever", "under way")
     if wasm {
+        note("asks for a reload")
         let ReloadAsked.Readying(_) = host.ask_reload(some([String("homes")]), false) else panic("the reload wasn't made ready")
         let asked = unsafe { Instant.now() }
         while host.reloading() {
             check(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+            let then = unsafe { Instant.now() }
             _ = host.finish_reloads()
+            let stood = unsafe { Instant.now() }.secs_since(then)
+            check(stood < 5.0, "the reload held the server up for {stood} s")
             if host.reloading() { unsafe { sleep(5000000) } }
         }
+        note("it's reloaded")
         let notices = host.take_notices()
         check(notices.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }), "the new version took over: {notices}")
         host.new_tick()
+        still_open("the reload", 1)
         answers(mut host, "select sum(at) from loads", "101: 23")
+        answers(mut host, "forever", "under way")
     }
+    let last = unsafe { Instant.now() }
+    note("stops")
     host.shutdown()
+    let took = unsafe { Instant.now() }.secs_since(last)
+    note("it's stopped")
+    check(took < 5.0, "the stop took {took} s")
+    still_open("the stop", 0)
+}
+
+fn failed_start(dir: String, library: String, wasm: bool) {
+    let file = join(dir, "{if wasm { "wasm" } else { "native" }}/plugins/Homes/homes.db")
+    var engine = Engine {}
+    for ask in [SqlAsk.Open("homes.db", 2), SqlAsk.Run(1, "create table gives_up (v)".to_bytes(), false)] {
+        let r = reply(engine.answer(ask, if let SqlAsk.Open(_, _) = ask { some(file.copy()) } else { none }, true, 0)!)
+        check(r.code == 0, "{ask}: {r.code} {r.words}")
+    }
+    engine.close_all()
+    var host = started(dir, library, wasm)
+    check(host.find("homes") == none, "a plugin whose load failed is there")
+    still_open("the load that failed", 0)
+    note("stops")
+    host.shutdown()
+    still_open("the stop", 0)
 }
 
 fn test_library() -> String? {
@@ -475,15 +537,20 @@ pub fn main() {
         let dir = variable("CALCITE_DATABASES_DIR")!
         let library = test_library() else panic("the Wasmtime sidecar went")
         let wasm = step.ends_with("wasm")
-        if step.starts_with("first") { first_start(dir, library, wasm) } else { next_start(dir, library, wasm) }
+        if step.starts_with("first") { first_start(dir, library, wasm) } else if step.starts_with("next") { next_start(dir, library, wasm) } else { failed_start(dir, library, wasm) }
         println("ok {step}")
+        note("ends")
         return
     }
     let dir = temp_dir()!
     files(dir)
+    still_open("the files", 0)
     time(dir)
+    still_open("the time", 0)
     versions(dir)
+    still_open("the versions", 0)
     taped(dir)
+    still_open("the recording", 0)
     remove_dir_all(dir)!
 
     let given = variable("CALX") ?? String()
@@ -494,9 +561,9 @@ pub fn main() {
         with_crash_dir(|home| {
             build(home, compiler!)
             // A native library starts once in each process.
-            for step in ["first wasm", "next wasm", "first native", "next native"] {
+            for step in ["first wasm", "next wasm", "failed wasm", "first native", "next native", "failed native"] {
                 let out = Command.new(current_exe()).arg("plugin_databases").env("CALCITE_DATABASES_DIR", home).env("CALCITE_DATABASES_STEP", step).timeout(300000).output()!
-                check(out.status.success(), "{step}: {out.text()}{out.error_text()}")
+                check(out.status.success(), "{step}{if out.status.timed_out { ", ended after 300 s" } else { "" }}: {out.text()}{out.error_text()}")
                 print(out.text())
             }
         })
