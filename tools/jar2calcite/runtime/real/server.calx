@@ -1,6 +1,6 @@
 module jrt.server
 
-import calcite.{BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, Player, PluginLimits, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
+import calcite.{BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, CALL_KIND_RELOAD, CALL_KIND_TASK, CAP_WHOLE_WORLD, COMMAND_ANSWER_DONE, COMMAND_ANSWER_THREW, COMMAND_ANSWER_UNKNOWN, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, LOG_LEVEL_ERROR, PRIORITY_NORMAL, Player, PluginLimits, STATUS_BAD_LAYOUT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, TASK_OWNER_GLOBAL, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL, CALL_KIND_BETWEEN, STATUS_WRONG_PHASE}
 import calcite.abi
 import calcite.kit.{CommandBlock, CommandInput, Event, Source, input_of, to_bytes, u64_le}
 import jrt.block_senders.{run_by_block, run_by_minecart}
@@ -8,6 +8,7 @@ import jrt.base.{Ref, Thrown}
 import jrt.completions.{completion_answer}
 import jrt.happenings.{Happening, Reply}
 import jrt.host.{HTTP_CALLBACK, SOCKET_CALLBACK}
+import jrt.jobs.{has_more, run_between}
 import jrt.leavings
 import jrt.outside.{Comeback, LineRan, Place, Uuid}
 import jrt.players.{Who, forget, player_ref}
@@ -108,7 +109,7 @@ pub fn unload(token: u64) -> i32 {
         shut_down(mut m.vm)
         m.put_away = true
     }
-    put(m)
+    put(token, m)
     return STATUS_OK
 }
 
@@ -122,11 +123,16 @@ fn take(token: u64) -> Machine? {
     return some(m)
 }
 
-fn put(m: own Machine) {
+fn put(token: u64, m: own Machine) {
     var last = m
     for i in 0..last.vm.enders.len() {
         let end = last.vm.enders[i]
         end(mut last.vm)
+    }
+    // Its other threads needn't wait for the next tick with what they can do now (D2960).
+    if last.begun and not last.welcomes and not last.put_away and not last.stopping and has_more(mut last.vm) {
+        // A packet's call can't ask, but the next one can.
+        last.vm.waits.has_more = abi.between_ask(token) == STATUS_WRONG_PHASE
     }
     unsafe { Global.put(last) }
 }
@@ -136,7 +142,7 @@ fn put(m: own Machine) {
 pub fn lend(token: u64, part: fn(mut Vm, u64), n: u64) -> i32 {
     var m = take(token) else return STATUS_OK
     part(mut m.vm, n)
-    put(m)
+    put(token, m)
     return STATUS_OK
 }
 
@@ -149,7 +155,7 @@ pub fn lend_for_packet(token: u64, part: fn(mut Vm, u64), n: u64) -> i32 {
         part(mut m.vm, n)
     }
     m.vm.tidy()
-    put(m)
+    put(token, m)
     return STATUS_OK
 }
 
@@ -200,7 +206,7 @@ pub fn lifecycle(token: u64, event: u32) -> i32 {
             shut_down(mut m.vm)
         }
     }
-    put(m)
+    put(token, m)
     return STATUS_OK
 }
 
@@ -212,6 +218,7 @@ pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         CALL_KIND_ASYNC => if (target == u64(HTTP_CALLBACK) or target == u64(SOCKET_CALLBACK)) and input_len >= 8 { answered(token, target) } else { STATUS_OK },
         CALL_KIND_RELOAD => reloaded(token),
         CALL_KIND_PROVIDER => permission_asked(token),
+        CALL_KIND_BETWEEN => between(token),
         _ => STATUS_OK,
     }
 }
@@ -221,7 +228,7 @@ fn reloaded(token: u64) -> i32 {
     if not m.begun or m.put_away {
         begin_plugin(mut m)
     }
-    put(m)
+    put(token, m)
     return STATUS_OK
 }
 
@@ -229,7 +236,7 @@ fn tick(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
     m.ticks += 1
     if m.stopping {
-        put(m)
+        put(token, m)
         return STATUS_OK
     }
     // The server started before this plugin was there, or goes on with it after a reload failed.
@@ -242,7 +249,18 @@ fn tick(token: u64) -> i32 {
         plugins.tick(mut m.vm)
     }
     m.vm.tidy()
-    put(m)
+    put(token, m)
+    return STATUS_OK
+}
+
+// The server has time before the next tick, and something came for the plugin or it asked for this.
+fn between(token: u64) -> i32 {
+    var m = take(token) else return STATUS_OK
+    if m.begun and not m.welcomes and not m.put_away and not m.stopping {
+        run_between(mut m.vm)
+    }
+    m.vm.tidy()
+    put(token, m)
     return STATUS_OK
 }
 
@@ -254,7 +272,7 @@ fn answered(token: u64, target: u64) -> i32 {
     } else {
         m.vm.host.take_news(u64_le(op))
     }
-    put(m)
+    put(token, m)
     return STATUS_OK
 }
 
@@ -275,7 +293,7 @@ fn permission_asked(token: u64) -> i32 {
             said = answers(mut m.vm, who, node)
         }
     }
-    put(m)
+    put(token, m)
     let answer: u8 = match said {
         some(true) => 1,
         some(false) => 0,
@@ -298,7 +316,7 @@ fn command(token: u64) -> i32 {
         if let id = m.vm.host.uuid_of(p) {
             who = Who.Player(id)
         } else {
-            put(m)
+            put(token, m)
             return STATUS_OK
         }
     } else if let Source.Rcon = cmd.sender {
@@ -308,7 +326,7 @@ fn command(token: u64) -> i32 {
     if let (_, partial) = cmd.suggest {
         let texts = plugins.complete_command(mut m.vm, who, "{label} {partial}")
         let answer = completion_answer(mut m.vm, texts, partial)
-        put(m)
+        put(token, m)
         return abi.invocation_output(token, to_bytes(answer))
     }
     var words = String()
@@ -328,7 +346,7 @@ fn command(token: u64) -> i32 {
     } else {
         plugins.run_command(mut m.vm, who, line, outer)
     }
-    put(m)
+    put(token, m)
     match ran {
         LineRan.Done => return i32.wrap(COMMAND_ANSWER_DONE),
         LineRan.Unknown => return i32.wrap(COMMAND_ANSWER_UNKNOWN),
@@ -365,7 +383,7 @@ fn heard(token: u64, id: u32) -> (Machine, Event)? {
     let ok(e) = Event.read(id, data) else return none
     let m = take(token) else return none
     if not m.begun or m.put_away or m.stopping {
-        put(m)
+        put(token, m)
         return none
     }
     return some((m, e))
@@ -390,7 +408,7 @@ pub fn happened(token: u64, id: u32, ask: List<fn(mut Vm, Happening, mut Reply)>
         f(mut m.vm, what)
     }
     leavings.forget(mut m.vm, gone)
-    put(m)
+    put(token, m)
     for (field, to) in reply.changes {
         // No bytes leave a field out.
         let status = abi.event_set_field(token, field, if let End = to { [] } else { to_bytes(to) })
@@ -440,12 +458,12 @@ pub fn player_join(token: u64, id: u32) -> i32 {
     let (kept, e) = heard(token, id) else return STATUS_OK
     var m = kept
     let who = player_in(m, e, "player") else {
-        put(m)
+        put(token, m)
         return STATUS_OK
     }
     let had = message_of(e)
     let (now, is_set) = plugins.player_join(mut m.vm, who, had)
-    put(m)
+    put(token, m)
     // The one who joined has it too on Paper. Without a plugin that sets it that's left as Minecraft has it (D2929).
     if is_set and now != none {
         let status = abi.event_set_field(token, "to_player", to_bytes(Tag.Byte(1)))
@@ -458,7 +476,7 @@ pub fn player_quit(token: u64, id: u32) -> i32 {
     let (kept, e) = heard(token, id) else return STATUS_OK
     var m = kept
     let who = player_in(m, e, "player") else {
-        put(m)
+        put(token, m)
         return STATUS_OK
     }
     m.vm.host.see_off(who)
@@ -467,13 +485,13 @@ pub fn player_quit(token: u64, id: u32) -> i32 {
         _ = m.vm.turned_away.remove(at)
         let player = player_ref(mut m.vm, who)
         forget(mut m.vm, player, none, 0)
-        put(m)
+        put(token, m)
         return STATUS_OK
     }
     let had = message_of(e)
     // Calcite says only of a kick why they left.
     let now = plugins.player_quit(mut m.vm, who, had, if e.get<bool>("kicked") ?? false { "KICKED" } else { "DISCONNECTED" })
-    put(m)
+    put(token, m)
     return set_message(token, had, now)
 }
 
@@ -497,7 +515,7 @@ pub fn player_move(token: u64, id: u32) -> i32 {
             }
         }
     }
-    put(m)
+    put(token, m)
     return status
 }
 
@@ -535,7 +553,7 @@ pub fn player_teleport(token: u64, id: u32) -> i32 {
             }
         }
     }
-    put(m)
+    put(token, m)
     return status
 }
 
@@ -576,6 +594,6 @@ pub fn player_respawn(token: u64, id: u32) -> i32 {
             }
         }
     }
-    put(m)
+    put(token, m)
     return status
 }

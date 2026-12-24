@@ -32,7 +32,7 @@ import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, EVENT_ENTITY_DEATH, EVE
 import plugin.abi_v1.{CAP_DATA_FOLDER, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_BETWEEN, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD}
@@ -68,7 +68,8 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
-import std.net.{Net}
+import std.net.{Net, Waker}
+import plugin.between.{Between}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
@@ -563,7 +564,7 @@ pub struct Plugin {
 // services, loading and network calls keep the scopes any plugin's have.
 fn whole_kind(kind: u32) -> bool {
     return match kind {
-        CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC => true,
+        CALL_KIND_EVENT | CALL_KIND_COMMAND | CALL_KIND_TASK | CALL_KIND_MESSAGE | CALL_KIND_ASYNC | CALL_KIND_BETWEEN => true,
         CALL_KIND_CALLBACK | CALL_KIND_DIALOG | CALL_KIND_RPC | CALL_KIND_RELOAD => true,
         _ => false,
     }
@@ -4008,6 +4009,11 @@ pub struct PluginHost {
     /// What the calls so far did to the recipes, for the server to do (CAL-2835).
     pub recipe_ops: List<RecipeOp> = []
     pub permission_tick: u64 = 0
+    /// Who has something to do between two ticks, once a plugin that's called then is there, what wakes the
+    /// server's loop for it, and how much of what a call takes then holds nobody up (D2960).
+    between: Between? = none
+    loop_waker: Waker? = none
+    spare_ns: u64 = 0
     pub brew_policy_epoch: u64 = 0
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
@@ -4794,6 +4800,11 @@ impl PluginHost {
                 if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
                 if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.tick_ms) }
                 s.value.io.set_listen(id, policy.listen(id.copy()))
+                if c.manifest.between_ticks {
+                    s.value.call_between(id)
+                    if let w = self.loop_waker { s.value.wake_on(w) }
+                    if self.between == none { self.between = some(Between {}) }
+                }
             }
         }
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
@@ -7632,8 +7643,12 @@ impl PluginHost {
     // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
     // files included, of which `ns` is its doing. No other such plugin starts a call once they've
     // taken long enough together (CAL-2839).
-    fn note_held(mut self, i: usize, handler: String, wall: u64, ns: u64) {
+    fn note_held(mut self, i: usize, handler: String, wall: u64, taken: u64) {
         self.held_ns += wall
+        // The time between two ticks that it was given is nobody's.
+        let ns = taken.saturating_sub(self.spare_ns)
+        self.spare_ns = self.spare_ns.saturating_sub(taken)
+        if ns == 0 and taken > 0 { return }
         let id = self.plugins[i].manifest.id.copy()
         var h = self.held_up.remove(id) ?? HeldUp { plugin: id.copy() }
         h.tick_ns += ns
@@ -8981,6 +8996,64 @@ impl PluginHost {
         }
         if let s = mut self.services { return s.value.cut(mut tape) }
         return []
+    }
+
+    /// What wakes the server's loop when something comes for a plugin that's called between two ticks.
+    pub fn wake_loop_on(mut self, waker: Waker) {
+        self.loop_waker = some(waker)
+        if self.between == none { return }
+        if let s = mut self.services { s.value.wake_on(waker) }
+    }
+
+    /// A tick begins (D2960).
+    pub fn between_ticked(mut self) {
+        if let b = mut self.between { b.ticked() }
+    }
+
+    /// How long the next call between two ticks may go on with `left` nanoseconds to the next tick, or 0
+    /// where there's nothing to do or no time for it.
+    pub fn between_most(mut self, left: u64) -> u64 {
+        if self.between == none or self.unload_prepared or self.settings.probation { return 0 }
+        if let s = mut self.services {
+            for id in s.value.between_news() {
+                if let b = mut self.between { b.want(id) }
+            }
+        }
+        return if let b = self.between { b.most(left) } else { 0 }
+    }
+
+    /// Whom that call is for.
+    pub fn between_next(mut self) -> String? {
+        if let b = mut self.between { return b.next() }
+        return none
+    }
+
+    /// Begins the turn of plugin `id` between two ticks, which may go on for `most` nanoseconds, or on a
+    /// replay as long as it did, and gives what came for it.
+    pub fn begin_between<T: IoTape>(mut self, id: String, began: Instant, most: u64, tape: mut T) -> List<Completion> {
+        self.spare_ns = most
+        if let s = mut self.services {
+            s.value.begin_between(began, most)
+            return s.value.cut(mut tape, some(id.copy()))
+        }
+        return []
+    }
+
+    /// Calls it, once it has what came.
+    pub fn call_between(mut self, id: String) {
+        let i = self.find(id) else return
+        _ = self.call(i, "between", SCOPE_GLOBAL, Budget.Tick, CALL_KIND_BETWEEN, 0, [], tick_limited: false)
+        self.clear_region()
+    }
+
+    pub fn end_between(mut self) {
+        self.spare_ns = 0
+        if let s = mut self.services { s.value.end_between() }
+    }
+
+    /// The turn that might take `most` took `ns`.
+    pub fn note_between(mut self, id: String, most: u64, ns: u64) {
+        if let b = mut self.between { b.note(id, most, ns) }
     }
 
     /// Tests only: has the disk take `ns` over each data folder call from now on.
@@ -10873,6 +10946,7 @@ impl PluginHost {
         }
         // Only a start checks it against every other plugin's.
         if m.data_folders != self.plugins[i].manifest.data_folders or m.names_folders != self.plugins[i].manifest.names_folders { return some(Problem.ReloadRestart) }
+        if m.between_ticks != self.plugins[i].manifest.between_ticks { return some(Problem.ReloadRestart) }
         if a.data_hash != self.plugins[i].artifact.data_hash {
             return some(Problem.ReloadPacks)
         }

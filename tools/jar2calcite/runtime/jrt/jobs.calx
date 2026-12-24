@@ -12,7 +12,8 @@ import jrt.waits.{EXCHANGE_FRAME, Frame, HttpAsk, HttpResult, Run, WAIT_FRAME}
 //
 // Work for a thread is a job in a queue, and the generated main module calls `run_due` each tick to
 // run the ones whose time has come, one after another. A job that has to wait stops in the middle and
-// goes on later. The queue is for the rest of the library too, such as Bukkit's scheduler:
+// goes on later. Between two ticks `run_between` runs those that needn't wait for the next. The queue is
+// for the rest of the library too, such as Bukkit's scheduler:
 //
 //     let job = after_ticks(mut vm, work, thread, 20, 0)    // in 20 ticks, once
 //     let job = after_ticks(mut vm, work, thread, 1, 5)     // next tick, then every 5
@@ -390,19 +391,55 @@ fn begin_round(vm: mut Vm) {
 /// once a tick.
 pub fn run_due(vm: mut Vm, now: i64) {
     let q = queue(mut vm)
-    let since = vm.began()
     let tick = vm.peek_l(q, TICK) + 1
     vm.put_l(q, TICK, tick)
-    let first_new = vm.peek_l(q, JOB_COUNT)
     if vm.waits.first == 0 {
         vm.waits.first = now
     }
     vm.waits.before = vm.waits.at
     vm.waits.at = now * 1000000
-    vm.waits.newest = first_new
     vm.waits.rounds = 0
-    vm.waits.left = MOST_RUNS
     vm.waits.gave_up = 0
+    run_queue(mut vm, false)
+}
+
+/// Goes on with the plugin's other threads between two ticks, for as long as the host has time (D2960). What
+/// the server's thread does waits for the next tick, and so does a task of the scheduler's that hasn't begun.
+pub fn run_between(vm: mut Vm) {
+    run_queue(mut vm, true)
+}
+
+/// Whether another thread could go on now, and needn't wait for the next tick. A call of the server's asks
+/// that at its end. It's only looked into if somebody gave a thread something in it, or the time was up.
+pub fn has_more(vm: mut Vm) -> bool {
+    if not vm.waits.gave and not vm.waits.has_more {
+        return false
+    }
+    vm.waits.gave = false
+    vm.waits.has_more = false
+    let now = vm.now_nanos()
+    for job in jobs(mut vm) {
+        let is_due = vm.peek_l(job, DUE) <= now
+        if is_for_between(vm, job) and can_run(mut vm, job, is_due, true) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a job may go on or begin between two ticks.
+fn is_for_between(vm: Vm, job: Ref) -> bool {
+    return vm.peek_r(job, ON) != NULL and (vm.peek_i(job, IN_TICKS) == 0 or vm.stopped.contains(job.id))
+}
+
+fn run_queue(vm: mut Vm, is_between: bool) {
+    let q = queue(mut vm)
+    let since = vm.began()
+    let tick = vm.peek_l(q, TICK)
+    let first_new = vm.peek_l(q, JOB_COUNT)
+    vm.waits.newest = first_new
+    vm.waits.is_between = is_between
+    vm.waits.left = MOST_RUNS
     vm.put_i(q, IS_AT_IT, 1)
     var round = -1
     loop {
@@ -410,6 +447,9 @@ pub fn run_due(vm: mut Vm, now: i64) {
         round = vm.waits.rounds
         var due: List<(i64, i64, i64, Ref)> = []
         for job in jobs(mut vm) {
+            if is_between and not is_for_between(vm, job) {
+                continue
+            }
             let by_tick = vm.peek_i(job, IN_TICKS) == 1
             let too_new = if vm.peek_r(job, ON) == NULL { first_new } else { vm.waits.newest }
             let is_new = not by_tick and vm.peek_l(job, TURN) >= too_new
@@ -434,14 +474,19 @@ pub fn run_due(vm: mut Vm, now: i64) {
                 if vm.is_full() {
                     vm.clean(since, due.map(|x| x.3))
                 }
+                if is_between and vm.host.time_left() == 0 {
+                    vm.waits.left = 0
+                }
             }
         }
         if vm.waits.left == 0 {
+            vm.waits.has_more = true
             break
         }
     }
     vm.put_i(q, IS_AT_IT, 0)
     vm.waits.newest = NEVER
+    vm.waits.is_between = false
 }
 
 // Says whose the monitors of a job are that doesn't run now.
@@ -536,16 +581,24 @@ fn run_job(vm: mut Vm, job: Ref) {
             let turn = vm.waits.stops
             let tick = vm.peek_l(q, TICK)
             vm.stopped.insert(job.id, Stopped { frames: last.out.copy(), monitors: last.monitors.copy(), want: want, depth: last.deepest.saturating_sub(deep), caller: caller, turn: turn, tick: tick })
-            if gave and not want.idle {
-                begin_round(mut vm)
+            if gave {
+                if want.idle {
+                    hand_on(mut vm)
+                } else {
+                    begin_round(mut vm)
+                }
             }
         }
         return
     }
-    // What the server's thread started begins in the same tick. Another thread's waits for the next, or work
-    // that gives itself again would never end.
-    if gave and thread == NULL {
-        begin_round(mut vm)
+    // What the server's thread started begins in the same tick. Another thread's doesn't, or work that gives
+    // itself again would never end.
+    if gave {
+        if thread == NULL {
+            begin_round(mut vm)
+        } else {
+            hand_on(mut vm)
+        }
     }
     if thread != NULL and thread == work {
         vm.put_i(thread, IS_DONE, 1)
@@ -561,6 +614,16 @@ fn run_job(vm: mut Vm, job: Ref) {
     let from = if vm.peek_i(job, IN_TICKS) == 1 { current_tick(mut vm) } else if vm.peek_i(job, FROM_END) == 1 { vm.now_nanos() } else { vm.peek_l(job, DUE) }
     vm.put_l(job, DUE, from.saturating_add(every))
     vm.put_i(job, STATE, WAITS)
+}
+
+// Has what a thread gave others before it was done begin without a tick: in this call if it's one between two
+// ticks, where the time ends work that gives itself again, and otherwise in the next one.
+fn hand_on(vm: mut Vm) {
+    if vm.waits.is_between and vm.waits.newest != NEVER {
+        begin_round(mut vm)
+    } else {
+        vm.waits.has_more = true
+    }
 }
 
 // Runs the first job of another thread that can, while this one waits. False if there's none. The

@@ -72,6 +72,7 @@ fn main() {
     beginning(mut vm)
     closing_what_it_watches(mut vm)!
     asking_a_pool(mut vm)
+    between_ticks(mut vm)
     shutting_down(mut vm)
     stamps(mut vm)
     timing(mut vm)
@@ -585,6 +586,85 @@ fn watches(vm: mut Vm, o: Ref) ! Thrown {
         let text = try text_of(mut vm, error)
         note(mut vm, "take: {text}")
     }
+}
+
+
+// The time between two ticks, with room for so many jobs before it's up, and what was done in it.
+fn gap(vm: mut Vm, room: i64) -> String {
+    vm.host.gap = room
+    vm.host.gap_step = 1
+    jobs.run_between(mut vm)
+    return done(mut vm)
+}
+
+// What the other threads do between two ticks, and what waits for the next (D2960).
+fn between_ticks(vm: mut Vm) {
+    assert(not jobs.has_more(mut vm) and gap(mut vm, 9).is_empty(), "there's nothing to do")
+    // A thread that a handler started needn't wait for the tick, and neither does what it gives a pool. The
+    // server's thread does.
+    let (a, b) = (work(mut vm, "a"), work(mut vm, "b"))
+    _ = begin(mut vm, "A", a)
+    _ = jobs.after_ticks(mut vm, b, NULL, 0, 0)
+    let aside = jobs.new_thread(mut vm, "Aside")
+    _ = jobs.after_ticks(mut vm, a, aside, 0, 0)
+    assert(jobs.has_more(mut vm), "a thread that was started")
+    assert(not jobs.has_more(mut vm), "which is asked about once")
+    let before = jobs.current_tick(mut vm)
+    is(gap(mut vm, 9), "A: a")
+    assert(jobs.current_tick(mut vm) == before and not jobs.has_more(mut vm), "it's no tick")
+    is(gap(mut vm, 9), "")
+    is(tick(mut vm), "Server thread: b|Aside: a")
+    // What another thread gives before it's over begins in the same call, and after a tick in the time that
+    // comes after it.
+    let starter = waiter(mut vm, "starts", a)
+    _ = begin(mut vm, "B", starter)
+    is(gap(mut vm, 9), "B: starts|B: goes on|new: a")
+    _ = begin(mut vm, "C", starter)
+    is(tick(mut vm), "C: starts|C: goes on")
+    assert(jobs.has_more(mut vm), "after a tick too")
+    is(gap(mut vm, 9), "new: a")
+    // One of the scheduler's that waits goes on, once what it waits for is there.
+    let latch = vm.new_object(COUNT_DOWN_LATCH)
+    locks.latch_init(mut vm, latch, 1)!
+    let waits = waiter(mut vm, "wait latch", latch)
+    _ = jobs.after_ticks(mut vm, waits, aside, 0, 0)
+    is(tick(mut vm), "Aside: wait latch")
+    is(gap(mut vm, 9), "")
+    locks.latch_count_down(mut vm, latch)!
+    is(gap(mut vm, 9), "Aside: after wait latch")
+    // A sleep ends with a tick, as the clock stands still between two.
+    let nap = work(mut vm, "wait 10")
+    _ = begin(mut vm, "D", nap)
+    is(gap(mut vm, 9), "D: wait 10")
+    assert(not jobs.has_more(mut vm) and gap(mut vm, 9).is_empty(), "its time comes later")
+    is(tick(mut vm), "D: after wait 10")
+    // Once the time is up nothing more begins, and it asks for another call. Work that gives itself again has
+    // an end in every tick too.
+    let pool = pools.pool_single(mut vm)
+    let again = waiter(mut vm, "comes again", pool)
+    pools.execute(mut vm, pool, again)!
+    assert(jobs.has_more(mut vm), "a pool has work")
+    for room in [1i64, 4] {
+        let ran = gap(mut vm, room).split("|").len()
+        assert(i64.wrap(ran) == room, "{ran} jobs in the time for {room}")
+        assert(jobs.has_more(mut vm), "with more to do")
+    }
+    let most = gap(mut vm, 100000).split("|").len()
+    assert(most > 900 and most <= 1001 and not jobs.has_more(mut vm), "{most} in one tick, and then no more")
+    assert(gap(mut vm, 100000).split("|").len() == 1, "but once a call")
+    let ran = tick(mut vm)
+    assert(ran.ends_with(": comes again") and not ran.contains("|") and jobs.has_more(mut vm), ran)
+    _ = pools.shutdown_now(mut vm, pool)!
+    _ = tick(mut vm)
+    is(tick(mut vm), "")
+    // What's for later doesn't ask.
+    let timed = pools.pool_scheduled_single(mut vm)
+    let seconds = time_unit(mut vm, "SECONDS")!
+    _ = pools.schedule(mut vm, timed, a, 1, seconds)!
+    _ = gap(mut vm, 9)
+    assert(not jobs.has_more(mut vm), "a task that's due in a second")
+    _ = pools.shutdown_now(mut vm, timed)!
+    _ = tick(mut vm)
 }
 
 // Work that gives itself again comes once a tick, whatever else waits for the same pool, and a thread that asks

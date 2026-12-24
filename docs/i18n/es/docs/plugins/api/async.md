@@ -199,3 +199,31 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | El número de callback. |
 
 Resultado: [`handle:async_op`](README.md#handles). La escucha. `async_cancel` cierra el puerto.
+
+## between_ask
+
+Pide una llamada `between` en cuanto el servidor tenga tiempo entre dos ticks. Pedirla otra vez antes de que llegue no cambia nada. Devuelve `unsupported` a un plugin sin `between_ticks = true` en su `plugin.toml`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.23 | global, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_between_ask(uint64_t ctx);
+```
+
+Devuelve 0 si la operación se completa correctamente.
+
+## between_left
+
+Cuánto más puede durar la llamada `between`, tal como consta en el registro de entradas. Un plugin con más trabajo del que cabe mira esto entre sus pasos y luego pide otra llamada. Lo que tarde de más se descuenta de sus llamadas posteriores. 0 en cualquier otra llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.23 | global, server, live | ninguna | `async_io` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_between_left(uint64_t ctx);
+```
+
+Devuelve la cantidad. El tiempo que queda, en microsegundos.

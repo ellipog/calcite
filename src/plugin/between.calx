@@ -1,0 +1,140 @@
+/// The time between two ticks that plugins get which ask for it with `between_ticks` (D2960): who has
+/// something to do then, and how long each may take. It's kept by `PluginHost.between`, which is there
+/// once a plugin that asks for it is, and a replay takes its turns from the recording instead.
+///
+/// The server's loop calls one plugin at a time and looks at its packets in between, so a player never
+/// waits for longer than one call.
+module plugin.between
+
+/// The longest one call may go on. Then the server looks at its packets again.
+pub const CALL_NS: u64 = 10000000
+
+/// How long all plugins together may take between two ticks.
+pub const GAP_NS: u64 = 30000000
+
+/// No call begins with less time than this to the next tick.
+pub const LEAST_NS: u64 = 3000000
+
+/// How long before the next tick a call is told to end, and the least it's given.
+pub const MARGIN_NS: u64 = 1000000
+
+pub struct Between {
+    // The plugins with something to do, in the order it came up.
+    waiting: List<String> = []
+    // What each has taken since the last tick, and all of them, with what's still owed from before.
+    took: Map<String, u64> = Map<String, u64>()
+    used: u64 = 0
+    // What calls took beyond what they had, which comes off the times after the next ticks.
+    owed: u64 = 0
+}
+
+impl Between {
+    /// Plugin `id` has something to do.
+    pub fn want(mut self, id: String) {
+        if not self.waiting.contains(id) { self.waiting.push(id.copy()) }
+    }
+
+    /// A tick begins, and a new time comes after it. Who still waits is called then, though the tick may have
+    /// done all there was, as one that asked for a call counts on it.
+    pub fn ticked(mut self) {
+        self.took.clear()
+        self.used = self.owed.min(GAP_NS)
+        self.owed -= self.used
+    }
+
+    /// How long a call may go on that begins with `left` nanoseconds to the next tick, or 0 where none may
+    /// or nobody has anything to do.
+    pub fn most(self, left: u64) -> u64 {
+        if self.waiting.is_empty() or left < LEAST_NS or self.used + MARGIN_NS > GAP_NS { return 0 }
+        return CALL_NS.min(GAP_NS - self.used).min(left - MARGIN_NS)
+    }
+
+    /// The next to be called, which waits no more: the one that has taken the least since the last tick, and
+    /// of those the first that had something to do.
+    pub fn next(mut self) -> String? {
+        var best: usize? = none
+        var least = u64.MAX
+        for (i, id) in self.waiting.enumerate() {
+            let took = self.took.get(id) ?? 0
+            if took < least {
+                least = took
+                best = some(i)
+            }
+        }
+        let at = best else return none
+        return some(self.waiting.remove(at))
+    }
+
+    /// A call of plugin `id` that might take `most` took `ns`.
+    pub fn note(mut self, id: String, most: u64, ns: u64) {
+        self.took.insert(id.copy(), (self.took.get(id) ?? 0) + ns)
+        self.used += ns
+        self.owed += ns.saturating_sub(most)
+    }
+}
+
+// A call ends before the tick, and all of them leave the rest of the time.
+@test
+fn a_call_ends_before_the_tick() {
+    var b = Between {}
+    let ms: u64 = 1000000
+    assert(b.most(50 * ms) == 0, "nobody has anything to do")
+    b.want("a")
+    b.want("a")
+    assert(b.most(50 * ms) == 10 * ms)
+    assert(b.most(6 * ms) == 5 * ms)
+    assert(b.most(3 * ms) == 2 * ms)
+    assert(b.most(3 * ms - 1) == 0, "too close to the tick")
+    assert(b.next() == some("a") and b.next() == none)
+    b.note("a", 10 * ms, 10 * ms)
+    b.want("a")
+    b.note("a", 10 * ms, 10 * ms)
+    b.note("a", 10 * ms, 6 * ms)
+    assert(b.most(40 * ms) == 4 * ms)
+    b.note("a", 4 * ms, 4 * ms)
+    assert(b.most(40 * ms) == 0, "all of it is used")
+    b.ticked()
+    assert(b.most(40 * ms) == 10 * ms and b.next() == some("a"), "it still waits after the tick")
+}
+
+@test
+fn the_one_that_took_the_least_comes_first() {
+    var b = Between {}
+    b.want("a")
+    b.want("b")
+    b.want("c")
+    assert(b.next() == some("a"))
+    b.note("a", 10, 5)
+    b.want("a")
+    assert(b.next() == some("b"))
+    b.note("b", 10, 7)
+    b.want("b")
+    assert(b.next() == some("c"))
+    b.note("c", 10, 6)
+    b.want("c")
+    assert(b.next() == some("a") and b.next() == some("c") and b.next() == some("b"))
+}
+
+@test
+fn what_a_call_takes_beyond_its_time_comes_off_the_next() {
+    var b = Between {}
+    let ms: u64 = 1000000
+    b.note("a", 10 * ms, 75 * ms)
+    b.ticked()
+    b.want("a")
+    assert(b.most(50 * ms) == 0, "65 ms are owed")
+    b.ticked()
+    b.want("a")
+    assert(b.most(50 * ms) == 0, "35 ms are owed")
+    b.ticked()
+    b.want("a")
+    assert(b.most(50 * ms) == 10 * ms, "5 ms are owed")
+    b.note("a", 10 * ms, 10 * ms)
+    b.note("a", 10 * ms, 10 * ms)
+    b.want("a")
+    assert(b.most(50 * ms) == 5 * ms)
+    b.ticked()
+    b.want("a")
+    b.note("a", 10 * ms, 20 * ms)
+    assert(b.most(50 * ms) == 10 * ms, "nothing's owed any more")
+}
