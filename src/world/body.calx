@@ -25,6 +25,7 @@ import std.java.math.{pow as java_pow}
 import world.block_facts.{place_sound_pitches, place_sound_volumes, step_sound_names}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
+import world.vibrations.{post_chunk_reads}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, full_block_at}
 import world.currents.{FlowFacts, InFluids, apply_impulses, current_impulse, fluids_seen_in}
@@ -922,6 +923,7 @@ impl Body {
             }
             if not self.in_water and not self.first_tick and splashes {
                 self.splash(mut sounds)
+                self.ask_event(blocks, "minecraft:splash")
             }
         }
         self.in_water = wet
@@ -1124,7 +1126,8 @@ impl Body {
             out.push(got)
         }
         let by = EventSource { id: self.id, uuid: some(self.uuid), owner: owner, dampens: self.dampens }
-        out.push((Acted.GameEventBy((String("minecraft:hit_ground"), (self.x, self.y, self.z), some(state), by)), sounds.len()))
+        self.ask_event(blocks, "minecraft:hit_ground")
+        out.push((Acted.GameEventBy((String("minecraft:hit_ground"), (self.x, self.y, self.z), some(state), by, true)), sounds.len()))
         return out
     }
 
@@ -1133,8 +1136,13 @@ impl Body {
     /// past its next step on what isn't air, a step on the block it's on, `getOnPosLegacy`, felt
     /// only where that's the one it stands on, `getOnPos`, and a step felt on that one where it's
     /// another; else, in water, a swim. Each step only on the ground, on what's climbable or on
-    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`.
+    /// rails, `vibrationAndSoundEffectsFromBlock`. Kept for `moved_acts`, but the chunks their game
+    /// events reach, and those of a bounce just before, are asked for here, before the speed factor's
+    /// block is read (CAL-3053).
     pub fn emit_moved<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, went: Moved) {
+        if self.bounced_on != none {
+            self.ask_event(blocks, "minecraft:bounce")
+        }
         if not (self.emits_events or self.emits_sounds) or self.vehicle != none {
             return
         }
@@ -1151,15 +1159,18 @@ impl Body {
         }
         let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
-        var stepped = self.step_on(f, t, went.effect_state, heard, same)
+        var stepped = self.step_on(f, t, blocks, went.effect_state, heard, same)
         if not same {
             let felt = self.emits_events
-            stepped = self.step_on(f, t, standing, false, felt) or stepped
+            stepped = self.step_on(f, t, blocks, standing, false, felt) or stepped
         }
         if stepped {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
         } else if self.in_water {
             self.next_step = f32.nearest(f64(i32.saturate(f64(self.move_dist)) + 1))
+            if self.emits_events {
+                self.ask_event(blocks, "minecraft:swim")
+            }
             self.stepped.push(Stepped { state: none, heard: self.emits_sounds, felt: self.emits_events, at: (self.x, self.y, self.z), loud: self.swim_loud() })
         }
     }
@@ -1167,15 +1178,25 @@ impl Body {
     // `vibrationAndSoundEffectsFromBlock` on `state` for what isn't alive, which neither crouches
     // nor swims: on the ground, climbing it or on rails, its step kept, `heard` and `felt` as
     // asked; whether it stepped.
-    fn step_on(mut self, f: Facts, t: BodyFacts, state: u32, heard: bool, felt: bool) -> bool {
+    fn step_on<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, state: u32, heard: bool, felt: bool) -> bool {
         if f.is_air(state) {
             return false
         }
         if not (self.on_ground or t.climbable_state(f, state) or self.on_rails) {
             return false
         }
+        if felt {
+            self.ask_event(blocks, "minecraft:step")
+        }
         self.stepped.push(Stepped { state: some(state), heard: heard, felt: felt, at: (self.x, self.y, self.z) })
         return true
+    }
+
+    /// Asks for the chunks that the game event `event` of it reaches where it is, `post_chunk_reads`, as
+    /// vanilla's dispatcher does where `gameEvent` is called, in the middle of its tick: before the blocks
+    /// it reads after that. Its level posts the event after the tick without asking again (CAL-3053).
+    pub fn ask_event<B: CollisionBlocks>(self, blocks: B, event: str) {
+        post_chunk_reads(blocks, String(event), self.x, self.z)
     }
 
     // `waterSwimSound`'s loudness: as fast as it moves, mostly up and down, at 0.35 of that, or as
@@ -1231,7 +1252,7 @@ impl Body {
             if s.felt {
                 let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
                 let event = if s.state == none { "minecraft:swim" } else { "minecraft:step" }
-                out.push((Acted.GameEventBy((String(event), s.at, s.state, by)), sounds.len()))
+                out.push((Acted.GameEventBy((String(event), s.at, s.state, by, true)), sounds.len()))
             }
         }
     }
@@ -2134,11 +2155,12 @@ impl Body {
         }
         if let state = self.hit_ground.take() {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
-            out.push((Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by)), sounds.len()))
+            self.ask_event(blocks, "minecraft:hit_ground")
+            out.push((Acted.GameEventBy((String("minecraft:hit_ground"), at, some(state), by, true)), sounds.len()))
         }
         if self.bounce_on(f, t, blocks, plays, mut sounds) {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
-            out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by)), sounds.len()))
+            out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by, true)), sounds.len()))
         }
         self.stepped_acts(f, mut out, mut sounds)
         return out
