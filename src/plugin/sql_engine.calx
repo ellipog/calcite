@@ -27,18 +27,24 @@
 ///   the reply once it's there. Any other call on that connection waits for it, as SQLite takes a connection
 ///   on one thread at a time, so `answer` is the only way in. Closing waits for it too. An engine that ends
 ///   closes all it has, and stops what only reads.
+/// - **Copies for a backup.** The connection's own thread copies its database too, a little at a time while
+///   the plugin has nothing for it, so what the plugin writes meanwhile is in the copy. A call that needs
+///   the connection waits for a few pages at most, and so does one of another connection to the same file,
+///   which would find it locked.
 /// - It depends on nothing but `std`, so the converter's tests run it too.
 module plugin.sql_engine
 
 import std.bytes.{f64_le, find, find_byte, i64_le, put_f64_le, put_i64_le, put_u32_le, set_i32_le, set_i64_le, set_u32_le, u32_le}
 
 import std.env.{os}
+import std.fs.{remove_file}
 import std.sqlite.{version}
 import std.thread.{Task, set_name, sleep}
 
 pub const SQLITE_OK: i32 = 0
 pub const SQLITE_ERROR: i32 = 1
 pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_LOCKED: i32 = 6
 pub const SQLITE_INTERRUPT: i32 = 9
 pub const SQLITE_CANTOPEN: i32 = 14
 pub const SQLITE_MISUSE: i32 = 21
@@ -163,6 +169,7 @@ extern "C" {
     fn sqlite3_sql(stmt: u64) -> *const u8
     fn sqlite3_backup_init(to: u64, name: *const u8, from: u64, its_name: *const u8) -> u64
     fn sqlite3_backup_step(copying: u64, pages: i32) -> i32
+    fn sqlite3_backup_remaining(copying: u64) -> i32
     fn sqlite3_backup_pagecount(copying: u64) -> i32
     fn sqlite3_backup_finish(copying: u64) -> i32
 }
@@ -317,9 +324,18 @@ struct Base {
     waits: Waits = Waits.InPlace
     // Its `Desk`'s address, or 0 while it hasn't needed one.
     desk: u64 = 0
-    // The number of its call that's off the tick, or 0. Nothing else touches the connection meanwhile.
+    // The number of its call that's off the tick, `COPIES` for a turn of a copy, or 0. Nothing else touches
+    // the connection meanwhile.
     away: u32 = 0
+    // Which of all the calls its last one was.
+    used: u64 = 0
+    // The copy that's being made of its own database, as the last turn left it, and whether it's given up.
+    copy: Copied? = none
+    leaves_copy: bool = false
 }
+
+// What's off the tick where it's no call.
+const COPIES: u32 = u32.MAX
 
 // How a call waits for a lock: as SQLite does by itself, or not at all where another connection of the
 // plugin's own may have it, since nothing of the plugin's runs meanwhile that could give it back, or on
@@ -380,6 +396,35 @@ impl Base {
         unsafe { cells_at(self.line().cells).add(cell).atomic_store_relaxed(value) }
     }
 
+    fn has(self, file: String) -> bool { return self.files().any(|f| is_same(f, file)) }
+
+    // Has its own thread do this, which is made the first time.
+    fn give(mut self, what: own Slow) {
+        if self.desk == 0 {
+            let jobs = Receiver<Work>()
+            let done = Receiver<Came>()
+            let to = jobs.sender()
+            let thread = unsafe { Thread.spawn(Clerk { jobs: jobs, back: done.sender() }) }
+            self.desk = unsafe { u64(Box(Desk { jobs: some(to), done: done, thread: some(thread) }).into_ptr().addr()) }
+        }
+        self.cells[CELL_HURRY] = 0
+        var desk = unsafe { desk_at(self.desk) }
+        if let jobs = mut desk.value.jobs {
+            _ = unsafe { calcite_sqlite_left(1, 1) }
+            jobs.send(Work { line: self.line(), what: what })
+        }
+        unsafe { _ = desk.into_ptr() }
+    }
+
+    // Lets go of the copy that's made of it.
+    fn end_copy(mut self) {
+        self.leaves_copy = false
+        if let c = self.copy.take() {
+            var left = c
+            left.finish()
+        }
+    }
+
     // Every file it has open, or may have where it's off the tick.
     fn files(self) -> List<String> {
         var out = List<String>()
@@ -431,6 +476,8 @@ enum Slow {
     Run(List<u8>)
     // SQLite's address for the statement, its values and the most bytes of rows.
     Step(u64, List<u8>?, usize)
+    // The copy as it was left, its file and how it goes on.
+    Copy(Copied, String, CopyPace)
 }
 
 struct Work {
@@ -438,10 +485,11 @@ struct Work {
     what: Slow
 }
 
-// What came of it: the reply, or none where the values didn't read, and how long it took.
+// What came of it: the reply, or none where the values didn't read, and how long it took. Or the copy.
 struct Came {
-    reply: List<u8>?
-    took: u64
+    reply: List<u8>? = none
+    took: u64 = 0
+    copy: Copied? = none
 }
 
 // A connection's own thread, with what goes to it and what it has done. It's made the first time.
@@ -462,14 +510,14 @@ impl Task for Clerk {
         var me = self
         while let work = me.jobs.wait() {
             let began = unsafe { cx_clock_ns() }
-            let reply = match work.what {
-                Slow.Run(sql) => some(run_all(work.line, sql)),
-                Slow.Step(raw, values, most) => match step_on(work.line, raw, values, most) {
-                    ok(r) => some(r),
-                    err(_) => none,
-                },
+            var came = Came {}
+            match work.what {
+                Slow.Run(sql) => came.reply = some(run_all(work.line, sql)),
+                Slow.Step(raw, values, most) => if let ok(r) = step_on(work.line, raw, values, most) { came.reply = some(r) },
+                Slow.Copy(was, to, pace) => came.copy = some(copy_turn(work.line, was, to, pace)),
             }
-            me.back.send(Came { reply: reply, took: unsafe { cx_clock_ns() }.saturating_sub(began) })
+            came.took = unsafe { cx_clock_ns() }.saturating_sub(began)
+            me.back.send(came)
         }
     }
 }
@@ -528,6 +576,16 @@ impl Engine {
         return reply
     }
 
+    /// Whether what's asked holds nobody up: it takes no time worth counting, or goes on off the tick,
+    /// where it `may`. A connection that's at something would have to be waited for.
+    pub fn is_moment(self, ask: SqlAsk, may: bool) -> bool {
+        let keeper = self.keeper else return false
+        let open = unsafe { open_at(keeper.value.open) }
+        let is = open.value.is_moment(ask, may)
+        unsafe { _ = open.into_ptr() }
+        return is
+    }
+
     /// Closes every database, with what's left of their statements, once what's off the tick is done. A
     /// query there is stopped at once, as nobody can have its rows any more. A change is not, as it's to be
     /// in the file: it has until a limit, and a lock it waits for comes free as the others close.
@@ -554,13 +612,110 @@ impl Engine {
         unsafe { _ = open.into_ptr() }
         return found
     }
+
+    /// Every file its databases are in.
+    pub fn files(self) -> List<String> {
+        var out = List<String>()
+        let k = self.keeper else return out
+        let open = unsafe { open_at(k.value.open) }
+        for (_, b) in open.value.bases {
+            for f in b.files() {
+                if not out.contains(f) { out.push(f.copy()) }
+            }
+        }
+        unsafe { _ = open.into_ptr() }
+        return out
+    }
+
+    /// Goes on with the copy of the database at `file` in the new file `to`, for a backup, through a
+    /// connection that has it open. There's one copy at a time, till it's `Stopped` for good or `copy_off`.
+    pub fn copy_on(self, file: String, to: String, pace: CopyPace) -> CopyTurn {
+        let k = self.keeper else return CopyTurn.NotOpen
+        var open = unsafe { open_at(k.value.open) }
+        let turn = open.value.copy_on(file, to, pace)
+        unsafe { _ = open.into_ptr() }
+        return turn
+    }
+
+    /// Gives up the copy that's being made. False while a call of the plugin's keeps it from that, and then it's
+    /// given up right after.
+    pub fn copy_off(self) -> bool {
+        let k = self.keeper else return true
+        var open = unsafe { open_at(k.value.open) }
+        let is_off = open.value.copy_off()
+        unsafe { _ = open.into_ptr() }
+        return is_off
+    }
 }
+
+/// How a copy goes on: how long at a time, in nanoseconds, how many pages go between two looks at the clock
+/// and at whether the plugin wants the connection, and after how many new starts the rest goes in one go.
+/// It starts over where another connection writes.
+pub struct CopyPace {
+    pub turn_ns: u64
+    pub pages: i32
+    pub most_restarts: usize
+}
+
+/// A copy through a connection that has the database open, as a turn of it left it.
+pub struct Copied {
+    /// `SQLITE_OK` where there's more of it, and `SQLITE_DONE` where it's all there. It can go on after
+    /// `SQLITE_BUSY` and `SQLITE_LOCKED`, and is over after any other.
+    pub code: i32 = SQLITE_OK
+    pub words: String = String()
+    /// How long the last pages took, in nanoseconds.
+    pub took: u64 = 0
+    // SQLite's address for it and for the connection to the new file.
+    copying: u64 = 0
+    target: u64 = 0
+    done: i32 = 0
+    restarts: usize = 0
+    // Whether writing to the database needs no lock that the copy has, as with a log.
+    is_aside: bool = false
+    // Whether what the last turn came to has been told.
+    is_told: bool = false
+}
+
+impl Copied {
+    fn may_go_on(self) -> bool { return [SQLITE_OK, SQLITE_BUSY, SQLITE_LOCKED].contains(self.code & 0xff) }
+
+    // Closes the new file, which may be the last to go wrong.
+    fn finish(mut self) {
+        if self.target == 0 { return }
+        unsafe {
+            var code = if self.copying != 0 { sqlite3_backup_finish(self.copying) } else { sqlite3_extended_errcode(self.target) }
+            self.words = String.from_utf8(text_at(sqlite3_errmsg(self.target))) ?? ""
+            let closed = close_line(self.target)
+            if code == SQLITE_OK { code = closed }
+            if code != SQLITE_OK { self.code = code }
+        }
+        self.copying = 0
+        self.target = 0
+    }
+}
+
+pub enum CopyTurn {
+    /// No connection has the file open as its own database, or none has any more.
+    NotOpen
+    /// It goes on by itself, and whether it has come further since the last time.
+    UnderWay(bool)
+    /// The plugin's own calls off the tick are in its way.
+    Waits
+    /// It's done, or over, or it found the database locked.
+    Stopped(Copied)
+}
+
+// Whether two paths are one file, whose name Windows takes in letters of any size.
+fn is_same(a: String, b: String) -> bool { return a == b or (os() == "windows" and a.to_lower_root() == b.to_lower_root()) }
 
 struct Open {
     bases: Map<u32, Base> = Map<u32, Base>()
     statements: Map<u32, Prepared> = Map<u32, Prepared>()
     calls: Map<u32, Call> = Map<u32, Call>()
     last: u32 = 0
+    // How many calls there were of its connections, and the one whose database is being copied, or 0.
+    asked: u64 = 0
+    copies: u32 = 0
 }
 
 /// What the call was given isn't there, or there's no room for more: no fault of SQLite's.
@@ -734,15 +889,19 @@ impl Open {
     }
 
     fn has_open(self, file: String) -> bool {
-        let folds = os() == "windows"
         for (_, b) in self.bases {
-            if b.files().any(|f| f == file or (folds and f.to_lower_root() == file.to_lower_root())) { return true }
+            if b.has(file) { return true }
         }
         return false
     }
 
     fn answer(mut self, ask: SqlAsk, file: String?, no_follow: bool, deadline: u64, holds: u64?) -> List<u8> ! Trouble {
-        if let id = self.used_by(ask) { self.settle(id, deadline) }
+        if let id = self.used_by(ask) {
+            if self.copies != 0 { self.stop_for(id) }
+            self.settle(id, deadline)
+            self.asked += 1
+            if let b = mut self.bases.find(id) { b.used = self.asked }
+        }
         return match ask {
             SqlAsk.Open(_, flags) => try self.open(file, flags, no_follow),
             SqlAsk.Close(id) => try self.close(id),
@@ -781,6 +940,20 @@ impl Open {
         }
     }
 
+    fn is_moment(self, ask: SqlAsk, may: bool) -> bool {
+        let fine = match ask {
+            SqlAsk.Result(_, wait) => not wait,
+            SqlAsk.Run(_, sql, later) => later and may and self.calls.len() < MOST_CALLS and attached(sql) == none,
+            SqlAsk.Step(_, _, _, later) => later and may and self.calls.len() < MOST_CALLS,
+            SqlAsk.Open(_, _) => false,
+            SqlAsk.Copy(_, _, _, _) => false,
+            _ => true,
+        }
+        let id = self.used_by(ask) else return fine
+        let base = self.bases.find(id) else return true
+        return fine and base.away == 0
+    }
+
     // The connection that what's asked needs for itself, or none.
     fn used_by(self, ask: SqlAsk) -> u32? {
         return match ask {
@@ -811,24 +984,15 @@ impl Open {
     fn hand_over(mut self, id: u32, statement: u32, what: own Slow, ns: u64) -> List<u8> ! Trouble {
         var soon: Came? = none
         if let base = mut self.bases.find(id) {
-            if base.desk == 0 {
-                let jobs = Receiver<Work>()
-                let done = Receiver<Came>()
-                let to = jobs.sender()
-                let thread = unsafe { Thread.spawn(Clerk { jobs: jobs, back: done.sender() }) }
-                base.desk = unsafe { u64(Box(Desk { jobs: some(to), done: done, thread: some(thread) }).into_ptr().addr()) }
-            }
             base.cells[CELL_DEADLINE] = 0
             base.cells[CELL_ASKED] = 0
-            base.cells[CELL_HURRY] = 0
             base.waits = Waits.AtDesk
-            var desk = unsafe { desk_at(base.desk) }
-            if let jobs = mut desk.value.jobs {
-                _ = unsafe { calcite_sqlite_left(1, 1) }
-                jobs.send(Work { line: base.line(), what: what })
+            base.give(what)
+            if ns > 0 {
+                var desk = unsafe { desk_at(base.desk) }
+                soon = unsafe { desk.value.done.wait_for(ns) }
+                unsafe { _ = desk.into_ptr() }
             }
-            if ns > 0 { soon = unsafe { desk.value.done.wait_for(ns) } }
-            unsafe { _ = desk.into_ptr() }
         } else {
             fail Trouble.NoDatabase
         }
@@ -857,9 +1021,14 @@ impl Open {
             if came == none { return }
             call = base.away
             base.away = 0
+            if call == COPIES {
+                if let done = came { base.copy = done.copy.copy() }
+            }
+            if base.leaves_copy { base.end_copy() }
         }
         let c = came else return
         _ = unsafe { calcite_sqlite_left(1, -1) }
+        if call == COPIES { return }
         var statement: u32 = 0
         if let had = mut self.calls.find(call) {
             statement = had.statement
@@ -876,6 +1045,88 @@ impl Open {
             base.tell(CELL_HURRY, WANTED)
         }
         self.take_in(id, true)
+    }
+
+    // Has the copy make way for a call of the connection `id`: one of another connection to the same file
+    // would find it locked. `settle` is for its own.
+    fn stop_for(mut self, id: u32) {
+        if id == self.copies { return }
+        let of = self.copies
+        if let b = self.bases.find(of) {
+            let is_aside = if let c = b.copy { c.is_aside } else { false }
+            if b.away != COPIES or is_aside { return }
+            let other = self.bases.find(id) else return
+            if not other.has(b.file) { return }
+        } else {
+            return
+        }
+        self.settle(of, 0)
+    }
+
+    fn copy_on(mut self, file: String, to: String, pace: CopyPace) -> CopyTurn {
+        var went = false
+        if self.copies != 0 {
+            let id = self.copies
+            self.take_in(id, false)
+            var is_there = false
+            if let b = mut self.bases.find(id) {
+                if b.away == COPIES { return CopyTurn.UnderWay(false) }
+                if b.away != 0 { return CopyTurn.Waits }
+                if let c = b.copy.take() {
+                    var left = c
+                    is_there = true
+                    let news = not left.is_told
+                    left.is_told = true
+                    if left.may_go_on() { b.copy = some(left.copy()) } else { self.copies = 0 }
+                    if news and left.code != SQLITE_OK { return CopyTurn.Stopped(left) }
+                    went = news
+                }
+            }
+            // The connection has closed, and the copy with it.
+            if not is_there { self.copies = 0 }
+        }
+        var through = self.copies
+        if through == 0 {
+            var best: (bool, u64) = (false, 0)
+            for (id, b) in self.bases {
+                if not is_same(b.file, file) { continue }
+                // One in a transaction may not see what the others have written since it began.
+                let mine = (b.away == 0 and not holds_lock(b.raw), b.used)
+                if through == 0 or (mine.0 and not best.0) or (mine.0 == best.0 and mine.1 > best.1) {
+                    through = id
+                    best = mine
+                }
+            }
+            if through == 0 { return CopyTurn.NotOpen }
+        }
+        for (_, b) in self.bases {
+            if b.away != 0 and b.has(file) { return CopyTurn.Waits }
+        }
+        self.copies = through
+        if let b = mut self.bases.find(through) {
+            let was = b.copy.copy() ?? Copied {}
+            b.give(Slow.Copy(was, to.copy(), pace))
+            b.away = COPIES
+        }
+        return CopyTurn.UnderWay(went)
+    }
+
+    fn copy_off(mut self) -> bool {
+        let id = self.copies
+        if id == 0 { return true }
+        // A turn of the copy ends at once, and a call of the plugin's as it does by itself.
+        var turns = false
+        if let b = self.bases.find(id) { turns = b.away == COPIES }
+        if turns { self.settle(id, 0) } else { self.take_in(id, false) }
+        if let b = mut self.bases.find(id) {
+            if b.away != 0 {
+                b.leaves_copy = true
+                return false
+            }
+            b.end_copy()
+        }
+        self.copies = 0
+        return true
     }
 
     // The reply of the call off the tick with this number, once. While it's under way it's that again,
@@ -947,7 +1198,9 @@ impl Open {
 
     // Closes a database, with what's left of its statements.
     fn close(mut self, id: u32) -> List<u8> ! Trouble {
-        let base = self.bases.remove(id) else fail Trouble.NoDatabase
+        var base = self.bases.remove(id) else fail Trouble.NoDatabase
+        // SQLite closes none that's being copied.
+        base.end_copy()
         var gone = List<u32>()
         for (s, p) in self.statements {
             if p.base == id { gone.push(s) }
@@ -1186,16 +1439,70 @@ fn leave(desk: u64) {
 }
 
 // Closes a connection that has nothing off the tick.
-fn let_go(base: Base) {
-    leave(base.desk)
+fn let_go(base: own Base) {
+    var b = base
+    leave(b.desk)
+    b.end_copy()
     unsafe {
         // SQLite closes none that still has a statement.
         loop {
-            let s = sqlite3_next_stmt(base.raw, 0)
+            let s = sqlite3_next_stmt(b.raw, 0)
             if s == 0 { break }
             _ = sqlite3_finalize(s)
         }
-        _ = close_line(base.raw)
+        _ = close_line(b.raw)
+    }
+}
+
+// Goes on with a copy of the connection's own database, till somebody wants the connection or the time is
+// up. It doesn't wait for a lock.
+fn copy_turn(line: Line, was: Copied, to: String, pace: CopyPace) -> Copied {
+    var c = was.copy()
+    c.is_told = false
+    if c.copying == 0 {
+        begin_copy(line.raw, to, mut c)
+        if c.copying == 0 {
+            c.code = SQLITE_CANTOPEN
+            c.finish()
+            return c
+        }
+    }
+    unsafe {
+        _ = sqlite3_busy_timeout(line.raw, 0)
+        c.is_aside = rows_of(line.raw, "PRAGMA main.journal_mode") == [["wal"]]
+        let hurry = cells_at(line.cells).add(CELL_HURRY)
+        let began = cx_clock_ns()
+        var last = began
+        loop {
+            c.code = sqlite3_backup_step(c.copying, if c.restarts > pace.most_restarts { -1 } else { pace.pages })
+            let now = cx_clock_ns()
+            c.took = now.saturating_sub(last)
+            last = now
+            if c.code == SQLITE_OK or c.code == SQLITE_DONE {
+                let done = sqlite3_backup_pagecount(c.copying) - sqlite3_backup_remaining(c.copying)
+                if done <= c.done and c.done > 0 { c.restarts += 1 }
+                c.done = done
+            }
+            if c.code != SQLITE_OK or hurry.atomic_load_relaxed() != 0 or now.saturating_sub(began) >= pace.turn_ns { break }
+        }
+        line.arm()
+    }
+    if not c.may_go_on() { c.finish() }
+    return c
+}
+
+// Opens the new file of a copy and begins it. The file is worth nothing till it's whole, and synced by whoever
+// asked for it, so SQLite needn't. Without a copy, SQLite's words for why not are the new connection's.
+fn begin_copy(db: u64, to: String, c: mut Copied) {
+    // One that was given up may have left a part of itself.
+    if let err(_) = remove_file(to) {}
+    let path = "{to}\0"
+    let main = "main\0"
+    let settings = "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF\0"
+    unsafe {
+        if open_line(path.as_ptr(), addr_of(mut c.target), OPEN_READWRITE | OPEN_CREATE) != SQLITE_OK { return }
+        if sqlite3_exec(c.target, settings.as_ptr(), 0, 0, 0) != SQLITE_OK { return }
+        c.copying = sqlite3_backup_init(c.target, main.as_ptr(), db, main.as_ptr())
     }
 }
 
