@@ -310,6 +310,7 @@ It requests `commands`, `world_write` and `whole_world`. What's in it is gone on
 | `player_select_slot` | Has a player hold another hotbar slot. |
 | `player_cooldown`, `player_set_cooldown` | How long a player can't use an item again. |
 | `item_upgrade` | An item saved by an older version of the game, as this one saves it. |
+| `item_to_packet`, `item_from_packet` | An item as a packet to a client has it, for plugins that write or read packets themselves. |
 | `tag_entries` | What's in a tag, such as every log. |
 
 These events come before something happens in a menu or to an item, and a handler can stop it or change it:

@@ -185,7 +185,7 @@ De här är för alla entiteter:
 | `kill` | Dödar den. | `type`. |
 | `effect`, `remove_effect` | Ger en mobbeffekt eller tar bort en. Svarar med `changed`. | `id`, `duration` i tickar, `amplifier` och `flags`, som i `entity_add_effect`. `remove_effect` utan `id` tar bort alla. |
 | `ride` | Sätter den på något eller får av den. Returnerar `conflict` där det inte går. | `on`, eller inget för att kliva av. |
-| `state` | Ändrar vad den håller på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` och en blixts `visual_only`, 0 eller 1, och `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` och `stingers`. |
+| `state` | Ändrar vad den håller på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` och en blixts `visual_only`, 0 eller 1, `no_physics` för att gå genom block, en spelare till sin nästa tick, och `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` och `stingers`. |
 | `swing` | Svingar en hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Visar dem som ser den en entitetshändelse, en animation eller det röda rycket vid skada. | `event`, `action` eller `yaw`. |
 | `by_default` | Om spelare ser den som ingen plugin har visat eller dolt den för. | `on`, 0 eller 1. |

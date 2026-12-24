@@ -3008,4 +3008,20 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
     return t->async_wait(t->host, ctx, timeout_ms, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 420u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_to_packet) + sizeof(t->item_to_packet) || t->item_to_packet == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_to_packet(t->host, ctx, item_ptr, item_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 421u || (size_t)t->struct_size < offsetof(CalciteHostV1, item_from_packet) + sizeof(t->item_from_packet) || t->item_from_packet == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->item_from_packet(t->host, ctx, data_ptr, data_len, out_ptr, out_cap);
+}
+
 #endif

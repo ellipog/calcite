@@ -185,7 +185,7 @@ These are for any entity:
 | `kill` | Kills it. | `type`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. |
 | `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
-| `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, and `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`. |
+| `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, and `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`. |
 | `swing` | Swings a hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
 | `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
