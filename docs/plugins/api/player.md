@@ -1163,7 +1163,7 @@ Whether a player has been on this server before, online or not: they have saved 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | none | `core` | version-resilient |
+| 282 | 1.20 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ A player's operator level, online or not.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | none | `core` | version-resilient |
+| 296 | 1.20 | region, global, net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);

@@ -159,6 +159,11 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.21. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.21. |
+| `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.21. |
+| `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.21. |
+| `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.21. |
 
 ## player_chat
 
@@ -2348,6 +2353,34 @@ Vann eller lava som ikke får mer tilsig, er i ferd med å synke eller tørke op
 | `cause` | `i32` | nei | Hva som gjør det, med årsaksnumrene til `world_guards_set`. |
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
+
+## world_load
+
+En verden ble åpnet mens serveren kjører. Hendelsen utløses når kallet som åpnet den, er over, også for pluginen som gjorde det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `name` | `str` | nei | ID-en dens. |
+| `plugin` | `str` | nei | ID-en til pluginen som åpnet den. |
+
+## world_unload
+
+En verden ble lukket mens serveren kjører, og er borte. Hendelsen utløses når kallet som lukket den, er over, også for pluginen som gjorde det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Handlet den hadde. |
+| `name` | `str` | nei | ID-en dens. |
+| `plugin` | `str` | nei | ID-en til pluginen som lukket den. |
 
 ## lectern_take
 

@@ -300,7 +300,7 @@ import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{join as join_path, read_compressed, write_compressed}
@@ -474,7 +474,7 @@ import plugin.abi_v1.{EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
-import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP}
+import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
 import plugin.abi_v1.{EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -3632,6 +3632,26 @@ impl LentChunks for ChunkLoads {
         return there
     }
 
+    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let made = match network.value.plugin_world_open(name, settings, by, mut b) {
+            ok(world) => (world, STATUS_OK),
+            err(status) => (AbiHandle { raw: 0 }, status),
+        }
+        unsafe { _ = network.into_ptr() }
+        if made.1 != STATUS_OK { fail made.1 }
+        return made.0
+    }
+
+    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let status = network.value.plugin_world_close(world, save, by, mut b)
+        unsafe { _ = network.into_ptr() }
+        return status
+    }
+
     fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
         let cell: [u64; 1] = [self.at]
         let network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
@@ -4483,10 +4503,14 @@ fn dispatch_in_level(dr: mut Driver, c: RuleCaller, here: u64, event: u32, pos: 
     dr.host.bindings.online = some(c.frame.directory.copy())
     dr.host.bindings.conn_snapshots = some(c.frame.conn_snapshots.copy())
     dr.host.bindings.profiles = some(c.frame.profiles.copy())
+    // This one's about an item, which a plugin in the server scope reads.
+    let lent = dr.host.bindings.players != none
+    if event == EVENT_HOPPER_PICKUP { lend_whole_reads(mut dr, c, here) }
     let client = dr.host.client
     dr.host.client = 0
     let outcome = dr.host.dispatch_fields(event, SCOPE_REGION, input)
     dr.host.client = client
+    if not lent { dr.host.bindings.players = none }
     unbind_mob_ai(mut dr.host)
     return some(outcome)
 }
@@ -9272,6 +9296,8 @@ const LOCATE_WAIT_NANOS: u64 = 25000000
 // chunk before it gives up on it (CAL-478), in nanoseconds.
 const PASS_PARK_NANOS: u64 = 100000
 const PASS_GIVES_UP_NANOS: u64 = 60000000000
+// How many worlds plugins' calls can always open before the next tick, `room_for_worlds`.
+const WORLD_ROOM: usize = 128
 
 // How long the start of a tick waits for the entity chunks asked for before it, `entities_wait`,
 // before it lets the tick go on without them (CAL-760), in nanoseconds.
@@ -9381,6 +9407,14 @@ fn movement_wait_keys() {
 // waits in, or none for the server's; whether it's a join on that level's points of interest'
 // IO, which runs no tasks as it waits (CAL-527); each level's `in_tick` and light parking as
 // they were; when it began, and how many steps it's taken.
+// A world opened, or closed, while the server runs: its handle, its name and the plugin that did it.
+struct WorldTold {
+    opened: bool
+    world: u64
+    name: String
+    by: String
+}
+
 struct Pass {
     level: usize?
     join: bool
@@ -11098,6 +11132,10 @@ pub struct Network {
     views_told: List<(u64, bool, usize, ChunkPos)> = []
     // And of the chunks whose entities came into their level.
     entities_came: List<(usize, i64)> = []
+    // And of the worlds opened and closed while the server runs, told once no plugin's call waits.
+    worlds_told: List<WorldTold> = []
+    // The world that's closing without what changed in it being saved.
+    leaving_unsaved: usize? = none
     kept_away: Everyone = Everyone()
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
@@ -11840,6 +11878,8 @@ pub struct Network {
     // What `publish_facts` last told of (CAL-2839).
     facts_told: (u64, u64, bool, i32, (usize, usize))? = none
     settings_told: ([i32; 11], u32, u64)? = none
+    // What the server's own commands are called, once plugins have been told.
+    names_told: Shared<List<String>>? = none
     // The players' lists as plugins read them, and the lists' revision they were written at.
     lists_told: List<Shared<List<u8>>> = List<Shared<List<u8>>>()
     lists_revision: u64 = 0
@@ -13388,12 +13428,19 @@ impl Network {
         self.wait_for_plugins()
     }
 
+    // Whether a plugin here ends with one process and starts anew in the next, as one made for Paper
+    // does, which hears `restart_handoff` for it. Any other goes on where it was, so nothing that
+    // players do has to wait for it (CAL-2835).
+    fn plugins_start_anew(self) -> bool {
+        return self.has_plugins() and self.hooks.has(EVENT_RESTART_HANDOFF)
+    }
+
     /// This process goes on after a hot restart that failed: what its players send waits till the
     /// plugins, which stopped for the new process, have had the tick they start again in, as what
     /// players sent a new process does (`release_carried`), so none of it goes past them (CAL-2835).
     pub fn wait_for_plugins(mut self) {
         // A replay has no failed restart to wait after.
-        if not self.has_plugins() or self.link.recording() { return }
+        if not self.plugins_start_anew() or self.link.recording() { return }
         for slot in 0..self.connections.len() {
             var con = self.take_conn(slot) else continue
             if in_world(con) and con.phase == Phase.Play and not con.held and not con.closing and not con.gone {
@@ -16720,11 +16767,24 @@ impl Network {
         self.flush_effect_writes()
     }
 
+    // The commands plugins asked for till now, run before `leaving` is saved and gone, as a handler of
+    // `player_quit` may run one that's about them, `clear` or a ban (CAL-2835).
+    fn run_quit_commands(mut self, leaving: u64) {
+        let between = not self.in_tick_now() and not self.in_task_now()
+        let commands = if let d = mut self.driver.value { d.host.take_console_commands() } else { [] }
+        if between and not commands.is_empty() { self.task_begun() }
+        for line in commands { self.run_console_input(line.copy()) }
+        if between and not commands.is_empty() { self.task_ended() }
+        let typed = if let d = mut self.driver.value { d.host.take_typed_commands() } else { [] }
+        for t in typed { self.run_as_player(t, some(leaving)) }
+        self.flush_effect_writes()
+    }
+
     // A command a plugin runs as a player (`player_run_command`), unless they're gone by now. They have
     // what they had as the plugin asked: one that gives a player a permission or an operator's rights for
     // one command has taken them back by now (D2592).
-    fn run_as_player(mut self, typed: TypedLine) {
-        let slot = self.plugin_slot(typed.player) else return
+    fn run_as_player(mut self, typed: TypedLine, leaving: u64? = none) {
+        let slot = self.plugin_slot(typed.player, leaving) else return
         let input = if typed.line.starts_with("/") { typed.line[1..].copy() } else { typed.line.copy() }
         self.task_begun()
         // What they may run is worked out from these, so they come before anything looks at the line.
@@ -36166,6 +36226,8 @@ impl Network {
         fields.insert(String("address"), Tag.Str(con.ip.copy()))
         fields.insert(String("transferred"), Tag.Byte(if con.transferred { 1i8 } else { 0i8 }))
         fields.insert(String("reason"), given.to_nbt())
+        // Whether they're an operator may have changed since plugins were last told.
+        self.publish_facts()
         // They aren't online yet, but their handle gives their name and UUID meanwhile.
         if let d = mut self.driver.value {
             let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
@@ -38478,6 +38540,196 @@ impl Network {
         return there
     }
 
+    // Whether a world can be opened or closed while a plugin's call waits: not in a recording or a
+    // replay, which know of them between ticks only, nor in the middle of other work with the levels
+    // (CAL-2839).
+    fn worlds_may_change(self) -> i32 {
+        if self.link.recording() or self.link.replaying() { return STATUS_UNSUPPORTED }
+        return if self.loading_for_plugin or self.dry != none or not self.pass_allowed() { STATUS_WRONG_PHASE } else { STATUS_OK }
+    }
+
+    // Keeps room for worlds that plugins' calls open while the server waits (CAL-2839): whoever such a
+    // call came from can hold a level or a dimension, so the lists of them can't move then.
+    fn room_for_worlds(mut self) {
+        if not self.whole_world() { return }
+        if self.levels.capacity() - self.levels.len() < WORLD_ROOM { self.levels.reserve(2 * WORLD_ROOM) }
+        if self.world.dims.capacity() - self.world.dims.len() < WORLD_ROOM { self.world.dims.reserve(2 * WORLD_ROOM) }
+        if self.entities.capacity() - self.entities.len() < WORLD_ROOM { self.entities.reserve(2 * WORLD_ROOM) }
+    }
+
+    fn has_room_for_world(self) -> bool {
+        return self.levels.len() < self.levels.capacity() and self.world.dims.len() < self.world.dims.capacity() and self.entities.len() < self.entities.capacity()
+    }
+
+    // Opens the world `name` for a call in the server scope of the plugin `by`, which waits for it
+    // (CAL-2839), as `cut_world_opens` does between ticks. `b`, what the call was lent, has it then.
+    fn plugin_world_open(mut self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+        let may = self.worlds_may_change()
+        if may != STATUS_OK { fail may }
+        if not self.has_room_for_world() { fail STATUS_BUDGET_EXCEEDED }
+        let opens = if let d = self.driver.value { d.host.bindings.world_opens.copy() } else { none }
+        let current = opens else fail STATUS_UNSUPPORTED
+        if current.value.contains(name) or self.world.dimension_of(name) != none { fail STATUS_CONFLICT }
+        let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
+        let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
+            ok(made) => made,
+            err(why) => {
+                self.logs.push(Entry.error("Could not open world {name.to_string()}: {why}"))
+                fail STATUS_IO_ERROR
+            },
+        }
+        let rules = self.rule_window
+        self.close_rules()
+        let d = self.publish_world(sequence, dim, some(stores), true)
+        var state = current.value.copy()
+        state.opened(name, d, id)
+        if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
+        self.frame_block_rules(false)
+        if rules { self.open_rules() }
+        let handle = WorldOpens.handle(sequence)
+        self.worlds_told.push(WorldTold { opened: true, world: handle.raw, name: name.to_string(), by: by.copy() })
+        self.lend_worlds_again(mut b)
+        return handle
+    }
+
+    // What `prepare_anvil_world` and `open_dynamic_stores` make of `settings`, or of those the world
+    // has already where it was opened before.
+    fn world_made_now(mut self, sequence: u64, name: Identifier, settings: List<u8>) -> (Dimension, DimensionStores, WorldId) ! String {
+        let root = self.dynamic_root.copy() else fail String("the server has no world folder")
+        let kept = join_path(root, "dimensions/{name.namespace}/{name.path}/calcite-world.dat")
+        var asked = settings.copy()
+        if let ok(some(FsKind.File)) = fs_kind(kept.copy()) {
+            var limit = Accounter.new(65536, 16)
+            let given = try read_compressed(kept, mut limit)
+            asked = List<u8>()
+            Tag.Compound(given).write_any(mut asked)!
+        }
+        let open = OpenRequest { sequence: sequence, handle: WorldOpens.handle(sequence), name: name.copy(), settings: asked }
+        let source = try self.world.dynamic_dimensions()
+        let deferred = if let why = self.deferred_worlds.find(name.to_string()) { some(why.copy()) } else { none }
+        let job = AnvilOpen { request: open.copy(), source: AnvilSource.Available(source.copy()), root: some(root), templates: self.world_templates.copy(),
+            locale: self.locale, journal: self.dynamic_journal != none, twin: try self.twin_asked(open), deferred: deferred,
+            gate: none, copy_gate: none, registry: self.anvil_registry }
+        let (dim, folder, storage) = try Network.prepare_anvil_world(job, source, none)
+        if storage != none { fail String("a storage provider keeps it, which only world_create can open") }
+        if let cached = source.mob_type(dim) { self.world.cache_mob_type(dim.type_id, cached) }
+        let (stores, id) = try self.open_dynamic_stores(dim.id, folder, none)
+        return (dim, stores, id)
+    }
+
+    // Lends the call whose bindings are `b`, and those after it, the worlds as they are now.
+    fn lend_worlds_again(mut self, b: mut Bindings) {
+        self.publish_facts()
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        self.bind_world_state()
+        let worlds = Shared(self.plugin_worlds())
+        let levels = LentLevels.of(self.levels).beside(unsafe { u64(addr_of(self.world.scoreboard).addr()) })
+        let entities = self.lend_region_entities(worlds.copy(), b.owners.copy())
+        if let d = mut self.driver.value {
+            if d.host.bindings.worlds != none { d.host.bindings.worlds = some(worlds.copy()) }
+            if d.host.bindings.levels != none { d.host.bindings.levels = some(levels) }
+            if d.host.bindings.region_entities != none { d.host.bindings.region_entities = some(entities.copy()) }
+            b.world_opens = d.host.bindings.world_opens.copy()
+            b.world_borders = d.host.bindings.world_borders.copy()
+            b.world_clocks = d.host.bindings.world_clocks.copy()
+            b.world_weather = d.host.bindings.world_weather.copy()
+        }
+        b.worlds = some(worlds)
+        if b.levels != none { b.levels = some(levels) }
+        if b.region_entities != none { b.region_entities = some(entities) }
+    }
+
+    // Closes `world`, which was opened while the server ran, for a call in the server scope of the
+    // plugin `by`, which waits for it (CAL-2839). What changed in it since it was last saved is saved,
+    // or left behind where it isn't to be.
+    fn plugin_world_close(mut self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+        let may = self.worlds_may_change()
+        if may != STATUS_OK { return may }
+        let opens = if let d = self.driver.value { d.host.bindings.world_opens.copy() } else { none }
+        let current = opens else return STATUS_UNSUPPORTED
+        let d = current.value.dimension(world) else return STATUS_STALE_HANDLE
+        if self.players_in(d) or self.pregen_in(d) != none { return STATUS_CONFLICT }
+        let rules = self.rule_window
+        self.close_rules()
+        self.give_back_draws(b.draws)
+        self.loading_for_plugin = true
+        let previous = self.sequences_at
+        self.wait_for_level(d)
+        let status = if save { self.flush_dynamic_world(d) } else {
+            self.leave_unsaved(d)
+            STATUS_OK
+        }
+        if status == STATUS_OK {
+            self.close_dynamic_world(d)
+            var state = current.value.copy()
+            assert(state.retire(world))
+            if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
+            self.worlds_told.push(WorldTold { opened: false, world: world.raw, name: self.world.dims[d].id.to_string(), by: by.copy() })
+        }
+        if previous != some(d) { self.restore_sequences(previous) }
+        self.loading_for_plugin = false
+        let fresh = self.lend_draws()
+        if b.draws != none {
+            b.draws = some(fresh)
+            if let driver = mut self.driver.value { driver.host.bindings.draws = some(fresh) }
+        }
+        self.frame_block_rules(false)
+        if rules { self.open_rules() }
+        self.lend_worlds_again(mut b)
+        return status
+    }
+
+    fn players_in(self, d: usize) -> bool {
+        for entry in self.connections {
+            let cell = entry else continue
+            let c = cell.value else continue
+            if in_world(c) and c.player.dim == d { return true }
+        }
+        return false
+    }
+
+    // Waits till the level `d` has all it asked its threads for, as closing it can't leave any behind.
+    fn wait_for_level(mut self, d: usize) {
+        let opened = self.pass_open(some(d), false) else return
+        var p = opened
+        p.quiet = true
+        loop {
+            let done = not self.levels[d].has_pending_io() and not self.levels[d].work_away()
+            if not self.pass_more(mut p, done) { break }
+            self.pass_settle(p)
+        }
+        self.pass_close(p)
+    }
+
+    // Has nothing more of the level `d` saved, which is about to close: what its files have stays.
+    fn leave_unsaved(mut self, d: usize) {
+        var gone = List<Save>()
+        let folder = "{self.dim_folder(d)}/region"
+        for k in self.levels[d].unsaved_keys() {
+            let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+            self.unstage_journal_chunk(folder.copy(), pos)
+            gone.push(Save.Chunk(folder.copy(), pos, none))
+        }
+        self.levels[d].leave_unsaved()
+        self.leaving_unsaved = some(d)
+        if self.journal_every > 0 and not gone.is_empty() { self.journal_snapshot_with(gone, [], true, false) }
+    }
+
+    // Tells plugins of the worlds opened and closed since it last did, once no call waits (CAL-2839).
+    fn tell_worlds(mut self) {
+        if self.worlds_told.is_empty() { return }
+        let told = self.worlds_told.copy()
+        self.worlds_told.clear()
+        for one in told {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("world"), Tag.Long(i64.wrap(one.world)))
+            fields.insert(String("name"), Tag.Str(one.name.copy()))
+            fields.insert(String("plugin"), Tag.Str(one.by.copy()))
+            _ = if one.opened { self.ask_server(EVENT_WORLD_LOAD, fields) } else { self.ask_server(EVENT_WORLD_UNLOAD, fields) }
+        }
+    }
+
     // The part `part` of a chunk, as `chunk_look` has it (CAL-2839).
     fn plugin_chunk_part(mut self, dim: usize, pos: ChunkPos, part: String) -> JavaHashMap<String, Tag>? {
         if dim >= self.levels.len() { return none }
@@ -38568,7 +38820,9 @@ impl Network {
         for d in 0..self.world.dims.len() {
             if not self.world.dims[d].inactive { worlds.push(self.own_world(d)) }
         }
-        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy() }
+        let names = self.names_told.copy() ?? Shared(root_names(full_tree_for(self.world_features())))
+        self.names_told = some(names.copy())
+        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), commands: names, ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy() }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 
@@ -41172,9 +41426,19 @@ impl Network {
         }
         self.give_back_draws(drawn)
         if event == EVENT_PLAYER_QUIT {
+            // A command a handler ran finds what the handlers did before it, and the player still
+            // here, for the plugins too (CAL-2835).
+            let commands = if let d = self.driver.value { d.host.commands_waiting() } else { false }
+            if commands {
+                self.queue_plugin_writes()
+                self.apply_player_changes(pending, slots, some(leaving))
+                self.drain_between()
+                pending.clear()
+                self.run_quit_commands(leaving)
+            }
             if let d = mut self.driver.value {
                 let writes = d.host.finish_quit(view, id, leaving)
-                changed = writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
+                changed = commands or writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
             }
         } else {
             // Hide the handle again, retaining its records until the actual quit.
@@ -43178,6 +43442,7 @@ impl Network {
     }
 
     fn cut_world_opens(mut self) {
+        self.room_for_worlds()
         let anvil = if let d = self.driver.value { d.host.bindings.anvil_worlds } else { false }
         if self.pending_worlds == none and not anvil { return }
         let tick = self.link.tick_count()
@@ -43402,6 +43667,7 @@ impl Network {
             }
             let default_anvil = self.pending_worlds == none
             published = some(self.publish_world(record.request, template, stores, default_anvil))
+            self.worlds_told.push(WorldTold { opened: true, world: WorldOpens.handle(record.request).raw, name: name.to_string(), by: name.namespace.copy() })
         } else if let WorldOpenOutcome.Failed(why) = record.outcome {
             if self.pending_worlds == none { self.logs.push(Entry.error("Could not open world {name.to_string()}: {why}")) }
         }
@@ -44113,6 +44379,7 @@ impl Network {
     fn plugin_barrier(mut self, finish_reloads: bool = false) {
         self.flush_effect_writes()
         self.tell_late_loads()
+        self.tell_worlds()
         self.apply_waiting_changes()
         self.notify_effect_removals()
         self.notify_level_changes()
@@ -44696,7 +44963,13 @@ impl Network {
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        var dim = try source.build(open.name, dimension_type, generator, seed)
+        let flat = if let given = fields.find(String("flat")) { some(given.copy()) } else { none }
+        var dim = try source.build(open.name, dimension_type, generator, seed, flat)
+        if let Tag.Byte(structures) = fields.find(String("structures")) {
+            var gen = dim.gen.take()!
+            gen.structures = structures != 0
+            dim.gen = some(gen)
+        }
         var context = dim.context.take()!
         context.light = some(LightStates.with_table(some(context.table.copy())))
         dim.context = some(context)
@@ -44706,7 +44979,7 @@ impl Network {
     fn finish_anvil_template(self, dim: mut Dimension) {
         var gen = dim.gen.take()!
         gen.difficulty = self.world.settings.difficulty
-        gen.structures = self.structures_on
+        gen.structures = gen.structures and self.structures_on
         gen.generated = self.generated_folder.copy()
         gen.entity_base = self.entity_base()
         gen.lang = some(Shared(self.lang.copy()))
@@ -44744,6 +45017,9 @@ impl Network {
             settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
             settings.insert("generator", Tag.Str(generator.copy()))
             settings.insert("seed", Tag.Long(gen.seed))
+            for name in ["flat", "structures"] {
+                if let given = fields.find(String(name)) { settings.insert(String(name), given.copy()) }
+            }
         }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
@@ -44885,6 +45161,7 @@ impl Network {
             let status = if recorded == 0 { STATUS_OK } else if recorded == 1 { STATUS_CONFLICT } else { STATUS_IO_ERROR }
             if status == STATUS_OK {
                 self.close_dynamic_world(d)
+                self.told_closed(raw, d)
                 var opens = current.value.copy()
                 assert(opens.retire(handle))
                 if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
@@ -44899,6 +45176,12 @@ impl Network {
         self.publish_plugin_services(view)
         self.frame_block_rules(false)
         if rules { self.open_rules() }
+    }
+
+    // Notes that the world `d`, whose handle was `raw`, closed as the plugin it's named after asked.
+    fn told_closed(mut self, raw: u64, d: usize) {
+        let id = self.world.dims[d].id.copy()
+        self.worlds_told.push(WorldTold { opened: false, world: raw, name: id.to_string(), by: id.namespace.copy() })
     }
 
     fn world_lifecycle_status(mut self, raw: u64, op: u8, status: i32) {
@@ -44932,6 +45215,7 @@ impl Network {
             return
         }
         self.close_dynamic_world(d)
+        self.told_closed(raw, d)
         assert(opens.closing(handle))
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(opens)) }
         self.anvil_lifecycle.push_last((raw, op))
@@ -45035,6 +45319,7 @@ impl Network {
             if let s = self.take_sequences() { self.sequences_home(s) }
         }
         self.levels[d] = Level.new(0, 0)
+        self.leaving_unsaved = none
         if d < self.weather_plans.len() { self.weather_plans[d] = none }
         if d < self.spawn_regions.len() { self.spawn_regions[d] = none }
         self.release_spawn_terrain(d)
@@ -46695,6 +46980,33 @@ impl Network {
         }
     }
 
+    // The saved data of the entity `raw` while its level's entities are out of the network, as they are
+    // while one of them ticks, where the level says where they are, `Level.entities_out`: what a plugin
+    // asked of one that's going into a hopper or onto a plate reads (CAL-2835).
+    //
+    // It goes through the list of every level that's out, which nothing changes meanwhile. Only the tick's
+    // own thread gets here: `LiveWorld` is lent to a plugin's call in the server scope, which the driver makes
+    // on that thread, never to one that runs ahead on a worker (`CoreHost.live`), and a worker's view of a
+    // level has no caller to plugins (`Level.mob_view` panics if one had). That thread ticks the levels one
+    // after another (`world_phase`), and a loop that gives workers some of a level's entities,
+    // `run_mob_turns` and `tick_items_fast`, has ended before what came of it is shown, which is when a
+    // plugin is asked.
+    fn data_lent(self, raw: u64) -> Tag? {
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
+        let id = i32.wrap(handle.index())
+        for d in 0..self.entities.len() {
+            if self.entities_in(d) { continue }
+            let at = self.entities_from(d)
+            if at == 0 { continue }
+            var es = unsafe { level_entities_at(at) }
+            let found = if es.value.list.picking(id) != none { es.value.list.saved_without_id(id) } else { none }
+            unsafe { _ = es.into_ptr() }
+            if found != none { return found }
+        }
+        return none
+    }
+
     // What a plugin's call reads of the world as it is.
     fn plugin_look(mut self, entity: u64, what: String, with: Tag) -> LiveAnswer {
         if what == "get_heard" {
@@ -46717,6 +47029,9 @@ impl Network {
             let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
             if usize.wrap(entity) >= self.levels.len() { return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such world") }
             return if what == "get_ray" { self.plugin_ray(usize.wrap(entity), m) } else { self.plugin_near(usize.wrap(entity), m) }
+        }
+        if what == "get_data" {
+            if let saved = self.data_lent(entity) { return data_asked(saved, with) }
         }
         let who = self.handled(entity) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
         match what {
@@ -46744,20 +47059,11 @@ impl Network {
                 return LiveAnswer.Done(found)
             },
             "get_data" => {
-                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
                 let found = match who {
                     Picked.Player(slot) => self.player_data_tag(slot),
                     Picked.Entity(d, id) => self.data_read(Accessor.Entity(d, id)),
                 }
-                if not m.contains("keys") { return LiveAnswer.Done(found) }
-                let Tag.List(keys) = m["keys"] else return LiveAnswer.Done(found)
-                if keys.is_empty() { return LiveAnswer.Done(found) }
-                let Tag.Compound(all) = found else return LiveAnswer.Later
-                var out = JavaHashMap<String, Tag>()
-                for key in keys {
-                    if let Tag.Str(name) = key { if all.contains(name) { out.insert(name.copy(), all[name].copy()) } }
-                }
-                return LiveAnswer.Done(Tag.Compound(out))
+                return data_asked(found, with)
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
@@ -66619,7 +66925,10 @@ impl Network {
         var gone = List<i32>()
         var dirty_carts = List<i32>()
         var moved = false
+        // A plugin that's asked about the item reads it where the entities are now.
+        self.levels[d].entities_out = entities_address(all)
         let back_opt = self.levels[d].hopper_inside(x, y, z, id, w)
+        self.levels[d].entities_out = 0
         for (cart, slots) in self.levels[d].take_carts_unpacked() {
             all.list.cart_unpacked(cart, slots)
             dirty_carts.push(cart)
@@ -99145,10 +99454,12 @@ impl Network {
         es.saved_all = true
         self.put_entities(d, es)
         let came = self.take_in_entities(d)
-        if first {
-            self.save_entity_chunks(d)
-        } else {
-            self.store_came(d, came)
+        if self.leaving_unsaved != some(d) {
+            if first {
+                self.save_entity_chunks(d)
+            } else {
+                self.store_came(d, came)
+            }
         }
         var after = self.take_entities(d)
         var away: usize = 0
@@ -129833,7 +130144,7 @@ impl Network {
                 }
                 // Plugins that start anew with the server take them in as their first tick runs, which
                 // is after this, so nothing they do is told before that (CAL-2835).
-                let is_known = con.carried.loading_ticks > 1 or not self.has_plugins()
+                let is_known = con.carried.loading_ticks > 1 or not self.plugins_start_anew()
                 if (ready and is_known) or con.carried.loading_ticks >= 100 {
                     if not ready {
                         self.logs.push(Entry.warn("{player_name(con)}'s chunks weren't all in 100 ticks after the restart, so what they sent is read now"))
@@ -168336,7 +168647,7 @@ impl Network {
         }
         let from = con.player.dim
         let original = con.prepare.dim
-        let (d, x, y, z) = self.respawn_destination(mut con)
+        let (d, (x, y, z), (yaw, pitch)) = self.respawn_destination(mut con)
         if not con.player.removed {
             self.remove_dead(mut con)
         }
@@ -168345,10 +168656,10 @@ impl Network {
         let keep_all = con.prepare.keep_all
         let rerouted = con.prepare.rerouted
         let kept: RespawnConfig? = if missing { none } else { con.player.respawn.copy() }
-        let y_rot = if finite(con.prepare.y_rot) { con.prepare.y_rot } else { 0.0f32 }
+        let y_rot = if finite(yaw) { yaw } else { 0.0f32 }
         var x_rot = 0.0f32
-        if finite(con.prepare.x_rot) {
-            x_rot = con.prepare.x_rot.max(-90.0f32).min(90.0f32) % 360.0f32
+        if finite(pitch) {
+            x_rot = pitch.max(-90.0f32).min(90.0f32) % 360.0f32
         }
         con.prepare = Prepare()
         let made = self.take_entity_id()
@@ -168473,16 +168784,37 @@ impl Network {
         self.player_changed_world(mut con, from, client)
     }
 
-    fn respawn_destination(mut self, con: mut Connection) -> (usize, f64, f64, f64) {
-        let vanilla = (con.prepare.dim, con.prepare.x, con.prepare.y, con.prepare.z)
+    // What a player respawns at, as `player_respawn` says it (CAL-2835).
+    fn respawns_at(mut self, con: Connection) -> str {
+        if con.prepare.missing or con.prepare.rerouted { return "world" }
+        let config = con.player.respawn.copy() else return "world"
+        let at = self.world.dimension_of(config.spawn.dimension) else return "world"
+        if at != con.prepare.dim { return "world" }
+        let shared = self.levels[at].shared_env() else return "world"
+        let Env { facts: f, .. } = shared.value
+        let p = config.spawn.pos
+        let block = f.block(self.block_at(at, f, p.x, p.y, p.z) ?? f.ids.air_state)
+        if f.is_a(block, "BedBlock") { return "bed" }
+        if f.is_a(block, "RespawnAnchorBlock") { return "anchor" }
+        return if config.forced { "forced" } else { "world" }
+    }
+
+    fn respawn_destination(mut self, con: mut Connection) -> (usize, (f64, f64, f64), (f32, f32)) {
+        let vanilla = (con.prepare.dim, (con.prepare.x, con.prepare.y, con.prepare.z), (con.prepare.y_rot, con.prepare.x_rot))
         if not self.plugins_listen(EVENT_PLAYER_RESPAWN) { return vanilla }
-        let (d, x, y, z) = vanilla
+        let (d, (x, y, z), (yaw, pitch)) = vanilla
+        let kind = self.respawns_at(con)
         let lent = self.lend_player(con)
         if not lent { return vanilla }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("world"), Tag.Long(i64.wrap(AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)))
         fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        fields.insert(String("yaw"), Tag.Float(if finite(yaw) { yaw } else { 0.0f32 }))
+        fields.insert(String("pitch"), Tag.Float(if finite(pitch) { pitch } else { 0.0f32 }))
+        fields.insert(String("kind"), Tag.Str(String(kind)))
+        fields.insert(String("missing"), Tag.Byte(if con.prepare.missing { 1 } else { 0 }))
+        fields.insert(String("ends"), Tag.Byte(if con.prepare.keep_all { 1 } else { 0 }))
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_RESPAWN, fields, true)
         self.take_lent(mut con, lent)
         let edited = outcome.fields else return vanilla
@@ -168495,7 +168827,10 @@ impl Network {
         let Tag.Double(py) = at[1] else return vanilla
         let Tag.Double(pz) = at[2] else return vanilla
         if not (px >= -30000000.0 and px < 30000000.0 and py >= -20000000.0 and py < 20000000.0 and pz >= -30000000.0 and pz < 30000000.0) { return vanilla }
-        return (to, px, py, pz)
+        var turned = (yaw, pitch)
+        if let Tag.Float(to_yaw) = edited.find("yaw") { turned.0 = to_yaw }
+        if let Tag.Float(to_pitch) = edited.find("pitch") { turned.1 = to_pitch }
+        return (to, (px, py, pz), turned)
     }
 
     // The player of `con` as they respawn, their `ServerPlayer` removed (CAL-1356): what every
@@ -169734,7 +170069,6 @@ impl Network {
         }
         let p = profile else return fresh
         _ = self.choices.remove(p.id.to_string())
-        let d = con.player.dim
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
         let board_before = self.world.scoreboard.stamp()
@@ -169754,6 +170088,8 @@ impl Network {
             self.stop_sleep_in_bed(mut con, true, false)
             fresh = false
         }
+        // A plugin or its command may just have sent them to another world.
+        let d = con.player.dim
         // Then their `LEAVE_GAME`, and they're saved, as `PlayerList.remove` saves them; where the
         // server's stopping, which saved them as it told them, their statistics again, which then
         // hold it, as vanilla saves them a second time as each player it told goes (CAL-164).
@@ -173572,6 +173908,20 @@ fn advancement_holder_name(a: Advancements, i: usize, registries: Shared<Registr
     return Component.literal(a.all[i].id.copy())
 }
 
+// Those of the `keys` in `with` that an entity's saved data has, or all of it for none.
+fn data_asked(found: Tag, with: Tag) -> LiveAnswer {
+    let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+    if not m.contains("keys") { return LiveAnswer.Done(found.copy()) }
+    let Tag.List(keys) = m["keys"] else return LiveAnswer.Done(found.copy())
+    if keys.is_empty() { return LiveAnswer.Done(found.copy()) }
+    let Tag.Compound(all) = found else return LiveAnswer.Later
+    var out = JavaHashMap<String, Tag>()
+    for key in keys {
+        if let Tag.Str(name) = key { if all.contains(name) { out.insert(name.copy(), all[name].copy()) } }
+    }
+    return LiveAnswer.Done(Tag.Compound(out))
+}
+
 // The children of the advancement `i` added to `out`, each before its own, `addChildren`.
 fn add_advancement_children(a: Advancements, i: usize, out: mut List<usize>) {
     for child in a.children[i] {
@@ -176358,6 +176708,11 @@ fn plugin_slot_of(n: usize) -> i32 {
     return if n == 45 { 40 } else { -1 }
 }
 
+// What the commands of `all` are called.
+fn root_names(all: Tree) -> List<String> {
+    return all.nodes[0].children.map(|c| all.nodes[c].name.copy())
+}
+
 // What an item entity saves but for its stack.
 fn without_stack(saved: Tag) -> Tag {
     let Tag.Compound(m) = saved else return saved.copy()
@@ -177975,6 +178330,7 @@ impl Network {
 
     fn server_lifecycle(mut self, event: u32) {
         if not self.plugins_listen(event) { return }
+        self.room_for_worlds()
         var input: List<u8> = [10, 0]
         if event == EVENT_SERVER_STARTED and not self.settings.local_identity_provider.is_empty() and self.local_identity_owner() != none {
             let port = self.link.startup_game_port(self.hot.port)
@@ -178000,6 +178356,7 @@ impl Network {
             d.host.client = client
         }
         self.give_back_draws(drawn)
+        self.tell_worlds()
         self.queue_plugin_writes()
         self.apply_waiting_changes()
         self.drain_between()

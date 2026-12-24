@@ -159,6 +159,11 @@ Un jugador está reapareciendo.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que reaparece el jugador. |
 | `at` | `vec3` | sí | La posición de reaparición del jugador. |
+| `yaw` | `f32` | sí | Hacia dónde mirará. Desde la 1.21. |
+| `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo. Desde la 1.21. |
+| `kind` | `str` | no | Dónde reaparece: `bed`, `anchor`, `forced` para un lugar que le dio un comando o un plugin, o `world`. Desde la 1.21. |
+| `missing` | `bool` | no | Si su cama o su nexo ya no está. Desde la 1.21. |
+| `ends` | `bool` | no | Si viene de los créditos del End y no de morir. Desde la 1.21. |
 
 ## player_chat
 
@@ -2348,6 +2353,34 @@ Agua o lava que ya no recibe más está a punto de bajar o secarse. Cancelarlo l
 | `cause` | `i32` | no | Qué lo hace, con los números de causa de `world_guards_set`. |
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## world_load
+
+Se abrió un mundo mientras el servidor funciona. Se dispara cuando termina la llamada que lo abrió, también para el plugin que lo hizo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 170 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `name` | `str` | no | Su ID. |
+| `plugin` | `str` | no | El ID del plugin que lo abrió. |
+
+## world_unload
+
+Se cerró un mundo mientras el servidor funciona, y ya no existe. Se dispara cuando termina la llamada que lo cerró, también para el plugin que lo hizo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 171 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El identificador que tenía. |
+| `name` | `str` | no | Su ID. |
+| `plugin` | `str` | no | El ID del plugin que lo cerró. |
 
 ## lectern_take
 
