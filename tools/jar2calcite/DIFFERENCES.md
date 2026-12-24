@@ -51,6 +51,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `createWorld` throws an `IllegalStateException`, "Cannot create additional worlds on STARTUP", as the server starts, and an `IllegalArgumentException`, "Cannot create a world with key … and name … one (or both) already match a world that exists", for a name that's taken. | Both are the same. The one while worlds are ticked, "Cannot create a world while worlds are being ticked", is assumed, not recorded yet. Where Calcite itself can't make or read the world, it throws an `IllegalStateException`, "Cannot create the world NAME: " and why. That's so with `record-inputs=true`, in a replay, for a world that a storage provider kept, and for files it can't read. | Opening worlds in a recording, and a recording of what Paper says of files it can't read. |
 | A world that's closed and opened again is another `World`, and one a plugin kept from before counts as closed. | It's the same `World`, which works again. | Nothing: it only keeps a plugin from an error. |
 | What a hopper puts into a composter is told of twice, with the same item and levels. | It's told of once. | Nothing: it only keeps a plugin from counting it twice. |
+| Where a plugin unloads a world and its players are moved out before the call returns, every plugin gets their `PlayerTeleportEvent`. | Only the plugin that unloads the world gets it. | Asking the other plugins while one of them is in a call. |
+| A `StructuresLocateEvent` for a plugin's own search reaches every plugin. | It reaches only the plugin that searches. | The same. |
+| The events of a plugin's own `setSize` and `setCenter` of a border, `setDifficulty`, `setSpawnLocation`, `setStorm` and `setThundering` come before the call returns. | They come once the plugin's own call from the server is over. | The same. |
 
 ## Entities
 
