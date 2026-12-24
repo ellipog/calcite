@@ -195,6 +195,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `by` | 说明由谁询问的复合标签：`entity` 是实体的句柄；`world`、`pos` 和 `turn`（偏航角和俯仰角）用于不在该实体所在处的情况；byte `selectors` 为 1 表示可以使用 `@a` 之类的选择器。服务器不会为此检查权限，请先自行检查。没有 `by` 时为控制台，且不能使用选择器。 |
 | `world`、`pos` | 用 `block_predicate` 检验的方块。 |
 | `item` | 用 `item_predicate` 检验的物品堆。 |
+| `about` | `component` 的分数中 `*` 所指实体的句柄。 |
 
 回答也是一个复合标签：
 
@@ -202,7 +203,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | --- | --- |
 | `read` | `end` 是参数在 `text` 中结束的位置，`value` 是它的内容。指向某个需要查找的对象的参数没有 `value`。 |
 | `suggest` | `options` 中每一项都有 `text`，有提示时带 `tooltip`，是数字时带 `number`；`start` 和 `end` 是它们所替换的 `text` 部分。只给出前 16,384 项，更多时 `total` 说明总数。 |
-| `find` | `found`：选择器选中的实体的句柄、`game_profile` 中每名玩家的 `uuid` 和 `name`、坐标所指的位置、`rotation` 的偏航角和俯仰角、`angle` 的数值，或填入选择器所选名称后的 `message` 文本。 |
+| `find` | `found`：选择器选中的实体的句柄、`game_profile` 中每名玩家的 `uuid` 和 `name`、坐标所指的位置、`rotation` 的偏航角和俯仰角、`angle` 的数值、填入选择器所选名称后的 `message` 文本，或把选择器、分数和 NBT 换成其内容后的 `component`。 |
 | `test` | `passed`：1 或 0；方块所在区块未加载时为 -1。 |
 
 如果参数无法读取，或它应指向的那一个实体不存在，回答中只有 `error`（原版的消息，为文本组件）和 `cursor`（它在 `text` 中的位置，没有时为 -1）。位置按 UTF-16 单元计算，与 Brigadier 相同。
