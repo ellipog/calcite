@@ -2,13 +2,13 @@ module jrt.minecraft_items
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_looks.{tool_on}
-import jrt.classes.{MINECRAFT_BUNDLE_CONTENTS, BYTE_BUF, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MINECRAFT_COMPONENT, MINECRAFT_COMPONENT_TYPE, MINECRAFT_EQUIPMENT_SLOT, MINECRAFT_EQUIPPABLE, MINECRAFT_IDENTIFIER, MINECRAFT_ITEM_STACK, MINECRAFT_MODEL_DATA, NO_SUCH_FIELD_ERROR, STACK_CODEC, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{MINECRAFT_CUSTOM_DATA, MINECRAFT_DYED_COLOR, MINECRAFT_DYE_COLOR, MINECRAFT_ENCHANTMENTS, MINECRAFT_LORE, MINECRAFT_POTION_CONTENTS, MINECRAFT_RARITY, MINECRAFT_TOOLTIP, MINECRAFT_UNIT, MINECRAFT_BUNDLE_CONTENTS, BYTE_BUF, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, MINECRAFT_COMPONENT, MINECRAFT_COMPONENT_TYPE, MINECRAFT_EQUIPMENT_SLOT, MINECRAFT_EQUIPPABLE, MINECRAFT_IDENTIFIER, MINECRAFT_ITEM_STACK, MINECRAFT_MODEL_DATA, NO_SUCH_FIELD_ERROR, STACK_CODEC, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.component.{each}
-import jrt.component_names.{component_id, component_ids}
+import jrt.component_names.{BARE, component_id, component_ids}
 import jrt.component_types.{held, known, put_data, unset_data}
 import jrt.component_values.{new_value, to_java, to_tag, value_tag}
 import jrt.entries.{entry_key}
-import jrt.enums_bukkit.{find_constant}
+import jrt.enums_bukkit.{constant_name, find_constant}
 import jrt.minecraft_blocks.{NUMBER}
 import jrt.minecraft_ids.{id_in, identifier}
 import jrt.minecraft_packets.{Body, fill}
@@ -106,22 +106,36 @@ fn whole_class(id: String) -> i32 {
         "minecraft:bundle_contents" => MINECRAFT_BUNDLE_CONTENTS,
         "minecraft:custom_model_data" => MINECRAFT_MODEL_DATA,
         "minecraft:equippable" => MINECRAFT_EQUIPPABLE,
+        "minecraft:custom_data" | "minecraft:bucket_entity_data" => MINECRAFT_CUSTOM_DATA,
+        "minecraft:lore" => MINECRAFT_LORE,
+        "minecraft:dyed_color" => MINECRAFT_DYED_COLOR,
+        "minecraft:tooltip_display" => MINECRAFT_TOOLTIP,
+        "minecraft:enchantments" | "minecraft:stored_enchantments" => MINECRAFT_ENCHANTMENTS,
+        "minecraft:potion_contents" => MINECRAFT_POTION_CONTENTS,
         _ => 0,
     }
 }
 
-fn is_had(id: String, kind: String) -> bool {
-    return "int float bool component key".split(" ").contains(kind) or id == PROFILE or whole_class(id) != 0
+// The kind of a component's value where the library has it as Minecraft does: a text, a name, a number, a yes or
+// no, a colour, how rare it is, nothing but that it's there, or one of the classes above. Paper's classes for the
+// others aren't Minecraft's.
+fn kind_had(id: String) -> String? {
+    let name = id.trim_prefix("minecraft:")
+    if whole_class(id) != 0 or id == PROFILE {
+        return some(String("whole"))
+    }
+    if BARE.split(" ").contains(name) {
+        return some(String("bare"))
+    }
+    let (_, kind) = known(name.copy()) else return none
+    return if "int float bool component key rarity dye".split(" ").contains(kind) { some(kind) } else { none }
 }
 
-// The ID and the kind of a component whose value Minecraft and Paper have alike: a text, a name, a number or a
-// yes or no. Paper's classes for the others aren't Minecraft's, of which the library has a few.
+// The ID and the kind of a component whose value the library has.
 fn plain_kind(vm: mut Vm, which: Ref) -> (String, String) ! Thrown {
     let id = try component_named(vm, which)
-    if let (_, kind) = known(id.trim_prefix("minecraft:").copy()) {
-        if is_had(id, kind) {
-            return (id, kind)
-        }
+    if let kind = kind_had(id) {
+        return (id, kind)
     }
     fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite has no value for Minecraft's component {id} yet")
 }
@@ -129,10 +143,7 @@ fn plain_kind(vm: mut Vm, which: Ref) -> (String, String) ! Thrown {
 /// Minecraft's own value of the component `id` for what's saved of it, or none where the library hasn't its
 /// class.
 pub fn value_of(vm: mut Vm, id: String, tag: Tag) -> Ref? ! Thrown {
-    let (_, kind) = known(id.trim_prefix("minecraft:").copy()) else return none
-    if not is_had(id, kind) {
-        return none
-    }
+    let kind = kind_had(id) else return none
     return some(try value_from(mut vm, id, kind, tag))
 }
 
@@ -150,8 +161,12 @@ fn value_from(vm: mut Vm, id: String, kind: String, tag: Tag) -> Ref ! Thrown {
     if class != 0 {
         return new_value(mut vm, class, tag)
     }
-    if kind == "key" {
-        return identifier(mut vm, tag.as_str() ?? "")
+    match kind {
+        "bare" => return find_constant(mut vm, MINECRAFT_UNIT, "INSTANCE"),
+        "rarity" => return find_constant(mut vm, MINECRAFT_RARITY, (tag.as_str() ?? "common").to_upper_root()),
+        "dye" => return find_constant(mut vm, MINECRAFT_DYE_COLOR, (tag.as_str() ?? "white").to_upper_root()),
+        "key" => return identifier(mut vm, tag.as_str() ?? ""),
+        _ => {},
     }
     let had = try to_java(mut vm, kind, tag)
     return if kind == "component" { minecraft_text(mut vm, had) } else { had }
@@ -193,11 +208,26 @@ pub fn part_from(vm: mut Vm, which: Ref, value: Ref) -> (String, Tag) ! Thrown {
     if id == PROFILE {
         return (id, try profile_as_tag(vm, value))
     }
-    if kind == "key" {
-        return (id, Tag.String(try id_in(vm, try vm.cast(value, MINECRAFT_IDENTIFIER))))
+    match kind {
+        "bare" => {
+            _ = try vm.cast(value, MINECRAFT_UNIT)
+            return (id, Tag.Compound(LinkedMap()))
+        },
+        "rarity" | "dye" => {
+            let its = try vm.cast(value, if kind == "dye" { MINECRAFT_DYE_COLOR } else { MINECRAFT_RARITY })
+            return (id, Tag.String((try constant_name(vm, its)).to_lower_root()))
+        },
+        "key" => return (id, Tag.String(try id_in(vm, try vm.cast(value, MINECRAFT_IDENTIFIER)))),
+        _ => {},
     }
     let given = if kind == "component" { try adventure_text(vm, try vm.cast(value, MINECRAFT_COMPONENT)) } else { value }
     return (id, try to_tag(mut vm, kind, given))
+}
+
+/// Takes a component off, its kind's too, and gives what it was.
+//@ net/minecraft/world/item/ItemStack.remove(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;
+pub fn remove_component(vm: mut Vm, this: Ref, which: Ref) -> Ref ! Thrown {
+    return try set_component(mut vm, this, which, NULL)
 }
 
 /// Sets a component, or takes it out for null, and gives what it was.

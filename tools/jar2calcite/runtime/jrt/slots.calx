@@ -5,8 +5,9 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{CRAFT_ITEM_STACK, ITEM_STACK}
 import jrt.data.{Data}
 import jrt.outside.{Uuid}
-import jrt.stack.{Stack}
+import jrt.stack.{Stack, child, compound}
 import jrt.vm.{Vm}
+import std.nbt.{Tag}
 
 // The slots of an inventory, and the items in them.
 //
@@ -214,7 +215,70 @@ fn put_outside(vm: mut Vm, inventory: Ref, slot: i32, stack: Stack) {
         return
     }
     let at = place_in(vm, inventory, slot)
-    vm.host.bags.put(bag, at, if stack.is_empty() { none } else { some(stack.copy()) })
+    put_at(mut vm, bag, at, if stack.is_empty() { none } else { some(stack.copy()) })
+}
+
+/// The slots of a `Gear` bag as an entity saves them.
+pub const GEAR_NAMES: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+
+// The place of a gear's entity among those the server doesn't have, not yet or no more. What it wears is in
+// what it saves then.
+fn unborn_with(vm: Vm, bag: Bag) -> usize? {
+    return match bag {
+        Gear(who) => vm.host.unborn.position(|u| u.id == who),
+        QuietGear(who) => vm.host.unborn.position(|u| u.id == who),
+        _ => none,
+    }
+}
+
+/// Everything in a bag.
+pub fn slots_at(vm: Vm, bag: Bag) -> List<Stack?> {
+    let at = unborn_with(vm, bag) else return vm.host.bags.slots(bag)
+    let worn = child(compound(some(vm.host.unborn[at].tag.copy())), "equipment")
+    var out: List<Stack?> = []
+    for name in GEAR_NAMES {
+        out.push(if let one = worn.find(name) { some(Stack.from_nbt(one)) } else { none })
+    }
+    return out
+}
+
+/// The chances to drop what an entity wears, by the slots' names, but for those that are as usual.
+pub fn chances_of(vm: Vm, who: Uuid) -> Tag {
+    let at = unborn_with(vm, Bag.Gear(who)) else return vm.host.bags.drop_chances(who)
+    return Tag.Compound(child(compound(some(vm.host.unborn[at].tag.copy())), "drop_chances"))
+}
+
+pub fn put_chance(vm: mut Vm, who: Uuid, name: String, chance: f32) {
+    let at = unborn_with(vm, Bag.Gear(who)) else {
+        vm.host.bags.set_drop_chance(who, name, chance)
+        return
+    }
+    var all = compound(some(vm.host.unborn[at].tag.copy()))
+    var chances = child(all, "drop_chances")
+    chances.insert(name.copy(), Tag.Float(chance))
+    all.insert("drop_chances", Tag.Compound(chances))
+    vm.host.unborn[at].tag = Tag.Compound(all)
+}
+
+/// Puts an item in a place of a bag, or empties it.
+pub fn put_at(vm: mut Vm, bag: Bag, place: i32, stack: Stack?) {
+    let at = unborn_with(vm, bag) else {
+        vm.host.bags.put(bag, place, stack)
+        return
+    }
+    if place < 0 or usize.wrap(place) >= GEAR_NAMES.len() {
+        return
+    }
+    var all = compound(some(vm.host.unborn[at].tag.copy()))
+    var worn = child(all, "equipment")
+    let name = String(GEAR_NAMES[usize.wrap(place)])
+    if let given = stack?.to_nbt() {
+        worn.insert(name, given)
+    } else {
+        _ = worn.remove(name)
+    }
+    all.insert("equipment", Tag.Compound(worn))
+    vm.host.unborn[at].tag = Tag.Compound(all)
 }
 
 /// The item in a slot, or null for none. `slot` is one the inventory has.
@@ -230,7 +294,8 @@ pub fn item_in(vm: mut Vm, inventory: Ref, slot: i32) -> Ref {
         return NULL
     }
     let at = place_in(vm, inventory, slot)
-    let stack = vm.host.bags.slot(bag, at) else return NULL
+    let there: Stack? = if unborn_with(vm, bag) == none { vm.host.bags.slot(bag, at) } else { slots_at(vm, bag)[usize.wrap(at)].copy() }
+    let stack = there else return NULL
     return new_item_in(mut vm, stack, inventory, slot)
 }
 
@@ -256,7 +321,7 @@ pub fn items_in(vm: mut Vm, inventory: Ref) -> List<Ref> {
         }
         return out
     }
-    let all = if is_open(vm, inventory) { vm.host.bags.slots(bag!) } else { [] }
+    let all = if is_open(vm, inventory) { slots_at(vm, bag!) } else { [] }
     let start = vm.peek_i(inventory, START)
     for slot in 0..size {
         let at = usize.wrap(slot + start)
@@ -288,7 +353,7 @@ pub fn stacks_in(vm: mut Vm, inventory: Ref) -> List<Stack?> {
     var all: List<Stack?> = []
     if let bag = bag_of(vm, inventory) {
         if is_open(vm, inventory) {
-            all = vm.host.bags.slots(bag)
+            all = slots_at(vm, bag)
         }
     }
     for i in 0..size {
