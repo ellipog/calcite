@@ -445,13 +445,13 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | El tipo de daño. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | La entidad atacante, si la hay. Opcional. |
-| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.26. Opcional. |
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.26. Opcional. |
 | `guards` | `nbt` | no | Lo que lo protege, cada parte un double, que falta si no hace nada. Lo que aún se quitará de `amount`, en este orden: `shield`, la parte que para un escudo levantado; `armor` y `toughness`, sus puntos; `resistance` y `enchantments`, la parte que quita cada uno; y `absorption`, sus puntos. Lo que `amount` ya incluye: `last`, lo que cubre el golpe anterior; `cold`, cuánto más daño le hace el frío; y `hat`, la parte que quita su casco. Añadido en Calcite 1.26. Opcional. |
 | `final` | `f32` | sí | No se envía nunca. Indícalo para que se quite exactamente esa cantidad, lo proteja lo que lo proteja, aunque la absorción toma antes su parte. Finito y como mínimo 0. Añadido en Calcite 1.26. Opcional. |
 | `critical` | `bool` | no | Si es el golpe crítico de un jugador. Añadido en Calcite 1.26. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | Lo que le dio, si no es `attacker`, como la flecha. Lo envían los servidores desde la 1.26. Opcional. |
 
 ## entity_death
 

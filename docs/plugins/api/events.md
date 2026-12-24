@@ -445,13 +445,13 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 | `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.26. Optional. |
 | `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.26. Optional. |
 | `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.26. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 
 ## entity_death
 
