@@ -215,7 +215,8 @@ Estas son para cualquier entidad:
 | `move` | Mueve un mob al instante, hasta donde le dejen los bloques. | `by`, tres doubles. |
 | `travel` | Mueve un mob como se mueve en su tick, por agua y aire y subiendo escalones, con su `speed`. | `by`, tres doubles: hacia un lado, hacia arriba y hacia delante. |
 | `run` | Ejecuta ahora una parte del turno de un mob, para un plugin que mantiene su IA apagada con `NoAI` y lo mueve por su cuenta, con `travel` después. | `part`: `navigation`, `moves`, `look`, `jump` o `body`. Con `as`, `moves` funciona como `walking`, `flying` (`tilt` y `hovers`) o `swimming` (`tilt`, `turn`, `in_water`, `out_of_water` y `held_up`), y `look` como `walking` o `swimming` (`turn`), en vez de como lo hace su tipo. |
-| `gets_about` | Hace que un mob busque su camino de otra forma que su tipo, hasta que se vuelva a cargar. Abandona el camino que seguía. | `way`: `ground`, `flying`, `swimming`, `amphibious` o `climbing`. `even`, 1 para que uno anfibio prefiera la tierra tanto como el agua. |
+| `gets_about` | Hace que un mob busque su camino de otra forma que su tipo, hasta que se vuelva a cargar. Abandona el camino que seguía. | `way`: `ground`, `flying`, `swimming`, `amphibious` o `climbing`. `costs`, lo que cuestan los tipos de camino mientras busca uno, como `{walkable: 0.0f}`. |
+| `path_costs` | Cambia lo que le cuestan a un mob los tipos de camino, hasta que se vuelva a cargar. | `costs`, un compound de tipos de camino, como `water_border`, y floats. Por debajo de 0 los evita. |
 
 Estas son para jugadores:
 

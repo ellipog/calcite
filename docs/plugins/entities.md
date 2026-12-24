@@ -215,7 +215,8 @@ These are for any entity:
 | `move` | Moves a mob at once, as far as the blocks in its way let it. | `by`, three doubles. |
 | `travel` | Moves a mob the way it moves in its tick, through water and air and onto steps, with its `speed`. | `by`, three doubles: sideways, up and forwards. |
 | `run` | Runs one part of a mob's turn now, for a plugin that keeps its AI off with `NoAI` and moves it itself, with `travel` after it. | `part`: `navigation`, `moves`, `look`, `jump` or `body`. With `as`, `moves` runs as `walking`, `flying` (`tilt` and `hovers`) or `swimming` (`tilt`, `turn`, `in_water`, `out_of_water` and `held_up`), and `look` as `walking` or `swimming` (`turn`), in place of the way its kind does it. |
-| `gets_about` | Has a mob find its way in another way than its kind does, until it's loaded again. It drops the path it's on. | `way`: `ground`, `flying`, `swimming`, `amphibious` or `climbing`. `even`, 1 to have an amphibious one take land as readily as water. |
+| `gets_about` | Has a mob find its way in another way than its kind does, until it's loaded again. It drops the path it's on. | `way`: `ground`, `flying`, `swimming`, `amphibious` or `climbing`. `costs`, what path types cost while it looks for a path, such as `{walkable: 0.0f}`. |
+| `path_costs` | Changes what path types cost a mob, until it's loaded again. | `costs`, a compound of path types, such as `water_border`, and floats. Below 0 it keeps out of them. |
 
 These are for players:
 

@@ -215,7 +215,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `move` | 立即移动生物，直到被途中的方块挡住。 | `by`，三个 double。 |
 | `travel` | 让生物像在自己的刻里那样移动，能穿过水和空气，也能上台阶，速度为它的 `speed`。 | `by`，三个 double：横向、向上和向前。 |
 | `run` | 立即执行生物回合中的一个部分，供用 `NoAI` 关闭其 AI 并自行移动它的插件使用，之后再用 `travel`。 | `part`：`navigation`、`moves`、`look`、`jump` 或 `body`。有 `as` 时，`moves` 按 `walking`、`flying`（`tilt` 和 `hovers`）或 `swimming`（`tilt`、`turn`、`in_water`、`out_of_water` 和 `held_up`）执行，`look` 按 `walking` 或 `swimming`（`turn`）执行，而不是按它的种类执行。 |
-| `gets_about` | 让生物用不同于其种类的方式寻路，直到它被重新加载。它会放弃当前的路径。 | `way`：`ground`、`flying`、`swimming`、`amphibious` 或 `climbing`。`even` 为 1 时，两栖方式把陆地和水同等看待。 |
+| `gets_about` | 让生物用不同于其种类的方式寻路，直到它被重新加载。它会放弃当前的路径。 | `way`：`ground`、`flying`、`swimming`、`amphibious` 或 `climbing`。`costs`，寻路时各路径类型的代价，例如 `{walkable: 0.0f}`。 |
+| `path_costs` | 更改各路径类型对生物的代价，直到它被重新加载。 | `costs`，由路径类型（例如 `water_border`）和浮点数组成的 compound。小于 0 时它会避开这些类型。 |
 
 以下操作适用于玩家：
 

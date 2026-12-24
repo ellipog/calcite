@@ -215,7 +215,8 @@ De här är för alla entiteter:
 | `move` | Flyttar en mobb direkt, så långt blocken i vägen låter den. | `by`, tre decimaltal. |
 | `travel` | Flyttar en mobb så som den rör sig i sitt tick, genom vatten och luft och uppför trappsteg, med sin `speed`. | `by`, tre decimaltal: i sidled, uppåt och framåt. |
 | `run` | Kör en del av en mobbs tur nu, för ett plugin som håller dess AI avstängd med `NoAI` och flyttar den själv, med `travel` efteråt. | `part`: `navigation`, `moves`, `look`, `jump` eller `body`. Med `as` körs `moves` som `walking`, `flying` (`tilt` och `hovers`) eller `swimming` (`tilt`, `turn`, `in_water`, `out_of_water` och `held_up`), och `look` som `walking` eller `swimming` (`turn`), i stället för så som dess typ gör. |
-| `gets_about` | Låter en mobb hitta vägen på ett annat sätt än dess typ gör, tills den läses in igen. Den släpper vägen den är på. | `way`: `ground`, `flying`, `swimming`, `amphibious` eller `climbing`. `even`, 1 för att en amfibisk ska välja land lika gärna som vatten. |
+| `gets_about` | Låter en mobb hitta vägen på ett annat sätt än dess typ gör, tills den läses in igen. Den släpper vägen den är på. | `way`: `ground`, `flying`, `swimming`, `amphibious` eller `climbing`. `costs`, vad stigtyperna kostar medan den letar efter en stig, till exempel `{walkable: 0.0f}`. |
+| `path_costs` | Ändrar vad stigtyperna kostar en mobb, tills den läses in igen. | `costs`, en compound med stigtyper, till exempel `water_border`, och flyttal. Under 0 håller den sig borta från dem. |
 
 De här är för spelare:
 

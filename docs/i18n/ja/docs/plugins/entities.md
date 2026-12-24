@@ -215,7 +215,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `move` | 途中のブロックが許すところまで、モブをすぐに動かします。 | 3 つの double の `by`。 |
 | `travel` | モブを自身の tick と同じように、`speed` に従って水中や空中で、段差も上りながら動かします。 | 3 つの double の `by`。横、上、前の順です。 |
 | `run` | モブの番の一部を今すぐ実行します。`NoAI` で AI を切り、自分で動かすプラグイン向けで、あとに `travel` を使います。 | `part`: `navigation`、`moves`、`look`、`jump`、`body` のいずれか。`as` を付けると、その種類のやり方の代わりに、`moves` は `walking`、`flying`（`tilt` と `hovers`）、`swimming`（`tilt`、`turn`、`in_water`、`out_of_water`、`held_up`）として、`look` は `walking` か `swimming`（`turn`）として動きます。 |
-| `gets_about` | 読み込み直されるまで、モブにその種類とは別のやり方で道を探させます。今の経路は捨てます。 | `way`: `ground`、`flying`、`swimming`、`amphibious`、`climbing` のいずれか。`even` を 1 にすると、水陸両用のモブが陸も水と同じように選びます。 |
+| `gets_about` | 読み込み直されるまで、モブにその種類とは別のやり方で道を探させます。今の経路は捨てます。 | `way`: `ground`、`flying`、`swimming`、`amphibious`、`climbing` のいずれか。`costs` は道を探すときの経路の種類ごとのコストで、たとえば `{walkable: 0.0f}` です。 |
+| `path_costs` | 読み込み直されるまで、経路の種類ごとのモブにとってのコストを変えます。 | `costs`: `water_border` などの経路の種類と float の compound。0 未満ならそこを避けます。 |
 
 プレイヤー用のもの：
 

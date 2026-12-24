@@ -215,7 +215,8 @@ Disse er for alle entiteter:
 | `move` | Flytter en mob med en gang, så langt blokkene i veien lar den. | `by`, tre desimaltall. |
 | `travel` | Flytter en mob slik den beveger seg i ticket sitt, gjennom vann og luft og opp trinn, med sin `speed`. | `by`, tre desimaltall: sidelengs, opp og fram. |
 | `run` | Kjører én del av turen til en mob nå, for en plugin som holder AI-en av med `NoAI` og flytter den selv, med `travel` etterpå. | `part`: `navigation`, `moves`, `look`, `jump` eller `body`. Med `as` kjører `moves` som `walking`, `flying` (`tilt` og `hovers`) eller `swimming` (`tilt`, `turn`, `in_water`, `out_of_water` og `held_up`), og `look` som `walking` eller `swimming` (`turn`), i stedet for slik typen gjør det. |
-| `gets_about` | Lar en mob finne veien på en annen måte enn typen gjør, til den lastes inn igjen. Den slipper stien den er på. | `way`: `ground`, `flying`, `swimming`, `amphibious` eller `climbing`. `even`, 1 for at en amfibisk skal velge land like gjerne som vann. |
+| `gets_about` | Lar en mob finne veien på en annen måte enn typen gjør, til den lastes inn igjen. Den slipper stien den er på. | `way`: `ground`, `flying`, `swimming`, `amphibious` eller `climbing`. `costs`, hva stitypene koster mens den leter etter en sti, for eksempel `{walkable: 0.0f}`. |
+| `path_costs` | Endrer hva stitypene koster en mob, til den lastes inn igjen. | `costs`, en compound med stityper, for eksempel `water_border`, og flyttall. Under 0 holder den seg unna dem. |
 
 Disse er for spillere:
 
