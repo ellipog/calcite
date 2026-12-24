@@ -38,6 +38,7 @@ Desde Paper:
 - Los plugins de Paper, sus datos y los ajustes propios de Paper no funcionan en Calcite.
 - Paper puede tener reglas de juego distintas en cada dimensión. Calcite usa las del Overworld en todas.
 - Paper anterior a la 26.1 guarda el Nether y el End fuera de la carpeta del mundo. Antes de que Calcite abra el mundo por primera vez, copia `world_nether/DIM-1` y `world_the_end/DIM1` dentro de la carpeta del mundo, como `DIM-1` y `DIM1`. Sin ellos, Calcite crea un Nether y un End nuevos.
+- Si Calcite ya ha abierto un mundo así y nadie ha entrado en su Nether ni en su End nuevos, detenlo y copia las carpetas `region`, `entities` y `poi`, las que haya, de `world_nether/DIM-1` a `world/dimensions/minecraft/the_nether` y de `world_the_end/DIM1` a `world/dimensions/minecraft/the_end`. Así no se traspasan los chunks con carga forzada ni los bordes del mundo.
 
 ### De vuelta a vanilla o Paper {#back-to-vanilla-or-paper}
 

@@ -38,6 +38,7 @@ Fra Paper:
 - Paper-plugins, dataene deres og Papers egne innstillinger virker ikke i Calcite.
 - Paper kan ha ulike spillregler i hver dimensjon. Calcite bruker spillreglene fra Oververdenen i alle.
 - Paper før 26.1 har Nether og Enden utenfor verdensmappen. Før Calcite åpner verdenen for første gang, kopierer du `world_nether/DIM-1` og `world_the_end/DIM1` inn i verdensmappen, som `DIM-1` og `DIM1`. Uten dem lager Calcite et nytt Nether og en ny End.
+- Hvis Calcite allerede har åpnet en slik verden, og ingen har vært i det nye Nether eller den nye Enden, stopper du serveren og kopierer mappene `region`, `entities` og `poi`, de som finnes, fra `world_nether/DIM-1` til `world/dimensions/minecraft/the_nether` og fra `world_the_end/DIM1` til `world/dimensions/minecraft/the_end`. Tvangslastede chunker og verdensgrenser blir ikke med på den måten.
 
 ### Tilbake til vanilla eller Paper {#back-to-vanilla-or-paper}
 
