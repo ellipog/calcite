@@ -478,7 +478,7 @@ import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN
 import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
-import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_PLAYER_EXHAUSTION, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
+import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_STATISTIC, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{Departed, Synced, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
@@ -5819,6 +5819,12 @@ struct Player {
     // (CAL-2835), until they're up.
     sleeps_lightly: bool = false
     sleep_told: bool = false
+    // What plugins are still to hear of them, `player_acts` (CAL-2835): their pose as they know it, -1
+    // where they've not asked, whose attack has their strength begin again, and how far it had come, and
+    // whether an orb has them wait for the next.
+    known_pose: i32 = -1
+    cooled: (i32, f32, i32)? = none
+    xp_slowed: bool = false
     respawn: RespawnConfig? = none
     // What sits on their shoulders, a parrot as it's saved with its type, `shoulderEntityLeft`
     // and `shoulderEntityRight`, saved as `ShoulderEntityLeft` and `ShoulderEntityRight`; and the
@@ -12223,6 +12229,8 @@ pub struct Network {
     // Whether the block a player's using swung their arm, `SUCCESS_SERVER`, until it's sent them
     // (CAL-143).
     server_swing: bool = false
+    // The name plugins have what's named by a name tag now have, and whether it stays for it, `name_let`.
+    named: (Tag, bool)? = none
     // Whether the use on a block took the click without a swing, `CONSUME` (CAL-285).
     quiet_use: bool = false
     // Whether `use_on_block` replaced the hand slot with a different `ItemStack` reference, and
@@ -68390,6 +68398,89 @@ impl Network {
         return self.take_entities(d)
     }
 
+    // The same of the player `con`, out of the connections.
+    fn player_act_let(mut self, con: mut Connection, act: MobAct) -> MobAct? {
+        if self.dry != none or not self.plugins_listen(EVENT_ENTITY_ACT) { return some(act.copy()) }
+        let lent = self.lend_player(con)
+        if not lent { return some(act.copy()) }
+        let (d, id) = (con.player.dim, con.player.entity_id)
+        let left = self.act_told(d, id, act, (i32.saturate(con.player.x.floor()), i32.saturate(con.player.z.floor())))
+        self.take_lent(mut con, lent)
+        return left
+    }
+
+    // What the player `con` did since their last tick that plugins only hear of afterwards, and undo where
+    // they refuse it (CAL-2835): what was counted of them, their pose, their attacks and the orbs they took.
+    fn player_acts(mut self, con: mut Connection) {
+        if self.dry != none { return }
+        if not con.player.stats.told.is_empty() {
+            let all = con.player.stats.told.copy()
+            con.player.stats.told.clear()
+            con.player.stats.telling = false
+            for (kind, value, by) in all {
+                let now = con.player.stats.value(kind.copy(), value.copy())
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("kind"), Tag.Str(kind.copy()))
+                fields.insert(String("value"), Tag.Str(value.copy()))
+                fields.insert(String("was"), Tag.Int(now.wrapping_sub(by)))
+                fields.insert(String("now"), Tag.Int(now))
+                if self.client_player_event(mut con, EVENT_PLAYER_STATISTIC, fields).cancelled { con.player.stats.award(kind.copy(), value.copy(), 0i32.wrapping_sub(by)) }
+            }
+        }
+        con.player.stats.telling = self.plugins_listen(EVENT_PLAYER_STATISTIC)
+        if not self.plugins_listen(EVENT_ENTITY_ACT) {
+            con.player.known_pose = -1
+            con.player.cooled = none
+            con.player.xp_slowed = false
+            return
+        }
+        let pose = con.player.entity_data.number(POSE_ID)
+        let had = con.player.known_pose
+        con.player.known_pose = pose
+        if had >= 0 and had != pose { _ = self.player_act_let(mut con, MobAct { act: "pose", amount: f64(pose), before: some(f64(had)) }) }
+        if let (target, strength, was) = con.player.cooled {
+            con.player.cooled = none
+            let left = self.player_act_let(mut con, MobAct { act: "reset_cooldown", other: some(target), amount: f64(strength) })
+            if left == none { con.player.attack_ticker += was }
+        }
+        if con.player.xp_slowed {
+            con.player.xp_slowed = false
+            let ticks = con.player.take_xp_delay
+            let left = self.player_act_let(mut con, MobAct { act: "wait_for_xp", amount: f64(ticks) })
+            con.player.take_xp_delay = if let l = left { i32.saturate(l.amount).max(0) } else { 0 }
+        }
+    }
+
+    // Whether plugins let the player `con` change what's in the frame `id`, `place` it, `rotate` or
+    // `remove` it, and what's then in it, or falls out of it (CAL-2835).
+    fn frame_let(mut self, con: mut Connection, id: i32, how: str, item: Tag?) -> (bool, Tag?)? {
+        var data = item.copy()
+        if let stack = item { data = some(bundle_unmarked(stack).0) }
+        let left = self.player_act_let(mut con, MobAct { act: "change_frame", other: some(id), word: String(how), data: data.copy() }) else return none
+        return some((true, if left.data == data { item.copy() } else { left.data.copy() }))
+    }
+
+    // Whether plugins let the player `con` name the entity `id` of the level `d` with the name tag in the
+    // hand `hand`: `named` is how, for the use that follows (CAL-2835).
+    fn name_let(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
+        self.named = none
+        if self.dry != none or not self.plugins_listen(EVENT_ENTITY_ACT) { return true }
+        let held = held_marked(con, hand) else return true
+        if stack_item(some(held.copy())) != "minecraft:name_tag" { return true }
+        let name = self.stack_component(held.copy(), String("minecraft:custom_name")) else return true
+        let living = if let bx = self.entities[d] { if let es = bx.value { if es.list.is_mob(id) { es.list.mob(id).living.alive() } else { es.list.is_stand(id) } } else { false } } else { false }
+        if not living { return true }
+        var data = JavaHashMap<String, Tag>()
+        data.insert(String("name"), name.copy())
+        let left = self.player_act_let(mut con, MobAct { act: "name", other: some(id), amount: 1.0, data: some(Tag.Compound(data)) }) else return false
+        var called = name.copy()
+        if let Tag.Compound(now) = left.data ?? Tag.End {
+            if now.contains("name") { called = now["name"].copy() }
+        }
+        self.named = some((called, left.amount != 0.0))
+        return true
+    }
+
     // Asks plugins of `act`, which the entity `id` is about to do, `entity_act` or `entity_go`: as they
     // leave it, or none where they refused it.
     fn act_let(mut self, d: usize, id: i32, act: MobAct) -> MobAct? {
@@ -68413,14 +68504,15 @@ impl Network {
             }
         }
         var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        let whose = if self.slot_of_entity(id) != none { self.entity_interact_handle(id) ?? mob_handle(id) } else { mob_handle(id) }
+        fields.insert(String("entity"), Tag.Long(i64.wrap(whose)))
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
         fields.insert(String("act"), Tag.Str(String(act.act)))
         if let there = other {
             if there != 0u64 { fields.insert(String("other"), Tag.Long(i64.wrap(there))) }
         }
         if let spot = act.at { fields.insert(String("at"), spot_tag(spot)) }
-        if not act.goes { fields.insert(String("word"), Tag.Str(act.word.copy())) }
+        if not act.goes { fields.insert(String("word"), Tag.Str(if act.act == "pose" { pose_word(i32.saturate(act.amount)) } else { act.word.copy() })) }
         fields.insert(String("amount"), Tag.Double(act.amount))
         if let before = act.before { fields.insert(String("was"), Tag.Double(before)) }
         if let data = act.data { fields.insert(String("data"), data.copy()) }
@@ -68434,11 +68526,16 @@ impl Network {
             if let amount = outcome.field("amount") { left.amount = amount.number_double() ?? act.amount }
         }
         if outcome.changed("data") {
-            // An item that's no more is none.
+            // An item that's no more is none, and one that's none of the game's stays as it was.
             let now = outcome.field("data") ?? Tag.End
-            left.data = match now {
-                Tag.Compound(_) => some(now.copy()),
-                _ => none,
+            if let Tag.Compound(c) = now {
+                if not c.contains("id") {
+                    left.data = some(now.copy())
+                } else if let items = self.items {
+                    left.data = items.stack(now.copy(), false)
+                }
+            } else {
+                left.data = none
             }
         }
         return some(left)
@@ -88831,7 +88928,9 @@ impl Network {
         var fall_through = false
         if item == "minecraft:name_tag" {
             if let s = held {
-                if let name = self.stack_component(s.copy(), String("minecraft:custom_name")) {
+                if let written = self.stack_component(s.copy(), String("minecraft:custom_name")) {
+                    let name = if let (told, _) = self.named { told.copy() } else { written.copy() }
+                    self.named = none
                     if a.living.alive() {
                         a.living.body.extras.insert(String("CustomName"), name.copy())
                         a.living.data.set(CUSTOM_NAME, Value.Name(name.copy()))
@@ -105740,6 +105839,21 @@ impl Network {
             h = again
         }
         if not fixed and holds {
+            if self.plugins_listen(EVENT_ENTITY_ACT) {
+                // Plugins may have it keep what's in it, or something else fall out (CAL-2835).
+                let had = h.item.copy()
+                all.list.give_back_hanging(h)
+                self.put_entities(d, all)
+                let left = self.frame_let(mut con, id, "remove", had.copy())
+                all = self.take_entities(d)
+                let (_, now) = left else return all
+                let again = all.list.lend_hanging(id) else return all
+                h = again
+                if now != had {
+                    let seen = self.stack_sent(now.copy())
+                    h.set_item(now, seen)
+                }
+            }
             let remove_sound = h.sound(h.remove_item_sound())
             self.put_entities(d, all)
             let (_, made) = self.hanging_loot(mut h, creative, false, drops, true)
@@ -106314,9 +106428,23 @@ impl Network {
                     }
                 }
             }
-            let one = with_count(stack.copy(), 1) ?? stack.copy()
-            let sent = self.stack_sent(some(one.copy()))
-            h.set_item(some(one), sent)
+            var one: Tag? = some(with_count(stack.copy(), 1) ?? stack.copy())
+            if self.plugins_listen(EVENT_ENTITY_ACT) {
+                let frame = h.body.id
+                all.list.give_back_hanging(h)
+                self.put_entities(d, all)
+                let (_, now) = self.frame_let(mut con, frame, "place", one.copy()) else return
+                if con.player.dim != d { return }
+                all = self.take_entities(d)
+                let again = all.list.lend_hanging(frame) else {
+                    self.put_entities(d, all)
+                    return
+                }
+                h = again
+                one = now
+            }
+            let sent = self.stack_sent(one.copy())
+            h.set_item(one, sent)
             if let s = h.sound(h.add_item_sound()) {
                 sounds.push(s)
             }
@@ -106324,6 +106452,23 @@ impl Network {
                 set_held(mut con, hand, shrunk(stack, 1))
             }
         } else {
+            if self.plugins_listen(EVENT_ENTITY_ACT) {
+                let (frame, had) = (h.body.id, h.item.copy())
+                all.list.give_back_hanging(h)
+                self.put_entities(d, all)
+                let (_, now) = self.frame_let(mut con, frame, "rotate", had.copy()) else return
+                if con.player.dim != d { return }
+                all = self.take_entities(d)
+                let again = all.list.lend_hanging(frame) else {
+                    self.put_entities(d, all)
+                    return
+                }
+                h = again
+                if now != had {
+                    let seen = self.stack_sent(now.copy())
+                    h.set_item(now, seen)
+                }
+            }
             if let s = h.sound(h.rotate_item_sound()) {
                 sounds.push(s)
             }
@@ -108808,6 +108953,7 @@ impl Network {
             return
         }
         con.player.take_xp_delay = 2
+        con.player.xp_slowed = true
         let pid = con.player.entity_id
         if not o.body.removed and es.trackers.contains(id) {
             let seen = es.trackers[id].seen_by.copy()
@@ -109278,6 +109424,7 @@ impl Network {
     fn player_own_tick(mut self, con: mut Connection) {
         // What handlers wrote as the world ticked lands before their own tick uses up an item.
         self.flush_effect_writes_with(mut con)
+        self.player_acts(mut con)
         let av = con.player.attributes.version()
         if con.player.cached_sprinting_ver != av {
             con.player.cached_sprinting = con.player.attributes.has_modifier(26u32, Identifier { namespace: "minecraft", path: "sprinting" })
@@ -125110,6 +125257,7 @@ impl Network {
             }
         }
         base = base * (0.2f32 + strength * strength * 0.8f32)
+        con.player.cooled = some((id, strength, con.player.attack_ticker))
         con.player.attack_ticker = 0
         if base > 0.0f32 or magic > 0.0f32 {
             let speed = attribute_id(String("movement_speed")) ?? 0
@@ -126297,6 +126445,7 @@ impl Network {
             }
         }
         base = base * (0.2f32 + strength * strength * 0.8f32)
+        con.player.cooled = some((body.id, strength, con.player.attack_ticker))
         con.player.attack_ticker = 0
         if not (base > 0.0f32) and not (magic > 0.0f32) {
             self.living_facts = some(lf)
@@ -129424,7 +129573,7 @@ impl Network {
                 Swept.Living(at, _) => at,
                 Swept.Player(at, _) => if let held = self.connections[at] { if let c = held.value { c.player.entity_id } else { -1 } } else { -1 },
             }
-            if self.attack_let(mut con, d, id) { let_through.push(s) }
+            if self.attack_let(mut con, d, id, false) { let_through.push(s) }
         }
         return let_through
     }
@@ -130647,16 +130796,18 @@ impl Network {
         if not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) or id == con.player.entity_id { return true }
         let d = con.player.dim
         if not self.living_ready(d) or not self.entity_interact_in_reach(con, d, id) or not self.charged(con) { return true }
-        return self.attack_let(mut con, d, id)
+        return self.attack_let(mut con, d, id, true)
     }
 
-    fn attack_let(mut self, con: mut Connection, d: usize, id: i32) -> bool {
+    // `aimed` where it's the hit itself, not a sweep or a stab that meets it.
+    fn attack_let(mut self, con: mut Connection, d: usize, id: i32, aimed: bool) -> bool {
         let target = self.entity_interact_handle(id) else return true
         let lent = self.lend_player(con)
         if not lent { return true }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("entity"), Tag.Long(i64.wrap(target)))
+        fields.insert(String("aimed"), Tag.Byte(if aimed { 1 } else { 0 }))
         let non_player = if target == mob_handle(id) { some((d, id)) } else { none }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_ATTACK_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
@@ -130925,7 +131076,7 @@ impl Network {
                 return true
             }
         }
-        if not self.shear_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
+        if not self.shear_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.name_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
             self.send_inventory(mut con)
             return true
         }
@@ -131032,6 +131183,14 @@ impl Network {
                 tag_name = self.stack_component(s.copy(), String("minecraft:custom_name"))
             }
         }
+        // As plugins have it be named, `name_let` (CAL-2835).
+        var stays = true
+        if let (name, persists) = self.named {
+            if tag_name != none { tag_name = some(name.copy()) }
+            stays = persists
+        }
+        self.named = none
+        let persisted = mob.persistence_required
         // A spawn egg of its own kind next, `spawnOffspringFromSpawnEgg`: its baby made once it's
         // back among the level's entities, `SUCCESS_SERVER`; one that can't be a baby made and let
         // go, and the use passed on. Its kind is its entity data's, `spawnsEntity`, which an egg
@@ -131350,6 +131509,7 @@ impl Network {
         }
         let shown_before = mob.living.shown.len()
         var done = if let name = tag_name { mob.named_by(lf, name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
+        if tag_name != none and not stays { mob.persistence_required = persisted }
         self.living_facts = some(lf)
         // What it ate heals it, once plugins have heard of it: cancelled, it's eaten all the same
         // (CAL-2822).
@@ -143283,6 +143443,11 @@ impl Network {
     fn set_camera(mut self, con: mut Connection, to: Picked?, to_id: i32, given: bool) {
         let was = camera_id(con)
         let now = if to == none { con.player.entity_id } else { to_id }
+        if now != was and self.plugins_listen(EVENT_ENTITY_ACT) {
+            // Plugins may have them see on as they did (CAL-2835).
+            let act = if now == con.player.entity_id { MobAct { act: "stop_spectating", other: some(was) } } else { MobAct { act: "spectate", other: some(now) } }
+            if self.player_act_let(mut con, act) == none { return }
+        }
         con.player.camera = to
         con.player.camera_id = now
         if now == was {
@@ -163182,7 +163347,7 @@ impl Network {
             }
             return
         }
-        if self.projectile_for(con, true) == none {
+        if self.projectile_for(mut con, true) == none {
             return
         }
         let d = con.player.dim
@@ -163234,7 +163399,7 @@ impl Network {
         if pct < 1.0f32 or crossbow_charged(held.copy()) {
             return
         }
-        let (slot, projectile) = self.projectile_for(con, true) else return
+        let (slot, projectile) = self.projectile_for(mut con, true) else return
         // Every template comes from this stack. Check the list's save depth
         // before drawing changes the source slot.
         if let items = self.packet_items {
@@ -163442,7 +163607,7 @@ impl Network {
     // shoot, `projectile_for`, or infinite materials, they draw it, `startUsingItem`, for 72000
     // ticks.
     fn use_bow(mut self, con: mut Connection, hand: i32) {
-        if not con.player.abilities.instabuild and self.projectile_for(con, false) == none {
+        if not con.player.abilities.instabuild and self.projectile_for(mut con, false) == none {
             return
         }
         self.start_using(mut con, hand, 72000)
@@ -163454,8 +163619,20 @@ impl Network {
     // feet first, then their body's and saddle's, `getContainerSize`'s 41 and 42 (CAL-1113); with
     // its slot in the inventory menu, 46 and 47 for the body's and saddle's, which it hasn't.
     // Where they've none, an arrow from nowhere for a player with infinite materials,
-    // `hasInfiniteMaterials`, else none.
-    fn projectile_for(self, con: Connection, held_fireworks: bool) -> (usize?, Tag)? {
+    // `hasInfiniteMaterials`, else none. Plugins may have them pass one by (CAL-2835).
+    fn projectile_for(mut self, con: mut Connection, held_fireworks: bool) -> (usize?, Tag)? {
+        var skips = List<usize>()
+        loop {
+            let (slot, stack) = self.projectile_but(con, held_fireworks, skips) else return none
+            let at = slot else return some((none, stack))
+            if self.dry != none or not self.plugins_listen(EVENT_ENTITY_ACT) { return some((some(at), stack)) }
+            if self.player_act_let(mut con, MobAct { act: "ready_arrow", data: some(bundle_unmarked(stack).0) }) != none { return some((some(at), stack)) }
+            skips.push(at)
+        }
+    }
+
+    // The same but for what's in the slots `skips`.
+    fn projectile_but(self, con: Connection, held_fireworks: bool, skips: List<usize>) -> (usize?, Tag)? {
         let arrows = match self.world.registries {
             some(r) => item_tag_names(r.value, "arrows"),
             none => List<String>(),
@@ -163472,7 +163649,7 @@ impl Network {
         for s in slots {
             let found = if s >= 46 { worn_in(con, s - 40) } else { con.player.inventory.menu_slot(s) }
             let stack = found else continue
-            if count_of(stack.copy()) <= 0 {
+            if count_of(stack.copy()) <= 0 or skips.contains(s) {
                 continue
             }
             let name = stack_item(some(stack.copy()))
@@ -163506,7 +163683,7 @@ impl Network {
     fn bow_released(mut self, con: mut Connection) {
         let hand = used_hand(con)
         let bow = held_in(con, hand) else return
-        let (slot, projectile) = self.projectile_for(con, false) else return
+        let (slot, projectile) = self.projectile_for(mut con, false) else return
         if not self.can_drop(bow) or not self.can_drop(projectile) {
             return
         }
@@ -167192,7 +167369,7 @@ impl Network {
         self.movement = some(m)
         if stabs.is_empty() or not self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) { return stabs }
         var let_through = List<Stab>()
-        for s in stabs { if self.attack_let(mut con, d, s.target) { let_through.push(s) } }
+        for s in stabs { if self.attack_let(mut con, d, s.target, false) { let_through.push(s) } }
         return let_through
     }
 
@@ -169754,7 +169931,7 @@ impl Network {
             }
             let seconds = self.disabling_seconds(d, source.direct)
             if seconds > 0.0f32 and not used_up {
-                self.disable_blocking(mut con, c.copy(), stack, seconds)
+                self.disable_blocking(mut con, c.copy(), stack, seconds, source.direct)
             }
         }
         return (blocked, warded, used_up)
@@ -169888,7 +170065,7 @@ impl Network {
             }
             let seconds = if let answered = disable { answered } else { self.disabling_seconds(d, source.direct) }
             if seconds > 0.0f32 and not used_up {
-                self.disable_blocking(mut con, c.copy(), stack, seconds)
+                self.disable_blocking(mut con, c.copy(), stack, seconds, source.direct)
             }
         }
         return (blocked, warded, used_up)
@@ -170085,15 +170262,20 @@ impl Network {
     // rounded to ticks, `stack`'s cooldown, they stop using it, `stopUsingItem`, and its
     // `disabled_sound` heard from them, 0.8 loud, at a pitch from 0.8 to 1.2 drawn from the level's
     // random, sent as its holder's written, `play_holder_as` (CAL-1068).
-    fn disable_blocking(mut self, con: mut Connection, c: JavaHashMap<String, Tag>, stack: Tag, base_seconds: f32) {
+    // Plugins may keep it from the entity `by`, or have it last longer (CAL-2835).
+    fn disable_blocking(mut self, con: mut Connection, c: JavaHashMap<String, Tag>, stack: Tag, base_seconds: f32, by: i32) {
         let scale = if c.contains("disable_cooldown_scale") { c["disable_cooldown_scale"].number_float() ?? 1.0f32 } else { 1.0f32 }
         let seconds = base_seconds * scale
         if not (seconds > 0.0f32) {
             return
         }
-        let ticks = round_float(seconds * 20.0f32)
+        var ticks = round_float(seconds * 20.0f32)
         if ticks <= 0 {
             return
+        }
+        if self.plugins_listen(EVENT_ENTITY_ACT) {
+            let left = self.player_act_let(mut con, MobAct { act: "lower_shield", other: some(by), amount: f64(ticks) }) else return
+            ticks = i32.saturate(left.amount)
         }
         let group = self.cooldown_group(stack)
         self.add_cooldown(mut con, group, ticks)

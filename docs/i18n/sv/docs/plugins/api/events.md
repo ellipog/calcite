@@ -1251,6 +1251,7 @@ En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
+| `aimed` | `bool` | nej | @@ to be translated Valfritt. |
 
 ## player_boxes_changed
 
@@ -3139,6 +3140,22 @@ Menyn en spelare har öppen är på väg att stängas, med allt kvar på platser
 | `other` | [`handle:entity`](README.md#handles) | nej | @@ to be translated Valfritt. |
 | `at` | `vec3` | nej | @@ to be translated Valfritt. |
 | `amount` | `f64` | ja | @@ to be translated |
+
+## player_statistic
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 203 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | @@ to be translated |
+| `kind` | `str` | nej | @@ to be translated |
+| `value` | `str` | nej | @@ to be translated |
+| `was` | `i32` | nej | @@ to be translated |
+| `now` | `i32` | nej | @@ to be translated |
 
 ## player_join_place
 

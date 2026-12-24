@@ -1251,6 +1251,7 @@ Un jugador está a punto de golpear con su propia mano a una entidad a su alcanc
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
+| `aimed` | `bool` | no | @@ to be translated Opcional. |
 
 ## player_boxes_changed
 
@@ -3139,6 +3140,22 @@ El menú que un jugador tiene abierto está a punto de cerrarse, con todo aún e
 | `other` | [`handle:entity`](README.md#handles) | no | @@ to be translated Opcional. |
 | `at` | `vec3` | no | @@ to be translated Opcional. |
 | `amount` | `f64` | sí | @@ to be translated |
+
+## player_statistic
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 203 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | @@ to be translated |
+| `kind` | `str` | no | @@ to be translated |
+| `value` | `str` | no | @@ to be translated |
+| `was` | `i32` | no | @@ to be translated |
+| `now` | `i32` | no | @@ to be translated |
 
 ## player_join_place
 

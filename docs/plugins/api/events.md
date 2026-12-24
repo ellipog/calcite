@@ -1251,6 +1251,7 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep or a stab that meets the entity. Added in Calcite 1.21. Optional. |
 
 ## player_boxes_changed
 
@@ -3139,6 +3140,22 @@ An entity is about to get somewhere by itself: `act` says how, `find_path`, `jum
 | `other` | [`handle:entity`](README.md#handles) | no | Whom it goes to, for a path and a slime's chase. Optional. |
 | `at` | `vec3` | no | Where a path leads. Optional. |
 | `amount` | `f64` | yes | Where a slime turns to, in degrees. 0 for the others. |
+
+## player_statistic
+
+One of a player's statistics was counted up in their last tick, but for how long and how far they went, which go on all the time. Cancelling takes it back.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 203 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `kind` | `str` | no | The kind of statistic, such as `minecraft:mined` or `minecraft:custom`. |
+| `value` | `str` | no | What's counted, such as `minecraft:stone` or `minecraft:jump`. |
+| `was` | `i32` | no | How many it was. |
+| `now` | `i32` | no | How many it is. |
 
 ## player_join_place
 

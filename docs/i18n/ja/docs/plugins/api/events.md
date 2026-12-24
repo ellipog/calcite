@@ -1251,6 +1251,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
+| `aimed` | `bool` | いいえ | @@ to be translated 省略できます。 |
 
 ## player_boxes_changed
 
@@ -3139,6 +3140,22 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `other` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated 省略できます。 |
 | `at` | `vec3` | いいえ | @@ to be translated 省略できます。 |
 | `amount` | `f64` | はい | @@ to be translated |
+
+## player_statistic
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 203 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | @@ to be translated |
+| `kind` | `str` | いいえ | @@ to be translated |
+| `value` | `str` | いいえ | @@ to be translated |
+| `was` | `i32` | いいえ | @@ to be translated |
+| `now` | `i32` | いいえ | @@ to be translated |
 
 ## player_join_place
 

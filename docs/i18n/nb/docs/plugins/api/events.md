@@ -1251,6 +1251,7 @@ En spiller er i ferd med å slå en entitet innen rekkevidde med egen hånd: en 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+| `aimed` | `bool` | nei | @@ to be translated Valgfritt. |
 
 ## player_boxes_changed
 
@@ -3139,6 +3140,22 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 | `other` | [`handle:entity`](README.md#handles) | nei | @@ to be translated Valgfritt. |
 | `at` | `vec3` | nei | @@ to be translated Valgfritt. |
 | `amount` | `f64` | ja | @@ to be translated |
+
+## player_statistic
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 203 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | @@ to be translated |
+| `kind` | `str` | nei | @@ to be translated |
+| `value` | `str` | nei | @@ to be translated |
+| `was` | `i32` | nei | @@ to be translated |
+| `now` | `i32` | nei | @@ to be translated |
 
 ## player_join_place
 

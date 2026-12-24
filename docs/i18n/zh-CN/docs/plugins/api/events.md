@@ -1251,6 +1251,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
+| `aimed` | `bool` | 否 | @@ to be translated 可选。 |
 
 ## player_boxes_changed
 
@@ -3139,6 +3140,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `other` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated 可选。 |
 | `at` | `vec3` | 否 | @@ to be translated 可选。 |
 | `amount` | `f64` | 是 | @@ to be translated |
+
+## player_statistic
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 203 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | @@ to be translated |
+| `kind` | `str` | 否 | @@ to be translated |
+| `value` | `str` | 否 | @@ to be translated |
+| `was` | `i32` | 否 | @@ to be translated |
+| `now` | `i32` | 否 | @@ to be translated |
 
 ## player_join_place
 
