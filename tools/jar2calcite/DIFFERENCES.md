@@ -121,6 +121,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | A thread that was started has begun by the time its starter has done some milliseconds of work, and waits where it waits. | It hasn't begun until its starter waits or is done. If the starter closes what the thread is to wait for in the same call, the thread finds it closed. Only a `WatchService` without a folder waits for threads that were started a lot of work before, as WorldEdit's do. | Knowing how much time has passed in the middle of a call, which a plugin can't, since a recording has to replay the same (D2961). |
+| `PipedInputStream` holds 1,024 bytes, or as many as its maker says, and whoever writes more waits until some are read. | It gets larger instead, so nobody waits to write. | Nothing planned: a plugin that writes and reads on one thread would stand still for good. |
 
 ## Files
 
@@ -146,6 +147,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `Currency.getDisplayName(Locale)` gives names in about 200 languages. | In 23 of them, English among them. For another it's the English name. | The rest of CLDR's names. |
 | `Chronology` has five calendars: ISO's, the Hijrah one, the Japanese, the Minguo and the Thai Buddhist. | Only ISO's, which is the one all dates have unless a plugin asks for another. `Chronology.of("Japanese")` throws a `DateTimeException`, and the converter lists `getAvailableChronologies()` as missing. | The four calendars, with their dates and eras. |
 | A `KeyStore` can hold a `SecretKey` and write it to a file. | `store` writes RSA keys and certificates. With another kind of key in it, it throws a `NoSuchMethodError` that says which. | The form Java's files have those in. |
+| Keys can be agreed on and made with X25519 and X448, and made and signed with Ed25519, Ed448 and DSA. | They can with secp256r1, secp384r1, secp521r1 and RSA, and agreed on by Diffie-Hellman. For another it's a `NoSuchMethodError` that says which. An SSH client in a plugin goes on to one of the curves that are there: JSch's copies files to today's OpenSSH that way. | Each of them written from its RFC. |
+| Diffie-Hellman's `KeyPairGenerator.initialize(int)` takes sizes from 512 bits up. | 2048, 3072, 4096, 6144 and 8192, with the primes of RFC 7919. Any prime from 512 bits up can be given with a `DHParameterSpec`. | A recording of which primes Java has for the others. |
 
 ## Random numbers
 
