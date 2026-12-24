@@ -360,7 +360,7 @@ Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.23 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 582 | 1.24 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -376,11 +376,11 @@ Resultat: [`layout:BlockLook`](types.md#blocklook). Hvordan blokken er.
 
 ## block_act
 
-Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. Gir det samme som `block_set`, og `bad_argument` for noe annet enn det som står her.
+Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. Gir det samme som `block_set`, og `bad_argument` for noe annet enn det som står her. Uten `console` gir `data` `denied` for de samme blokkene som `block_entity_nbt_merge`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 583 | 1.23 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 583 | 1.24 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -400,7 +400,7 @@ Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. Det som er til
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 584 | 1.23 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 584 | 1.24 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -421,7 +421,7 @@ Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_f
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 590 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+| 590 | 1.24 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -441,7 +441,7 @@ Gjør det som å sette blokken som står der med `flags` ville gjort, uten å se
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 623 | 1.23 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 623 | 1.24 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

@@ -1,0 +1,149 @@
+module jrt.minecraft_item_codecs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DECODER_EXCEPTION, ENCODER_EXCEPTION, FULL_STACK_CODEC, ITEM_CODEC, ITEM_TEMPLATE, MINECRAFT_ITEM_STACK}
+import jrt.component_forms.{formed_value}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.minecraft_items.{around, decode_stack, encode_stack, item_in}
+import jrt.minecraft_patches.{tree_with}
+import jrt.object.{text_of}
+import jrt.stack.{Stack, whole}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The codecs that save a whole stack, and the one that writes a stack that's never empty into a packet.
+
+/// What a codec is for: a stack that isn't empty, one that can be, and what one is made from.
+const FULL: i32 = 0
+const ANY: i32 = 1
+const TEMPLATE: i32 = 2
+
+/// The most of an item in one stack.
+const MOST: i64 = 99
+
+fn codec(vm: mut Vm, which: i32) -> Ref {
+    let made = vm.new_object(ITEM_CODEC)
+    vm.put_i(made, 0, which)
+    return made
+}
+
+//@ net/minecraft/world/item/ItemStack.CODEC:Lcom/mojang/serialization/Codec;
+pub fn stack_codec(vm: mut Vm) -> Ref {
+    return codec(mut vm, FULL)
+}
+
+/// Nothing is an empty compound to it.
+//@ net/minecraft/world/item/ItemStack.OPTIONAL_CODEC:Lcom/mojang/serialization/Codec;
+pub fn any_stack_codec(vm: mut Vm) -> Ref {
+    return codec(mut vm, ANY)
+}
+
+//@ net/minecraft/world/item/ItemStackTemplate.CODEC:Lcom/mojang/serialization/Codec;
+pub fn template_codec(vm: mut Vm) -> Ref {
+    return codec(mut vm, TEMPLATE)
+}
+
+// What's wrong with a stack's data, or none.
+// ASSUMED: the words of each.
+fn wrong_in(vm: mut Vm, all: LinkedMap<String, Tag>) -> String? {
+    let id = all.find("id")?.as_str() else return some("No key id in {Tag.Compound(all.copy()).to_snbt()}")
+    let name = whole(id)
+    if not vm.host.bags.has_name("item", name) {
+        return some("Unknown registry key in ResourceKey[minecraft:root / minecraft:item]: {name}")
+    }
+    if name == "minecraft:air" {
+        return some(String("Item must not be minecraft:air"))
+    }
+    if let given = all.find("count") {
+        let n = given.as_int() ?? 0
+        if n < 1 or n > MOST {
+            return some("Value must be within range [1;{MOST}]: {n}")
+        }
+    }
+    return none
+}
+
+//@ calcite/ItemCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_item(vm: mut Vm, this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let nbt = try is_for_nbt(mut vm, ops)
+    var tag = Tag.End
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            tag = try read(vm, input)
+        }
+    }
+    if not nbt {
+        tag = json_tag(try text_of(mut vm, input))
+    }
+    let Compound(all) = tag else return try fault(mut vm, "Not a map: {tag.to_snbt()}")
+    var made = NULL
+    if which == ANY and all.is_empty() {
+        made = around(mut vm, Stack())
+    } else {
+        if let words = wrong_in(mut vm, all) {
+            return try fault(mut vm, words)
+        }
+        let known = vm.host.bags.registry_names("data_component_type", false)
+        var stack = Stack.from_nbt(tag)
+        var parts: LinkedMap<String, Tag> = LinkedMap()
+        for (key, value) in stack.parts {
+            let name = key.trim_prefix("!")
+            if not known.contains(whole(name)) {
+                return try fault(mut vm, "No component with type: '{key}'")
+            }
+            let gone = key.starts_with("!")
+            // A number of JSON's has no type of its own, and gets the component's here.
+            parts.insert(if gone { "!{whole(name)}" } else { whole(name) }, if gone { value.copy() } else { formed_value(mut vm, whole(name), value) })
+        }
+        stack.parts = parts
+        made = around(mut vm, stack)
+        if which == TEMPLATE {
+            let template = vm.new_object(ITEM_TEMPLATE)
+            vm.put_r(template, 0, made)
+            made = template
+        }
+    }
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}
+
+//@ calcite/ItemCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_item(vm: mut Vm, this: Ref, item: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let which = try vm.get_i(this, 0)
+    let nbt = try is_for_nbt(mut vm, ops)
+    try vm.not_null(item)
+    let its = if which == TEMPLATE { try vm.get_r(try vm.cast(item, ITEM_TEMPLATE), 0) } else { try vm.cast(item, MINECRAFT_ITEM_STACK) }
+    let stack = try item_in(vm, its)
+    if stack.is_empty() and which != ANY {
+        return try fault(mut vm, String("Item must not be minecraft:air"))
+    }
+    let tree = try tree_with(mut vm, nbt, stack.to_nbt() ?? Tag.Compound(LinkedMap()))
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+// In packets.
+
+//@ net/minecraft/world/item/ItemStack.STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn full_stream_codec(vm: mut Vm) -> Ref {
+    return vm.single(FULL_STACK_CODEC)
+}
+
+//@ calcite/FullStackCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode_full(vm: mut Vm, this: Ref, buffer: Ref) -> Ref ! Thrown {
+    let made = try decode_stack(mut vm, this, buffer)
+    if (try item_in(vm, made)).is_empty() {
+        fail vm.raise(DECODER_EXCEPTION, "Empty ItemStack not allowed")
+    }
+    return made
+}
+
+//@ calcite/FullStackCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode_full(vm: mut Vm, this: Ref, buffer: Ref, item: Ref) ! Thrown {
+    if (try item_in(vm, try vm.cast(item, MINECRAFT_ITEM_STACK))).is_empty() {
+        fail vm.raise(ENCODER_EXCEPTION, "Empty ItemStack not allowed")
+    }
+    try encode_stack(mut vm, this, buffer, item)
+}

@@ -5,6 +5,8 @@ module test.support.java_server
 import pack.repository.{Setup, discover}
 import pack.vanilla.{vanilla_jar}
 import plugin.carry.{Carried}
+import plugin.datapacks.{find_packs, read_by_plugins}
+import plugin.load_packs.{PackSource}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -17,7 +19,7 @@ import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.status.{ServerboundPingRequest, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire}
-import registry.load.{load_registries}
+import registry.load.{load_with_plugins}
 import server.configuration.{Configuration}
 import server.handoff.{HandedServer}
 import server.i18n.{Locale}
@@ -27,6 +29,7 @@ import server.restart.{plugins_carried}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.process.{Command}
+import std.zip.{Zip}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES, feature_ids}
 import storage.symlinks.{AllowList}
 import test.support.hostile.{Client, Rig, Vanilla, load_vanilla_data, open_server_on, packet, stopped, with_registries}
@@ -64,7 +67,8 @@ pub struct Server {
 
 impl Server {
     /// Starts one in `dir`, whose `plugins/` has `plugins` of them. With `packs`, its world has the data
-    /// packs in `datapacks/` there as well as Minecraft's own, and reads them again for `/reload`. Its
+    /// packs in `datapacks/` there as well as Minecraft's own, and reads them again for `/reload`. The plugins load
+    /// before it reads them, as on a server that's started, and those they make as they load are among them. Its
     /// machine is in the time zone `zone`. With `worlds`, its plugins can open and close worlds.
     pub fn start(dir: String, plugins: usize = 1, packs: bool = false, zone: String = "UTC", worlds: bool = false) -> Server {
         var rig = opened(dir, none, packs, zone, worlds)
@@ -273,15 +277,8 @@ impl Server {
 // A server on the world of `dir` with the plugins there, which hasn't told them yet that it's started.
 fn opened(dir: String, carried: own Carried?, packs: bool, zone: String, worlds: bool) -> Rig {
     var vanilla = load_vanilla_data()
-    let config = DataPacks { enabled: ["vanilla"], disabled: [] }
-    if packs {
-        vanilla = with_packs(vanilla, join(dir.copy(), "datapacks"), config)
-    }
-    vanilla.world.settings.command_spam_threshold_seconds = 0
-    // A flat world has slimes. A test that waits for a plugin to compile ticks for minutes of the
-    // game on a busy machine, which is long enough for one to come and kill a player.
-    vanilla.world.game_rules.set(String("spawn_mobs"), 0)
-    vanilla.world.spawn_rules.mobs = false
+    var config = DataPacks { enabled: ["vanilla"], disabled: [] }
+    var setup = Setup { datapacks: join(dir.copy(), "datapacks"), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy() }
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
     settings.wasm = some(WasmConfig { allow_download: true })
     settings.carried = carried
@@ -290,7 +287,20 @@ fn opened(dir: String, carried: own Carried?, packs: bool, zone: String, worlds:
     let net = Net.new()!
     // The server's own link, on which they may listen on ports.
     var link = Link.live(net)
-    var host = PluginHost.start_with_inputs(settings, mut link)
+    if packs { settings.load_packs = some(read_by_plugins(PackSource { setup: setup.copy(), allow: AllowList.nothing(), vanilla: jars_data })) }
+    var host = if packs { PluginHost.before_packs_with_inputs(settings, mut link) } else { PluginHost.start_with_inputs(settings, mut link) }
+    if packs {
+        setup.plugins = find_packs(host).packs
+        let (made, on) = with_packs(vanilla, setup, host)
+        vanilla = made
+        // Those of the world's own are off, for a test to put them on.
+        config.enabled.extend(on.filter(|id| id.starts_with("plugin/")))
+    }
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    // A flat world has slimes. A test that waits for a plugin to compile ticks for minutes of the
+    // game on a busy machine, which is long enough for one to come and kill a player.
+    vanilla.world.game_rules.set(String("spawn_mobs"), 0)
+    vanilla.world.spawn_rules.mobs = false
     host.bind_registries(vanilla.registries.copy())
     var srv = open_server_on(vanilla, link, join(dir, "world"), false)
     if packs {
@@ -302,20 +312,28 @@ fn opened(dir: String, carried: own Carried?, packs: bool, zone: String, worlds:
     return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
 }
 
-// `v` with the data packs in the folder `datapacks`, read as a server that starts reads them.
-fn with_packs(v: own Vanilla, datapacks: own String, config: DataPacks) -> Vanilla {
-    let setup = Setup { datapacks: datapacks, make: true, safe: false, init: true, features: VANILLA_FEATURES, config: config.copy(), plugins: [] }
+// Vanilla's data as the tests have it, in the server's jar.
+fn jars_data(logs: mut List<Entry>) -> Zip ! String {
+    logs.push(Entry.info("Reading the vanilla data from the server's jar"))
+    return try vanilla_jar("oracle/jars/server-26.4.1.jar")
+}
+
+// `v` with the data packs of `setup`, read as a server that starts reads them, with what the plugins of `host` registered,
+// and which of the packs are on.
+fn with_packs(v: own Vanilla, setup: Setup, host: PluginHost) -> (Vanilla, List<String>) {
     var logs = List<Entry>()
     var allow = AllowList.nothing()
-    let repository = discover(vanilla_jar("oracle/jars/server-26.4.1.jar")!, setup, mut allow, mut logs)
+    let data = jars_data(mut logs)!
+    let repository = discover(data, setup, mut allow, mut logs)
     let selection = repository.select(setup, mut logs)
-    let resources = repository.open(selection, mut logs)
-    let registries = load_registries(resources, some(v.lang.value.copy()), mut logs) ?? panic("the packs didn't load: {logs.map(|l| l.message.copy())}")
+    let on = selection.packs.enabled.copy()
+    var resources = repository.open(selection, mut logs)
+    let registries = load_with_plugins(mut resources, some(v.lang.value.copy()), mut logs, some(host.bindings.custom.copy())) ?? panic("the packs didn't load: {logs.map(|l| l.message.copy())}")
     var out = with_registries(v, registries)
     out.configuration = Configuration.new("calcite", [], feature_ids(VANILLA_FEATURES), out.registries.value, resources.pack_info())
-    out.world.packs_setup = some(setup)
+    out.world.packs_setup = some(setup.copy())
     out.world.allow = some(allow)
-    return out
+    return (out, on)
 }
 
 fn framed<T: Wire + Packet>(p: T, state: State, out: mut List<u8>) {

@@ -94,6 +94,8 @@ Budsjettet teller CPU-tiden plugintråden bruker på kallet, inkludert funksjone
 - **Native.** Kode bygd med `--plugin` teller ned en kvote ved hvert hopp tilbake i en løkke og hver gang en funksjon starter. Kvoten er 1 000 000 per millisekund i budsjettet. Når kvoten er brukt opp, stopper kallet med en gang. Bruker det for lang tid uten å tømme kvoten, for eksempel hos hosten eller i dvale, stopper det ved neste host-funksjon det kaller, eller kjører ferdig hvis det ikke kaller noen. Begge deler regnes som feil.
 - **WebAssembly.** Kvoten teller instruksjoner, 2 000 000 per millisekund i budsjettet. Dermed stopper en løkke som løper løpsk, ved samme instruksjon på alle maskiner. Motoren sjekker også tiden hvert millisekund og stopper kallet omtrent 1 ms etter at hele budsjettet eller grensen for faktisk tid er overskredet (16 ms på Windows). Bruker kallet mer enn det som var igjen i ticken, gir det feil når det returnerer.
 
+En plugin som er satt sammen av flere, for eksempel en pakke med konverterte plugins, kan si med `part_running(name)` hvilken av dem som kjører fra det punktet i kallet. Hvis kallet stoppes eller feiler, navngir loggen og rapporten den delen, og delen som brukte mest av tiden til kallet hvis det er en annen.
+
 ## Minne {#memory}
 
 `plugin-heap-mb` i `calcite.properties` (normalt 256 MiB, fra 1 til 1 024) eller pluginens egen `heap-mb` setter minnegrensen. Så lenge `plugin-heap-mb` er 256, har en plugin med `hold_tick` og uten egen `heap-mb` 512.

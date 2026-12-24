@@ -1,0 +1,145 @@
+module jrt.minecraft_small
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BLOCK_STATE_NUMBERS, BRAND_PAYLOAD, BYTE_ARRAY, BYTE_BUF, DECODER_EXCEPTION, DISCARDED_PAYLOAD, MINECRAFT_COMPONENT, MINECRAFT_SLOT_TYPE, NON_NULL_LIST, NO_CONTENTS, TEXT_STREAM_CODEC}
+import jrt.data.{Data, Items}
+import jrt.enums_bukkit.{find_constant}
+import jrt.game_connections.{protocol}
+import jrt.items.{tag_component}
+import jrt.minecraft_handles.{OF}
+import jrt.minecraft_ids.{identifier}
+import jrt.minecraft_packets.{Body, Reader, body_in}
+import jrt.minecraft_states.{state_with}
+import jrt.minecraft_text.{literal, minecraft_text, text_tag}
+import jrt.netty.{add_bytes, reader, rest_of, set_reader, skip}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Small things of Minecraft's that libraries call here and there.
+
+/// One of a size, with the same thing in each place.
+//@ net/minecraft/core/NonNullList.withSize(ILjava/lang/Object;)Lnet/minecraft/core/NonNullList;
+pub fn with_size(vm: mut Vm, n: i32, filler: Ref) -> Ref ! Thrown {
+    try vm.not_null(filler)
+    var all: List<Ref> = []
+    for _ in 0..n {
+        all.push(filler)
+    }
+    return vm.new_with(NON_NULL_LIST, Data.Items(Items { list: all }))
+}
+
+/// All blocks' states by the numbers packets have for them.
+//@ net/minecraft/world/level/block/Block.BLOCK_STATE_REGISTRY:Lnet/minecraft/core/IdMapper;
+pub fn state_numbers(vm: mut Vm) -> Ref {
+    return vm.single(BLOCK_STATE_NUMBERS)
+}
+
+//@ net/minecraft/core/IdMapper.byId(I)Ljava/lang/Object;
+pub fn state_by_number(vm: mut Vm, _this: Ref, number: i32) -> Ref {
+    return state_with(mut vm, number)
+}
+
+// Texts with nothing in them of their own, to put others behind.
+
+//@ net/minecraft/network/chat/contents/PlainTextContents.EMPTY:Lnet/minecraft/network/chat/contents/PlainTextContents;
+pub fn no_contents(vm: mut Vm) -> Ref {
+    return vm.single(NO_CONTENTS)
+}
+
+//@ net/minecraft/network/chat/MutableComponent.create(Lnet/minecraft/network/chat/ComponentContents;)Lnet/minecraft/network/chat/MutableComponent;
+pub fn text_with(vm: mut Vm, contents: Ref) -> Ref ! Thrown {
+    _ = try vm.cast(contents, NO_CONTENTS)
+    let nothing = vm.new_text("")
+    return try literal(mut vm, nothing)
+}
+
+/// What reads and writes a text in a packet. The other one, which checks how deep one is, isn't needed here: the
+/// server does that with what clients send.
+//@ net/minecraft/network/chat/ComponentSerialization.TRUSTED_STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn text_stream_codec(vm: mut Vm) -> Ref {
+    return vm.single(TEXT_STREAM_CODEC)
+}
+
+//@ calcite/TextStreamCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode_text(vm: mut Vm, _this: Ref, buffer: Ref, text: Ref) ! Thrown {
+    try vm.not_null(text)
+    var body = Body {}
+    body.tag(try text_tag(vm, try vm.cast(text, MINECRAFT_COMPONENT)))
+    let into = try vm.cast(buffer, BYTE_BUF)
+    try add_bytes(mut vm, into, body.whole())
+}
+
+//@ calcite/TextStreamCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode_text(vm: mut Vm, _this: Ref, buffer: Ref) -> Ref ! Thrown {
+    let from = try vm.cast(buffer, BYTE_BUF)
+    let at = try reader(vm, from)
+    let bytes = try rest_of(mut vm, from)
+    _ = try set_reader(mut vm, from, at)
+    var r = Reader { bytes: bytes.map(|b| u8.wrap(b)) }
+    let tag = r.tag()
+    if r.is_over or tag == Tag.End {
+        fail vm.raise(DECODER_EXCEPTION, "this isn't a text")
+    }
+    _ = try skip(mut vm, from, i32.wrap(r.at))
+    let held = tag_component(mut vm, some(tag))
+    return minecraft_text(mut vm, held)
+}
+
+/// The protocol a player's client said it has as it came. -1 before anybody plays through the connection.
+//@ net/minecraft/network/Connection.protocolVersion:I
+pub fn client_protocol(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let player = try vm.get_r(this, OF)
+    return if player == NULL { -1 } else { try protocol(vm, player) }
+}
+
+// Where things are worn. prims of a slot: its place among them all.
+
+//@ net/minecraft/world/entity/EquipmentSlot.getType()Lnet/minecraft/world/entity/EquipmentSlot$Type;
+pub fn slot_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = match try vm.get_i(this, 0) {
+        0 | 1 => "HAND",
+        2 | 3 | 4 | 5 => "HUMANOID_ARMOR",
+        6 => "ANIMAL_ARMOR",
+        _ => "SADDLE",
+    }
+    return find_constant(mut vm, MINECRAFT_SLOT_TYPE, name)
+}
+
+/// Its place among those of its type.
+//@ net/minecraft/world/entity/EquipmentSlot.getIndex()I
+pub fn slot_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let at = try vm.get_i(this, 0)
+    return if at < 2 { at } else if at < 6 { at - 2 } else { 0 }
+}
+
+// What a client sends over a plugin's channel.
+
+//@ net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket.payload()Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;
+pub fn payload(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    let name = r.text()
+    if name == "minecraft:brand" {
+        let brand = vm.new_text(r.text())
+        let said = vm.new_object(BRAND_PAYLOAD)
+        vm.put_r(said, 0, brand)
+        return said
+    }
+    let left = r.bytes.len() - r.at
+    let bytes = vm.new_with(BYTE_ARRAY, Data.Bytes(r.some(left)))
+    let id = identifier(mut vm, name)
+    let made = vm.new_object(DISCARDED_PAYLOAD)
+    vm.put_r(made, 0, id)
+    vm.put_r(made, 1, bytes)
+    return made
+}
+
+//@ net/minecraft/network/protocol/common/custom/BrandPayload.brand()Ljava/lang/String;
+//@ net/minecraft/network/protocol/common/custom/DiscardedPayload.id()Lnet/minecraft/resources/Identifier;
+pub fn payload_first(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ net/minecraft/network/protocol/common/custom/DiscardedPayload.data()[B
+pub fn payload_data(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}

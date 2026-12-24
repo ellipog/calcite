@@ -1,0 +1,184 @@
+module jrt.body_flow
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{as_read_only, take_bytes, wrap_bytes}
+import jrt.charsets.{byte_array, signed, unsigned}
+import jrt.classes.{BODY_COLLECTOR, BODY_SUBSCRIPTION, BYTE_ARRAY_PUBLISHER, COMPLETION_EXCEPTION, FIXED_PUBLISHER, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION}
+import jrt.data.{Data}
+import jrt.futures.{complete, complete_with_error, future_join, new_future}
+import jrt.throwable.{init_both}
+import jrt.vm.{CAUSE, MESSAGE, Vm}
+
+// `java.util.concurrent.Flow` as `java.net.http` uses it: a body goes from a publisher to a subscriber, either of which
+// can be a plugin's own. Everything there is of a body is here at once, so it goes over in one go, in pieces as Java's
+// are, until the subscriber says it's had enough. How many it asks for isn't waited for: it would only make a body
+// arrive later.
+
+const PIECE: usize = 16384
+
+// prims of a subscription: whether it was cancelled.
+const CANCELLED: usize = 0
+
+//@ java/util/concurrent/Flow$Subscription.request(J)V
+pub fn request(vm: Vm, this: Ref, _more: i64) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/util/concurrent/Flow$Subscription.cancel()V
+pub fn cancel(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, CANCELLED, 1)
+}
+
+// Gives a subscriber all of a body: a list of buffers at a time to one that takes an answer's, and else a buffer.
+fn hand_over(vm: mut Vm, to: Ref, body: List<u8>, in_lists: bool) ! Thrown {
+    try vm.not_null(to)
+    let s = vm.new_object(BODY_SUBSCRIPTION)
+    try (vm.hooks.flow_begin)(mut vm, to, s)
+    for from in (0..body.len()).step_by(PIECE) {
+        if vm.peek_i(s, CANCELLED) != 0 { return }
+        let bytes = body[from..(from + PIECE).min(body.len())].copy()
+        let whole = wrap_bytes(mut vm, bytes)
+        let buffer = try as_read_only(mut vm, whole)
+        let item = if in_lists { vm.new_list([buffer]) } else { buffer }
+        try (vm.hooks.flow_next)(mut vm, to, item)
+    }
+    if vm.peek_i(s, CANCELLED) == 0 { try (vm.hooks.flow_over)(mut vm, to) }
+}
+
+/// Gives a plugin's own subscriber all of an answer's body.
+pub fn give_answer(vm: mut Vm, to: Ref, body: List<u8>) ! Thrown {
+    try hand_over(mut vm, to, body, true)
+}
+
+/// What a plugin's own `BodySubscriber` makes of an answer's body. What goes wrong there is an `IOException` of the
+/// request's.
+pub fn made_by_own(vm: mut Vm, by: Ref, body: List<u8>) -> Ref ! Thrown {
+    try give_answer(mut vm, by, body)
+    let stage = try (vm.hooks.body_stage)(mut vm, by)
+    try vm.not_null(stage)
+    return try waited(mut vm, stage)
+}
+
+// The request can't stop halfway through a plugin's own subscriber, so others run on top until it's done.
+//~ boundary
+fn waited(vm: mut Vm, future: Ref) -> Ref ! Thrown {
+    let hidden = vm.pin()
+    match future_join(mut vm, future) {
+        ok(value) => {
+            vm.unpin(hidden)
+            return value
+        },
+        err(e) => {
+            vm.unpin(hidden)
+            if e.passes() { fail e }
+            let thrown = try vm.landed(e)
+            let cause = if vm.is_a(thrown, COMPLETION_EXCEPTION) and vm.peek_r(thrown, CAUSE) != NULL { vm.peek_r(thrown, CAUSE) } else { thrown }
+            let failed = vm.new_object(IOEXCEPTION)
+            let message = vm.peek_r(cause, MESSAGE)
+            init_both(mut vm, failed, message, cause)
+            fail Thrown.Ex(failed)
+        },
+    }
+}
+
+// Publishers.
+
+/// One of the library's gives its bytes to whoever subscribes.
+//@ jdk/internal/net/http/RequestPublishers$ByteArrayPublisher.subscribe(Ljava/util/concurrent/Flow$Subscriber;)V
+pub fn bytes_subscribe(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let bytes = try byte_array(vm, try vm.get_r(this, 0))
+    try hand_over(mut vm, to, bytes, false)
+}
+
+/// Every byte a publisher has, which a request asks for as it's sent.
+pub fn collected(vm: mut Vm, publisher: Ref) -> List<u8> ! Thrown {
+    if vm.is_a(publisher, BYTE_ARRAY_PUBLISHER) { return try byte_array(vm, vm.peek_r(publisher, 0)) }
+    if vm.is_a(publisher, FIXED_PUBLISHER) {
+        let said = vm.peek_l(publisher, 0)
+        let within = vm.peek_r(publisher, 0)
+        let all = try collected(mut vm, within)
+        let has = i64.wrap(all.len())
+        if said >= 0 and has != said {
+            fail vm.raise(IOEXCEPTION, "The request's body has {has} bytes, not the {said} its publisher was made with")
+        }
+        return all
+    }
+    let c = vm.new_object(BODY_COLLECTOR)
+    vm.set_data(c, Data.Bytes([]))
+    let future = new_future(mut vm)
+    vm.put_r(c, 0, future)
+    try (vm.hooks.flow_subscribe)(mut vm, publisher, c)
+    _ = try waited(mut vm, future)
+    if let Bytes(xs) = vm.objects[c.page()].value[c.slot()].data { return unsigned(xs) }
+    return []
+}
+
+//@ calx/BodyCollector.onSubscribe(Ljava/util/concurrent/Flow$Subscription;)V
+pub fn collector_begin(vm: mut Vm, this: Ref, subscription: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(subscription)
+    try (vm.hooks.flow_request)(mut vm, subscription, i64.MAX)
+}
+
+/// Adds what's left in a buffer to an object's bytes.
+pub fn keep_buffer(vm: mut Vm, o: Ref, buffer: Ref) ! Thrown {
+    let bytes = try take_bytes(mut vm, buffer, i32.MAX)
+    try vm.need(bytes.len(), 1)
+    let more = signed(bytes)
+    if let Bytes(xs) = mut vm.objects[o.page()].value[o.slot()].data {
+        xs.extend(more)
+        return
+    }
+    vm.set_data(o, Data.Bytes(more))
+}
+
+//@ calx/BodyCollector.onNext(Ljava/lang/Object;)V
+pub fn collector_next(vm: mut Vm, this: Ref, buffer: Ref) ! Thrown {
+    try vm.not_null(this)
+    try keep_buffer(mut vm, this, buffer)
+}
+
+//@ calx/BodyCollector.onError(Ljava/lang/Throwable;)V
+//~ pausable
+pub fn collector_error(vm: mut Vm, this: Ref, error: Ref) ! Thrown {
+    let future = try vm.get_r(this, 0)
+    _ = try complete_with_error(mut vm, future, error)
+}
+
+//@ calx/BodyCollector.onComplete()V
+//~ pausable
+pub fn collector_over(vm: mut Vm, this: Ref) ! Thrown {
+    let future = try vm.get_r(this, 0)
+    _ = try complete(mut vm, future, NULL)
+}
+
+/// A publisher whose length is said. refs: the plugin's or the library's. prims: the length, or -1.
+//@ java/net/http/HttpRequest$BodyPublishers.fromPublisher(Ljava/util/concurrent/Flow$Publisher;J)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn from_publisher_of(vm: mut Vm, from: Ref, length: i64) -> Ref ! Thrown {
+    if length < 1 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "non-positive contentLength: {length}") }
+    return try adapted(mut vm, from, length)
+}
+
+//@ java/net/http/HttpRequest$BodyPublishers.fromPublisher(Ljava/util/concurrent/Flow$Publisher;)Ljava/net/http/HttpRequest$BodyPublisher;
+pub fn from_publisher(vm: mut Vm, from: Ref) -> Ref ! Thrown {
+    return try adapted(mut vm, from, -1)
+}
+
+fn adapted(vm: mut Vm, from: Ref, length: i64) -> Ref ! Thrown {
+    try vm.not_null(from)
+    let o = vm.new_object(FIXED_PUBLISHER)
+    vm.put_r(o, 0, from)
+    vm.put_l(o, 0, length)
+    return o
+}
+
+//@ jdk/internal/net/http/RequestPublishers$PublisherAdapter.contentLength()J
+pub fn adapted_length(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, 0)
+}
+
+//@ jdk/internal/net/http/RequestPublishers$PublisherAdapter.subscribe(Ljava/util/concurrent/Flow$Subscriber;)V
+pub fn adapted_subscribe(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let from = try vm.get_r(this, 0)
+    try (vm.hooks.flow_subscribe)(mut vm, from, to)
+}

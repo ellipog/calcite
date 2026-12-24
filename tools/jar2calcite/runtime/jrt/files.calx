@@ -9,6 +9,7 @@ import jrt.lang.{library_enum}
 import jrt.object.{text_of}
 import jrt.sources.{jar_at}
 import jrt.vm.{Vm}
+import jrt.world_folders.{HALF, is_in_worlds, world_copy, world_delete, world_file_info, world_make_folder, world_names, world_walked}
 import jrt.zip_format.{stored_zip}
 
 // `java.io.File` and `java.nio.file`. A path is kept as the plugin gave it, tidied as Java tidies
@@ -111,6 +112,7 @@ pub fn disk_file_info(vm: Vm, at: String) -> FileInfo? {
     if let source = jar_named(vm, at) {
         return some(FileInfo { is_folder: false, size: i64.wrap(the_jar(vm, source).len()), modified: 0 })
     }
+    if is_in_worlds(vm, at) { return world_file_info(vm, at) }
     return plain_file_info(vm, at)
 }
 
@@ -154,6 +156,7 @@ fn the_jar(vm: Vm, source: i32) -> List<u8> {
 }
 
 pub fn disk_list_folder(vm: Vm, at: String) -> List<String>? {
+    if is_in_worlds(vm, at) { return world_names(vm, at) }
     return if vm.disk.has(at) { vm.disk.list(at) } else { vm.host.list_folder(at) }
 }
 
@@ -161,6 +164,8 @@ pub fn disk_write_file(vm: mut Vm, at: String, bytes: List<u8>, append: bool) ! 
     if vm.disk.has(at) {
         let now = vm.host.now_millis()
         try vm.disk.write(at, bytes, append, now)
+    } else if is_in_worlds(vm, at) {
+        fail FileError.Denied(HALF)
     } else {
         try vm.host.write_file(at, bytes, append)
     }
@@ -171,10 +176,12 @@ pub fn disk_make_folder(vm: mut Vm, at: String) -> bool {
         let now = vm.host.now_millis()
         return vm.disk.make_folder(at, now)
     }
+    if is_in_worlds(vm, at) { return world_make_folder(mut vm, at) }
     return vm.host.make_folder(at)
 }
 
 pub fn disk_delete_file(vm: mut Vm, at: String) -> bool {
+    if is_in_worlds(vm, at) { return world_delete(mut vm, at) }
     return if vm.disk.has(at) { vm.disk.delete(at) } else { vm.host.delete_file(at) }
 }
 
@@ -265,7 +272,7 @@ pub fn make_folders(vm: mut Vm, path: String) -> bool {
 }
 
 fn folders_at(vm: mut Vm, at: String) -> bool {
-    if plain_file_info(vm, at) != none {
+    if disk_file_info(vm, at) != none {
         return false
     }
     if disk_make_folder(mut vm, at) {
@@ -503,6 +510,7 @@ fn accepts_name(vm: mut Vm, filter: Ref, folder: Ref, name: String) -> bool ! Th
 pub fn list_files(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let names = (try names_in(vm, this)) else return NULL
     let path = try file_path(vm, this)
+    goes_over(mut vm, path)
     var files: List<Ref> = []
     for n in names {
         files.push(new_file(mut vm, below(path, n)))
@@ -930,9 +938,10 @@ pub fn failure(vm: mut Vm, class: i32, path: String, second: String, reason: Str
 }
 
 pub fn failed(vm: mut Vm, path: String, e: FileError) -> Thrown {
+    let is_of_world = is_in_worlds(vm, host_path(vm, path))
     return match e {
         Missing => failure(mut vm, NO_SUCH_FILE_EXCEPTION, path, "", ""),
-        Denied(_) => failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", ""),
+        Denied(text) => failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", if is_of_world { text.copy() } else { "" }),
         Failed(text) => failure(mut vm, FILE_SYSTEM_EXCEPTION, path, "", text),
     }
 }
@@ -1223,8 +1232,14 @@ fn remove(vm: mut Vm, path: String) ! Thrown {
         fail failure(mut vm, DIRECTORY_NOT_EMPTY_EXCEPTION, path, "", "")
     }
     if not disk_delete_file(mut vm, at) {
-        fail failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", "")
+        let reason = why_not(vm, at)
+        fail failure(mut vm, ACCESS_DENIED_EXCEPTION, path, "", reason)
     }
+}
+
+// Why the last thing couldn't be done with a file of a world's folder, empty for any other.
+fn why_not(vm: Vm, at: String) -> String {
+    return if is_in_worlds(vm, at) { vm.world_notes.why.copy() } else { String() }
 }
 
 //@ java/nio/file/Files.delete(Ljava/nio/file/Path;)V
@@ -1275,6 +1290,14 @@ pub fn files_copy(vm: mut Vm, source: Ref, target: Ref, options: Ref) -> Ref ! T
         return target
     }
     let at = host_path(vm, to)
+    if is_in_worlds(vm, at) {
+        let source_at = host_path(vm, from)
+        if not world_copy(mut vm, source_at, at) {
+            let reason = why_not(vm, at)
+            fail failure(mut vm, ACCESS_DENIED_EXCEPTION, to, "", reason)
+        }
+        return target
+    }
     let i = at_path(vm, from) else return target
     if i.is_folder {
         if not disk_make_folder(mut vm, at) {
@@ -1329,6 +1352,12 @@ pub fn files_list(vm: mut Vm, path: Ref) -> Ref ! Thrown {
     return try (vm.hooks.stream)(mut vm, all)
 }
 
+/// A plugin goes over what's in a folder, which may be a world's that it copies.
+pub fn goes_over(vm: mut Vm, path: String) {
+    let at = host_path(vm, path)
+    if is_in_worlds(vm, at) { world_walked(mut vm, at) }
+}
+
 //@ java/nio/file/Files.walk(Ljava/nio/file/Path;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;
 pub fn files_walk(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
     return try files_walk_to(mut vm, path, i32.MAX, options)
@@ -1343,6 +1372,7 @@ pub fn files_walk_to(vm: mut Vm, path: Ref, depth: i32, _options: Ref) -> Ref ! 
     if at_path(vm, from) == none {
         fail failure(mut vm, NO_SUCH_FILE_EXCEPTION, from, "", "")
     }
+    goes_over(mut vm, from)
     // Each folder comes before what's in it.
     var waiting: List<(String, i32)> = [(from, 0)]
     var paths: List<Ref> = []

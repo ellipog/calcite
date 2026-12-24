@@ -55,7 +55,9 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `world_rollback(world)` | Laddar ur världen och lägger tillbaka ögonblicksbilden. | Samma. |
 | `world_delete(world)` | Laddar ur världen och tar bort den och dess ögonblicksbild. Mallen finns kvar. | Samma. |
 | `world_open(name, settings)` | Öppnar en värld i vilken namnrymd som helst medan anropet väntar, och skapar den om den inte finns. Handtaget fungerar direkt. | `conflict` för en värld som är öppen eller på väg. `bad_argument` som för `world_create`. `io_error` när den inte kunde skapas eller läsas. `wrong_phase` under inläsning, i ett tjänsteanrop och mitt i annat arbete med världarna, som i en händelse om ett block som ändras av sig självt. `unsupported` i ett native plugin, och medan indata spelas in eller spelas upp. |
-| `world_close(world, save)` | Stänger en värld som ett plugin har öppnat, medan anropet väntar. Utan `save` kastas det som har ändrats i den sedan den senast sparades. Spelare som samma anrop skickade till en annan värld är ute ur den först. | `conflict` medan en spelare är i världen. `denied` för en av serverns egna. `io_error` när den inte kunde sparas. Annars som `world_open`. |
+| `world_close(world, save)` | Stänger en värld som ett plugin har öppnat, medan anropet väntar. Utan `save` kastas det som har ändrats i den sedan den senast sparades. Spelare som samma anrop skickade till en annan värld är ute ur den först. | `conflict` medan en spelare är i världen. `denied` för Övervärlden, och för serverns egen Nether eller End när pluginen saknar `whole_world`. `io_error` när den inte kunde sparas. Annars som `world_open`. |
+| `world_remove(name)` | Tar bort mappen för en värld som inte är öppen, medan anropet väntar. | `conflict` för en värld som är öppen eller på väg, eller med en annan värld eller en länk i mappen. `denied` för Övervärlden, och för en mapp som servern inte gjorde när pluginen saknar `whole_world`. `not_found` när den inte finns. `io_error` när disken fallerar. Annars som `world_open`. |
+| `world_clone(from, to)` | Kopierar en värld till ett nytt namn medan anropet väntar, med dess chunkar, varelser, data och inställningar. `world_open` öppnar kopian. En öppen värld sparas först. | `conflict` när det nya namnet är upptaget. Annars som `world_remove`. |
 
 `settings` är ett NBT-compound:
 
@@ -68,7 +70,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
 
-`world_open` är för kod som behöver världen i samma anrop, som ett plugin konverterat från Java, och håller upp ticken under tiden. Den tar varken `storage` eller `source`, en värld som redan är sparad behåller sina inställningar vad som än anges, och den känner till fem nycklar till. Med `minecraft:flat` som `generator` har compounden `flat` samma innehåll som `generator_settings` i `server.properties`, och `minecraft:debug` gör världen med alla blocktillstånd. `biome` är id:t för den enda biomen i en värld med brusinställningar. `structures` är en byte, 0 för en värld utan strukturer. `temporary` är en byte, 1 för en värld som raderas när den stängs, eller vid nästa start efter en krasch, och som `world_load` och `world_unload` inte säger till om. `made` och `without` är för en värld vars terräng pluginet [gör självt](worldgen.md#in-the-running-plugin). En ny värld får sin spawn där vanilla skulle lägga en ny världs, om inte pluginet gör en del av terrängen, och `world_look` har den som `spawn`.
+`world_open` är för kod som behöver världen i samma anrop, som ett plugin konverterat från Java, och håller upp ticken under tiden. Den tar varken `storage` eller `source`, en värld som redan är sparad behåller sina inställningar vad som än anges, och den känner till sex nycklar till. Inställningarna finns i världens `data/minecraft/world_gen_settings.dat`, så det ett plugin ändrar där medan världen är stängd gäller. Med `minecraft:flat` som `generator` har compounden `flat` samma innehåll som `generator_settings` i `server.properties`, och `minecraft:debug` gör världen med alla blocktillstånd. `biome` är id:t för den enda biomen i en värld med brusinställningar. `stem` är en compound med världens `type` och `generator` så som en dimension i ett datapaket har dem, i stället för `dimension_type`, `generator` och `flat`. `structures` är en byte, 0 för en värld utan strukturer. `temporary` är en byte, 1 för en värld som raderas när den stängs, eller vid nästa start efter en krasch, och som `world_load` och `world_unload` inte säger till om. `made` och `without` är för en värld vars terräng pluginet [gör självt](worldgen.md#in-the-running-plugin). En ny värld får sin spawn där vanilla skulle lägga en ny världs, om inte pluginet gör en del av terrängen, och `world_look` har den som `spawn`.
 
 En värld som redan är sparad öppnas bara med den `dimension_type`, `generator`, `seed` och `storage` som den skapades med. Spelare och terräng i en skapad värld fungerar som i vilken annan som helst, och efter en omstart är den borta från listan tills pluginen skapar den igen, med sina sparade chunkar.
 
@@ -166,7 +168,28 @@ Till skillnad från den [virtuella gränsen](virtual-objects.md#camera-and-borde
 
 ## Regler, tid och väder {#rules-time-and-weather}
 
-De här körs också i den globala instansen på vilken inläst värld som helst, kräver `world_write` och tillämpas vid tickbarriären efter att anropet har lyckats:
+De här läser vilken inläst värld som helst, från en region eller den globala instansen, och kräver ingen kapabilitet. De kom med API 1.23.
+
+| Anrop | Gör | Misslyckas med |
+| --- | --- | --- |
+| `world_state(world)` | En `WorldState`: klockans `time`, dagen den är på (`day`), dagens längd (`day_length`), månfasen (`moon_phase`), svårighetsgraden (`difficulty`) och `WORLD_FLAG_`-bitar för regn, åska, PvP, mobbar som dyker upp och mer. | `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas och `io_error` för en som inte kunde öppnas. `bad_handle` för ett handtag som inte är en världs. `wrong_phase` medan pluginen laddas. |
+| `world_game_rule(world, rule)` | Regelns värde så som `/gamerule` visar det: `true`, `false` eller ett tal. `pvp` och `spawn_mobs` är världens egna där en plugin har satt dem. | Detsamma, och `not_found` för en regel som servern inte har. |
+
+Båda visar redan det som samma anrop har ändrat med anropen nedan, utom månen, som följer en ny tid först när den har tillämpats. `WORLD_FLAG_TIME_RUNNING` förblir satt under `/tick freeze`. `calcite.worlds` svarar på de vanliga frågorna utifrån dem:
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+[`"world_state_change"` och `"game_rule_change"`](events.md#world) säger till en plugin när något av detta ändras.
+
+Anropen som ändrar dem körs i den globala instansen på vilken inläst värld som helst, kräver `world_write` och tillämpas vid tickbarriären efter att anropet har lyckats:
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |

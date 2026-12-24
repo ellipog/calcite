@@ -160,6 +160,8 @@ Elas funcionam em uma região, na instância global e em `NetCtx`. Um caminho é
 | `io_error` | Qualquer outra coisa: disco cheio, uma pasta onde se espera um arquivo, uma pasta que não está vazia ou um arquivo com mais de 16 MiB. |
 | `budget_exceeded` | O plugin fez 4.096 chamadas ou moveu 64 MiB neste tick, ou este tick esperou 15 segundos pelos arquivos e [chunks](calling-the-host.md) dos plugins, todos juntos. É menos quando `crash-hang-seconds` ou `max-tick-time` equivale a menos de 25 segundos. Em `on_load` e `on_unload`, são 65.536 chamadas e 1 GiB, sem limite de tempo enquanto o servidor inicia e para. |
 
+Desde a 1.24, `world_folder_stat(path)` e `world_folder_list(path)` dizem o mesmo da pasta do mundo do servidor, para um plugin que procura mundos ali: `dimensions/minecraft/the_nether` é a pasta do Nether. Um mundo aberto tem suas pastas `region`, `entities`, `poi` e `data` antes de algo ser salvo nelas. Elas dão nomes, tamanhos e datas, nunca o conteúdo de um arquivo, e fora de `dimensions` só o que está diretamente na pasta do mundo.
+
 O servidor espera pelo disco, como o Paper, então um disco lento deixa o tick lento. Esse tempo não é cobrado do plugin: não conta para os [orçamentos](capabilities-and-budgets.md#what-a-budget-measures) dele e não faz uma chamada falhar.
 
 O que uma chamada grava permanece mesmo que ela falhe depois. Enquanto uma [recarga](reloading.md) carrega uma nova versão, ou o novo processo de uma reinicialização a quente está em teste, as mudanças ficam na memória, onde as chamadas do próprio plugin as veem, e são gravadas quando ele assume. Uma gravação de entradas guarda o resultado de cada chamada, inclusive o conteúdo dos arquivos, e uma reprodução não lê nem grava nada.

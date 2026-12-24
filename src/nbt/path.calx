@@ -122,6 +122,15 @@ enum Edit {
     MergeEach(List<JavaHashMap<String, Tag>>)
 }
 
+// What a path has found so far: how many tags, those tags where they're kept, and the most steps
+// that found something one after another.
+struct Search {
+    keeps: bool = false
+    count: usize = 0
+    tags: List<Tag> = List<Tag>()
+    reached: usize = 0
+}
+
 // How a change is going: how many it's changed, which steps found something, and its failure.
 struct Run {
     count: i32 = 0
@@ -132,34 +141,86 @@ struct Run {
 impl NbtPath {
     /// `get`: what the path finds in `tag`, in order, or the first step that finds nothing.
     pub fn get(self, tag: Tag) -> List<Tag> ! PathFailure {
-        var found: List<Tag> = [tag.copy()]
-        for i in 0..self.nodes.len() {
-            var next = List<Tag>()
-            for t in found {
-                children(self.nodes[i], t, mut next)
-            }
-            if next.is_empty() {
-                fail self.nothing_found(i)
-            }
-            found = next
+        var search = Search { keeps: true }
+        self.look(tag, 0, mut search)
+        if search.count == 0 {
+            fail self.nothing_found(search.reached)
         }
-        return found
+        return search.tags
     }
 
     /// `countMatching`: how many tags the path finds in `tag`.
     pub fn count_matching(self, tag: Tag) -> usize {
-        var found: List<Tag> = [tag.copy()]
-        for node in self.nodes {
-            var next = List<Tag>()
-            for t in found {
-                children(node, t, mut next)
-            }
-            if next.is_empty() {
-                return 0
-            }
-            found = next
+        var search = Search()
+        self.look(tag, 0, mut search)
+        return search.count
+    }
+
+    // What the steps from `i` on find under `t`, which those before it found, each step's in the
+    // order `getTag` gives them: looked at where it is, and only what the last finds copied.
+    fn look(self, t: Tag, i: usize, search: mut Search) {
+        if i > search.reached {
+            search.reached = i
         }
-        return found.len()
+        if i == self.nodes.len() {
+            search.count += 1
+            if search.keeps {
+                search.tags.push(t.copy())
+            }
+            return
+        }
+        match self.nodes[i] {
+            Node.MatchRootObject(pattern) => {
+                if is_compound_tag(t) and matches_nbt(pattern, t, true) {
+                    self.look(t, i + 1, mut search)
+                }
+            },
+            Node.CompoundChild(name) => {
+                if let Tag.Compound(m) = t {
+                    if m.contains(name) {
+                        self.look(m[name], i + 1, mut search)
+                    }
+                }
+            },
+            Node.MatchObject(name, pattern) => {
+                if let Tag.Compound(m) = t {
+                    if m.contains(name) and matches_nbt(pattern, m[name], true) {
+                        self.look(m[name], i + 1, mut search)
+                    }
+                }
+            },
+            Node.AllElements => {
+                if let Tag.List(items) = t {
+                    for e in items {
+                        self.look(e, i + 1, mut search)
+                    }
+                } else if let numbers = elements(t) {
+                    for e in numbers {
+                        self.look(e, i + 1, mut search)
+                    }
+                }
+            },
+            Node.IndexedElement(index) => {
+                if let Tag.List(items) = t {
+                    if let k = index_in(index, items.len()) {
+                        self.look(items[k], i + 1, mut search)
+                    }
+                } else if let numbers = elements(t) {
+                    if let k = index_in(index, numbers.len()) {
+                        self.look(numbers[k], i + 1, mut search)
+                    }
+                }
+            },
+            Node.MatchElement(pattern) => {
+                if let Tag.List(items) = t {
+                    for e in items {
+                        if matches_nbt(pattern, e, true) {
+                            self.look(e, i + 1, mut search)
+                        }
+                    }
+                }
+            },
+        }
     }
 
     /// `set`: the path's last step set to `value` in each parent it finds or makes in `tag`, and
@@ -286,59 +347,45 @@ impl NbtPath {
     fn each(self, t: mut Tag, i: usize, made: Tag?, edit: Edit, run: mut Run) {
         match self.nodes[i] {
             Node.MatchRootObject(pattern) => {
-                if is_compound_tag(t) and compare_nbt(pattern, some(t.copy()), true) {
+                if is_compound_tag(t) and matches_nbt(pattern, t, true) {
                     run.found[i] = true
                     self.down(mut t, i, edit, mut run)
                 }
             },
             Node.CompoundChild(name) => {
-                var m = match t {
-                    Tag.Compound(x) => x.copy(),
-                    _ => return,
+                if let Tag.Compound(m) = mut t {
+                    if not m.contains(name) {
+                        let new = made else return
+                        m.insert(name.copy(), new.copy())
+                    }
+                    run.found[i] = true
+                    self.down(mut m[name], i, edit, mut run)
                 }
-                if not m.contains(name) {
-                    let new = made else return
-                    m.insert(name.copy(), new.copy())
-                }
-                var c = m[name].copy()
-                run.found[i] = true
-                self.down(mut c, i, edit, mut run)
-                m.insert(name.copy(), c)
-                t = Tag.Compound(m)
             },
             Node.MatchObject(name, pattern) => {
-                var m = match t {
-                    Tag.Compound(x) => x.copy(),
-                    _ => return,
-                }
-                if not m.contains(name) {
-                    if made == none {
+                if let Tag.Compound(m) = mut t {
+                    if not m.contains(name) {
+                        if made == none {
+                            return
+                        }
+                        m.insert(name.copy(), pattern.java_copy())
+                    } else if not matches_nbt(pattern, m[name], true) {
                         return
                     }
-                    m.insert(name.copy(), pattern.java_copy())
-                } else if not compare_nbt(pattern, some(m[name].copy()), true) {
-                    return
+                    run.found[i] = true
+                    self.down(mut m[name], i, edit, mut run)
                 }
-                var c = m[name].copy()
-                run.found[i] = true
-                self.down(mut c, i, edit, mut run)
-                m.insert(name.copy(), c)
-                t = Tag.Compound(m)
             },
             Node.AllElements => {
-                if let items = list_of(t) {
-                    var list = items
+                if let Tag.List(list) = mut t {
                     if list.is_empty() {
                         let new = made else return
                         list.push(new.copy())
                     }
                     run.found[i] = true
                     for k in 0..list.len() {
-                        var c = list[k].copy()
-                        self.down(mut c, i, edit, mut run)
-                        list[k] = c
+                        self.down(mut list[k], i, edit, mut run)
                     }
-                    t = Tag.List(list)
                     return
                 }
                 // An array's numbers, which nothing under them changes. An empty one takes no
@@ -354,14 +401,10 @@ impl NbtPath {
                 }
             },
             Node.IndexedElement(index) => {
-                if let items = list_of(t) {
-                    let k = index_in(index, items.len()) else return
-                    var list = items
-                    var c = list[k].copy()
+                if let Tag.List(list) = mut t {
+                    let k = index_in(index, list.len()) else return
                     run.found[i] = true
-                    self.down(mut c, i, edit, mut run)
-                    list[k] = c
-                    t = Tag.List(list)
+                    self.down(mut list[k], i, edit, mut run)
                     return
                 }
                 let numbers = elements(t) else return
@@ -371,30 +414,25 @@ impl NbtPath {
                 self.down(mut c, i, edit, mut run)
             },
             Node.MatchElement(pattern) => {
-                var list = match t {
-                    Tag.List(x) => x.copy(),
-                    _ => return,
-                }
-                var hits = List<usize>()
-                for k in 0..list.len() {
-                    if compare_nbt(pattern, some(list[k].copy()), true) {
-                        hits.push(k)
+                if let Tag.List(list) = mut t {
+                    var hits = List<usize>()
+                    for k in 0..list.len() {
+                        if matches_nbt(pattern, list[k], true) {
+                            hits.push(k)
+                        }
+                    }
+                    if hits.is_empty() {
+                        if made == none {
+                            return
+                        }
+                        list.push(pattern.java_copy())
+                        hits.push(list.len() - 1)
+                    }
+                    run.found[i] = true
+                    for k in hits {
+                        self.down(mut list[k], i, edit, mut run)
                     }
                 }
-                if hits.is_empty() {
-                    if made == none {
-                        return
-                    }
-                    list.push(pattern.java_copy())
-                    hits.push(list.len() - 1)
-                }
-                run.found[i] = true
-                for k in hits {
-                    var c = list[k].copy()
-                    self.down(mut c, i, edit, mut run)
-                    list[k] = c
-                }
-                t = Tag.List(list)
             },
         }
     }
@@ -435,13 +473,10 @@ impl NbtPath {
                 }
             },
             Edit.Append(values) => {
-                let before = c.copy()
-                if let Tag.List(items) = before {
-                    var list = items.copy()
+                if let Tag.List(list) = mut c {
                     for v in values {
                         list.push(v.java_copy())
                     }
-                    c = Tag.List(list)
                     run.count += 1
                 }
             },
@@ -491,6 +526,11 @@ pub fn too_deep(tag: Tag, depth: usize) -> bool {
 /// each of its, or empty if it's empty, and anything else equal.
 pub fn compare_nbt(expected: Tag, actual: Tag?, partial: bool) -> bool {
     let a = actual else return false
+    return matches_nbt(expected, a, partial)
+}
+
+// `compare_nbt` of a tag there is, looked at where it is.
+fn matches_nbt(expected: Tag, a: Tag, partial: bool) -> bool {
     if expected.id() != a.id() {
         return false
     }
@@ -502,8 +542,7 @@ pub fn compare_nbt(expected: Tag, actual: Tag?, partial: bool) -> bool {
                         return false
                     }
                     for (k, v) in want {
-                        let got: Tag? = if have.contains(k) { some(have[k].copy()) } else { none }
-                        if not compare_nbt(v, got, partial) {
+                        if not have.contains(k) or not matches_nbt(v, have[k], partial) {
                             return false
                         }
                     }
@@ -527,7 +566,7 @@ pub fn compare_nbt(expected: Tag, actual: Tag?, partial: bool) -> bool {
                     for w in want {
                         var hit = false
                         for h in have {
-                            if compare_nbt(w, some(h.copy()), partial) {
+                            if matches_nbt(w, h, partial) {
                                 hit = true
                                 break
                             }
@@ -545,115 +584,52 @@ pub fn compare_nbt(expected: Tag, actual: Tag?, partial: bool) -> bool {
     }
 }
 
-// `getTag`: what `node` finds under `parent`, added to `out`.
-fn children(node: Node, parent: Tag, out: mut List<Tag>) {
-    match node {
-        Node.MatchRootObject(pattern) => {
-            if is_compound_tag(parent) and compare_nbt(pattern, some(parent.copy()), true) {
-                out.push(parent.copy())
-            }
-        },
-        Node.CompoundChild(name) => {
-            match parent {
-                Tag.Compound(m) => {
-                    if m.contains(name) {
-                        out.push(m[name].copy())
-                    }
-                },
-                _ => {},
-            }
-        },
-        Node.MatchObject(name, pattern) => {
-            match parent {
-                Tag.Compound(m) => {
-                    if m.contains(name) and compare_nbt(pattern, some(m[name].copy()), true) {
-                        out.push(m[name].copy())
-                    }
-                },
-                _ => {},
-            }
-        },
-        Node.AllElements => {
-            if let all = elements(parent) {
-                for e in all {
-                    out.push(e.copy())
-                }
-            }
-        },
-        Node.IndexedElement(index) => {
-            if let all = elements(parent) {
-                if let k = index_in(index, all.len()) {
-                    out.push(all[k].copy())
-                }
-            }
-        },
-        Node.MatchElement(pattern) => {
-            match parent {
-                Tag.List(items) => {
-                    for e in items {
-                        if compare_nbt(pattern, some(e.copy()), true) {
-                            out.push(e.copy())
-                        }
-                    }
-                },
-                _ => {},
-            }
-        },
-    }
-}
-
 // `setTag`: the tag `node` stands for in `parent` set to `value`, and how many that changed.
 fn set_tag(node: Node, parent: mut Tag, value: Tag) -> i32 {
     match node {
         Node.CompoundChild(name) => {
-            var m = match parent {
-                Tag.Compound(x) => x.copy(),
-                _ => return 0,
+            if let Tag.Compound(m) = mut parent {
+                let changed = not m.contains(name) or not value.java_equals(m[name])
+                m.insert(name.copy(), value.java_copy())
+                return if changed { 1 } else { 0 }
             }
-            let changed = not m.contains(name) or not value.java_equals(m[name])
-            m.insert(name.copy(), value.java_copy())
-            parent = Tag.Compound(m)
-            return if changed { 1 } else { 0 }
+            return 0
         },
         Node.MatchObject(name, pattern) => {
-            var m = match parent {
-                Tag.Compound(x) => x.copy(),
-                _ => return 0,
-            }
-            if not m.contains(name) or not compare_nbt(pattern, some(m[name].copy()), true) {
-                return 0
-            }
-            if value.java_equals(m[name]) {
-                return 0
-            }
-            m.insert(name.copy(), value.java_copy())
-            parent = Tag.Compound(m)
-            return 1
-        },
-        Node.AllElements => {
-            let numbers = elements(parent) else return 0
-            let size = numbers.len()
-            if list_of(parent) != none {
-                if size == 0 {
-                    parent = Tag.List([value.java_copy()])
-                    return 1
-                }
-                var same: usize = 0
-                for e in numbers {
-                    if value.java_equals(e) {
-                        same += 1
-                    }
-                }
-                if same == size {
+            if let Tag.Compound(m) = mut parent {
+                if not m.contains(name) or not matches_nbt(pattern, m[name], true) {
                     return 0
                 }
-                var list = List<Tag>()
-                for _ in 0..size {
-                    list.push(value.java_copy())
+                if value.java_equals(m[name]) {
+                    return 0
                 }
-                parent = Tag.List(list)
-                return i32.wrap(size - same)
+                m.insert(name.copy(), value.java_copy())
+                return 1
             }
+            return 0
+        },
+        Node.AllElements => {
+            if let Tag.List(list) = mut parent {
+                if list.is_empty() {
+                    list.push(value.java_copy())
+                    return 1
+                }
+                var changed = 0
+                for k in 0..list.len() {
+                    if not value.java_equals(list[k]) {
+                        changed += 1
+                    }
+                }
+                if changed == 0 {
+                    return 0
+                }
+                for k in 0..list.len() {
+                    list[k] = value.java_copy()
+                }
+                return changed
+            }
+            let numbers = elements(parent) else return 0
+            let size = numbers.len()
             // An array takes a number only, as its type. Where it had nothing, that's 1
             // whether it took it or not; else, where it isn't one, the array is left empty.
             if size == 0 {
@@ -685,40 +661,39 @@ fn set_tag(node: Node, parent: mut Tag, value: Tag) -> i32 {
             return i32.wrap(size - same)
         },
         Node.IndexedElement(index) => {
+            if let Tag.List(list) = mut parent {
+                let k = index_in(index, list.len()) else return 0
+                if value.java_equals(list[k]) {
+                    return 0
+                }
+                list[k] = value.java_copy()
+                return 1
+            }
             let numbers = elements(parent) else return 0
             let k = index_in(index, numbers.len()) else return 0
             if value.java_equals(numbers[k]) {
                 return 0
-            }
-            if let items = list_of(parent) {
-                var list = items
-                list[k] = value.java_copy()
-                parent = Tag.List(list)
-                return 1
             }
             let set = array_set(parent, k, value) else return 0
             parent = set
             return 1
         },
         Node.MatchElement(pattern) => {
-            var list = match parent {
-                Tag.List(x) => x.copy(),
-                _ => return 0,
-            }
-            if list.is_empty() {
-                list.push(value.java_copy())
-                parent = Tag.List(list)
-                return 1
-            }
-            var changed = 0
-            for k in 0..list.len() {
-                if compare_nbt(pattern, some(list[k].copy()), true) and not value.java_equals(list[k]) {
-                    list[k] = value.java_copy()
-                    changed += 1
+            if let Tag.List(list) = mut parent {
+                if list.is_empty() {
+                    list.push(value.java_copy())
+                    return 1
                 }
+                var changed = 0
+                for k in 0..list.len() {
+                    if matches_nbt(pattern, list[k], true) and not value.java_equals(list[k]) {
+                        list[k] = value.java_copy()
+                        changed += 1
+                    }
+                }
+                return changed
             }
-            parent = Tag.List(list)
-            return changed
+            return 0
         },
         Node.MatchRootObject(_) => return 0,
     }
@@ -728,29 +703,27 @@ fn set_tag(node: Node, parent: mut Tag, value: Tag) -> i32 {
 fn remove_tag(node: Node, parent: mut Tag) -> i32 {
     match node {
         Node.CompoundChild(name) => {
-            var m = match parent {
-                Tag.Compound(x) => x.copy(),
-                _ => return 0,
+            if let Tag.Compound(m) = mut parent {
+                return if m.remove(name) == none { 0 } else { 1 }
             }
-            if m.remove(name) == none {
-                return 0
-            }
-            parent = Tag.Compound(m)
-            return 1
+            return 0
         },
         Node.MatchObject(name, pattern) => {
-            var m = match parent {
-                Tag.Compound(x) => x.copy(),
-                _ => return 0,
+            if let Tag.Compound(m) = mut parent {
+                if not m.contains(name) or not matches_nbt(pattern, m[name], true) {
+                    return 0
+                }
+                _ = m.remove(name)
+                return 1
             }
-            if not m.contains(name) or not compare_nbt(pattern, some(m[name].copy()), true) {
-                return 0
-            }
-            _ = m.remove(name)
-            parent = Tag.Compound(m)
-            return 1
+            return 0
         },
         Node.AllElements => {
+            if let Tag.List(list) = mut parent {
+                let had = list.len()
+                list.clear()
+                return i32.wrap(had)
+            }
             let all = elements(parent) else return 0
             if all.is_empty() {
                 return 0
@@ -759,27 +732,30 @@ fn remove_tag(node: Node, parent: mut Tag) -> i32 {
             return i32.wrap(all.len())
         },
         Node.IndexedElement(index) => {
+            if let Tag.List(list) = mut parent {
+                let k = index_in(index, list.len()) else return 0
+                _ = list.remove(k)
+                return 1
+            }
             let all = elements(parent) else return 0
             let k = index_in(index, all.len()) else return 0
             parent = removed_at(parent, k)
             return 1
         },
         Node.MatchElement(pattern) => {
-            var list = match parent {
-                Tag.List(x) => x.copy(),
-                _ => return 0,
-            }
-            var changed = 0
-            var k = list.len()
-            while k > 0 {
-                k -= 1
-                if compare_nbt(pattern, some(list[k].copy()), true) {
-                    _ = list.remove(k)
-                    changed += 1
+            if let Tag.List(list) = mut parent {
+                var changed = 0
+                var k = list.len()
+                while k > 0 {
+                    k -= 1
+                    if matches_nbt(pattern, list[k], true) {
+                        _ = list.remove(k)
+                        changed += 1
+                    }
                 }
+                return changed
             }
-            parent = Tag.List(list)
-            return changed
+            return 0
         },
         Node.MatchRootObject(_) => return 0,
     }
@@ -788,44 +764,43 @@ fn remove_tag(node: Node, parent: mut Tag) -> i32 {
 // The insert of `values` at `index` into the list or array `c`: whether it took any, or why
 // not. What was put before a failure stays, as in vanilla.
 fn insert_into(c: mut Tag, index: i32, values: List<Tag>) -> bool ! PathFailure {
-    let size = match elements(c) {
+    var modified = false
+    if let Tag.List(list) = mut c {
+        var at = insert_place(index, list.len())
+        for v in values {
+            if at < 0 or at > i64.wrap(list.len()) {
+                fail PathFailure.InvalidIndex(i32.wrap(at))
+            }
+            list.insert(usize.wrap(at), v.java_copy())
+            at += 1
+            modified = true
+        }
+        return modified
+    }
+    var size = match elements(c) {
         some(all) => all.len(),
         none => fail PathFailure.ExpectedList(c.copy()),
     }
-    var at: i64 = if index < 0 { i64.wrap(size) + i64(index) + 1 } else { i64(index) }
-    var modified = false
+    var at = insert_place(index, size)
     for v in values {
-        let length = elements(c) ?? List<Tag>()
-        let is_list = match c {
-            Tag.List(_) => true,
-            _ => false,
-        }
         // An array takes only numbers, and doesn't look at the index for anything else.
-        if not is_list and v.int_value() == none {
+        if v.int_value() == none {
             continue
         }
-        if at < 0 or at > i64.wrap(length.len()) {
+        if at < 0 or at > i64.wrap(size) {
             fail PathFailure.InvalidIndex(i32.wrap(at))
         }
-        if is_list {
-            var list = length
-            list.insert(usize.wrap(at), v.java_copy())
-            c = Tag.List(list)
-        } else {
-            c = inserted_number(c, usize.wrap(at), v)
-        }
+        c = inserted_number(c, usize.wrap(at), v)
+        size += 1
         at += 1
         modified = true
     }
     return modified
 }
 
-// The elements of `t` if it's a list, not an array.
-fn list_of(t: Tag) -> List<Tag>? {
-    return match t {
-        Tag.List(items) => some(items.copy()),
-        _ => none,
-    }
+// Where an insert at `index` begins in `size` elements, from the end where it's below 0.
+fn insert_place(index: i32, size: usize) -> i64 {
+    return if index < 0 { i64.wrap(size) + i64(index) + 1 } else { i64(index) }
 }
 
 // Whether `node` is `[]`.
@@ -916,11 +891,6 @@ fn removed_at(t: Tag, k: usize) -> Tag {
             var a = v.copy()
             _ = a.remove(k)
             return Tag.LongArray(a)
-        },
-        Tag.List(v) => {
-            var a = v.copy()
-            _ = a.remove(k)
-            return Tag.List(a)
         },
         _ => return t.copy(),
     }

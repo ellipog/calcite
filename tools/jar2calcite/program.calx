@@ -132,6 +132,8 @@ pub struct Reflected {
     /// The classes whose fields, methods and constructors are written down, by the bits `jrt.meta`
     /// has for each.
     pub kept: SortedMap<i32, i32> = SortedMap()
+    /// Those of the library's of which every field that `fields.txt` has can be asked for.
+    pub whole: Set<i32> = Set()
     /// The classes that have their own line there.
     pub heads: SortedMap<i32, bool> = SortedMap()
     /// The classes an object stream writes and reads.
@@ -202,6 +204,36 @@ pub struct Callable {
     pub is_static: bool
 }
 
+// What a class itself has of a method: whether it gives it, whether what it gives is private, and whether
+// its class file has it for those below, abstract or not.
+struct Own {
+    gives: bool
+    is_private: bool = false
+    is_open: bool = false
+}
+
+// What `Program.has` found so far. It's right as long as no class or method comes to the program.
+struct Had {
+    // The number of each method, by its name and what it takes and gives.
+    methods: Map<String, u64> = Map()
+    // By the method's number, 32 bits up, and the class's.
+    theirs: Map<u64, Own> = Map()
+    answers: Map<u64, bool> = Map()
+    looked_at: Map<i32, bool> = Map()
+}
+
+impl Had {
+    fn method(mut self, name: String, desc: String) -> u64 {
+        let key = "{name}{desc}"
+        if let i = self.methods.get(key) {
+            return i
+        }
+        let i = u64(self.methods.len())
+        self.methods.insert(key, i)
+        return i
+    }
+}
+
 pub struct Program {
     pub lib: Lib
     pub world: World
@@ -240,6 +272,8 @@ pub struct Program {
     /// What `LibClass.comes_with` says over all classes, and which of it the plugin's calls have.
     to_come_up: Set<String> = Set()
     came_up: Set<String> = Set()
+    /// The owners and types `note_types` has looked at.
+    noted: Set<String> = Set()
     /// The static fields' places, by `OWNER.NAME:TYPE`.
     pub statics: Map<String, Place>
     pub fields: Map<String, Place>
@@ -288,6 +322,8 @@ pub struct Program {
     pub waiting_entries: Set<String> = Set()
     /// Whether each of the library's hooks is one that something calls. The rest of `virtuals` always are.
     pub live: List<bool> = []
+    /// How often one of them became that, to see whether there are more by now.
+    pub lives: usize = 0
     /// Those that something calls on a class nothing has named yet, so there's nothing of it to call.
     unnamed: List<usize> = []
     /// The library's functions it gets to, by their nodes in `Lib.reach`, and those that bring it events.
@@ -305,6 +341,8 @@ pub struct Program {
     in_library: bool = false
     function_ids: Map<String, usize>
     virtual_ids: Map<String, usize>
+    /// The places in `virtuals` of the calls to each type's methods.
+    virtuals_of: Map<String, List<usize>> = Map()
     lambda_ids: Map<String, usize>
     needs_setup: Set<i32> = Set()
     queue: List<usize>
@@ -357,7 +395,7 @@ pub fn begin(lib: own Lib, world: own World, mains: List<String>) -> Program ! S
         if not h.is_exact and not h.asks {
             p.virtual_ids.insert("{h.owner}.{h.name}{h.desc}", p.virtuals.len())
         }
-        p.virtuals.push(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy(), is_exact: h.is_exact, is_super: h.is_super, is_field: h.is_field, asks: h.asks, is_abstract: h.is_abstract })
+        p.add_virtual(Virtual { owner: h.owner.copy(), name: h.name.copy(), desc: h.desc.copy(), is_exact: h.is_exact, is_super: h.is_super, is_field: h.is_field, asks: h.asks, is_abstract: h.is_abstract })
         p.live.push(false)
     }
     // The library on its own, for its tests, has all of it.
@@ -551,6 +589,7 @@ impl Program {
     pub fn finish(mut self) {
         self.link_arrays()
         let below = self.below()
+        var looked = Had()
         for (what, (where_at, in_library)) in self.reflected.missed.copy() {
             self.in_library = in_library
             self.miss(what, where_at)
@@ -564,7 +603,7 @@ impl Program {
             if self.is_nobodys(self.virtuals[v]) {
                 continue
             }
-            if let on = self.without(v, below) {
+            if let on = self.without(v, below, mut looked) {
                 self.in_library = in_library
                 let call = self.virtuals[v].copy()
                 self.miss("{call.owner}.{call.name}{call.desc}", if on == call.owner { where_at.copy() } else { "{where_at} on a {on}" })
@@ -575,7 +614,7 @@ impl Program {
             if (v < self.live.len() and not self.live[v]) or call.is_exact or call.asks or call.is_abstract or self.is_nobodys(call) or self.is_declared(owner, call.name, call.desc) {
                 continue
             }
-            let without = self.those_without(v, below)
+            let without = self.those_without(v, below, mut looked)
             if not without.is_empty() {
                 let what = "{call.owner}.{call.name}{call.desc}"
                 let where_at = if let w = self.unsure.find(|u| u.0 == v) { shown(w.1) } else { String("the library") }
@@ -672,8 +711,9 @@ impl Program {
             }
         }
         let below = self.below()
+        var looked = Had()
         for (v, _, in_library) in self.unsure {
-            if not (only_own and in_library) and self.without(v, below) != none {
+            if not (only_own and in_library) and self.without(v, below, mut looked) != none {
                 let call = self.virtuals[v].copy()
                 let what = shown("{call.owner}.{call.name}{call.desc}")
                 if not out.contains(what) {
@@ -1261,18 +1301,22 @@ impl Program {
         if self.live[v] {
             return
         }
-        if self.virtuals[v].is_exact {
+        self.lives += 1
+        let must_be_named = self.lib.hooks[v].is_named or not self.virtuals[v].is_exact
+        if must_be_named and not self.virtuals[v].asks and not self.class_ids.contains(self.virtuals[v].owner) {
+            // Looking for it would bring the whole library it's from along, for no object there can be.
+            if not self.unnamed.contains(v) {
+                self.unnamed.push(v)
+            }
+        } else if self.virtuals[v].is_exact {
             self.live[v] = true
             self.reach_exact(v)
         } else if self.virtuals[v].asks {
             // It calls nothing, so nothing is there for its sake.
             self.live[v] = true
-        } else if self.class_ids.contains(self.virtuals[v].owner) {
+        } else {
             self.live[v] = true
             self.reach_all(v)
-        } else if not self.unnamed.contains(v) {
-            // Looking for it would bring the whole library it's from along, for no object there can be.
-            self.unnamed.push(v)
         }
     }
 
@@ -1474,7 +1518,7 @@ impl Program {
             return v
         }
         let v = self.virtuals.len()
-        self.virtuals.push(Virtual { owner: owner.copy(), name: name.copy(), desc: desc.copy() })
+        self.add_virtual(Virtual { owner: owner.copy(), name: name.copy(), desc: desc.copy() })
         self.virtual_ids.insert(key, v)
         self.reach_all(v)
         return v
@@ -1560,6 +1604,76 @@ impl Program {
             }
         }
         return self.default_of(class, name, desc)
+    }
+
+    // Whether `resolve` gives something, for what asks it of many classes and many calls: `had` keeps what
+    // each class has, so the classes above are looked at once for all those below them.
+    fn has(self, class: i32, method: u64, name: String, desc: String, had: mut Had) -> bool {
+        let key = method << 32 | u64.wrap(class)
+        if let known = had.answers.get(key) {
+            return known
+        }
+        let answer = self.has_anew(class, method, name, desc, mut had)
+        had.answers.insert(key, answer)
+        return answer
+    }
+
+    // `has`, in the order `resolve` looks.
+    fn has_anew(self, class: i32, method: u64, name: String, desc: String, had: mut Had) -> bool {
+        var c = class
+        var library = -1
+        while c >= 0 {
+            let its = self.own_of(c, method, name, desc, mut had)
+            if its.gives and (c == class or not its.is_private) {
+                return true
+            }
+            if library < 0 and is_library(self.classes[usize.wrap(c)].origin) {
+                library = c
+            }
+            c = self.classes[usize.wrap(c)].parent
+        }
+        if library >= 0 and library != class and self.has_default(library, method, name, desc, mut had) {
+            return true
+        }
+        if let Library(k) = self.classes[usize.wrap(class)].origin {
+            if self.lib.classes[k].around >= 0 and self.is_in_jar(class, name, desc) {
+                return true
+            }
+        }
+        return self.has_default(class, method, name, desc, mut had)
+    }
+
+    // Whether `default_of` gives something.
+    fn has_default(self, class: i32, method: u64, name: String, desc: String, had: mut Had) -> bool {
+        var found: List<(i32, bool)> = []
+        for up in self.classes[usize.wrap(class)].above {
+            let its = self.own_of(up, method, name, desc, mut had)
+            let counts = match self.classes[usize.wrap(up)].origin {
+                Plugin(_) => self.classes[usize.wrap(up)].is_interface and its.is_open,
+                _ => its.gives,
+            }
+            if counts {
+                found.push((up, its.gives))
+            }
+        }
+        return found.any(|f| f.1 and not found.any(|other| other.0 != f.0 and self.is_a(other.0, f.0)))
+    }
+
+    // What the class itself has of the method.
+    fn own_of(self, class: i32, method: u64, name: String, desc: String, had: mut Had) -> Own {
+        let key = method << 32 | u64.wrap(class)
+        if let known = had.theirs.get(key) {
+            return known
+        }
+        let t = self.found_in(class, name, desc)
+        var its = Own { gives: not is_nothing(t), is_private: self.flags_of(t) & ACC_PRIVATE != 0 }
+        if let Plugin(k) = self.classes[usize.wrap(class)].origin {
+            if let m = self.files[k].find_method(name, desc) {
+                its.is_open = self.files[k].methods[m].flags & (ACC_PRIVATE | ACC_STATIC) == 0
+            }
+        }
+        had.theirs.insert(key, its)
+        return its
     }
 
     // Whether one of the interfaces a class has from a jar has the method.
@@ -2121,6 +2235,11 @@ impl Program {
 
     // Keeps which of the names in `LibClass.comes_with` a call has.
     fn note_types(mut self, owner: String, desc: String) {
+        let key = "{owner} {desc}"
+        if self.noted.contains(key) {
+            return
+        }
+        self.noted.insert(key)
         for w in self.to_come_up {
             if not self.came_up.contains(w) and (owner.starts_with(w) or desc.contains("L{w}")) {
                 self.came_up.insert(w.copy())
@@ -2198,16 +2317,17 @@ impl Program {
     // the method. The library's own objects can be behind any of its types, and one of them that has
     // it is enough. Only once every class the plugin makes is known. Gives the class that lacks it, or the
     // type itself where none has it.
-    fn without(self, v: usize, below: List<List<i32>>) -> String? {
+    fn without(self, v: usize, below: List<List<i32>>, had: mut Had) -> String? {
         let call = self.virtuals[v].copy()
         let owner = self.class_ids.get(call.owner) else return some(call.owner.copy())
+        let method = had.method(call.name, call.desc)
         // `jrt.proxies` answers for every method of an interface that a proxy or an annotation has.
         var is_answered = self.is_proxied(owner)
         for id in below[usize.wrap(owner)] {
             if not self.can_be(id) {
                 continue
             }
-            if not is_nothing(self.resolve(id, call.name, call.desc)) {
+            if self.has(id, method, call.name, call.desc, mut had) {
                 is_answered = true
             } else if self.classes[usize.wrap(id)].made {
                 return some(self.classes[usize.wrap(id)].name.copy())
@@ -2243,22 +2363,30 @@ impl Program {
     // The library's classes that can be behind the call `v` and have nothing for it. One with others of the
     // library's below it that can be there is most often abstract, and those have what it has, so only they're
     // looked at.
-    fn those_without(self, v: usize, below: List<List<i32>>) -> List<String> {
+    fn those_without(self, v: usize, below: List<List<i32>>, had: mut Had) -> List<String> {
         let call = self.virtuals[v].copy()
+        let method = had.method(call.name, call.desc)
         var out: List<String> = []
         for id in below[usize.wrap(self.class_ids[call.owner])] {
-            let c = self.classes[usize.wrap(id)].copy()
-            if c.is_interface or not is_library(c.origin) or not self.is_there(id) or self.is_never(id) {
-                continue
-            }
-            if below[usize.wrap(id)].any(|k| k != id and is_library(self.classes[usize.wrap(k)].origin) and self.can_be(k)) {
-                continue
-            }
-            if is_nothing(self.resolve(id, call.name, call.desc)) {
-                out.push(c.name.replace("/", "."))
+            if self.is_looked_at(id, below, mut had) and not self.has(id, method, call.name, call.desc, mut had) {
+                out.push(self.classes[usize.wrap(id)].name.replace("/", "."))
             }
         }
         return out
+    }
+
+    // Whether `those_without` looks at the class, which is the same for every call.
+    fn is_looked_at(self, id: i32, below: List<List<i32>>, had: mut Had) -> bool {
+        if let known = had.looked_at.get(id) {
+            return known
+        }
+        let i = usize.wrap(id)
+        var answer = not self.classes[i].is_interface and is_library(self.classes[i].origin) and self.is_there(id) and not self.is_never(id)
+        if answer {
+            answer = not below[i].any(|k| k != id and is_library(self.classes[usize.wrap(k)].origin) and self.can_be(k))
+        }
+        had.looked_at.insert(id, answer)
+        return answer
     }
 
     /// Whether a listener's method for `event` may wait, as it's called on a thread of its own.
@@ -2350,7 +2478,22 @@ impl Program {
 
     /// The names and types of the methods that something calls as those of `owner`, whatever class the object has.
     pub fn calls_as(self, owner: String) -> List<(String, String)> {
-        return self.virtuals.filter(|v| v.owner == owner and not (v.is_exact or v.is_field or v.asks)).map(|v| (v.name.copy(), v.desc.copy()))
+        var out: List<(String, String)> = []
+        let places = self.virtuals_of.find(owner) else return out
+        for i in places {
+            if not (self.virtuals[i].is_exact or self.virtuals[i].is_field or self.virtuals[i].asks) {
+                out.push((self.virtuals[i].name.copy(), self.virtuals[i].desc.copy()))
+            }
+        }
+        return out
+    }
+
+    fn add_virtual(mut self, v: own Virtual) {
+        if not self.virtuals_of.contains(v.owner) {
+            self.virtuals_of.insert(v.owner.copy(), [])
+        }
+        self.virtuals_of[v.owner].push(self.virtuals.len())
+        self.virtuals.push(v)
     }
 
     /// The number of `java.lang.Object`.
@@ -2368,8 +2511,7 @@ impl Program {
 
     /// Whether something calls a method on what's a `class`, by that name.
     pub fn has_calls_to(self, class: i32) -> bool {
-        let name = self.classes[usize.wrap(class)].name.copy()
-        return self.virtuals.any(|v| v.owner == name)
+        return self.virtuals_of.contains(self.classes[usize.wrap(class)].name)
     }
 
     /// The class one of the plugin's classes is in, by what its class file says. One that says it's in

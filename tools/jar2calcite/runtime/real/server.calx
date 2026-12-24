@@ -13,7 +13,7 @@ import jrt.leavings
 import jrt.outside.{Comeback, LineRan, Place, Uuid}
 import jrt.players.{Who, forget, player_ref}
 import jrt.plugin_events.{tell_reloaded}
-import jrt.plugins.{Moved, enable_all, shut_down}
+import jrt.plugins.{Moved, enable_again, enable_all, shut_down}
 import jrt.plugins
 import jrt.vm.{SPARE_BYTES, Vm}
 import jrt.wire.{component_bytes, component_json}
@@ -118,6 +118,7 @@ fn take(token: u64) -> Machine? {
     var m = unsafe { Global<Machine>.take() } else return none
     m.vm.host.begin(token, false)
     if let hand_on = m.vm.host.packets.hands_on { hand_on(mut m.vm.host.packets) }
+    m.vm.host.show_rest()
     // Whatever an exception left it at.
     m.vm.back(0)
     return some(m)
@@ -159,11 +160,12 @@ pub fn lend_for_packet(token: u64, part: fn(mut Vm, u64), n: u64) -> i32 {
     return STATUS_OK
 }
 
-fn begin_plugin(m: mut Machine) {
+// `again` if the server was running before, so it isn't its start the plugin hears of.
+fn begin_plugin(m: mut Machine, again: bool) {
     m.begun = true
     m.put_away = false
     m.handed = false
-    enable_all(mut m.vm)
+    if again { enable_again(mut m.vm) } else { enable_all(mut m.vm) }
 }
 
 // Whoever a hot restart carried over comes in.
@@ -186,7 +188,7 @@ pub fn lifecycle(token: u64, event: u32) -> i32 {
         }
     }
     if event == EVENT_SERVER_STARTED and not m.begun {
-        begin_plugin(mut m)
+        begin_plugin(mut m, false)
         // The server takes those a hot restart carries over in first, and nobody else is here yet.
         m.welcomes = true
     }
@@ -226,7 +228,7 @@ pub fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 fn reloaded(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
     if not m.begun or m.put_away {
-        begin_plugin(mut m)
+        begin_plugin(mut m, true)
     }
     put(token, m)
     return STATUS_OK
@@ -241,7 +243,7 @@ fn tick(token: u64) -> i32 {
     }
     // The server started before this plugin was there, or goes on with it after a reload failed.
     if m.put_away or (not m.begun and m.ticks > 1) {
-        begin_plugin(mut m)
+        begin_plugin(mut m, true)
     }
     welcome(mut m)
     m.vm.host.send_on()
@@ -308,7 +310,7 @@ fn command(token: u64) -> i32 {
     var m = take(token) else return STATUS_OK
     if m.handed {
         // A hot restart failed, and this comes before the first tick after it.
-        begin_plugin(mut m)
+        begin_plugin(mut m, true)
         welcome(mut m)
     }
     var who = Who.Console
@@ -539,7 +541,7 @@ pub fn player_teleport(token: u64, id: u32) -> i32 {
         if let from = m.vm.host.place_of(who) {
             let world = m.vm.host.world_of(e.get<u64>("to_world") ?? 0) ?? from.world.copy()
             let at = numbers(e.fields.find("to")?.copy() ?? Tag.End) ?? (from.x, from.y, from.z)
-            let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: from.yaw, pitch: from.pitch }
+            let to = Place { world: world, x: at.0, y: at.1, z: at.2, yaw: e.get<f32>("yaw") ?? from.yaw, pitch: e.get<f32>("pitch") ?? from.pitch }
             let cause = e.get<i32>("cause") ?? -1
             // The plugin's own have told its listeners already, as it asked for them.
             let is_own = u32.wrap(cause) == TELEPORT_CAUSE_PLUGIN and m.vm.host.is_own_teleport(who, to)
@@ -550,6 +552,7 @@ pub fn player_teleport(token: u64, id: u32) -> i32 {
                 }
                 let now = plugins.player_teleport(mut m.vm, who, from, to, if gate != none { "END_GATEWAY" } else { cause_name(cause, from.world, to.world) }, gate)
                 status = moved(token, m, now, to, "to", "to_world")
+                if status >= 0 and not now.is_cancelled { status = turned(token, now.to, to) }
             }
         }
     }
@@ -576,6 +579,19 @@ fn moved(token: u64, m: Machine, now: Moved, to: Place, at: str, world: str) -> 
     return STATUS_OK
 }
 
+// The same for how they look there.
+fn turned(token: u64, now: Place, to: Place) -> i32 {
+    for (field, was, looks) in [("yaw", to.yaw, now.yaw), ("pitch", to.pitch, now.pitch)] {
+        if looks != was {
+            let status = change(token, field, Tag.Float(looks))
+            if status < 0 {
+                return status
+            }
+        }
+    }
+    return STATUS_OK
+}
+
 pub fn player_respawn(token: u64, id: u32) -> i32 {
     let (kept, e) = heard(token, id) else return STATUS_OK
     var m = kept
@@ -588,11 +604,7 @@ pub fn player_respawn(token: u64, id: u32) -> i32 {
         let how = Comeback { is_bed: kind == "bed", is_anchor: kind == "anchor", is_missing: e.get<bool>("missing") ?? false, ends: e.get<bool>("ends") ?? false }
         let now = plugins.player_respawn(mut m.vm, who, to, how)
         status = moved(token, m, Moved { is_cancelled: false, to: now.copy() }, to, "at", "world")
-        for (field, was, turned) in [("yaw", to.yaw, now.yaw), ("pitch", to.pitch, now.pitch)] {
-            if status >= 0 and turned != was {
-                status = change(token, field, Tag.Float(turned))
-            }
-        }
+        if status >= 0 { status = turned(token, now, to) }
     }
     put(token, m)
     return status

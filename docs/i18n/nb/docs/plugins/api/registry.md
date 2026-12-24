@@ -73,7 +73,7 @@ Alle advancements som finnes, også de som bare gir oppskrifter.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 518 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+| 518 | 1.24 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -87,7 +87,7 @@ Hva en advancement er: hvordan den vises, hvor den er i treet sitt og hva som sk
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 519 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+| 519 | 1.24 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -105,7 +105,7 @@ Legger til en oppskrift mens serveren kjører. Den er der til `/reload`, en omst
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 540 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 540 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -124,7 +124,7 @@ Tar bort en oppskrift til `/reload` eller en omstart, også en fra en datapakke.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 541 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 541 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -142,7 +142,7 @@ Setter oppskriftene tilbake slik datapakkene har dem, eller tar bort alle.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 542 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 542 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -160,7 +160,7 @@ ID-en til hver oppskrift, i rekkefølgen serveren prøver dem.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 543 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+| 543 | 1.24 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -174,7 +174,7 @@ En oppskrift, slik `recipe_add` tar imot den. `not_found` hvis oppskriften ikke 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 544 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+| 544 | 1.24 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -192,7 +192,7 @@ Det et håndverksrutenett ville laget, uten å lage det. Den bruker oppskriftene
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 545 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+| 545 | 1.24 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -212,7 +212,7 @@ Legger til en advancement mens serveren kjører. Resten av kallet kan lese den o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 645 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 645 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -232,7 +232,7 @@ Tar en advancement ut av det verdenen beholder for `advancement_load`. Som i Pap
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 646 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 646 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -250,7 +250,7 @@ Legger til en blanding for bryggestativer mens serveren kjører. Den bruker én 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 700 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 700 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -269,7 +269,7 @@ Tar bort en blanding igjen. `not_found` hvis blandingen ikke finnes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 701 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 701 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -287,10 +287,47 @@ Tar bort alle blandinger plugins har lagt til.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 702 | 1.23 | server | `world_write` | `core` | versjonsuavhengig |
+| 702 | 1.24 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 ```
 
 Returnerer 0 når kallet lykkes.
+
+## data_pack_file
+
+Legger en fil i pluginens egen datapakke, som lastes etter verdenens pakker og pluginens `data`-mappe. Den kan legge til i alle registre og tagger i alle navnerom, og endre det spillet har. Pakken lages på nytt hver gang pluginen lastes, så gi alle filene hver gang. Mens serveren kjører, kan pluginen bare lastes på nytt hvis den gir de samme filene. `bad_argument` hvis banen eller JSON-en er feil, med grunnen i `last_error`. `denied` uten rettigheten `console` for det som kan kjøre kommandoer: `function`, `structure`, `worldgen`, `trial_spawner` og tagger for funksjoner. Hvis pakken ikke kan leses når serveren starter, slår serveren av pluginen og starter uten den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 703 | 1.24 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `path` | `str` | Filens bane i pakken, som `data/my_plugin/enchantment/zap.json`. En overlay-mappe kan stå foran `data`, og `pack.mcmeta` er også en fil. |
+| `contents` | `bytes` | Innholdet i filen, høyst 16 MiB. |
+
+Returnerer 0 når kallet lykkes.
+
+## data_pack_read
+
+Leser JSON-filene i en mappe i datapakkene som lastes, før verdenen gjør det: Minecrafts egen pakke, verdenens, og dem fra pluginene som er lastet før denne. Det denne pluginen gir, er ikke der ennå. `bad_argument` hvis det ikke er en mappe en pakke kan ha.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 704 | 1.24 | global, bare i innlastingsfasen | `registries` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `folder` | `str` | Mappen i hvert navnerom, som `tags/item` eller `enchantment`. Mappene i den teller også. |
+
+Resultat: `bytes`. En NBT-compound med en liste for hver fils ID: filen slik hver pakke har den, som en byte-array, den laveste pakkens først.

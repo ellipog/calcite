@@ -55,7 +55,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
 | `world_open(name, settings)` | 在调用等待期间打开任意命名空间中的世界，不存在时会创建它。句柄立即可用。 | 世界已经打开或正在打开时为 `conflict`。`bad_argument` 与 `world_create` 相同。无法创建或读取时为 `io_error`。在加载期间、服务调用中，以及正在对世界做其他工作时（例如方块自行变化的事件中）为 `wrong_phase`。在原生插件中，以及录制或回放输入时为 `unsupported`。 |
-| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。同一调用送往其他世界的玩家会先离开它。 | 世界里有玩家时为 `conflict`。服务器自己的世界为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_close(world, save)` | 在调用等待期间关闭一个由插件打开的世界。没有 `save` 时，上次保存之后的更改会被丢弃。同一调用送往其他世界的玩家会先离开它。 | 世界里有玩家时为 `conflict`。主世界，以及插件没有 `whole_world` 时服务器自己的下界和末地，为 `denied`。无法保存时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_remove(name)` | 在调用等待期间删除一个未打开的世界的文件夹。 | 世界已打开或正在打开，或其文件夹中有另一个世界或链接时为 `conflict`。主世界，以及插件没有 `whole_world` 时不是由服务器创建的文件夹，为 `denied`。不存在时为 `not_found`。磁盘出错时为 `io_error`。其他情况与 `world_open` 相同。 |
+| `world_clone(from, to)` | 在调用等待期间把一个世界连同区块、生物、数据和设置复制为新的名称。用 `world_open` 打开副本。已打开的世界会先保存。 | 新名称已被使用时为 `conflict`。其他情况与 `world_remove` 相同。 |
 
 `settings` 是一个 NBT 复合标签：
 
@@ -68,7 +70,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
 
-`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。它还支持另外五个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同；`minecraft:debug` 会生成包含所有方块状态的世界。`biome` 是使用噪声设置的世界中唯一生物群系的 ID。`structures` 是一个字节，为 0 时世界中没有结构。`temporary` 是一个字节，为 1 时世界会在关闭时删除，若服务器崩溃则在下次启动时删除，并且 `world_load` 和 `world_unload` 都不会通知它。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形；`world_look` 用 `spawn` 给出它。
+`world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。这些设置保存在该世界的 `data/minecraft/world_gen_settings.dat` 中，因此插件在世界关闭期间对它的修改会生效。它还支持另外六个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同；`minecraft:debug` 会生成包含所有方块状态的世界。`biome` 是使用噪声设置的世界中唯一生物群系的 ID。复合标签 `stem` 包含世界的 `type` 和 `generator`，格式与数据包中的维度相同，用来代替 `dimension_type`、`generator` 和 `flat`。`structures` 是一个字节，为 0 时世界中没有结构。`temporary` 是一个字节，为 1 时世界会在关闭时删除，若服务器崩溃则在下次启动时删除，并且 `world_load` 和 `world_unload` 都不会通知它。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形；`world_look` 用 `spawn` 给出它。
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -166,7 +168,28 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## 规则、时间和天气 {#rules-time-and-weather}
 
-以下调用也在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
+以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.23 加入。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs` 时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+
+两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
+
+```calx
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.worlds.{is_night, rule_on}
+
+fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
+    let state = try ctx.world_state(world)
+    return is_night(state) and state.difficulty != 0 and try rule_on(ctx, world, "spawn_mobs")
+}
+```
+
+其中任何一项改变时，[`"world_state_change"` 和 `"game_rule_change"`](events.md#world) 会通知插件。
+
+更改它们的调用在全局实例中运行，适用于任何已加载的世界，需要 `world_write`，并在调用成功后的刻屏障处应用：
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |

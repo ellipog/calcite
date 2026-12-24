@@ -7,7 +7,7 @@ import jrt.data.{Data}
 import jrt.mirrors.{elements}
 import jrt.object.{hash_of, identity_hash, is_same, same, text_of}
 import jrt.table.{Table}
-import jrt.vm.{MESSAGE, Vm, absent, char_text}
+import jrt.vm.{Constants, MESSAGE, Vm, absent, char_text}
 import std.java.math as jm
 
 // The rest of `java.lang`: `Object`'s other methods, `Objects`, `Enum`, `Math`, `System` and `Runtime`.
@@ -171,6 +171,7 @@ pub fn library_enum(vm: mut Vm, class: i32, ordinal: i32, name: String) -> Ref {
     let text = vm.new_text(name.copy())
     vm.put_r(made, 0, text)
     vm.put_i(made, 0, ordinal)
+    _ = vm.enums.remove(class)
     if let Table(t) = mut vm.objects[holder.page()].value[holder.slot()].data {
         _ = t.insert(hash, NULL, made, false)
     }
@@ -181,6 +182,11 @@ pub fn library_enum(vm: mut Vm, class: i32, ordinal: i32, name: String) -> Ref {
 pub fn enum_init(vm: mut Vm, this: Ref, name: Ref, ordinal: i32) {
     vm.put_r(this, 0, name)
     vm.put_i(this, 0, ordinal)
+    // A constant with a body has a class of its own, below its enum's.
+    let class = vm.class_at(this)
+    let above = vm.classes[usize.wrap(class)].parent
+    _ = vm.enums.remove(class)
+    _ = vm.enums.remove(above)
 }
 
 //@ java/lang/Enum.name()Ljava/lang/String;
@@ -239,12 +245,12 @@ fn librarys_own(vm: mut Vm, class: i32, name: str) -> i32? {
 /// used it yet.
 pub fn all_constants(vm: mut Vm, class: i32) -> List<Ref>? ! Thrown {
     if class < FIRST_PLUGIN_CLASS {
-        let code = librarys_own(mut vm, class, "values") else return none
+        let code = librarys_own(mut vm, class, "$values") ?? librarys_own(mut vm, class, "values") else return none
         let call = vm.call_member
         let array = try call(mut vm, code, NULL, [], [])
         return some(try elements(vm, array))
     }
-    let made = enum_constants(vm, class)
+    let made = try kept_constants(mut vm, class)
     if not made.is_empty() and not is_made_singly(vm, class, vm.peek_i(made[0], 0)) {
         return some(made)
     }
@@ -252,7 +258,26 @@ pub fn all_constants(vm: mut Vm, class: i32) -> List<Ref>? ! Thrown {
     if not (try set_up(mut vm, class)) {
         return none
     }
-    return some(enum_constants(vm, class))
+    return some(try kept_constants(mut vm, class))
+}
+
+// `enum_constants`, looked for once: going through every object for each `valueOf` takes minutes in a
+// plugin that reads a few thousand names.
+fn kept_constants(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
+    if let had = vm.enums.find(class) {
+        return had.all.copy()
+    }
+    let all = enum_constants(vm, class)
+    // One that's made and hasn't got its name yet: the enum isn't through with its constants.
+    if all.is_empty() or all.any(|o| vm.peek_r(o, 0) == NULL) {
+        return all
+    }
+    var by_name: Map<String, Ref> = Map()
+    for o in all {
+        by_name.insert(try vm.text(vm.peek_r(o, 0)), o)
+    }
+    vm.enums.insert(class, Constants { all: all.copy(), by_name: by_name })
+    return all
 }
 
 // Whether `library_enum` made this constant, so others of its enum may not be there yet.
@@ -294,9 +319,15 @@ pub fn enum_value_of(vm: mut Vm, of: Ref, name: Ref) -> Ref ! Thrown {
         fail vm.raise(NO_SUCH_METHOD_ERROR, message)
     }
     let wanted = try vm.text(name)
+    if let had = vm.enums.find(class) {
+        if let c = had.by_name.get(wanted) {
+            return c
+        }
+    }
     let all = (try all_constants(mut vm, class)) else return try absent<Ref>(mut vm, "java/lang/Enum.valueOf of an enum nothing has used yet")
     for c in all {
-        if (try vm.text(vm.peek_r(c, 0))) == wanted {
+        let its = vm.peek_r(c, 0)
+        if its != NULL and (try vm.text(its)) == wanted {
             return c
         }
     }

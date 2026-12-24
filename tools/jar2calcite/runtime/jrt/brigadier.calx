@@ -2,9 +2,9 @@ module jrt.brigadier
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{quoted}
-import jrt.classes.{BASIC_COMMAND_WRAPPER, BOOT_CONTEXT, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_MAP, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
+import jrt.classes.{BASIC_COMMAND_WRAPPER, BOOT_CONTEXT, BOOT_EVENT_TYPE, BOOT_HANDLERS, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_MAP, MESSAGE_SERIALIZER, NULL_COMMAND_SENDER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
 import jrt.command_checks.{NODE, OWN_NODES, check_command}
-import jrt.command_map.{ABOUT, ALIASES, FIRST, REGISTERED, get_known, register, server_map}
+import jrt.command_map.{ABOUT, ALIASES, FIRST, NAME, REGISTERED, USAGE, get_known, register, server_map}
 import jrt.commands.{init_named}
 import jrt.component.{like}
 import jrt.data.{Data}
@@ -13,6 +13,7 @@ import jrt.events.{full_name}
 import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, named_in, need, need_there, text_list, texts_in}
 import jrt.legacy.{plain_serialize, plain_text}
 import jrt.locations.{new_location, spot}
+import jrt.maps.{pairs_of}
 import jrt.object.{new_table, table_entries, table_put, table_remove}
 import jrt.outside.{Completed}
 import jrt.permissions.{allowed}
@@ -121,6 +122,17 @@ pub fn register_handler(vm: mut Vm, this: Ref, handler: Ref) ! Thrown {
         let called = try vm.text(vm.peek_r(kind, 0))
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "You cannot register the lifecycle event '{called}' on {name}")
     }
+    // `jrt.boot_events` tells it, once every bootstrapper has run.
+    if vm.class_at(kind) == BOOT_EVENT_TYPE {
+        let holder = vm.single(BOOT_HANDLERS)
+        if vm.peek_r(holder, 0) == NULL {
+            let made = vm.new_list([])
+            vm.put_r(holder, 0, made)
+        }
+        let all = vm.peek_r(holder, 0)
+        add_to(mut vm, all, handler)
+        return
+    }
     let event = try vm.text(vm.peek_r(kind, 1))
     vm.host.log("WARN", "{name} waits for the event {event}, which doesn't come on Calcite. What it would do then isn't done")
 }
@@ -159,7 +171,8 @@ pub fn cause(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 /// Whether the event that gave it is over, when Paper takes no more commands. Incendo's cloud, a library for commands,
-/// turns this off by reflection while it registers some later, and back on after it. Here they're taken either way.
+/// turns this off by reflection while it registers some later, and back on after it. Here the calls that say whose the
+/// command is take one either way.
 //@ calcite/PaperCommands.invalid:Z
 pub fn is_over(vm: Vm, this: Ref) -> bool ! Thrown {
     return (try vm.get_i(this, IS_OVER)) != 0
@@ -383,6 +396,8 @@ fn plugin_name(vm: Vm, plugin: Ref) -> String ! Thrown {
 fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, aliases: List<String>) -> List<String> ! Thrown {
     let text = vm.new_text(name.copy())
     try init_named(mut vm, command, text)
+    vm.put_r(command, USAGE, NULL)
+    vm.put_r(command, OWNER, plugin)
     if about != NULL {
         vm.put_r(command, ABOUT, about)
     }
@@ -402,7 +417,10 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
     let second = try new_name(mut vm, command, names[0])
     _ = try table_put(mut vm, known_ones, whole, second)
     var others: List<String> = []
+    // Those it says it has: one it has only with the plugin's name before it isn't among them.
+    var said: List<String> = []
     for a in aliases {
+        var has_plain = false
         for n in [a.copy(), "{owner}:{a}"] {
             let key = n.to_lower_root()
             if named_in(vm, known_ones, key) != NULL {
@@ -412,10 +430,14 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
             let other = try new_name(mut vm, command, n)
             _ = try table_put(mut vm, known_ones, held, other)
             others.push(n.copy())
+            has_plain = has_plain or n == a
+            if has_plain { said.push(n.copy()) }
         }
     }
-    let given = text_list(mut vm, others)
-    vm.put_r(command, ALIASES, given)
+    for c in [command, second] {
+        let given = text_list(mut vm, said)
+        vm.put_r(c, ALIASES, given)
+    }
     names.extend(others)
     return names
 }
@@ -426,7 +448,8 @@ fn new_name(vm: mut Vm, command: Ref, name: String) -> Ref ! Thrown {
     let o = vm.new_object(class)
     let text = vm.new_text(name.copy())
     try init_named(mut vm, o, text)
-    for at in [ABOUT, NODE] {
+    vm.put_r(o, USAGE, NULL)
+    for at in [ABOUT, NODE, OWNER] {
         let its = vm.peek_r(command, at)
         vm.put_r(o, at, its)
     }
@@ -474,9 +497,29 @@ fn alias_texts(vm: mut Vm, aliases: Ref) -> List<String> ! Thrown {
     return if aliases == NULL { [] } else { try texts_in(mut vm, aliases) }
 }
 
+// The plugin whose handler runs. Once the event's over it's nobody's turn, as recorded on Paper 26.4.1.
+fn whose_turn(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let plugin = try vm.get_r(this, 1)
+    if plugin == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "No lifecycle owner context is set")
+    }
+    return plugin
+}
+
+// Aliases a plugin gives itself, which it can't leave out with a null, as recorded on Paper 26.4.1.
+fn need_aliases(vm: mut Vm, aliases: Ref) ! Thrown {
+    if aliases == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Collection.size()\" because \"aliases\" is null") }
+}
+
+fn plain_register(vm: mut Vm, this: Ref, node: Ref, about: Ref) -> Ref ! Thrown {
+    let plugin = try whose_turn(mut vm, this)
+    return try register_for(mut vm, plugin, node, about, NULL)
+}
+
 //@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/lang/String;Ljava/util/Collection;)Ljava/util/Set;
 pub fn register_node(vm: mut Vm, this: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
-    let plugin = try vm.get_r(this, 1)
+    let plugin = try whose_turn(mut vm, this)
+    try need_aliases(mut vm, aliases)
     return try register_for(mut vm, plugin, node, about, aliases)
 }
 
@@ -489,12 +532,12 @@ fn register_for(vm: mut Vm, plugin: Ref, node: Ref, about: Ref, aliases: Ref) ->
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;)Ljava/util/Set;
 pub fn register_only(vm: mut Vm, this: Ref, node: Ref) -> Ref ! Thrown {
-    return try register_node(mut vm, this, node, NULL, NULL)
+    return try plain_register(mut vm, this, node, NULL)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/lang/String;)Ljava/util/Set;
 pub fn register_about(vm: mut Vm, this: Ref, node: Ref, about: Ref) -> Ref ! Thrown {
-    return try register_node(mut vm, this, node, about, NULL)
+    return try plain_register(mut vm, this, node, about)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/util/Collection;)Ljava/util/Set;
@@ -509,16 +552,31 @@ fn plugin_of_meta(vm: mut Vm, this: Ref, meta: Ref) -> Ref ! Thrown {
             return p
         }
     }
-    return try vm.get_r(this, 1)
+    return try whose_turn(mut vm, this)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Lio/papermc/paper/plugin/configuration/PluginMeta;Lcom/mojang/brigadier/tree/LiteralCommandNode;Ljava/lang/String;Ljava/util/Collection;)Ljava/util/Set;
 pub fn register_as(vm: mut Vm, this: Ref, meta: Ref, node: Ref, about: Ref, aliases: Ref) -> Ref ! Thrown {
     let plugin = try plugin_of_meta(mut vm, this, meta)
+    try need_aliases(mut vm, aliases)
     return try register_for(mut vm, plugin, node, about, aliases)
 }
 
 // A `BasicCommand`, which has the words of its line as an executor does.
+
+/// The place of the plugin that a command of either kind is from.
+const OWNER: usize = 11
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.getPlugin()Lorg/bukkit/plugin/Plugin;
+//@ calcite/BasicCommandWrapper.getPlugin()Lorg/bukkit/plugin/Plugin;
+pub fn command_plugin(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OWNER)
+}
+
+fn plain_basic(vm: mut Vm, this: Ref, label: Ref, about: Ref, basic: Ref) -> Ref ! Thrown {
+    let plugin = try whose_turn(mut vm, this)
+    return try add_basic(mut vm, plugin, label, about, NULL, basic)
+}
 
 fn add_basic(vm: mut Vm, plugin: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
     try vm.not_null(basic)
@@ -532,18 +590,19 @@ fn add_basic(vm: mut Vm, plugin: Ref, label: Ref, about: Ref, aliases: Ref, basi
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
 pub fn register_basic(vm: mut Vm, this: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
-    let plugin = try vm.get_r(this, 1)
+    let plugin = try whose_turn(mut vm, this)
+    try need_aliases(mut vm, aliases)
     return try add_basic(mut vm, plugin, label, about, aliases, basic)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
 pub fn register_basic_only(vm: mut Vm, this: Ref, label: Ref, basic: Ref) -> Ref ! Thrown {
-    return try register_basic(mut vm, this, label, NULL, NULL, basic)
+    return try plain_basic(mut vm, this, label, NULL, basic)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/lang/String;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
 pub fn register_basic_about(vm: mut Vm, this: Ref, label: Ref, about: Ref, basic: Ref) -> Ref ! Thrown {
-    return try register_basic(mut vm, this, label, about, NULL, basic)
+    return try plain_basic(mut vm, this, label, about, basic)
 }
 
 //@ io/papermc/paper/command/brigadier/Commands.register(Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
@@ -554,6 +613,7 @@ pub fn register_basic_aliases(vm: mut Vm, this: Ref, label: Ref, aliases: Ref, b
 //@ io/papermc/paper/command/brigadier/Commands.register(Lio/papermc/paper/plugin/configuration/PluginMeta;Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Lio/papermc/paper/command/brigadier/BasicCommand;)Ljava/util/Set;
 pub fn register_basic_as(vm: mut Vm, this: Ref, meta: Ref, label: Ref, about: Ref, aliases: Ref, basic: Ref) -> Ref ! Thrown {
     let plugin = try plugin_of_meta(mut vm, this, meta)
+    try need_aliases(mut vm, aliases)
     return try add_basic(mut vm, plugin, label, about, aliases, basic)
 }
 
@@ -655,8 +715,11 @@ pub fn source_executor(vm: Vm, this: Ref) -> Ref ! Thrown {
 
 //@ io/papermc/paper/command/brigadier/CommandSourceStack.getLocation()Lorg/bukkit/Location;
 //@ com/destroystokyo/paper/brigadier/BukkitBrigadierCommandSource.getBukkitLocation()Lorg/bukkit/Location;
-pub fn source_location(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, WHERE)
+pub fn source_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_r(this, WHERE)
+    // Nobody is nowhere.
+    if at == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"net.minecraft.world.level.Level.getWorld()\" because \"level\" is null") }
+    return at
 }
 
 //@ com/destroystokyo/paper/brigadier/BukkitBrigadierCommandSource.getBukkitWorld()Lorg/bukkit/World;
@@ -707,6 +770,34 @@ fn line_of(vm: mut Vm, this: Ref, label: Ref, args: Ref) -> (Ref, String) ! Thro
         line.push_str(try vm.text(try vm.load_r(args, i)))
     }
     return (own_one, line)
+}
+
+// How a command is used, which is read out of its tree each time it's asked for unless it was given one: what's under
+// it goes in a line each, but for what its requirement keeps from a sender who's nobody. As recorded on Paper 26.4.1.
+
+//@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.getUsage()Ljava/lang/String;
+pub fn node_usage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, USAGE)
+    if given != NULL { return given }
+    let node = vm.peek_r(this, NODE)
+    let name = try vm.text(vm.peek_r(this, NAME))
+    let commands = vm.single(PAPER_COMMANDS)
+    let own_one = try dispatcher(mut vm, commands)
+    let nobody = vm.new_object(COMMAND_SOURCE)
+    let sender = vm.single(NULL_COMMAND_SENDER)
+    vm.put_r(nobody, SENDER, sender)
+    let ways = try (vm.hooks.dispatcher_usage)(mut vm, own_one, node, nobody)
+    var lines: List<String> = []
+    for (_, way) in try pairs_of(mut vm, ways) { lines.push("{name} {try vm.text(way)}") }
+    return vm.new_text(if lines.is_empty() { name } else { lines.join("\n") })
+}
+
+//@ calcite/BasicCommandWrapper.getUsage()Ljava/lang/String;
+pub fn basic_usage(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let given = try vm.get_r(this, USAGE)
+    if given != NULL { return given }
+    let name = try vm.text(vm.peek_r(this, NAME))
+    return vm.new_text("{name} [<args>]")
 }
 
 //@ io/papermc/paper/command/brigadier/PluginVanillaCommandWrapper.testPermissionSilent(Lorg/bukkit/command/CommandSender;)Z

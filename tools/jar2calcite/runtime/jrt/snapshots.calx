@@ -2,10 +2,11 @@ module jrt.snapshots
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bodies.{Unborn, merged, place_tags, tag_of, tag_uuid, uuid_tag}
-import jrt.classes.{CRAFT_ENTITY_FACTORY, CRAFT_ENTITY_SNAPSHOT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION}
+import jrt.classes.{ARMOR_STAND, CRAFT_PLAYER, CRAFT_ENTITY_FACTORY, CRAFT_ENTITY_SNAPSHOT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LIVING_ENTITY, NULL_POINTER_EXCEPTION}
 import jrt.entities.{info, kind_of, uuid_of, value}
 import jrt.entity_host.{mount, move_to}
 import jrt.entity_kinds.{type_ref}
+import jrt.entity_links.{riders as on_it}
 import jrt.enums_bukkit.{entity_type_of}
 import jrt.game.{need}
 import jrt.ids.{random_uuid}
@@ -15,7 +16,7 @@ import jrt.object.{text_of}
 import jrt.outside.{Place, Uuid}
 import jrt.players.{entity_ref}
 import jrt.slots.{stack_of}
-import jrt.traits.{born_with}
+import jrt.traits.{born_with, with_saved}
 import jrt.vm.{Vm}
 import jrt.world_entities.{spawn_one}
 import jrt.worlds.{id_of}
@@ -38,7 +39,9 @@ pub fn snapshot_of(vm: mut Vm, tag: Tag) -> Ref {
 pub fn whole(vm: mut Vm, this: Ref) -> Tag ! Thrown {
     let kind = try kind_of(mut vm, this)
     let has = (try value(mut vm, this, "")) ?? Tag.Compound(LinkedMap())
-    return merged(has, tag_of("id", Tag.String(kind)))
+    let who = try uuid_of(vm, this)
+    let state = if let u = vm.host.unborn.find(|o| o.id == who) { u.state.copy() } else { none }
+    return with_saved(merged(has, tag_of("id", Tag.String(kind))), state)
 }
 
 /// What a snapshot has, its kind as its `id`.
@@ -173,7 +176,7 @@ fn there(vm: mut Vm, at: Ref) -> Place ! Thrown {
 pub fn create_at(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
     let place = try there(mut vm, at)
     let (kind, tag) = try read(mut vm, this)
-    return try spawn_one(mut vm, kind, place, turned(another(tag), place), NULL, NULL)
+    return try spawn_one(mut vm, kind, place, moved(another(tag), place), NULL, NULL)
 }
 
 fn turned(tag: Tag, at: Place) -> Tag {
@@ -181,19 +184,58 @@ fn turned(tag: Tag, at: Place) -> Tag {
     return merged(tag, merged(tag_of("Pos", pos), tag_of("Rotation", turn)))
 }
 
+// There, but looking the way it did, as Paper has a copy and what a snapshot makes.
+fn moved(tag: Tag, at: Place) -> Tag {
+    let (pos, _) = place_tags(at)
+    return if tag.get("Rotation") == none { turned(tag, at) } else { merged(tag, tag_of("Pos", pos)) }
+}
+
+// Where a living one comes: its head keeps the way it had, as Paper gives a place's yaw to the rest of
+// the body only.
+fn headed(tag: Tag, at: Place) -> Tag {
+    let had = tag.get("Rotation") ?? Tag.End
+    let List(both) = had else return turned(tag, at)
+    if both.is_empty() {
+        return turned(tag, at)
+    }
+    return turned(tag, Place { world: at.world.copy(), x: at.x, y: at.y, z: at.z, yaw: f32.nearest(both[0].as_float() ?? 0.0), pitch: at.pitch })
+}
+
 //@ org/bukkit/entity/Entity.copy()Lorg/bukkit/entity/Entity;
 pub fn copied(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let e = (try info(mut vm, this)) else return NULL
     let tag = try whole(mut vm, this)
-    return try unborn(mut vm, e.kind.copy(), e.place.world.copy(), tag)
+    let made = try unborn(mut vm, e.kind.copy(), e.place.world.copy(), tag)
+    // Those who ride it are copied too, but for players.
+    let who = try uuid_of(vm, made)
+    for one in try on_it(mut vm, this) {
+        if vm.is_a(one, CRAFT_PLAYER) { continue }
+        let rider = try copied(mut vm, one)
+        if rider == NULL { continue }
+        let its = try uuid_of(vm, rider)
+        if let i = vm.host.unborn.position(|u| u.id == its) { vm.host.unborn[i].vehicle = some(who) }
+        if let i = vm.host.unborn.position(|u| u.id == who) { vm.host.unborn[i].riders.push(its) }
+    }
+    return made
 }
 
 //@ org/bukkit/entity/Entity.copy(Lorg/bukkit/Location;)Lorg/bukkit/entity/Entity;
 pub fn copied_to(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
     let place = try there(mut vm, at)
     let kind = try kind_of(mut vm, this)
-    let tag = try whole(mut vm, this)
-    return try spawn_one(mut vm, kind, place, turned(another(tag), place), NULL, NULL)
+    let tag = another(try whole(mut vm, this))
+    let made = try spawn_one(mut vm, kind, place, moved(tag, place), NULL, NULL)
+    if made == NULL { return NULL }
+    let who = try uuid_of(vm, made)
+    for one in try on_it(mut vm, this) {
+        if vm.is_a(one, CRAFT_PLAYER) { continue }
+        let rider = try copied_to(mut vm, one, at)
+        if rider != NULL {
+            let its = try uuid_of(vm, rider)
+            _ = mount(mut vm.host, its, some(who))
+        }
+    }
+    return made
 }
 
 //@ org/bukkit/entity/Entity.spawnAt(Lorg/bukkit/Location;)Z
@@ -220,7 +262,9 @@ pub fn spawn_at_for(vm: mut Vm, this: Ref, at: Ref, reason: Ref) -> bool ! Throw
         vm.put_l(this, 1, its.least)
     }
     let now = vm.host.unborn.swap_remove(i)
-    let tag = merged(turned(now.tag, place), tag_of("UUID", uuid_tag(its)))
+    let keeps_head = vm.is_a(this, LIVING_ENTITY) and not vm.is_a(this, ARMOR_STAND)
+    let put = if keeps_head { headed(now.tag, place) } else { turned(now.tag, place) }
+    let tag = merged(put, tag_of("UUID", uuid_tag(its)))
     let made = try spawn_one(mut vm, now.kind.copy(), place, tag, reason, NULL)
     born_with(mut vm, its, now.state)
     if made == NULL { return false }

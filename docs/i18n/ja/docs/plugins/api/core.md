@@ -210,7 +210,7 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.23 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 651 | 1.24 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -219,5 +219,23 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `message` | `bytes` | メッセージを表す NBT テキストコンポーネント。 |
+
+成功時は 0 を返します。
+
+## part_running
+
+この呼び出しで、ここからプラグインのどの部分が動くかを伝えます。変換したプラグインをまとめたバンドルのように、複数の部分からなるプラグイン用です。呼び出しが失敗するか、時間、燃料、メモリのために止められると、ログとレポートには動いていた部分の名前が載り、呼び出しの時間を最も使った部分が別にあればその名前も載ります。空の名前で終わり、どの呼び出しも名前なしで始まります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.24 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 部分の名前。最大 256 バイト。1 回の呼び出しで 256 個まで指定できます。 |
 
 成功時は 0 を返します。

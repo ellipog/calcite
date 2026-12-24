@@ -62,8 +62,9 @@ import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_S
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
-import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, FEATURE_LIVE, LIVE_CALL_START}
+import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, CAP_REGISTRIES, FEATURE_LIVE, LIVE_CALL_START}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
@@ -75,9 +76,9 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, LOG_BYTES, LOG_LINES, INVENTORY_SERIAL_MASK, InventoryChange, LogLine, NetCall, PlayerChange, PlayerItems, WHOLE_LOG_BYTES, WHOLE_LOG_LINES, collect_effects, frame_event, log_lines, ordered_players, CallAside}
-import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, Placed, WorldChange}
+import plugin.host.{BanChange, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, Placed, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
-import plugin.host.{Fare, MAX_CALL_EDITS}
+import plugin.host.{Fare, MAX_CALL_EDITS, take_parts}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardSet, Guards}
 import world.goal_names.{edit_name}
@@ -105,6 +106,8 @@ import worldgen.generator.{StartOutput, TerrainHook, TerrainProvider, TerrainReg
 import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
+import pack.repository.{PluginPack}
+import plugin.load_packs.{LoadPacks, MADE_FOLDER, MadePack, PackSource, made_root}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
@@ -223,10 +226,19 @@ pub struct Settings {
     /// a log whose tape has no `FRESH_MARK`, as they failed in its recording.
     pub stay_broken: bool = false
     pub game_time: i64 = 0
+    /// What the server knows of its data packs before the plugins load, for those that read them then (D2980).
+    pub load_packs: ReadsPacks? = none
     pub recovered_data: Shared<Map<String, List<u8>>>? = none
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
     pub probation: bool = false
+}
+
+/// What lets plugins read the data packs as they load: what the server knows of them, and what finds the packs
+/// of the plugins that have loaded, `plugin.datapacks`.
+pub struct ReadsPacks {
+    pub source: Shared<PackSource>
+    pub loaded: fn(PluginHost) -> List<PluginPack>
 }
 
 impl Settings {
@@ -334,6 +346,8 @@ pub enum Problem {
     HeapUnavailable
     /// Its library didn't open, in words.
     LoadFailed(String)
+    /// The data pack it made as it loaded doesn't read, in words (D2980).
+    MadePack(String)
     /// Its `on_load` returned this status.
     OnLoad(i32)
     /// Its `on_load` faulted, in words.
@@ -558,6 +572,8 @@ pub struct Plugin {
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
+    /// The hash of the data pack it made as it loaded, or empty for none (D2980).
+    pub made_pack: String = String()
 }
 
 // The calls a plugin granted `whole_world` has in the server scope (CAL-2839). Its providers,
@@ -3369,6 +3385,8 @@ pub struct EventOutcome {
     pub check_failed: bool = false
     /// The priorities whose skipped handlers those were, one bit each, `1 << priority`.
     pub skipped_priorities: u32 = 0
+    /// The same for each plugin with one, for an event told to all of them that none may miss.
+    pub skipped_by: List<(usize, u32)> = []
     pub suggestion_plugin: String? = none
     /// The plugins that hold the connection of a `connection_configured`, by their places.
     pub holders: List<usize> = []
@@ -3381,6 +3399,19 @@ impl EventOutcome {
     /// Whether a handler set the field `name` or left it out.
     pub fn changed(self, name: str) -> bool {
         return self.touched.contains(String(name))
+    }
+
+    // The handlers of `plugin` at the priority `bit` were skipped.
+    fn skip(mut self, plugin: usize, bit: u32) {
+        self.skipped = true
+        self.skipped_priorities = self.skipped_priorities | bit
+        for i in 0..self.skipped_by.len() {
+            if self.skipped_by[i].0 == plugin {
+                self.skipped_by[i].1 = self.skipped_by[i].1 | bit
+                return
+            }
+        }
+        self.skipped_by.push((plugin, bit))
     }
 
     /// The field `name` as the handlers left it, or none where they left it out or never set it.
@@ -4269,6 +4300,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_CONNECTION_CONFIGURED | EVENT_CONFIGURATION_CLICK | EVENT_COOKIE_ANSWER | EVENT_CODE_OF_CONDUCT => true,
         EVENT_WHITELIST_TOGGLED | EVENT_WHITELIST_CHANGE | EVENT_QUERY => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_RESTART_HANDOFF | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
     }
 }
@@ -4505,6 +4537,7 @@ impl PluginHost {
             }
             refused += 1
         }
+        host.close_packs()
         host.drop_carried_unloaded()
         host.find_unloaded()
         host.select_permissions()
@@ -4807,6 +4840,7 @@ impl PluginHost {
                 }
             }
         }
+        self.lend_packs(c.granted)
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
         self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
@@ -4822,6 +4856,17 @@ impl PluginHost {
             self.notices.push(Notice.Refused(id.copy(), Problem.OnLoad(out.code())))
         } else {
             ok_load = true
+        }
+        if ok_load {
+            if let registration = out.effects.load {
+                match self.keep_pack(id, registration.pack) {
+                    ok(made) => p.made_pack = made,
+                    err(e) => {
+                        self.notices.push(Notice.Refused(id.copy(), Problem.LoadFailed(e)))
+                        ok_load = false
+                    },
+                }
+            }
         }
         if ok_load {
             if self.settings.resource_assets {
@@ -4916,6 +4961,34 @@ impl PluginHost {
         }
         self.plugins.push(p)
         return ok_load
+    }
+
+    // Has a plugin that may add to the registries read the packs that load, with those of the plugins before
+    // it. They're opened only if it does (D2980).
+    fn lend_packs(mut self, granted: u64) {
+        let reads = self.settings.load_packs.copy() else return
+        if granted & (1u64 << CAP_REGISTRIES) == 0 { return }
+        let before = (reads.loaded)(self)
+        if let s = mut self.services {
+            var packs = s.value.load_packs.take() ?? LoadPacks.new(reads.source)
+            packs.after(before)
+            s.value.load_packs = some(packs)
+        }
+    }
+
+    // Lets go of the packs plugins read as they loaded.
+    fn close_packs(mut self) {
+        if let s = mut self.services {
+            if let packs = mut s.value.load_packs { packs.close() }
+        }
+    }
+
+    // Writes the data pack the plugin `id` made as it loaded, if it did, and gives its hash.
+    fn keep_pack(self, id: String, pack: MadePack) -> String ! String {
+        if pack.is_empty() { return String() }
+        if self.settings.cache.is_empty() { fail "there's no cache folder for its data pack" }
+        try pack.write_in(made_root(self.settings.cache, self.settings.replays, id))
+        return pack.hash()
     }
 
     fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
@@ -6652,6 +6725,16 @@ impl PluginHost {
         if fuel >= 0 { unsafe { cx_fuel_set(fuel) } }
     }
 
+    /// Has the plugins' calls from now on read the worlds' state in `rows` and the game rules in
+    /// `rules`. A live call under way reads the bindings it began with, lent or its own copy, so they
+    /// go there too, and come back with those it was lent.
+    pub fn show_worlds(mut self, rows: Shared<List<WorldRow>>?, rules: Shared<Map<String, String>>?) {
+        self.bindings.world_rows = rows.copy()
+        self.bindings.game_rules = rules.copy()
+        let i = self.living else return
+        if let Backend.Native(lib) = mut self.plugins[i].backend { lib.show_worlds(rows, rules) }
+    }
+
     // Takes the bindings back from the live call of plugin `i` where it was lent them, or gives them
     // to it again.
     fn swap_living(mut self, i: usize) {
@@ -6782,6 +6865,18 @@ impl PluginHost {
         } else {
             _ = self.dispatch_without_tape(EVENT_PLUGIN_DISABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
         }
+    }
+
+    /// Turns the plugin `id` off as the server starts, as the data pack it made doesn't read, for the reason `why`
+    /// (D2980).
+    pub fn pack_failed(mut self, id: String, why: String) {
+        let i = self.find(id.copy()) else return
+        if not self.plugins[i].enabled { return }
+        let claims = self.worldgen_claim_count()
+        self.plugins[i].guard.disable()
+        self.disable_plugin(i)
+        self.resolve_after_disables(claims)
+        self.notices.push(Notice.Refused(id.copy(), Problem.MadePack(why.copy())))
     }
 
     // Disable only after callbacks have released the slot.
@@ -7210,8 +7305,7 @@ impl PluginHost {
                 // Who a player is must not be left to a handler that got halfway (D2904).
                 if event == EVENT_LOGIN_PROFILE and not observe and (out.fault != none or (out.status != none and out.code() < 0)) { unjudged = true }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
-                    outcome.skipped = true
-                    outcome.skipped_priorities = outcome.skipped_priorities | bit
+                    outcome.skip(plugin, bit)
                     // A ping asks for nothing a handler could be guarding, so it's answered as if nobody had listened.
                     // And nothing's kept from dying by it.
                     if budget == Budget.Client and info.cancellable and cancellable and not observe and not [EVENT_STATUS_PING, EVENT_PLAYER_DEATH, EVENT_ENTITY_DEATH].contains(event) { unjudged = true }
@@ -7481,6 +7575,11 @@ impl PluginHost {
         for id in watched { _ = self.watches.remove((id.copy(), world)) }
         self.edits.retain(|e| e.0 != world)
         self.edits_ended.retain(|e| e.0 != world)
+    }
+
+    /// Forgets the UUID of the world `name`, whose folder went with the file that has it.
+    pub fn forget_world_uuid(mut self, name: String) {
+        if let s = mut self.services { s.value.forget_world_uuid(name) }
     }
 
     /// Takes over what `old`'s plugins that are loaded here too guard and watch.
@@ -7838,6 +7937,12 @@ impl PluginHost {
             return
         }
         prune_copies(self.settings.cache.copy(), self.reloads.run.copy())
+        let made = join(self.settings.cache.copy(), MADE_FOLDER)
+        if let ok(ids) = list(made.copy()) {
+            for id in ids {
+                if not self.plugins.any(|p| not p.made_pack.is_empty() and p.manifest.id == id) { remove_cache_tree(join(made.copy(), id)) }
+            }
+        }
         prune_folders(join(self.settings.cache.copy(), PACKS_FOLDER), if let s = self.services { s.value.io.packs.run.copy() } else { String() })
         var keep = Set<String>()
         for p in self.plugins {
@@ -9766,8 +9871,9 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     }
     let status_faults = entry == Entry.Call and statuses_fault
     // A call that routes no services has no clock of its own to keep the time of data folder calls
-    // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839).
-    let service_clock = if bindings.service_clock == 0 and (not p.manifest.data_folders.is_empty() or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
+    // and of chunks it waits for off its budget, so it's on the loader's (CAL-2839). So is any plugin's
+    // loading, in which the server opens the data packs for it (CAL-2835).
+    let service_clock = if bindings.service_clock == 0 and (load or not p.manifest.data_folders.is_empty() or p.whole()) { bindings.folder_clock } else { bindings.service_clock }
     // A service's own time leaves out every service it calls; any other call's, only those that
     // faulted (CAL-1760).
     let clock = if budget == Budget.Service { routed_clock(service_clock) } else { service_clock }
@@ -9862,6 +9968,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
             }
             p.guard.end_call()
+            p.guard.parts = take_parts(state)
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
@@ -10621,6 +10728,7 @@ impl PluginHost {
         self.bindings.plugin = u32.wrap(i)
         // What the operator's file says now counts for the old version too, should that run on.
         if let s = mut self.services { s.value.io.set_listen(id, r.listen) }
+        self.lend_packs(r.granted)
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
         var checking = self.bindings.copy()
         checking.check_reload = true
@@ -10674,6 +10782,11 @@ impl PluginHost {
                 }
             }
         }
+
+        self.close_packs()
+        // The data pack it makes is the one the server has read, as one it ships is.
+        fresh.made_pack = if let reg = registration { reg.pack.hash() } else { String() }
+        if problem == none and fresh.made_pack != old.made_pack { problem = some(Problem.ReloadPacks) }
 
         if problem == none {
             if let reg = mut registration {

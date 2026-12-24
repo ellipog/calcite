@@ -1,0 +1,276 @@
+// What libraries of plugins need of Minecraft beside items: what a player writes on a sign, how far an entity went,
+// NBT in files and as text, and the fields they get by name. Against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.argument_kinds.{ONE, PLAYERS, SETTING}
+import jrt.boxes.{int_value}
+import jrt.streams_io as streams
+import jrt.classes.{BYTE_ARRAY_INPUT_STREAM, BYTE_ARRAY_OUTPUT_STREAM, MINECRAFT_BLOCK_POS, ENTITY_ARGUMENT, MINECRAFT_ENTITY_ARGUMENT, MINECRAFT_EQUIPMENT_SLOT, SIGN_TEXT_SLOT, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, BYTE_ARRAY, CLIENTBOUND_BLOCK_ENTITY_DATA_PACKET, CLIENTBOUND_MOVE_ENTITY_POS_ROT_PACKET, CLIENTBOUND_OPEN_SIGN_EDITOR_PACKET, LINEAR_MOVE, NBT_COMPOUND, SERVERBOUND_CUSTOM_PAYLOAD_PACKET, UNSUPPORTED_OPERATION_EXCEPTION, VEC_DELTA_CODEC, ZIP_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.lists
+import jrt.minecraft_arguments as arguments
+import jrt.minecraft_buffer as buffers
+import jrt.minecraft_hidden as hidden
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_moves as moves
+import jrt.minecraft_nbt as nbt
+import jrt.minecraft_nbt_files as files
+import jrt.minecraft_nbt_ops as ops
+import jrt.minecraft_packets.{Body, Reader, bytes_of, fill}
+import jrt.minecraft_places as places
+import jrt.minecraft_signs as signs
+import jrt.minecraft_small as small
+import jrt.minecraft_text as texts
+import jrt.netty.{buffer_with, readable}
+import jrt.packet_ids as packets
+import jrt.packet_types as protocols
+import jrt.vm.{Vm}
+import std.nbt.{parse_snbt}
+
+fn main() {
+    var failed: usize = 0
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("a_sign", a_sign),
+        ("how_far", how_far),
+        ("numbers_and_texts", numbers_and_texts),
+        ("tags_in_buffers", tags_in_buffers),
+        ("fields_by_name", fields_by_name),
+        ("small_things", small_things),
+        ("arguments_by_name", arguments_by_name),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            failed += 1
+            println("{name}: {f}")
+        }
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_library_parts: all passed")
+}
+
+fn want(faults: mut List<String>, is: bool, what: String) {
+    if not is {
+        faults.push(what.copy())
+    }
+}
+
+fn raised(vm: Vm, e: Thrown, class: i32) -> bool {
+    return match e {
+        Ex(o) => vm.class_at(o) == class,
+        _ => false,
+    }
+}
+
+fn as_it_is(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    let held = vm.new_list([value])
+    return try lists.get(mut vm, held, 0)
+}
+
+fn pair_of(vm: mut Vm, first: Ref, second: Ref) -> Ref ! Thrown {
+    return vm.new_list([first, second])
+}
+
+fn text(vm: mut Vm, words: str) -> Ref {
+    let it = vm.new_text(String(words))
+    return texts.literal(mut vm, it)!
+}
+
+fn a_sign(faults: mut List<String>) {
+    var vm = start()
+    vm.hooks.data_success = as_it_is
+    vm.hooks.data_error = as_it_is
+    vm.hooks.new_pair = pair_of
+    let it = ops.instance(mut vm)
+    let empty = signs.no_text(mut vm)
+    let builder = signs.as_mutable(mut vm, empty)!
+    let line = text(mut vm, "Amount")
+    want(mut faults, signs.set_line(mut vm, builder, 1, line)! == builder, "it gives itself")
+    match signs.set_line(mut vm, builder, 4, line) {
+        ok(_) => want(mut faults, false, "there's no fifth line"),
+        err(e) => want(mut faults, raised(vm, e, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION), "a fifth line fails as something else"),
+    }
+    let done = signs.as_immutable(mut vm, builder)!
+    let codec = signs.sign_codec(mut vm)
+    let tree = signs.encode_sign(mut vm, codec, done, it, NULL)!
+    let saved = nbt.tag_in(vm, tree)!
+    let shown = saved.to_snbt()
+    want(mut faults, shown.contains("Amount") and shown.contains("color:\"black\"") and shown.contains("has_glowing_text:0b"), shown)
+    let pair = signs.decode_sign(mut vm, codec, it, tree)!
+    let back = vm.items(pair)![0]
+    let again = signs.encode_sign(mut vm, codec, back, it, NULL)!
+    want(mut faults, nbt.tag_in(vm, again)! == saved, "it's another one when it's read")
+
+    let at = vm.new_object(MINECRAFT_BLOCK_POS)
+    places.init_pos(mut vm, at, 1, 64, -2)
+    vm.host.bags.tell("block_entity_type", "minecraft:chest", "\{\}")
+    vm.host.bags.tell("block_entity_type", "minecraft:sign", "\{\}")
+    let kind = signs.tile_type(mut vm, String("SIGN"))!
+    let data = vm.new_object(CLIENTBOUND_BLOCK_ENTITY_DATA_PACKET)
+    signs.new_tile_data(mut vm, data, at, kind, tree)!
+    let (id, bytes) = bytes_of(mut vm, data)!
+    var r = Reader { bytes: bytes }
+    let place = r.long()
+    let number = r.varint()
+    let names = vm.host.bags.registry_names("block_entity_type", false)
+    want(mut faults, id == packets.CLIENTBOUND_BLOCK_ENTITY_DATA and place == u64.wrap(places.long_of(1, 64, -2)) and names[usize.wrap(number)] == "minecraft:sign", "its data is of {number}")
+    want(mut faults, r.tag() == saved and not r.is_over, "its data is something else")
+    let front = known(mut vm, SIGN_TEXT_SLOT, "FRONT")
+    let editor = vm.new_object(CLIENTBOUND_OPEN_SIGN_EDITOR_PACKET)
+    signs.new_open_sign(mut vm, editor, at, front)!
+    let (opens, body) = bytes_of(mut vm, editor)!
+    want(mut faults, opens == packets.CLIENTBOUND_OPEN_SIGN_EDITOR and body.len() == 9 and body[8] == 1, "it opens the front")
+}
+
+fn how_far(faults: mut List<String>) {
+    var vm = start()
+    let by = vm.new_object(LINEAR_MOVE)
+    moves.new_linear(mut vm, by, 4096, -1, 0)
+    let packet = vm.new_object(CLIENTBOUND_MOVE_ENTITY_POS_ROT_PACKET)
+    moves.new_moved(mut vm, packet, 5, by, 64, -64, true)!
+    let (id, bytes) = bytes_of(mut vm, packet)!
+    want(mut faults, id == packets.CLIENTBOUND_MOVE_ENTITY_POS_ROT and bytes == [5, 1, 16, 0, 255, 255, 0, 0, 64, 192], "it's {bytes}")
+    let counter = vm.new_object(VEC_DELTA_CODEC)
+    let from = places.new_vec(mut vm, 1.0, 2.0, 3.0)
+    let to = places.new_vec(mut vm, 1.5, 2.0, 2.0)
+    want(mut faults, moves.encode_x(vm, counter, to)! == 6144, "it starts in the middle of the world")
+    moves.set_base(mut vm, counter, from)!
+    let went = (moves.encode_x(vm, counter, to)!, moves.encode_y(vm, counter, to)!, moves.encode_z(vm, counter, to)!)
+    want(mut faults, went == (2048, 0, -4096), "it went {went.0} {went.1} {went.2}")
+    let codec = moves.motion_codec(mut vm)
+    let buffer = buffer_with(mut vm, [])!
+    for (x, y, z) in [(0.0, 0.0, 0.0), (0.5, -0.25, 1.0), (20.0, -3.0, 0.5)] {
+        let motion = places.new_vec(mut vm, x, y, z)
+        moves.encode_motion(mut vm, codec, buffer, motion)!
+        let read = moves.decode_motion(mut vm, codec, buffer)!
+        let (a, b, c) = places.vec_of(vm, read)!
+        want(mut faults, (a - x).abs() < 0.001 and (b - y).abs() < 0.001 and (c - z).abs() < 0.001 and readable(vm, buffer)! == 0, "{x} {y} {z} is {a} {b} {c}")
+    }
+}
+
+fn numbers_and_texts(faults: mut List<String>) {
+    var vm = start()
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{l:5L,d:1.5d,i:[I;1,2],size:[1,2,3],e:[],m:\{n:1b\}\}")!)!
+    let l = vm.new_text("l")
+    let d = vm.new_text("d")
+    let gone = vm.new_text("gone")
+    want(mut faults, nbt.long_or(mut vm, tag, l, 0)! == 5 and nbt.double_or(mut vm, tag, d, 0.0)! == 1.5 and nbt.long_or(mut vm, tag, gone, 7)! == 7, "its numbers")
+    let printed = files.print_tag(mut vm, NULL, tag)!
+    want(mut faults, vm.text(printed)! == "\{\n    size: [1, 2, 3],\n    d: 1.5d,\n    e: [],\n    i: [I; 1, 2],\n    l: 5L,\n    m: \{\n        n: 1b\n    \}\n\}", vm.text(printed)!)
+    let written = vm.new_text("\{a:1\}")
+    let parsed = files.parse_compound(mut vm, written)!
+    want(mut faults, vm.class_at(parsed) == NBT_COMPOUND, "it's a compound")
+
+    vm.hooks.write_bytes = streams.write_own
+    vm.hooks.close = nothing_done
+    let out = vm.new_object(BYTE_ARRAY_OUTPUT_STREAM)
+    streams.bytes_out_init(mut vm, out)
+    files.write_compressed(mut vm, tag, out)!
+    let packed = streams.to_byte_array(mut vm, out)!
+    let stream = stream_of(mut vm, packed)
+    let limit = files.no_limit(mut vm)
+    let read = files.read_compressed(mut vm, stream, limit)!
+    want(mut faults, nbt.tag_in(vm, read)! == nbt.tag_in(vm, tag)!, "it's another one in a file")
+    let plain = vm.new_with(BYTE_ARRAY, Data.Bytes([1, 2, 3]))
+    let other = stream_of(mut vm, plain)
+    match files.read_compressed(mut vm, other, limit) {
+        ok(_) => want(mut faults, false, "that isn't packed"),
+        err(e) => want(mut faults, raised(vm, e, ZIP_EXCEPTION), "what isn't packed fails as something else"),
+    }
+}
+
+fn nothing_done(vm: mut Vm, stream: Ref) ! Thrown {
+    _ = try as_it_is(mut vm, stream)
+}
+
+fn tags_in_buffers(faults: mut List<String>) {
+    var vm = start()
+    let buffer = buffer_with(mut vm, [])!
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{a:1\}")!)!
+    _ = buffers.write_nbt(mut vm, buffer, tag)!
+    _ = buffers.write_nbt(mut vm, buffer, NULL)!
+    _ = buffers.write_varlong(mut vm, buffer, -1)!
+    _ = buffers.write_varint(mut vm, buffer, 300)!
+    _ = buffers.put_short(mut vm, buffer, -2)!
+    let first = buffers.read_nbt(mut vm, buffer)!
+    want(mut faults, nbt.tag_in(vm, first)! == nbt.tag_in(vm, tag)!, "the tag is another")
+    want(mut faults, buffers.read_nbt(mut vm, buffer)! == NULL, "null is a zero")
+    want(mut faults, buffers.read_varlong(mut vm, buffer)! == -1, "a long one")
+    want(mut faults, buffers.varint_in(mut vm, buffer)! == 300 and readable(vm, buffer)! == 2, "a shorter one, and two bytes behind it")
+}
+
+fn fields_by_name(faults: mut List<String>) {
+    var vm = start()
+    let template = protocols.unbound(mut vm, "0")
+    let info = protocols.bind_simple(mut vm, template, NULL)!
+    let codec = protocols.protocol_codec(mut vm, info)!
+    let numbers = hidden.to_id(mut vm, codec)!
+    let types = protocols.types_in(mut vm, 0)!
+    want(mut faults, hidden.number(mut vm, numbers, types[usize.wrap(packets.CLIENTBOUND_OPEN_SIGN_EDITOR)])! == packets.CLIENTBOUND_OPEN_SIGN_EDITOR, "a packet's number")
+    want(mut faults, hidden.how_many(mut vm, numbers)! == i32.wrap(types.len()) and not hidden.has_number(mut vm, numbers, NULL)! and hidden.number_or(mut vm, numbers, NULL, -1)! == -1, "null is no packet")
+    let counter = hidden.entity_counter(mut vm)
+    want(mut faults, hidden.entity_counter(mut vm) == counter and int_value(vm, counter)! == 1750000000, "there's one counter")
+    let sender = hidden.slots_sender(mut vm, counter)!
+    let cache = hidden.hashes(mut vm, sender)!
+    match hidden.hash_in(mut vm, cache, NULL) {
+        ok(_) => want(mut faults, false, "there are no hashes yet"),
+        err(e) => want(mut faults, raised(vm, e, UNSUPPORTED_OPERATION_EXCEPTION), "a hash fails as something else"),
+    }
+}
+
+fn small_things(faults: mut List<String>) {
+    var vm = start()
+    let filler = vm.new_text("x")
+    let list = small.with_size(mut vm, 3, filler)!
+    want(mut faults, vm.items(list)! == [filler, filler, filler], "three of them")
+    let nothing = small.no_contents(mut vm)
+    let made = small.text_with(mut vm, nothing)!
+    let said = texts.get_string(mut vm, made)!
+    want(mut faults, vm.text(said)! == "", "it says {vm.text(said)!}")
+    let codec = small.text_stream_codec(mut vm)
+    let buffer = buffer_with(mut vm, [])!
+    let hello = text(mut vm, "hello")
+    small.encode_text(mut vm, codec, buffer, hello)!
+    let read = small.decode_text(mut vm, codec, buffer)!
+    let heard = texts.get_string(mut vm, read)!
+    want(mut faults, vm.text(heard)! == "hello" and readable(vm, buffer)! == 0, "a text in a packet says {vm.text(heard)!}")
+    let states = small.state_numbers(mut vm)
+    want(mut faults, small.state_by_number(mut vm, states, 1) != NULL, "a state")
+
+    for (name, kind, at) in [("OFFHAND", "HAND", 1), ("CHEST", "HUMANOID_ARMOR", 2), ("BODY", "ANIMAL_ARMOR", 0), ("SADDLE", "SADDLE", 0)] {
+        let slot = known(mut vm, MINECRAFT_EQUIPMENT_SLOT, name)
+        let its = small.slot_type(mut vm, slot)!
+        want(mut faults, constant_name(vm, its)! == kind and small.slot_index(vm, slot)! == at, "{name} is {constant_name(vm, its)!} {small.slot_index(vm, slot)!}")
+    }
+    var body = Body {}
+    body.text("shop:open")
+    body.byte(7)
+    let packet = vm.new_object(SERVERBOUND_CUSTOM_PAYLOAD_PACKET)
+    fill(mut vm, packet, packets.SERVERBOUND_CUSTOM_PAYLOAD, body)
+    let sent = small.payload(mut vm, packet)!
+    let id = id_in(vm, small.payload_first(vm, sent)!)!
+    let bytes = small.payload_data(vm, sent)!
+    want(mut faults, id == "shop:open" and vm.array_length(bytes)! == 1, "it's on {id}")
+}
+
+fn stream_of(vm: mut Vm, bytes: Ref) -> Ref {
+    let made = vm.new_object(BYTE_ARRAY_INPUT_STREAM)
+    streams.bytes_init(mut vm, made, bytes)!
+    return made
+}
+
+// Lamp makes the entity argument by its class's name, and gives Brigadier what `toBrigadier` says.
+fn arguments_by_name(faults: mut List<String>) {
+    var vm = start()
+    for (one, players, setting) in [(true, false, ONE), (false, false, 0), (true, true, ONE | PLAYERS), (false, true, PLAYERS)] {
+        let made = vm.new_object(ENTITY_ARGUMENT)
+        arguments.init_entity_argument(mut vm, made, one, players)
+        let its = arguments.to_brigadier(mut vm, made)!
+        want(mut faults, vm.class_at(its) == MINECRAFT_ENTITY_ARGUMENT and vm.peek_i(its, SETTING) == setting, "{one} {players} is {vm.peek_i(its, SETTING)}")
+    }
+    let player = arguments.new_entity(mut vm, "player")
+    let its = arguments.to_brigadier(mut vm, player)!
+    want(mut faults, vm.peek_i(its, SETTING) == ONE | PLAYERS, "player() is {vm.peek_i(its, SETTING)}")
+}

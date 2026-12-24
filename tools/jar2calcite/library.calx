@@ -31,7 +31,8 @@ import tools.repo.{root}
 // can use Java code that's in a library's jar, as `jrt.brigadier` does, and only a plugin that needs it
 // has it. A hook can also make an object, with `OWNER.<init>(...)V`, or call a static method, with
 // `static` before its name. One with `own` before it calls nothing: it says whether the object's class has a
-// method of the plugin's in place of the library's.
+// method of the plugin's in place of the library's. A static one with `named` before all else is only there in a
+// plugin where something else names its class.
 // One with `abstract` before it is a method that Java leaves to the classes below and that only its own class can
 // call, so it's never asked of the library's objects.
 //
@@ -81,6 +82,7 @@ import tools.repo.{root}
 
 /// Where Calcite's `java.*` modules are, from the repository's root.
 const JAVA: str = "src/java"
+const OLD_CONSUMER: str = "Lorg/bukkit/util/Consumer;"
 
 /// Where the files are that make the runtime the server's, over the stand-in's or beside them.
 pub const REAL: str = "tools/jar2calcite/runtime/real"
@@ -169,6 +171,8 @@ pub struct Hook {
     pub asks: bool = false
     /// `abstract`: no object of the library's is ever asked, since only the plugin's classes have it.
     pub is_abstract: bool = false
+    /// Whether an exact one waits until something else names its class.
+    pub is_named: bool = false
 }
 
 pub struct Lib {
@@ -199,6 +203,18 @@ pub struct Lib {
     constants_in: List<(String, String, String, String)> = []
     /// The names, types and values of Java's own constants, from `runtime/constants.txt`, by their class.
     values: Map<String, List<(String, String, String)>> = Map()
+    /// What `runtime/fields.txt` says of the public fields of each class.
+    fields: Map<String, String> = Map()
+}
+
+/// A public field of one of the library's classes, as Java or Paper has it.
+pub struct LibField {
+    pub name: String
+    pub desc: String
+    pub flags: i32
+    pub signature: String = ""
+    /// `@Deprecated`, with what it says of the version and of whether the field will go.
+    pub deprecated: (String, bool)? = none
 }
 
 /// The runtime in the folder `dir`.
@@ -219,6 +235,12 @@ pub fn read_library(dir: String) -> Lib ! Error {
     try lib.add_parts()
     try lib.add_constants()
     try lib.read_values(try text_of(path.join(dir, "constants.txt")))
+    for line in (try text_of(path.join(dir, "fields.txt"))).lines() {
+        if not line.starts_with("#") {
+            let (class, all) = line.split_once(" ") else fail "fields.txt: no field in {line}"
+            lib.fields.insert(class, all)
+        }
+    }
     lib.add_statics()
     lib.add_results()
     try lib.read_waits()
@@ -327,7 +349,8 @@ impl Lib {
     }
 
     // `class NAME [as CONSTANT] [: SUPER] [< INTERFACES] [open] [list] [refs N] [prims N] [words ...]`,
-    // or `interface` or `array`. `:: SUPER` and `<< INTERFACES` are for those in a jar.
+    // or `interface` or `array`. `:: SUPER` and `<< INTERFACES` are for those in a jar. All of a jar's are named,
+    // those above others too: a plugin that only names one of them has nothing that leads to the one below it.
     fn read_classes(mut self, file: String, text: String) ! Error {
         var last = String()
         var comes_with: List<String> = []
@@ -530,6 +553,54 @@ impl Lib {
             }
         }
         return out
+    }
+
+    /// Whether `fields.txt` has the class.
+    pub fn has_fields(self, class: String) -> bool {
+        return self.fields.contains(class)
+    }
+
+    /// The public fields that `class` itself has, in Java's order. See the top of `fields.txt`.
+    pub fn fields_of(self, class: String) -> List<LibField> {
+        var out: List<LibField> = []
+        let all = self.fields.find(class) else return out
+        var flags = 25
+        var desc = "L{class};"
+        var whole_type = String()
+        for word in all.split(" ") {
+            if word.starts_with("=") {
+                // `=FLAGS|TYPE|GENERIC TYPE` is for the fields after it.
+                let parts = word[1..].split("|")
+                flags = i32.parse(parts[0]) ?? 25
+                desc = if parts[1].is_empty() { "L{class};" } else { parts[1].copy() }
+                whole_type = parts[2].copy()
+                continue
+            }
+            var one = LibField { name: word.copy(), desc: desc.copy(), flags: flags, signature: whole_type.copy() }
+            // `NAME!SINCE`, or `NAME!!SINCE` for one that will go.
+            if let (name, since) = word.split_once("!") {
+                one.name = name
+                one.deprecated = some((since.trim_prefix("!").copy(), since.starts_with("!")))
+            }
+            out.push(one)
+        }
+        return out
+    }
+
+    /// What `find_static` finds the field's function by: its own name, or what stands for the names of several, which
+    /// ends in a `*`.
+    pub fn found_by(self, owner: String, name: String, desc: String) -> String? {
+        var tries = [name.copy()].to_list()
+        if let (first, _) = name.split_once("_") {
+            tries.push("{first}_*")
+        }
+        tries.push("*")
+        for t in tries {
+            if self.functions.contains("{owner}.{t}:{desc}") {
+                return some(t.copy())
+            }
+        }
+        return none
     }
 
     // The names of the constants that a function answers for by them, from the text that has them.
@@ -743,16 +814,18 @@ impl Lib {
                     self.functions.insert(key, one)
                 }
             } else if line.starts_with("pub ") and line.contains(": fn(") {
-                let is_super = waiting[0].starts_with("super ")
-                let is_field = waiting[0].starts_with("field ")
-                var key = waiting[0].trim_prefix("static ").trim_prefix("super ").trim_prefix("field ").trim_prefix("own ").trim_prefix("abstract ").copy()
+                let is_named = waiting[0].starts_with("named ")
+                let said = waiting[0].trim_prefix("named ").copy()
+                let is_super = said.starts_with("super ")
+                let is_field = said.starts_with("field ")
+                var key = said.trim_prefix("static ").trim_prefix("super ").trim_prefix("field ").trim_prefix("own ").trim_prefix("abstract ").copy()
                 if is_field {
                     // As if it were a method that gives it, or that takes it.
                     key = if let (name, kind) = key.split_once("=:") { "{name}({kind})V" } else { key.replace(":", "()") }
                 }
                 let (owner, name, desc) = try split_key(key).context("line {i + 1}")
-                let is_exact = is_super or is_field or waiting[0].starts_with("static ") or name == "<init>"
-                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc, is_exact: is_exact, is_super: is_super, is_field: is_field, asks: waiting[0].starts_with("own "), is_abstract: waiting[0].starts_with("abstract ") })
+                let is_exact = is_super or is_field or said.starts_with("static ") or name == "<init>"
+                self.hooks.push(Hook { field: line[4..line.find(":") ?? 4].copy(), owner: owner, name: name, desc: desc, is_exact: is_exact, is_super: is_super, is_field: is_field, asks: said.starts_with("own "), is_abstract: said.starts_with("abstract "), is_named: is_named })
             } else if not line.starts_with("//") and not line.starts_with("@") {
                 fail "line {i + 1}: a `//@` line must be right above a `pub fn` or a hook"
             } else {
@@ -782,6 +855,10 @@ impl Lib {
     pub fn of_class(self, class: String, name: String, desc: String) -> LibFn? {
         if let f = self.functions.find("{class}.{name}{desc}") {
             return some(f.copy())
+        }
+        // Bukkit had a `Consumer` of its own before Java's. Paper has a plugin's calls take Java's in its place.
+        if desc.contains(OLD_CONSUMER) {
+            return self.of_class(class, name, desc.replace(OLD_CONSUMER, "Ljava/util/function/Consumer;"))
         }
         let (takes, wanted) = desc.split_once(")L") else return none
         let method = "{class}.{name}{takes})"

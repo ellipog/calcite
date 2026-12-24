@@ -1,0 +1,228 @@
+module jrt.async_files
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{int_box}
+import jrt.buffers.{is_read_only}
+import jrt.classes.{ASYNCHRONOUS_FILE_CHANNEL_IMPL, FILE_TASK, ILLEGAL_ARGUMENT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.files.{has_option, names_given, no_attributes, path_text}
+import jrt.futures.{complete, complete_with_error, launch, new_future}
+import jrt.open_files.{READS, WRITES, channel_file, channel_is_open, channel_lock_part, channel_read_at, channel_write_at, open_channel}
+import jrt.vm.{Vm}
+import jrt.waits.{FILE_HAND_FRAME, FILE_TASK_FRAME}
+
+// `AsynchronousFileChannel`. Each read and write is a job on another thread, as it is in Java: the buffer moves on only
+// once that has run, and there a `CompletionHandler` hears of it. A plugin's executor does them if the channel was
+// opened with one, and else the threads that do everything of this kind.
+
+// A channel's own, after the open file and the lock a `FileChannel` has too.
+const EXECUTOR: usize = 2
+
+// A job's: its channel, the buffer or the lock it was given, what the plugin wants back with the answer, who hears of
+// it, the future instead of one, and what came of it.
+const CHANNEL: usize = 0
+const SUBJECT: usize = 1
+const ATTACHMENT: usize = 2
+const HANDLER: usize = 3
+const FUTURE: usize = 4
+const RESULT: usize = 5
+const KIND: usize = 0
+const PLACE: usize = 1
+const HAS_FAILED: usize = 2
+
+const READ: i32 = 0
+const WRITE: i32 = 1
+const LOCK: i32 = 2
+
+fn opened(vm: mut Vm, path: Ref, given: List<String>, executor: Ref) -> Ref ! Thrown {
+    if has_option(given, "APPEND") {
+        // Each write says where it goes.
+        fail vm.raise_plain(UNSUPPORTED_OPERATION_EXCEPTION)
+    }
+    let text = try path_text(vm, path)
+    let plain = try open_channel(mut vm, text, given)
+    let c = vm.new_object(ASYNCHRONOUS_FILE_CHANNEL_IMPL)
+    let file = vm.peek_r(plain, 0)
+    vm.put_r(c, 0, file)
+    vm.put_r(c, EXECUTOR, executor)
+    return c
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.open(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/AsynchronousFileChannel;
+pub fn async_open(vm: mut Vm, path: Ref, options: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    let given = try names_given(vm, options)
+    return try opened(mut vm, path, given, NULL)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.open(Ljava/nio/file/Path;Ljava/util/Set;Ljava/util/concurrent/ExecutorService;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/AsynchronousFileChannel;
+pub fn async_open_on(vm: mut Vm, path: Ref, options: Ref, executor: Ref, attributes: Ref) -> Ref ! Thrown {
+    try vm.not_null(path)
+    try no_attributes(mut vm, attributes)
+    let all = try (vm.hooks.to_array)(mut vm, options)
+    let given = try names_given(vm, all)
+    return try opened(mut vm, path, given, executor)
+}
+
+// The job of `task`, on another thread or wherever the plugin's executor runs it.
+//~ pausable
+fn hand(vm: mut Vm, executor: Ref, task: Ref, future: Ref) -> Ref ! Thrown {
+    if let err(e) = launch(mut vm, executor, task) {
+        fail vm.leave(e, FILE_HAND_FRAME, [executor, task, future], [])
+    }
+    return future
+}
+
+// Has a job begin, with a handler or a future that hears of it.
+//~ pausable
+fn begin(vm: mut Vm, this: Ref, kind: i32, subject: Ref, at: i64, attachment: Ref, handler: Ref) -> Ref ! Thrown {
+    let task = vm.new_object(FILE_TASK)
+    vm.put_r(task, CHANNEL, this)
+    vm.put_r(task, SUBJECT, subject)
+    vm.put_r(task, ATTACHMENT, attachment)
+    vm.put_r(task, HANDLER, handler)
+    vm.put_i(task, KIND, kind)
+    vm.put_l(task, PLACE, at)
+    let future = if handler == NULL { new_future(mut vm) } else { NULL }
+    vm.put_r(task, FUTURE, future)
+    let executor = vm.peek_r(this, EXECUTOR)
+    return try hand(mut vm, executor, task, future)
+}
+
+//~ pausable
+fn move_bytes(vm: mut Vm, this: Ref, kind: i32, buffer: Ref, at: i64, attachment: Ref, handler: Ref) -> Ref ! Thrown {
+    if let frame = vm.back_to(FILE_HAND_FRAME) {
+        return try hand(mut vm, frame.refs[0], frame.refs[1], frame.refs[2])
+    }
+    try vm.not_null(this)
+    try vm.not_null(buffer)
+    if at < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative position")
+    }
+    if kind == READ and try is_read_only(vm, buffer) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Read-only buffer")
+    }
+    // One that's closed is for the handler or the future to hear of.
+    if try channel_is_open(vm, this) {
+        _ = try channel_file(mut vm, this, if kind == READ { READS } else { WRITES })
+    }
+    return try begin(mut vm, this, kind, buffer, at, attachment, handler)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.read(Ljava/nio/ByteBuffer;JLjava/lang/Object;Ljava/nio/channels/CompletionHandler;)V
+//~ pausable
+pub fn async_read(vm: mut Vm, this: Ref, to: Ref, at: i64, attachment: Ref, handler: Ref) ! Thrown {
+    try vm.not_null(handler)
+    _ = try move_bytes(mut vm, this, READ, to, at, attachment, handler)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.read(Ljava/nio/ByteBuffer;J)Ljava/util/concurrent/Future;
+//~ pausable
+pub fn async_read_later(vm: mut Vm, this: Ref, to: Ref, at: i64) -> Ref ! Thrown {
+    return try move_bytes(mut vm, this, READ, to, at, NULL, NULL)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.write(Ljava/nio/ByteBuffer;JLjava/lang/Object;Ljava/nio/channels/CompletionHandler;)V
+//~ pausable
+pub fn async_write(vm: mut Vm, this: Ref, from: Ref, at: i64, attachment: Ref, handler: Ref) ! Thrown {
+    try vm.not_null(handler)
+    _ = try move_bytes(mut vm, this, WRITE, from, at, attachment, handler)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.write(Ljava/nio/ByteBuffer;J)Ljava/util/concurrent/Future;
+//~ pausable
+pub fn async_write_later(vm: mut Vm, this: Ref, from: Ref, at: i64) -> Ref ! Thrown {
+    return try move_bytes(mut vm, this, WRITE, from, at, NULL, NULL)
+}
+
+// A lock that overlaps one there is throws right away. Any other is had at once, since only this plugin has its files
+// open, and the plugin hears of it as it does of a read.
+//~ pausable
+fn lock_part(vm: mut Vm, this: Ref, from: i64, size: i64, shared: bool, attachment: Ref, handler: Ref) -> Ref ! Thrown {
+    if let frame = vm.back_to(FILE_HAND_FRAME) {
+        return try hand(mut vm, frame.refs[0], frame.refs[1], frame.refs[2])
+    }
+    let lock = if try channel_is_open(vm, this) { try channel_lock_part(mut vm, this, from, size, shared) } else { NULL }
+    return try begin(mut vm, this, LOCK, lock, 0, attachment, handler)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.lock(JJZLjava/lang/Object;Ljava/nio/channels/CompletionHandler;)V
+//~ pausable
+pub fn async_lock_part(vm: mut Vm, this: Ref, from: i64, size: i64, shared: bool, attachment: Ref, handler: Ref) ! Thrown {
+    try vm.not_null(handler)
+    _ = try lock_part(mut vm, this, from, size, shared, attachment, handler)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.lock(Ljava/lang/Object;Ljava/nio/channels/CompletionHandler;)V
+//~ pausable
+pub fn async_lock(vm: mut Vm, this: Ref, attachment: Ref, handler: Ref) ! Thrown {
+    try async_lock_part(mut vm, this, 0, i64.MAX, false, attachment, handler)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.lock(JJZ)Ljava/util/concurrent/Future;
+//~ pausable
+pub fn async_lock_part_later(vm: mut Vm, this: Ref, from: i64, size: i64, shared: bool) -> Ref ! Thrown {
+    return try lock_part(mut vm, this, from, size, shared, NULL, NULL)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.lock()Ljava/util/concurrent/Future;
+//~ pausable
+pub fn async_lock_later(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try lock_part(mut vm, this, 0, i64.MAX, false, NULL, NULL)
+}
+
+//@ java/nio/channels/AsynchronousFileChannel.tryLock()Ljava/nio/channels/FileLock;
+pub fn async_try_lock(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try channel_lock_part(mut vm, this, 0, i64.MAX, false)
+}
+
+fn work(vm: mut Vm, task: Ref) -> Ref ! Thrown {
+    let channel = vm.peek_r(task, CHANNEL)
+    let subject = vm.peek_r(task, SUBJECT)
+    let at = vm.peek_l(task, PLACE)
+    let n = match vm.peek_i(task, KIND) {
+        READ => try channel_read_at(mut vm, channel, subject, at),
+        WRITE => try channel_write_at(mut vm, channel, subject, at),
+        _ => {
+            _ = try channel_file(mut vm, channel, 0)
+            return subject
+        },
+    }
+    return int_box(mut vm, n)
+}
+
+// Says what came of it, to the handler or by the future.
+//~ pausable
+fn answer(vm: mut Vm, task: Ref) ! Thrown {
+    let handler = vm.peek_r(task, HANDLER)
+    let attachment = vm.peek_r(task, ATTACHMENT)
+    let future = vm.peek_r(task, FUTURE)
+    let result = vm.peek_r(task, RESULT)
+    let has_failed = vm.peek_i(task, HAS_FAILED) != 0
+    if handler == NULL {
+        _ = if has_failed { try complete_with_error(mut vm, future, result) } else { try complete(mut vm, future, result) }
+    } else if has_failed {
+        try (vm.pausable.file_failed)(mut vm, handler, result, attachment)
+    } else {
+        try (vm.pausable.file_completed)(mut vm, handler, result, attachment)
+    }
+}
+
+/// A read, a write or a lock, on the thread that does it.
+//@ calx/FileTask.run()V
+//~ pausable
+pub fn file_task_run(vm: mut Vm, this: Ref) ! Thrown {
+    if vm.back_to(FILE_TASK_FRAME) == none {
+        try vm.not_null(this)
+        match work(mut vm, this) {
+            ok(result) => vm.put_r(this, RESULT, result),
+            err(e) => {
+                let thrown = try vm.landed(e)
+                vm.put_r(this, RESULT, thrown)
+                vm.put_i(this, HAS_FAILED, 1)
+            },
+        }
+    }
+    if let err(e) = answer(mut vm, this) {
+        fail vm.leave(e, FILE_TASK_FRAME, [], [])
+    }
+}
