@@ -190,7 +190,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
-| `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。 |
+| `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。返回 `goes`，即是否有路可走。 |
 | `look` | 让生物看向某处。 | `at`，以及 `turn` 和 `tilt`，每刻最多转多少度、头最多倾斜多少度。 |
 | `use` | 让它使用手中的物品。 | `do`（`start`、`stop` 或 `finish`）、`hand`，以及剩余时间 `ticks`。 |
 | `wear` | 磨损它拿着或穿着的物品，如同使用时那样。 | `amount` 和 `slot`：0 主手、1 副手、2 到 5 从脚到头、6 身体、7 鞍。 |
@@ -199,8 +199,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `zombify` | 把村民变成僵尸村民。返回它的 `uuid`。 | |
 | `trades` | 改变村民出售的东西。返回 `added`，它多了几项交易。 | `do` 为 `restock`、只重新计算价格的 `demand`、`add` 或 `levels`；`amount` 是该等级的交易数，或要升的等级数。`make` 让还没有人询问过的村民或流浪商人立即生成所出售的东西，`added` 是这些交易的数量。 |
 | `memory` | 让有大脑的生物永久记住某事，或忘掉它。 | `name`，例如 `minecraft:home`，以及与存档形式相同的 `value`；省略则为忘掉。 |
-| `goals_out` | 在生物加载期间去掉它的目标：某个 `name` 的、占用某项 `controls` 的，或全部。 | `name`，与 `get_goals` 中相同，以及 `controls`：1 移动、2 看向、4 跳跃、8 攻击对象，相加。 |
-| `goal` | 在生物的目标中为插件自己运行的目标保留一个位置。当它想运行（`wants`）并占有其控制时，`priority` 数值更大的目标得不到这些控制。 | 插件自选的编号 `id`、`priority`、`controls` 和 `wants`。`gone` 放弃该位置。 |
+| `goals_out` | 在生物加载期间去掉它的目标：某个 `name` 的、占用某项 `controls` 的，或全部。 | `name`，与 `get_goals` 中相同，以及 `controls`：1 移动、2 看向、4 跳跃、8 攻击对象，相加。带 `priority` 时只去掉该优先级的。 |
+| `goal` | 在生物的目标中为插件自己运行的目标保留一个位置。当它想运行（`wants`）并占有其控制时，`priority` 数值更大的目标得不到这些控制。 | 插件自选的编号 `id`、`priority`、`controls` 和 `wants`。`gone` 放弃该位置。`firm` 使它运行时别的目标不能拿走它的控制。带 `name` 时它是 Minecraft 自己的目标，例如 `PanicGoal`，由服务器运行，用 `speed`、`interval`、`chance`、`distance`、`up`、`within`、`of` 以及是或否的 `level`、`checks_idle`、`follows_unseen`、`alerts` 和 `must_see` 创建。`of` 列出它寻找的种类，`mobs` 表示全部。 |
+| `move` | 立即移动生物，直到被途中的方块挡住。 | `by`，三个 double。 |
 
 以下操作适用于玩家：
 
@@ -263,7 +264,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_state` | [状态词](#states)中它拥有的词。 | `of`，一个词列表。 |
 | `get_synced` | `values`，客户端拥有的每个值各一个字节数组：值的 ID，不是默认值时为 1，否则为 0，然后是序列化器的 ID 和值，与 `set_entity_data` 中的写法相同。 | |
 | `get_path` | 生物正在走的路径，或它会找到的路径：`nodes`，每个点的 `x`、`y`、`z` 组成的整数数组；`next`，它正走向的点；`reached`，能否到达终点。没有时为空。 | `to`，以及距离多少方块即算到达的 `reach`。 |
-| `get_goals` | `goals`，生物的每个目标各一个 compound：`name`，插件自己的则为 `id`，以及 `priority`、`controls` 和 `running`。 | |
+| `get_goals` | `goals`，生物的每个目标各一个 compound：`name`，插件自己的则为 `id`，以及 `priority`、`controls` 和 `running`。`targets` 表示它是否选择生物的攻击对象。与它们并列的 `chooses` 表示目标是否在下一个 tick 开始和停止，每隔一个 tick 如此。 | |
 | `get_memory` | `value`，生物的大脑以该名称记住的内容，没有时不出现。 | `name`。 |
 | `get_reward` | `experience`，生物此刻会掉落的经验。其中一部分每次随机决定。 | |
 | `get_hangs` | 1；若这样更改后画或物品展示框会掉落则为 0。 | 展示框用 `Facing`，画用 `facing` 或 `variant`，与各自保存的写法相同。 |
@@ -297,7 +298,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值。 |
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它。 |
-| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。 |
+| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |
 | 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
 | 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |

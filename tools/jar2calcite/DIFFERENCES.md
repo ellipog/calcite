@@ -129,6 +129,7 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | In such a menu, scrolling over a bundle picks the item that comes out of it next. | The first one always does. | An item in the library that keeps which one is picked. |
 | An entity a plugin makes with `new` keeps the number it was made with when it's put into a world. | It has a number of its own from 1,500,000,000 on for as long as it's only the plugin's, which is what its packets say. Put into a world, it gets another one from the server, and `getId()` says that one from then on. | Letting a plugin name the number of an entity it brings into a world. |
 | A plugin can say from how far an entity is seen, by the tracker the server keeps of it. | Each is seen as far as its type is. MagmaGuy's models say in the log that they can't, and are shown to that distance. | A word of the server's for how far an entity is seen, and the tracker's own members in the library, which plugins look for by their types. |
+| A plugin's class can extend one of Minecraft's own goals, such as `PanicGoal`, and a goal can ask the plugin about each target. | The server runs Minecraft's own goals, so only a class that extends `Goal` itself is run by the plugin. Adding one of the others fails with an `UnsupportedOperationException` that says so. | Goals of the server's that ask a plugin, each time one is chosen. |
 
 ## Connections and their packets
 
