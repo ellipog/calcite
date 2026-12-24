@@ -1,0 +1,122 @@
+module jrt.minecraft_biomes
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{CHUNK_MAP, MINECRAFT_CHUNK_STATUS, SECTION_BIOMES}
+import jrt.entries.{entry_key}
+import jrt.minecraft_edits.{HEIGHT, IN_CHUNK, chunk_now, chunk_source, sections}
+import jrt.minecraft_levels.{OF, chunk_at}
+import jrt.minecraft_registries.{BIOMES, held, holder_of, thing_in}
+import jrt.vm.{Vm}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, get_max_height, get_min_height, id_of}
+import std.nbt.{Tag}
+
+// Biomes as Minecraft keeps them, one for each cube of four blocks. A chunk's sections show the server's as
+// they are at the time, and one that's changed there is changed in the world.
+
+// The holder of the biome of a block.
+fn biome_of_block(vm: mut Vm, craft: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let id = try id_of(vm, vm.peek_r(craft, AT))
+    let there = vm.host.look(id, x, y, z, 0)
+    let name = if let look = there { look.biome.copy() } else { String("minecraft:plains") }
+    let entry = thing_in(mut vm, BIOMES, name)
+    return holder_of(mut vm, entry)
+}
+
+/// The biome at a place in steps of four blocks. Above and below the world it's that at its edge.
+//@ net/minecraft/world/level/chunk/LevelChunk.getNoiseBiome(III)Lnet/minecraft/core/Holder;
+pub fn biome_in_chunk(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    let world = vm.peek_r(craft, AT)
+    let low = try get_min_height(mut vm, world)
+    let high = (try get_max_height(mut vm, world)) - 1
+    let height = (y * 4).max(low).min(high)
+    let (first, second) = (vm.peek_i(craft, CHUNK_X) * 16, vm.peek_i(craft, CHUNK_Z) * 16)
+    return try biome_of_block(mut vm, craft, first + (x & 3) * 4, height, second + (z & 3) * 4)
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.getSectionIndex(I)I
+pub fn index_in_chunk(vm: mut Vm, this: Ref, y: i32) -> i32 ! Thrown {
+    let world = vm.peek_r(try vm.get_r(this, OF), AT)
+    return (y >> 4) - ((try get_min_height(mut vm, world)) >> 4)
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.getSection(I)Lnet/minecraft/world/level/chunk/LevelChunkSection;
+pub fn section_at(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let all = try sections(mut vm, this)
+    return try vm.load_r(all, i)
+}
+
+//@ calcite/ChunkSection.getBiomes()Lnet/minecraft/world/level/chunk/PalettedContainerRO;
+pub fn section_biomes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let made = vm.new_object(SECTION_BIOMES)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+// Where a place in a section's biomes is: its chunk and its first block.
+fn place_in(vm: Vm, this: Ref, x: i32, y: i32, z: i32) -> (Ref, i32, i32, i32) ! Thrown {
+    let section = try vm.get_r(this, 0)
+    let craft = vm.peek_r(vm.peek_r(section, IN_CHUNK), OF)
+    return (craft, vm.peek_i(craft, CHUNK_X) * 16 + (x & 3) * 4, vm.peek_i(section, HEIGHT) * 16 + (y & 3) * 4, vm.peek_i(craft, CHUNK_Z) * 16 + (z & 3) * 4)
+}
+
+//@ calcite/SectionBiomes.get(III)Ljava/lang/Object;
+pub fn biome_in_section(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let (craft, block_x, block_y, block_z) = try place_in(vm, this, x, y, z)
+    return try biome_of_block(mut vm, craft, block_x, block_y, block_z)
+}
+
+/// Changes a biome, and gives the one that was there. The server saves it and shows it to the players.
+//@ calcite/SectionBiomes.getAndSetUnchecked(IIILjava/lang/Object;)Ljava/lang/Object;
+//@ calcite/SectionBiomes.getAndSet(IIILjava/lang/Object;)Ljava/lang/Object;
+pub fn change_biome(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, to: Ref) -> Ref ! Thrown {
+    let before = try biome_in_section(mut vm, this, x, y, z)
+    let (craft, block_x, block_y, block_z) = try place_in(vm, this, x, y, z)
+    let id = try id_of(vm, vm.peek_r(craft, AT))
+    let name = try entry_key(vm, try held(vm, to))
+    var act: LinkedMap<String, Tag> = LinkedMap()
+    act.insert("act", Tag.String("biome"))
+    act.insert("biome", Tag.String(name))
+    _ = vm.host.act(id, block_x, block_y, block_z, Tag.Compound(act))
+    return before
+}
+
+/// Nothing is left to do: the server saves what it has changed.
+//@ net/minecraft/world/level/chunk/LevelChunk.markUnsaved()V
+pub fn mark_unsaved(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+// How far chunks are made. A loaded one is at the last step here, so it has done them all.
+
+//@ net/minecraft/world/level/chunk/status/ChunkStatus.BIOMES:Lnet/minecraft/world/level/chunk/status/ChunkStatus;
+pub fn biomes_status(vm: mut Vm) -> Ref {
+    return vm.single(MINECRAFT_CHUNK_STATUS)
+}
+
+/// The chunk at one of its steps, made if it's wanted, or else null if it isn't loaded.
+//@ net/minecraft/world/level/Level.getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/ChunkAccess;
+pub fn chunk_at_step(vm: mut Vm, this: Ref, x: i32, z: i32, status: Ref, is_made: bool) -> Ref ! Thrown {
+    try vm.not_null(status)
+    if is_made {
+        return try chunk_at(mut vm, this, x, z)
+    }
+    let source = try chunk_source(mut vm, this)
+    return try chunk_now(mut vm, source, x, z)
+}
+
+//@ net/minecraft/server/level/ServerChunkCache.chunkMap:Lnet/minecraft/server/level/ChunkMap;
+pub fn chunk_map(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let level = try vm.get_r(this, 0)
+    let made = vm.new_object(CHUNK_MAP)
+    vm.put_r(made, 0, level)
+    return made
+}
+
+/// Nothing is left to do: the server shows a biome it has changed to all who see it.
+//@ net/minecraft/server/level/ChunkMap.resendBiomesForChunks(Ljava/util/List;)V
+pub fn resend_biomes(vm: Vm, this: Ref, chunks: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(chunks)
+}

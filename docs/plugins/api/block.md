@@ -30,7 +30,7 @@ Result: `u32`. The runtime block-state ID.
 
 ## block_set
 
-Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step that made the call ends, and only if the call succeeds: one that returns an error, faults or runs out of time sets nothing. A step's calls set their blocks in the order they made them, so neither the call nor the handlers after it in the step read them back. Returns `out_of_region` for another world or a position outside the calling region, `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
+Sets the block state at a position, as vanilla's `setBlock` does with `flags`, when the step that made the call ends, and only if the call succeeds: one that returns an error, faults or runs out of time sets nothing. A step's calls set their blocks in the order they made them, so neither the call nor the handlers after it in the step read them back. Returns `out_of_region` for another world or a position outside the calling region, `bad_argument` for a position above or below the world, a state that isn't one or an unknown flag, `not_found` where its chunk isn't fully loaded, `budget_exceeded` past 32,768 blocks in one call, its services' included, or past 262,144 in the `server` scope, and `wrong_phase` in a `mob_ai`, `combat` or `block_rules` call or a permission provider's call. Where another plugin's box refuses the change (`world_guards_set`), the block stays as it is.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The world. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
-| `act` | `bytes` | An NBT compound whose `act` says what. `break` breaks it with the item `tool`, which can be left out, and leaves the fluid it held: with what it drops for the tool if `drop` is 1, its particles and sound if `effect` is, and its experience if `experience` is. `meal` uses bone meal on its side `face`: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. `tick`, `random_tick` and `fluid_tick` tick it. `data` gives its block entity all of the data `data` in place of what it has. `event` shows the level event `event` there, with `data` for it, or with the song of the music disc `record`. `biome` gives it the biome whose registry entry is `biome`. `work` has it do what it's for, by `what`: `ring` rings a bell on its side `face`, `play` and `stop` start and stop the disc in a jukebox, `eject` pops it out, `bloom` has a sculk catalyst spread `charge` of sculk, 32000 at most, from the place `at`, an int array of x, y and z, `shriek` has a sculk shrieker warn the player `by`, and `wobble` has a decorated pot wobble as when something goes in, or with `face` 1 as when nothing does. `by` is an entity's handle, and can be left out for a bell. `lid` holds the lid of a chest, barrel or shulker box open if `open` is 1, as if one more player had it open, and lets it go if it's 0. |
+| `act` | `bytes` | An NBT compound whose `act` says what. `break` breaks it with the item `tool`, which can be left out, and leaves the fluid it held: with what it drops for the tool if `drop` is 1, its particles and sound if `effect` is, and its experience if `experience` is. `meal` uses bone meal on its side `face`: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. `tick`, `random_tick` and `fluid_tick` tick it. `data` gives its block entity all of the data `data` in place of what it has. `event` shows the level event `event` there, with `data` for it, or with the song of the music disc `record`. `biome` gives it the biome whose registry entry is `biome`. `work` has it do what it's for, by `what`: `ring` rings a bell on its side `face`, `play` and `stop` start and stop the disc in a jukebox, `eject` pops it out, `bloom` has a sculk catalyst spread `charge` of sculk, 32000 at most, from the place `at`, an int array of x, y and z, `shriek` has a sculk shrieker warn the player `by`, and `wobble` has a decorated pot wobble as when something goes in, or with `face` 1 as when nothing does. `by` is an entity's handle, and can be left out for a bell. `lid` holds the lid of a chest, barrel or shulker box open if `open` is 1, as if one more player had it open, and lets it go if it's 0. `neighbor` has it hear that the block next to it that was in the state `state` has changed. `place` has it do what it does as it's put in place of the state `state`. |
 
 Returns 0 on success.
 
@@ -434,3 +434,23 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 | `z` | `i32` | The block's Z. |
 
 Result: `bytes`. The lowest and highest corner of each of its boxes within the block, six little-endian `f64`s each.
+
+## block_update
+
+Does what setting the block that's there with `flags` would do, without setting it, when the step that made the call ends: the neighbors hear of the change, players who have the chunk are sent the block, and without `known_shape` the blocks around take their shape anew. Right after `block_set` set that block, it's that one that takes the flags on, so the block is set once with all of them, but the block it replaced doesn't do what it does as it goes. Returns what `block_set` does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.23 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The position, in this region. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | What's done. |
+
+Returns 0 on success.
