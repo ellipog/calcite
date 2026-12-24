@@ -1,0 +1,376 @@
+module jrt.default_commands
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit.{get_version_message}
+import jrt.bukkit_text.{quoted}
+import jrt.charsets.{units_of}
+import jrt.chat_pages.{LINES, PAGE, PAGES, page_of}
+import jrt.classes.{CONSOLE_COMMAND_SENDER, HELP_COMMAND, NULL_POINTER_EXCEPTION, RELOAD_COMMAND, TIMINGS_COMMAND}
+import jrt.command_map.{PERMISSION, REGISTERED, get_known, init_map, init_map_with, register_command}
+import jrt.commands.{init_command, test_permission}
+import jrt.event_parts.{from_codes}
+import jrt.game.{all_plugins, component, elements, need, text_list, texts_in}
+import jrt.help
+import jrt.message_senders.{tell_admins}
+import jrt.object.{table_put}
+import jrt.plugins.{get_description, is_enabled, meta_about, meta_authors, meta_contributors, meta_version, meta_website}
+import jrt.server_terms
+import jrt.timings.{init_timings_command}
+import jrt.vm.{PLUGIN_NAME, Vm}
+
+// The commands of Bukkit's own that a plugin can make itself: help, plugins, version and reload. What they print is as
+// recorded on Paper 26.4.1 (asks `Cmds`, `Bans` and `Defs`). The server's own are Calcite's, and none of these.
+
+fn make(vm: mut Vm, this: Ref, name: Ref, about: own String, usage: own String, aliases: List<String>, needs: str) ! Thrown {
+    let says = vm.new_text(about)
+    let how = vm.new_text(usage)
+    let others = text_list(mut vm, aliases)
+    try init_command(mut vm, this, name, says, how, others)
+    let node = vm.new_text("bukkit.command.{needs}")
+    vm.put_r(this, PERMISSION, node)
+}
+
+fn say(vm: mut Vm, who: Ref, json: own String) ! Thrown {
+    let said = component(mut vm, some(json))
+    try (vm.hooks.send_to_audience)(mut vm, who, said)
+}
+
+fn say_line(vm: mut Vm, who: Ref, line: own String) ! Thrown {
+    let text = vm.new_text(line)
+    let said = try from_codes(mut vm, text)
+    try (vm.hooks.send_to_audience)(mut vm, who, said)
+}
+
+fn colored(text: String, color: str) -> String {
+    return "\{\"color\":\"{color}\",\"text\":{quoted(text)}\}"
+}
+
+fn text_with(first: String, parts: List<String>) -> String {
+    return "\{\"extra\":[{parts.join(",")}],\"text\":{quoted(first)}\}"
+}
+
+// The texts of an array.
+fn words_of(vm: mut Vm, args: Ref) -> List<String> ! Thrown {
+    if args == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot read the array length because \"args\" is null") }
+    var out: List<String> = []
+    for i in 0..try vm.array_length(args) { out.push(try vm.text(try vm.load_r(args, i))) }
+    return out
+}
+
+fn line_of(vm: mut Vm, args: Ref) -> String ! Thrown {
+    return (try words_of(mut vm, args)).join(" ")
+}
+
+fn check_tab(vm: mut Vm, who: Ref, label: Ref, args: Ref) ! Thrown {
+    try need(mut vm, who, "Sender cannot be null")
+    try need(mut vm, args, "Arguments cannot be null")
+    try need(mut vm, label, "Alias cannot be null")
+}
+
+// `/help`.
+
+/// How wide a page's first line is, and how many lines are under it for anybody but the console.
+const HEAD_WIDTH: usize = 55
+const PAGE_LINES: i32 = 9
+
+//@ org/bukkit/command/defaults/HelpCommand.<init>()V
+pub fn init_help(vm: mut Vm, this: Ref) ! Thrown {
+    let name = vm.new_text("help")
+    try make(mut vm, this, name, "Shows the help menu", "/help <pageNumber>\n/help <topic>\n/help <topic> <pageNumber>", [String("?")], "help")
+}
+
+//@ org/bukkit/command/defaults/HelpCommand.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn run_help(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> bool ! Thrown {
+    if not (try test_permission(mut vm, this, who)) { return true }
+    let typed = try line_of(mut vm, args)
+    var words: List<String> = typed.split(" ")
+    var page = 1i32
+    let last = words[words.len() - 1].copy()
+    if last != "" and last.to_bytes().all(|b| b >= b'0' and b <= b'9') {
+        page = (i32.parse(last) ?? 1).max(1)
+        _ = words.pop()
+    }
+    let asked = words.join(" ")
+    let topic = try topic_for(mut vm, asked)
+    if topic == NULL or (try (vm.hooks.topic_seen)(mut vm, topic, who)) == 0 {
+        try say(mut vm, who, colored("No help for {asked}", "red"))
+        return true
+    }
+    let is_console = vm.is_a(who, CONSOLE_COMMAND_SENDER)
+    let full = try (vm.hooks.topic_full)(mut vm, topic, who)
+    let shown = try page_of(mut vm, full, page, i32.MAX, if is_console { i32.MAX } else { PAGE_LINES })
+    let name = try vm.text(try (vm.hooks.topic_name)(mut vm, topic))
+    let (at, pages) = (vm.peek_i(shown, PAGE), vm.peek_i(shown, PAGES))
+    var parts: List<String> = [quoted(name), quoted(" ")]
+    var width = "--------- Help: {name} ".utf16_len()
+    if pages > 1 {
+        for p in [String("("), "{at}", String("/"), "{pages}", String(") ")] {
+            width += p.len()
+            parts.push(quoted(p))
+        }
+    }
+    let rest = colored("-".repeat(HEAD_WIDTH.saturating_sub(width)), "yellow")
+    try say(mut vm, who, text_with("", [colored("--------- ", "yellow"), colored("Help: ", "white"), parts.join(","), rest]))
+    let lines = vm.peek_r(shown, LINES)
+    for line in try words_of(mut vm, lines) { try say_line(mut vm, who, line.copy()) }
+    return true
+}
+
+// The topic by its name, with or without its `/`, or those that are written much like it.
+fn topic_for(vm: mut Vm, asked: String) -> Ref ! Thrown {
+    let map = help.help_map(mut vm, NULL)
+    for name in [asked.copy(), "/{asked}"] {
+        let text = vm.new_text(name.copy())
+        let topic = try help.get_topic(mut vm, map, text)
+        if topic != NULL { return topic }
+    }
+    var near: List<Ref> = []
+    let all = try help.get_topics(mut vm, map)
+    for topic in try elements(mut vm, all) {
+        let name = try vm.text(try (vm.hooks.topic_name)(mut vm, topic))
+        if is_near(asked, if asked.starts_with("/") { name } else { name.trim_prefix("/").copy() }) { near.push(topic) }
+    }
+    if near.is_empty() { return NULL }
+    return try help.search_index(mut vm, asked, near)
+}
+
+/// Whether a name begins much as what was asked for: with the same letter, and with no more than half of what was asked
+/// for to change. That's read off what Paper found for some twenty words.
+fn is_near(asked: String, name: String) -> bool {
+    let (a, all) = (units_of(asked), units_of(name))
+    if a.is_empty() or all.len() < a.len() or units_of(asked.to_lower_root())[0] != units_of(name.to_lower_root())[0] { return false }
+    let b = all[..a.len()].copy()
+    var row: List<usize> = [0]
+    for j in 0..b.len() { row.push(j + 1) }
+    for i in 0..a.len() {
+        var before = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let same = before + if a[i] == b[j] { 0usize } else { 1 }
+            before = row[j + 1]
+            row[j + 1] = same.min(row[j] + 1).min(row[j + 1] + 1)
+        }
+    }
+    return row[b.len()] <= (a.len() + 1) / 2
+}
+
+/// Topics by how their names begin, without a `/`.
+//@ org/bukkit/command/defaults/HelpCommand.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete_help(vm: mut Vm, _this: Ref, who: Ref, label: Ref, args: Ref) -> Ref ! Thrown {
+    try check_tab(mut vm, who, label, args)
+    var out: List<String> = []
+    let words = try words_of(mut vm, args)
+    if words.len() == 1 {
+        let map = help.help_map(mut vm, NULL)
+        let all = try help.get_topics(mut vm, map)
+        for topic in try elements(mut vm, all) {
+            let name = (try vm.text(try (vm.hooks.topic_name)(mut vm, topic))).trim_prefix("/").copy()
+            if name.starts_with(words[0]) and (try (vm.hooks.topic_seen)(mut vm, topic, who)) != 0 { out.push(name) }
+        }
+    }
+    return text_list(mut vm, out)
+}
+
+// `/plugins`.
+
+//@ org/bukkit/command/defaults/PluginsCommand.<init>(Ljava/lang/String;)V
+pub fn init_plugins(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try make(mut vm, this, name, "Gets a list of plugins running on the server", "/plugins", [String("pl")], "plugins")
+}
+
+/// Those the plugin knows of, which are its own: green where one's enabled, else red.
+//@ org/bukkit/command/defaults/PluginsCommand.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn run_plugins(vm: mut Vm, this: Ref, who: Ref, _label: Ref, _args: Ref) -> bool ! Thrown {
+    if not (try test_permission(mut vm, this, who)) { return true }
+    var names: List<(String, bool)> = []
+    for p in all_plugins(mut vm) { names.push((try vm.text(vm.peek_r(p, PLUGIN_NAME)), try is_enabled(vm, p))) }
+    names.sort_by(|a, b| a.0.to_lower_root().cmp(b.0.to_lower_root()))
+    let parts = listing(names.map(|n| colored(n.0.copy(), if n.1 { "green" } else { "red" })), ", ")
+    try say(mut vm, who, text_with("Plugins ({names.len()}): ", parts))
+    return true
+}
+
+// Parts with a white text between each two, and `last` between the last ones.
+fn listing(parts: List<String>, last: str) -> List<String> {
+    var out: List<String> = []
+    for (i, p) in parts.enumerate() {
+        if i > 0 { out.push(colored(if i + 1 == parts.len() { String(last) } else { String(", ") }, "white")) }
+        out.push(p.copy())
+    }
+    return out
+}
+
+//@ org/bukkit/command/defaults/PluginsCommand.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete_plugins(vm: mut Vm, _this: Ref, _who: Ref, _label: Ref, _args: Ref) -> Ref {
+    return vm.new_list([])
+}
+
+// `/version`.
+
+//@ org/bukkit/command/defaults/VersionCommand.<init>(Ljava/lang/String;)V
+pub fn init_version(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try make(mut vm, this, name, "Gets the version of this server including any plugins in use", "/version [plugin name]", [String("ver"), String("about")], "version")
+}
+
+// Text that's put on the clipboard with a click.
+fn copied(text: String, color: str) -> String {
+    let said = quoted(text)
+    let hint = colored("Click to copy to clipboard", "white")
+    return "\{\"color\":\"{color}\",\"click_event\":\{\"action\":\"copy_to_clipboard\",\"value\":{said}\},\"hover_event\":\{\"action\":\"show_text\",\"value\":{hint}\},\"text\":{said}\}"
+}
+
+/// The server's version, or a plugin's by its name or a part of it. Paper looks for a newer build of itself for the
+/// first, which a plugin's own command doesn't do here.
+//@ org/bukkit/command/defaults/VersionCommand.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn run_version(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> bool ! Thrown {
+    if not (try test_permission(mut vm, this, who)) { return true }
+    let asked = (try line_of(mut vm, args)).to_lower_root()
+    if (try vm.array_length(args)) == 0 {
+        try say(mut vm, who, #"{"italic":true,"color":"white","text":"Checking version, please wait..."}"#)
+        let version = try vm.text(get_version_message(mut vm))
+        try say(mut vm, who, copied(version, "white"))
+        return true
+    }
+    let all = all_plugins(mut vm)
+    var exact: List<Ref> = []
+    var near: List<Ref> = []
+    for p in all {
+        let name = (try vm.text(vm.peek_r(p, PLUGIN_NAME))).to_lower_root()
+        if name == asked { exact.push(p) }
+        if name.contains(asked) { near.push(p) }
+    }
+    let found = if exact.is_empty() { near } else { exact }
+    for p in found { try describe(mut vm, who, p) }
+    if found.is_empty() {
+        try say_line(mut vm, who, "This server is not running any plugin by that name.")
+        try say_line(mut vm, who, "Use /plugins to get a list of plugins.")
+    }
+    return true
+}
+
+fn describe(vm: mut Vm, who: Ref, plugin: Ref) ! Thrown {
+    let about = try get_description(vm, plugin)
+    let name = colored(try vm.text(vm.peek_r(plugin, PLUGIN_NAME)), "green")
+    let version = copied(try vm.text(try meta_version(vm, about)), "green")
+    try say(mut vm, who, text_with("", [name, quoted(" version "), version]))
+    let says = try meta_about(vm, about)
+    let described = if says == NULL { String() } else { try vm.text(says) }
+    if described != "" { try say_line(mut vm, who, described) }
+    let site = try meta_website(vm, about)
+    let address = if site == NULL { String() } else { try vm.text(site) }
+    if address != "" { try say(mut vm, who, text_with("Website: ", [colored(address, "green")])) }
+    for (people, one, several) in [(try meta_authors(vm, about), "Author: ", "Authors: "), (try meta_contributors(vm, about), "Contributor: ", "Contributors: ")] {
+        if people == NULL { continue }
+        let names = try texts_in(mut vm, people)
+        if names.is_empty() { continue }
+        let parts = listing(names.map(|n| colored(n.copy(), "green")), " and ")
+        try say(mut vm, who, text_with(if names.len() == 1 { String(one) } else { String(several) }, parts))
+    }
+}
+
+/// Plugins by how their names begin, in any case.
+//@ org/bukkit/command/defaults/VersionCommand.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete_version(vm: mut Vm, _this: Ref, who: Ref, label: Ref, args: Ref) -> Ref ! Thrown {
+    try check_tab(mut vm, who, label, args)
+    var out: List<String> = []
+    let words = try words_of(mut vm, args)
+    if words.len() == 1 {
+        let typed = words[0].to_lower_root()
+        for p in all_plugins(mut vm) {
+            let name = try vm.text(vm.peek_r(p, PLUGIN_NAME))
+            if name.to_lower_root().starts_with(typed) { out.push(name) }
+        }
+    }
+    return text_list(mut vm, out)
+}
+
+// `/reload`.
+
+//@ org/bukkit/command/defaults/ReloadCommand.<init>(Ljava/lang/String;)V
+pub fn init_reload(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    try make(mut vm, this, name, "Reloads the server configuration and plugins", "/reload [permissions|commands|confirm]", [String("rl")], "reload")
+}
+
+//@ org/bukkit/command/defaults/ReloadCommand.RELOADING_DISABLED_MESSAGE:Ljava/lang/String;
+pub fn not_reloading(vm: mut Vm) -> Ref {
+    return vm.new_text("A lifecycle event handler has been registered which makes reloading plugins not possible")
+}
+
+fn tell(vm: mut Vm, who: Ref, json: own String) ! Thrown {
+    let said = component(mut vm, some(json))
+    try tell_admins(mut vm, who, said, true)
+}
+
+//@ org/bukkit/command/defaults/ReloadCommand.execute(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Z
+pub fn run_reload(vm: mut Vm, this: Ref, who: Ref, _label: Ref, args: Ref) -> bool ! Thrown {
+    if not (try test_permission(mut vm, this, who)) { return true }
+    let words = try words_of(mut vm, args)
+    if words.len() != 1 {
+        let asks = "Are you sure you wish to reload your server? This command will be removed soon. Doing so may cause bugs and memory leaks. It is recommended to restart instead of using /bukkit:reload. To confirm, please type "
+        try tell(mut vm, who, "\{\"color\":\"red\",\"extra\":[{colored("/bukkit:reload confirm", "yellow")}],\"text\":{quoted(asks)}\}")
+        return true
+    }
+    match words[0].to_lower_root() {
+        "permissions" => {
+            server_terms.reload_permissions(vm, NULL)
+            try tell(mut vm, who, colored("Permissions successfully reloaded.", "green"))
+        },
+        "commands" => {
+            let did = server_terms.reload_aliases(vm, NULL)
+            try tell(mut vm, who, if did { colored("Command aliases successfully reloaded.", "green") } else { colored("An error occurred while trying to reload command aliases.", "red") })
+        },
+        "confirm" => server_terms.reload(mut vm, NULL),
+        _ => try tell(mut vm, who, colored("Usage: /reload [permissions|commands|confirm]", "red")),
+    }
+    return true
+}
+
+//@ org/bukkit/command/defaults/ReloadCommand.tabComplete(Lorg/bukkit/command/CommandSender;Ljava/lang/String;[Ljava/lang/String;)Ljava/util/List;
+pub fn complete_reload(vm: mut Vm, _this: Ref, who: Ref, label: Ref, args: Ref) -> Ref ! Thrown {
+    try check_tab(mut vm, who, label, args)
+    return text_list(mut vm, ["permissions", "commands"])
+}
+
+// A plugin's own command map has some of these from the start.
+
+fn put_in(vm: mut Vm, map: Ref, command: Ref) ! Thrown {
+    let before = vm.new_text("bukkit")
+    _ = try register_command(mut vm, map, before, command)
+}
+
+fn fill(vm: mut Vm, map: Ref) ! Thrown {
+    // This one goes by its longer names only, as recorded.
+    let reload = vm.new_object(RELOAD_COMMAND)
+    let name = vm.new_text("reload")
+    try init_reload(mut vm, reload, name)
+    vm.put_i(reload, REGISTERED, 1)
+    let known = try get_known(vm, map)
+    for word in ["bukkit:reload", "bukkit:rl"] {
+        let key = vm.new_text(String(word))
+        _ = try table_put(mut vm, known, key, reload)
+    }
+    let timings = vm.new_object(TIMINGS_COMMAND)
+    let word = vm.new_text("timings")
+    try init_timings_command(mut vm, timings, word)
+    try put_in(mut vm, map, timings)
+}
+
+//@ org/bukkit/command/SimpleCommandMap.<init>(Lorg/bukkit/Server;)V
+pub fn new_map(vm: mut Vm, this: Ref, server: Ref) ! Thrown {
+    try init_map(mut vm, this, server)
+    try fill(mut vm, this)
+}
+
+//@ org/bukkit/command/SimpleCommandMap.<init>(Lorg/bukkit/Server;Ljava/util/Map;)V
+pub fn new_map_with(vm: mut Vm, this: Ref, server: Ref, known: Ref) ! Thrown {
+    try init_map_with(mut vm, this, server, known)
+    try fill(mut vm, this)
+}
+
+//@ org/bukkit/command/SimpleCommandMap.setFallbackCommands()V
+pub fn add_fallbacks(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let command = vm.new_object(HELP_COMMAND)
+    try init_help(mut vm, command)
+    try put_in(mut vm, this, command)
+}
