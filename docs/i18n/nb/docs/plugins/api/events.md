@@ -3891,6 +3891,19 @@ En klient under konfigurasjon er i ferd med å få reglene for oppførsel, som s
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som logger inn. De er ikke pålogget ennå. |
 | `text` | `str` | ja | Teksten, på språket til klienten hvis serveren har den. Mangler hvis serveren ikke har noen. En tom ber ikke om noe, og en på over 32767 tegn endrer ingenting. Valgfritt. |
 
+## player_loaded
+
+Klienten til en spiller sier at den har lastet inn verdenen rundt spilleren, eller har ikke sagt det innen 60 ticks etter at spilleren kom inn eller gjenoppsto. Fram til da ser serveren bort fra hvordan spilleren beveger seg og hva spilleren gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 318 | 1.23 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `timeout` | `bool` | nei | Om de 60 tickene er gått uten at klienten har sagt det. |
+
 ## bundle_select
 
 En spiller gikk til en annen gjenstand i en bunt i menyen som er åpen, eller i inventaret. Den kommer ut først.

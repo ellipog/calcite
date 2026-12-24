@@ -3891,6 +3891,19 @@ A client in configuration is about to get the code of conduct, which its player 
 | `player` | [`handle:player`](README.md#handles) | no | The player logging in. They aren't online yet. |
 | `text` | `str` | yes | The text, in the client's language if the server has it. Missing if the server has none. An empty one asks for nothing, and one over 32767 characters changes nothing. Optional. |
 
+## player_loaded
+
+A player's client says it has loaded the world around them, or hasn't said so within 60 ticks of joining or respawning. Until then the server ignores how they move and what they do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 318 | 1.23 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `timeout` | `bool` | no | Whether the 60 ticks have gone by without the client saying so. |
+
 ## bundle_select
 
 A player turned to another item in a bundle in the menu they have open or in their inventory. That one comes out first.

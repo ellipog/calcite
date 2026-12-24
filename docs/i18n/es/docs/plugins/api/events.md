@@ -3891,6 +3891,19 @@ Un cliente en configuración está a punto de recibir el código de conducta, qu
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que inicia sesión. Aún no está en línea. |
 | `text` | `str` | sí | El texto, en el idioma del cliente si el servidor lo tiene. Falta si el servidor no tiene ninguno. Uno vacío no pide nada, y uno de más de 32767 caracteres no cambia nada. Opcional. |
 
+## player_loaded
+
+El cliente de un jugador dice que ha cargado el mundo a su alrededor, o no lo ha dicho en los 60 ticks siguientes a entrar o reaparecer. Hasta entonces el servidor no tiene en cuenta cómo se mueve ni qué hace.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 318 | 1.23 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `timeout` | `bool` | no | Si han pasado los 60 ticks sin que el cliente lo diga. |
+
 ## bundle_select
 
 Un jugador pasó a otro objeto de un saco en el menú que tiene abierto o en su inventario. Ese sale primero.
