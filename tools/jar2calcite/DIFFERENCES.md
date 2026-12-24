@@ -22,6 +22,18 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | With no command running, as in a handler of a click or a scheduled task, `dispatchCommand` and `performCommand` run a command before they return. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. The answer is the same, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
 
+## Entities
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `damage` called in the handler of an event about a hit is dealt inside that hit, so both hurt in full. | It's dealt once the hit is over, so the first hit's ten ticks hold against it, and only what's past that hit counts. A zombie that's hit for 6, with 3 more inside that, loses 5.9 health and not 8.9. | A hit inside a hit, with the entity lent out twice. |
+| `damage`, `setHealth(0)` and `kill` that end an entity have its death told and its drops on the ground as they return. | It's dead with no health from then on, but its death is told and its drops fall once the plugin's call is over. All damage waits like that while another plugin, converted by itself, listens for it, since that one may refuse it. The health it leaves is there to read at once. | Calling other plugins while a call waits. |
+| Every plugin hears of an entity while `spawn` runs, and one it's refused by isn't there as `spawn` returns. | Plugins converted together do. Any other hears of it once the call is over, and takes it away again if it refuses it. | The same. |
+| `teleport` in the handler of an event about a hit moves a mob at once, so the hit pushes it from its new place. | It moves once the hit is over. It's pushed from its old place, and the move takes that speed away again. | Moving an entity in the middle of its own tick. |
+| Effects, equipment and passengers that a plugin changes in the handler of an event about a hit are there at once for every plugin. | They're there at once for the plugin itself, and for others once the hit is over. | The same. |
+| A plugin that listens for `EntityDamageEvent` hears of a shulker's bullet that's hit. | It doesn't. | The server asking before one is hit, as it does for items and end crystals. |
+| `EntityCombustEvent` comes for boats, armor stands and small fireballs too. | It comes for mobs, players, items and orbs. | The server asking before it sets the others alight. |
+
 ## Databases
 
 | On Paper | In a converted plugin | What the same would take |
