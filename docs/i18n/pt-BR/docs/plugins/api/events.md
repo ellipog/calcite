@@ -403,6 +403,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Enviado por hosts a partir da 1.21. Opcional. |
 | `thrower` | [`handle:player`](README.md#handles) | não | O jogador que o arremessa, para o que é arremessado a partir de um item: uma bola de neve, um ovo, uma pérola do End, uma poção, um frasco de experiência, uma carga de vento, um tridente ou um foguete de fogos de artifício. Nesse caso, `hand` e `stack` são os dele. Enviado por hosts a partir da 1.21. Opcional. |
 | `spends` | `bool` | sim | Se arremessá-lo gasta um de `stack`. Enviado por hosts a partir da 1.21. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_remove
 
@@ -437,6 +438,7 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.21. Opcional. |
 | `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
 | `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_death
 
@@ -530,6 +532,8 @@ Uma explosão está prestes a quebrar blocos e ferir entidades. Cancelar impede 
 | `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Enviado por hosts a partir da 1.11. Opcional. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade que explodiu, se ainda estiver no mundo. TNT acesa e cristais do End já não estão nesse momento. Enviado por hosts a partir da 1.21. Opcional. |
 | `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Enviado por hosts a partir da 1.21. Opcional. |
+| `fire` | `bool` | sim | Se deixa fogo onde quebra blocos. Enviado por hosts a partir da 1.21. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## entity_target
 
@@ -1311,6 +1315,7 @@ Uma explosão feriu e empurrou o que alcançou e está prestes a quebrar blocos.
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade que explodiu, se ainda estiver no mundo. Opcional. |
 | `uuid` | `str` | não | O UUID da entidade que explodiu, presente ou não, quando o servidor sabe. Opcional. |
 | `actor` | `nbt` | não | Quem a provocou, como um composto com o `uuid` em quatro inteiros, quando o servidor sabe. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## entity_change_block
 
@@ -1389,6 +1394,7 @@ Uma criatura ou um jogador pegou fogo, antes de o fogo fazer efeito. Cancelar de
 | `seconds` | `f32` | sim | Por quanto tempo, antes de a armadura encurtar. |
 | `by` | [`handle:entity`](README.md#handles) | não | A entidade que causou isso, como um zumbi em chamas, uma flecha ou um raio. Opcional. |
 | `why` | `str` | não | `entity`, `fire`, `lava` ou `sun`. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## player_fish
 
@@ -1498,6 +1504,7 @@ Um barco ou um carrinho de mina está prestes a sofrer dano de um ataque, um pro
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
 | `amount` | `f32` | sim | O dano. Mudá-lo quando `breaks` é verdadeiro não tem efeito. |
 | `breaks` | `bool` | não | Se está prestes a quebrar. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## hanging_break
 
@@ -1515,6 +1522,7 @@ Uma pintura, uma moldura, o nó de um laço ou uma almofada está prestes a queb
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `by`, como a flecha. Opcional. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano, quando sofre dano. Opcional. |
 | `item` | `bool` | não | Se só o item da moldura cai, e a moldura fica. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## entity_air
 
@@ -1589,6 +1597,7 @@ Um golpe ou uma explosão está prestes a empurrar uma criatura ou um jogador. C
 | `why` | `str` | não | `hurt` para o empurrão de qualquer golpe, `attack` para o que uma corrida ou um encantamento acrescenta, `sweep`, `shield`, `projectile` para o da própria flecha, ou `explosion`. |
 | `strength` | `f64` | não | A força dele, antes da resistência. |
 | `push` | `vec3` | sim | O que ele acrescenta ao movimento, em blocos por tick. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## client_payload
 
@@ -1649,6 +1658,7 @@ O cliente de um jogador está prestes a receber os comandos que mostra e complet
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `commands` | `list:str` | sim | Os nomes dos comandos, sem a `/`. |
+| `trees` | `list:nbt` | sim | Os argumentos que o cliente mostra dos seus comandos no lugar daqueles com que foram registrados: uma lista, vazia no início, à qual se adicionam compostos de `commands`, os handles deles, e `nodes`. Sem nós, o cliente não mostra nenhum deles. O servidor continua lendo cada comando como foi registrado. |
 
 ## client_options
 
@@ -1781,11 +1791,12 @@ Uma poção arremessada quebrou, antes de fazer algo a alguém. Cancelar evita o
 | `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
 | `lingering` | `bool` | não | Se é uma poção prolongada. |
 | `targets` | [`list:handle:entity`](README.md#handles) | sim | Quem recebe os efeitos, se ela tiver algum: criaturas e jogadores por perto. Um manipulador pode acrescentar outros do mesmo mundo. Vazia para uma poção prolongada. |
-| `strengths` | `nbt` | sim | Uma lista de números decimais, um para cada um de `targets`: com que força ela os alcança, até 1. Quem tem 0 não recebe nada. |
+| `strengths` | `list:f64` | sim | Uma lista de números decimais, um para cada um de `targets`: com que força ela os alcança, até 1. Quem tem 0 não recebe nada. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | sim | Quem a água fere. Um manipulador pode tirar alguns e acrescentar outras criaturas. Opcional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | sim | Quem está em chamas e a água apaga. Opcional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | sim | Os axolotes a quem a água dá ar. Opcional. |
 | `cloud` | [`handle:entity`](README.md#handles) | não | A nuvem que uma poção prolongada deixa. Ela ainda não está no mundo, e um manipulador pode mudá-la. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## entity_breed
 
@@ -2191,6 +2202,7 @@ Um frasco de experiência quebrou e está prestes a dar a experiência dele.
 | `face` | [`enum:Face`](types.md#face) | não | A face desse bloco. Opcional. |
 | `xp` | `i32` | sim | A experiência, 0 para nenhuma. |
 | `shows` | `bool` | sim | Se o respingo é visto e ouvido. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## item_merge
 
@@ -2915,7 +2927,7 @@ Um jogador está prestes a editar uma placa, e o cliente dele a abrir o editor. 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `pos` | `block_pos` | não | A placa. |
 | `front` | `bool` | não | Se é a frente que será escrita. |
-| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, ou `use` para uma em que clicou. |
+| `cause` | `str` | não | Por quê: `place` para uma placa que ele acabou de colocar, `use` para uma em que clicou, ou `plugin` para uma que um plugin abriu. |
 
 ## deep_sleep
 
@@ -3133,6 +3145,22 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+
+## sign_written
+
+Um cliente enviou o que seu jogador escreveu no editor de uma placa. É disparado antes de qualquer verificação, então pode não haver placa ali, como quando ela só foi mostrada ao cliente. Se for cancelado, nada mais é feito com o texto e `sign_change` não é disparado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está. |
+| `pos` | `block_pos` | não | Onde a placa está, segundo o cliente dele. |
+| `front` | `bool` | não | Se é a frente da placa. |
+| `lines` | `nbt` | não | `lines`, as quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
 
 ## player_entering
 

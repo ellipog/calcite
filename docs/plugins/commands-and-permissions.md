@@ -96,7 +96,7 @@ A type of the plugin's own implements `Argument`: `READS` (`"word"`, `"phrase"` 
 | `arg_parsed<T>(cmd, name)` | A plugin argument, read by `T.parse_arg`. |
 | `need(value, name)` | The value, or the failure "missing argument" for a required one that's absent. |
 | `reply(ctx, text, failure)` | Sends `text` to the sender, in red when `failure` is true. |
-| `suggest(ctx, options)` | Answers a completion request. The first 1000 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. |
+| `suggest(ctx, options)` | Answers a completion request. The first 1000 options are sent, and replace the whole argument. To complete a later word of a `greedy` one, set the output to a compound of `options` and `from`, the UTF-16 units before that word. An option there can be a compound of its own, with its `text`, a `tooltip`, which is a text component, and a `number` to sort it by. |
 | `command_spec(path, args, optional_from, permission, scope)` | Builds the spec `command_register` takes. `arg_spec` builds each argument. |
 
 The `arg_` helpers return `none` for an argument that wasn't given, and fail with a `Text` for one that doesn't read as the type.
@@ -153,6 +153,83 @@ Its `part_call` then handles the call, as in the Homes sample. `CommandInput.rea
 
 A command registered with the path `["/set"]`, or with `@command("/set")`, is `//set` in chat and `/<plugin>:/set` with the plugin's ID. The console and RCON take one `/` off the start of a line, so it's `//set` there too. A line in a function file can't start with a `/`, so write `<plugin>:/set` there. `command_run_console` takes its line as it is, so it's `/set` in that. An older server refuses such a name with `bad_layout`.
 
+### One argument by itself
+
+A plugin with `whole_world` that reads its commands with code of its own can have the server look at one argument. It registers the command with a `greedy_string` and asks `argument_look` about each part of the line. The server answers with the readers and completions of its own commands, so a selector, a block or an item reads as it does in vanilla's, with the same errors. This finds the players a selector names:
+
+```calx
+import calcite.{AbiError, Entity, ServerCtx}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag, decode_any}
+
+pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<Entity> ! AbiError {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("players"), Tag.Byte(1))
+    var by = LinkedMap<String, Tag>()
+    by.insert(String("entity"), Tag.Long(i64.wrap(who.raw)))
+    by.insert(String("selectors"), Tag.Byte(1))
+    var ask = LinkedMap<String, Tag>()
+    ask.insert(String("do"), Tag.String(String("find")))
+    ask.insert(String("type"), Tag.String(String("entity")))
+    ask.insert(String("props"), Tag.Compound(props))
+    ask.insert(String("text"), Tag.String(line.copy()))
+    ask.insert(String("at"), Tag.Int(at))
+    ask.insert(String("by"), Tag.Compound(by))
+    let bytes = try ctx.argument_look(to_bytes(Tag.Compound(ask)))
+    var start: usize = 0
+    let ok(said) = decode_any(bytes, mut start) else return []
+    let Tag.LongArray(found) = said.get("found") ?? Tag.End else return []
+    return found.map(|raw| Entity { raw: u64.wrap(raw) })
+}
+```
+
+What's asked is an NBT compound:
+
+| Key | Holds |
+| --- | --- |
+| `do` | `read`, `suggest`, `find` or `test`. |
+| `type` | The argument's type: any of vanilla's except `score_holder`, such as `entity` or `block_predicate`. Brigadier's texts are `word`, `quoted_string` and `greedy_string`. |
+| `props` | What the type takes, as in a spec. `vec3` and `vec2` also take the byte `center`, 0 to leave whole numbers as they are and not move them to the middle of the block. `time` takes `min`. |
+| `text` | The line, up to 32,767 UTF-16 units. |
+| `at` | Where in `text` the argument starts, 0 if left out. |
+| `by` | A compound of who asks: `entity`, the handle of an entity; `world`, `pos` and `turn` (the yaw and the pitch), if it isn't where that entity is; and the byte `selectors`, 1 if they may use selectors such as `@a`. The server checks no permission for that, so check it first. Without `by` it's the console, without selectors. |
+| `world`, `pos` | The block a `block_predicate` is tested on. |
+| `item` | The stack an `item_predicate` is tested on. |
+
+The answer is a compound too:
+
+| `do` | Answer |
+| --- | --- |
+| `read` | `end`, where in `text` the argument ends, and `value`, what it says. An argument that names something to find has no `value`. |
+| `suggest` | `options`, each with its `text`, a `tooltip` if it has one and a `number` if it is one, and `start` and `end`, the part of `text` they replace. The first 16,384 are given. If there are more, `total` says how many. |
+| `find` | `found`: the handles of the entities a selector picks, the `uuid` and `name` of each player of a `game_profile`, the place that coordinates name, the yaw and the pitch of a `rotation`, the number of an `angle`, or the text of a `message` with the names its selectors pick. |
+| `test` | `passed`: 1, 0, or -1 for a block in a chunk that isn't loaded. |
+
+If the argument doesn't read, or the one entity it should name isn't there, the answer has only `error`, vanilla's message as a text component, and `cursor`, its place in `text` or -1 for none. Places are counted in UTF-16 units, as Brigadier does.
+
+### What a player is shown
+
+A client completes and checks a command by the tree of commands the server sends it. A plugin that takes a `greedy_string` and reads the line itself can still show the client its command's real arguments. Each time a player's client is about to be sent the commands, `"commands_sent"` fires with `trees`, a list that starts empty. Add a compound to it for each command to show another way, and keep what other plugins have added:
+
+| Key | Holds |
+| --- | --- |
+| `commands` | A list of the handles `command_register` returned for the commands. |
+| `nodes` | A list of the tree's nodes, the command itself first. If it's empty, the player isn't shown the command. |
+
+A node is a compound:
+
+| Key | Holds |
+| --- | --- |
+| `name` | The word, or the argument's name. |
+| `parser`, `props` | An argument's type and what it takes, as `argument_look` has them. `pattern`, `score_holder` and the types for loot, slot sources and number providers can't be shown. A node without `parser` is a word. |
+| `suggest` | `ask_server` to have the plugin complete the argument, as in a spec. |
+| `runs` | The byte 1 if the command can end here. |
+| `restricted` | The byte 1 if some players may not use it. The client then asks before a click in chat runs it. |
+| `children` | The indexes in `nodes` of the nodes that can follow. |
+| `redirect` | The index of the node whose children follow this one, or -1 for all the commands there are, as after `execute run`. |
+
+The server still reads the command as it was registered, so this doesn't decide who can run it. A tree that no client could use, such as one that goes in a circle or has a parser there isn't, is left out with a warning in the log. The player then sees the arguments the command was registered with. All the trees for one player can have 8,192 nodes together.
+
 ## Permission nodes
 
 `@permission("node")` goes on an empty struct and registers the node at load. The struct gets `node()` and `check(ctx, player)`, which calls `permission_check`. A node is 1 to 128 bytes of lowercase letters, digits, `_` and `-`, in parts separated by dots, such as `homes.use` or `homes.admin.reload`.
@@ -180,10 +257,13 @@ Answers are cached in each region for the rest of the tick, so checking the same
 | `command_run_console(line)` | Queues a command, without the `/`, to run as the console at the barrier. Commands queued by a failed callback are discarded. Asked for in `"player_quit"`, it runs while the player is still there, and what it does to them is saved. Global instance. Needs `console`, which runs any command there is, so with `require-trusted-plugins=true` an operator has to [grant it](capabilities-and-budgets.md#capabilities) or trust the plugin. | `bad_argument` for an empty line or one containing a newline; `budget_exceeded` when the call runs out of effect bytes. |
 | `command_add(spec)` | Registers a command once the plugin has loaded, with the spec `command_register` takes. Players have it by the next tick. A failed callback registers none. Global instance. | As `command_register`, and `budget_exceeded` past 4096 commands. |
 | `command_remove(command)` | Takes back a command the plugin registered. Global instance. | `stale_handle` for one it hasn't got. |
+| `argument_look(ask)` | Reads, completes, finds or tests [one argument by itself](#one-argument-by-itself), as the server's own commands do. It changes nothing. Only in the server scope. | `bad_argument` for a question or a type there isn't, or an `at` that isn't in the text. `stale_handle` for an entity or a world that's gone. `budget_exceeded` for a text over 32,767 UTF-16 units, or a selector that picks more than 65,536 entities. `wrong_phase` where the server is in the middle of something and can't look around. `unsupported` for a native plugin that asks to `find` a `game_profile`, since Mojang may have to be asked. |
 | `command_names()` | The names of every command, the server's own and the plugins', as an NBT list of strings. A plugin's is there after its namespace too, `<namespace>:<name>`. Region, global instance and net. | `wrong_phase` during the load. |
 | `player_run_command(player, line)` | Queues a command, without the `/`, to run as the player at the barrier, as if they had typed it, but without `"command_preprocess"`. They have the permissions they had when it was asked for, also if the same call takes them back. Region or global instance. Needs `player_admin`. | `bad_argument` for an empty line or one with a newline. `stale_handle` for a player who's gone. |
-| `command_run_now(from, line)` | Runs a command before it returns, as the console, an entity or a command block, and gives back what came of it. Where it can't, as when a plugin listens to something the command sets off, it's queued as above and the answer has `later` with the reason. Only in the server scope. | As `command_run_console`, and `stale_handle` where whoever runs it is gone. |
+| `command_run_now(from, line)` | Runs a command before it returns, as the console, an entity or a command block, and gives back what came of it. While a command runs, as in a handler of `@command` or of an event the command set off, it goes into that command's queue instead, as in the game, and runs once the call is over: the answer then has `later` with `command`. Where it can't, as when a plugin listens to something the command sets off, it's queued as above and the answer has `later` with the reason. A line that can't be read isn't run, and the answer has `fault` with what's wrong with it. Only in the server scope. | As `command_run_console`, and `stale_handle` where whoever runs it is gone. |
 | `player_run_command_now(player, line)` | The same as a player. | As `player_run_command`. |
+| `command_turn(number)` | While a command runs, has its queue call the plugin back once it comes to that: a call for a command whose `CommandInput.turn` is the number. False if no command runs. Only in the server scope. | |
+| `command_check(from, line)` | Whether whoever `from` names has the command the line begins with, in `known`, and what's wrong with the line, in `fault`, if it can't be read. `from` is as for `command_run_now`, or has `player`. Only in the server scope. | `stale_handle` where they're gone. |
 | `permission_register(node, granted_to)` | Registers a node with its `PermissionDefault`. Registering it again changes its default. `@permission` calls it. Global instance, load phase only. | `bad_argument` for a node that isn't valid or a default above 5. `conflict` for a node another plugin registered. `wrong_phase` after load. |
 | `permission_register_namespace(prefix, granted_to)` | Sets the default for every node under `prefix`, including ones first used later, such as `homes.warp.spawn` under `homes.warp`. The prefix itself isn't covered. It lasts until the plugin unloads. Global instance, load phase only. | `bad_argument` for a prefix that isn't the plugin's ID or under it, one over 126 bytes or a default above 5. `wrong_phase` after load. |
 | `permission_check(player, node)` | Whether the player has the node: 1 for yes, 0 for no. It asks the permissions provider, if one is claimed, and otherwise goes by the default and the player's operator level. Region, global instance and net. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `denied` inside a permissions provider's own check. |

@@ -21,7 +21,7 @@ pub const ABI_VERSION: u32 = 0x10015
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count. IDs that
 /// are left out count too, and `fn_info` has none for them.
-pub const FN_COUNT: u32 = 423
+pub const FN_COUNT: u32 = 462
 /// How many events the ABI defines, those left out among them.
 pub const EVENT_COUNT: u32 = 245
 /// How many providers the ABI defines.
@@ -426,6 +426,10 @@ pub const COMMAND_ANSWER_DONE: u32 = 0
 /// `CommandAnswer.unknown`: There's no such command for whoever gave it, who gets the server's own
 /// answer for an unknown command. It's a number nobody returns by accident.
 pub const COMMAND_ANSWER_UNKNOWN: u32 = 1313820229
+/// `CommandAnswer.threw`: An exception came out of it. Whoever gave the outermost command that runs
+/// is told it failed, with the call's output as the reason, and what still waits in its queue is
+/// dropped, as for a command of the game's that throws.
+pub const COMMAND_ANSWER_THREW: u32 = 1414025815
 /// `PermissionDefault.everyone`: Every player.
 pub const PERMISSION_DEFAULT_EVERYONE: u32 = 0
 /// `PermissionDefault.op_level_1`: Operators of level 1 and up.
@@ -1594,6 +1598,10 @@ pub const EVENT_PLAYER_JOIN_PLACE: u32 = 240
 /// new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player
 /// can have.
 pub const EVENT_LOGIN_PROFILE: u32 = 241
+/// The `sign_written` event. A client sent what its player wrote in a sign's editor. This is fired
+/// before anything's checked, so there may be no sign there, as with one only their client was
+/// shown. If it's cancelled nothing more comes of it, and `sign_change` isn't fired.
+pub const EVENT_SIGN_WRITTEN: u32 = 242
 /// The `player_entering` event. A player's configuration is done, and they're about to join. It
 /// starts cancelled, with the server's reason, where the server refuses them now: for a ban made or
 /// a place taken since they logged in. Cancelling turns them away with the reason; uncancelling
@@ -8410,6 +8418,33 @@ fn do_menu_leave(token: u64, player: Player) ! AbiError {
     }
 }
 
+fn do_argument_look(token: u64, ask: List<u8>) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.argument_look(token, ask, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_command_turn(token: u64, number: i64) -> bool ! AbiError {
+    var out = false
+    let status = abi.command_turn(token, number, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
+fn do_command_check(token: u64, from: List<u8>, line: String) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.command_check(token, from, line, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -14591,12 +14626,16 @@ impl ServerCtx {
 
     /// Runs a command as the console, an entity or a command block before it returns, after
     /// everything the call has done so far, so the next call reads what came of it. It stays done
-    /// if the call then fails. `command_preprocess` isn't fired. If it can't run yet, it's queued
-    /// as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to
-    /// something the command can set off, and the server calls no plugin while another's call is
-    /// under way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in
-    /// the middle of something; `plugin`, it's another plugin's command; or `native`, the caller is
-    /// a native plugin.
+    /// if the call then fails. `command_preprocess` isn't fired. While a command runs, as within a
+    /// plugin's own or an event it set off, this one goes into that one's queue, as in the game: it
+    /// runs once the call and what was given before it are over, `later` is `command`, and `known`
+    /// says whether it's a command they have. With `hears` it doesn't wait for that. If it can't
+    /// run yet for another reason, it's queued as `command_run_console` queues it, and `later` says
+    /// why: `heard`, a plugin listens to something the command can set off, and the server calls no
+    /// plugin while another's call is under way; `packets`, a plugin intercepts what clients are
+    /// sent; `busy`, the server is in the middle of something; `plugin`, it's another plugin's
+    /// command; or `native`, the caller is a native plugin. A line that can't be read isn't run,
+    /// nobody is told, and `fault` says what's wrong with it.
     pub fn command_run_now(self, from: List<u8>, line: String) -> List<u8> ! AbiError {
         return try do_command_run_now(self.token, from, line)
     }
@@ -15061,5 +15100,36 @@ impl ServerCtx {
     /// where it is, or until `menu_close`.
     pub fn menu_leave(self, player: Player) ! AbiError {
         try do_menu_leave(self.token, player)
+    }
+
+    /// Looks at one argument of a command, for a plugin that reads its commands itself. `read` says
+    /// how far Minecraft's reader gets at a place in a text and what it makes of it, or what's
+    /// wrong and where. `suggest` says what Minecraft completes there, `find` which entities,
+    /// profiles or place it means for whoever asks, and `test` whether a predicate holds for a
+    /// block or an item. It changes nothing. Whether selectors may be used is the caller's word,
+    /// `selectors` under `by`: the server doesn't check a permission. The commands guide lists what
+    /// to ask and what comes back. Returns `bad_argument` for a question or a type there isn't,
+    /// `stale_handle` for an entity or a world that's gone, `budget_exceeded` for a text of more
+    /// than 32,767 UTF-16 units or a selector that picks more than 65,536 entities, and
+    /// `wrong_phase` where the server is in the middle of something and can't look around. A native
+    /// plugin gets `unsupported` for `find` of a `game_profile`, which may have to wait for
+    /// Mojang's answer.
+    pub fn argument_look(self, ask: List<u8>) -> List<u8> ! AbiError {
+        return try do_argument_look(self.token, ask)
+    }
+
+    /// While a command runs, has its queue call the plugin back once it comes to that, after what
+    /// was given before: a call for a command whose input has `turn`, the number, and an empty
+    /// `command`. So a plugin that runs a command of its own keeps to the game's order. False if no
+    /// command runs, and nothing's done then.
+    pub fn command_turn(self, number: i64) -> bool ! AbiError {
+        return try do_command_turn(self.token, number)
+    }
+
+    /// Whether a line could be run: whether whoever would run it has the command its first word
+    /// names, and what's wrong with the rest, as `command_run_now` would see it. Nothing's run and
+    /// nobody's told.
+    pub fn command_check(self, from: List<u8>, line: String) -> List<u8> ! AbiError {
+        return try do_command_check(self.token, from, line)
     }
 }
