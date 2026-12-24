@@ -43,6 +43,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
 | `PluginManager.loadPlugin(File)` and `loadPlugins(File)` load the plugins of jars while the server runs. | They load none. The first throws the `InvalidPluginException` Paper has for a jar without a plugin, the other gives an empty array, and the log says for each jar that it has to be converted first. | A converter in the server, or a file of the same plugin that's converted already beside the jar. |
 | `EntityCompostItemEvent` comes for each seed a farmer puts in a composter, and a handler can cancel it or say whether it adds a layer. This is assumed, not recorded yet. | It comes for what a player puts in, and `CompostItemEvent` for a hopper's. A farmer's seeds go in without either event. | A villager's turn putting off what it does to a composter until the server can ask, and going on with the answer. The seeds it has left, the layers and the numbers drawn have to come out as they do now where no plugin listens. |
+| `getPermission("minecraft.command.time")` and the like find the permissions Paper has itself, in every plugin. | They do in a plugin that also goes through all permissions, or has an object of its own for what a player may. In any other it's null. The server goes by these permissions either way (D2927). | Paper's 120 permissions in every plugin that asks for one, where almost all of them ask for their own. |
+| Only operators have `/list` and `/random`, whose permissions a plugin can give. | Everybody has them, as in Minecraft, until a plugin says something of their permissions for a player. | Taking them from everybody on a server with a converted plugin. |
 
 ## Worlds
 
@@ -65,6 +67,13 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `spigot().respawn()` brings a player back before it returns, also in `PlayerDeathEvent`. | It does in a command, a task and the like. In the handler of an event it's once the event is over. | A respawn in the middle of a hit. |
 | `sleep` and `wakeup` have `PlayerBedEnterEvent` and `PlayerBedLeaveEvent` told while they run, and one that refuses the first keeps the player up. | The player lies down or gets up all the same, and nobody hears of it. | The server asking the other plugins in the middle of a call, as it does for a respawn. |
 | `getLastPlayed`, `getFirstPlayed`, `getLastLogin` and `getLastSeen` of a player who isn't on the server are 0 where the file has no `bukkit` or `Paper` tag. | They're the time the file was last written. | Nothing: a plugin that removes who's been away for long would remove everybody a server had before it changed to Calcite. |
+
+## Libraries that plugins load
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| CraftEngine downloads about 90 libraries as it runs, from a list in a file of its own, and makes classes with ASM and Byte Buddy. | The libraries aren't there and no class is made, so it doesn't enable. | Reading that file, and writing by hand in Calx what the classes it makes do. A converted plugin never makes code as it runs. |
+| InteractiveChat's add-on for DiscordSRV asks its author's site which libraries to download. | They aren't there, so what needs them fails. The converter asks no such site. | A list in the plugin's jar, or the jars themselves given with `--libraries`. |
 
 ## Databases
 

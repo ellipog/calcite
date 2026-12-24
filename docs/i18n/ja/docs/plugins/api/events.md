@@ -74,6 +74,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `message` | `text` | はい | 参加メッセージ。省略すると送信しません。 省略できます。 |
+| `to_player` | `bool` | はい | 送られてくることはありません。true にすると、メッセージは参加したプレイヤー本人にも送られます。それ以外はバニラと同じく、本人には送られません。1.23 から。 省略できます。 |
 
 ## player_quit
 

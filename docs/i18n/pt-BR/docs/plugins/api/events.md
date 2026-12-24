@@ -74,6 +74,7 @@ Um jogador entrou e já está no mundo. Para jogadores transferidos em uma reini
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de entrada. Se omitida, nenhuma é enviada. Opcional. |
+| `to_player` | `bool` | sim | Nunca é enviado. Defina como true para que a mensagem chegue também ao jogador que entrou, a quem, do contrário, como no jogo base, ela não é enviada. Desde a 1.23. Opcional. |
 
 ## player_quit
 

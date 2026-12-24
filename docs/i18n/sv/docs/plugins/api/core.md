@@ -203,3 +203,21 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultat: [`layout:PluginLimits`](types.md#pluginlimits). Gränserna.
+
+## console_send
+
+Skickar konsolen ett meddelande: en rad i serverloggen utan pluginens namn framför, så som servern skriver sina egna. En konsol som visar färger har meddelandets, och loggfilen bara texten, med översättbara delar på serverns språk. Ett anrop ger en rad, med de radbrytningar meddelandet har. Den räknas mot det ett anrop får logga, precis som `log`. Det som svarar på ett kommando går med `command_reply`, som RCON också får.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.23 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `message` | `bytes` | Meddelandet, som en NBT-textkomponent. |
+
+Returnerar 0 vid framgång.

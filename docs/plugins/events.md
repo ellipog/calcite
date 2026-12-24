@@ -220,7 +220,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | Event | Cancellable | Fields |
 | --- | --- | --- |
 | `"player_join_place"` | no | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
-| `"player_join"` | no | `player`, `message`*? |
+| `"player_join"` | no | `player`, `message`*?, `to_player`*? |
 | `"hot_restart_adopt"` | no | `player`, `how`, `connection`, `address`, `transferred` |
 | `"player_quit"` | no | `player`, `message`*?, `kicked`? |
 | `"player_kick"` | yes | `player`, `reason`*, `by_plugin`, `leave_message`*?, `cause`? |

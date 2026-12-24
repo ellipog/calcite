@@ -252,6 +252,17 @@ Un comando con `requires` se omite del árbol que se envía a cada jugador que n
 
 Las respuestas se guardan en caché en cada región durante el resto del tick, así que volver a comprobar el mismo nodo para el mismo jugador cuesta poco.
 
+### Los comandos de Minecraft {#minecrafts-commands}
+
+Con `player_set_permissions`, un plugin que tiene `player_admin` también puede dar a los jugadores los comandos del propio Minecraft y quitarles los que tiene todo el mundo. Sus nodos se llaman como en Paper: `minecraft.command.` y el comando, por ejemplo `minecraft.command.time`. Eso incluye `minecraft.command.op`: quien lo recibe puede ejecutar `/op` y hacerse operador. Da `player_admin` solo a los plugins en los que confíes hasta ese punto. Por defecto, `player_admin` basta para todos los comandos, como en Paper. Con `require-trusted-plugins=true`, los comandos para operadores de nivel 3 y 4, como `/op`, `/ban` y `/stop`, solo cuentan si el plugin también tiene `session_op`: sin él, el jugador no puede ejecutarlos, un plugin que consulta el nodo lo recibe igualmente y el registro dice una vez qué nodos eran.
+
+- Un comando que pide un nivel de operador es para quien tiene el nivel o el nodo. Quitar el nodo no le quita nada a un operador.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` y `/list` no piden nivel. En cuanto un plugin dice algo de su nodo, decide solo el nodo, también para los operadores. `/tell` y `/w` se rigen por `minecraft.command.msg`, y `/help` por `bukkit.command.help`.
+- Después de `execute run`, un comando necesita su propio nodo. Los selectores como `@a` necesitan `minecraft.command.selector`.
+- También cuentan algunos otros nodos, para jugadores sin el nivel: `minecraft.commandblock` para cambiar y romper bloques de comandos en modo creativo, `minecraft.debugstick` para el palo de depuración en ese modo, `minecraft.debugstick.always` para usarlo en cualquier modo y `minecraft.nbt.place` para colocar un generador de monstruos con sus datos. `minecraft.nbt.copy` sirve para copiar un bloque con sus datos, algo que todos pueden hacer hasta que se les quita. `minecraft.admin.command_feedback` decide por sí solo a quién se avisa de los comandos que ejecutan los demás.
+
+Un jugador del que ningún plugin dice nada tiene los comandos que le da su nivel de operador. Lo que dice un plugin cuenta desde el siguiente comando que escriba. A su cliente no se le envían de nuevo los comandos por ello: de eso se encarga la [acción](entities.md#acts) `commands`.
+
 ## Llamadas {#calls}
 
 | Llamada | Hace | Falla con |

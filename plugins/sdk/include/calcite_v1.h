@@ -2587,7 +2587,9 @@ typedef struct CalciteHostV1 {
     int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
     int32_t (*connection_act)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
     int32_t (*connection_mods)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_645[15];
+    void* reserved_645[6];
+    int32_t (*console_send)(void* host, uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+    void* reserved_652[8];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -4555,7 +4557,10 @@ CALCITE_V1_IMPORT("player_send_payload") int32_t calcite_v1_player_send_payload(
  * defaults and the permission provider say, as Bukkit's attachments do. The nodes given are all
  * the plugin says of that player from now on: an empty compound takes back what it said before.
  * Where several plugins say something of one node, the last one to call decides. It holds until
- * the player leaves or the plugin is disabled or reloaded. (ID 507)
+ * the player leaves or the plugin is disabled or reloaded. It counts for Minecraft's commands too,
+ * by the names Paper has: `minecraft.command.op` lets someone who isn't an operator run `/op`, and
+ * so make themselves one. With `require-trusted-plugins=true`, giving the commands of operators of
+ * level 3 and 4 also takes `session_op`. (ID 507)
  */
 CALCITE_V1_IMPORT("player_set_permissions") int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
 /* The world's scoreboard as it is now, without what this call has asked to change: the NBT
@@ -5050,6 +5055,13 @@ CALCITE_V1_IMPORT("connection_act") int32_t calcite_v1_connection_act(uint64_t c
  * doesn't mean it has none. (ID 644)
  */
 CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+/* Sends the console a message: a line in the server's log without the plugin's name in front, as
+ * the server writes its own. A console that shows colors has the message's, and the log file its
+ * text alone, with translatable parts in the server's words. One call makes one line, with the
+ * line breaks the message has. It counts toward what a call may log just as `log` does. What
+ * answers a command goes with `command_reply`, which RCON is told of too. (ID 651)
+ */
+CALCITE_V1_IMPORT("console_send") int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

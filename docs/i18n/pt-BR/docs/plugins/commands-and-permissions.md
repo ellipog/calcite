@@ -252,6 +252,17 @@ Um comando com `requires` fica de fora da árvore enviada a cada jogador que nã
 
 As respostas ficam em cache em cada região até o fim do tick, então verificar o mesmo nó para o mesmo jogador de novo custa pouco.
 
+### Os comandos do Minecraft {#minecrafts-commands}
+
+Com `player_set_permissions`, um plugin que tem `player_admin` também pode dar aos jogadores os comandos do próprio Minecraft e tirar os que todo mundo tem. Os nós têm os nomes que o Paper usa: `minecraft.command.` e o comando, como `minecraft.command.time`. Isso inclui `minecraft.command.op`: quem o recebe pode executar `/op` e se tornar operador. Só dê `player_admin` a plugins em que você confie a esse ponto. Por padrão, `player_admin` basta para todos os comandos, como no Paper. Com `require-trusted-plugins=true`, os comandos para operadores de nível 3 e 4, como `/op`, `/ban` e `/stop`, só contam se o plugin também tiver `session_op`: sem ele, o jogador não consegue executá-los, um plugin que consulta o nó ainda o recebe e o log diz uma vez quais nós foram.
+
+- Um comando que exige um nível de operador é para quem tem o nível ou o nó. Tirar o nó não tira nada de um operador.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` e `/list` não exigem nível. Assim que um plugin diz algo sobre o nó deles, só o nó decide, também para operadores. `/tell` e `/w` seguem `minecraft.command.msg`, e `/help` segue `bukkit.command.help`.
+- Depois de `execute run`, um comando precisa do próprio nó. Seletores como `@a` precisam de `minecraft.command.selector`.
+- Alguns outros nós também contam, para jogadores sem o nível: `minecraft.commandblock` para mudar e quebrar blocos de comando no modo criativo, `minecraft.debugstick` para o graveto de depuração nesse modo, `minecraft.debugstick.always` para usá-lo em qualquer modo e `minecraft.nbt.place` para colocar um gerador de monstros com os dados dele. `minecraft.nbt.copy` serve para copiar um bloco com os dados dele, o que todos podem fazer até que isso seja tirado. `minecraft.admin.command_feedback` decide sozinho quem é avisado dos comandos que os outros executam.
+
+Um jogador de quem nenhum plugin diz nada tem os comandos que o nível de operador dele dá. O que um plugin diz vale a partir do próximo comando que ele digitar. O cliente dele não recebe os comandos de novo por isso: a [ação](entities.md#acts) `commands` faz isso.
+
 ## Chamadas {#calls}
 
 | Chamada | Faz | Falha com |

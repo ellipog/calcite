@@ -252,6 +252,17 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 答复会在每个区域中缓存到本游戏刻结束，因此对同一玩家再次检查同一节点的开销很小。
 
+### Minecraft 的命令 {#minecrafts-commands}
+
+拥有 `player_admin` 的插件还可以用 `player_set_permissions` 把 Minecraft 自己的命令给予玩家，或收回所有人都有的命令。这些节点采用 Paper 的名称：`minecraft.command.` 加上命令名，例如 `minecraft.command.time`。其中也包括 `minecraft.command.op`：得到它的人可以运行 `/op`，从而让自己成为管理员。请只把 `player_admin` 授予你信得过的插件。默认情况下，与 Paper 一样，`player_admin` 足以给予任何命令。设为 `require-trusted-plugins=true` 时，3 级和 4 级管理员的命令（例如 `/op`、`/ban` 和 `/stop`）只有在插件同时拥有 `session_op` 时才有效：没有它，玩家无法运行这些命令，查询该节点的插件仍会得到它，日志会说明一次涉及哪些节点。
+
+- 需要管理员等级的命令，有该等级或有该节点的玩家都能使用。收回节点不会让管理员失去任何东西。
+- `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help` 和 `/list` 不需要等级。一旦有插件说明了它们的节点，就只看节点，对管理员也是如此。`/tell` 和 `/w` 使用 `minecraft.command.msg`，`/help` 使用 `bukkit.command.help`。
+- 在 `execute run` 之后，命令需要它自己的节点。`@a` 等目标选择器需要 `minecraft.command.selector`。
+- 还有几个节点对没有等级的玩家也有效：`minecraft.commandblock` 用于在创造模式下修改和破坏命令方块，`minecraft.debugstick` 用于在该模式下使用调试棒，`minecraft.debugstick.always` 用于在任何模式下使用调试棒，`minecraft.nbt.place` 用于放置带数据的刷怪笼。`minecraft.nbt.copy` 用于选取方块及其数据，在被取走之前所有人都可以。`minecraft.admin.command_feedback` 单独决定谁会收到他人执行命令的通知。
+
+没有任何插件说明过的玩家，拥有其管理员等级所给的命令。插件所说的内容从玩家输入的下一条命令起生效。客户端不会因此重新收到命令列表，[操作](entities.md#acts) `commands` 可以重新发送。
+
 ## 调用 {#calls}
 
 | 调用 | 作用 | 失败情况 |

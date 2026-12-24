@@ -49,6 +49,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_limits` | 插件可以拥有多少内存，以及一次调用可以使用多少栈，均以字节计。原生插件的栈为 0。 | |
 | `last_error` | 本处理函数中上一次失败调用的原因（文字），或空字符串。 | |
 | `log` | 以某个 `LOG_LEVEL_*` 级别，在插件 ID 下向服务器日志写入一行。 | 单个处理函数中超过 128 行或 64 KiB 时返回 `budget_exceeded`。 |
+| `console_send` | 把一条消息原样写到控制台，包括颜色，前面没有插件 ID。日志文件只有其文本。回答命令请用 `command_reply`。 | 与 `log` 相同；不是文本组件时返回 `bad_argument`。 |
 | `plugin_id` | `plugin.toml` 中的插件 ID。 | |
 | `invocation_input` | 宿主传给本次调用的字节。属性会替你读取。 | |
 | `invocation_output` | 设置本次调用的结果，如提供者操作的答复。属性会替你设置。 | |

@@ -220,7 +220,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | Evento | Cancelável | Campos |
 | --- | --- | --- |
 | `"player_join_place"` | não | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
-| `"player_join"` | não | `player`, `message`*? |
+| `"player_join"` | não | `player`, `message`*?, `to_player`*? |
 | `"hot_restart_adopt"` | não | `player`, `how`, `connection`, `address`, `transferred` |
 | `"player_quit"` | não | `player`, `message`*?, `kicked`? |
 | `"player_kick"` | sim | `player`, `reason`*, `by_plugin`, `leave_message`*?, `cause`? |

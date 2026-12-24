@@ -74,6 +74,7 @@ A player joined and is in the world. A hot restart's carried players get `hot_re
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The join message, left out to send none. Optional. |
+| `to_player` | `bool` | yes | Never sent. Set it to true to have the message go to the player who joined too, who otherwise isn't sent it, as in vanilla. Added in Calcite 1.23. Optional. |
 
 ## player_quit
 

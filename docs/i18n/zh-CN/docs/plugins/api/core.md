@@ -203,3 +203,21 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 结果： [`layout:PluginLimits`](types.md#pluginlimits). 上限。
+
+## console_send
+
+向控制台发送一条消息：写入服务器日志的一行，前面没有插件名，与服务器自己的日志相同。能显示颜色的控制台会显示消息的颜色，日志文件只有文本，可翻译的部分使用服务器的语言。每次调用写一行，并保留消息中的换行。它与 `log` 一样计入一次调用可写的日志量。对命令的回答请用 `command_reply`，这样 RCON 也会收到。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.23 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `message` | `bytes` | 消息，使用 NBT 文本组件。 |
+
+成功时返回 0。

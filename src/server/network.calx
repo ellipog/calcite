@@ -70,7 +70,7 @@ import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
 import plugin.service_host.{AskedLine, Departures, GivenLine, OwnWorld, ServerFacts, Snapshot as PluginSnapshot, TypedLine}
-import plugin.permissions.{Answer as PermissionAnswer}
+import plugin.permissions.{Answer as PermissionAnswer, COMMAND_BLOCK_NODE, COPY_NODE, DEBUG_STICK_ALWAYS_NODE, DEBUG_STICK_NODE, FEEDBACK_NODE, PLACE_NODE}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.manifest.{Manifest}
@@ -198,7 +198,7 @@ import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_INTERPOLATION_DELAY, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
-import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
+import server.command_permissions.{Access as CommandAccess, Decisions, Paths, ToldCommands, command_paths, command_roots, plugin_paths}
 import server.commands.{packet as command_packet}
 import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, PluginRun, finish as finish_command, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
@@ -2549,6 +2549,11 @@ fn kick_outcome(outcome: EventOutcome, reason: own Component, line: own Componen
 }
 
 fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, message: own Component?, kicked: bool = false) -> Component? {
+    let outcome = player_outcome(mut host, event, player, message, kicked)
+    return event_message(outcome, message)
+}
+
+fn player_outcome(host: mut PluginHost, event: u32, player: OnlinePlayer, message: Component?, kicked: bool = false) -> EventOutcome {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("player"), Tag.Long(i64.wrap(player.info.player)))
     if kicked { fields.insert(String("kicked"), Tag.Byte(1)) }
@@ -2565,7 +2570,7 @@ fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, messag
     host.client = player.info.player
     let outcome = host.dispatch_fields(event, SCOPE_REGION, input)
     host.clear_region()
-    return event_message(outcome, message)
+    return outcome
 }
 
 // `hot_restart_adopt` (D2336), for the player of `c` a hot restart carried over as `how` says, with
@@ -2614,6 +2619,8 @@ fn join_event(c: Connection) -> u32 {
     return if c.player.adoption == none { EVENT_PLAYER_JOIN } else { EVENT_HOT_RESTART_ADOPT }
 }
 
+// What's said of a player who joined, and the first of the joins, by their numbers, that aren't told: this one,
+// or the next where a plugin wants them to have it too (D2929).
 fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) -> (u64, Component)? {
     if let how = c.player.adoption {
         adopt_event(mut host, player, how, c)
@@ -2625,10 +2632,11 @@ fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) 
         some(b) => some(b.value.copy()),
         none => none,
     }
-    let message = player_message(mut host, EVENT_PLAYER_JOIN, player, taken_msg) else return none
+    let outcome = player_outcome(mut host, EVENT_PLAYER_JOIN, player, taken_msg)
+    let message = event_message(outcome, taken_msg) else return none
     // Adoption has finished by the time the callback runs, even if it replaced the message.
     if not deferred or c.player.join_silent { return none }
-    return some((c.player.joined, message))
+    return some((if event_flag(outcome, "to_player", false) { c.player.joined + 1 } else { c.player.joined }, message))
 }
 
 // A player's own inventory as plugins number its slots, `plugin.host`'s `PLAYER_SLOTS`.
@@ -11157,19 +11165,21 @@ struct CommandSet {
     types: Registry
 }
 
-fn may_change_mode(con: Connection, mode: GameType) -> bool {
+fn may_change_mode(con: Connection, mode: GameType, told: ToldCommands) -> bool {
+    if told.game_mode() { return true }
     if let a = con.command_access { return a.current.game_mode(mode.name()) }
     return con.player.level >= GAMEMASTERS
 }
 
 impl CommandSet {
-    fn project(mut self, con: Connection, merged: Merged?, vanilla: bool = true) {
-        if merged != none or (vanilla and con.command_access != none) {
+    fn project(mut self, con: Connection, merged: Merged?, told: ToldCommands, vanilla: bool = true) {
+        if merged != none or (vanilla and (con.command_access != none or not told.is_empty())) {
             self.original = some(self.tree.nodes.copy())
         }
         if let plugins = merged { plugins.project(mut self.tree, con.command_grants) }
         if vanilla {
-            if let access = con.command_access { access.current.apply(mut self.tree) }
+            let decided = told.apply(mut self.tree)
+            if let access = con.command_access { access.current.apply(mut self.tree, decided) }
         }
     }
 
@@ -11196,6 +11206,7 @@ impl CommandSet {
     fn restore(own self) -> CommandSet {
         var set = self
         if let nodes = set.original.take() { set.tree.nodes = nodes }
+        set.tree.selects = false
         return set
     }
 }
@@ -11340,8 +11351,16 @@ struct Source {
     dim: usize
     eyes: bool = false
     level: i32
+    // Whether it may use selectors whatever its level (D2927).
+    selects: bool = false
     callback: usize = 0
     silent: bool = false
+}
+
+impl Source {
+    fn may_select(self) -> bool {
+        return self.selects or self.level >= GAMEMASTERS
+    }
 }
 
 // A `locate structure` search (D600): its source, the player who asked by their entity's ID,
@@ -40021,6 +40040,36 @@ impl Network {
         }
     }
 
+    // How many times what players may use changed, while plugins have commands that ask for permissions.
+    fn permission_changes(self) -> u64 {
+        return if let d = self.driver.value { d.host.command_versions().1 } else { 0 }
+    }
+
+    // What plugins said of Minecraft's commands for the player in `con`. It's read again each time something
+    // of theirs is checked or sent, and never makes the server send their commands by itself, as on Paper
+    // (D2927).
+    fn told_of(self, con: Connection) -> ToldCommands {
+        let d = self.driver.value else return ToldCommands()
+        return ToldCommands { said: d.host.commands_said(plugin_player(con)) ?? Map<String, bool>() }
+    }
+
+    // Whether the player may do in creative mode what asks for an operator, by their level or by the node
+    // Paper asks then (D2927).
+    fn level_or(self, con: Connection, node: str) -> bool {
+        return con.player.abilities.instabuild and (con.player.level >= GAMEMASTERS or self.told_of(con).says(node) == some(true))
+    }
+
+    // Whether the player may use a debug stick: in creative mode, and with the node for that in any mode.
+    fn may_debug(self, con: Connection) -> bool {
+        return self.level_or(con, DEBUG_STICK_NODE) or self.told_of(con).says(DEBUG_STICK_ALWAYS_NODE) == some(true)
+    }
+
+    // Whether the player hears of the commands others run, as operators do: what a plugin said of its node
+    // decides for them too, as recorded of Paper.
+    fn hears_admins(self, con: Connection) -> bool {
+        return self.told_of(con).says(FEEDBACK_NODE) ?? self.con_is_op(con)
+    }
+
     fn send_commands(mut self, con: mut Connection, force: bool = true, attempt: String? = none, suggesting: bool = false, polling: bool = false) {
         if self.permission_cleanup_pending and attempt != none { self.expire_provider_changes(mut con) }
         self.sync_command_registry()
@@ -40041,7 +40090,13 @@ impl Network {
                 con.command_grants = Decisions { ready: true, level: level }.grants(self.driver.value!.host, self.plugin_commands!.permissions(), player)
                 // Another player's rights changed, and theirs are as they were (CAL-2839).
                 if alike and had == con.command_grants { return }
-                let allowed = self.plugin_commands!.packet_for(level, con.command_grants)
+                let told = self.told_of(con)
+                let allowed = if told.is_empty() { self.plugin_commands!.packet_for(level, con.command_grants) } else {
+                    var t = self.plugin_commands!.tree.copy()
+                    self.plugin_commands!.project(mut t, con.command_grants)
+                    _ = told.apply(mut t)
+                    command_packet(t, level)
+                }
                 let packet = self.commands_told(mut con, allowed)
                 self.send(mut con, packet, State.Play)
             } else if force or con.command_access != none or con.command_sync != none {
@@ -40049,7 +40104,13 @@ impl Network {
                 con.command_grants.clear()
                 con.command_access = none
                 let features = self.world_features()
-                if self.dry != none or self.plugins_listen(EVENT_COMMANDS_SENT) {
+                let told = self.told_of(con)
+                if not told.is_empty() {
+                    var t = full_tree_for(features)
+                    _ = told.apply(mut t)
+                    let commands = self.commands_told(mut con, command_packet(t, level))
+                    self.send(mut con, commands, State.Play)
+                } else if self.dry != none or self.plugins_listen(EVENT_COMMANDS_SENT) {
                     let commands = self.commands_told(mut con, tree(level, features))
                     self.send(mut con, commands, State.Play)
                 } else {
@@ -40137,7 +40198,8 @@ impl Network {
         if let merged = self.plugin_commands {
             merged.project(mut t, access.grants(self.driver.value!.host, merged.permissions(), player))
         }
-        access.apply(mut t)
+        let decided = self.told_of(con).apply(mut t)
+        access.apply(mut t, decided)
         let told = self.commands_told(mut con, command_packet(t, level))
         let packet = encode_play(told)
         if let a = mut con.command_access {
@@ -43431,9 +43493,12 @@ impl Network {
         var set = self.commands.take() else return none
         if let who = sender {
             match who {
-                CommandSender.Player(_, grants) => {
+                CommandSender.Player(player, grants) => {
                     set.original = some(set.tree.nodes.copy())
                     self.plugin_commands!.project(mut set.tree, grants)
+                    if let d = self.driver.value {
+                        if let said = d.host.commands_said(player) { set.tree.selects = ToldCommands { said: said }.selects() }
+                    }
                 },
                 _ => set.project_console(self.plugin_commands),
             }
@@ -61893,7 +61958,7 @@ impl Network {
     // `setAutomatic`; its mode changed, `onModeSwitch`; sent again where `command_blocks_work`,
     // `onUpdated`; and where there's a command, `advMode.setCommand.success`, or `.disabled`.
     fn set_command_block(mut self, con: mut Connection, p: ServerboundSetCommandBlock) {
-        if not (con.player.abilities.instabuild and con.player.level >= GAMEMASTERS) {
+        if not self.level_or(con, COMMAND_BLOCK_NODE) {
             self.system_message(mut con, Component.translatable("advMode.notAllowed", []))
             return
         }
@@ -123834,7 +123899,7 @@ impl Network {
     // set with flags 18, and the property and its value named over their hotbar, `.update`.
     // Whether it did.
     fn debug_on(mut self, con: mut Connection, held: Tag, c: Placement) -> bool {
-        if not c.game_master {
+        if not self.may_debug(con) {
             return false
         }
         let d = con.player.dim
@@ -125318,7 +125383,7 @@ impl Network {
                 if let set = self.commands {
                     items = set.tree.items.copy()
                 }
-                let op = con.player.abilities.instabuild and con.player.level >= GAMEMASTERS
+                let op = self.level_or(con, PLACE_NODE)
                 match self.levels[d].take_item_components(c.x, c.y, c.z, held.copy(), items, op) {
                     ok => {
                         // A lectern's book and a sign's lines resolved as its data's loaded,
@@ -125673,7 +125738,7 @@ impl Network {
     // `sendSystemMessage` tells them (CAL-1111). A rule there isn't is logged, as is anyone else's
     // ask.
     fn set_game_rules(mut self, con: mut Connection, g: ServerboundSetGameRule) {
-        if con.player.level < GAMEMASTERS {
+        if con.player.level < GAMEMASTERS and not self.told_of(con).game_rules() {
             self.logs.push(Entry.warn("Player {player_name(con)} tried to set game rule values without required permissions"))
             return
         }
@@ -125843,10 +125908,12 @@ impl Network {
         // A block hidden from them is picked as their chunk's packet sent it (D2490).
         let hidden = self.hidden_from(con, d, x, y, z)
         let state = hidden ?? (self.block_at(d, f, x, y, z) ?? f.ids.air_state)
-        if hidden == none and p.include_data and con.player.abilities.instabuild { self.live_reads_for(mut con, d, (x, y, z), (x, y, z)) }
+        // On Paper a permission everybody has decides on the data too, which a plugin can take away (D2927).
+        let with_data = p.include_data and self.told_of(con).says(COPY_NODE) != some(false)
+        if hidden == none and with_data and con.player.abilities.instabuild { self.live_reads_for(mut con, d, (x, y, z), (x, y, z)) }
         var asked: List<Tag?>? = none
         if hidden == none and f.calls_back(state, BLOCK_PICK) {
-            let data = p.include_data and con.player.abilities.instabuild
+            let data = with_data and con.player.abilities.instabuild
             asked = self.block_pick_callback(mut con, d, state, x, y, z, data)
         }
         if let given = asked {
@@ -125861,7 +125928,7 @@ impl Network {
         // With its data where the player has infinite materials and asks for it (CAL-465): a
         // beehive's honey, `BLOCK_STATE`, `BeehiveBlock.getCloneItemStack`, then what its block
         // entity holds, `addBlockDataToItem`.
-        if con.player.abilities.instabuild and p.include_data {
+        if con.player.abilities.instabuild and with_data {
             if let items = self.items.copy() {
                 if f.is_a(f.block(state), "BeehiveBlock") {
                     var props = JavaHashMap<String, Tag>()
@@ -128706,7 +128773,7 @@ impl Network {
     // `findNextInIterable` and `findPreviousInIterable`, picked in the stack's component, and it
     // and the state's value of it named over their hotbar, `.select`. It breaks nothing.
     fn debug_select(mut self, con: mut Connection, held: Tag, state: u32) {
-        if not (con.player.abilities.instabuild and con.player.level >= GAMEMASTERS) {
+        if not self.may_debug(con) {
             return
         }
         let d = con.player.dim
@@ -129111,8 +129178,11 @@ impl Network {
             correct = has_correct_tool(held, dug, items, needs)
         }
         if game_master(f, block) and not (instabuild and con.player.level >= GAMEMASTERS) {
-            self.levels[d].block_updated(x, y, z)
-            return false
+            let lets_them = f.is_a(block, String("CommandBlock")) and self.level_or(con, COMMAND_BLOCK_NODE)
+            if not lets_them {
+                self.levels[d].block_updated(x, y, z)
+                return false
+            }
         }
         if self.restricted(con, f, state, x, y, z) {
             return false
@@ -130639,7 +130709,7 @@ impl Network {
                     self.start_respawn(mut con)
                 } else if c.action == REQUEST_STATS {
                     self.send_stats(mut con)
-                } else if con.player.level < 2 {
+                } else if con.player.level < 2 and not self.told_of(con).game_rules() {
                     self.logs.push(Entry.warn("Player {player_name(con)} tried to request game rule values without required permissions"))
                 } else {
                     // `sendGameRuleValues` (CAL-505).
@@ -130720,7 +130790,7 @@ impl Network {
             PlayIn.ChangeGameMode(c) => {
                 let mode = GameType.by_id(c.mode)
                 self.send_commands(mut con, false, some(String("gamemode")))
-                if not may_change_mode(con, mode) {
+                if not may_change_mode(con, mode, self.told_of(con)) {
                     let short = Component.translatable("selectWorld.gameMode.{mode.name()}", []).get_string(self.lang)
                     self.logs.push(Entry.warn("Player {player_name(con)} tried to change game mode to {short} without required permissions"))
                 } else {
@@ -139752,8 +139822,11 @@ impl Network {
                 }
                 self.task_begun()
                 if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
+                    let before = self.permission_changes()
                     if let edited = self.preprocess_command(text.copy(), some(slot)) {
                         if self.owns(conn) {
+                            // What a handler said of their permissions counts for this very command (D2927).
+                            if edited == text and self.permission_changes() != before { self.refresh_commands(slot, some(edited.copy())) }
                             if edited == text or self.unsigned_command_allowed(slot, edited) {
                                 if let current = self.player_source(slot) {
                                     var refreshed = current
@@ -140365,7 +140438,7 @@ impl Network {
                 Queued.Mode(slot, mode) => {
                     if slot >= self.connections.len() { continue }
                     self.refresh_commands(slot, some(String("gamemode")))
-                    let allowed = if let cx_cb_99886 = self.connections[slot] { let c = cx_cb_99886.value else panic("empty conn"); may_change_mode(c, mode) } else { false }
+                    let allowed = if let cx_cb_99886 = self.connections[slot] { let c = cx_cb_99886.value else panic("empty conn"); may_change_mode(c, mode, self.told_of(c)) } else { false }
                     self.mode_refusal = none
                     let changed = allowed and self.change_mode(slot, mode, "switcher")
                     if let source = self.player_source(slot) {
@@ -140674,7 +140747,7 @@ impl Network {
         }
         self.ready_commands()
         var set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
-        set.project(self.connections[slot]!.value!, self.plugin_commands)
+        set.project(self.connections[slot]!.value!, self.plugin_commands, self.told_of(self.connections[slot]!.value!))
         let units = units_of(command)
         let at: usize = if not units.is_empty() and units[0] == '/' { 1 } else { 0 }
         // A panic as it's parsed is contained, and suggests nothing (CAL-1046).
@@ -140692,7 +140765,7 @@ impl Network {
         }
         let (parent, from) = suggestion_context(p, units.len())
         let start = if from < units.len() { from } else { units.len() }
-        let known = self.known_names(set.types, level, some(slot))
+        let known = self.known_names(set.types, level, some(slot), set.tree.selects)
         // Each child's own, `builder.build()`, `Suggestions.create`, then all of them as one,
         // `Suggestions.merge`, each through a `HashSet`, whose order those that tie without
         // regard to case keep (CAL-1281).
@@ -141031,7 +141104,7 @@ impl Network {
             _ => none,
         }
         let s = given else return none
-        if s.uses_selector and source.level < GAMEMASTERS {
+        if s.uses_selector and not source.may_select() {
             return none
         }
         let found = match self.entities_picked(source, s) {
@@ -141147,7 +141220,7 @@ impl Network {
         }
         let h = given else return none
         if let Holder.Picked(s) = h {
-            if s.uses_selector and source.level < GAMEMASTERS {
+            if s.uses_selector and not source.may_select() {
                 return none
             }
         }
@@ -141324,8 +141397,8 @@ impl Network {
     }
 
     // What a completion draws on for someone at the permission level `level`, the player at `slot` if it's one,
-    // with the entity types `named`.
-    fn known_names(self, named: Registry, level: i32, slot: usize?) -> Known {
+    // who may use selectors whatever their level where it `selects`, with the entity types `named`.
+    fn known_names(self, named: Registry, level: i32, slot: usize?, selects: bool = false) -> Known {
         // The entity types with the world's tags of them, which a selector's `type` suggests
         // after `#` (CAL-165).
         var types = named.copy()
@@ -141334,7 +141407,7 @@ impl Network {
                 types.tags = r.value.builtin[e].tags.copy()
             }
         }
-        return Known { players: self.names_offered(slot), level: level, selectors: level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
+        return Known { players: self.names_offered(slot), level: level, selectors: selects or level >= GAMEMASTERS, objectives: self.world.scoreboard.objective_names(), types: types }
     }
 
     // The players' names a completion offers the player at `slot`: an operator all of them, and others none of
@@ -141467,7 +141540,7 @@ impl Network {
         self.ready_commands()
         var set = self.commands.take() else return none
         match sender {
-            Output.Player(slot) => set.project(self.connections[slot]!.value!, self.plugin_commands, vanilla: source.permission_player != none),
+            Output.Player(slot) => set.project(self.connections[slot]!.value!, self.plugin_commands, self.told_of(self.connections[slot]!.value!), vanilla: source.permission_player != none),
             Output.Console | Output.Rcon | Output.Hearer => set.project_console(self.plugin_commands),
             Output.Block(_, _, _, _) | Output.Cart(_, _) => set.project_block(self.plugin_commands),
             _ => if let plugins = self.plugin_commands {
@@ -141485,7 +141558,7 @@ impl Network {
         if let Output.Player(slot) = self.command_sender(source) {
             let cx_cb_100739 = self.connections[slot] else return true
             let con = cx_cb_100739.value else panic("empty conn")
-            if source.permission_player != none and con.command_access != none {
+            if source.permission_player != none and (con.command_access != none or not self.told_of(con).is_empty()) {
                 return true
             }
             if let d = self.driver.value {
@@ -143512,7 +143585,7 @@ impl Network {
     fn signable_of(mut self, con: Connection, command: String, signed: bool = false) -> List<(String, String)> {
         self.ready_commands()
         var set = self.commands.take() else return List<(String, String)>()
-        set.project(con, self.plugin_commands)
+        set.project(con, self.plugin_commands, self.told_of(con))
         let level = con.player.level
         let test = self.world.settings.contain_test.parse
         var panicked: Panic? = none
@@ -143687,7 +143760,7 @@ impl Network {
         }
         if let cx_cb_102699 = self.connections[slot] {
             let c = cx_cb_102699.value else panic("empty conn")
-            return some(Source { permission_player: some(slot), output: Output.Player(slot), entity: some(slot), x: c.player.x, y: c.player.y, z: c.player.z, x_rot: c.player.x_rot, y_rot: c.player.y_rot, dim: c.player.dim, level: c.player.level })
+            return some(Source { permission_player: some(slot), output: Output.Player(slot), entity: some(slot), x: c.player.x, y: c.player.y, z: c.player.z, x_rot: c.player.x_rot, y_rot: c.player.y_rot, dim: c.player.dim, level: c.player.level, selects: self.told_of(c).selects() })
         }
         return none
     }
@@ -143737,7 +143810,7 @@ impl Network {
     // may use them, the text between them with the names of those each picks in its place
     // (CAL-165).
     fn message_component(mut self, source: Source, m: Message) -> Component ! Failure {
-        if m.parts.is_empty() or source.level < GAMEMASTERS {
+        if m.parts.is_empty() or not source.may_select() {
             return Component.literal(m.text)
         }
         let units = units_of(m.text)
@@ -143771,7 +143844,7 @@ impl Network {
     // where there's none, the text as no one's, disguised (CAL-165).
     fn resolved(mut self, source: Source, name: str, m: Message, signed: List<(String, ChatMessage)>) -> Outgoing ! Failure {
         let formatted = try self.message_component(source, m)
-        let plain = m.parts.is_empty() or source.level < GAMEMASTERS
+        let plain = m.parts.is_empty() or not source.may_select()
         for (n, message) in signed {
             if n == String(name) {
                 // `withUnsignedContent` keeps it only where it isn't the signed text.
@@ -150942,7 +151015,7 @@ impl Network {
 
     fn may_add_local_player(mut self, slot: usize, command: String) -> bool {
         let (provider, version) = if let d = self.driver.value {
-            if not self.permission_cleanup_pending and d.host.bindings.permissions == none and self.connections[slot]!.value!.command_access == none and d.host.command_versions().0 == 0 {
+            if not self.permission_cleanup_pending and d.host.bindings.permissions == none and self.connections[slot]!.value!.command_access == none and d.host.command_versions().0 == 0 and self.told_of(self.connections[slot]!.value!).is_empty() {
                 return self.connections[slot]!.value!.player.level >= 3
             }
             (d.host.bindings.permissions, d.host.bindings.permission_version)
@@ -162613,7 +162686,7 @@ impl Network {
             if from == some(slot) {
                 continue
             }
-            let op = if let cx_cb_119722 = self.connections[slot] { let c = cx_cb_119722.value else panic("empty conn"); self.con_is_op(c) } else { false }
+            let op = if let cx_cb_119722 = self.connections[slot] { let c = cx_cb_119722.value else panic("empty conn"); self.hears_admins(c) } else { false }
             if op {
                 var line = Component.translatable("chat.type.admin", [by.copy(), Component.literal(notice.render(self.slot_locale(slot)))]).colored("gray")
                 line.style.italic = some(true)
@@ -162679,7 +162752,7 @@ impl Network {
             if from == some(slot) {
                 continue
             }
-            let op = if let cx_cb_119788 = self.connections[slot] { let c = cx_cb_119788.value else panic("empty conn"); self.con_is_op(c) } else { false }
+            let op = if let cx_cb_119788 = self.connections[slot] { let c = cx_cb_119788.value else panic("empty conn"); self.hears_admins(c) } else { false }
             if op {
                 self.tell_slot(slot, line.copy(), replay_check: replay_check)
             }
@@ -188067,7 +188140,7 @@ fn unplaced(t: Tag) -> Tag {
 
 // `checkPermissions`: a selector written with `@` only for a game master's source.
 fn may_select(source: Source, s: Selector) ! Failure {
-    if s.uses_selector and source.level < GAMEMASTERS {
+    if s.uses_selector and not source.may_select() {
         fail Failure.alone(Component.translatable("argument.entity.selector.not_allowed", []))
     }
 }
@@ -193574,7 +193647,7 @@ fn check_permission_fault(nested: bool, next_command: bool) {
         _ = server.change_dimension(mut outer, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
         assert(server.connections[steve]!.value!.player.dim == 1 and not server.plugin_enabled(0))
         assert(outer.player.session_level == none and outer.player.level == 0, "detached player retained session authority")
-        assert(outer.command_access == none and not server.con_is_op(outer) and not may_change_mode(outer, GameType.Creative))
+        assert(outer.command_access == none and not server.con_is_op(outer) and not may_change_mode(outer, GameType.Creative, ToldCommands()))
         assert(not server.levels[0].debug_views.subscribed[1].contains(viewer_id))
         server.put_conn(alex, outer)
         check_op_feedback(mut server, alex, false)
@@ -193585,8 +193658,8 @@ fn check_permission_fault(nested: bool, next_command: bool) {
         server.refresh_commands(alex, some(String("gamemode creative")))
     }
     assert(not server.plugin_enabled(0) and server.driver.value!.host.bindings.permissions == none)
-    assert(not may_change_mode(server.connections[steve]!.value!, GameType.Creative))
-    assert(not may_change_mode(server.connections[alex]!.value!, GameType.Creative))
+    assert(not may_change_mode(server.connections[steve]!.value!, GameType.Creative, ToldCommands()))
+    assert(not may_change_mode(server.connections[alex]!.value!, GameType.Creative, ToldCommands()))
     server.sync_ranks()
     let clear = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: [PlayerEntry { id: id, display_name: none }] } })
     let remove = encode_play(ClientboundRemoveEntities { entity_ids: [-2] })

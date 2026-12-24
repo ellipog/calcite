@@ -74,6 +74,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 加入消息；省略则不发送。 可选。 |
+| `to_player` | `bool` | 是 | 从不发送。设为 true 时，消息也会发给加入的玩家本人；否则与原版一样，不发给该玩家。自 1.23 起。 可选。 |
 
 ## player_quit
 
