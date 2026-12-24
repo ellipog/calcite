@@ -228,7 +228,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"player_move"` | 是 | `player`、`from`、`to`、`from_yaw`、`from_pitch`、`to_yaw`、`to_pitch` |
 | `"player_move_block"` | 是 | `player`、`from`、`to`、`cause` |
 | `"tab_complete"` | 否 | `player`、`command`、`suggestions`*、`from`*、`length`*、`tooltips`* |
-| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause`、`gateway`? |
+| `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause`、`gateway`?、`yaw`*?、`pitch`*? |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
 | `"player_respawn"` | 否 | `player`、`world`*、`at`*、`yaw`*、`pitch`*、`kind`、`missing`、`ends` |
 | `"player_death"` | 是 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`?、`message`*?、`screen_message`*?、`show_messages`*?、`keep_inventory`*?、`keep_level`*?、`keep_items`*?、`respawn_xp`*?、`respawn_level`*?、`respawn_total_xp`*?、`revive`*?、`sound`*?、`sound_category`*?、`sound_volume`*?、`sound_pitch`*? |

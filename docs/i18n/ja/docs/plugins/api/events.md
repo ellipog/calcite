@@ -137,6 +137,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `to_world` | [`handle:world`](README.md#handles) | はい | プレイヤーの移動先のワールド。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | いいえ | テレポートする理由。 |
 | `gateway` | `block_pos` | いいえ | プレイヤーを移動させるエンドゲートウェイ。今いるワールドの中の位置です。1.23 以降のホストが送ります。 省略できます。 |
+| `yaw` | `f32` | はい | 向くことになる方向（度）。`/tp` の `facing` では到着してから向きを変えるので、その前の方向です。1.23 以降のホストが送ります。 省略できます。 |
+| `pitch` | `f32` | はい | 上下にどれだけ向くか（度）。1.23 以降のホストが送ります。 省略できます。 |
 
 ## player_change_world
 

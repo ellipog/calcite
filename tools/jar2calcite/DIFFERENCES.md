@@ -50,6 +50,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `EntityCompostItemEvent` comes for each seed a farmer puts in a composter, and a handler can cancel it or say whether it adds a layer. This is assumed, not recorded yet. | It comes for what a player puts in, and `CompostItemEvent` for a hopper's. A farmer's seeds go in without either event. | A villager's turn putting off what it does to a composter until the server can ask, and going on with the answer. The seeds it has left, the layers and the numbers drawn have to come out as they do now where no plugin listens. |
 | `getPermission("minecraft.command.time")` and the like find the permissions Paper has itself, in every plugin. | They do in a plugin that also goes through all permissions, or has an object of its own for what a player may. In any other it's null. The server goes by these permissions either way (D2927). | Paper's 120 permissions in every plugin that asks for one, where almost all of them ask for their own. |
 | Only operators have `/list` and `/random`, whose permissions a plugin can give. | Everybody has them, as in Minecraft, until a plugin says something of their permissions for a player. | Taking them from everybody on a server with a converted plugin. |
+| As a player joins, comes back to life or changes worlds, the server works out twice which commands they have, so a check in a command's `requires` is asked twice. | It's asked once. | Nothing: no player sees it. |
 
 ## Worlds
 

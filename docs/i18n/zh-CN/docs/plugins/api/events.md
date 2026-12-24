@@ -137,6 +137,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
 | `gateway` | `block_pos` | 否 | 传送玩家的末地折跃门，位于玩家所在的世界。1.23 起的宿主会发送。 可选。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向，以度为单位。`/tp` 使用 `facing` 时，玩家到达后才转向，因此这是转向之前的方向。1.23 起的宿主会发送。 可选。 |
+| `pitch` | `f32` | 是 | 玩家将抬头或低头的角度，以度为单位。1.23 起的宿主会发送。 可选。 |
 
 ## player_change_world
 

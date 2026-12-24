@@ -137,6 +137,8 @@ Um jogador está prestes a se teletransportar.
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
 | `gateway` | `block_pos` | não | O portal de passagem do End que o leva, no mundo em que ele está. Enviado por hosts a partir da 1.23. Opcional. |
+| `yaw` | `f32` | sim | Para onde ele vai olhar, em graus. Com `facing` no `/tp`, ele só se vira depois de chegar, então é para onde ele olha antes disso. Enviado por hosts a partir da 1.23. Opcional. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo ele vai olhar, em graus. Enviado por hosts a partir da 1.23. Opcional. |
 
 ## player_change_world
 

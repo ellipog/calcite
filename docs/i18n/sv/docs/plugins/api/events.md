@@ -137,6 +137,8 @@ En spelare ska just teleporteras.
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
 | `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.23. Valfritt. |
+| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta, i grader. Med `facing` i `/tp` vänder de sig först när de är framme, så då är det hållet de tittar åt innan dess. Skickas av värdar från 1.23. Valfritt. |
+| `pitch` | `f32` | ja | Hur långt upp eller ner de kommer att titta, i grader. Skickas av värdar från 1.23. Valfritt. |
 
 ## player_change_world
 

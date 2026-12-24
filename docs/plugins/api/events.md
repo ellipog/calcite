@@ -137,6 +137,8 @@ A player is about to teleport.
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
 | `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.23 on send it. Optional. |
+| `yaw` | `f32` | yes | Which way they'll face, in degrees. With `facing` in `/tp` they turn once they're there, so it's the way they face before that. Hosts from 1.23 on send it. Optional. |
+| `pitch` | `f32` | yes | How far up or down they'll look, in degrees. Hosts from 1.23 on send it. Optional. |
 
 ## player_change_world
 
