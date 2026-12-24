@@ -103,7 +103,7 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
 | `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.26. |
-| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin med `whole_world` är laddad är namnet i den utan något att klicka på, som på Paper. Utelämnas det får ingen veta något. Sedan 1.26. Valfritt. |
+| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin som följer Paper körs är namnet i den utan något att klicka på, som där. Utelämnas det får ingen veta något. Sedan 1.26. Valfritt. |
 | `cause` | `str` | nej | Varför: `command` för `/kick`, `plugin`, `ban` för `/ban`, `ip_ban` för `/ban-ip`, `whitelist` när de inte står på en vitlista som upprätthålls, `idle` när de inte har gjort något på för länge, eller `flying`, när servern sparkar ut någon som svävar för länge. Alla utom de två första kommer bara medan en plugin med `whole_world` är laddad. Sedan 1.26. Valfritt. |
 
 ## player_move_block
@@ -1405,7 +1405,7 @@ En entitet som inte är en spelare ska just ändra ett block: en enderman tar el
 
 ## entity_shoot
 
-En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_spawn` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå.
+En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utlöses före `entity_spawn` för det som skjuts. Att avbryta håller projektilen utanför världen. Ammunitionen går åt ändå. `entity_spawn` kommer inte för en projektil som en plugin tar bort här.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1449,7 @@ En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har
 | `food` | `i32` | ja | Maten efteråt. Ett ändrat värde hålls mellan 0 och 20. |
 | `item` | `item` | nej | Det spelaren äter. Valfritt. |
 | `why` | `str` | nej | `eat`, `hunger` eller `effect`. |
+| `whole` | `i32` | nej | Vad `food` skulle vara om inget höll det till 20. |
 
 ## entity_combust
 
@@ -3510,7 +3511,7 @@ Ett block ska just falla: sand, grus, ett städ, en byggnadsställning, en stala
 
 ## player_respawned
 
-En spelare har återuppstått och är där spelaren ska vara.
+En spelare har återuppstått och är där spelaren ska vara. I en hardcore-värld sätts spelaren i åskådarläge direkt efteråt.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3619,62 @@ En spelare är på väg att göra ett utfall med sitt spjut, efter det själva s
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `power` | `i32` | ja | Hur kraftigt det är: nivån på spjutets förtrollning. Knuffen och utmattningen ökar med den. Vilket tal som helst går bra: 0 knuffar dem inte, och ett tal under det knuffar dem bakåt. |
+
+## player_effect_end
+
+En spelare har inte längre en effekt. Vid död kommer den när spelaren tas ur världen, innan det som finns i markören och tillverkningsrutnätet faller, och annars vid nästa pluginbarriär. En bonus från det spelaren bär räknas inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
+| `duration` | `i32` | nej | Tickarna den hade kvar, -1 för oändligt. |
+| `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
+| `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
+| `cause` | `str` | nej | Varför den är borta: `expired`, `death`, `totem`, `consume`, `command`, `plugin` eller `other`. |
+| `all` | `bool` | nej | Om alla effekter försvann på en gång, som med mjölk. |
+
+## player_effect_give
+
+Servern är på väg att ge en spelare en effekt: från ett kommando, en beacon, en conduit, en totem eller en varelse. Avbryts den förblir effekterna som de är. Brygder, mat, moln och pilar med brygd har `effect_apply` i stället, och det ett plugin ger har ingen av dem.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
+| `duration` | `i32` | nej | Antal tickar, -1 för oändligt. |
+| `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
+| `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
+| `cause` | `str` | nej | Vad som ger den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` eller `other`. |
+| `replaces` | `bool` | nej | Om den ändrar det spelaren har. Falskt när effekten spelaren har av denna typ är starkare eller varar längre. |
+| `source` | [`handle:entity`](README.md#handles) | nej | Entiteten den kommer från, om det finns någon. Valfritt. |
+| `current_duration` | `i32` | nej | Tickarna som är kvar av effekten spelaren har av denna typ. Valfritt. |
+| `current_amplifier` | `i32` | nej | Förstärkningen för effekten spelaren har av denna typ. Valfritt. |
+| `current_flags` | `i32` | nej | Flaggorna för effekten spelaren har av denna typ. Valfritt. |
+
+## player_effect_expire
+
+En spelares effekt har löpt ut och är på väg att försvinna. Avbryts den stannar effekten utan tickar kvar och gör ingenting, och händelsen kommer igen vid nästa tick tills den får försvinna. En effekt som döljer en längre av samma typ ger plats åt den utan den här händelsen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
+| `duration` | `i32` | nej | Tickarna som är kvar: 0, eller fler när den slutar i förtid, som absorption gör när den är förbrukad. |
+| `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
+| `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
 
 ## block_shear
 

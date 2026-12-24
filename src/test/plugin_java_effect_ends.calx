@@ -1,0 +1,159 @@
+/// Effects that go, for two converted plugins on a live server (CAL-2835): one that ran out, one and all of
+/// them cleared by a command, all of them with milk, a totem and a death, and one that another plugin took.
+/// A plugin that wants one kept keeps it, but for a death. And a player who's dead stays dead whatever health
+/// a plugin sets, and can come back.
+module test.plugin_java_effect_ends
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded, ServerboundUseItem}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field boolean keeps
+on EntityPotionEffectEvent
+  String kinds = "CLEARED,REMOVED"
+  if kinds.contains(e.getAction().toString())
+    log "gone", e.getEntity().getName(), e.getOldEffect().getType().getKey().getKey(), e.getAction(), e.getCause(), e.isOverride(), e.getOldEffect().getAmplifier(), Integer.signum(e.getOldEffect().getDuration()), e.getNewEffect()
+    if keeps
+      e.setCancelled(true)
+    end
+  end
+on PlayerDropItemEvent
+  log "dropped", e.getItemDrop().getItemStack().getType()
+on PlayerRespawnEvent
+  log "respawns"
+on PlayerPostRespawnEvent
+  log "back"
+command keeping
+  keeps = true
+command letting
+  keeps = false
+command takes
+  Bukkit.getPlayer("Ann").removePotionEffect(PotionEffectType.SPEED)
+  log "taken"
+command holds
+  Bukkit.getPlayer("Ann").setItemOnCursor(new ItemStack(Material.APPLE, 3))
+command heals
+  Player p = Bukkit.getPlayer("Ann")
+  p.setHealth(20.0)
+  log "healed", p.isDead(), p.isValid()
+"#
+
+/// Another plugin, which only listens.
+const OTHER: str = #"
+on EntityPotionEffectEvent
+  String kinds = "CLEARED,REMOVED"
+  if kinds.contains(e.getAction().toString())
+    log "also", e.getOldEffect().getType().getKey().getKey(), e.getAction(), e.getCause()
+  end
+"#
+
+/// Runs these at the console, then `ticks` ticks, and gives what both plugins logged.
+fn after(s: mut Server, lines: List<str>, ticks: i32) -> List<String> {
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    for line in lines { s.rig.console(line) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.copy()
+}
+
+fn same(s: mut Server, what: str, is: List<String>, should: List<str>) {
+    s.want(is == should.map(|l| String(l)), "{what}: {is}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, lines) in [("Ends", PLUGIN), ("Others", OTHER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let told = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var s = Server.start(dir.copy(), 2)
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "difficulty peaceful", "fill -3 99 -3 8 99 3 stone", "fill -3 100 -3 8 104 3 air", "spawnpoint Ann 2 100 0", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+
+    let out = after(mut s, ["effect give Ann speed 1 1"], 26)
+    same(mut s, "ran out", out, ["[ends] gone Ann speed REMOVED EXPIRATION true 1 0 null", "[others] also speed REMOVED EXPIRATION"])
+
+    let one = after(mut s, ["effect give Ann speed 100", "effect give Ann haste 100", "effect clear Ann speed"], 3)
+    same(mut s, "one cleared", one, ["[ends] gone Ann speed REMOVED COMMAND true 0 1 null", "[others] also speed REMOVED COMMAND"])
+    let every = after(mut s, ["effect clear Ann"], 3)
+    same(mut s, "all cleared", every, ["[ends] gone Ann haste CLEARED COMMAND true 0 1 null", "[others] also haste CLEARED COMMAND"])
+
+    // The one who takes it hears of it in the call, the other once the call is over.
+    let taken = after(mut s, ["effect give Ann speed 100", "takes"], 3)
+    same(mut s, "taken", taken, ["[ends] gone Ann speed REMOVED PLUGIN true 0 1 null", "[ends] taken", "[others] also speed REMOVED PLUGIN"])
+
+    _ = after(mut s, ["item replace entity Ann weapon.mainhand with milk_bucket", "effect give Ann speed 100 2"], 3)
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    s.rig.tick_n(40)
+    s.listen()
+    let drunk = s.log.copy()
+    same(mut s, "milk", drunk, ["[ends] gone Ann speed CLEARED MILK true 2 1 null", "[others] also speed CLEARED MILK"])
+
+    let saved = after(mut s, ["item replace entity Ann weapon.offhand with totem_of_undying", "effect give Ann speed 100", "damage Ann 1000 generic"], 3)
+    same(mut s, "totem", saved, ["[ends] gone Ann speed CLEARED TOTEM true 0 1 null", "[others] also speed CLEARED TOTEM"])
+
+    // Kept, it's as it was.
+    _ = after(mut s, ["effect clear Ann"], 3)
+    _ = after(mut s, ["keeping"], 1)
+    let kept = after(mut s, ["effect give Ann speed 100 1", "effect clear Ann"], 3)
+    s.want(kept.contains("[ends] gone Ann speed CLEARED COMMAND true 1 1 null"), "asked: {kept}")
+    let still = answer_fast(mut s.rig, "data get entity Ann active_effects")
+    s.want(still.contains("minecraft:speed") and still.contains("amplifier: 1b"), "kept: {still}")
+    _ = after(mut s, ["letting", "effect clear Ann"], 3)
+    let off = answer_fast(mut s.rig, "data get entity Ann active_effects")
+    s.want(not off.contains("minecraft:speed"), "let go: {off}")
+
+    // A death takes them as the body goes, twenty ticks later, whatever a plugin says.
+    let died = after(mut s, ["holds", "keeping", "effect give Ann speed 100", "kill Ann"], 10)
+    s.want(not died.any(|l| l.contains("gone")), "not yet: {died}")
+    let gone = after(mut s, ["heals"], 15)
+    // What's on her cursor falls after it.
+    same(mut s, "death", gone, ["[ends] healed true false", "[ends] gone Ann speed CLEARED DEATH true 0 1 null", "[others] also speed CLEARED DEATH", "[ends] dropped APPLE"])
+    let healed = after(mut s, ["letting", "heals"], 3)
+    same(mut s, "healed", healed, ["[ends] healed true false"])
+    let health = answer_fast(mut s.rig, "data get entity Ann Health")
+    s.want(not health.contains("20.0"), "still dead: {health}")
+    s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(5)
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(3)
+    let back = answer_fast(mut s.rig, "data get entity Ann Health")
+    let clean = answer_fast(mut s.rig, "data get entity Ann active_effects")
+    s.want(back.contains("20.0") and not clean.contains("speed"), "she came back: {back} {clean}")
+
+    // Where she respawns before the body has gone, they go then, once a plugin was asked where she comes back.
+    let soon = after(mut s, ["effect give Ann speed 100", "kill Ann"], 5)
+    s.want(not soon.any(|l| l.contains("gone")), "not yet either: {soon}")
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(5)
+    s.listen()
+    let early = s.log.copy()
+    same(mut s, "an early respawn", early, ["[ends] respawns", "[ends] gone Ann speed CLEARED DEATH true 0 1 null", "[others] also speed CLEARED DEATH", "[ends] back"])
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

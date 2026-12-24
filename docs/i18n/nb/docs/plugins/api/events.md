@@ -103,7 +103,7 @@ En spiller er i ferd med å bli kicket. Avbryter du, får spilleren bli.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `reason` | `text` | ja | Grunnen spilleren får se. |
 | `by_plugin` | `bool` | nei | Om en plugin ba om det med `player_kick`, og ikke `/kick`. Siden 1.26. |
-| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin med `whole_world` er lastet, er navnet i den uten noe å klikke på, som på Paper. Utelates det, får ingen beskjed. Siden 1.26. Valgfritt. |
+| `leave_message` | `text` | ja | Det alle andre får beskjed om når spilleren forlater spillet. Mens en plugin som følger Paper kjører, er navnet i den uten noe å klikke på, som der. Utelates det, får ingen beskjed. Siden 1.26. Valgfritt. |
 | `cause` | `str` | nei | Hvorfor: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` når de ikke står på en hviteliste som håndheves, `idle` når de ikke har gjort noe på for lenge, eller `flying`, når serveren kaster ut noen som svever for lenge. Alle unntatt de to første kommer bare mens en plugin med `whole_world` er lastet. Siden 1.26. Valgfritt. |
 
 ## player_move_block
@@ -1405,7 +1405,7 @@ En entitet som ikke er en spiller, skal til å endre en blokk: en enderman tar e
 
 ## entity_shoot
 
-En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_spawn` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel.
+En spiller eller en mob skal til å skyte med bue eller armbrøst. Utløses før `entity_spawn` for det som skytes. Avbryter du, kommer prosjektilet ikke inn i verdenen. Det som ble spent på, brukes opp likevel. `entity_spawn` kommer ikke for et prosjektil som en plugin fjerner her.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1449,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 | `food` | `i32` | ja | Hvor mye mat de har etterpå. En endret verdi holdes mellom 0 og 20. |
 | `item` | `item` | nei | Det de spiser. Valgfritt. |
 | `why` | `str` | nei | `eat`, `hunger` eller `effect`. |
+| `whole` | `i32` | nei | Det `food` ville vært hvis ingenting holdt det på 20. |
 
 ## entity_combust
 
@@ -3510,7 +3511,7 @@ En blokk skal til å falle: sand, grus, en ambolt, stillas, en stalaktitt og lig
 
 ## player_respawned
 
-En spiller har respawnet og er der spilleren skal være.
+En spiller har respawnet og er der spilleren skal være. I en hardcore-verden settes spilleren i tilskuermodus rett etter.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3619,62 @@ En spiller er i ferd med å gjøre et utfall med spydet sitt, etter det selve st
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `power` | `i32` | ja | Hvor kraftig det er: nivået på fortryllelsen på spydet. Dyttet og utmattelsen øker med det. Alle tall går an: 0 dytter dem ikke, og et tall under det dytter dem bakover. |
+
+## player_effect_end
+
+En spiller har ikke lenger en effekt. Ved død kommer den når spilleren tas ut av verdenen, før det som ligger i markøren og byggerutenettet faller, og ellers ved neste plugin-barriere. En bonus fra det spilleren har på seg, regnes ikke med.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick den hadde igjen, -1 for ubegrenset. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `cause` | `str` | nei | Hvorfor den er borte: `expired`, `death`, `totem`, `consume`, `command`, `plugin` eller `other`. |
+| `all` | `bool` | nei | Om alle effektene forsvant på én gang, som med melk. |
+
+## player_effect_give
+
+Serveren er i ferd med å gi en spiller en effekt: fra en kommando, et beacon, en conduit, en totem eller et vesen. Avbrytes den, blir effektene som de er. Potions, mat, skyer og piler med potion har `effect_apply` i stedet, og det en plugin gir har ingen av dem.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick, -1 for ubegrenset. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `cause` | `str` | nei | Hva som gir den: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (en spektralpil), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` eller `other`. |
+| `replaces` | `bool` | nei | Om den endrer det spilleren har. Usann når effekten spilleren har av denne typen er sterkere eller varer lenger. |
+| `source` | [`handle:entity`](README.md#handles) | nei | Entiteten den kommer fra, hvis det finnes en. Valgfritt. |
+| `current_duration` | `i32` | nei | Gjenværende tick av effekten spilleren har av denne typen. Valgfritt. |
+| `current_amplifier` | `i32` | nei | Forsterkningen til effekten spilleren har av denne typen. Valgfritt. |
+| `current_flags` | `i32` | nei | Flaggene til effekten spilleren har av denne typen. Valgfritt. |
+
+## player_effect_expire
+
+En spillers effekt har løpt ut og er i ferd med å forsvinne. Avbrytes den, blir effekten værende uten tick igjen og gjør ingenting, og hendelsen kommer igjen på neste tick til den får forsvinne. En effekt som skjuler en lengre av samme type, viker for den uten denne hendelsen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick igjen: 0, eller flere når den slutter tidlig, slik absorpsjon gjør når den er brukt opp. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
 
 ## block_shear
 

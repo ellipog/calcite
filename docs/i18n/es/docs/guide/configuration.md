@@ -265,6 +265,19 @@ Calcite guarda en `cache/plugins/packs/` una copia de cada paquete que sirve el 
 - **Reinicios:** Con `crash-keep-players` activado, una descarga continúa durante un reinicio en caliente. Sin él se corta, y el jugador tiene que empezarla de nuevo.
 - **Acceso:** El puerto del juego envía los paquetes por HTTP sin cifrar, y cualquiera que tenga la dirección de un paquete puede descargarlo.
 
+### Plugins convertidos de Java {#plugins-converted-from-java}
+
+Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper"` en su `plugin.toml`, que escribe el conversor. Mientras hay uno en marcha, el servidor hace estas cosas como Paper:
+
+| Qué | En el juego | Como en Paper |
+| --- | --- | --- |
+| Lo que se dice a los demás cuando se expulsa a un jugador | Se puede hacer clic en el nombre | El nombre es texto simple |
+| Cuándo entró un jugador por primera vez y cuándo inició sesión por última vez | No se guarda | Se guarda en el archivo del jugador, en `bukkit` y `Paper` |
+
+Todo lo demás sigue como en el juego, y en un servidor sin un plugin así también sigue así todo esto. Para mantener también estas cosas como en el juego, pon `follow-paper=false` en `calcite.properties`. El valor predeterminado es `true`. Un plugin convertido que cuente con alguna de ellas puede funcionar entonces de otra forma que en Paper.
+
+Si el registro dice que un plugin se convirtió con un conversor antiguo, convierte de nuevo su jar.
+
 ### El directorio de plugins {#the-plugin-directory}
 
 `update --plugins` descarga una lista de claves y un índice firmados de un directorio de plugins. Actualiza los paquetes `.calcite` instalados que figuran en ese índice a versiones posteriores aprobadas, aunque el binario del servidor ya esté al día. Antes de instalar, comprueba el ID, la versión y el SHA-256 exactos que se aprobaron. `--force` no omite la aprobación. Si el directorio retiró después una versión instalada, lo avisa y la deja como está. Un plugin en ejecución se recarga al momento si se puede; si no, su versión anterior sigue hasta el próximo reinicio. El servidor solo se reinicia por sí mismo cuando también se actualiza Calcite. Las actualizaciones programadas no instalan plugins. [`/plugin`](installing-plugins.md) solo instala desde el directorio oficial.
