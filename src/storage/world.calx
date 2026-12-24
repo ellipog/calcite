@@ -226,12 +226,14 @@ pub fn save_level_in_checked(path: String, data: own Tag, lines: mut List<Entry>
 pub fn save_level_bytes_checked(path: String, bytes: own List<u8>, lines: mut List<Entry>) -> bool {
     let temp = match write_temp_bytes(path, "level", ".dat", bytes) {
         ok(t) => t,
-        err(_) => {
-            lines.push(Entry.error("Failed to save level {path}"))
+        err(e) => {
+            lines.push(Entry.error("Failed to save level {path}").with_thrown("java.io.IOException: {e}"))
             return false
         },
     }
-    return safe_replace(join(path, "level.dat"), temp, join(path, "level.dat_old"), false, mut lines)
+    if safe_replace(join(path, "level.dat"), temp.copy(), join(path, "level.dat_old"), false, mut lines) { return true }
+    remove_quietly(temp)
+    return false
 }
 
 // The `Data` of a `level.dat`, as `getUnfixedDataTag` reads it, an empty compound if it isn't
@@ -331,10 +333,12 @@ pub fn write_compressed(root: Tag, path: String) ! FsError {
 /// leaves as it was. Calcite replaces a file this way wherever vanilla writes one in place (D188).
 /// One that holds `bytes` already is left as it is, as the rewrite would leave it but for its
 /// time, without the syncs: a saved data file or a player's stats or advancements that didn't
-/// change since the last save, which a hot restart's freeze waits on (CAL-909).
-pub fn replace_file(path: String, bytes: own List<u8>) ! FsError {
+/// change since the last save, which a hot restart's freeze waits on (CAL-909). With `anew` it's
+/// rewritten all the same, for a file whose last write failed: the system says once that something
+/// couldn't be put on the disk, and goes on showing it as if it were (CAL-2891).
+pub fn replace_file(path: String, bytes: own List<u8>, anew: bool = false) ! FsError {
     try write_parts(path, [], false)
-    if holds(path, bytes) {
+    if not anew and holds(path, bytes) {
         return
     }
     let temp = temp_path("{path}-", ".tmp")
@@ -363,7 +367,7 @@ fn holds(path: String, bytes: List<u8>) -> bool {
 }
 
 // Removes the file at `path` if it can, since what failed before matters more.
-fn remove_quietly(path: String) {
+pub fn remove_quietly(path: String) {
     match remove_file(path) {
         ok => {},
         err(_) => {},
@@ -385,11 +389,15 @@ pub fn write_temp(folder: String, prefix: String, suffix: String, root: Tag) -> 
     return try write_temp_bytes(folder, prefix, suffix, gzipped(root))
 }
 
-/// Pre-encoded `bytes` written and synced to a new temp file in `folder`.
+/// Pre-encoded `bytes` written and synced to a new temp file in `folder`, which is gone again where that
+/// fails: vanilla leaves what it got, but tries no save again, so it doesn't fill the disk (CAL-2891).
 pub fn write_temp_bytes(folder: String, prefix: String, suffix: String, bytes: own List<u8>) -> String ! FsError {
     let path = temp_path(join(folder, prefix), suffix)
     // A file of its own, so one sync writes it.
-    try write_parts(path, [(0, bytes)], true)
+    if let err(e) = write_parts(path, [(0, bytes)], true) {
+        remove_quietly(path)
+        fail e
+    }
     return path
 }
 
@@ -467,17 +475,18 @@ fn run(step: Step, lines: mut List<Entry>) -> bool {
             return true
         },
         Step.Rename(from, to) => {
-            let moved = match kind(to) {
+            let refused: String? = match kind(to) {
                 ok(none) => match rename_synced(from, to) {
-                    ok => true,
-                    err(_) => false,
+                    ok => none,
+                    err(e) => some("{e}"),
                 },
-                _ => false,
+                ok(_) => some("{to} is there"),
+                err(e) => some("{e}"),
             }
-            if not moved {
-                lines.push(Entry.error("Failed to rename"))
+            if let why = refused {
+                lines.push(Entry.error("Failed to rename").with_thrown("java.io.IOException: {why}"))
             }
-            return moved
+            return refused == none
         },
         Step.Present(p) => return is_file(p),
         Step.Deleted(p) => return not exists(p),
