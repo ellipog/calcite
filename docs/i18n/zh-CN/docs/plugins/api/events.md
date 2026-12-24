@@ -445,13 +445,13 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
-| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.26 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
 | `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.26 起的宿主会发送。 可选。 |
 | `guards` | `nbt` | 否 | 保护它的东西，每项都是 double，不起作用时省略。还要从 `amount` 中扣除的，依次为：`shield`，举起的盾牌挡下的比例；`armor` 和 `toughness`，护甲值与韧性；`resistance` 和 `enchantments`，各自减去的比例；`absorption`，伤害吸收的点数。`amount` 中已经算入的：`last`，上次攻击覆盖的部分；`cold`，寒冷对它多造成的倍数；`hat`，头盔减去的比例。在 Calcite 1.26 中添加。 可选。 |
 | `final` | `f32` | 是 | 从不发送。设置后，无论有何防护，都正好扣除这么多，但伤害吸收仍会先抵掉它的部分。须为不小于 0 的有限值。在 Calcite 1.26 中添加。 可选。 |
 | `critical` | `bool` | 否 | 是否为玩家的暴击。在 Calcite 1.26 中添加。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.26 起的宿主会发送。 可选。 |
 
 ## entity_death
 
