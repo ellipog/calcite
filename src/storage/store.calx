@@ -50,7 +50,7 @@ import std.time.{Instant}
 import storage.chunk.{join_chunk_sections}
 import storage.held.{Contents, HELD_LIMIT, Held, HeldCount, HeldSaves, Known, RETRY_NS, RecordKey, Room, newest_sections, resolved, section_bytes, section_number}
 import storage.region.{Compression, External, ReadError, Stored, empty_stream, encode, unpack}
-import storage.regions.{ChunkRead, RegionStorage, unpack_root}
+import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, decode_section_entry, read_section_state, section_revision, validate_section_snapshot, wire_section_revision}
 import storage.unsynced.{Unsynced}
 import storage.world.{join}
@@ -2389,6 +2389,10 @@ pub struct RecordStore {
     sections: bool = false
     // Whether it was told that half-made chunks aren't saved, `half_made_refused`.
     half_made_told: bool = false
+    // The region files still to be synced of those `sync_begin` found, and whether it was told that the
+    // rescue journal is kept as something may be lost, `all_kept` (CAL-2864).
+    to_sync: List<i64> = List<i64>()
+    lost_told: bool = false
     // Who's told when it's done with, where `StoreOwners` opened it.
     released: Sender<Released>? = none
 }
@@ -2774,6 +2778,50 @@ impl RecordStore {
         }
     }
 
+    /// The rescue journal may let go of what's written here only once it's on the disk. With
+    /// `sync-chunk-writes` off that takes a sync of each region file written since its last: this finds
+    /// them, for `sync_next`, and says whether there are any. An instance's saves are synced by `sync`
+    /// (CAL-2864).
+    pub fn sync_begin(mut self) -> bool {
+        self.to_sync = match self.backend {
+            Backend.Anvil(storage) => storage.late(),
+            Backend.Instance(_) => List<i64>(),
+        }
+        return not self.to_sync.is_empty()
+    }
+
+    /// Forces the next of the region files `sync_begin` found to the disk, and says whether there was one.
+    /// None is left once one fails, `all_kept`.
+    pub fn sync_next(mut self, lines: mut List<Entry>) -> bool {
+        let region = self.to_sync.pop() else return false
+        if let Backend.Anvil(storage) = mut self.backend {
+            if let err(e) = storage.sync_late(region) {
+                lines.push(Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}"))
+                self.to_sync.clear()
+            }
+        }
+        return true
+    }
+
+    /// Whether nothing written here may be missing on the disk for good, with `sync-chunk-writes` off.
+    pub fn is_whole(self) -> bool {
+        return match self.backend {
+            Backend.Anvil(storage) => storage.why_lost() == none,
+            Backend.Instance(_) => true,
+        }
+    }
+
+    /// `is_whole`, for an answer the rescue journal goes by. The first time it isn't, `lines` has it that
+    /// the journal stays.
+    pub fn all_kept(mut self, lines: mut List<Entry>) -> bool {
+        if self.is_whole() { return true }
+        if not self.lost_told {
+            self.lost_told = true
+            lines.push(store_entry(self.line_of(StoreEvent.Unsynced)))
+        }
+        return false
+    }
+
     /// Lets go of what's open, for a hot restart, whose new process has the store from here: Anvil
     /// closes its files, each opened again as it's next used, and the instance, once each kind has
     /// let go, flushes and closes, a new one opening at the next call. None, or why it failed.
@@ -2946,8 +2994,10 @@ pub fn take_late(lines: mut List<Entry>) -> List<Entry> {
     return late
 }
 
-// Whether `e` reports a late call or an unavailable provider read.
+// Whether `e` reports a late call or an unavailable provider read, or a region file that couldn't be
+// closed to make room for the one asked for.
 fn is_late(e: Entry) -> bool {
+    if e.message.starts_with(CLOSE_FAILED) { return true }
     if let Look.Store(s) = e.look {
         return match s.event {
             StoreEvent.Late(_, _) | StoreEvent.LiveLate(_, _) | StoreEvent.LoadUnavailable(_, _, _) => true,
@@ -2970,7 +3020,7 @@ pub fn store_error(line: own StoreLine) -> Entry {
 // As `store_error`, but what's no trouble any more is only told of, and what loses nothing is a warning.
 fn store_entry(line: own StoreLine) -> Entry {
     if line.event == StoreEvent.SavesTaken { return Entry.info(line.words(Locale.En)).calcite(Look.Store(line)) }
-    if line.event == StoreEvent.JournalStays { return Entry.warn(line.words(Locale.En)).calcite(Look.Store(line)) }
+    if line.event == StoreEvent.JournalStays or line.event == StoreEvent.Unsynced { return Entry.warn(line.words(Locale.En)).calcite(Look.Store(line)) }
     return store_error(line)
 }
 
