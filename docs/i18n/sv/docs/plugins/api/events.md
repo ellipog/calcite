@@ -1144,7 +1144,7 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `item` | `item` | nej | Den hållna stacken. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
 | `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
-| `cooldown_ticks` | `i32` | ja | För en hanterad användning: 0 för ingen nedkylning eller 1 till 72000 tickar för stackens vanliga nedkylningsgrupp. |
+| `cooldown_ticks` | `i32` | ja | 1 till 72000 startar en nedkylning på så många tickar för stackens vanliga grupp, oavsett om användningen ersätts. Den startar när användningen startar och ersätter föremålets egen nedkylning. 0 startar ingen, och en normal användning behåller föremålets egen. |
 | `block` | `block_pos` | nej | Blocket inom räckhåll som spelaren tittar på, bakom en eventuell entitet. Sedan 1.23. Valfritt. |
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.23. Valfritt. |
 | `at` | `vec3` | nej | Var på det spelaren tittar, som en plats i världen. Sedan 1.23. Valfritt. |

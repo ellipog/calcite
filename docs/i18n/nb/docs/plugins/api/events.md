@@ -1144,7 +1144,7 @@ Før en spiller bruker et item uten å sikte handlingen mot en blokk eller en en
 | `item` | `item` | nei | Stabelen. |
 | `sneaking` | `bool` | nei | Om serveren oppfatter at spilleren sniker. |
 | `handled` | `bool` | ja | Sett true for å erstatte vanlig bruk. Serveren beholder itemet og bruker bare den angitte ventetiden. |
-| `cooldown_ticks` | `i32` | ja | Ved erstattet bruk betyr 0 ingen ventetid og 1 til 72000 antall tick for itemets vanlige gruppe. |
+| `cooldown_ticks` | `i32` | ja | 1 til 72000 starter en ventetid på så mange tick for itemets vanlige gruppe, enten bruken erstattes eller ikke. Den starter når bruken starter, og erstatter itemets egen ventetid. 0 starter ingen, og vanlig bruk beholder itemets egen. |
 | `block` | `block_pos` | nei | Blokken innen rekkevidde som vedkommende ser på, bak en eventuell entitet. Siden 1.23. Valgfritt. |
 | `face` | [`enum:Face`](types.md#face) | nei | Siden av den som vedkommende ser på. Siden 1.23. Valgfritt. |
 | `at` | `vec3` | nei | Hvor på den vedkommende ser, som et sted i verdenen. Siden 1.23. Valgfritt. |
