@@ -1,0 +1,89 @@
+module jrt.seeded
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.hashes.{HashKind}
+import jrt.vm.{Vm}
+
+// `SecureRandom.getInstance("SHA1PRNG")`, whose numbers a seed decides once the plugin gives it one before it
+// takes any, as H2's database does. It has a state of 20 bytes, which is the hash of the seed. Each time it
+// gives the hash of its state, and adds that and one more to the state. `ask` had Java 25 say what comes of
+// it: the first byte counts least, and the bytes are added as Java has them, with a sign.
+
+// Its state, or 0 as long as it has no seed, and what's left of the last 20 bytes it gave.
+const STATE: usize = 0
+const LEFT: usize = 1
+const SIZE: usize = 20
+
+//@ calcite/SeededRandom.setSeed([B)V
+pub fn seeded_set(vm: mut Vm, this: Ref, seed: Ref) ! Thrown {
+    try vm.not_null(this)
+    let bytes = try byte_array(vm, seed)
+    try add_seed(mut vm, this, bytes)
+}
+
+//@ calcite/SeededRandom.setSeed(J)V
+pub fn seeded_set_long(vm: mut Vm, this: Ref, seed: i64) ! Thrown {
+    try vm.not_null(this)
+    if seed != 0 {
+        try add_seed(mut vm, this, bytes_of(u64.wrap(seed)))
+    }
+}
+
+// The lowest first.
+fn bytes_of(v: u64) -> List<u8> {
+    var out: List<u8> = []
+    for k in 0u32..8 {
+        out.push(u8.wrap(v >> (k * 8)))
+    }
+    return out
+}
+
+fn add_seed(vm: mut Vm, this: Ref, seed: List<u8>) ! Thrown {
+    let had = vm.peek_r(this, STATE)
+    var all: List<u8> = if had == NULL { [] } else { try byte_array(vm, had) }
+    all.extend(seed)
+    keep(mut vm, this, HashKind.Sha1.digest(all), [])
+}
+
+fn keep(vm: mut Vm, this: Ref, state: List<u8>, left: List<u8>) {
+    let a = new_byte_array(mut vm, state)
+    vm.put_r(this, STATE, a)
+    let b = new_byte_array(mut vm, left)
+    vm.put_r(this, LEFT, b)
+}
+
+//@ calcite/SeededRandom.nextBytes([B)V
+pub fn seeded_bytes(vm: mut Vm, this: Ref, out: Ref) ! Thrown {
+    let n = try vm.array_length(out)
+    let bytes = try seeded_take(mut vm, this, usize.wrap(n))
+    for (i, b) in bytes.enumerate() {
+        try vm.store_b(out, i32.wrap(i), i32(b))
+    }
+}
+
+/// The next `n` bytes.
+pub fn seeded_take(vm: mut Vm, this: Ref, n: usize) -> List<u8> ! Thrown {
+    if (try vm.get_r(this, STATE)) == NULL {
+        var seed: List<u8> = []
+        for _ in 0..3 {
+            seed.extend(bytes_of(vm.host.random_bits()))
+        }
+        try add_seed(mut vm, this, seed)
+    }
+    var out = try byte_array(vm, vm.peek_r(this, LEFT))
+    var state = try byte_array(vm, vm.peek_r(this, STATE))
+    while out.len() < n {
+        let given = HashKind.Sha1.digest(state)
+        var carry: i32 = 1
+        for i in 0..SIZE {
+            let sum = i32(i8.wrap(state[i])) + i32(i8.wrap(given[i])) + carry
+            state[i] = u8.wrap(sum)
+            carry = sum >> 8
+        }
+        out.extend(given)
+    }
+    keep(mut vm, this, state, out[n..].copy())
+    out.truncate(n)
+    return out
+}
