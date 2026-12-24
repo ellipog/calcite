@@ -758,6 +758,9 @@ A hot restart carried a player over into this process. It comes in place of `pla
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `how` | [`enum:Adoption`](types.md#adoption) | no | How they came over. |
+| `connection` | [`handle:connection`](README.md#handles) | no | Their connection. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
 
 ## player_move
 
@@ -1553,6 +1556,14 @@ A player's step is about to press a pressure plate down, to trample farmland or 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The block. |
 
+## restart_handoff
+
+A hot restart is about to save the world and hand its players to the new process. `on_unload` comes after the last plugin's handler. What a handler changes is saved and carried over. Handlers run from the last plugin loaded to the first. If the restart fails, this process goes on, and a plugin granted `whole_world` gets `on_reload` with its own version.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 112 | 1.21 | global | no | `core` |
+
 ## menu_drag
 
 A player let go after dragging a stack over the slots of a menu, before it's put in them. One slot counts too.
@@ -1965,3 +1976,33 @@ Water or lava is about to flow from one block to the next.
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+
+## lectern_take
+
+A player is taking the book out of a lectern. Cancelling leaves it there.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 180 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The lectern. |
+| `item` | `item` | no | The book. |
+
+## book_edit
+
+A player has written in a book or signed it, and the server is about to keep that. Cancelling leaves the book as it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 181 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot of the hotbar the book is in, from 0, or 40 for the off hand. |
+| `before` | `item` | no | The book as it is. |
+| `after` | `item` | yes | The book as it will be. |
+| `signing` | `bool` | no | Whether they signed it, which makes it a written book. |

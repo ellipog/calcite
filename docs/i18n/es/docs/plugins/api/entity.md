@@ -429,7 +429,7 @@ Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Una instantánea
 
 ## entity_act
 
-Hace algo a una entidad, también a un jugador, en el acto, de modo que la siguiente llamada lee lo que ha resultado. Antes se hace lo que la llamada había dejado en cola para entidades. Se mantiene aunque la llamada falle después y no provoca eventos en los plugins: quien llama sabe lo que ha hecho. Mientras se atiende un evento, el servidor está a mitad de un paso, así que ahí se hace cuando el paso termina y la respuesta es `{later: 1b}`. Una acción cuyo nombre empieza por `get_` solo mira, así que también responde ahí. La guía de entidades enumera lo que se puede hacer.
+Hace algo a una entidad, también a un jugador, en el acto, de modo que la siguiente llamada lee lo que ha resultado. Antes se hace lo que la llamada había dejado en cola para entidades. Se mantiene aunque la llamada falle después y no provoca eventos en los plugins: quien llama sabe lo que ha hecho. Mientras se atiende un evento, el servidor está a mitad de un paso, así que ahí se hace cuando el paso termina y la respuesta es `{later: 1b}`. Lo que pide un plugin nativo siempre espera así. Una acción cuyo nombre empieza por `get_` solo mira, así que también responde ahí. La guía de entidades enumera lo que se puede hacer.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

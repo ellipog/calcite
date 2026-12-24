@@ -162,3 +162,21 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | 回调编号。 |
 
 结果： [`handle:async_op`](README.md#handles). 监听套接字。使用 kit.udp_reply 回复，使用 async_cancel 关闭。
+
+## async_wait
+
+让服务器停下等待，直到插件的某个操作有了结果、某个套接字收到消息，或 `timeout_ms` 已过。为 Paper 编写的代码在主线程上访问网络或数据库时就是这样做的。之后 `async_result` 给出结果，并且不会为它调用回调。下一次调用给出下一个结果。这段时间不计入插件的预算。在一刻中，插件能等待的时间与 `hold_tick` 允许它在一刻中花费的时间相同，即 5 秒；所有插件连同它们的文件和区块合计 15 秒，`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时更短。服务器启动期间、第一刻之前，每个插件有一分钟。原生插件会得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 410 | 1.21 | global, server | `hold_tick` | `async_io` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `timeout_ms` | `u32` | 最长等待时间，以毫秒计。 |
+
+结果： [`layout:AsyncWait`](types.md#asyncwait). 到来的是什么，以及用了多久。

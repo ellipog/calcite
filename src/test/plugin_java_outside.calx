@@ -1,0 +1,208 @@
+/// A converted plugin that asks outside on the main thread, on a live server (CAL-2839), as plugins made for Paper do:
+/// it joins a thread that asks the web in `onEnable`, asks the web on a command, and reads from a connection there.
+/// The server stands still until the answer is there, for as long as it may, and the plugin goes on with it in the
+/// same call.
+module test.plugin_java_outside
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.hostile.{answer_fast}
+import test.support.java_class.{jar_of}
+import test.support.java_menus.{heard}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.slow_peers.{start}
+
+const PLUGIN: str = #"
+file plugin.yml
+name: Web
+version: 1
+main: probe.Main
+api-version: '1.21'
+commands:
+  ask: {}
+  talk: {}
+  long: {}
+  lost: {}
+endfile
+class probe/Main extends org/bukkit/plugin/java/JavaPlugin
+field me Lprobe/Main; static
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+aload_0
+putstatic probe/Main.me Lprobe/Main;
+return
+end
+method log (Ljava/lang/String;)V public static
+getstatic probe/Main.me Lprobe/Main;
+invokevirtual probe/Main.getLogger ()Ljava/util/logging/Logger;
+aload_0
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method read (Ljava/lang/String;)Ljava/lang/String; public static
+new java/net/URL
+dup
+aload_0
+invokespecial java/net/URL.<init> (Ljava/lang/String;)V
+invokevirtual java/net/URL.openStream ()Ljava/io/InputStream;
+astore_1
+new java/lang/String
+dup
+aload_1
+invokevirtual java/io/InputStream.readAllBytes ()[B
+invokespecial java/lang/String.<init> ([B)V
+areturn
+end
+method update ()V public static
+ldc text "@URL@900
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.log (Ljava/lang/String;)V
+return
+end
+method onEnable ()V public
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.update ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+astore_1
+aload_1
+invokevirtual java/lang/Thread.start ()V
+aload_1
+invokevirtual java/lang/Thread.join ()V
+ldc text "enabled
+invokestatic probe/Main.log (Ljava/lang/String;)V
+return
+end
+method talk ()V public static
+new java/net/Socket
+dup
+ldc text "127.0.0.1
+ldc int @PORT@
+invokespecial java/net/Socket.<init> (Ljava/lang/String;I)V
+astore_0
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+aload_0
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+astore_1
+label again
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+astore_2
+aload_2
+ifnull over
+aload_2
+invokestatic probe/Main.log (Ljava/lang/String;)V
+goto again
+label over
+ldc text "over
+invokestatic probe/Main.log (Ljava/lang/String;)V
+return
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+label from
+aload_3
+ldc text "talk
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq asks
+invokestatic probe/Main.talk ()V
+goto done
+label asks
+aload_3
+ldc text "long
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq quick
+ldc text "@URL@1300
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.log (Ljava/lang/String;)V
+goto done
+label quick
+aload_3
+ldc text "ask
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq loses
+ldc text "@URL@300
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.log (Ljava/lang/String;)V
+goto done
+label loses
+ldc text "@URL@600000
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.log (Ljava/lang/String;)V
+label done
+iconst_1
+ireturn
+label to
+label failed
+invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+invokestatic probe/Main.log (Ljava/lang/String;)V
+iconst_1
+ireturn
+catch from to failed java/io/IOException
+end
+endclass
+"#
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let peers = start()
+    let jar = join(dir.copy(), "Web.jar")
+    write(jar, jar_of(String(PLUGIN).replace("@URL@", peers.url).replace("@PORT@", "{peers.port}")))!
+    let said = convert(calx, [jar], join(plugins, "web.calcite"))
+    assert(not said.contains("aren't there") and not said.contains("never tells it"), said)
+    // How long it may take over a tick, and wait in one.
+    write_text(join(plugins, "capabilities.toml"), "[plugins.web]\ntick-budget-ms = 1500\n")!
+
+    var s = Server.start(dir.copy())
+    assert(s.log.map(|l| l.trim_prefix("[web] ").copy()).filter(|l| l == "900" or l == "enabled") == ["900", "enabled"], "it's enabled once its thread has the answer: {s.log} {s.faults}")
+    s.log.clear()
+    // Until the first tick it may wait for up to a minute, which is past where its call would be over on the real
+    // clock if that didn't leave the wait out (CAL-3082).
+    if let d = mut s.rig.server.driver.value {
+        d.host.plugins[0].guard.budgets.tick_ms = 500
+        d.host.plugins[0].guard.budgets.hold_ms = 500
+    }
+    _ = answer_fast(mut s.rig, "long")
+    s.listen()
+    assert(s.log == ["[web] 1300"] and s.faults.is_empty(), "a wait longer than its call may take: {s.log} {s.faults}")
+    s.log.clear()
+    if let d = mut s.rig.server.driver.value {
+        d.host.plugins[0].guard.budgets.tick_ms = 1500
+        d.host.plugins[0].guard.budgets.hold_ms = 5000
+    }
+    s.rig.tick_n(2)
+    let began = unsafe { Instant.now() }
+    _ = answer_fast(mut s.rig, "ask")
+    assert(unsafe { Instant.now() }.nanos_since(began) >= 290000000, "the server stood still")
+    heard(mut s, "web", ["300"], "a command that asks the web")
+    _ = answer_fast(mut s.rig, "talk")
+    heard(mut s, "web", ["one", "two", "over"], "a command that reads from a connection")
+    _ = answer_fast(mut s.rig, "lost")
+    let why = "java.io.IOException: Calcite can't wait any longer for {peers.url}600000 here, since the whole server stands still meanwhile. A scheduled task or another thread can"
+    s.rig.tick_n(2)
+    s.listen()
+    assert(s.log.any(|l| l.contains(why)) and s.faults.is_empty(), "one that's never answered: {s.log} {s.faults}")
+    s.log.clear()
+    _ = answer_fast(mut s.rig, "ask")
+    heard(mut s, "web", ["300"], "and it goes on after that")
+
+    s.stop()
+    assert(s.faults.is_empty(), "faults: {s.faults}")
+    peers.end()
+    remove_dir_all(dir)!
+    println("ok")
+}

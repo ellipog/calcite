@@ -30,8 +30,8 @@ import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_W
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
-import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
+import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, WorldInfo}
@@ -4516,15 +4516,24 @@ impl CoreHost {
     // an order, which is done as the step ends.
     fn live_act(self, entity: AbiHandle, dim: usize, act: String, with: Tag, size: usize, out: mut List<u8>) -> i32 {
         let live = self.live() else return STATUS_WRONG_PHASE
-        if act.starts_with("get_") { return live_answer(live.read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
         var s = unsafe { state_at(self.state) }
+        // What a player saved is waited for over a queue, which ends a native plugin's call, as in
+        // `chunk_load`.
+        if act == "get_saved" and s.value.native {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_UNSUPPORTED
+        }
+        if act.starts_with("get_") {
+            unsafe { _ = s.into_ptr() }
+            return live_answer(live.read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out)
+        }
         var draws: EntityDraws? = none
         var is_free = false
         let plugin = s.value.id.copy()
         if let b = s.value.bindings {
             draws = b.draws
             // Those run in the plugins' own turn, as commands and tasks do.
-            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_PLAYER_JOIN, none => true }
+            is_free = match b.event { some(e) => e.event == EVENT_SERVER_STARTED or e.event == EVENT_SERVER_STOPPING or e.event == EVENT_RESTART_HANDOFF or e.event == EVENT_PLAYER_JOIN, none => true }
         }
         var orders = List<EntityOrder>()
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
@@ -4535,6 +4544,9 @@ impl CoreHost {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.End) { waits = waits or said == Tag.Byte(1) }
         }
         if waits { is_free = false }
+        // Calx ends a native plugin's call the moment the host uses a queue made outside it, as loot with
+        // an explorer map in it does, and with it whatever the server had taken out by then (CLX-896).
+        if s.value.native { is_free = false }
         if is_free and s.value.effects != 0 {
             var e = s.value.changes()
             for o in e.value.entity_orders { if not o.after { orders.push(o.copy()) } }
@@ -8963,10 +8975,13 @@ impl HostV1 for CoreHost {
     fn feature_look(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, feature: String, out: mut List<u8>) -> i32 {
         let s = unsafe { state_at(self.state) }
         let b = s.value.bindings.copy()
+        let native = s.value.native
         unsafe { _ = s.into_ptr() }
         let bound = b else return STATUS_UNSUPPORTED
         let status = write_status(bound, world, one_block(pos), [], writing: false)
         if status != STATUS_OK { return status }
+        // The generator is asked over a queue, which ends a native plugin's call, as in `chunk_load`.
+        if native { return STATUS_UNSUPPORTED }
         let (lent, dim) = match self.lent_world(world) {
             ok(found) => found,
             err(why) => return why,
@@ -8985,6 +9000,15 @@ impl HostV1 for CoreHost {
         let (lent, dim) = match self.lent_world(world) {
             ok(found) => found,
             err(why) => return why,
+        }
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        unsafe { _ = s.into_ptr() }
+        if native and part == "state" {
+            // Whether one that isn't loaded is saved is asked over a queue, as in `chunk_load`.
+            let there = self.chunk_loaded(ctx, world, chunk_x, chunk_z)
+            if there == 0 { return STATUS_UNSUPPORTED }
+            if there < 0 { return there }
         }
         var fields = lent.chunk_part(dim, chunk_x, chunk_z, part) else return STATUS_BAD_ARGUMENT
         if part == "state" {
@@ -11180,6 +11204,31 @@ impl HostV1 for CoreHost {
         var h = unsafe { services_at(at) }
         let status = h.value.async_result(token, op, mut out)
         unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    // Holds the server up, as Paper's main thread does for what it asked outside (CAL-2839). What that
+    // takes is kept off the plugin's budgets, as a data folder call's is, and limited on its own.
+    fn async_wait(mut self, ctx: CtxToken, timeout_ms: u32, out: mut AsyncWait) -> i32 {
+        if self.sensing() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let clocks = if let b = s.value.bindings { (b.folder_clock, b.service_clock) } else { (0u64, 0u64) }
+        unsafe { _ = s.into_ptr() }
+        // As for `chunk_load`: the driver is asked over a queue from outside a native plugin's heap.
+        if native { return STATUS_UNSUPPORTED }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_wait(token, timeout_ms, mut out)
+        unsafe { _ = h.into_ptr() }
+        // On a set clock no time passes in the host, so there's none to give back.
+        if clocks.0 != 0 {
+            var cells: List<u64> = [clocks.0]
+            if clocks.1 != 0 { cells.push(clocks.1) }
+            off_budget(cells, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu))
+        }
         return status
     }
 
