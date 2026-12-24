@@ -3200,6 +3200,14 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
     return t->connection_act(t->host, ctx, connection, act_ptr, act_len, with_ptr, with_len);
 }
 
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 444u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_mods) + sizeof(t->connection_mods) || t->connection_mods == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_mods(t->host, ctx, connection, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 460u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_turn) + sizeof(t->command_turn) || t->command_turn == NULL) {

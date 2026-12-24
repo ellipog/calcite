@@ -385,7 +385,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_info
 
-Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, onde o cliente se conectou), `typed_host` (String, o que o jogador digitou, diferente de `host` quando um registro SRV o enviou a outro lugar; só clientes a partir da 26.4 informam isso e, nos demais casos, é `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) e, desde a 1.21, `channels` (List de String), os canais de dados personalizados que o cliente anunciou, e `options` (Compound), as opções do próprio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Retorna metadados de `connection` como um composto NBT binário sem nome com `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, limite configurado no servidor, -1 se desativada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, onde o cliente se conectou), `typed_host` (String, o que o jogador digitou, diferente de `host` quando um registro SRV o enviou a outro lugar; só clientes a partir da 26.4 informam isso e, nos demais casos, é `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) e, desde a 1.21, `transferred` (Byte), se outro servidor enviou o cliente para cá, `brand` (String), como o cliente se chama, ausente até ele dizer, `channels` (List de String), os canais de dados personalizados que o cliente anunciou, e `options` (Compound), as opções do próprio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -662,7 +662,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## connection_act
 
-Faz algo com uma conexão em configuração ou no jogo quando o próximo tick começa, na ordem das chamadas. `show_dialog` recebe `dialog`, o ID de um que o servidor tem ou um inteiro, e sem ele fecha o que estiver aberto. `store_cookie` recebe `key` e `value`, uma matriz de até 5120 bytes. `ask_cookie` recebe `key`, e a resposta chega como `cookie_answer`. `show_links` recebe `links`, cada um com um `type` de 0 a 9 ou um `name`, e uma `url`. `report_details` recebe `details`, até 32 textos pelos títulos, para os relatórios de falha do cliente. `transfer` recebe `host` e `port`, e não dispara `player_transfer`. `disconnect` recebe `reason`, um componente de texto, e não dispara `player_kick`. `payload` recebe `channel`, que o plugin abriu com `channel_open`, e `payload`, uma matriz de bytes, e é descartado se o cliente não anunciou o canal. `reset_chat` faz um cliente em configuração esquecer o chat assinado. `transfer` e `disconnect` precisam também de `player_admin`, e `payload` precisa de `modded_clients`. O que no fim não puder ser feito, como um diálogo que o servidor não tem, fica no log.
+Faz algo com uma conexão em configuração ou no jogo quando o próximo tick começa, na ordem das chamadas. `show_dialog` recebe `dialog`, o ID de um que o servidor tem ou um inteiro, e sem ele fecha o que estiver aberto. `store_cookie` recebe `key` e `value`, uma matriz de até 5120 bytes. `ask_cookie` recebe `key`, e a resposta chega como `cookie_answer`. `show_links` recebe `links`, cada um com um `type` de 0 a 9 ou um `name`, e uma `url`. `report_details` recebe `details`, até 32 textos pelos títulos, para os relatórios de falha do cliente. `transfer` recebe `host` e `port`, e não dispara `player_transfer`. `disconnect` recebe `reason`, um componente de texto, e não dispara `player_kick`. `payload` recebe `channel`, que o plugin abriu com `channel_open`, e `payload`, uma matriz de bytes, e é descartado se o cliente não anunciou o canal. `reset_chat` faz um cliente em configuração esquecer o chat assinado. `add_pack` recebe o `id` de um pacote de recursos, um UUID como quatro inteiros, a `url` e, se quiser, `hash`, `required` e `prompt`, e o que o cliente fizer com ele chega como `resource_pack_status`. `remove_pack` recebe um `id`, e sem ele remove todos os pacotes. `transfer` e `disconnect` precisam também de `player_admin`, e `payload` precisa de `modded_clients`. O que no fim não puder ser feito, como um diálogo que o servidor não tem, fica no log.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -679,3 +679,21 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 | `with` | `bytes` | O que a ação recebe, um compound NBT. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## connection_mods
+
+Retorna os mods que o cliente de `connection` diz ter, como uma lista NBT binária sem nome de compounds com `id` (String) e `properties` (Compound), cada uma uma String pelo ID. Clientes desde a 26.4 os enviam quando a configuração começa. A lista fica vazia para um cliente que não enviou nenhum, o que não significa que ele não tenha.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.21 | net, region, global, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão. |
+
+Resultado: `bytes`. Uma lista NBT binária sem nome de compounds.

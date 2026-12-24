@@ -385,7 +385,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_info
 
-Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.21, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Devuelve metadatos de `connection` como compuesto NBT binario sin nombre con `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, umbral configurado en el servidor, -1 si desactivada), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adonde se conectó el cliente), `typed_host` (String, lo que escribió el jugador, distinto de `host` cuando un registro SRV lo envió a otro sitio; solo lo indican los clientes desde la 26.4 y, si no, es `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) y, desde 1.21, `transferred` (Byte), si otro servidor envió aquí al cliente, `brand` (String), cómo se llama a sí mismo el cliente, ausente hasta que lo diga, `channels` (List de String), los canales de datos personalizados que anunció el cliente, y `options` (Compound), las opciones del propio cliente: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -662,7 +662,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## connection_act
 
-Hace algo con una conexión en configuración o en juego al empezar el siguiente tick, en el orden de las llamadas. `show_dialog` recibe `dialog`, el ID de uno que tiene el servidor o uno entero, y sin él cierra el que esté abierto. `store_cookie` recibe `key` y `value`, una matriz de hasta 5120 bytes. `ask_cookie` recibe `key`, y la respuesta llega como `cookie_answer`. `show_links` recibe `links`, cada uno con un `type` de 0 a 9 o un `name`, y una `url`. `report_details` recibe `details`, hasta 32 textos por sus títulos, para los informes de fallos del cliente. `transfer` recibe `host` y `port`, y no dispara `player_transfer`. `disconnect` recibe `reason`, un componente de texto, y no dispara `player_kick`. `payload` recibe `channel`, que el plugin ha abierto con `channel_open`, y `payload`, una matriz de bytes, y se descarta si el cliente no ha anunciado el canal. `reset_chat` hace que un cliente en configuración olvide su chat firmado. `transfer` y `disconnect` necesitan además `player_admin`, y `payload` necesita `modded_clients`. Lo que al final no se pueda hacer, como un diálogo que el servidor no tiene, queda en el registro.
+Hace algo con una conexión en configuración o en juego al empezar el siguiente tick, en el orden de las llamadas. `show_dialog` recibe `dialog`, el ID de uno que tiene el servidor o uno entero, y sin él cierra el que esté abierto. `store_cookie` recibe `key` y `value`, una matriz de hasta 5120 bytes. `ask_cookie` recibe `key`, y la respuesta llega como `cookie_answer`. `show_links` recibe `links`, cada uno con un `type` de 0 a 9 o un `name`, y una `url`. `report_details` recibe `details`, hasta 32 textos por sus títulos, para los informes de fallos del cliente. `transfer` recibe `host` y `port`, y no dispara `player_transfer`. `disconnect` recibe `reason`, un componente de texto, y no dispara `player_kick`. `payload` recibe `channel`, que el plugin ha abierto con `channel_open`, y `payload`, una matriz de bytes, y se descarta si el cliente no ha anunciado el canal. `reset_chat` hace que un cliente en configuración olvide su chat firmado. `add_pack` recibe el `id` de un paquete de recursos, un UUID como cuatro enteros, su `url` y, si se quiere, `hash`, `required` y `prompt`, y lo que el cliente haga con él llega como `resource_pack_status`. `remove_pack` recibe un `id`, y sin él quita todos los paquetes. `transfer` y `disconnect` necesitan además `player_admin`, y `payload` necesita `modded_clients`. Lo que al final no se pueda hacer, como un diálogo que el servidor no tiene, queda en el registro.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -679,3 +679,21 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 | `with` | `bytes` | Lo que recibe la acción, un compound NBT. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## connection_mods
+
+Devuelve los mods que el cliente de `connection` dice tener, como una lista NBT binaria sin nombre de compounds con `id` (String) y `properties` (Compound), cada una un String por su ID. Los clientes desde 26.4 los envían al empezar la configuración. La lista está vacía para un cliente que no envió ninguno, lo que no significa que no los tenga.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.21 | net, region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión. |
+
+Resultado: `bytes`. Una lista NBT binaria sin nombre de compounds.

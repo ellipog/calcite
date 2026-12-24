@@ -385,7 +385,7 @@ Returnerar 0 vid framgång.
 
 ## connection_info
 
-Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, dit klienten anslöt), `typed_host` (String, det spelaren skrev in, som är något annat än `host` när en SRV-post skickade dem vidare; bara klienter från och med 26.4 anger det, och annars är det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) och, sedan 1.21, `channels` (List av String), kanalerna för egna datapaket som klienten har anmält, och `options` (Compound), klientens egna inställningar: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Returnerar metadata för `connection` som en namnlös binär NBT-compound med `handle` (Long, den levande anslutningens handtag), `protocol` (Int, klientens protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverns konfigurerade gräns, -1 om avstängd), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, dit klienten anslöt), `typed_host` (String, det spelaren skrev in, som är något annat än `host` när en SRV-post skickade dem vidare; bara klienter från och med 26.4 anger det, och annars är det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) och, sedan 1.21, `transferred` (Byte), om en annan server skickade hit klienten, `brand` (String), vad klienten kallar sig, utelämnat tills den säger det, `channels` (List av String), kanalerna för egna datapaket som klienten har anmält, och `options` (Compound), klientens egna inställningar: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -662,7 +662,7 @@ Returnerar 0 vid framgång.
 
 ## connection_act
 
-Gör något med en anslutning under konfigurationen eller i spel när nästa tick startar, i samma ordning som anropen. `show_dialog` tar `dialog`, ID:t för en som servern har eller en hel dialog, och stänger den öppna utan den. `store_cookie` tar `key` och `value`, en rad på upp till 5120 byte. `ask_cookie` tar `key`, och svaret kommer som `cookie_answer`. `show_links` tar `links`, var och en med en `type` från 0 till 9 eller ett `name`, och en `url`. `report_details` tar `details`, upp till 32 texter efter titel, till klientens kraschrapporter. `transfer` tar `host` och `port`, och utlöser inte `player_transfer`. `disconnect` tar `reason`, en textkomponent, och utlöser inte `player_kick`. `payload` tar `channel`, som pluginen har öppnat med `channel_open`, och `payload`, en rad byte, och kastas om klienten inte har anmält kanalen. `reset_chat` får en klient under konfigurationen att glömma sin signerade chatt. `transfer` och `disconnect` behöver också `player_admin`, och `payload` behöver `modded_clients`. Går det ändå inte, till exempel med en dialog som servern inte har, står det i loggen.
+Gör något med en anslutning under konfigurationen eller i spel när nästa tick startar, i samma ordning som anropen. `show_dialog` tar `dialog`, ID:t för en som servern har eller en hel dialog, och stänger den öppna utan den. `store_cookie` tar `key` och `value`, en rad på upp till 5120 byte. `ask_cookie` tar `key`, och svaret kommer som `cookie_answer`. `show_links` tar `links`, var och en med en `type` från 0 till 9 eller ett `name`, och en `url`. `report_details` tar `details`, upp till 32 texter efter titel, till klientens kraschrapporter. `transfer` tar `host` och `port`, och utlöser inte `player_transfer`. `disconnect` tar `reason`, en textkomponent, och utlöser inte `player_kick`. `payload` tar `channel`, som pluginen har öppnat med `channel_open`, och `payload`, en rad byte, och kastas om klienten inte har anmält kanalen. `reset_chat` får en klient under konfigurationen att glömma sin signerade chatt. `add_pack` tar `id` för ett resurspaket, ett UUID som fyra heltal, en `url` och eventuellt `hash`, `required` och `prompt`, och vad klienten gör med det kommer som `resource_pack_status`. `remove_pack` tar ett `id`, och tar bort alla paket utan det. `transfer` och `disconnect` behöver också `player_admin`, och `payload` behöver `modded_clients`. Går det ändå inte, till exempel med en dialog som servern inte har, står det i loggen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -679,3 +679,21 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 | `with` | `bytes` | Det som handlingen tar, en NBT-compound. |
 
 Returnerar 0 vid framgång.
+
+## connection_mods
+
+Ger de moddar som klienten på `connection` säger att den har, som en namnlös binär NBT-lista av compounds med `id` (String) och `properties` (Compound), var och en en String efter ID. Klienter sedan 26.4 skickar dem när konfigurationen börjar. Listan är tom för en klient som inte har skickat några, vilket inte betyder att den inte har några.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.21 | net, region, global, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Anslutningen. |
+
+Resultat: `bytes`. En namnlös binär NBT-lista av compounds.

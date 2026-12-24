@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.21, `channels` (List of String), the custom payload channels the client announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`).
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.21, `transferred` (Byte), whether another server sent the client here, `brand` (String), what the client calls itself, missing until it says so, `channels` (List of String), the custom payload channels the client announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -662,7 +662,7 @@ Returns 0 on success.
 
 ## connection_act
 
-Does something to a connection in configuration or play, as the next tick starts, in the order of the calls. `show_dialog` takes `dialog`, the ID of one the server has or a whole one, and closes the open one without it. `store_cookie` takes `key` and `value`, a byte array of up to 5120. `ask_cookie` takes `key`, and the answer comes as `cookie_answer`. `show_links` takes `links`, each with a `type` from 0 to 9 or a `name`, and a `url`. `report_details` takes `details`, up to 32 texts by their titles, for the client's crash reports. `transfer` takes `host` and `port`, and fires no `player_transfer`. `disconnect` takes `reason`, a text component, and fires no `player_kick`. `payload` takes `channel`, which the plugin has opened with `channel_open`, and `payload`, a byte array, and is dropped if the client hasn't announced the channel. `reset_chat` makes a client in configuration forget its signed chat. `transfer` and `disconnect` also need `player_admin`, and `payload` needs `modded_clients`. An act that can't be done after all, such as with a dialog the server doesn't have, is logged.
+Does something to a connection in configuration or play, as the next tick starts, in the order of the calls. `show_dialog` takes `dialog`, the ID of one the server has or a whole one, and closes the open one without it. `store_cookie` takes `key` and `value`, a byte array of up to 5120. `ask_cookie` takes `key`, and the answer comes as `cookie_answer`. `show_links` takes `links`, each with a `type` from 0 to 9 or a `name`, and a `url`. `report_details` takes `details`, up to 32 texts by their titles, for the client's crash reports. `transfer` takes `host` and `port`, and fires no `player_transfer`. `disconnect` takes `reason`, a text component, and fires no `player_kick`. `payload` takes `channel`, which the plugin has opened with `channel_open`, and `payload`, a byte array, and is dropped if the client hasn't announced the channel. `reset_chat` makes a client in configuration forget its signed chat. `add_pack` takes a resource pack's `id`, a UUID as four integers, its `url`, and optionally its `hash`, `required` and a `prompt`, and what the client does with it comes as `resource_pack_status`. `remove_pack` takes an `id`, and takes every pack away without it. `transfer` and `disconnect` also need `player_admin`, and `payload` needs `modded_clients`. An act that can't be done after all, such as with a dialog the server doesn't have, is logged.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -679,3 +679,21 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 | `with` | `bytes` | What the act takes, an NBT compound. |
 
 Returns 0 on success.
+
+## connection_mods
+
+Returns the mods the client on `connection` says it has, as an unnamed binary NBT list of compounds with `id` (String) and `properties` (Compound), each a String by its ID. Clients since 26.4 send them as configuration starts. The list is empty for a client that sent none, which doesn't mean it has none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.21 | net, region, global, server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The connection. |
+
+Result: `bytes`. An unnamed binary NBT list of compounds.

@@ -9,11 +9,12 @@ module test.plugin_held_connections
 
 import chat.component.{Component}
 import nbt.snbt.{parse as parse_snbt}
+import java.uuid.{Uuid}
 import nbt.tag.{Accounter}
 import plugin.loader.{Notice}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
-import protocol.common.{ClickPayload, ClientboundCustomReportDetails, ClientboundKeepAlive, ClientboundServerLinks, ClientboundStoreCookie, ClientboundTransfer, ServerboundClientInformation, ServerboundCustomClickAction, ServerboundKeepAlive}
+import protocol.common.{ClickPayload, ClientboundCustomReportDetails, ClientboundKeepAlive, ClientboundResourcePackPop, ClientboundResourcePackPush, ClientboundServerLinks, ClientboundStoreCookie, ClientboundTransfer, ModEntry, ModListPayload, ModProperty, ResourcePackAction, ServerboundClientInformation, ServerboundCustomClickAction, ServerboundCustomPayload, ServerboundKeepAlive, ServerboundResourcePack}
 import protocol.configuration.{ClientboundCodeOfConduct, ServerboundAcceptCodeOfConduct, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
@@ -21,7 +22,7 @@ import protocol.login.{ClientboundCookieRequest, ServerboundCookieResponse}
 import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ServerboundCommandSuggestion}
 import protocol.state.{Bound, State}
 import protocol.status.{ServerboundStatusRequest}
-import protocol.wire.{Reader}
+import protocol.wire.{Reader, Writer}
 import resources.identifier.{Identifier}
 import server.query.{QueryState}
 import std.env.{variable}
@@ -39,7 +40,7 @@ import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
 const HOLDER: str = #"
 import calcite.{AbiError, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, Player, RegionCtx, ServerCtx}
 import calcite.attrs.{command, on, plugin}
-import calcite.kit.{Event, Greedy, Source, Text, to_bytes}
+import calcite.kit.{Event, Greedy, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
 const WHO: str = "gate"
@@ -50,6 +51,7 @@ pub struct Holder {
     configured: Configured
     clicked: Clicked
     answered: Answered
+    packed: Packed
     toggled: Toggled
     listed: Listed
     queried: Queried
@@ -86,6 +88,13 @@ fn done(what: String) -> List<u8> {
     return to_bytes(tag)
 }
 
+// What the server knows of a client's name, whether it was sent here, and its mods.
+fn known(ctx: NetCtx, c: Connection) -> String ! AbiError {
+    let info = try from_bytes(try ctx.connection_info(c))
+    let mods = try from_bytes(try ctx.connection_mods(c))
+    return "{(info.get("brand") ?? Tag.End).to_snbt()} {(info.get("transferred") ?? Tag.End).to_snbt()} {mods.to_snbt()}"
+}
+
 @on("code_of_conduct")
 pub fn conduct(ctx: NetCtx, e: Event) ! AbiError {
     let name = who(ctx, e)
@@ -100,6 +109,7 @@ pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
     if name.contains(WHO) { try ctx.event_set_field("hold", to_bytes(Tag.Byte(1))) }
     if WHO != "gate" or name != "by_gate" { return }
     let c = at(e)
+    try ctx.log(LOG_LEVEL_INFO, "gate knows {try known(ctx, c)}")
     try ctx.connection_act(c, "show_dialog", done("\{dialog:\{type:'minecraft:notice',title:'Rules'\}\}"))
     try ctx.connection_act(c, "store_cookie", done("\{key:'gate:seen',value:[B;1B,2B,3B]\}"))
     try ctx.connection_act(c, "ask_cookie", done("\{key:'gate:seen'\}"))
@@ -107,6 +117,7 @@ pub fn configured(ctx: NetCtx, e: Event) ! AbiError {
     try ctx.connection_act(c, "report_details", done("\{details:\{Map:'lobby'\}\}"))
     try ctx.connection_act(c, "reset_chat", done("\{\}"))
     try ctx.connection_act(c, "show_dialog", done("\{\}"))
+    try ctx.connection_act(c, "add_pack", done("\{id:[I;0,1,0,2],url:'https://example.com/a.zip',hash:'0123',required:1b,prompt:'Take it'\}"))
 }
 
 @on("configuration_click")
@@ -118,6 +129,12 @@ pub fn clicked(ctx: NetCtx, e: Event) ! AbiError {
 @on("cookie_answer")
 pub fn answered(ctx: NetCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "{WHO} cookie {who(ctx, e)} {text(e, "key")} {text(e, "value")}")
+}
+
+@on("resource_pack_status")
+pub fn packed(ctx: NetCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{WHO} pack {text(e, "pack")} {text(e, "action")}")
+    if WHO == "gate" { try ctx.connection_act(at(e), "remove_pack", done("\{id:[I;0,1,0,2]\}")) }
 }
 
 @on("whitelist_toggled")
@@ -216,10 +233,11 @@ fn configured_lines(all: List<String>) -> List<String> {
     return all.map(|l| if l.contains(" configured ") { cut(l).0 } else { l.copy() })
 }
 
-/// A client that has answered all the server itself asks in configuration.
-fn arrive(rig: mut Rig, name: str) -> usize {
+/// A client that has answered all the server itself asks in configuration, and says `first` before that.
+fn arrive(rig: mut Rig, name: str, first: List<ServerboundCustomPayload> = []) -> usize {
     let at = rig.begin_configuration(String(name))
     rig.clients[at].early_bytes = some([])
+    for p in first { rig.send(at, packet(ServerboundCustomPayload { channel: p.channel.copy(), payload: p.payload.copy() }, State.Configuration)) }
     rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
     rig.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
     return at
@@ -242,6 +260,18 @@ fn early(rig: mut Rig, at: usize, ticks: i32, answers: bool = true) -> List<(Str
         }
     }
     return out
+}
+
+/// What a client says it is, and a mod it has.
+fn introduction() -> List<ServerboundCustomPayload> {
+    var brand = Writer.new()
+    brand.string("fancy", 32767)
+    var mods = Writer.new()
+    ModListPayload { entries: [ModEntry { id: Identifier.parse("mini:map")!, properties: [ModProperty { key: Identifier.parse("mini:version")!, value: "1.2" }] }] }.write(mut mods)
+    return [
+        ServerboundCustomPayload { channel: Identifier.parse("minecraft:brand")!, payload: brand.into_bytes() },
+        ServerboundCustomPayload { channel: Identifier.parse("minecraft:mod_list")!, payload: mods.into_bytes() },
+    ]
 }
 
 fn click(rig: mut Rig, at: usize, id: str) {
@@ -345,7 +375,7 @@ fn exercise(dir: String, runtime: String) {
     _ = told(mut rig)
 
     // Held by one plugin, which does all it can meanwhile. Only it hears of the cookie it asked for.
-    let one = arrive(mut rig, "by_gate")
+    let one = arrive(mut rig, "by_gate", introduction())
     let got = early(mut rig, one, 40)
     assert(not rig.clients[one].finished, "held")
     r = body(got.filter(|p| p.0 != "clear_dialog"), "show_dialog")
@@ -363,7 +393,22 @@ fn exercise(dir: String, runtime: String) {
     assert(details.len() == 1 and details[0].title == "Map" and details[0].text == "lobby", "the crash report's text")
     _ = body(got, "reset_chat")
     _ = body(got, "clear_dialog")
-    check(configured_lines(told(mut rig)), ["gate conduct by_gate -", "guard conduct by_gate -", "gate configured by_gate 0b", "guard configured by_gate 0b"], "each starts from no")
+    r = body(got, "resource_pack_push")
+    let pack = ClientboundResourcePackPush.read(mut r)!
+    let its_id = Uuid.new(1, 2)
+    assert(pack.pack == its_id and pack.url == "https://example.com/a.zip" and pack.hash == "0123" and pack.required and pack.prompt != none, "the resource pack")
+    check(configured_lines(told(mut rig)), ["gate conduct by_gate -", "guard conduct by_gate -", "gate configured by_gate 0b", "gate knows \"fancy\" 0b [\{id:\"mini:map\",properties:\{\"mini:version\":\"1.2\"\}\}]", "guard configured by_gate 0b"], "each starts from no")
+    // What the client does with the pack ends none of the server's own steps, and it's still held.
+    for action in [ResourcePackAction.Accepted, ResourcePackAction.SuccessfullyLoaded] {
+        rig.send(one, packet(ServerboundResourcePack { pack: its_id, action: action }, State.Configuration))
+    }
+    let after = early(mut rig, one, 5)
+    assert(not rig.clients[one].finished and not rig.clients[one].closed, "still held after the pack")
+    let gone_ones = after.filter(|p| p.0 == "resource_pack_pop")
+    assert(gone_ones.len() == 2, "taken away: {after.map(|p| p.0.copy())}")
+    var popped = Reader.new(gone_ones[0].1.copy())
+    assert(ClientboundResourcePackPop.read(mut popped)!.pack == some(its_id), "that pack")
+    check(told(mut rig), ["gate pack 00000000-0000-0001-0000-000000000002 3", "guard pack 00000000-0000-0001-0000-000000000002 3", "gate pack 00000000-0000-0001-0000-000000000002 0", "guard pack 00000000-0000-0001-0000-000000000002 0"], "the pack's answers")
     rig.send(one, packet(ServerboundCookieResponse { key: Identifier.parse("gate:seen")!, payload: some([1, 2, 3]) }, State.Configuration))
     check(told(mut rig), ["gate cookie by_gate gate:seen [B;1B,2B,3B]"], "the cookie's answer")
     // One plugin can't let go for another.

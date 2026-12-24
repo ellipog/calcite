@@ -385,7 +385,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_info
 
-Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.21, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
+Returnerer metadata for `connection` som en navnløs binær NBT-compound med `handle` (Long), `protocol` (Int), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, serverens konfigurerte terskel, -1 hvis avslått), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, der klienten koblet seg til), `typed_host` (String, det spilleren skrev inn, som er noe annet enn `host` når en SRV-oppføring sendte dem videre; bare klienter fra og med 26.4 oppgir det, og ellers er det `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) og, siden 1.21, `transferred` (Byte), om en annen server sendte klienten hit, `brand` (String), hva klienten kaller seg, utelatt til den sier det, `channels` (List av String), kanalene for egne datapakker klienten har meldt fra om, og `options` (Compound), klientens egne innstillinger: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`).
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -662,7 +662,7 @@ Returnerer 0 når kallet lykkes.
 
 ## connection_act
 
-Gjør noe med en tilkobling under konfigurasjon eller i spill når neste tick starter, i samme rekkefølge som kallene. `show_dialog` tar `dialog`, ID-en til en serveren har eller en hel dialog, og lukker den åpne uten den. `store_cookie` tar `key` og `value`, en rekke på opptil 5120 byte. `ask_cookie` tar `key`, og svaret kommer som `cookie_answer`. `show_links` tar `links`, hver med en `type` fra 0 til 9 eller et `name`, og en `url`. `report_details` tar `details`, opptil 32 tekster etter tittel, til krasjrapportene til klienten. `transfer` tar `host` og `port`, og utløser ikke `player_transfer`. `disconnect` tar `reason`, en tekstkomponent, og utløser ikke `player_kick`. `payload` tar `channel`, som pluginen har åpnet med `channel_open`, og `payload`, en rekke byte, og forkastes hvis klienten ikke har meldt fra om kanalen. `reset_chat` får en klient under konfigurasjon til å glemme den signerte chatten. `transfer` og `disconnect` trenger også `player_admin`, og `payload` trenger `modded_clients`. Går det ikke likevel, for eksempel med en dialog serveren ikke har, står det i loggen.
+Gjør noe med en tilkobling under konfigurasjon eller i spill når neste tick starter, i samme rekkefølge som kallene. `show_dialog` tar `dialog`, ID-en til en serveren har eller en hel dialog, og lukker den åpne uten den. `store_cookie` tar `key` og `value`, en rekke på opptil 5120 byte. `ask_cookie` tar `key`, og svaret kommer som `cookie_answer`. `show_links` tar `links`, hver med en `type` fra 0 til 9 eller et `name`, og en `url`. `report_details` tar `details`, opptil 32 tekster etter tittel, til krasjrapportene til klienten. `transfer` tar `host` og `port`, og utløser ikke `player_transfer`. `disconnect` tar `reason`, en tekstkomponent, og utløser ikke `player_kick`. `payload` tar `channel`, som pluginen har åpnet med `channel_open`, og `payload`, en rekke byte, og forkastes hvis klienten ikke har meldt fra om kanalen. `reset_chat` får en klient under konfigurasjon til å glemme den signerte chatten. `add_pack` tar `id`-en til en ressurspakke, en UUID som fire heltall, en `url` og eventuelt `hash`, `required` og `prompt`, og det klienten gjør med den, kommer som `resource_pack_status`. `remove_pack` tar en `id`, og fjerner alle pakkene uten den. `transfer` og `disconnect` trenger også `player_admin`, og `payload` trenger `modded_clients`. Går det ikke likevel, for eksempel med en dialog serveren ikke har, står det i loggen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -679,3 +679,21 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 | `with` | `bytes` | Det handlingen tar, et NBT-compound. |
 
 Returnerer 0 når kallet lykkes.
+
+## connection_mods
+
+Gir moddene klienten på `connection` sier den har, som en navnløs binær NBT-liste av compounds med `id` (String) og `properties` (Compound), hver en String etter ID. Klienter siden 26.4 sender dem når konfigurasjonen starter. Listen er tom for en klient som ikke har sendt noen, og det betyr ikke at den ikke har noen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.21 | net, region, global, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Tilkoblingen. |
+
+Resultat: `bytes`. En navnløs binær NBT-liste av compounds.

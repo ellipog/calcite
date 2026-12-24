@@ -5300,10 +5300,15 @@ struct Waits {
     asked: bool = false
     // The cookies asked for, in the order they were, which the client answers them in.
     cookies: List<(usize, u64, String)> = List<(usize, u64, String)>()
+    // The resource packs plugins had it get in configuration, which it hasn't said the last of.
+    packs: List<Uuid> = List<Uuid>()
 }
 
 // The most cookies a connection's client can be asked for before it has answered.
 const MOST_COOKIES: usize = 64
+
+// The most resource packs a plugin can have a client in configuration get before it has answered for them.
+const MOST_WAITED_PACKS: usize = 64
 
 // How long a connection is held before the log says so, in milliseconds.
 const HELD_LONG_MS: i64 = 300000
@@ -13032,6 +13037,16 @@ fn plugin_pack_answered(con: mut Connection, pack: Uuid, action: ResourcePackAct
     // Without it, a hot restart offers it again.
     con.carried.pack = if loaded { some(HandedPack { id: had.id, hash: had.hash.copy(), loaded: true }) } else { none }
     return con.carried.pack_kept and not loaded and not had.loaded
+}
+
+// Whether `pack` is one a plugin had `con`'s client get in configuration, which the server's own steps don't
+// wait for. It's forgotten once the client has said the last of it.
+fn waited_pack(con: mut Connection, pack: Uuid, action: ResourcePackAction) -> bool {
+    var waits = con.waits.take() else return false
+    let at = waits.value.packs.position(|p| p == pack)
+    if let i = at { if action.is_terminal() { _ = waits.value.packs.remove(i) } }
+    con.waits = some(waits)
+    return at != none
 }
 
 // What a client that's on its way to configuration says of a pack, before it says it's there: it says so
@@ -38459,7 +38474,7 @@ impl Network {
                 let plugins = if let pack = con.carried.pack { pack.id == r.pack } else { false }
                 _ = plugin_pack_answered(mut con, r.pack, r.action)
                 self.resource_pack_status(mut con, r.pack, r.action, PROTOCOL_STATE_CONFIGURATION)
-                if plugins { return true }
+                if plugins or waited_pack(mut con, r.pack, r.action) { return true }
                 var required = false
                 if let pack = self.configuration.pack {
                     required = pack.required
@@ -51077,6 +51092,19 @@ impl Network {
                 if state != State.Configuration { return some(String("the client is in play")) }
                 self.send(mut con, ClientboundResetChat {}, state)
             },
+            "add_pack" => {
+                let id = uuid_field(m, "id") else return some(String("the pack has no ID"))
+                if state == State.Configuration {
+                    var waits = con.waits.take() ?? Box(Waits())
+                    let is_full = waits.value.packs.len() >= MOST_WAITED_PACKS
+                    if not is_full { waits.value.packs.push(id) }
+                    con.waits = some(waits)
+                    if is_full { return some("the client has {MOST_WAITED_PACKS} resource packs to answer for already") }
+                }
+                let prompt = if m.contains("prompt") { some(component_field(m, "prompt")) } else { none }
+                self.send(mut con, ClientboundResourcePackPush { pack: id, url: text_field(m, "url") ?? String(), hash: text_field(m, "hash") ?? String(), required: int_or(m, "required", 0) != 0, prompt: prompt }, state)
+            },
+            "remove_pack" => self.send(mut con, ClientboundResourcePackPop { pack: uuid_field(m, "id") }, state),
             _ => return some(String("there's no such act")),
         }
         return none
@@ -51319,6 +51347,9 @@ impl Network {
             player: if con.hooks.translator != none { who_closed(con) } else { String() },
             channels: con.hooks.client_channel_list(),
             information: some(con.information.copy()),
+            transferred: con.transferred,
+            brand: con.brand.copy(),
+            mods: con.debug_info.lists.copy(),
         }
     }
 

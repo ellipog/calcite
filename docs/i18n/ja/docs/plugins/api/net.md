@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.21 以降は `channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
+`connection` のメタデータを無名バイナリ NBT コンパウンドで返します。`handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int、サーバー設定のしきい値、無効時 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String、クライアントの接続先)、`typed_host` (String、プレイヤーが入力したホスト。SRV レコードで別の接続先に案内された場合は `host` と異なります。26.4 以降のクライアントだけが送り、それ以外は `host` と同じです)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)、1.21 以降は `transferred` (Byte、別のサーバーがクライアントをここへ送ったかどうか)、`brand` (String、クライアントが名乗る名前。名乗るまではありません)、`channels` (String の List、クライアントが知らせたカスタムペイロードチャンネル) と `options` (Compound、クライアント自身の設定: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)) を含みます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -662,7 +662,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 ## connection_act
 
-設定中またはプレイ中の接続に対して、次のティックの始まりに、呼び出した順で何かをします。`show_dialog` は `dialog`（サーバーにあるものの ID か、ダイアログ全体）を取り、なければ開いているものを閉じます。`store_cookie` は `key` と、最大 5120 のバイト配列の `value` を取ります。`ask_cookie` は `key` を取り、応答は `cookie_answer` で届きます。`show_links` は `links` を取り、それぞれに 0 から 9 の `type` か `name` と、`url` があります。`report_details` は `details`、つまりクライアントのクラッシュレポートに載せる、見出しごとの最大 32 個のテキストを取ります。`transfer` は `host` と `port` を取り、`player_transfer` は発火しません。`disconnect` はテキストコンポーネントの `reason` を取り、`player_kick` は発火しません。`payload` は、プラグインが `channel_open` で開いた `channel` とバイト配列の `payload` を取り、クライアントがそのチャンネルを知らせていなければ破棄されます。`reset_chat` は、設定中のクライアントに署名付きチャットを忘れさせます。`transfer` と `disconnect` には `player_admin` も、`payload` には `modded_clients` も必要です。サーバーにないダイアログなど、結局できなかったことはログに記録されます。
+設定中またはプレイ中の接続に対して、次のティックの始まりに、呼び出した順で何かをします。`show_dialog` は `dialog`（サーバーにあるものの ID か、ダイアログ全体）を取り、なければ開いているものを閉じます。`store_cookie` は `key` と、最大 5120 のバイト配列の `value` を取ります。`ask_cookie` は `key` を取り、応答は `cookie_answer` で届きます。`show_links` は `links` を取り、それぞれに 0 から 9 の `type` か `name` と、`url` があります。`report_details` は `details`、つまりクライアントのクラッシュレポートに載せる、見出しごとの最大 32 個のテキストを取ります。`transfer` は `host` と `port` を取り、`player_transfer` は発火しません。`disconnect` はテキストコンポーネントの `reason` を取り、`player_kick` は発火しません。`payload` は、プラグインが `channel_open` で開いた `channel` とバイト配列の `payload` を取り、クライアントがそのチャンネルを知らせていなければ破棄されます。`reset_chat` は、設定中のクライアントに署名付きチャットを忘れさせます。`add_pack` は、リソースパックの `id`（4 つの整数で表した UUID）と `url`、必要なら `hash`、`required`、`prompt` を取り、クライアントがそれをどうしたかは `resource_pack_status` で届きます。`remove_pack` は `id` を取り、なければすべてのパックを外します。`transfer` と `disconnect` には `player_admin` も、`payload` には `modded_clients` も必要です。サーバーにないダイアログなど、結局できなかったことはログに記録されます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -679,3 +679,21 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 | `with` | `bytes` | その操作が取るもの。NBT compound。 |
 
 成功時は 0 を返します。
+
+## connection_mods
+
+`connection` のクライアントが入れていると言う mod を、`id` (String) と `properties` (Compound、ID ごとの String) を持つ compound の無名バイナリ NBT リストで返します。26.4 以降のクライアントは設定の始まりに送ります。何も送らなかったクライアントではリストは空ですが、mod がないという意味ではありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 444 | 1.21 | net, region, global, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 接続。 |
+
+結果: `bytes`. compound の無名バイナリ NBT リスト。
