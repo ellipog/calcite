@@ -3202,6 +3202,18 @@ Operatörsnivån för en spelare som är online är en annan, vad som än ändra
 | `old_level` | `i32` | nej | Nivån spelaren hade, 0 för ingen. |
 | `new_level` | `i32` | nej | Nivån spelaren har nu, 0 för ingen. |
 
+## player_arriving
+
+En spelare som är på väg in är på väg att få sin första lista med kommandon. Spelaren är inloggad nu, men ingen annan har hört om det än, och `player_join` kommer senare. Det en hanterare säger med `player_set_permissions` gäller för den listan, som skickas en gång. Den utlöses också för en spelare som en varm omstart tog med sig.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 216 | 1.26 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+
 ## entity_act
 
 En mobb, en spelare eller en annan entitet ska just göra något eller har precis börjat. `act` säger vad, och guiden om händelser listar alla med vad de andra fälten betyder. Avbryter du händer det inte.

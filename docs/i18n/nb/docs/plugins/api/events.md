@@ -3202,6 +3202,18 @@ Operatørnivået til en pålogget spiller er et annet, uansett hva som endret de
 | `old_level` | `i32` | nei | Nivået spilleren hadde, 0 for ingen. |
 | `new_level` | `i32` | nei | Nivået spilleren har nå, 0 for ingen. |
 
+## player_arriving
+
+En spiller som er på vei inn, er i ferd med å få sendt sin første liste over kommandoer. Spilleren er pålogget nå, men ingen andre har hørt om det ennå, og `player_join` kommer senere. Det en handler sier med `player_set_permissions`, gjelder for den listen, som sendes én gang. Den utløses også for en spiller som en varm omstart tok med seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 216 | 1.26 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+
 ## entity_act
 
 En mob, en spiller eller en annen entitet skal til å gjøre noe eller har nettopp begynt. `act` sier hva, og guiden om hendelser har en liste med hva de andre feltene betyr for hver av dem. Avbryter du, skjer det ikke.
