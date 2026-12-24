@@ -1,7 +1,8 @@
 module jrt.handles
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.buffers.{load_bytes, store_bytes}
+import jrt.classes.{CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
 import jrt.dynamic.{ABOUT, A_FUNCTION, HANDLER, new_dynamic}
 import jrt.members.{construct, field_info, member_text, method_info, own_constructors, own_fields, own_methods, read_field, run_member, write_field}
 import jrt.meta.{types_of}
@@ -1373,7 +1374,10 @@ pub fn site_empty(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
     try site_set(mut vm, this, target)
 }
 
-// `VarHandle`, for a field or for an array's elements.
+// `VarHandle`, for a field, for an array's elements, or for numbers in an array of bytes.
+
+const BIG_VIEW: i32 = 1
+const LITTLE_VIEW: i32 = 2
 
 fn var_handle(vm: mut Vm, field: Ref, array: Ref) -> Ref {
     let made = vm.new_object(VAR_HANDLE)
@@ -1405,6 +1409,55 @@ pub fn array_var_handle(vm: mut Vm, class: Ref) -> Ref ! Thrown {
     return var_handle(mut vm, NULL, class)
 }
 
+//@ java/lang/invoke/MethodHandles.byteArrayViewVarHandle(Ljava/lang/Class;Ljava/nio/ByteOrder;)Ljava/lang/invoke/VarHandle;
+pub fn bytes_var_handle(vm: mut Vm, class: Ref, order: Ref) -> Ref ! Thrown {
+    let name = slashed(vm, try number_of(vm, class))
+    if not name.starts_with("[") {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "not an array: {type_name(name)}")
+    }
+    let little = (try vm.get_i(order, 0)) != 0
+    if size_in_bytes(name) == 0 {
+        fail Thrown.Ex(vm.new_object(UNSUPPORTED_OPERATION_EXCEPTION))
+    }
+    let made = var_handle(mut vm, NULL, class)
+    vm.put_i(made, 0, if little { LITTLE_VIEW } else { BIG_VIEW })
+    return made
+}
+
+// How many bytes one of an array's elements takes, or 0 for a type that isn't seen in bytes.
+fn size_in_bytes(array: String) -> i32 {
+    return match array {
+        "[S" | "[C" => 2,
+        "[I" | "[F" => 4,
+        "[J" | "[D" => 8,
+        _ => 0,
+    }
+}
+
+// A number in an array of bytes, wherever it begins.
+fn in_bytes(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
+    if name != "get" and name != "set" {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, name)
+    }
+    let class = slashed(vm, try number_of(vm, vm.peek_r(this, 1)))
+    let little = vm.peek_i(this, 0) == LITTLE_VIEW
+    let size = size_in_bytes(class)
+    let kind = class.byte_at(1)
+    let at = vm.peek_i(args[1], 0)
+    let room = (try vm.array_length(args[0])) - size + 1
+    if at < 0 or at >= room {
+        fail Thrown.Bounds(at, room)
+    }
+    if name == "set" {
+        let given = args[2]
+        let v = unbox(vm, given, kind) else fail wrong_type(mut vm, "a value that isn't a {type_name("[{class[1..]}").trim_suffix("[]")}")
+        store_bytes(mut vm, args[0], at, size, little, v)
+        return NULL
+    }
+    let v = load_bytes(vm, args[0], at, size, little)
+    return box_value(mut vm, kind, v)
+}
+
 /// The other threads that a fence is for don't run at the same time.
 //@ java/lang/invoke/VarHandle.fullFence()V
 //@ java/lang/invoke/VarHandle.acquireFence()V
@@ -1422,6 +1475,9 @@ fn is_expected(vm: mut Vm, now: Ref, expected: Ref, of: String) -> bool ! Thrown
 /// A call of one of a `VarHandle`'s methods, such as `compareAndSet`, with its arguments in boxes.
 pub fn call_var_handle(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
     let field = try vm.get_r(this, 0)
+    if vm.peek_i(this, 0) != 0 {
+        return try in_bytes(mut vm, this, name, args)
+    }
     var on = NULL
     var rest = args.copy()
     var of = String()
