@@ -31,6 +31,7 @@ import plugin.abi_v1.{
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
 import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, set_clock, stalled_clock}
+import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
@@ -122,6 +123,9 @@ pub struct WasmLimits {
     /// A service's call: the wall time past which the epoch stops it whatever its CPU time, 0 for
     /// its cap's or its budget's backstop (CAL-1967).
     pub backstop_ns: u64 = 0
+    /// The reading of the real clock at which the epoch stops the next call whatever held it up, as
+    /// `Guard.real_end_ns` gives it, 0 for never (CAL-3082).
+    pub real_end_ns: u64 = 0
     pub tick_cutoff_ns: u64 = 0
     /// The clock that gathers the time of data folder calls, which moves the cutoff on, 0 for none
     /// (CAL-2839).
@@ -246,7 +250,8 @@ struct StoreState {
     handoff_out: List<u8>?
     panicked: (String, String)?
     host_panicked: (String, String)?
-    call_start: Instant
+    // When its call began, on `plugin.thread_clock`.
+    call_start: u64
     call_budget_ns: u64
     // The thread CPU clock's reading the call's time is counted from, and the wall time past which
     // it's stopped whatever its CPU time (CAL-1967).
@@ -265,7 +270,9 @@ struct StoreState {
     timed_out: bool
     tick_timed_out: bool = false
     tick_cutoff_ns: u64 = 0
+    real_end_ns: u64 = 0
     folder_clock: u64 = 0
+    folder_before: u64 = 0
     replay_import: i64 = -1
     import_index: i64 = 0
     import_stop: i64 = -1
@@ -393,29 +400,27 @@ struct ImportCall {
 
 fn run_import(input: own ImportCall) -> ImportCall {
     var call = input
+    call.status = answered(mut call)
+    // As a native plugin's calls do, so `last_error` has words for either (CAL-2904).
+    if call.status < 0 { call.host.call_failed(call.id, call.status) }
+    return call
+}
+
+fn answered(call: mut ImportCall) -> i32 {
     if let info = fn_info(call.id) {
         if info.capability >= 0 and ((call.granted >> u64.wrap(info.capability)) & 1) == 0 {
             if let now = call.host.invocation(call.ctx) {
                 if now.query or now.act_service {
                     let status = check_call(call.id, call.ctx, now)
-                    if status != STATUS_OK {
-                        call.status = status
-                        return call
-                    }
+                    if status != STATUS_OK { return status }
                 }
             }
-            call.status = STATUS_MISSING_CAPABILITY
-            return call
+            return STATUS_MISSING_CAPABILITY
         }
     }
-    if call.id == FN_INVOCATION_OUTPUT and call.capture_output {
-        call.status = handoff_out(mut call)
-    } else if call.id == FN_INVOCATION_INPUT and call.handoff_in != none {
-        call.status = handoff_in(mut call)
-    } else {
-        call.status = dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args.copy())
-    }
-    return call
+    if call.id == FN_INVOCATION_OUTPUT and call.capture_output { return handoff_out(mut call) }
+    if call.id == FN_INVOCATION_INPUT and call.handoff_in != none { return handoff_in(mut call) }
+    return dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args.copy())
 }
 
 // Whether `call` may run now, by the same checks `dispatch` makes.
@@ -567,6 +572,10 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
     let api = e.api
     if e.hook == HOOK_STUB {
         unsafe {
+            let store = api.context_of_caller(Raw { p: caller })
+            var asked = api.get_data(store).p.cast<StoreState>().to_box()
+            if let host = mut asked.value.host { host.call_failed(e.id, STATUS_UNSUPPORTED) }
+            api.set_data(store, Raw { p: asked.into_ptr().cast<u8>() })
             raw.cast<i32>().write(STATUS_UNSUPPORTED)
             return null().p
         }
@@ -672,7 +681,7 @@ fn backstop_wall(state: StoreState, wall: u64, mine: u64) -> u64 {
 }
 
 fn budget_room_ns(state: StoreState) -> u64 {
-    let wall = unsafe { Instant.now() }.nanos_since(state.call_start)
+    let wall = call_clock_ns().saturating_sub(state.call_start)
     // Its time is the thread's CPU time, never more than its own wall time, which the backstop
     // holds to (CAL-1967).
     let cpu = unsafe { cx_clock_thread_cpu_ns() }
@@ -695,8 +704,15 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let at_ctx = unsafe { Raw { p: ctx } }
     var state = unsafe { api.get_data(at_ctx).p.cast<StoreState>().to_box() }
     var rem_ns = budget_room_ns(state.value)
+    // It's over, unless the machine held its thread back (CAL-3082).
+    if rem_ns == 0 and leave_out_waits() { rem_ns = budget_room_ns(state.value) }
     let cutoff = state.value.tick_cutoff_ns
-    let now = if cutoff != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
+    let end = state.value.real_end_ns
+    let now = if cutoff != 0 or end != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
+    if end != 0 {
+        let folders = clock_ns(state.value.folder_clock).saturating_sub(state.value.folder_before)
+        rem_ns = rem_ns.min((end + folders).saturating_sub(now))
+    }
     if rem_ns != 0 and (cutoff == 0 or now < cutoff) {
         if cutoff != 0 and cutoff - now < rem_ns { rem_ns = cutoff - now }
         let rem_ms = rem_ns / 1000000
@@ -1317,6 +1333,7 @@ impl WasmPlugin {
         let floor = g.limits.cpu_floor
         g.limits.cpu_floor = self.limits.cpu_floor
         g.limits.backstop_ns = self.limits.backstop_ns
+        g.limits.real_end_ns = self.limits.real_end_ns
         g.limits.tick_cutoff_ns = self.limits.tick_cutoff_ns
         g.limits.folder_clock = self.limits.folder_clock
         g.limits.replay_import = self.limits.replay_import
@@ -1328,6 +1345,7 @@ impl WasmPlugin {
         }
         g.limits.cpu_floor = floor
         g.limits.backstop_ns = 0
+        g.limits.real_end_ns = 0
         g.limits.tick_cutoff_ns = 0
         g.limits.folder_clock = 0
         g.limits.replay_import = -1
@@ -1559,7 +1577,7 @@ impl WasmInstance {
             handoff_out: none,
             panicked: none,
             host_panicked: none,
-            call_start: unsafe { Instant.now() },
+            call_start: 0,
             call_budget_ns: 0,
             cpu_start: 0,
             backstop_ns: u64.MAX,
@@ -1644,7 +1662,7 @@ impl WasmInstance {
         if self.limits.fuel >= 0 and u64.wrap(self.limits.fuel) < fuel { fuel = u64.wrap(self.limits.fuel) }
         let cap = if not self.limits.untimed and self.limits.cap_ns > 0 and self.limits.cap_ns < ms * 1000000 { self.limits.cap_ns } else { 0u64 }
         var s = self.take_state()
-        s.value.call_start = unsafe { Instant.now() }
+        s.value.call_start = call_clock_ns()
         s.value.cpu_start = if self.limits.cpu_floor != 0 { self.limits.cpu_floor } else { unsafe { cx_clock_thread_cpu_ns() } }
         // Untimed, the deadline only ever moves on: fuel stops the call.
         s.value.call_budget_ns = if self.limits.untimed { u64.MAX } else { ms * 1000000 }
@@ -1662,7 +1680,9 @@ impl WasmInstance {
         s.value.timed_out = false
         s.value.tick_timed_out = false
         s.value.tick_cutoff_ns = self.limits.tick_cutoff_ns
+        s.value.real_end_ns = self.limits.real_end_ns
         s.value.folder_clock = self.limits.folder_clock
+        s.value.folder_before = clock_ns(self.limits.folder_clock)
         s.value.replay_import = self.limits.replay_import
         s.value.import_index = 0
         s.value.import_stop = -1
@@ -1839,7 +1859,7 @@ impl WasmInstance {
         var back = self.take_state()
         if let t = trapped {
             if t.code == some(TRAP_OUT_OF_FUEL) and not self.limits.untimed {
-                let wall = unsafe { Instant.now() }.nanos_since(back.value.call_start)
+                let wall = call_time_since(back.value.call_start)
                 let mine = own_ns(wall, back.value.clock, back.value.clock_before)
                 let capped = back.value.cap_ns > 0
                 let held = backstop_wall(back.value, wall, mine)

@@ -1,0 +1,279 @@
+/// Checks that only what fails in vanilla disconnects a player, not what a plugin's handler does as
+/// their packet is handled (CAL-3028), natively and on Wasmtime. A handler that fails, one that's
+/// stopped as it spends the tick's budget and, on Wasmtime, one that crashes are faults of the
+/// plugin's: the click, the use of a block and the use of an item they were called for do what
+/// they do without the plugin, and the player stays. A click a handler cancels leaves the slots as
+/// they were, also after one that was stopped or crashed. An answer for a
+/// resource pack that comes in configuration with no task waiting for one, as it does where a plugin
+/// sent the pack, is logged and the player joins. A click that fails in vanilla disconnects the
+/// player though the plugin listens for it.
+module test.plugin_failed_packets
+
+import java.uuid.{Uuid}
+import plugin.isolation.{Fault, FaultKind}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.common.{ClientInformation, ResourcePackAction, ServerboundClientInformation, ServerboundResourcePack}
+import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.play.{ServerboundContainerClose, ServerboundUseItem}
+import protocol.state.{State}
+import pack.resources.{KnownPack}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+import world.menu.{PICKUP, SWAP}
+import world.pos.{BlockPos}
+
+const ID: str = "faulty"
+
+// What's asked of the handlers: to fail, to spin past the tick's budget, to crash, or to cancel.
+const FAILS: i32 = 0
+const SPINS: i32 = 1
+const CRASHES: i32 = 2
+const CANCELS: i32 = 3
+
+const CODE: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "faulty", api: "1.10")
+pub struct Faulty {
+    clicked: Clicked
+    used: Used
+    used_on: UsedOn
+}
+
+fn go_wrong(ctx: RegionCtx, what: str, how: i32) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "{what} {how}")
+    if how == 0 { fail AbiError { code: -1 } }
+    if how == 1 {
+        var h = 1u64
+        var n = 0u64
+        while n < 1000000000 {
+            h = (h * 31 + n) % 1000003
+            n += 1
+        }
+        try ctx.log(LOG_LEVEL_INFO, "spun {h}")
+    }
+    if how == 2 { panic("the handler crashed") }
+    if how == 3 { try Event.cancel(ctx, true) }
+}
+
+// By the hotbar slot that's clicked.
+@on("inventory_click")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Int(slot) = e.fields["slot"] else fail AbiError { code: -2 }
+    try go_wrong(ctx, "click", slot - 36)
+}
+
+// By how many are held.
+@on("player_use_item")
+pub fn used(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -2 }
+    let held = if let Tag.Int(n) = stack.find("count") { n } else { 1i32 }
+    try go_wrong(ctx, "item", held - 5)
+}
+
+// By where the block is.
+@on("player_interact_block")
+pub fn used_on(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -2 }
+    try go_wrong(ctx, "block", pos[0])
+}
+"#
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("plugin_failed_packets: {what}")
+    }
+}
+
+// What the plugin said since it was last asked: its lines and its faults.
+fn said(rig: mut Rig) -> (List<String>, List<Fault>) {
+    var lines = List<String>()
+    var faults = List<Fault>()
+    let driver = mut rig.server.driver.value else panic("no plugins")
+    for n in driver.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+        if let Notice.Faulted(f) = n { faults.push(f.copy()) }
+    }
+    return (lines, faults)
+}
+
+// How long each call into the plugin takes, on the host's set clock.
+fn call_time(rig: mut Rig, ns: u64) {
+    let driver = mut rig.server.driver.value else panic("no plugins")
+    check(driver.host.set_call_time(ID, 0, ns), String("the host's clock isn't set"))
+}
+
+// How many of the server's log lines since it was last asked are of a packet that failed.
+fn failed_packets(rig: mut Rig) -> usize {
+    var n = 0usize
+    for e in rig.server.take_logs() {
+        if e.message.starts_with("Failed to handle packet ") { n += 1 }
+    }
+    return n
+}
+
+// Sends `bytes`, for which the plugin's `what` handler goes wrong as `how` says. The player stays,
+// no packet failed, and what the plugin did is a fault of its own but where it only cancels.
+fn goes_on(rig: mut Rig, client: usize, what: str, how: i32, bytes: own List<u8>) {
+    let label = "{what} {how}"
+    _ = said(mut rig)
+    _ = failed_packets(mut rig)
+    // A tick's whole budget, for the one that's stopped.
+    if how == SPINS { call_time(mut rig, 100000000) }
+    rig.send(client, bytes)
+    rig.tick()
+    if how == SPINS { call_time(mut rig, 0) }
+    rig.tick()
+    // What a client's calls ran past their quarter of the budget is owed from the next ticks' quarters.
+    if how == SPINS { rig.tick_n(5) }
+    check(not rig.clients[client].closed, "{label} disconnects the player")
+    check(failed_packets(mut rig) == 0, "{label} is logged as a failed packet")
+    let (lines, faults) = said(mut rig)
+    check(lines == [label.copy()], "{label} logs {lines}")
+    if how == CANCELS {
+        for f in faults { panic("{label} is a fault: {f.message}") }
+        return
+    }
+    check(faults.len() == 1 and not faults[0].disabled, "{label} makes {faults.len()} faults")
+    let kind = faults[0].kind
+    let expected = if how == FAILS {
+        kind == FaultKind.Failed
+    } else if how == CRASHES {
+        kind == FaultKind.Panicked
+    } else {
+        kind == FaultKind.OutOfFuel or kind == FaultKind.OverBudget
+    }
+    check(expected, "{label} is a {kind.name()} fault: {faults[0].message}")
+}
+
+fn tested(rig: mut Rig, what: String) -> bool {
+    return answer(mut rig, "execute {what}").contains("Test passed")
+}
+
+fn host_of(dir: String, wasm: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], fault_limit: 100 }
+    settings.budgets.tick_ms = 100
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, _) = n { panic("{id} was refused") }
+    }
+    host.use_set_clock()
+    return host
+}
+
+// A client that answers for a pack no task of the server's sent, then goes on to join.
+fn joins_after_a_pack(rig: mut Rig) {
+    _ = failed_packets(mut rig)
+    let at = rig.begin_configuration(String("Packed"))
+    rig.send(at, packet(ServerboundResourcePack { pack: Uuid.new(3, 4), action: ResourcePackAction.SuccessfullyLoaded }, State.Configuration))
+    rig.tick()
+    check(not rig.clients[at].closed and failed_packets(mut rig) == 1, String("an answer for a plugin's pack ends the connection, or isn't logged"))
+    rig.send(at, packet(ServerboundClientInformation { information: ClientInformation.default() }, State.Configuration))
+    rig.send(at, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+    rig.until_finished(at)
+    rig.finish_join(at)
+    check(not rig.clients[at].closed and rig.server.players_online() == 2, "{rig.server.players_online()} players are online, not 2")
+}
+
+fn live(dir: String, wasm: bool) {
+    let host = host_of(dir.copy(), wasm)
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule advance_time false"))
+    let steve = rig.join(String("Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("tp Steve 0.5 -60 0.5 0 0"))
+    rig.accept_pending(steve)
+    rig.tick()
+    joins_after_a_pack(mut rig)
+
+    // A native plugin that crashes takes the server with it. After each that goes wrong the next still
+    // runs, on Wasmtime in a new instance.
+    let ways: List<i32> = if wasm { [FAILS, SPINS, CRASHES, CANCELS] } else { [FAILS, SPINS, CANCELS] }
+    for how in ways {
+        rig.console("item replace entity Steve hotbar.{how} with minecraft:diamond 7")
+        rig.console(String("item replace entity Steve player.cursor with minecraft:air"))
+        rig.tick()
+        let state = rig.clients[steve].state_id
+        goes_on(mut rig, steve, "click", how, click_slot(0, state, i16.wrap(36 + how), 0i8, PICKUP))
+        let slot = "if items entity Steve hotbar.{how} minecraft:diamond"
+        let cursor = String("if items entity Steve player.cursor minecraft:diamond")
+        check(tested(mut rig, slot) == (how == CANCELS), "the slot after click {how}")
+        check(tested(mut rig, cursor) == (how != CANCELS), "the cursor after click {how}")
+    }
+    rig.console(String("clear Steve"))
+    var sequence = 1
+    for how in ways {
+        rig.console("setblock {how} -60 2 minecraft:chest")
+        rig.tick()
+        rig.clients[steve].container = 0
+        goes_on(mut rig, steve, "block", how, use_on(BlockPos { x: how, y: -60, z: 2 }, sequence))
+        sequence += 1
+        let menu = rig.clients[steve].container
+        check((menu > 0) == (how != CANCELS), "the chest's menu after use {how}")
+        // Closed again, as a click in the inventory isn't one of an open menu's.
+        if menu > 0 { rig.send(steve, packet(ServerboundContainerClose { container_id: menu }, State.Play)) }
+        rig.console(String("tp Steve 0.5 -60 0.5 0 0"))
+        rig.accept_pending(steve)
+    }
+    for how in ways {
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:snowball {how + 5}")
+        rig.tick()
+        goes_on(mut rig, steve, "item", how, packet(ServerboundUseItem { hand: 0, sequence: sequence, y_rot: 0.0f32, x_rot: -20.0f32 }, State.Play))
+        sequence += 1
+        let left = if how == CANCELS { how + 5 } else { how + 4 }
+        let held = answer(mut rig, String("execute if items entity Steve weapon.mainhand minecraft:snowball"))
+        check(held.contains("Count: {left}"), "after use {how}: {held}")
+    }
+    // One vanilla fails.
+    let state = rig.clients[steve].state_id
+    _ = failed_packets(mut rig)
+    rig.send(steve, click_slot(0, state, -1i16, 0i8, SWAP))
+    rig.tick_n(2)
+    check(rig.closes(steve), String("a click vanilla fails leaves the player on the server"))
+    let failed = failed_packets(mut rig)
+    check(failed == 1, "a click vanilla fails is logged {failed} times")
+    check(rig.server.players_online() == 1, "{rig.server.players_online()} players are online, not 1")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_FAILED_PACKETS_NATIVE") {
+        live(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_FAILED_PACKETS_WASM") {
+        live(dir, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_FAILED_PACKETS_FIXTURES")
+    let publish = "CALCITE_BUILD_FAILED_PACKETS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let wasm = runtime == "wasm"
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            check(build_plugin(dir.copy(), ID, String(CODE), "\"events\", \"world_write\"", wasm, "1.10"), String("building the fixture needs calx"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_failed_packets", if wasm { "CALCITE_FAILED_PACKETS_WASM" } else { "CALCITE_FAILED_PACKETS_NATIVE" }, dir.copy(), true)
+        remove_dir_all(dir)!
+        println("ok {runtime}")
+    }
+    println("ok")
+}

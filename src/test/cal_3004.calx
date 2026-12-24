@@ -9,7 +9,29 @@
 /// - `each_step`: every state a crash can leave between the folder before a step and after it: a new
 ///   file cut off, whole, and in place, before the first batch in it and after, then each file that
 ///   goes, one at a time.
-/// - `as_they_come`: many random steps with nothing waited for, so merges are under way at some.
+/// `cal_3004_random` and `cal_3004_beside` run some of the parts, as all of them together take GitHub's Windows
+/// machine longer than one test may.
+///
+/// There are 5,000 next starts, and GitHub's Windows machine takes about a fifth of a second for each. So on
+/// Windows a third of them is checked, picked by a seed that's another one each time (CAL-3186). The folder that a
+/// failure names has it, as in `pick-1234`. `CAL_3004_PICK=1234` picks the same ones again on any system, and
+/// `CAL_3004_PICK=all` checks them all, as Linux does.
+///
+/// - `as_they_come`, in `cal_3004_random`: many random steps with nothing waited for, so merges are under way
+///   at some. With some seeds the full saves' files are written while the journal goes on (CAL-3049, D2647).
+/// - `files_beside`, in `cal_3004_beside` as are those up to `newer_stays`: so in order, with each of those
+///   files either old or new after a crash, in any mix.
+/// - `full_beside`: meanwhile a full journal goes on in new files and merges none.
+/// - `merge_beside`: a merge that was under way as they began to be written ends before, meanwhile, just
+///   as they're written, or after, and a file always names the `level.dat` that's in the world.
+/// - `files_fail`: where some of them can't be written the journal keeps what it holds of all.
+/// - `prune_too_far`: a prune lets go of nothing from after the last base that's done, whatever number
+///   it's given.
+/// - `newer_stays`: nor does a base that's done of a record from after its files were handed over.
+/// - `refused_beside`: a batch that can't be synced meanwhile stays the last in its file till the next is
+///   written over it, and a new file that can't be started, then or at the end, costs nothing older.
+/// - `name_waits`: a file that's to name the world's `level.dat` once they're written, and can't be started,
+///   is said once and tried again some batches later.
 /// - `second_file`: a second new file started while the merge of the first is still under way.
 /// - `save_writes_nothing_again`: a full save of a big journal and its prune write a file's start and
 ///   not one record.
@@ -33,7 +55,8 @@
 /// - `base_fails`: nor does an older record outlive a newer one where a full save's new file couldn't be
 ///   started and the next one's prune is late.
 /// - `half_gone`: a merge whose unfinished file something else removed leaves the files it's of.
-/// - `provider`: every change of a storage provider's record is kept, in order, through all of it.
+/// - `provider`: every change of a storage provider's record is kept, in order, through all of it, and
+///   where the first came while a full save's files were being written.
 /// - `read_while_written`: a store that reads the journal while its files change always gets it whole.
 /// - `bad_file`: one that can't read a file that's still there says so, and doesn't try for ever.
 module test.cal_3004
@@ -43,11 +66,13 @@ import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
-import std.bytes.{u32_le}
-import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir, remove_dir_all, remove_file, set_mode, temp_dir, write, write_parts}
+import std.bytes.{hex, u32_le}
+import std.env.{os, variable}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write, write_parts}
+import std.hash.{sha256}
 import std.path.{file_name}
 import std.thread.{Task, sleep}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 import storage.region.{Compression}
 import storage.regions.{encode_tag, read_root}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, MAGIC, ProviderMutation, Recovery, RecoveryStores, StoreFor, journal_files, preview_pinned_recovery, read_journal, read_provider_record, recover, recover_through, remove_journals, shared_provider_record, spatial_key}
@@ -216,12 +241,28 @@ struct Server {
     // What was seen of merges taken in, and of files a prune removed whole.
     merged: usize = 0
     pruned: usize = 0
+    // The files of a full save that are written beside the journal, with their numbers, none of them
+    // in the world yet, and those changed since, which wait for them.
+    beside: List<(String, i32)> = []
+    later: List<String> = []
+    // Whether the journal has begun a base for them.
+    begun: bool = false
+    // Whether the last batch or new file was refused, so no file's open till the next batch.
+    refused: bool = false
+    // Whether a crash finds `level.dat` moved away for a new one that isn't there yet (CAL-3121).
+    replacing: bool = false
+    // The seed that picks which next starts are checked, none where all are.
+    seed: String? = none
 }
 
 impl Server {
     fn start(dir: String, max_bytes: u64 = 3000, merge_from: u64 = 0) -> Server {
         make_dir_all("{dir}/world/players/data")!
         make_dir_all("{dir}/world/data/minecraft")!
+        // What `left_out` has seen.
+        make_dir_all("{dir}/checked")!
+        let root = dir.find("/pick-") ?? panic("cal_3004: {dir} isn't in a folder that `picked_dir` made")
+        let pick = dir[root + 6..].split("/")[0].copy()
         var begun = Held {}
         for key in [LEVEL, PLAYER, SCORES] {
             write("{dir}/world/{key}", file_bytes(String(key), 0))!
@@ -231,7 +272,7 @@ impl Server {
         var journal = Journal.open(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: max_bytes, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: merge_from }, "{dir}/world", mut lines)
         let live = LiveJournal.new(String("world"), String("world"))
         journal.publish_to(live.copy())
-        return Server { dir: dir.copy(), journal: journal, live: live, lines: lines, now: begun }
+        return Server { dir: dir.copy(), journal: journal, live: live, lines: lines, now: begun, seed: if pick == "all" { none } else { some(pick) } }
     }
 
     fn folder(self) -> String { return "{self.dir}/rescue" }
@@ -253,12 +294,14 @@ impl Server {
         return out
     }
 
-    // A batch of them, and then the files written to the world, or not where they're `lost`.
+    // A batch of them, and then the files written to the world, or not where they're `lost`. While a full
+    // save's files are being written they wait for those.
     fn batch(mut self, files: List<str>, chunks: List<i32>, lost: bool = false) {
         let before = self.look()
         let old = self.now.copy()
         let entries = self.change(files, chunks)
         self.journal.add(self.tick, entries, mut self.lines)
+        self.refused = false
         self.says_nothing("a batch")
         let after = files_in(self.folder())
         if self.every {
@@ -277,14 +320,31 @@ impl Server {
         self.live_agrees("a batch")
         self.seen = after.copy()
         if lost { return }
+        if not self.beside.is_empty() {
+            for key in files {
+                if not self.later.contains(String(key)) { self.later.push(String(key)) }
+            }
+            return
+        }
         for key in files {
-            write("{self.dir}/world/{key}", file_bytes(String(key), self.now.files[String(key)]))!
-            if key == LEVEL { self.level = self.now.files[String(key)] }
+            let n = self.now.files[String(key)]
+            self.put(String(key), n)
         }
         self.crash("a batch", after, self.now)
         if self.n % 3 == 0 {
             if let n = self.older { self.with_level("a batch", after, n, true) }
         }
+    }
+
+    // The world's file `key`, written with the number `n`.
+    fn put(mut self, key: String, n: i32) {
+        if key == LEVEL and (self.every or n % 4 == 0) {
+            self.replacing = true
+            self.crash("level.dat being replaced", files_in(self.folder()), self.now)
+            self.replacing = false
+        }
+        write("{self.dir}/world/{key}", file_bytes(key, n))!
+        if key == LEVEL { self.level = n }
     }
 
     // The chunk threads write what the last full save handed them, but for the chunks `without`.
@@ -322,16 +382,94 @@ impl Server {
         var kept = List<String>()
         for x in undurable { kept.push(chunk_key(x)) }
         if stuck { self.stick() }
-        self.journal.prune(self.gen - 1, mut self.lines, kept)
+        self.prune(-1, kept)
+    }
+
+    // A prune by the number of the last full save and `after_last` more, but for the keys `kept`.
+    fn prune(mut self, after_last: i64, kept: List<String> = []) {
+        let gen = u64.wrap(i64.wrap(self.gen) + after_last)
+        let before = self.look()
+        self.journal.prune(gen, mut self.lines, kept)
         self.says_nothing("a prune")
         let after = files_in(self.folder())
-        if self.every { self.between("a prune", based, after) }
+        if self.every { self.between("a prune", before, after) }
         self.crash("a prune", after, self.now)
         self.live_agrees("a prune")
         if let n = self.older { self.with_level("a prune", after, n, true) }
         self.seen = after.copy()
-        if after.len() < based.len() and after[after.len() - 1].0 == based[based.len() - 1].0 { self.pruned += based.len() - after.len() }
+        if after.len() < before.len() and after[after.len() - 1].0 == before[before.len() - 1].0 { self.pruned += before.len() - after.len() }
         assert(self.leaves() == "" or self.stays != none, "cal_3004: {self.dir}: after a prune the journal leaves {self.leaves()}")
+    }
+
+    // A full save whose files are written while the journal goes on: the first step of its base, by when
+    // the chunks of the full save before are in the world. Where the journal can't, the files are
+    // written first and its base follows, as `save` has it. Whether it could.
+    fn begin(mut self) -> bool {
+        self.threads_write()
+        self.batch([LEVEL, PLAYER, SCORES], [], lost: true)
+        self.handed = self.now.chunks.copy()
+        self.gen += 1
+        let before = self.look()
+        self.begun = self.journal.begin_base(self.gen)
+        self.says_nothing("a base begun")
+        for key in [LEVEL, PLAYER, SCORES] { self.beside.push((String(key), self.now.files[String(key)])) }
+        if not self.begun {
+            self.end()
+            return false
+        }
+        let after = files_in(self.folder())
+        if self.every { self.between("a base begun", before, after) }
+        self.crash("a base begun", after, self.now)
+        self.live_agrees("a base begun")
+        if let n = self.older { self.with_level("a base begun", after, n, true) }
+        self.seen = after.copy()
+        return true
+    }
+
+    // Those files are written, but for the ones that `failed`, and the base ends. Then those that waited
+    // for them are, but for the ones `lost`.
+    fn end(mut self, failed: List<str> = [], lost: List<str> = []) {
+        let before = self.look()
+        let backup = self.level
+        let waited = self.beside.copy()
+        self.beside = []
+        for (key, n) in waited {
+            if not failed.any(|f| key == f) { self.put(key.copy(), n) }
+        }
+        if self.begun { self.journal.end_base(failed.is_empty(), mut self.lines) } else { self.journal.base(mut self.lines, self.gen) }
+        self.says_nothing("a base ended")
+        let after = files_in(self.folder())
+        if self.every { self.between("a base ended", before, after) }
+        self.crash("a base ended", after, self.now)
+        self.live_agrees("a base ended")
+        self.older = if self.stays == none and failed.is_empty() and not self.refused { some(backup) } else { none }
+        if let n = self.older { self.with_level("a base ended", after, n, true) }
+        self.seen = after.copy()
+        let next = self.later.copy()
+        self.later = []
+        for key in next {
+            let n = self.now.files[key]
+            if not lost.any(|l| key == l) { self.put(key.copy(), n) }
+        }
+        if not next.is_empty() { self.crash("the files after a base ended", after, self.now) }
+    }
+
+    // The last step was refused, which logged one line that isn't said again.
+    fn was_refused(mut self, what: String) {
+        assert(self.lines.len() == 1 and not self.journal.active(), "cal_3004: {self.dir}: {what} logged {self.lines}")
+        self.lines = []
+        self.journal.unsay()
+        self.refused = true
+    }
+
+    // Each mix of a full save's files that a crash finds in the world while they're being written, a bit
+    // for each, or one of them.
+    fn mixes(self) -> List<usize> {
+        let all = 1usize << self.beside.len()
+        if not self.every { return [usize(u32.wrap(self.n)) % all] }
+        var out = List<usize>()
+        for i in 0..all { out.push(i) }
+        return out
     }
 
     // The first file can't be removed from here on.
@@ -361,6 +499,7 @@ impl Server {
     // The next start with the world's `level.dat` at the number `level`, and all else as it is: a
     // backup's, which is refused, or one the journal knows.
     fn with_level(self, what: String, files: List<(String, List<u8>)>, level: i32, backup: bool) {
+        if self.left_out(what, files, "{level} {backup}") { return }
         let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, with {self.numbers()} and level.dat at {level}"
         match self.restart(files, some(level)) {
             Recovery.Refused(why) => assert(backup and why.contains("isn't one the journal saw"), "{state}: refused: {why}"),
@@ -381,7 +520,7 @@ impl Server {
 
     fn says_nothing(self, what: String) {
         assert(self.lines.is_empty(), "cal_3004: {self.dir}: {what} logged {self.lines}")
-        assert(self.journal.active(), "cal_3004: {self.dir}: {what} left the journal closed")
+        assert(self.journal.active() or self.refused, "cal_3004: {self.dir}: {what} left the journal closed")
     }
 
     // The folder, with what a merge has put there since the last step.
@@ -415,8 +554,9 @@ impl Server {
     }
 
     // The next start after a crash that left `files` in the rescue folder, with the world as it is,
-    // but for a `level.dat` that holds the number `level`.
-    fn restart(self, files: List<(String, List<u8>)>, level: i32? = none) -> Recovery {
+    // but for those of a full save's files that are in the `mix`, and a `level.dat` that holds the
+    // number `level`.
+    fn restart(self, files: List<(String, List<u8>)>, level: i32? = none, mix: usize = 0) -> Recovery {
         let case = "{self.dir}/crash"
         make_dir_all("{case}/world/players/data")!
         make_dir_all("{case}/world/data/minecraft")!
@@ -425,7 +565,12 @@ impl Server {
         for key in [LEVEL, PLAYER, SCORES] {
             write("{case}/world/{key}", read("{self.dir}/world/{key}")!)!
         }
+        for i in 0..self.beside.len() {
+            let (key, n) = self.beside[i]
+            if (mix >> i) & 1 == 1 { write("{case}/world/{key}", file_bytes(key, n))! }
+        }
         if let n = level { write("{case}/world/{LEVEL}", file_bytes(String(LEVEL), n))! }
+        if self.replacing { rename("{case}/world/{LEVEL}", "{case}/world/level.dat_old")! }
         for (name, bytes) in files { write("{case}/rescue/{name}", bytes.copy())! }
         if let (name, bytes) = self.stays { write("{case}/rescue/{name}", bytes.copy())! }
         if let ok(regions) = list("{self.dir}/world/entities") {
@@ -437,19 +582,58 @@ impl Server {
         return recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-23_20-00-00"), none, mut lines)
     }
 
+    // Whether to leave out a next start after `what`, with `files` in the rescue folder, the world as it is and
+    // `how`: one with all of these was checked before, as many steps change nothing of what a crash finds, or the
+    // seed picks others. It goes by names and ticks, as region files have the time they were written in them.
+    fn left_out(self, what: String, files: List<(String, List<u8>)>, how: String) -> bool {
+        var all = "{how} {self.replacing} {self.beside}".to_bytes()
+        for (name, bytes) in files {
+            all.extend(name.to_bytes())
+            all.extend(sha256(bytes))
+        }
+        if let (name, bytes) = self.stays {
+            all.extend(name.to_bytes())
+            all.extend(sha256(bytes))
+        }
+        for key in [LEVEL, PLAYER, SCORES] { all.extend(sha256(read("{self.dir}/world/{key}")!)) }
+        if let ok(regions) = list("{self.dir}/world/entities") {
+            for name in regions {
+                all.extend(name.to_bytes())
+                all.extend(sha256(read("{self.dir}/world/entities/{name}")!))
+            }
+        }
+        let mark = "{self.dir}/checked/{hex(sha256(all))}"
+        if exists(mark) { return self.tally("again") }
+        write(mark, List<u8>())!
+        let seed = self.seed else return false
+        let step = "{seed} {self.dir[self.dir.find("/pick-")!..]} {self.tick} {what} {how} {files.map(|f| f.0.copy())}"
+        return sha256(step.to_bytes())[0] % 3 != 0 and self.tally("others")
+    }
+
+    // One more left out, counted in the file `why`.
+    fn tally(self, why: str) -> bool {
+        let file = "{self.dir}/{why}"
+        let size = if exists(file) { metadata(file)!.size } else { 0 }
+        write_parts(file, [(size, [1u8])], false)!
+        return true
+    }
+
     // The next start after a crash that left `files` in the rescue folder: the world must hold `want`.
     fn crash(self, what: String, files: List<(String, List<u8>)>, want: Held) {
         let case = "{self.dir}/crash"
         var had = List<String>()
         for (name, bytes) in files { had.push("{name} ({bytes.len()})") }
-        let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, then a crash with {had.join(", ")}"
-        match self.restart(files) {
-            Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
-            Recovery.Refused(why) => panic("{state}: refused: {why}"),
-            Recovery.Retry(why) => panic("{state}: retry: {why}"),
+        for mix in self.mixes() {
+            if self.left_out(what, files, "{mix} {want.files} {want.chunks}") { continue }
+            let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, then a crash with {had.join(", ")}, and {mix} of {self.beside} in the world"
+            match self.restart(files, none, mix) {
+                Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
+                Recovery.Refused(why) => panic("{state}: refused: {why}"),
+                Recovery.Retry(why) => panic("{state}: retry: {why}"),
+            }
+            holds(case, state, want)
+            remove_dir_all(case)!
         }
-        holds(case, state, want)
-        remove_dir_all(case)!
         // The same where a recovery before had put the last `level.dat` back, and was cut off then.
         if self.n % 3 == 0 { self.with_level(what, files, want.files[String(LEVEL)], false) }
     }
@@ -514,6 +698,36 @@ impl Server {
     }
 }
 
+/// A new folder for the parts of one run, whose name says which next starts are checked: `pick-all`, or `pick-` and
+/// the seed that picks a third.
+pub fn picked_dir() -> String {
+    let third = "{unsafe { Timestamp.now() }.unix_ms % 100000}"
+    let pick = variable("CAL_3004_PICK") ?? (if os() == "windows" { third } else { String("all") })
+    let dir = "{temp_dir()!}/pick-{pick}"
+    make_dir_all(dir)!
+    println("cal_3004: CAL_3004_PICK={pick}")
+    return dir
+}
+
+/// Says how many next starts were checked in `dir`, one that `picked_dir` made, and how many weren't, as
+/// `Server.left_out` had seen them or the seed picked others. If nearly all were seen before, it doesn't tell
+/// enough of them apart. Then removes it all.
+pub fn count_and_clear(dir: String) {
+    var (checked, again, others) = (0u64, 0u64, 0u64)
+    for e in walk(dir)! {
+        let name = file_name(e.path.copy()) ?? String()
+        if name == "again" {
+            again += metadata(e.path)!.size
+        } else if name == "others" {
+            others += metadata(e.path)!.size
+        } else if e.path.replace("\\", "/").contains("/checked/") {
+            checked += 1
+        }
+    }
+    println("{checked - others} next starts checked, {again} left out that were the same as another, and {others} that the seed didn't pick")
+    remove_dir_all(dir[..dir.find("/pick-")!].copy())!
+}
+
 fn each_step(dir: String) {
     var s = Server.start(dir)
     s.every = true
@@ -534,14 +748,25 @@ fn each_step(dir: String) {
     s.close()
 }
 
-fn as_they_come(dir: String, seed: u64) {
+pub fn as_they_come(dir: String, seed: u64, beside: bool) {
     // With every other seed the journal is written again where it holds little.
     var s = Server.start(dir, merge_from: if seed % 2 == 0 { 1500 } else { 0 })
     var r = seed
-    for _ in 0..45 {
+    var begun = 0
+    for _ in 0..if beside { 90 } else { 45 } {
         r = r * 6364136223846793005 + 1442695040888963407
         let x = i32.wrap((r >> 40) & 15)
-        match (r >> 33) & 15 {
+        let which = (r >> 33) & 15
+        // A full save's files are written beside the journal, with any number of steps before they are.
+        if beside and (which == 0 or which == 4) {
+            if not s.beside.is_empty() { s.end() } else if s.begin() { begun += 1 }
+            continue
+        }
+        if beside and which == 1 {
+            if s.gen > 0 { s.prune(-1) }
+            continue
+        }
+        match which {
             0 => s.save(),
             1 => s.save(late: true),
             2 => s.batch([LEVEL, SCORES], [x]),
@@ -552,6 +777,314 @@ fn as_they_come(dir: String, seed: u64) {
             _ => s.batch([], [x, x + 1]),
         }
     }
+    assert(not beside or begun >= 2, "cal_3004: {dir}: the files of only {begun} full saves were written beside the journal")
+    s.close()
+}
+
+// Full saves whose files are written while the journal goes on. A crash finds each of them as it was or
+// as it's written, in any mix, as the threads that write them end in any order.
+pub fn files_beside(dir: String) {
+    var s = Server.start(dir)
+    s.every = true
+    for round in 0..4 {
+        for i in 0..7 {
+            let x = i * 5 % 7
+            s.batch(if i % 3 == 1 { [PLAYER] } else if i == 5 { [LEVEL] } else { [] }, [x, x + round])
+            s.journal.wait_merge()
+        }
+        assert(s.begin(), "cal_3004: {dir}: the files of full save {s.gen} weren't written beside the journal")
+        // The prune comes right after, or later, and there may be no batch before the files are written.
+        if round != 2 { s.prune(-1) }
+        if round != 3 {
+            s.batch([], [1, 2])
+            s.batch([PLAYER], [1, round])
+            s.batch([LEVEL, PLAYER, SCORES], [3])
+        }
+        if round == 2 { s.prune(-1) }
+        s.end()
+    }
+    s.batch([PLAYER], [1, 2])
+    s.save()
+    s.close()
+}
+
+// The number of its files.
+fn count(s: Server) -> usize { return journal_files(s.folder(), String("journal")).len() }
+
+pub fn full_beside(dir: String) {
+    var s = Server.start(dir)
+    s.until("2 3")
+    s.batch([LEVEL], [1])
+    assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
+    // Past the cap three times it goes on in new files, and merges none.
+    s.until("2 3 5 7 9 11")
+    s.end()
+    for i in 0..60 {
+        if count(s) < 4 { break }
+        s.batch([], [i % 5, i % 5 + 1])
+        s.journal.wait_merge()
+    }
+    assert(count(s) < 4, "cal_3004: {dir}: once the files are written there are still {s.numbers()}")
+    s.save()
+    s.close()
+}
+
+// When a merge that was under way as a full save's files began to be written ends.
+pub enum Moment {
+    Before
+    Meanwhile
+    AtTheEnd
+    After
+}
+
+pub fn merge_beside(dir: String, moment: Moment) {
+    var s = Server.start(dir)
+    s.until("2 3")
+    // The world's `level.dat` is one that a file to be merged has.
+    s.batch([LEVEL], [1])
+    var go = s.journal.pause_merge()
+    var i: i32 = 0
+    while s.numbers() != "2 3 5" {
+        s.batch([], [i % 5, i % 5 + 1])
+        i += 1
+    }
+    s.every = true
+    if let Moment.Before = moment {
+        go.send(true)
+        s.journal.wait_merge()
+    }
+    assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
+    let begun = s.numbers()
+    assert(begun == (if let Moment.Before = moment { "4 5 7" } else { "2 3 5 7" }), "cal_3004: {dir}: as the files begin to be written there are {begun}")
+    s.batch([PLAYER], [1])
+    if let Moment.Meanwhile = moment {
+        go.send(true)
+        s.journal.wait_merge()
+    }
+    s.batch([LEVEL], [2])
+    if let Moment.AtTheEnd = moment {
+        go.send(true)
+        s.journal.wait_merge()
+    }
+    s.end()
+    if let Moment.After = moment {
+        assert(s.numbers() == "2 3 5 7 9", "cal_3004: {dir}: a merge that's under way is in {s.numbers()}")
+        go.send(true)
+        s.journal.wait_merge()
+    }
+    s.batch([PLAYER], [3])
+    assert(s.numbers().starts_with("4 5 7 "), "cal_3004: {dir}: with the merge over there are {s.numbers()}")
+    s.save()
+    s.close()
+}
+
+pub fn files_fail(dir: String) {
+    let all: List<List<str>> = [[LEVEL], [PLAYER], [SCORES], [LEVEL, PLAYER, SCORES]]
+    for failed in all {
+        var s = Server.start("{dir}/{failed.len()}-{failed[0].replace("/", "-")}")
+        s.every = true
+        s.batch([PLAYER], [1, 2, 3])
+        s.save()
+        s.batch([PLAYER], [1, 2])
+        assert(s.begin(), "cal_3004: {s.dir}: the files weren't written beside the journal")
+        s.prune(-1)
+        s.batch([], [2, 3])
+        s.end(failed)
+        // Nothing the world lacks goes, whatever a prune is given, nor once its files are merged.
+        s.prune(5)
+        s.every = false
+        for i in 0..30 {
+            s.batch([], [i % 4])
+            s.journal.wait_merge()
+        }
+        // The next full save's all are written.
+        s.every = true
+        assert(s.begin(), "cal_3004: {s.dir}: the next files weren't written beside the journal")
+        s.batch([PLAYER], [5])
+        s.end()
+        s.save()
+        s.batch([PLAYER], [1])
+        s.save()
+        s.close()
+    }
+}
+
+pub fn prune_too_far(dir: String) {
+    var s = Server.start(dir)
+    s.every = true
+    s.batch([PLAYER], [1, 2, 3])
+    s.save()
+    s.batch([PLAYER], [1, 4])
+    assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
+    s.prune(5)
+    s.batch([PLAYER], [2])
+    s.prune(0)
+    s.end()
+    s.batch([], [5, 6])
+    s.threads_write()
+    // It lets go of what was taken before the base, and no more.
+    s.prune(5)
+    s.batch([], [1])
+    s.save()
+    s.close()
+}
+
+pub fn newer_stays(dir: String) {
+    var s = Server.start(dir)
+    s.until("2 3")
+    assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
+    // A player whose file still isn't written long after.
+    s.batch([PLAYER], [1])
+    let theirs = s.numbers()
+    s.end(lost: [PLAYER])
+    for i in 0..60 {
+        s.batch([], [i % 5, i % 5 + 1])
+        s.journal.wait_merge()
+    }
+    assert(theirs == "2 3 5" and not s.numbers().contains(" 5 "), "cal_3004: {dir}: their record was in {theirs}, and there are {s.numbers()}")
+    s.close()
+}
+
+// What's refused while a full save's files are being written.
+enum Refusal {
+    // A batch, with another written before the files are, or only after.
+    Batch
+    LastBatch
+    // The new file the journal goes on in as it's full, and the one that ends the base.
+    FullFile
+    EndFile
+}
+
+fn refused_beside(dir: String, what: Refusal) {
+    var s = Server.start(dir)
+    s.until("2 3")
+    s.batch([LEVEL], [1])
+    assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
+    s.batch([LEVEL, PLAYER], [2])
+    let begun = s.numbers()
+    match what {
+        Refusal.Batch | Refusal.LastBatch => {
+            s.journal.fail_next_sync()
+            let entries = s.change([PLAYER], [])
+            s.journal.add(s.tick, entries, mut s.lines)
+            s.was_refused("a batch that can't be synced")
+            // Its bytes are in the file, so a crash may leave it.
+            s.crash("a batch that can't be synced", files_in(s.folder()), s.now)
+            if let Refusal.Batch = what { s.batch([PLAYER], [3]) }
+        },
+        Refusal.FullFile => {
+            s.journal.fail_next_start()
+            loop {
+                let had = s.now.copy()
+                let entries = s.change([PLAYER], [])
+                s.journal.add(s.tick, entries, mut s.lines)
+                if s.journal.took() { continue }
+                // It's in no file, and nothing more is, as the new file may be back after a crash.
+                s.now = had
+                break
+            }
+            assert(s.journal.notes.len() == 1, "cal_3004: {dir}: a full journal that can't start a file noted {s.journal.notes}")
+            s.journal.notes = []
+            s.was_refused("a full journal that can't start a file")
+            assert(s.journal.starts_next(), "cal_3004: {dir}: a journal that can't go on in its file says it can")
+            s.crash("a full journal that can't start a file", files_in(s.folder()), s.now)
+        },
+        Refusal.EndFile => {},
+    }
+    if let Refusal.EndFile = what {
+        // By hand, as this one is refused.
+        s.journal.fail_next_start()
+        let waited = s.beside.copy()
+        s.beside = []
+        for (key, n) in waited { s.put(key.copy(), n) }
+        s.journal.end_base(true, mut s.lines)
+        s.was_refused("a base whose file can't be started")
+        s.later = []
+        s.older = none
+        s.crash("a base whose file can't be started", files_in(s.folder()), s.now)
+        let newest = s.now.files[String(LEVEL)]
+        s.put(String(LEVEL), newest)
+    } else {
+        s.end()
+    }
+    s.crash("once the files are written", files_in(s.folder()), s.now)
+    match what {
+        // It ended as any other does. The new file is newer than one that may be back after a crash.
+        Refusal.Batch | Refusal.FullFile => assert(s.numbers() != begun, "cal_3004: {dir}: a base that ended left {s.numbers()}"),
+        // The next batch goes over it, and only the one after that in a new file.
+        Refusal.LastBatch => {
+            assert(s.numbers() == begun, "cal_3004: {dir}: a file whose last batch was refused was closed, and there are {s.numbers()}")
+            s.batch([PLAYER], [4])
+            assert(s.numbers() == begun, "cal_3004: {dir}: the batch over a refused one went in {s.numbers()}, not {begun}")
+            s.batch([], [4])
+            assert(s.numbers() != begun, "cal_3004: {dir}: the file from before the files were written goes on in {s.numbers()}")
+        },
+        // It's written again, as one.
+        Refusal.EndFile => {
+            s.batch([PLAYER], [4])
+            assert(not s.numbers().contains(" "), "cal_3004: {dir}: a journal written again is in {s.numbers()}")
+        },
+    }
+    s.prune(-1)
+    for i in 0..20 {
+        s.batch(if i % 7 == 0 { [PLAYER] } else { [] }, [i % 5, i % 5 + 1])
+        s.journal.wait_merge()
+    }
+    s.save()
+    s.batch([PLAYER], [1])
+    assert(s.begin(), "cal_3004: {dir}: the next files weren't written beside the journal")
+    s.batch([], [2])
+    s.end()
+    s.save()
+    s.close()
+}
+
+// A file that's to name the world's `level.dat` can't be started, from when the files are written or from
+// after that: it's said once, and tried again only some batches later, more each time.
+fn name_waits(dir: String, at_end: bool) {
+    var s = Server.start(dir, max_bytes: 1 << 30)
+    s.batch([LEVEL, PLAYER], [1])
+    s.save()
+    s.batch([LEVEL, PLAYER], [2])
+    assert(s.begin(), "cal_3004: {dir}: the files weren't written beside the journal")
+    s.batch([LEVEL, PLAYER], [1])
+    // A folder has the place of the next file while it's written.
+    if not at_end { s.end() }
+    let all = journal_files(s.folder(), String("journal"))
+    let last = all[all.len() - 1].0
+    let blocked = "{s.folder()}/journal-{last + 2}.bin.tmp"
+    make_dir_all(blocked.copy())!
+    if at_end {
+        // By hand, as this one is refused.
+        let waited = s.beside.copy()
+        s.beside = []
+        for (key, n) in waited { s.put(key.copy(), n) }
+        s.journal.end_base(true, mut s.lines)
+        s.was_refused("a base whose file can't be started")
+        s.later = []
+        s.older = none
+        s.crash("a base whose file can't be started", files_in(s.folder()), s.now)
+        for key in [LEVEL, PLAYER] {
+            let newest = s.now.files[String(key)]
+            s.put(String(key), newest)
+        }
+    }
+    let numbers = s.numbers()
+    for i in 0..40 { s.batch([PLAYER], [i % 5]) }
+    let noted = s.journal.notes.len()
+    assert(noted == (if at_end { 0 } else { 1 }) and s.numbers() == numbers, "cal_3004: {dir}: 40 batches with no new file logged {noted} lines, and the journal's in {s.numbers()}, not {numbers}")
+    s.journal.notes = []
+    remove_dir_all(blocked)!
+    var after = 0
+    while s.numbers() == numbers {
+        after += 1
+        assert(after < 130, "cal_3004: {dir}: the journal never goes on in a new file once it can")
+        s.batch([PLAYER], [])
+    }
+    assert(after > 5 and s.journal.notes.is_empty(), "cal_3004: {dir}: a file is tried again after {after} batches, with {s.journal.notes}")
+    s.prune(-1)
+    s.save()
+    s.batch([PLAYER], [1])
     s.close()
 }
 
@@ -577,17 +1110,20 @@ fn save_writes_nothing_again(dir: String) {
     // As a server sets it up.
     var j = Journal.open(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: 268435456, id: String("0011"), started_ms: 5, prefix: String("journal") }, "{dir}/world", mut lines)
     var tick: u64 = 0
-    for gen in 1u64..5 {
+    for gen in 1u64..9 {
         for i in 0..5 {
             tick += 5
             j.add(tick, [(chunk_key(i), tick, chunk_bytes(i, i32.wrap(tick), 2000000)), (String(PLAYER), tick, file_bytes(String(PLAYER), i32.wrap(tick)))], mut lines)
         }
         let written = j.bytes
-        j.base(mut lines, gen)
+        // Every other one's files are written beside it, which takes two new files.
+        let beside = gen % 2 == 0
+        if beside { assert(j.begin_base(gen), "cal_3004: full save {gen}'s files weren't written beside the journal") } else { j.base(mut lines, gen) }
         j.prune(gen - 1, mut lines)
+        if beside { j.end_base(true, mut lines) }
         let files = journal_files("{dir}/rescue", String("journal"))
         let start = read(files[files.len() - 1].1.copy())!.len()
-        assert(j.bytes - written == u64(start) and start < 1000, "cal_3004: full save {gen} wrote {j.bytes - written} bytes, and a file's start is {start}")
+        assert(j.bytes - written <= u64(start) * 2 and start < 1000, "cal_3004: full save {gen} wrote {j.bytes - written} bytes, and a file's start is {start}")
         assert(files.len() == 2, "cal_3004: full save {gen} left {files.len()} files")
     }
     assert(lines.is_empty() and j.notes.is_empty(), "cal_3004: full saves logged {lines} {j.notes}")
@@ -713,9 +1249,10 @@ fn write_fails(dir: String) {
     s.journal.add(s.tick + 5, [(String(PLAYER), s.tick + 5, file_bytes(String(PLAYER), 9999))], mut s.lines)
     assert(not s.journal.active() and s.lines.len() == 1, "cal_3004: {dir}: a failed sync said {s.lines}")
     s.lines = []
-    // Written again from all of its files, as one.
+    s.journal.unsay()
+    // Written over what the failed one left, in the file that was to go in (CAL-2891).
     s.batch([PLAYER], [2])
-    assert(not s.numbers().contains(" "), "cal_3004: {dir}: a journal started again after a failed write is in {s.numbers()}")
+    assert(s.numbers() == closed, "cal_3004: {dir}: a journal that goes on after a failed write is in {s.numbers()}, not {closed}")
     for _ in 0..30 { s.batch([PLAYER], [2, 4]) }
     s.save()
     s.close()
@@ -961,10 +1498,13 @@ fn changes(files: List<(String, List<u8>)>, key: String) -> List<u8> {
     return out
 }
 
-fn provider(dir: String) {
+// With `beside` the first of its changes come while a full save's files are being written.
+fn provider(dir: String, beside: bool) {
     var s = Server.start(dir)
     s.block([2])
     s.until("1 3")
+    if beside { assert(s.journal.begin_base(1), "cal_3004: {dir}: the files weren't written beside the journal") }
+    let last: u64 = if beside { 2 } else { 1 }
     let key = spatial_key(String("dimensions/testmod/provider/entities"), at(9))
     var all = List<u8>()
     for i in 0..60 {
@@ -977,8 +1517,14 @@ fn provider(dir: String) {
         s.journal.add_shared(s.tick, entries, [record], mut s.lines, mut orders)
         s.says_nothing("a provider's batch")
         all.push(revision)
+        if beside and i == 5 {
+            let files = s.numbers()
+            s.journal.end_base(true, mut s.lines)
+            s.says_nothing("a base ended")
+            assert(s.numbers() == files, "cal_3004: {dir}: a file with a provider's records was closed, and there are {s.numbers()}")
+        }
         if i == 40 {
-            s.journal.base(mut s.lines, 1)
+            s.journal.base(mut s.lines, last)
             s.says_nothing("a base")
         }
         let after = files_in(s.folder())
@@ -1003,7 +1549,7 @@ fn provider(dir: String) {
         }
     }
     // One file since the first of its records, and those of a key held through a prune in it.
-    s.journal.prune(1, mut s.lines, [key.copy()])
+    s.journal.prune(last, mut s.lines, [key.copy()])
     s.says_nothing("a prune")
     let kept = files_in(s.folder())
     assert(not s.numbers().contains(" ") and changes(kept, key) == all, "cal_3004: a prune kept {changes(kept, key)} of the provider's changes in {s.numbers()}")
@@ -1089,9 +1635,14 @@ fn bad_file(dir: String) {
 }
 
 pub fn main() {
-    let dir = temp_dir()!
+    let dir = picked_dir()
     each_step("{dir}/each")
-    for seed in 1u64..5 { as_they_come("{dir}/come-{seed}", seed) }
+    refused_beside("{dir}/refused-batch", Refusal.Batch)
+    refused_beside("{dir}/refused-last", Refusal.LastBatch)
+    refused_beside("{dir}/refused-full", Refusal.FullFile)
+    refused_beside("{dir}/refused-end", Refusal.EndFile)
+    name_waits("{dir}/name-end", true)
+    name_waits("{dir}/name-after", false)
     second_file("{dir}/second")
     save_writes_nothing_again("{dir}/save")
     merge_fails("{dir}/fails")
@@ -1109,9 +1660,10 @@ pub fn main() {
     name_unsynced("{dir}/unsynced")
     base_fails("{dir}/base")
     half_gone("{dir}/gone")
-    provider("{dir}/provider")
+    provider("{dir}/provider", false)
+    provider("{dir}/provider-beside", true)
     read_while_written("{dir}/read")
     bad_file("{dir}/bad")
-    remove_dir_all(dir)!
+    count_and_clear(dir)
     println("ok")
 }

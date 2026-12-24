@@ -14,7 +14,9 @@ module rig.lockstep
 // its own thread, and checks each packet sent and line logged against the recording. Any
 // difference fails, with where it first was. Each session after the first carries on in the
 // world the one before left, the bots seeing 2 chunks further and starting from where they were,
-// so the chunks it parked part-way are made full (D683), and is replayed in turn (CAL-114).
+// so the chunks it parked part-way are made full (D683), and is replayed in turn (CAL-114). Once
+// the first bot is in, the console runs SEARCHES, `/locate`s whose answers and the chunks they read
+// come on whichever tick the clock has them on (CAL-3075).
 //
 // --world starts from a copy of a saved world instead of a new one. A replay's generator makes
 // again the chunks Calcite saved part-way just as it carried on from them, so only a world
@@ -184,6 +186,17 @@ fn call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
 // What the server logs as its host disables a plugin of the check's, and as a player joins.
 const DISABLED: str = "PLUGIN DISABLED: lockstep_"
 const JOINED: str = " logged in with entity id "
+// What a session with no plugins searches for, in chunks nobody saved: a structure, a tag's, one that
+// isn't in the source's dimension, a biome, and one asked for in another dimension. Each is answered
+// with FOUND and what it was for.
+const SEARCHES: [(str, str); 5] = [
+    ("locate structure minecraft:monument", "minecraft:monument"),
+    ("locate structure #minecraft:village", "#minecraft:village"),
+    ("locate structure minecraft:end_city", "minecraft:end_city"),
+    ("locate biome minecraft:cherry_grove", "minecraft:cherry_grove"),
+    ("execute in minecraft:the_nether run locate structure minecraft:bastion_remnant", "minecraft:bastion_remnant"),
+]
+const FOUND: str = "The nearest "
 const SPAWNING_IDS: [str; 2] = ["spawning_test", "spawning_wrap"]
 const SPAWNING_MARK: str = "] spawning op "
 const RAID_WAVE_MARK: str = "lockstep raid wave"
@@ -1258,9 +1271,10 @@ fn said(id: String) -> String {
 /// Whether a line of the server's is one a session checks for, or one saying why it failed: a
 /// player leaving, or joining, the host disabling a plugin (CAL-1696), a mob AI or combat layer
 /// saying it was called (CAL-1800, CAL-2186), the interceptions plugin's head turns, which come as
-/// bots see each other (CAL-2072), or any line naming the fake entity plugin (CAL-2075).
+/// bots see each other (CAL-2072), any line naming the fake entity plugin (CAL-2075), or a search's
+/// answer (CAL-3075).
 fn checked(line: String) -> bool {
-    return says_left(line) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(WHOLE_ID) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(SHIELD) or line.contains(SWEEP) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED) or line.contains(RAID_WAVE_MARK) or line.contains(PATH_MULTI)
+    return says_left(line) or line.contains(FOUND) or line.contains(JOINED) or line.contains(DISABLED) or line.contains(WHOLE_ID) or line.contains(ACTED) or line.contains(TICKED) or line.contains(HURT) or line.contains(HIT) or line.contains(ATTACK_STRENGTH) or line.contains(SHIELD) or line.contains(SWEEP) or line.contains(VIRTUAL_ID) or line.contains(VIRTUAL_SHOWED) or line.contains(HEARD) or line.contains(FLUID_TICK) or line.contains(FLUID_SPREAD) or line.contains(SPAWNING_MARK) or line.contains(MOVED) or line.contains(RANDOM_TICKED) or line.contains("trade offers drawn") or line.contains(POWER_MARK) or line.contains(PATH_FOUND) or line.contains(PATH_PRICED) or line.contains(RAID_WAVE_MARK) or line.contains(PATH_MULTI)
 }
 
 /// Keeps a line of the server's, so a failure can show the last of them, and every one a session
@@ -1368,11 +1382,11 @@ summon minecraft:zombie @-6@ -60 -4 {PersistenceRequired:1b}
 "#.replace("@-1@", "{x - 1}").replace("@0@", "{x}").replace("@1@", "{x + 1}").replace("@2@", "{x + 2}").replace("@3@", "{x + 3}").replace("@4@", "{x + 4}").replace("@-4@", "{x - 4}").replace("@6@", "{x + 6}").replace("@-6@", "{x - 6}")
 }
 
-/// Types `text` on the console of a regroup session's server.
+/// Types `text` on the console of a session's server.
 fn type_in(p: Child, text: String) {
     if let err(e) = p.write_text(text) {
         p.kill()
-        die("lockstep: writing to the regroup session's console: {e}")
+        die("lockstep: writing to the server's console: {e}")
     }
 }
 
@@ -1475,11 +1489,19 @@ fn record(server: String, swarm: String, world: String, args: Args, view: i64, p
     var regrouped = 0
     var regroup_built = 0usize
     var regroup_at = unsafe { Instant.now() }
+    let searches = calx == none and not args.regroup
+    var searching = false
     loop {
         if let _ = b.try_wait() {
             break
         }
         if let line = p.read_line(100) {
+            if searches and not searching and line.contains(JOINED) {
+                var asked = String()
+                for (command, _) in SEARCHES { asked.push_str("{command}\n") }
+                type_in(p, asked)
+                searching = true
+            }
             if args.combat and not combat_setup and line.contains("bot0[/") and line.contains(JOINED) {
                 // The sword charges fully even at ticker zero; the second pig is in sweep range
                 // of the primary target but has a different spawn position.
@@ -1623,6 +1645,15 @@ summon minecraft:villager 3.5 -60 12.5
         }
     }
     let got = b.wait()
+    if got.status.success() and searching {
+        for (_, of) in SEARCHES {
+            let mark = "{FOUND}{of}"
+            if not lines.any(|line| line.contains(mark)) and not read_until(p, mut lines, mark) {
+                p.kill()
+                die("lockstep: the search for {of} got no answer:\n{last(lines, 40)}")
+            }
+        }
+    }
     if got.status.success() and not mob_layers.is_empty() {
         if not mob_ready {
             p.kill()
