@@ -3194,3 +3194,20 @@ En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen 
 | `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
 | `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
 | `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
+
+## brew_mix
+
+Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
+| `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
+| `item` | `item` | nei | Stabelen. |
+| `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |

@@ -3194,3 +3194,20 @@ A command block, or a minecart with one, is about to run its command. Cancelling
 | `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
 | `name` | `str` | no | The name it goes by: its custom name, or `@`. |
 | `command` | `str` | yes | The command as it's written, with a `/` first or without. |
+
+## brew_mix
+
+Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `mix` | `str` | no | The mix's ID. Leave out those of other plugins. |
+| `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
+| `item` | `item` | no | The stack. |
+| `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |

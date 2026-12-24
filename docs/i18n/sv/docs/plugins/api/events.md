@@ -3194,3 +3194,20 @@ Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt komman
 | `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med ett kommandoblock. Valfritt. |
 | `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. |
 | `command` | `str` | ja | Kommandot som det är skrivet, med eller utan ett `/` först. |
+
+## brew_mix
+
+Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fick med `calcite:asks`. Ett svar gäller den sortens stapel i det stället i en sekund.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Bryggstället. |
+| `mix` | `str` | nej | Blandningens ID. Låt andra plugins blandningar vara. |
+| `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
+| `item` | `item` | nej | Stapeln. |
+| `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |

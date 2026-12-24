@@ -3194,3 +3194,20 @@ Um bloco de comando, ou um carrinho com um, está prestes a executar o comando d
 | `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
 | `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. |
 | `command` | `str` | sim | O comando como está escrito, com ou sem uma `/` na frente. |
+
+## brew_mix
+
+Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_mix_add` recebeu com `calcite:asks`. Uma resposta vale por um segundo para esse tipo de pilha nesse suporte.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O suporte de poções. |
+| `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
+| `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
+| `item` | `item` | não | A pilha. |
+| `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |

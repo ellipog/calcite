@@ -8,7 +8,7 @@ import jrt.atomics
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.blocking
 import jrt.cleaners
-import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_TASK, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
+import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_POOL, FORK_JOIN_TASK, FORK_THREAD, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
 import jrt.data.{Data}
 import jrt.exits
 import jrt.forks
@@ -68,7 +68,54 @@ fn main() {
     scopes(mut vm)
     cleaning(mut vm)
     leaving()
+    forking()
     println("threads: all passed")
+}
+
+// A plugin's factory for a `ForkJoinPool`: it has Java's own make the thread, and gives it a name.
+fn named_thread(vm: mut Vm, _factory: Ref, pool: Ref) -> Ref ! Thrown {
+    let thread = try pools.new_fork_thread(mut vm, NULL, pool)
+    assert(vm.is_a(thread, FORK_THREAD) and (try pools.fork_thread_pool(vm, thread)) == pool, "a thread of the pool's")
+    let place = try pools.fork_thread_place(vm, thread)
+    let name = vm.new_text("craft-worker-{place}")
+    vm.put_r(thread, jobs.THREAD_NAME, name)
+    return thread
+}
+
+// A `ForkJoinPool` with a factory and a handler of the plugin's, as LuckPerms and those after it have one.
+fn forking() {
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.hooks.run = run
+    vm.hooks.callable = call
+    vm.hooks.new_thread = new_thread
+    vm.hooks.new_fork_thread = named_thread
+    vm.hooks.uncaught = uncaught
+    vm.pausable = vm.hooks
+    let (factory, handler) = (work(mut vm, "factory"), work(mut vm, "handler"))
+    let (a, wrong, b) = (work(mut vm, "a"), work(mut vm, "throw x"), work(mut vm, "b"))
+    let pool = vm.new_object(FORK_JOIN_POOL)
+    pools.forks_init_whole(mut vm, pool, 1, factory, handler, true)!
+    pools.execute(mut vm, pool, a)!
+    pools.execute(mut vm, pool, wrong)!
+    pools.execute(mut vm, pool, b)!
+    var said: List<String> = []
+    for _ in 0..4 {
+        let now = tick(mut vm)
+        if not now.is_empty() {
+            said.push(now)
+        }
+    }
+    is(said.join("|"), "craft-worker-0: a|craft-worker-0: throw x|craft-worker-0: handled java.lang.RuntimeException: throw x|craft-worker-0: b")
+    assert(pools.fork_factory(mut vm, pool)! == factory and pools.fork_handler(vm, pool)! == handler, "what it was given")
+    // Java's own names count these pools apart from the others.
+    _ = pools.pool_fixed(mut vm, 1)!
+    let second = vm.new_object(FORK_JOIN_POOL)
+    pools.forks_init_sized(mut vm, second, 1)!
+    pools.execute(mut vm, second, a)!
+    is(tick(mut vm), "ForkJoinPool-2-worker-1: a")
+    assert(pools.fork_factory(mut vm, second)! == pools.usual_fork_factory(mut vm), "Java's own factory")
+    if let err(e) = pools.forks_init_whole(mut vm, second, 1, NULL, handler, true) { is(vm.class_name(vm.class_at(vm.caught(e))), "java.lang.NullPointerException") } else { panic("a pool without a factory") }
 }
 
 // `System.exit` ends the thread that calls it, and nobody's told of anything it threw. The server is asked to stop once,

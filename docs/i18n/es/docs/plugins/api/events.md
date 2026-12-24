@@ -3194,3 +3194,20 @@ Un bloque de comandos, o una vagoneta con uno, está a punto de ejecutar su coma
 | `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con bloque de comandos. Opcional. |
 | `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. |
 | `command` | `str` | sí | El comando tal como está escrito, con o sin una `/` delante. |
+
+## brew_mix
+
+Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix_add` recibió con `calcite:asks`. Una respuesta vale un segundo para ese tipo de pila en ese soporte.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El soporte para pociones. |
+| `mix` | `str` | no | El ID de la mezcla. Deja sin tocar las de otros plugins. |
+| `ingredient` | `bool` | no | Si está en la casilla del ingrediente y no en una de las botellas. |
+| `item` | `item` | no | La pila. |
+| `takes` | `bool` | sí | Si la mezcla la acepta. Al principio es falso. |
