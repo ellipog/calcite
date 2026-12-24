@@ -122,6 +122,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `max-world-size`, the world border | The world border |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Their chunks again, nearest first, as much data as when they join. With `hide-ores-decoys` on every hot restart does this, as each process places its own decoys |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
+| The channels plugins register | The new list |
 | Anything else in game | The tab list, time, weather, spawn point, tick rate, health, experience, effects, attributes, boss bars, commands and inventory are sent again |
 
 These tell clients nothing and apply from the new process's start: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; the listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; and every setting in calcite.properties that this section's other tables don't name. `crash-guard` and `crash-keep-players` are read only when the process you started starts, so a restart doesn't change them.
@@ -149,6 +150,8 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 | The dimensions, as a data pack that adds or removes one |
 | The registries, as a data pack that changes a painting variant, a biome or a dimension type, or a new build with other registries |
 | The enabled features, as a feature pack |
+| The blocks, items, entities and so on that plugins register, as with a plugin added, removed or updated |
+| A data pack's registry that a plugin sends to clients with its mod |
 | `level-name`, another world |
 | Something the old build told clients that this build doesn't know of |
 
@@ -448,6 +451,7 @@ Some panics fail only the one thing they were in, and the server goes on. That's
 | Encoding packets for a player | That player's connection is closed |
 | Parsing a command | The sender gets "An unexpected error occurred while trying to execute that command" |
 | Lighting chunks | The dimension's light starts again and lights every loaded chunk anew; until then chunks keep the light they had. Chunks saved in between are saved unlit, and are lit again when they next load. |
+| Asking plugins about a hit or a heal during a plugin's [live call](plugins/live-instance.md) | The hit or the heal goes on as if no plugin had been asked |
 
 Each writes a report to `crash-reports/contained-<time>-<where>.txt`, or for a chunk to `debug/`, and logs where it is. More than 20 of them in a minute in one place is a crash, or more than 3 in light. A panic anywhere else is a crash.
 

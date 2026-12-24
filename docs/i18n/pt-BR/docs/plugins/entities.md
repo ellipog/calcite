@@ -5,7 +5,7 @@ description: Como ler a posição, o movimento e o estado das entidades, e criá
 
 # Entidades
 
-Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região.
+Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região. Uma [instância live](live-instance.md#entities) tem chamadas próprias, para qualquer entidade do servidor.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.21")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -197,7 +197,7 @@ Estas são para qualquer entidade:
 | `pickup` | Mostra ela pegando um item, que fica onde está. | `entity`, o item, e `amount`. |
 | `shear` | Tosquia um mob, que solta o que soltaria. | |
 | `zombify` | Transforma um aldeão em aldeão zumbi. Responde o `uuid` dele. | |
-| `trades` | Muda o que um aldeão vende. Responde `added`, quantas trocas ele ganhou. | `do`, que é `restock`, `demand` para só recalcular os preços, `add` ou `levels`, e `amount`, quantas trocas do nível ou quantos níveis ele sobe. |
+| `trades` | Muda o que um aldeão vende. Responde `added`, quantas trocas ele ganhou. | `do`, que é `restock`, `demand` para só recalcular os preços, `add` ou `levels`, e `amount`, quantas trocas do nível ou quantos níveis ele sobe. `make` faz um aldeão ou um vendedor ambulante a quem ninguém perguntou ainda criar já o que vende, e `added` é quantas trocas são. |
 | `memory` | Faz o cérebro de um mob que tenha um lembrar algo para sempre, ou esquecer. | `name`, como `minecraft:home`, e `value` como os dados salvos têm, ou nada para esquecer. |
 | `goals_out` | Tira objetivos de um mob enquanto ele estiver carregado: os de um `name`, os que usam um dos `controls`, ou todos. | `name`, como em `get_goals`, e `controls`: 1 mover-se, 2 olhar, 4 pular e 8 o alvo, somados. |
 | `goal` | Guarda um lugar entre os objetivos de um mob para um que o próprio plugin executa. Enquanto ele quer executar (`wants`) e tem os seus controles, nenhum objetivo com número de `priority` maior os recebe. | `id`, um número escolhido pelo plugin, `priority`, `controls` e `wants`. `gone` abre mão do lugar. |
