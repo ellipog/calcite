@@ -445,11 +445,11 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 
 ## entity_death
 
-A mob died.
+A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drops (added in Calcite 1.21). By then its killer has the credit, and a raider has left its raid.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | no | `core` |
+| 26 | 1.0 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -461,6 +461,7 @@ A mob died.
 | `source` | [`handle:registry_entry`](README.md#handles) | no | Damage type that killed the victim, when known. Optional. |
 | `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
+| `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.21. Optional. |
 
 ## entity_heal
 
@@ -850,11 +851,11 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 
 ## player_death
 
-A player died, after Curse of Vanishing items are gone and before anything drops. With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Separate loot tables aren't in `drops`.
+A player is dying, before anybody's told and before anything drops. Cancelling keeps them alive with `revive` health, and nothing else of it happens (added in Calcite 1.21). With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Items with Curse of Vanishing and separate loot tables aren't in `drops`.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | no | `core` |
+| 53 | 1.0 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -867,6 +868,16 @@ A player died, after Curse of Vanishing items are gone and before anything drops
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
 | `killer` | [`handle:player`](README.md#handles) | no | Connected player credited for the kill, if any. Optional. |
 | `weapon` | `item` | no | The credited player's weapon at death, as a snapshot. Optional. |
+| `message` | `text` | yes | What everyone is told and the death screen shows. Left out, nobody's told and the screen gives no reason. Added in Calcite 1.21. Optional. |
+| `screen_message` | `text` | yes | What the death screen shows instead of `message`. Added in Calcite 1.21. Optional. |
+| `show_messages` | `bool` | yes | Whether `message` is shown at all, as `showDeathMessages` says unless a handler changes it. Added in Calcite 1.21. Optional. |
+| `keep_inventory` | `bool` | yes | Whether they keep what they carry, as `keepInventory` says unless a handler changes it. `drops` drops either way. Added in Calcite 1.21. Optional. |
+| `keep_level` | `bool` | yes | Whether they keep their experience, as `keepInventory` says unless a handler changes it. `xp` drops either way. Added in Calcite 1.21. Optional. |
+| `keep_items` | `list:item` | yes | Items they're left with when they lose the rest. Take them out of `drops`, or there are two of each. Added in Calcite 1.21. Optional. |
+| `respawn_xp` | `i32` | yes | Experience points they get when they respawn, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
+| `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
+| `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
+| `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.21. Optional. |
 
 ## player_swing
 
@@ -3329,6 +3340,20 @@ A player clicked an entity the server doesn't have, such as one a plugin only se
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand they used it with. Missing for a hit. Optional. |
 | `at` | `vec3` | no | Where they clicked, relative to the entity. Missing for a hit. Optional. |
 
+## mob_totem
+
+A mob is about to die, unless a totem of undying saves it. Fired whether or not it holds one, but not for what a totem never saves from, such as the void and `/kill`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 233 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the totem, left out where neither does. Optional. |
+| `saves` | `bool` | yes | Whether it lives, which uses the totem up. A handler can save it without one too. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.
@@ -3414,6 +3439,237 @@ A command block, or a minecart with one, is about to run its command. Cancelling
 | `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
 | `name` | `str` | no | The name it goes by: its custom name, or `@`. |
 | `command` | `str` | yes | The command as it's written, with a `/` first or without. |
+
+## block_shear
+
+A player is about to use shears on a block: to carve a pumpkin, take honeycomb from a hive, or stop a plant from growing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 280 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block. |
+| `item` | `item` | no | The shears. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds them. |
+| `items` | `list:item` | yes | What drops. |
+
+## structure_locate
+
+The server is about to look for the nearest structure, for a command, a dolphin or an eye of ender. Cancelling finds nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 281 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `from` | `block_pos` | no | Where it looks from. |
+| `structures` | `list:str` | yes | The structures it looks for, as a list of IDs. |
+| `radius` | `i32` | yes | How far out it looks, in cells of the structures' placement, each as wide as their `spacing`. A command goes on past it unless it's changed. |
+| `found` | `nbt` | yes | An answer that's taken without looking: `structure`, and `pos` as three ints. Optional. |
+
+## difficulty_change
+
+The difficulty changed. It fires for every world.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 282 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `difficulty` | `i32` | no | The difficulty: 0 peaceful, 1 easy, 2 normal, 3 hard. |
+| `reason` | `str` | no | `command`, `player` for an operator's own menu, or `plugin`. |
+| `actor` | `nbt` | no | Whoever changed it, as a compound with the `uuid` as four ints. Optional. |
+
+## beacon_change
+
+A player is about to pay a beacon for the effects it gives. Cancelling leaves the beacon and the payment as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 283 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The beacon. |
+| `primary` | `str` | yes | The first effect, such as `minecraft:speed`, or empty for none. |
+| `secondary` | `str` | yes | The second effect, or empty for none. |
+| `consume` | `bool` | yes | Whether the payment is used up. |
+
+## raid_change
+
+A raid is about to start or to get worse, sent a wave, or ended. Cancelling only does something for the first, and leaves the player without the raid omen.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 284 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `what` | `str` | no | `trigger` for a player's raid omen, `wave`, `finish` for one that's won or lost, or `stop` for one that's over and goes. |
+| `raid` | `nbt` | no | The raid, as `raids` of `world_look` has it. |
+| `reason` | `str` | no | Why it stops: `peace`, `timeout`, `finished`, `unspawnable`, `not_in_village` or `rule` for the game rule. Empty for the others. |
+| `actor` | `nbt` | no | The player with the omen, as a compound with the `uuid` as four ints. Optional. |
+| `raiders` | [`list:handle:entity`](README.md#handles) | no | The raiders of the wave. Optional. |
+| `leader` | [`handle:entity`](README.md#handles) | no | Which of them carries the banner. Optional. |
+| `winners` | `nbt` | no | The players who won it, as a list of UUIDs, each four ints. Empty for a raid that's lost. Optional. |
+
+## border_change
+
+A command or a plugin is about to change a world's border, or the border is done growing or shrinking. Cancelling the first two leaves it as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 285 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `what` | `str` | no | `size`, `center`, or `finish` as it's done. |
+| `was` | `f64` | no | How wide it is now, or was before it moved. |
+| `size` | `f64` | yes | How wide it becomes. Kept between 1 and 59999968. |
+| `ticks` | `i64` | yes | Over how many ticks, or 0 at once. |
+| `from` | `vec3` | no | Its center now, with a `y` of 0. |
+| `to` | `vec3` | yes | The center it gets. |
+
+## beacon_effect
+
+A beacon is about to give a player an effect, as it does every four seconds.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 286 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The beacon. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | `nbt` | yes | The effect, as an entity's saved data has one: `id`, `amplifier`, `duration`, `ambient`, `show_particles` and `show_icon`. |
+| `primary` | `bool` | no | Whether it's the beacon's first effect, not its second. |
+
+## anvil_damage
+
+An anvil is about to be worn by what a player did on it. Cancelling leaves it as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 287 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The anvil. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. Air where it breaks. |
+
+## target_hit
+
+Something thrown or shot hit a target block, which is about to give its signal. Cancelling keeps it silent.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 288 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The target. |
+| `entity` | [`handle:entity`](README.md#handles) | no | What hit it. |
+| `side` | [`enum:Face`](types.md#face) | no | The side it hit. |
+| `signal` | `i32` | yes | How strong the signal is, from 0 to 15. |
+
+## vault_change
+
+A vault is about to change its state or to show another item. Cancelling leaves it as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 289 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The vault. |
+| `what` | `str` | no | `state` or `display`. |
+| `was` | `str` | no | Its state now, such as `inactive`. |
+| `state` | `str` | no | The state it gets. |
+| `item` | `item` | yes | The item it's about to show. Optional. |
+| `actor` | `nbt` | no | The player who put their key in, as a compound with the `uuid` as four ints. Optional. |
+
+## block_loot
+
+The loot that a vault or a trial spawner gives was drawn, and is about to come out. Cancelling leaves nothing of it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 290 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `table` | `str` | no | The loot table, such as `minecraft:chests/trial_chambers/reward`. |
+| `items` | `list:item` | yes | What came of it. |
+| `actor` | `nbt` | no | The player who opened a vault, as a compound with the `uuid` as four ints. Optional. |
+
+## block_hears
+
+A game event reaches a sculk sensor, a shrieker, a warden or an allay that isn't busy with another. It fires before a wall between them is looked for.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 291 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The sensor or the shrieker, or the block a warden's or an allay's eyes are in. |
+| `event` | `str` | no | The game event, such as `minecraft:step`. |
+| `hears` | `bool` | yes | Whether it hears it. |
+| `actor` | `nbt` | no | Whoever made it, as a compound with the `uuid` as four ints. Optional. |
+
+## lock_check
+
+A player is about to open a block that can have a lock, such as a chest, a furnace or a beacon. It fires before its lock and the item they hold are looked at, once for each half of a large chest.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 292 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The container. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | yes | What's tried as the key, where it has a lock. Optional. |
+| `result` | `i32` | yes | Whether it opens: 0 by its lock and the key, 1 in any case, 2 not at all. |
+| `message` | `text` | yes | The text they get where it stays shut, or none. Optional. |
+| `sound` | `str` | yes | The sound they hear then, or empty for none. |
+
+## egg_form
+
+The dragon egg is about to appear, as the first dragon dies.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 293 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The place. |
+| `was` | `u32` | no | The runtime block-state ID it has now. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
 
 ## brew_mix
 

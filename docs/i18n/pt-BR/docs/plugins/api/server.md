@@ -258,7 +258,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## server_settings
 
-As configurações com que o servidor roda agora, pelos nomes em `server.properties`. Um comando ou a API de gerenciamento pode ter mudado alguma desde que o servidor iniciou.
+As configurações com que o servidor roda agora, pelos nomes em `server.properties`. Um comando ou a API de gerenciamento pode ter mudado alguma desde que o servidor iniciou. Estão todas as que o vanilla conhece, menos senhas, chaves e afins.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
