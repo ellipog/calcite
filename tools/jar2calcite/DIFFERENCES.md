@@ -122,6 +122,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | A thread that was started has begun by the time its starter has done some milliseconds of work, and waits where it waits. | It hasn't begun until its starter waits or is done. If the starter closes what the thread is to wait for in the same call, the thread finds it closed. Only a `WatchService` without a folder waits for threads that were started a lot of work before, as WorldEdit's do. | Knowing how much time has passed in the middle of a call, which a plugin can't, since a recording has to replay the same (D2961). |
+| `PipedInputStream` holds 1,024 bytes, or as many as its maker says, and whoever writes more waits until some are read. | It gets larger instead, so nobody waits to write. | Nothing planned: a plugin that writes and reads on one thread would stand still for good. |
 
 ## Files
 
@@ -147,6 +148,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `Currency.getDisplayName(Locale)` gives names in about 200 languages. | In 23 of them, English among them. For another it's the English name. | The rest of CLDR's names. |
 | `Chronology` has five calendars: ISO's, the Hijrah one, the Japanese, the Minguo and the Thai Buddhist. | Only ISO's, which is the one all dates have unless a plugin asks for another. `Chronology.of("Japanese")` throws a `DateTimeException`, and the converter lists `getAvailableChronologies()` as missing. | The four calendars, with their dates and eras. |
 | A `KeyStore` can hold a `SecretKey` and write it to a file. | `store` writes RSA keys and certificates. With another kind of key in it, it throws a `NoSuchMethodError` that says which. | The form Java's files have those in. |
+| Keys can be agreed on and made with X25519 and X448, and made and signed with Ed25519, Ed448 and DSA. | They can with secp256r1, secp384r1, secp521r1 and RSA, and agreed on by Diffie-Hellman. For another it's a `NoSuchMethodError` that says which. An SSH client in a plugin goes on to one of the curves that are there: JSch's copies files to today's OpenSSH that way. | Each of them written from its RFC. |
+| Diffie-Hellman's `KeyPairGenerator.initialize(int)` takes sizes from 512 bits up. | 2048, 3072, 4096, 6144 and 8192, with the primes of RFC 7919. Any prime from 512 bits up can be given with a `DHParameterSpec`. | A recording of which primes Java has for the others. |
 
 ## Random numbers
 
@@ -208,8 +211,6 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A client that has closed its half of a connection still gets its answer. | It doesn't: the connection counts as closed. Browsers, game clients and `curl` don't do that. | A half-closed connection in Calx's `std.net`. |
 | `ServerSocket` throws as soon as a port is taken. | The same, but while a plugin is reloaded or after a hot restart the server only opens the port once the new version has taken over. Then the first `accept` throws, and an `HttpServer` says so in the log. | Knowing sooner whether the port will be free. |
 | `HttpsServer` serves HTTPS. | `HttpsServer.create` throws an `IOException` that says so. A plain `HttpServer` works, and a proxy in front of it can have the certificate. | A plugin's certificate handed to the server, whose TLS then has it. |
-| `HttpServer` closes the connection when a body in chunks has an extension behind a chunk's size or a header after the last chunk. Which of the two it is hasn't been recorded. | It takes both. For all else that was asked, about 60 requests, the answers were the same as Java's to the byte. | A recording with each by itself. |
-| `HttpServer` keeps the start of an answer until there's enough of it, and one that breaks off before that is never seen. | The same, with 8 KiB for enough. How much Java keeps hasn't been recorded. | A recording of answers of several sizes. |
 | `supportedOptions()` of a channel has 14 options on Linux, among them how often the system asks whether the other side is still there. | It has eight, and three for a `ServerSocketChannel`. | The rest, which the server would have to set. |
 
 ## Arguments of commands
@@ -249,7 +250,7 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | --- | --- | --- |
 | A block that a plugin sets in steps, as WorldEdit does, has its neighbors and their shapes changed in the middle of the plugin's call, by the step that asks for it. | They change once the call is over, all with the block's last state. A block that the plugin reads later in the same call is still as it was before its neighbors heard. | Letting the server do redstone and the like in the middle of a call of a plugin. |
 | `Block.updateFromNeighbourShapes` works out which shape a block would take before it's set. WorldEdit calls it if somebody switches its side effect `validation` on, which is off at first. | It throws. | A function of the server that shapes a block without setting it. |
-| A `LevelChunkSection` of a loaded chunk can be written to, past light, clients and neighbors. | It can be read, and writing throws. Setting through the chunk or the level works. | Nothing planned: the players wouldn't see it on Paper either until they come back. |
+| Blocks written into the `LevelChunkSection` of a loaded chunk have no light and no height maps until the plugin updates both, and `read`, `write` and `maybeHas` work on one. | They have both at once, and clients see them once the chunk is sent again, as on Paper. Those three methods throw. | Nothing planned. |
 | An item can be used on a block with no player there, as by WorldEdit's `//brush apply` with an item. | It throws. | A function of the server that uses an item for a plugin. |
 | A chunk can be made again beside the world, up to the step that's asked for, as for WorldEdit's `//regen`. Any seed, generator and biome provider will do. | It comes finished, so a tree that reaches in from the chunk beside it is whole. Another seed than the world's throws, and so does a world whose terrain a plugin makes. | A step to stop at, a seed and the plugin's own generator, for a world that's opened like another. |
 | The loop of a level's chunk source can wait for its chunks as long as they take. | The server waits at most 15 seconds a tick for the chunks of plugins. Past that the chunks that aren't there count as failed, as they may in WorldEdit's `//regen` of a very large selection, which then stops. | Nothing planned: the players would be thrown out. |
