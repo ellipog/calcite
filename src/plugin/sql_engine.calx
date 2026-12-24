@@ -38,6 +38,7 @@ import std.bytes.{f64_le, find, find_byte, i64_le, put_f64_le, put_i64_le, put_u
 
 import std.env.{os}
 import std.fs.{remove_file}
+import std.net.{Waker}
 import std.sqlite.{version}
 import std.thread.{Task, set_name, sleep}
 
@@ -399,7 +400,7 @@ impl Base {
     fn has(self, file: String) -> bool { return self.files().any(|f| is_same(f, file)) }
 
     // Has its own thread do this, which is made the first time.
-    fn give(mut self, what: own Slow) {
+    fn give(mut self, what: own Slow, wakes: Waker? = none) {
         if self.desk == 0 {
             let jobs = Receiver<Work>()
             let done = Receiver<Came>()
@@ -411,7 +412,7 @@ impl Base {
         var desk = unsafe { desk_at(self.desk) }
         if let jobs = mut desk.value.jobs {
             _ = unsafe { calcite_sqlite_left(1, 1) }
-            jobs.send(Work { line: self.line(), what: what })
+            jobs.send(Work { line: self.line(), what: what, wakes: wakes })
         }
         unsafe { _ = desk.into_ptr() }
     }
@@ -483,6 +484,8 @@ enum Slow {
 struct Work {
     line: Line
     what: Slow
+    // Who's waiting for it between two ticks (D2960).
+    wakes: Waker?
 }
 
 // What came of it: the reply, or none where the values didn't read, and how long it took. Or the copy.
@@ -518,6 +521,7 @@ impl Task for Clerk {
             }
             came.took = unsafe { cx_clock_ns() }.saturating_sub(began)
             me.back.send(came)
+            if let w = work.wakes { w.wake() }
         }
     }
 }
@@ -584,6 +588,23 @@ impl Engine {
         let is = open.value.is_moment(ask, may)
         unsafe { _ = open.into_ptr() }
         return is
+    }
+
+    /// Has `waker` woken from now on whenever a call off the tick is done, for `takes_news` (D2960).
+    pub fn wake_on(self, waker: Waker) {
+        let k = self.keeper else return
+        var open = unsafe { open_at(k.value.open) }
+        open.value.wakes = some(waker)
+        unsafe { _ = open.into_ptr() }
+    }
+
+    /// Whether a call that went on off the tick is done since this was last asked, or something else was.
+    pub fn takes_news(self) -> bool {
+        let k = self.keeper else return false
+        var open = unsafe { open_at(k.value.open) }
+        let any = open.value.takes_news()
+        unsafe { _ = open.into_ptr() }
+        return any
     }
 
     /// Closes every database, with what's left of their statements, once what's off the tick is done. A
@@ -716,6 +737,8 @@ struct Open {
     // How many calls there were of its connections, and the one whose database is being copied, or 0.
     asked: u64 = 0
     copies: u32 = 0
+    // What's woken when a call off the tick is done.
+    wakes: Waker? = none
 }
 
 /// What the call was given isn't there, or there's no room for more: no fault of SQLite's.
@@ -983,11 +1006,12 @@ impl Open {
     // Has a connection's own thread do this, and gives the reply if it's there in `ns` nanoseconds.
     fn hand_over(mut self, id: u32, statement: u32, what: own Slow, ns: u64) -> List<u8> ! Trouble {
         var soon: Came? = none
+        let wakes = self.wakes
         if let base = mut self.bases.find(id) {
             base.cells[CELL_DEADLINE] = 0
             base.cells[CELL_ASKED] = 0
             base.waits = Waits.AtDesk
-            base.give(what)
+            base.give(what, wakes)
             if ns > 0 {
                 var desk = unsafe { desk_at(base.desk) }
                 soon = unsafe { desk.value.done.wait_for(ns) }
@@ -1007,6 +1031,20 @@ impl Open {
         if let b = mut self.bases.find(id) { b.away = call }
         self.calls.insert(call, Call { base: id, statement: statement })
         return under_way(call)
+    }
+
+    // Takes in what the connections' threads have done, and says whether there was any for the plugin.
+    fn takes_news(mut self) -> bool {
+        var busy = List<u32>()
+        for (id, b) in self.bases {
+            if b.away != 0 and b.away != COPIES { busy.push(id) }
+        }
+        var any = false
+        for id in busy {
+            self.take_in(id, false)
+            if let b = self.bases.find(id) { any = any or b.away == 0 }
+        }
+        return any
     }
 
     // Takes in what a connection's thread has done, waiting for it if it's to.

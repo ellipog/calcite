@@ -306,7 +306,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | `menu_set_title`、`menu_refresh` | タイトルを変えます。また、中身をすべてプレイヤーに送り直します。 |
 | `menu_property`、`menu_set_property` | 金床のコストなど、メニューが表示する数値。 |
 | `menu_set_offers` | プラグインが開いた商人のメニューで売るもの。 |
-| `inventory_find`、`inventory_read` | インベントリを持つものすべてのインベントリと、その全スロットを1回で読む呼び出し。 |
+| `inventory_find`、`inventory_read` | インベントリを持つものすべてのインベントリと、その全スロットを1回で読む呼び出し。同じ呼び出しで置いたコンテナーにもアイテムを入れられます。 |
 | `container_revision` | プラグインのコンテナが前に見たときから変わったかどうか。 |
 | `player_select_slot` | プレイヤーにホットバーの別のスロットを持たせます。 |
 | `player_cooldown`、`player_set_cooldown` | プレイヤーがアイテムをまた使えるようになるまでの時間。 |

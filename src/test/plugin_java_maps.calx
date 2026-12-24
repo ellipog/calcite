@@ -1,0 +1,174 @@
+/// Maps a converted plugin draws, loot it rolls and structures it copies, on a live server (CAL-2835). Paper
+/// 26.4.1 told of a new map and of loot a plugin fills in with the same words. The plugin is lines of a little
+/// Java, which `test.support.java_lines` makes a jar of, and its renderer is a class of its own beside them.
+module test.plugin_java_maps
+
+import protocol.play.{ClientboundMapItemData}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+known class probe/Painter org/bukkit/map/MapRenderer
+known probe/Painter.<init>()V
+known org/bukkit/map/MapView.getRenderers()Ljava/util/List;
+known org/bukkit/map/MapView.addRenderer(Lorg/bukkit/map/MapRenderer;)V
+known org/bukkit/map/MapView.removeRenderer(Lorg/bukkit/map/MapRenderer;)Z
+known org/bukkit/map/MapView.isVirtual()Z
+known org/bukkit/map/MapView.getId()I
+field World world
+field MapView view
+field ItemStack paper
+field MapMeta meta
+field LootContext context
+field Inventory box
+field Structure pair
+enable
+  world = getServer().getWorlds().get(0) as World
+on MapInitializeEvent
+  log "new", e.getMap().getRenderers().size(), e.isAsynchronous()
+on LootGenerateEvent
+  log "loot", e.getLootTable().getKey(), e.isPlugin(), e.getEntity(), e.getLoot().isEmpty()
+  e.setLoot(Collections.singletonList(new ItemStack(Material.DIAMOND, 3)))
+command draw
+  view = getServer().createMap(world)
+  for MapRenderer old : view.getRenderers()
+    log view.removeRenderer(old)
+  end
+  view.addRenderer(new Painter())
+  log view.isVirtual(), view.getRenderers().size(), getServer().getMap(view.getId()).equals(view)
+  paper = new ItemStack(Material.FILLED_MAP)
+  meta = paper.getItemMeta() as MapMeta
+  meta.setMapView(view)
+  paper.setItemMeta(meta)
+  ((sender as Player).getInventory() as PlayerInventory).setItemInMainHand(paper)
+command roll
+  context = new LootContext$Builder(new Location(world, 8.0, 100.0, 8.0)).build()
+  log LootTables.SIMPLE_DUNGEON.getLootTable().populateLoot(new Random(5L), context).toString().equals(LootTables.SIMPLE_DUNGEON.getLootTable().populateLoot(new Random(5L), context).toString())
+  box = (world.getBlockAt(8, 100, 8).getState() as Chest).getInventory()
+  LootTables.SIMPLE_DUNGEON.getLootTable().fillInventory(box, new Random(5L), context)
+  log box.contains(Material.DIAMOND, 3)
+command copy
+  pair = getServer().getStructureManager().createStructure()
+  pair.fill(new Location(world, 4.0, 100.0, 4.0), new BlockVector(2, 1, 1), false)
+  log pair.getSize().getBlockX(), pair.getSize().getBlockY(), pair.getSize().getBlockZ(), pair.getPaletteCount(), (pair.getPalettes().get(0) as Palette).getBlockCount(), pair.getEntityCount()
+  getServer().getStructureManager().registerStructure(new NamespacedKey("a", "pair"), pair)
+  pair = getServer().getStructureManager().getStructure(new NamespacedKey("a", "pair"))
+  pair.place(new Location(world, 4.0, 102.0, 4.0), false, StructureRotation.CLOCKWISE_90, Mirror.NONE, 0, 1.0f, new Random(1L))
+"#
+
+/// Three points, one of them in the last corner.
+const PAINTER: str = #"
+class probe/Painter extends org/bukkit/map/MapRenderer
+version 49
+method <init> ()V public
+aload_0
+iconst_0
+invokespecial org/bukkit/map/MapRenderer.<init> (Z)V
+return
+end
+method render (Lorg/bukkit/map/MapView;Lorg/bukkit/map/MapCanvas;Lorg/bukkit/entity/Player;)V public
+aload_2
+bipush 5
+bipush 6
+bipush 34
+invokeinterface org/bukkit/map/MapCanvas.setPixel (IIB)V
+aload_2
+bipush 7
+bipush 9
+bipush 18
+invokeinterface org/bukkit/map/MapCanvas.setPixel (IIB)V
+aload_2
+bipush 127
+bipush 127
+bipush 50
+invokeinterface org/bukkit/map/MapCanvas.setPixel (IIB)V
+return
+end
+endclass
+"#
+
+/// What the plugin logged since the last look.
+fn said(s: mut Server, what: str) -> List<String> {
+    s.listen()
+    assert(s.faults.is_empty(), "{what}: faults: {s.faults}")
+    let got = s.log.map(|l| l.trim_prefix("[maps] ").copy())
+    s.log.clear()
+    return got
+}
+
+fn is_said(s: mut Server, what: str, want: List<str>) {
+    let got = said(mut s, what)
+    s.want(got == want.map(|w| String(w)), "{what}: {got}, not {want}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Maps.jar")
+    write(jar, jar_of("{class_text("Maps", PLUGIN)}{PAINTER}"))!
+    let told = convert(calx, [jar], join(plugins, "maps.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamerule spawn_mobs false", "gamemode creative Ann", "fill 0 99 0 12 99 12 stone", "fill 0 100 0 12 104 12 air", "tp Ann 1.5 100 1.5 0 0"] {
+        s.rig.console(line)
+    }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    _ = said(mut s, "before")
+
+    // The points a renderer draws reach whoever holds the map, and nothing else is on it.
+    _ = s.sent(ann)
+    _ = s.run(ann, "draw")
+    s.rig.tick_n(10)
+    is_said(mut s, "draw", ["new 1 false", "true", "true 1 true"])
+    var points: List<String> = []
+    for (name, body) in s.sent(ann) {
+        if name != "map_item_data" { continue }
+        var r = Reader.new(body.copy())
+        let map = ClientboundMapItemData.read(mut r)!
+        let wide = usize(map.patch.width)
+        for i in 0..map.patch.colors.len() {
+            if map.patch.colors[i] == 0 { continue }
+            let point = "{usize(map.patch.x) + i % wide} {usize(map.patch.y) + i / wide} {map.patch.colors[i]}"
+            if not points.contains(point) { points.push(point) }
+        }
+    }
+    s.want(points.join(", ") == "5 6 34, 7 9 18, 127 127 50", "the map has {points}")
+
+    // The same seed rolls the same loot, and a plugin that hears of loot can change it.
+    s.rig.console("setblock 8 100 8 chest")
+    s.rig.tick_n(1)
+    _ = s.run(ann, "roll")
+    is_said(mut s, "roll", ["true", "loot minecraft:chests/simple_dungeon true null false", "true"])
+
+    // Two blocks copied, and placed again a quarter turn on.
+    s.rig.console("setblock 4 100 4 gold_block")
+    s.rig.console("setblock 5 100 4 iron_block")
+    s.rig.tick_n(1)
+    _ = s.run(ann, "copy")
+    is_said(mut s, "copy", ["2 1 1 1 2 0"])
+    for (place, block) in [("4 102 4", "gold_block"), ("4 102 5", "iron_block"), ("5 102 4", "air")] {
+        let there = answer_fast(mut s.rig, "execute if block {place} {block}")
+        s.want(there.contains("passed"), "{place} isn't {block}: {there}")
+    }
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

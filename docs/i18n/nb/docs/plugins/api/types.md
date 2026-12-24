@@ -273,6 +273,7 @@ Typer asynkrone sockets.
 | `tcp` | 0 | En TCP-tilkobling. |
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-tilkobling. |
+| `tls` | 3 | En TCP-tilkobling kryptert med TLS, til en server som alltid får sertifikatet sitt kontrollert. Sertifikater i PEM etter et linjeskift i adressen brukes i stedet for systemets. |
 
 ### ProtocolState
 
@@ -328,6 +329,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
 | `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
 | `live` | 15 | Et kall til pluginens live-instans. Målet er en `LiveCall`, og inndataene er det som står under det kallet. |
+| `between` | 16 | Serveren har tid mellom to tick, og noe kom av pluginens operasjoner eller den ba om dette kallet med `between_ask`. Bare for en plugin med `between_ticks = true` i `plugin.toml`. Målet er 0, og det er ingen inndata. Det som kom, ble levert rett før, hvert resultat til sin callback. `between_left` sier hvor mye lenger kallet kan vare. |
 
 ### LiveCall
 

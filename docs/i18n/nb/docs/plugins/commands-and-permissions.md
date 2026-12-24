@@ -246,11 +246,22 @@ En `PermissionDefault` avgjør hvem som har noden som standard.
 | `default: Access.Op, level: n` | `op_level_1` til `op_level_4` | Operatører fra og med nivå `n`. Utelater du `level`, brukes 1. |
 | `default: Access.Nobody` | `nobody` | Ingen før en tillatelsesleverandør gir tilgang. |
 
-En plugin som tar rollen som tillatelsesleverandør, kan gi eller nekte enhver spiller tilgang til enhver node. Tar den ikke stilling, gjelder standarden. Se [Leverandører](providers.md). Bare operatører på nivå 4 har noder som ingen plugin har registrert.
+En plugin som tar rollen som tillatelsesleverandør, kan gi eller nekte enhver spiller tilgang til enhver node. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder. Tar den ikke stilling, gjelder standarden. Se [Leverandører](providers.md). Bare operatører på nivå 4 har noder som ingen plugin har registrert.
 
 En kommando med `requires` utelates fra treet som sendes til en spiller uten noden, og spilleren kan ikke kjøre den. Serveren sender et nytt tre når tilgangen endres. Det skjer når en node registreres, når en plugin lastes inn eller ut, når en tillatelsesleverandør melder fra med `permission_invalidate` eller når operatørnivået endres. Konsollen og RCON kan kjøre alle globale kommandoer uansett node, men ingen regionkommandoer.
 
 Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samme node for samme spiller igjen.
+
+### Minecrafts kommandoer {#minecrafts-commands}
+
+En plugin med `player_admin` kan også bruke `player_set_permissions` til å gi spillere Minecrafts egne kommandoer, og til å ta fra dem de kommandoene alle har. Nodene heter det samme som i Paper: `minecraft.command.` og kommandoen, for eksempel `minecraft.command.time`. Det gjelder også `minecraft.command.op`. Den som får den, kan kjøre `/op` og gjøre seg selv til operatør. Gi bare `player_admin` til plugins du stoler på med det. Som standard holder `player_admin` for alle kommandoer, som på Paper. Med `require-trusted-plugins=true` gjelder en node for en av Minecrafts kommandoer, eller `minecraft.commandblock`, som er satt til true, bare når den kommer fra en plugin som også har `session_op`. Å ta fra noen en kommando krever fortsatt bare `player_admin`, og loggen sier én gang hvilken plugin som trenger rettigheten.
+
+- En kommando som krever et operatørnivå, er for spillere som har nivået eller noden. En operatør mister ingenting når noden tas bort.
+- `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` og `/list` krever ikke noe nivå. Når en plugin sier noe om noden deres, er det bare noden som avgjør, også for operatører. `/tell` og `/w` følger `minecraft.command.msg`, og `/help` følger `bukkit.command.help`.
+- Etter `execute run` trenger en kommando sin egen node. Selektorer som `@a` krever `minecraft.command.selector`.
+- Noen få andre noder teller også, for spillere uten nivået: `minecraft.commandblock` for å endre og ødelegge kommandoblokker i kreativ modus, `minecraft.debugstick` for feilsøkingspinnen der, `minecraft.debugstick.always` for å bruke den i alle moduser, og `minecraft.nbt.place` for å plassere en monsterskaper med dataene dens. `minecraft.nbt.copy` gjelder å plukke en blokk med dataene dens, som alle kan til det blir tatt fra dem. `minecraft.admin.command_feedback` avgjør alene hvem som får vite om kommandoene andre kjører.
+
+En spiller som ingen plugin sier noe om, har kommandoene operatørnivået gir. Det en plugin sier, gjelder fra neste kommando spilleren skriver. Klienten får ikke kommandoene på nytt av den grunn. Det gjør [handlingen](entities.md#acts) `commands`.
 
 ## Kall {#calls}
 
@@ -272,7 +283,9 @@ Svarene mellomlagres i hver region ut ticken, så det koster lite å sjekke samm
 | `permission_register_namespace(prefix, granted_to)` | Angir standarden for alle noder under `prefix`, også noder som først tas i bruk senere, for eksempel `homes.warp.spawn` under `homes.warp`. Selve prefikset er ikke med. Standarden gjelder til pluginen lastes ut. Bare i den globale instansen ved innlasting. | `bad_argument` for et prefiks som ikke er plugin-ID-en eller ligger under den, et prefiks over 126 byte eller en standardverdi over 5. `wrong_phase` etter innlasting. |
 | `permission_check(player, node)` | Sjekker om spilleren har noden. 1 betyr ja og 0 betyr nei. Spør en eventuell tillatelsesleverandør, ellers brukes standarden og spillerens operatørnivå. Regional instans, global instans og nettverk. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `denied` i tillatelsesleverandørens egen sjekk. |
 | `player_set_permissions(player, nodes)` | Gir en spiller noder eller tar dem fra vedkommende, uansett hva noe annet sier. `nodes` er en NBT-samling med en byte for hver, 1 eller 0. Den erstatter alt pluginen har sagt om spilleren før, så en tom samling tar det tilbake. Er plugins uenige, gjelder det siste kallet. Det varer til spilleren forlater serveren eller pluginen lastes inn på nytt. Region eller global instans. Krever `player_admin`. | `bad_argument` for en ugyldig node. `budget_exceeded` ved mer enn 4096 noder. `stale_handle` for en spiller som er borte. |
+| `permission_answers(on)` | Får serveren til å spørre pluginen om noder den ikke har sagt noe om med `player_set_permissions`, eller til å slutte med det. Når en annen plugin kaller `permission_check` i global- eller server-omfanget, venter kallet på svaret. Pluginen gir det i et kall av typen `provider` med mål 0, slik en tillatelsesleverandør gjør. En sjekk i en region venter aldri. Svaret gjelder til pluginen sier noe om spilleren igjen. Kaller flere plugins denne, blir den siste spurt. Region eller global instans. Krever `player_admin`. | |
+| `permission_nodes(seen)` | Nodene pluginene har registrert, og de kommandoene deres krever, hver med sin `PermissionDefault`, og en `version`. Oppgir du den som `seen` neste gang, utelates nodene hvis ingenting er endret. Regional instans, global instans og nettverk. | |
 
-Når flere av disse gjelder, har det `player_set_permissions` sier om spilleren, forrang. Deretter kommer svaret fra tillatelsesleverandøren, registreringen av selve noden, og så det lengste prefikset.
+Når flere av disse gjelder, har det `player_set_permissions` sier om spilleren, forrang. Deretter kommer svaret fra pluginen som kalte `permission_answers`, svaret fra tillatelsesleverandøren, registreringen av selve noden, og så det lengste prefikset.
 
 Se referansen for [kommandoer](../../../../../docs/plugins/api/command.md) og [tillatelser](../../../../../docs/plugins/api/permission.md).

@@ -1,0 +1,149 @@
+module tools.jar2calcite.every.pages
+
+import std.env.{args}
+import std.fs.{is_file, list, make_dir_all, read_text, write}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Command, exit}
+import tools.repo.{root}
+
+// Fetches the public Javadoc that `every/facts.calx` reads: every page of Paper's, and Java's and
+// Adventure's for the classes the library has. A page that's there already isn't fetched again.
+
+const HELP: str = "usage: calx tools/jar2calcite/every/pages.calx OUT\nPuts about 3600 pages in the folder OUT, 140 MB, with curl."
+
+const PAPER: str = "https://jd.papermc.io/paper/26.4.1"
+const ADVENTURE: str = "https://jd.papermc.io/adventure/5.2.0"
+const JAVA: str = "https://docs.oracle.com/en/java/javase/25/docs/api"
+
+/// The module of each of Java's packages the library has something of. The first that fits counts.
+const JAVA_MODULES: [(str, str); 24] = [
+    ("java/util/logging/", "java.logging"),
+    ("java/awt/", "java.desktop"),
+    ("java/beans/", "java.desktop"),
+    ("javax/imageio/", "java.desktop"),
+    ("java/sql/", "java.sql"),
+    ("javax/sql/", "java.sql"),
+    ("java/net/http/", "java.net.http"),
+    ("java/lang/management/", "java.management"),
+    ("javax/management/", "java.management"),
+    ("javax/naming/", "java.naming"),
+    ("javax/script/", "java.scripting"),
+    ("javax/xml/", "java.xml"),
+    ("org/w3c/dom/", "java.xml"),
+    ("org/xml/sax/", "java.xml"),
+    ("java/util/prefs/", "java.prefs"),
+    ("java/rmi/", "java.rmi"),
+    ("java/lang/instrument/", "java.instrument"),
+    ("javax/security/auth/x500/", "java.base"),
+    ("javax/net/", "java.base"),
+    ("javax/crypto/", "java.base"),
+    ("javax/security/", "java.base"),
+    ("java/", "java.base"),
+    ("com/sun/management/", "jdk.management"),
+    ("com/sun/net/httpserver/", "jdk.httpserver"),
+]
+
+/// The same for Adventure's, whose modules are named after their packages.
+const ADVENTURE_MODULES: [(str, str); 9] = [
+    ("net/kyori/adventure/key/", "key"),
+    ("net/kyori/adventure/text/minimessage/", "text.minimessage"),
+    ("net/kyori/adventure/text/serializer/gson/", "text.serializer.gson"),
+    ("net/kyori/adventure/text/serializer/json/", "text.serializer.json"),
+    ("net/kyori/adventure/text/serializer/legacy/", "text.serializer.legacy"),
+    ("net/kyori/adventure/text/serializer/plain/", "text.serializer.plain"),
+    ("net/kyori/adventure/text/serializer/ansi/", "text.serializer.ansi"),
+    ("net/kyori/adventure/text/logger/slf4j/", "text.logger.slf4j"),
+    ("net/kyori/adventure/", "api"),
+]
+
+fn main() {
+    let given = args()
+    if given.len() != 1 {
+        eprintln(HELP)
+        exit(2)
+    }
+    if let err(e) = run(given[0]) {
+        eprintln("pages: {e}")
+        exit(1)
+    }
+}
+
+fn run(out: String) ! Error {
+    try make_dir_all(out)
+    let index = "{out}.index.js"
+    if not is_file(index) {
+        curl(["-o", index.copy(), "{PAPER}/type-search-index.js"])
+    }
+    var wanted = Map<String, String>()
+    try papers((try read_text(index)) ?? "", mut wanted)
+    try librarys(mut wanted)
+    var config = String()
+    var count = 0
+    for (page, url) in wanted {
+        let file = path.join(out, page.replace("/", "~"))
+        if not is_file(file) {
+            config.push_str("url = \"{url}\"\noutput = \"{file}\"\n")
+            count += 1
+        }
+    }
+    if count == 0 {
+        println("{out}: every page is there")
+        return
+    }
+    let list_file = "{out}.conf"
+    try write(list_file, config.to_bytes())
+    println("{count} pages to fetch")
+    // A class without a page of its own, such as one that isn't public, is answered with a 404.
+    curl(["--parallel", "--parallel-max", "8", "-K", list_file])
+}
+
+fn curl(arguments: own List<String>) {
+    var all: List<String> = ["-sS", "--fail", "--location"]
+    all.extend(arguments)
+    // It says itself which pages it couldn't get.
+    if let err(_) = Command.new("curl").args(all).run() {
+        eprintln("some pages couldn't be fetched")
+    }
+}
+
+/// Every type and package in the index of Paper's Javadoc, by the page's path.
+fn papers(index: String, wanted: mut Map<String, String>) ! Error {
+    let from = index.find("[") else fail "the index of Paper's Javadoc has no list"
+    let to = index.find_last("]") else fail "the index of Paper's Javadoc has no end"
+    let all = try parse(index[from..to + 1].copy())
+    for i in 0..all.len() {
+        let entry = all.at(i) ?? Json.Null
+        let folder = text_at(entry, "p").replace(".", "/")
+        let name = text_at(entry, "l")
+        if folder != "" and name != "" {
+            for page in ["{folder}/{name}.html", "{folder}/package-summary.html"] {
+                wanted.insert(page.copy(), "{PAPER}/{page}")
+            }
+        }
+    }
+}
+
+fn text_at(v: Json, name: str) -> String {
+    let got = v.get(String(name)) else return ""
+    return got.as_str() ?? ""
+}
+
+/// Java's and Adventure's classes that the library has.
+fn librarys(wanted: mut Map<String, String>) ! Error {
+    let folder = path.join(root(), "tools/jar2calcite/runtime/classes")
+    for file in try list(folder) {
+        for line in ((try read_text(path.join(folder, file))) ?? "").lines() {
+            let words = line.split_whitespace()
+            if words.len() < 2 or (words[0] != "class" and words[0] != "interface") {
+                continue
+            }
+            let page = "{words[1].replace("$", ".")}.html"
+            if let (_, module_name) = JAVA_MODULES.find(|m| page.starts_with(m.0)) {
+                wanted.insert(page.copy(), "{JAVA}/{module_name}/{page}")
+            } else if let (_, module_name) = ADVENTURE_MODULES.find(|m| page.starts_with(m.0)) {
+                wanted.insert(page.copy(), "{ADVENTURE}/net.kyori.adventure.{module_name}/{page}")
+            }
+        }
+    }
+}

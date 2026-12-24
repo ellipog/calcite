@@ -1,0 +1,370 @@
+module jrt.minecraft_alive
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{Unborn}
+import jrt.chunks.{ticks_entities}
+import jrt.classes.{ALIVE_ENTITIES, ALIVE_ENTITY, MINECRAFT_AGEABLEMOB, MINECRAFT_DAMAGE_SOURCE, MINECRAFT_GUARDIAN, MINECRAFT_LIVING_ENTITY, MINECRAFT_MOB, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{here, info, is_dead, remove, uuid_of}
+import jrt.entity_host.{act, look}
+import jrt.entries.{entry_key}
+import jrt.game.{elements, log_thrown}
+import jrt.ids.{random_uuid}
+import jrt.minecraft_blocks.{state_ref}
+import jrt.minecraft_handles.{OF, craft_of, enter}
+import jrt.minecraft_places.{new_block_pos, new_vec, vec_of}
+import jrt.minecraft_sounds.{cry_at, event_key}
+import jrt.mob_goals.{clear_later, keep_usual}
+import jrt.outside.{Uuid}
+import jrt.players.{entity_ref, get_world, get_yaw}
+import jrt.traits.{set_state, state_decimal, state_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of, state_in}
+import std.nbt.{Tag}
+
+// Entities of classes that a plugin writes itself, `class Pet extends Zombie`, which it puts into a world.
+// Unlike a hologram's, `minecraft_own`, such a one is there for the server from the start, as one that
+// `EntityType.create` makes is. The server ticks it as it does any of its kind. What the plugin's class does
+// in another way, it does here: each tick each of them is asked for what it has of its own, and the server
+// leaves that out.
+
+/// The places of what's kept of one. refs: the entity, Bukkit's object of it, and the last sounds it gave
+/// for being hurt, for dying and for a step. prims: what its class has of its own, whether its tick called
+/// the game's, whether the server keeps it from ticking, how many ticks it's had, how long it's been quiet
+/// and how many steps it has taken.
+const HANDLE: usize = 0
+const CRAFT: usize = 1
+const SOUND: usize = 2
+const HAS: usize = 0
+const STILL: usize = 1
+const AGE: usize = 2
+const QUIET: usize = 3
+const STEPS: usize = 4
+
+/// The places of all of them: them, the one whose tick runs, and whether that called the game's.
+const LIST: usize = 0
+const NOW: usize = 1
+const CALLED: usize = 0
+
+/// What a class can have of its own.
+const TICK: i32 = 1
+const TRAVEL: i32 = 2
+const AMBIENT: i32 = 4
+const HURT: i32 = 8
+const DEATH: i32 = 16
+const STEP: i32 = 32
+const PLAY_STEP: i32 = 64
+const STEP_UP: i32 = 128
+
+/// How many ticks pass between two looks at what only seldom changes.
+const SELDOM: i32 = 20
+
+//@ net/minecraft/world/entity/AgeableMob.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/Mob.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/PathfinderMob.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/TamableAnimal.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/ambient/Bat.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/allay/Allay.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/armadillo/Armadillo$ArmadilloState.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/armadillo/Armadillo.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/axolotl/Axolotl.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/bee/Bee.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/camel/Camel.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/chicken/Chicken.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/cow/Cow.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/cow/MushroomCow$Variant.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/cow/MushroomCow.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/equine/AbstractHorse.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/equine/Horse.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/equine/Llama.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/feline/Cat.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/fish/Pufferfish.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/fish/Salmon.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/fish/TropicalFish.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/fox/Fox.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/frog/Frog.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/goat/Goat.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/golem/SnowGolem.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/panda/Panda.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/parrot/Parrot.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/pig/Pig.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/polarbear/PolarBear.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/rabbit/Rabbit.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/sheep/Sheep.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/sniffer/Sniffer$State.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/sniffer/Sniffer.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/turtle/Turtle.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/animal/wolf/Wolf.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/boss/wither/WitherBoss.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Creeper.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/cubemob/Slime.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Enderman.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Ghast.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Guardian.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/illager/SpellcasterIllager.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Phantom.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/piglin/AbstractPiglin.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/piglin/Piglin.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Shulker.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/skeleton/Skeleton.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Strider.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/warden/Warden.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Witch.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/Zoglin.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/monster/zombie/Zombie.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/npc/villager/VillagerData.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/npc/villager/Villager.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/raid/Raider.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/projectile/FireworkRocketEntity.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+//@ net/minecraft/world/entity/vehicle/minecart/Minecart.<init>(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/Level;)V
+pub fn init_alive(vm: mut Vm, this: Ref, kind: Ref, level: Ref) ! Thrown {
+    try vm.not_null(kind)
+    let id = try entry_key(vm, kind)
+    try start(mut vm, this, id, level)
+}
+
+//@ net/minecraft/world/entity/monster/zombie/Zombie.<init>(Lnet/minecraft/world/level/Level;)V = zombie
+pub fn init_alive_as(vm: mut Vm, kind: str, this: Ref, level: Ref) ! Thrown {
+    try start(mut vm, this, "minecraft:{kind}", level)
+}
+
+fn start(vm: mut Vm, this: Ref, kind: String, level: Ref) ! Thrown {
+    let world = try id_of(vm, try vm.get_r(level, OF))
+    let id = random_uuid(mut vm)
+    let who = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    vm.host.unborn.push(Unborn { id: who, kind: kind.copy(), world: world, tag: Tag.Compound(LinkedMap()) })
+    let craft = entity_ref(mut vm, who)
+    vm.put_r(this, OF, craft)
+    try enter(mut vm, craft, this)
+
+    let has = try own_ways(mut vm, this)
+    if has & TICK != 0 { try set_state(mut vm, craft, "ticks_itself", Tag.Byte(0)) }
+    if has & TRAVEL != 0 { try set_state(mut vm, craft, "travels", Tag.Byte(0)) }
+    if has & AMBIENT != 0 { try set_state(mut vm, craft, "ambient_sound", Tag.String("")) }
+    if has & PLAY_STEP != 0 { try set_state(mut vm, craft, "steps_heard", Tag.Byte(0)) }
+    if has != 0 {
+        let o = vm.new_object(ALIVE_ENTITY)
+        vm.put_r(o, HANDLE, this)
+        vm.put_r(o, CRAFT, craft)
+        vm.put_i(o, HAS, has)
+        vm.put_i(o, STILL, if has & TICK != 0 { 1 } else { 0 })
+        let store = vm.single(ALIVE_ENTITIES)
+        if vm.peek_r(store, LIST) == NULL { vm.tickers.push(tick_all) }
+        var all = kept(mut vm)
+        all.push(o)
+        keep(mut vm, all)
+    }
+    if vm.is_a(this, MINECRAFT_MOB) and (try (vm.hooks.has_own_goals)(mut vm, this)) != 0 {
+        // Its kind's goals only where it asks for them, `super.registerGoals()`.
+        clear_later(mut vm, craft, NULL, 0)
+        try (vm.hooks.register_goals)(mut vm, this)
+    }
+}
+
+// What the class of one has of its own.
+fn own_ways(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var has = 0
+    if (try (vm.hooks.has_own_tick)(mut vm, this)) != 0 { has |= TICK }
+    if (try (vm.hooks.has_own_step)(mut vm, this)) != 0 { has |= PLAY_STEP }
+    if not vm.is_a(this, MINECRAFT_LIVING_ENTITY) {
+        if (try (vm.hooks.has_own_step_up)(mut vm, this)) != 0 { has |= STEP_UP }
+        return has
+    }
+    if (try (vm.hooks.has_own_travel)(mut vm, this)) != 0 { has |= TRAVEL }
+    if (try (vm.hooks.has_own_hurt)(mut vm, this)) != 0 { has |= HURT }
+    if (try (vm.hooks.has_own_death)(mut vm, this)) != 0 { has |= DEATH }
+    if (try (vm.hooks.has_own_ambient)(mut vm, this)) != 0 { has |= AMBIENT }
+    if (try (vm.hooks.has_own_step_sound)(mut vm, this)) != 0 { has |= STEP }
+    return has
+}
+
+fn kept(vm: mut Vm) -> List<Ref> {
+    let store = vm.single(ALIVE_ENTITIES)
+    let all = vm.peek_r(store, LIST)
+    if all == NULL { return [] }
+    return if let ok(xs) = elements(mut vm, all) { xs } else { [] }
+}
+
+fn keep(vm: mut Vm, all: own List<Ref>) {
+    let store = vm.single(ALIVE_ENTITIES)
+    let list = vm.new_list(all)
+    vm.put_r(store, LIST, list)
+}
+
+// A tick of all of them. One that throws is gone, as on Paper.
+fn tick_all(vm: mut Vm) {
+    let all = kept(mut vm)
+    if all.is_empty() { return }
+    var gone: List<Ref> = []
+    for o in all {
+        let craft = vm.peek_r(o, CRAFT)
+        let there = if let ok(e) = info(mut vm, craft) { e } else { none }
+        var known: Uuid? = none
+        if there != none {
+            if let ok(w) = uuid_of(vm, craft) { known = some(w) }
+        }
+        let who = known else {
+            gone.push(o)
+            continue
+        }
+        if vm.host.unborn.any(|u| u.id == who) { continue }
+        if let err(e) = turn(mut vm, o, craft, who) {
+            let store = vm.single(ALIVE_ENTITIES)
+            vm.put_r(store, NOW, NULL)
+            log_thrown(mut vm, "ERROR", String("Entity threw exception"), e)
+            if let err(more) = remove(mut vm, craft) { log_thrown(mut vm, "ERROR", String("Entity threw exception"), more) }
+            gone.push(o)
+        }
+    }
+    if not gone.is_empty() {
+        // Read again, since a tick can make others.
+        let left = kept(mut vm).filter(|o| not gone.contains(o))
+        keep(mut vm, left)
+    }
+}
+
+fn turn(vm: mut Vm, o: Ref, craft: Ref, who: Uuid) ! Thrown {
+    let this = vm.peek_r(o, HANDLE)
+    let has = vm.peek_i(o, HAS)
+    let world = try get_world(mut vm, craft)
+    let there = (try info(mut vm, craft)) else return
+    let at = there.place.copy()
+    if not try ticks_entities(vm, world, i32.saturate(at.x.floor()) >> 4, i32.saturate(at.z.floor()) >> 4) { return }
+    let age = vm.peek_i(o, AGE)
+    vm.put_i(o, AGE, i32.wrap(i64(age) + 1))
+
+    if has & TICK != 0 {
+        let store = vm.single(ALIVE_ENTITIES)
+        vm.put_r(store, NOW, this)
+        vm.put_i(store, CALLED, 0)
+        try (vm.hooks.tick_entity)(mut vm, this)
+        vm.put_r(store, NOW, NULL)
+        let still = 1 - vm.peek_i(store, CALLED)
+        if (try info(mut vm, craft)) == none { return }
+        if still != vm.peek_i(o, STILL) {
+            vm.put_i(o, STILL, still)
+            try set_state(mut vm, craft, "ticks_itself", Tag.Byte(i8.wrap(1 - still)))
+        }
+        if still != 0 { return }
+    }
+
+    let seldom = age % SELDOM == 0
+    if has & (HURT | DEATH | STEP) != 0 and seldom { try give_sounds(mut vm, o, this, craft, has) }
+    if has & STEP_UP != 0 and seldom {
+        let up = try (vm.hooks.step_up)(mut vm, this)
+        try set_state(mut vm, craft, "step_height", Tag.Float(up))
+    }
+    if has & AMBIENT != 0 and not try is_dead(mut vm, craft) {
+        // `Mob.baseTick`: the longer it's been quiet, the likelier.
+        let quiet = vm.peek_i(o, QUIET)
+        vm.put_i(o, QUIET, i32.wrap(i64(quiet) + 1))
+        if i32.wrap(vm.host.random_bits() % 1000) < quiet {
+            let pause = if vm.is_a(this, MINECRAFT_GUARDIAN) { -160 } else if vm.is_a(this, MINECRAFT_AGEABLEMOB) { -120 } else { -80 }
+            vm.put_i(o, QUIET, pause)
+            let sound = try (vm.hooks.ambient_sound)(mut vm, this)
+            if sound != NULL {
+                let key = try event_key(vm, sound)
+                let pitch = (unit(mut vm) - unit(mut vm)) * 0.2f32 + 1.0f32
+                try cry_at(mut vm, craft, key, 1.0f32, pitch)
+            }
+        }
+    }
+    if has & TRAVEL != 0 {
+        let said = look(vm.host, who, "get_state", [("of", Tag.List([Tag.String("sideways"), Tag.String("upwards"), Tag.String("forwards")]))]) ?? Tag.End
+        let by = new_vec(mut vm, number(said, "sideways"), number(said, "upwards"), number(said, "forwards"))
+        try (vm.hooks.travel)(mut vm, this, by)
+    }
+    if has & PLAY_STEP != 0 {
+        let steps = i32.wrap(((try state_of(mut vm, craft, "steps")) ?? Tag.End).as_int() ?? 0)
+        if steps != vm.peek_i(o, STEPS) {
+            vm.put_i(o, STEPS, steps)
+            let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate((at.y - 0.2).floor()), i32.saturate(at.z.floor()))
+            let pos = new_block_pos(mut vm, x, y, z)
+            let number_there = try state_in(mut vm, world, (x, y, z))
+            let state = state_ref(mut vm, number_there)
+            try (vm.hooks.play_step)(mut vm, this, pos, state)
+        }
+    }
+}
+
+fn number(said: Tag, word: str) -> f64 {
+    return (said.get(word) ?? Tag.End).as_float() ?? 0.0
+}
+
+// From 0 up to 1.
+fn unit(vm: mut Vm) -> f32 {
+    return f32.nearest(vm.host.random_bits() >> 40) / 16777216.0f32
+}
+
+// The sounds that the server plays for it, where they're others than the last time.
+fn give_sounds(vm: mut Vm, o: Ref, this: Ref, craft: Ref, has: i32) ! Thrown {
+    if has & HURT != 0 {
+        let by = vm.new_object(MINECRAFT_DAMAGE_SOURCE)
+        let sound = try (vm.hooks.hurt_sound)(mut vm, this, by)
+        try give(mut vm, o, craft, 0, "hurt_sound", sound)
+    }
+    if has & DEATH != 0 {
+        let sound = try (vm.hooks.death_sound)(mut vm, this)
+        try give(mut vm, o, craft, 1, "death_sound", sound)
+    }
+    if has & STEP != 0 and has & PLAY_STEP == 0 {
+        let sound = try (vm.hooks.step_sound)(mut vm, this)
+        try give(mut vm, o, craft, 2, "step_sound", sound)
+    }
+}
+
+fn give(vm: mut Vm, o: Ref, craft: Ref, at: usize, word: str, sound: Ref) ! Thrown {
+    let key = if sound == NULL { String() } else { (try event_key(vm, sound)).trim_prefix("minecraft:").copy() }
+    let had = vm.peek_r(o, SOUND + at)
+    if had != NULL and (try vm.text(had)) == key { return }
+    let now = vm.new_text(key.copy())
+    vm.put_r(o, SOUND + at, now)
+    try set_state(mut vm, craft, String(word), Tag.String(key))
+}
+
+// What a class of a plugin's calls of the class above it.
+
+/// The game's own tick, which the server does for one whose class calls this.
+//@ net/minecraft/world/entity/Entity.tick()V
+pub fn usual_tick(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let store = vm.single(ALIVE_ENTITIES)
+    if vm.peek_r(store, NOW) != this {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the server ticks its entities itself")
+    }
+    vm.put_i(store, CALLED, 1)
+}
+
+//@ net/minecraft/world/entity/Mob.registerGoals()V
+pub fn usual_goals(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    keep_usual(mut vm, craft)
+}
+
+/// Moves it as it moves in a tick, steering by this.
+//@ net/minecraft/world/entity/LivingEntity.travel(Lnet/minecraft/world/phys/Vec3;)V
+pub fn usual_travel(vm: mut Vm, this: Ref, by: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let (x, y, z) = try vec_of(vm, by)
+    let who = (try here(mut vm, craft)) else return
+    if vm.host.unborn.any(|u| u.id == who) { return }
+    _ = act(mut vm.host, who, "travel", [("by", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))])
+}
+
+/// Turns its body some of the way to `to`, and never far from where it looks.
+//@ net/minecraft/world/entity/LivingEntity.tickHeadTurn(F)V
+pub fn turn_body(vm: mut Vm, this: Ref, to: f32) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let was = try state_decimal(mut vm, "body_yaw", craft)
+    let turned = was + within(to - was) * 0.3f32
+    let off = within((try get_yaw(mut vm, craft)) - turned)
+    let most = if off > 50.0f32 { off - 50.0f32 } else if off < -50.0f32 { off + 50.0f32 } else { 0.0f32 }
+    try set_state(mut vm, craft, "body_yaw", Tag.Float(turned + most))
+}
+
+// An angle from -180 up to 180.
+fn within(angle: f32) -> f32 {
+    var a = angle % 360.0f32
+    if a >= 180.0f32 { a -= 360.0f32 }
+    if a < -180.0f32 { a += 360.0f32 }
+    return a
+}

@@ -140,6 +140,35 @@ impl Rig {
         panic("nothing came: {what}")
     }
 
+    // The next result of `op`, whichever plugin's it is, as a tick collects.
+    fn ticked(mut self, op: u64, what: str) -> Result {
+        for _ in 0..3000 {
+            self.look(1)
+            for c in self.host.cut(mut self.tape) {
+                assert(c.op == op, "{what}: something else came")
+                return result_of(c.result)
+            }
+        }
+        panic("nothing came: {what}")
+    }
+
+    // What `web` gets in its turn between two ticks, once the server's loop would be woken for it.
+    fn turn(mut self, what: str) -> List<Completion> {
+        for _ in 0..3000 {
+            self.look(1)
+            let whose = self.host.between_news()
+            if whose.is_empty() { continue }
+            assert(whose == ["web"], "{what}: {whose}")
+            let came = self.host.cut(mut self.tape, some("web"))
+            for c in came {
+                assert(c.callback == 7 and c.plugin == "web")
+                self.host.deliver(c)
+            }
+            return came
+        }
+        panic("nothing came: {what}")
+    }
+
     // The only next result, of `op`.
     fn one(mut self, op: u64, what: str) -> Result {
         let came = self.next(what)
@@ -537,6 +566,47 @@ fn waits(dir: String) {
     r.host.stop()
 }
 
+// A plugin called between two ticks (D2960) gets there what comes to its port while that has a connection: whoever
+// else comes, their bytes and their end. A port of a plugin that isn't tells nobody.
+fn between(dir: String) {
+    var r = rig(dir)
+    r.host.call_between("web")
+    r.host.wake_on(r.net.waker()!)
+    let (listener, port) = r.opened("127.0.0.1:0")
+    // A port with nobody connected is looked at as a tick collects.
+    let (first, there) = r.joined(listener, port)
+    let second = r.net.connect("127.0.0.1", port)!
+    let came = r.turn("somebody else comes")
+    let end = result_of(came[0].result).connection
+    assert(came.len() == 1 and came[0].op == listener and end != 0 and end != there)
+    r.send(second, [5])
+    let sent = r.turn("their bytes")
+    assert(sent.len() == 1 and sent[0].op == end and result_of(sent[0].result).data == some([5u8]))
+
+    let ctx = r.host.begin("other", SCOPE_GLOBAL, none, false, [])
+    var op = AbiHandle { raw: 0 }
+    same(r.host.async_tcp_listen(ctx, "127.0.0.1:0", 7, mut op), STATUS_OK, "the other listens")
+    let at = u16.wrap(r.ticked(op.raw, "the other's port opens").port)
+    _ = r.net.connect("127.0.0.1", at)!
+    let third = r.ticked(op.raw, "somebody comes to it").connection
+    _ = r.net.connect("127.0.0.1", at)!
+    for _ in 0..200 {
+        r.look(1)
+        assert(r.host.between_news().is_empty(), "the other's port tells nobody")
+    }
+    // Whoever came there is taken in with this turn, and stays for the tick.
+    r.send(first, [6])
+    let more = r.turn("more bytes")
+    assert(more.len() == 1 and more[0].op == there and result_of(more[0].result).data == some([6u8]))
+    let fourth = r.ticked(op.raw, "somebody else at the other's port").connection
+    assert(third != 0 and fourth != 0 and third != fourth)
+
+    r.net.close(second)
+    let gone = r.turn("their end")
+    assert(gone.len() == 1 and gone[0].op == end)
+    r.host.stop()
+}
+
 // What the IO thread goes by. One that waits for want of room isn't news a second time.
 fn news() {
     var ports = Ports {}
@@ -552,11 +622,13 @@ fn news() {
         ports.poll(mut came)
         if ports.has_news { break }
     }
-    assert(ports.has_news and ports.is_busy() and came.is_empty())
+    var watched = Set<u64>()
+    watched.insert(1)
+    assert(ports.has_news and ports.is_busy() and came.is_empty() and ports.has_news_of(watched) and not ports.has_news_of(Set<u64>()))
     let first = ports.waiting()
     assert(first.len() == 1 and first[0].listener == 1 and not ports.has_news)
     ports.poll(mut came)
-    assert(ports.waiting().len() == 1 and not ports.has_news, "it still waits, and nobody new has come")
+    assert(ports.waiting().len() == 1 and not ports.has_news and not ports.has_news_of(watched), "it still waits, and nobody new has come")
     ports.admit(first[0].key, 2, mut came)
     assert(ports.waiting().is_empty() and ports.unsent() == [(2u64, 0usize)] and ports.send(2, [1]) and not ports.send(3, [1]))
     ports.close(1)
@@ -627,6 +699,7 @@ pub fn main() {
     limits(dir)
     reloads(dir)
     waits(dir)
-    println("plugins' ports: rules, notes, connections, limits, reloads and waits checked")
+    between(dir)
+    println("plugins' ports: rules, notes, connections, limits, reloads, waits and turns between two ticks checked")
     println("ok")
 }

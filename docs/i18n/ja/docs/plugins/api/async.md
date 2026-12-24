@@ -83,7 +83,7 @@ int32_t calcite_v1_async_socket(uint64_t ctx, uint32_t kind, const uint8_t* addr
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `kind` | [`enum:SocketKind`](types.md#socketkind) | プロトコルは TCP、UDP、WebSocket のいずれか。 |
+| `kind` | [`enum:SocketKind`](types.md#socketkind) | プロトコルは TCP、UDP、WebSocket、TLS のいずれか。 |
 | `address` | `str` | `host:port`、または `ws://` か `wss://` で始まる URL。 |
 | `callback` | `u32` | コールバック番号。 |
 
@@ -199,3 +199,31 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | コールバック番号。 |
 
 結果: [`handle:async_op`](README.md#handles). 待ち受け。`async_cancel` でポートを閉じます。
+
+## between_ask
+
+2 つのティックの間にサーバーの時間が空きしだい、`between` の呼び出しを求めます。呼び出しが来る前にもう一度求めても何も変わりません。`plugin.toml` に `between_ticks = true` がないプラグインには `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.23 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_between_ask(uint64_t ctx);
+```
+
+成功時は 0 を返します。
+
+## between_left
+
+`between` の呼び出しをあとどれだけ続けられるか。値は入力ログの記録どおりです。収まりきらない作業があるプラグインは、作業の合間にこれを確かめ、次の呼び出しを求めます。これを超えて使った時間は、後の呼び出しから差し引かれます。ほかの呼び出しでは 0 です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.23 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_between_left(uint64_t ctx);
+```
+
+件数を返します。 残りの時間 (マイクロ秒)。

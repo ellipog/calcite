@@ -10,7 +10,7 @@ import jrt.commands.{perform_command}
 import jrt.entities.{body_of, here}
 import jrt.entity_host.{act_on, change_client, client, set_camera}
 import jrt.enums_bukkit.{game_mode, game_mode_number, whole_key}
-import jrt.game.{component, json_of, need, texts_in}
+import jrt.game.{component, json_of, need, need_there, texts_in}
 import jrt.hiding.{can_see}
 import jrt.legacy.{text_json}
 import jrt.locations.{block_spot, new_location}
@@ -22,7 +22,7 @@ import jrt.shown.{tell}
 import jrt.text_tags.{json_tag, tag_json}
 import jrt.times.{new_duration}
 import jrt.vm.{Vm}
-import jrt.worlds.{id_of, world_ref}
+import jrt.worlds.{id_of}
 import std.nbt.{Tag}
 
 // What the server knows of a player's client, and what a plugin has it show: the list of players, hearts,
@@ -116,9 +116,10 @@ fn unlisted(vm: Vm, this: Ref) -> List<Uuid> ! Thrown {
 }
 
 //@ org/bukkit/entity/Player.isListed(Lorg/bukkit/entity/Player;)Z
-pub fn is_listed(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+pub fn is_listed(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try need_there(mut vm, other, "Cannot invoke \"org.bukkit.entity.Player.getUniqueId()\" because \"other\" is null")
     let id = try uuid_of(vm, other)
-    return not (try unlisted(vm, this)).contains(id)
+    return (try can_see(mut vm, this, other)) and not (try unlisted(vm, this)).contains(id)
 }
 
 // Says whether that changed anything.
@@ -147,8 +148,9 @@ pub fn list_player(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
 
 //@ org/bukkit/entity/Player.unlistPlayer(Lorg/bukkit/entity/Player;)Z
 pub fn unlist_player(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
-    try need(mut vm, other, "other cannot be null")
-    return try list_them(mut vm, this, other, false)
+    try need_there(mut vm, other, "hidden entity cannot be null")
+    // Who they don't see isn't on their list either.
+    return (try can_see(mut vm, this, other)) and (try list_them(mut vm, this, other, false))
 }
 
 // Hearts.
@@ -166,12 +168,10 @@ pub fn is_health_scaled(vm: Vm, this: Ref) -> bool ! Thrown {
 //@ org/bukkit/entity/Player.setHealthScale(D)V
 pub fn set_health_scale(vm: mut Vm, this: Ref, to: f64) ! Thrown {
     if not (to > 0.0) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Must be greater than 0")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Health value ({to}) must be greater than 0")
     }
-    if to > f64(f32.MAX) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Number must be less than {f32.MAX}")
-    }
-    let scale = Tag.Float(f32.nearest(to))
+    // A client has no more than a float of them.
+    let scale = Tag.Float(f32.nearest(if to > f64(f32.MAX) { f64(f32.MAX) } else { to }))
     var now = LinkedMap<String, Tag>()
     now.insert("health_scale", scale.copy())
     now.insert("health_scaled", flag(true))
@@ -187,26 +187,24 @@ pub fn set_health_scaled(vm: mut Vm, this: Ref, to: bool) ! Thrown {
 
 //@ org/bukkit/entity/Player.getCompassTarget()Lorg/bukkit/Location;
 pub fn compass_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let id = (try known_of(vm, this, "compass_dimension")).as_str() else return NULL
     let at = if let IntArray(p) = try known_of(vm, this, "compass") { p } else { return NULL }
     if at.len() != 3 {
         return NULL
     }
-    let world = world_ref(mut vm, id)
+    // Always in the world they're in, also where a plugin named another.
+    let world = try get_world(mut vm, this)
     return new_location(mut vm, world, (f64(at[0]), f64(at[1]), f64(at[2])), 0.0, 0.0)
 }
 
 //@ org/bukkit/entity/Player.setCompassTarget(Lorg/bukkit/Location;)V
 pub fn set_compass_target(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
     try need(mut vm, to, "Location cannot be null")
-    let (x, y, z) = try block_spot(vm, to)
     let world = try vm.get_r(to, 0)
-    let id = if world == NULL { try id_of(vm, try get_world(mut vm, this)) } else { try id_of(vm, world) }
+    try need_there(mut vm, world, "Cannot invoke \"org.bukkit.craftbukkit.CraftWorld.getHandle()\" because the return value of \"org.bukkit.Location.getWorld()\" is null")
+    let (x, y, z) = try block_spot(vm, to)
     let at = Tag.IntArray([x, y, z])
-    var now = LinkedMap<String, Tag>()
-    now.insert("compass_dimension", Tag.String(id.copy()))
-    now.insert("compass", at.copy())
-    try change(mut vm, this, "compass", [("dimension", Tag.String(id)), ("pos", at)], Tag.Compound(now))
+    let fields: List<(str, Tag)> = [("dimension", Tag.String(try id_of(vm, world))), ("pos", at.copy())]
+    try change(mut vm, this, "compass", fields, tag_of("compass", at))
 }
 
 // Where the client is and what it is.
@@ -298,6 +296,19 @@ pub fn current_input(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let o = vm.new_object(CRAFT_INPUT)
     vm.put_i(o, 0, keys)
     return o
+}
+
+/// The keys' names as a client has them, each at its bit.
+const KEYS: [str; 7] = ["forward", "backward", "left", "right", "jump", "shift", "sprint"]
+
+//@ org/bukkit/craftbukkit/CraftInput.toString()Ljava/lang/String;
+pub fn input_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let keys = try vm.get_i(this, 0)
+    var all = List<String>()
+    for (i, name) in KEYS.enumerate() {
+        all.push("{name}={keys >> u32.wrap(i) & 1 != 0}")
+    }
+    return vm.new_text("CraftInput\{Input[{all.join(", ")}]\}")
 }
 
 //@ org/bukkit/Input.isForward()Z = 0
@@ -427,7 +438,7 @@ pub fn spectator_target(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/entity/Player.setSpectatorTarget(Lorg/bukkit/entity/Entity;)V
 pub fn set_spectator_target(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
     if not (try is_spectating(mut vm, this)) {
-        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Player must be in spectator mode")
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Player must be in spectator mode")
     }
     let who = (try here(mut vm, this)) else return
     if to == NULL {

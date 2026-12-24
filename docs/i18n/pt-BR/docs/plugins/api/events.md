@@ -74,6 +74,7 @@ Um jogador entrou e já está no mundo. Para jogadores transferidos em uma reini
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de entrada. Se omitida, nenhuma é enviada. Opcional. |
+| `to_player` | `bool` | sim | Nunca é enviado. Defina como true para que a mensagem chegue também ao jogador que entrou, a quem, do contrário, como no jogo base, ela não é enviada. Desde a 1.23. Opcional. |
 
 ## player_quit
 
@@ -263,6 +264,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.23. |
+| `data` | `nbt` | sim | O que a entidade de bloco dele vai ter, como o item dá e como `block_entity_nbt_read` mostraria. Falta em um bloco sem uma. O que um manipulador define é dado a ela quando o bloco está colocado. O `id`, `x`, `y` e `z` dela não podem ser mudados. Desde a 1.23. Opcional. |
 
 ## item_drop
 
@@ -277,6 +279,7 @@ Um jogador está largando um item. Cancelar mantém o item onde estava. O que um
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha de itens largada. |
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como `entity_nbt_read` daria, mas sem a pilha. As mudanças são mescladas nela quando ela surge. O `id`, o `UUID` e o `Pos` não podem ser mudados. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir: ela sai do inventário e nada surge. Cancelar vem antes disso. Opcional. |
 
@@ -1142,7 +1145,7 @@ Antes de usar o item na mão sem direcionar a ação a um bloco ou entidade. O c
 | `item` | `item` | não | A pilha de itens. |
 | `sneaking` | `bool` | não | Se o jogador está agachado segundo o servidor. |
 | `handled` | `bool` | sim | Defina como true para substituir o uso normal. O servidor mantém o item e aplica apenas a recarga solicitada. |
-| `cooldown_ticks` | `i32` | sim | Para um uso substituído, 0 significa sem recarga e 1 a 72000 é a duração em ticks para o grupo de recarga do item. |
+| `cooldown_ticks` | `i32` | sim | De 1 a 72000 para iniciar uma recarga com essa duração em ticks no grupo normal do item, com o uso substituído ou não. Ela começa com o uso e substitui a recarga do próprio item. Com 0 nenhuma é iniciada, e um uso normal mantém a do item. |
 | `block` | `block_pos` | não | O bloco ao seu alcance para o qual olha, atrás de qualquer entidade. Desde a 1.23. Opcional. |
 | `face` | [`enum:Face`](types.md#face) | não | A face dele para a qual olha. Desde a 1.23. Opcional. |
 | `at` | `vec3` | não | Para que parte dele olha, como um lugar no mundo. Desde a 1.23. Opcional. |
@@ -2053,7 +2056,7 @@ Um funil, um carrinho com funil, um liberador ou um fabricador está prestes a m
 
 ## hopper_pickup
 
-Um funil está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
+Um funil, ou um carrinho com um, está prestes a recolher um item que está sobre ele ou acima dele. Cancelar deixa o item, e o funil pergunta de novo na próxima tentativa.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2062,7 +2065,8 @@ Um funil está prestes a recolher um item que está sobre ele ou acima dele. Can
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
-| `pos` | `block_pos` | não | O funil. |
+| `pos` | `block_pos` | não | O funil, ou o bloco em que o carrinho está. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com funil, quando não é um bloco. Opcional. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade do item. |
 | `item` | `item` | não | A pilha dela. |
 
@@ -2694,7 +2698,7 @@ As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sai
 
 ## world_load
 
-Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso.
+Um mundo foi aberto enquanto o servidor funciona. O evento dispara quando a chamada que o abriu termina, também para o plugin que fez isso. Se o mundo já tiver sido fechado até lá, nem este evento nem `world_unload` dispara.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2851,7 +2855,7 @@ Um bloco musical está prestes a tocar ou um sino a soar, ou um sino que soou mo
 | `instrument` | `str` | sim | O instrumento de um bloco musical, como o estado de bloco dele o chama, por exemplo `harp`. Opcional. |
 | `note` | `i32` | sim | A nota dele, de 0 a 24. Opcional. |
 | `side` | [`enum:Face`](types.md#face) | não | O lado em que um sino é atingido. Opcional. |
-| `entities` | [`list:handle:entity`](README.md#handles) | não | Os saqueadores que vão brilhar. Opcional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | sim | Os saqueadores que vão brilhar. Só ficam os que já estavam entre eles. Opcional. |
 | `source` | `str` | não | O tipo da entidade que toca um sino, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem o toca, como um composto com o `uuid` em quatro inteiros. Opcional. |
 
@@ -2933,6 +2937,7 @@ Um jogador que está planando está prestes a usar um foguete para ir mais rápi
 | `item` | `item` | não | A pilha de onde vem o foguete. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
 | `uuid` | `str` | não | O UUID que o foguete terá como entidade. Ele ainda não está no mundo. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. |
 | `nbt` | `nbt` | não | O que o foguete vai salvar. |
 | `spends` | `bool` | sim | Se o foguete é tirado da pilha. |
 
@@ -2948,6 +2953,7 @@ Um ovo que um jogador jogou acertou alguma coisa, choque ou não.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | Quem o jogou. |
 | `uuid` | `str` | não | O UUID do ovo como entidade. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes o conheciam. |
 | `nbt` | `nbt` | não | O que o ovo salva. |
 | `hatches` | `bool` | sim | Se alguma coisa choca. |
 | `count` | `i32` | sim | Quantos chocam, no máximo 127. |
@@ -3375,7 +3381,7 @@ Uma criatura está prestes a morrer, a menos que um totem da imortalidade a salv
 
 ## object_damage
 
-Uma entidade que não está viva, como um item no chão, um orbe de experiência, um cristal do End ou um projétil de shulker, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs e jogadores disparam `entity_damage`. O dano a um suporte de armadura não dispara nenhum deles. Cancelar a deixa sem dano.
+Uma entidade que não está viva, como um item no chão, um orbe de experiência, um cristal do End, um projétil de shulker ou um suporte de armadura, está prestes a sofrer dano. Barcos e carrinhos de mina disparam `vehicle_damage`, o que fica pendurado dispara `hanging_break`, e mobs e jogadores disparam `entity_damage`. Um suporte de armadura também o dispara com dano que não faz nada a ele, mas não com `/kill` nem com o vazio. Cancelar a deixa sem dano.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3387,7 +3393,7 @@ Uma entidade que não está viva, como um item no chão, um orbe de experiência
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
 | `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
-| `amount` | `f32` | sim | O dano. Um cristal do End ou um projétil de shulker some seja qual for. |
+| `amount` | `f32` | sim | O dano. Um cristal do End ou um projétil de shulker some seja qual for. Para um suporte de armadura só importa se é 0, que não faz nada a ele. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## slime_pieces
@@ -3417,8 +3423,27 @@ Um item está prestes a cair de um jogador que morreu, sem que ele o largue: o q
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `item` | `item` | sim | A pilha. |
 | `uuid` | `str` | não | O UUID que a entidade do item terá. Ela ainda não está no mundo. Opcional. |
+| `entity_id` | `i32` | não | O número pelo qual os clientes vão conhecê-la. Opcional. |
 | `nbt` | `nbt` | sim | O que essa entidade salvará, como em `item_drop`. Opcional. |
 | `spawns` | `bool` | sim | Defina como falso para a pilha sumir. Cancelar vem antes disso. Opcional. |
+
+## armor_stand_death
+
+Um suporte de armadura está prestes a quebrar ou a ser morto. Ele ainda está com o que veste. Cancelar o deixa como estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 237 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O suporte de armadura. |
+| `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
+| `attacker` | [`handle:entity`](README.md#handles) | não | Quem causou o dano. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Opcional. |
+| `drops` | `list:item` | sim | O que cai: o próprio suporte quando um jogador ou uma flecha o quebra, depois o que ele veste. Vazio quando ele é morto ou quando um jogador no modo Criativo o quebra. O que a tabela de saque dele tiver cai à parte. |
+| `xp` | `i32` | sim | A experiência que ele deixa, 0 a menos que um handler a defina. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## player_join_place
 
@@ -3752,6 +3777,71 @@ A água que entra ou um pistão quebra um bloco, e o que ele solta está prestes
 | `state` | `u32` | não | O ID de estado de bloco em tempo de execução dele. |
 | `from` | `block_pos` | não | A água ou o pistão que o quebra. |
 | `items` | `list:item` | sim | O que ele solta. |
+
+## block_act
+
+Um bloco faz sozinho algo que nenhum outro evento avisa. Só `bloom` pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 296 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco, ou em `bloom` o lugar de onde a carga parte. |
+| `what` | `str` | não | `beacon_on` e `beacon_off` quando um sinalizador começa e para de funcionar, `dispense_fail` para um ejetor ou liberador vazio, ou `bloom` para um catalisador de sculk que absorve uma carga. |
+| `effect` | `bool` | sim | Se o clique de `dispense_fail` é ouvido. Opcional. |
+| `from` | `block_pos` | não | O catalisador de `bloom`. Opcional. |
+| `charge` | `i32` | sim | A carga de `bloom`, no máximo 1000. Opcional. |
+
+## block_can_build
+
+Um jogador tenta colocar um bloco, e o servidor já sabe se ele cabe. Dispara antes de `block_place`, e também quando o bloco não cabe.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 297 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | Onde ele vai. |
+| `state` | `u32` | não | O ID do estado de bloco em execução. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. |
+| `allowed` | `bool` | sim | Se ele pode ir ali. |
+
+## block_crack
+
+As rachaduras de um bloco que alguém minera, ou de uma porta que um zumbi quebra, mudam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 298 | 1.23 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `stage` | `i32` | não | Até onde foi, de 0 a 10, ou -1 quando as rachaduras somem. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que o minera. Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura que o quebra. Opcional. |
+
+## spawn_change
+
+O ponto de surgimento de um mundo mudou de lugar, ou um plugin o colocou onde já estava.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 299 | 1.23 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está agora. |
+| `was_world` | [`handle:world`](README.md#handles) | não | O mundo em que ele estava. |
+| `was` | `block_pos` | não | Onde ele estava. |
+| `was_yaw` | `f32` | não | Para que lado ele virava. |
+| `was_pitch` | `f32` | não | Quanto ele virava para cima ou para baixo. |
 
 ## brew_mix
 

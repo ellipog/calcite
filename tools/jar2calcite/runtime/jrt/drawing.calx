@@ -2,24 +2,24 @@ module jrt.drawing
 
 import jrt.awt_color.{new_color}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ALPHA_COMPOSITE, AWT_COLOR, AWT_RECTANGLE, BASIC_STROKE, BUFFERED_IMAGE, BYTE_ARRAY, FLOAT_ARRAY, GRAPHICS_IMPL, HINT_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, RENDERING_HINTS, RENDERING_KEY}
+import jrt.classes.{ALPHA_COMPOSITE, AWT_COLOR, AWT_RECTANGLE, BASIC_STROKE, BUFFERED_IMAGE, BYTE_ARRAY, DOUBLE_LINE, DOUBLE_RECTANGLE, FLOAT_ARRAY, FLOAT_LINE, FLOAT_RECTANGLE, GRADIENT_PAINT, GRAPHICS_IMPL, HINT_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, RENDERING_HINTS, RENDERING_KEY}
 import jrt.data.{Data}
 import jrt.images
-import jrt.images.{HEIGHT, TYPE, WIDTH, as_colors, cannot, gray, init as init_image, is_gray, is_solid, put_back, taken}
+import jrt.images.{HEIGHT, TYPE, WIDTH, as_colors, as_drawn, cannot, gray, init as init_image, is_gray, is_solid, put_back, taken}
 import jrt.lang.{library_enum}
 import jrt.maps.{init as init_map, put as map_put, put_all}
-import jrt.painting
-import jrt.painting.{Cover, Limits, OVER, Pen, combined, covered, faded, sampled, stroked, thin_line}
+import jrt.gradients
+import jrt.painting.{Cover, Cut, Ink, Limits, OVER, Pen, clipped, combined, covered, drawn, faded, filled, sampled}
 import jrt.geometry
-import jrt.geometry.{Matrix, Path, SAME, after, matrix, moved, new_transform, oval_path, path_of, polygon_path, rectangle_path, round_path, undone}
+import jrt.geometry.{Matrix, Path, SAME, after, arc_path, matrix, moved, new_transform, oval_path, path_of, polygon_path, rectangle_path, round_path, undone}
 import jrt.vm.{Vm}
 
 // `Graphics2D` on a `BufferedImage`: what a plugin sets on one, and shapes and pictures drawn with it. `jrt.painting`
 // works out which pixels that is, and `jrt.fonts` has the text.
 
 // refs of a Graphics: its image, or null once it's disposed of, the color, the font, the composite, the hints, the part
-// it's limited to where that's no rectangle, a byte[] as big as the image, the background and the stroke. prims: the
-// transform's six numbers, the rectangle it's limited to, and whether it is.
+// it's limited to where that's no rectangle, a byte[] as big as the image, the background, the stroke, and a paint that's
+// no color. prims: the transform's six numbers, the rectangle it's limited to, and whether it is.
 const IMAGE: usize = 0
 const COLOR: usize = 1
 pub const FONT: usize = 2
@@ -28,6 +28,7 @@ const HINTS: usize = 4
 const MASK: usize = 5
 const BACKGROUND: usize = 6
 const STROKE: usize = 7
+const PAINT: usize = 8
 const CLIP: usize = 6
 const IS_CLIPPED: usize = 10
 
@@ -133,10 +134,15 @@ pub fn set_transform(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 // Colors, hints and the like.
 
 //@ java/awt/Graphics.getColor()Ljava/awt/Color;
-//@ java/awt/Graphics2D.getPaint()Ljava/awt/Paint;
 pub fn get_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let had = try vm.get_r(this, COLOR)
     return if had != NULL { had } else { new_color(mut vm, -1) }
+}
+
+//@ java/awt/Graphics2D.getPaint()Ljava/awt/Paint;
+pub fn get_paint(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, PAINT)
+    return if had != NULL { had } else { try get_color(mut vm, this) }
 }
 
 /// Null changes nothing.
@@ -145,11 +151,16 @@ pub fn set_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
     try vm.not_null(this)
     if color != NULL {
         vm.put_r(this, COLOR, color)
+        vm.put_r(this, PAINT, NULL)
     }
 }
 
 //@ java/awt/Graphics2D.setPaint(Ljava/awt/Paint;)V
 pub fn set_paint(vm: mut Vm, this: Ref, paint: Ref) ! Thrown {
+    if paint != NULL and vm.class_at(paint) == GRADIENT_PAINT {
+        try vm.set_r(this, PAINT, paint)
+        return
+    }
     if paint != NULL and not vm.is_a(paint, AWT_COLOR) {
         let what = vm.class_name(vm.class_at(paint))
         fail cannot(mut vm, "java/awt/Graphics2D.setPaint of a {what}")
@@ -547,7 +558,7 @@ fn clip_path(vm: mut Vm, g: Ref, p: Path, is_box: bool) ! Thrown {
         return
     }
     let limits = limits_of(vm, g, image)
-    let cover = covered(p, limits, false) else {
+    let cover = clipped(p, limits) else {
         put_limits(mut vm, g, Limits { left: 0, top: 0, right: 0, bottom: 0 })
         return
     }
@@ -643,6 +654,16 @@ fn color_of(vm: Vm, g: Ref) -> i32 {
     return if color == NULL { -1 } else { vm.peek_i(color, 0) }
 }
 
+// What a Graphics draws with: a color, or one that goes over into another along a line on the image.
+fn ink_of(vm: Vm, g: Ref) -> Ink {
+    let paint = vm.peek_r(g, PAINT)
+    let ink = Ink { color: color_of(vm, g) }
+    if paint == NULL {
+        return ink
+    }
+    return gradients.ink(vm, paint, at_of(vm, g)) ?? ink
+}
+
 fn check_colors(vm: mut Vm, image: Ref) ! Thrown {
     if is_gray(vm.peek_i(image, TYPE)) {
         fail cannot(mut vm, "drawing a color onto a gray java/awt/image/BufferedImage")
@@ -650,10 +671,9 @@ fn check_colors(vm: mut Vm, image: Ref) ! Thrown {
 }
 
 // Colors each pixel by how much of it is covered.
-fn paint_cover(vm: mut Vm, g: Ref, image: Ref, cover: Cover, color: i32) ! Thrown {
+fn paint_cover(vm: mut Vm, g: Ref, image: Ref, cover: Cover, ink: Ink) ! Thrown {
     try check_colors(mut vm, image)
     let (rule, solid) = rule_of(vm, g)
-    let over = if solid == 255 { color } else { faded(color, solid) }
     let mask = vm.peek_r(g, MASK)
     let across = vm.peek_i(image, WIDTH)
     let opaque = is_solid(vm.peek_i(image, TYPE))
@@ -663,13 +683,13 @@ fn paint_cover(vm: mut Vm, g: Ref, image: Ref, cover: Cover, color: i32) ! Throw
         if much == 0 {
             continue
         }
-        if mask != NULL {
-            let at = i32.wrap(i)
-            if (try vm.load_b(mask, (cover.y + at / cover.w) * across + cover.x + at % cover.w)) == 0 {
-                continue
-            }
+        let at = i32.wrap(i)
+        let (x, y) = (cover.x + at % cover.w, cover.y + at / cover.w)
+        if mask != NULL and (try vm.load_b(mask, y * across + x)) == 0 {
+            continue
         }
-        let v = combined(rule, over, pixels[i], much)
+        let color = ink.at(x, y)
+        let v = combined(rule, if solid == 255 { color } else { faded(color, solid) }, pixels[i], much)
         pixels[i] = if opaque { v | i32.wrap(0xff000000u32) } else { v }
     }
     put_colors(mut vm, image, cover.x, cover.y, cover.w, cover.h, pixels)
@@ -686,14 +706,24 @@ fn put_colors(vm: mut Vm, image: Ref, x: i32, y: i32, w: i32, h: i32, colors: Li
     put_back(mut vm, image, x, y, w, h, places)
 }
 
-fn fill_path(vm: mut Vm, g: Ref, p: Path) ! Thrown {
+// Whether a shape is a rectangle or a line, which Java draws in a way of its own.
+fn is_plain_shape(vm: Vm, shape: Ref) -> bool {
+    return [AWT_RECTANGLE, DOUBLE_RECTANGLE, FLOAT_RECTANGLE, DOUBLE_LINE, FLOAT_LINE].contains(vm.class_at(shape))
+}
+
+fn is_exact(vm: mut Vm, g: Ref) -> bool ! Thrown {
+    return (try hint(mut vm, g, "KEY_STROKE_CONTROL")) == "VALUE_STROKE_PURE"
+}
+
+fn fill_path(vm: mut Vm, g: Ref, p: Path, is_plain: bool = false) ! Thrown {
     let image = try image_of(vm, g)
     if image == NULL {
         return
     }
     let smooth = try is_smooth(mut vm, g)
-    let cover = covered(p.turned(at_of(vm, g)), limits_of(vm, g, image), smooth) else return
-    let a1 = color_of(vm, g)
+    let exact = try is_exact(mut vm, g)
+    let cover = filled(p, at_of(vm, g), limits_of(vm, g, image), smooth, exact, is_plain) else return
+    let a1 = ink_of(vm, g)
     try paint_cover(mut vm, g, image, cover, a1)
 }
 
@@ -703,8 +733,8 @@ pub fn fill_ready(vm: mut Vm, g: Ref, p: Path, smooth: bool) ! Thrown {
     if image == NULL {
         return
     }
-    let cover = covered(p, limits_of(vm, g, image), smooth) else return
-    let a2 = color_of(vm, g)
+    let cover = covered(p, limits_of(vm, g, image), smooth, Cut.Near) else return
+    let a2 = ink_of(vm, g)
     try paint_cover(mut vm, g, image, cover, a2)
 }
 
@@ -716,13 +746,14 @@ pub fn place_of(vm: Vm, g: Ref) -> Matrix {
 //@ java/awt/Graphics2D.fill(Ljava/awt/Shape;)V
 pub fn fill(vm: mut Vm, this: Ref, shape: Ref) ! Thrown {
     let p = try path_of(mut vm, shape)
-    try fill_path(mut vm, this, p)
+    let is_plain = is_plain_shape(vm, shape)
+    try fill_path(mut vm, this, p, is_plain)
 }
 
 //@ java/awt/Graphics.fillRect(IIII)V
 pub fn fill_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
     if w > 0 and h > 0 {
-        try fill_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w), f64(h)))
+        try fill_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w), f64(h)), true)
     }
 }
 
@@ -748,6 +779,14 @@ pub fn fill_oval(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown
     }
 }
 
+/// A piece of an oval, up to its middle. Its angles are degrees, from the right and up.
+//@ java/awt/Graphics.fillArc(IIIIII)V
+pub fn fill_arc(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, from: i32, by_far: i32) ! Thrown {
+    if w > 0 and h > 0 {
+        try fill_path(mut vm, this, arc_path(f64(x), f64(y), f64(w), f64(h), f64(from), f64(by_far), true))
+    }
+}
+
 //@ java/awt/Graphics.fillRoundRect(IIIIII)V
 pub fn fill_round_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, wide: i32, high: i32) ! Thrown {
     if w > 0 and h > 0 {
@@ -758,61 +797,36 @@ pub fn fill_round_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, wi
 //@ java/awt/Graphics.fillPolygon([I[II)V
 pub fn fill_polygon(vm: mut Vm, this: Ref, xs: Ref, ys: Ref, count: i32) ! Thrown {
     let a3 = try polygon_path(vm, xs, ys, count, true)
-    try fill_path(mut vm, this, a3)
+    try fill_path(mut vm, this, a3, true)
 }
 
 //@ java/awt/Graphics.fillPolygon(Ljava/awt/Polygon;)V
 pub fn fill_a_polygon(vm: mut Vm, this: Ref, polygon: Ref) ! Thrown {
-    try fill(mut vm, this, polygon)
+    let p = try path_of(mut vm, polygon)
+    try fill_path(mut vm, this, p, true)
 }
 
 // Lines.
 
-// Draws along a path with the pen that's set: a thin one goes from pixel to pixel, and any other is a shape.
-fn draw_path(vm: mut Vm, g: Ref, p: Path) ! Thrown {
+// Draws along a path with the pen that's set.
+fn draw_path(vm: mut Vm, g: Ref, p: Path, is_plain: bool = false) ! Thrown {
     let image = try image_of(vm, g)
     if image == NULL {
         return
     }
     let pen = try pen_of(vm, g)
-    let m = at_of(vm, g)
     let smooth = try is_smooth(mut vm, g)
-    let grown_by = (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
-    let limits = limits_of(vm, g, image)
-    if not smooth and pen.dashes.is_empty() and pen.wide * grown_by <= 1.0 {
-        try check_colors(mut vm, image)
-        var at: List<(i32, i32)> = []
-        for (part, closed) in painting.corners(p.turned(m)) {
-            for i in 0..part.len() {
-                if i + 1 == part.len() and not closed {
-                    break
-                }
-                let (a, b) = (part[i], part[(i + 1) % part.len()])
-                thin_line(i32.saturate(a.0.floor()), i32.saturate(a.1.floor()), i32.saturate(b.0.floor()), i32.saturate(b.1.floor()), limits, mut at)
-            }
-        }
-        // Each pixel once, however many lines go through it.
-        at.sort_by(|a, b| if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
-        var last: (i32, i32) = (-1, -1)
-        for one in at {
-            let a1 = color_of(vm, g)
-            if one != last { try paint_cover(mut vm, g, image, Cover { x: one.0, y: one.1, w: 1, h: 1, much: [255] }, a1) }
-            last = one
-        }
-        return
-    }
-    // Unless it's told to be exact, Java draws along the middles of the pixels.
-    let exact = (try hint(mut vm, g, "KEY_STROKE_CONTROL")) == "VALUE_STROKE_PURE"
-    let line = if exact { p.turned(SAME) } else { p.turned([1.0, 0.0, 0.0, 1.0, 0.5, 0.5]) }
-    let cover = covered(stroked(line, pen).turned(m), limits, smooth) else return
-    let a2 = color_of(vm, g)
+    let exact = try is_exact(mut vm, g)
+    let cover = drawn(p, at_of(vm, g), pen, limits_of(vm, g, image), smooth, exact, is_plain) else return
+    let a2 = ink_of(vm, g)
     try paint_cover(mut vm, g, image, cover, a2)
 }
 
 //@ java/awt/Graphics2D.draw(Ljava/awt/Shape;)V
 pub fn draw(vm: mut Vm, this: Ref, shape: Ref) ! Thrown {
     let p = try path_of(mut vm, shape)
-    try draw_path(mut vm, this, p)
+    let is_plain = is_plain_shape(vm, shape)
+    try draw_path(mut vm, this, p, is_plain)
 }
 
 //@ java/awt/Graphics.drawLine(IIII)V
@@ -820,14 +834,14 @@ pub fn draw_line(vm: mut Vm, this: Ref, x: i32, y: i32, to_x: i32, to_y: i32) ! 
     var p = Path()
     p.go(f64(x), f64(y))
     p.line(f64(to_x), f64(to_y))
-    try draw_path(mut vm, this, p)
+    try draw_path(mut vm, this, p, true)
 }
 
 /// It's a pixel wider and higher than what `fillRect` fills with the same numbers.
 //@ java/awt/Graphics.drawRect(IIII)V
 pub fn draw_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
     if w >= 0 and h >= 0 {
-        try draw_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w), f64(h)))
+        try draw_path(mut vm, this, rectangle_path(f64(x), f64(y), f64(w), f64(h)), true)
     }
 }
 
@@ -835,6 +849,14 @@ pub fn draw_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown
 pub fn draw_oval(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
     if w >= 0 and h >= 0 {
         try draw_path(mut vm, this, oval_path(f64(x), f64(y), f64(w), f64(h)))
+    }
+}
+
+/// The edge `fillArc` has along the oval, without the two lines to its middle.
+//@ java/awt/Graphics.drawArc(IIIIII)V
+pub fn draw_arc(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, from: i32, by_far: i32) ! Thrown {
+    if w >= 0 and h >= 0 {
+        try draw_path(mut vm, this, arc_path(f64(x), f64(y), f64(w), f64(h), f64(from), f64(by_far), false))
     }
 }
 
@@ -848,18 +870,19 @@ pub fn draw_round_rect(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, wi
 //@ java/awt/Graphics.drawPolygon([I[II)V
 pub fn draw_polygon(vm: mut Vm, this: Ref, xs: Ref, ys: Ref, count: i32) ! Thrown {
     let a3 = try polygon_path(vm, xs, ys, count, true)
-    try draw_path(mut vm, this, a3)
+    try draw_path(mut vm, this, a3, true)
 }
 
 //@ java/awt/Graphics.drawPolygon(Ljava/awt/Polygon;)V
 pub fn draw_a_polygon(vm: mut Vm, this: Ref, polygon: Ref) ! Thrown {
-    try draw(mut vm, this, polygon)
+    let p = try path_of(mut vm, polygon)
+    try draw_path(mut vm, this, p, true)
 }
 
 //@ java/awt/Graphics.drawPolyline([I[II)V
 pub fn draw_polyline(vm: mut Vm, this: Ref, xs: Ref, ys: Ref, count: i32) ! Thrown {
     let a4 = try polygon_path(vm, xs, ys, count, false)
-    try draw_path(mut vm, this, a4)
+    try draw_path(mut vm, this, a4, true)
 }
 
 // Pictures.
@@ -911,7 +934,7 @@ fn draw_part(vm: mut Vm, g: Ref, from: Ref, part: Limits, m: Matrix, under: Ref)
     let across = vm.peek_i(to, WIDTH)
     let opaque = is_solid(vm.peek_i(to, TYPE))
     let below = if under == NULL { 0 } else { vm.peek_i(under, 0) }
-    var source = as_colors(vm, from, taken(vm, from, 0, 0, w, h))
+    var source = as_drawn(vm, from, as_colors(vm, from, taken(vm, from, 0, 0, w, h)))
     if gray_from and not gray_to {
         // Drawn onto colors, a gray stays the number it is.
         source = source.map(|v| gray(v))

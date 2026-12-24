@@ -58,3 +58,25 @@ Spillerne går først. Mens chunkene til en spiller lastes i dimensjonen, for ek
 En forhåndsgenerert chunk er den samme chunken som en spiller som gikk dit, ville ha generert.
 
 På testmaskinen vår, med 32 tråder, forhåndsgenereres Oververdenen i en ny verden med omtrent 2 000 chunker i sekundet: en radius på 2 000 blokker, 62 500 chunker, tar 31 sekunder, og serveren bruker høyst 764 MB. Det går like fort som Calcite genererer chunker, så det går raskere med flere kjerner. `chunk-workers` i calcite.properties bestemmer hvor mange tråder som genererer chunker.
+
+## Med et skjermkort {#with-a-graphics-card}
+
+Et skjermkort kan regne ut det meste av terrenget i hver nye chunk: steinen, hulene og vannet og lavaen i dem. Prosessoren tar seg fortsatt av biomer, overflaten, malm, strukturer, planter og lys. Med serveren på fire kjerner av en Core i9-13900K tok et RTX 4090 over 5 til 10 % av prosessorens arbeid med å forhåndsgenerere Oververdenen. Det tar over mer der terrenget er en større del av arbeidet. Den lille grafikken som er innebygd i en prosessor, kan være for treg til å hjelpe.
+
+Dette er av til `gpu-worldgen` i calcite.properties sier noe annet:
+
+| `gpu-worldgen` | Når skjermkortet brukes |
+| --- | --- |
+| `off` | Aldri. Dette er standard. |
+| `pregen` | Mens `/pregen` kjører. Kortet slippes ett minutt etterpå, og chunkene genereres på prosessoren igjen. |
+| `always` | Til alle nye chunker, også mens noen spiller. |
+
+Vil du generere en verden før du åpner serveren, setter du `gpu-worldgen=pregen`, starter serveren og kjører `pregen start` fra konsollen før noen blir med. Du trenger ikke endre noe tilbake etterpå: Når oppgaven er ferdig, bruker ikke serveren skjermkortet lenger.
+
+Chunkene er de samme med og uten skjermkort. Før Calcite bruker et kort, får det noen tusen regnestykker, og blir et av svarene et annet enn prosessorens, brukes det ikke. Deretter regner kortet ut hver chunk to ganger, og prosessoren regner også ut de første 16 og deretter én av 16. Hvis to svar for samme chunk er forskjellige, brukes ikke kortet igjen før serveren er startet på nytt, og det står i loggen. Slik oppdages et kort som gjør feil av og til, før en feil chunk havner i verdenen. Et kort som gjør samme feil begge gangene, oppdages først når prosessoren også regner ut den chunken, så det kan rekke å bli noen feil chunker før det. Loggen sier da hvilke regionfiler som har chunker kortet har laget, så du kan generere dem på nytt. Ikke bruk et kort som er ustabilt eller overklokket for hardt.
+
+Kortet må ha en driver med OpenCL, som følger med den vanlige skjermkortdriveren på Windows og kan være en egen pakke på Linux, og dobbel presisjon, som Apples ikke har. Det er prøvd med ett NVIDIA-kort og ett AMD-kort. Har maskinen flere, velger `gpu-worldgen-device` et av dem etter en del av navnet, for eksempel `nvidia`. Første gang bruker driveren noen sekunder på å kompilere det den skal kjøre, og imens genererer prosessoren chunkene.
+
+Ingenting venter på skjermkortet. En chunk det ikke rekker, genereres på prosessoren. Finnes det ikke noe skjermkort eller noen driver, sier serveren hvorfor og genererer alt på prosessoren. Driveren kjører i en egen prosess, så serveren fortsetter selv om den krasjer eller henger: Den prøver kortet igjen etter noen sekunder og lar det være etter tre feil på rad.
+
+Noen chunker genereres alltid på prosessoren: de som ligger inntil chunker fra en eldre versjon og blandes med dem, og de i en dimensjon der datapakken bruker noe skjermkortet ikke kan regne ut nøyaktig. Med noen datapakker gjør kortet bare en del av terrenget i en dimensjon, og sparer mindre. Når en dimensjon holdes utenfor eller bare gjøres delvis, står det i loggen, sammen med grunnen.

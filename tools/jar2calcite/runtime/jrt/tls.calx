@@ -1,21 +1,13 @@
 module jrt.tls
 
-import jrt.addresses.{host_name, socket_host, get_port}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CERTIFICATE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, KEY_MANAGEMENT_EXCEPTION, KEY_MANAGER_ARRAY, KEY_MANAGER_FACTORY, NO_SUCH_ALGORITHM_EXCEPTION, NULL_POINTER_EXCEPTION, TLS_CONTEXT, TLS_FACTORY_IMPL, TLS_SOCKET_IMPL, TRUST_MANAGER_ARRAY, TRUST_MANAGER_FACTORY, TRUST_MANAGER_IMPL, X509_CERTIFICATE_ARRAY}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, KEY_MANAGEMENT_EXCEPTION, KEY_MANAGER_ARRAY, KEY_MANAGER_FACTORY, NO_SUCH_ALGORITHM_EXCEPTION, NULL_POINTER_EXCEPTION, TLS_CONTEXT, TLS_FACTORY_IMPL, TRUST_MANAGER_ARRAY, TRUST_MANAGER_FACTORY, TRUST_MANAGER_IMPL, X509_CERTIFICATE_ARRAY}
 import jrt.certificates.{trusted}
 import jrt.iterators.{array_items}
-import jrt.sockets.{init as init_socket, remote}
 import jrt.vm.{Vm}
 
-// `javax.net.ssl`, up to where a connection would be encrypted. Calcite can't do that on a socket yet, so
-// opening one fails. It isn't an `SSLException`: a database's driver takes that for a server without TLS,
-// and sends the password in the clear on its next try. Nor does what's open stay open, so nothing is sent
-// on it after this. What a plugin sets up before it opens one, which many do and never open any, works.
-
-fn no_tls(vm: mut Vm, host: String, port: i32) -> Thrown {
-    return vm.raise(ILLEGAL_STATE_EXCEPTION, "Calcite can't encrypt a connection to {host}:{port} yet. To connect without encryption, say so in the plugin's settings (sslmode=disable or useSSL=false)")
-}
+// What a plugin sets up of `javax.net.ssl` before it connects: `SSLContext` and the factories of its managers. The
+// connection itself is `jrt.tls_sockets`', and whom it trusts is decided in `jrt.tls_trust`.
 
 fn known(vm: mut Vm, protocol: Ref) -> bool ! Thrown {
     if protocol == NULL {
@@ -25,7 +17,9 @@ fn known(vm: mut Vm, protocol: Ref) -> bool ! Thrown {
     return ["tls", "ssl", "default", "tlsv1", "tlsv1.1", "tlsv1.2", "tlsv1.3", "sslv3"].any(|p| name == p)
 }
 
-// `SSLContext`. refs: its protocol's name. prims: whether it's set up.
+// `SSLContext`. refs: its protocol's name, and its managers, a TrustManager[], or null for the system's list. prims: whether
+// it's set up.
+const MANAGERS: usize = 1
 
 //@ javax/net/ssl/SSLContext.getInstance(Ljava/lang/String;)Ljavax/net/ssl/SSLContext;
 pub fn context(vm: mut Vm, protocol: Ref) -> Ref ! Thrown {
@@ -55,11 +49,17 @@ pub fn context_protocol(vm: Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ javax/net/ssl/SSLContext.init([Ljavax/net/ssl/KeyManager;[Ljavax/net/ssl/TrustManager;Ljava/security/SecureRandom;)V
-pub fn context_init(vm: mut Vm, this: Ref, _keys: Ref, _trust: Ref, _random: Ref) ! Thrown {
+pub fn context_init(vm: mut Vm, this: Ref, _keys: Ref, trust: Ref, _random: Ref) ! Thrown {
     if (try vm.text(try vm.get_r(this, 0))).to_lower_root() == "default" {
         fail vm.raise(KEY_MANAGEMENT_EXCEPTION, "Default SSLContext is initialized automatically")
     }
     vm.put_i(this, 0, 1)
+    vm.put_r(this, MANAGERS, trust)
+}
+
+/// The managers a context was given, a TrustManager[], or null for the system's list.
+pub fn context_managers(vm: Vm, of: Ref) -> Ref ! Thrown {
+    return try vm.get_r(of, MANAGERS)
 }
 
 //@ javax/net/ssl/SSLContext.getSocketFactory()Ljavax/net/ssl/SSLSocketFactory;
@@ -67,7 +67,10 @@ pub fn context_factory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if (try vm.get_i(this, 0)) == 0 {
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "SSLContext is not initialized")
     }
-    return vm.new_object(TLS_FACTORY_IMPL)
+    let made = vm.new_object(TLS_FACTORY_IMPL)
+    let managers = vm.peek_r(this, MANAGERS)
+    vm.put_r(made, 0, managers)
+    return made
 }
 
 // `SSLSocketFactory`.
@@ -82,68 +85,7 @@ pub fn default_factory(vm: mut Vm) -> Ref {
     return vm.single(TLS_FACTORY_IMPL)
 }
 
-/// One that isn't connected. It's to connect that fails.
-//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket()Ljava/net/Socket;
-pub fn create(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    let made = vm.new_object(TLS_SOCKET_IMPL)
-    init_socket(mut vm, made)
-    return made
-}
-
-/// Over a connection that's open, as after a `STARTTLS`. That ends with this.
-//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/net/Socket;Ljava/lang/String;IZ)Ljava/net/Socket;
-pub fn create_over(vm: mut Vm, _this: Ref, socket: Ref, host: Ref, port: i32, _closes: bool) -> Ref ! Thrown {
-    try vm.not_null(socket)
-    // A driver that doesn't check whose certificate it is doesn't say whose it should be either.
-    var named = host
-    if named == NULL {
-        let to = try remote(vm, socket)
-        named = if to == NULL { NULL } else { try socket_host(mut vm, to) }
-    }
-    let name = if named == NULL { String("the server") } else { try vm.text(named) }
-    try (vm.hooks.close)(mut vm, socket)
-    fail no_tls(mut vm, name, port)
-}
-
-//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/lang/String;I)Ljava/net/Socket;
-pub fn create_to(vm: mut Vm, _this: Ref, host: Ref, port: i32) -> Ref ! Thrown {
-    let name = if host == NULL { String("localhost") } else { try vm.text(host) }
-    fail no_tls(mut vm, name, port)
-}
-
-//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/lang/String;ILjava/net/InetAddress;I)Ljava/net/Socket;
-pub fn create_to_from(vm: mut Vm, this: Ref, host: Ref, port: i32, _from: Ref, _from_port: i32) -> Ref ! Thrown {
-    return try create_to(mut vm, this, host, port)
-}
-
-//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/net/InetAddress;I)Ljava/net/Socket;
-pub fn create_to_address(vm: mut Vm, this: Ref, address: Ref, port: i32) -> Ref ! Thrown {
-    let name = try host_name(mut vm, address)
-    return try create_to(mut vm, this, name, port)
-}
-
-//@ sun/security/ssl/SSLSocketFactoryImpl.createSocket(Ljava/net/InetAddress;ILjava/net/InetAddress;I)Ljava/net/Socket;
-pub fn create_to_address_from(vm: mut Vm, this: Ref, address: Ref, port: i32, _from: Ref, _from_port: i32) -> Ref ! Thrown {
-    return try create_to_address(mut vm, this, address, port)
-}
-
-//@ sun/security/ssl/SSLSocketImpl.connect(Ljava/net/SocketAddress;)V
-pub fn connect(vm: mut Vm, this: Ref, address: Ref) ! Thrown {
-    try connect_within(mut vm, this, address, 0)
-}
-
-//@ sun/security/ssl/SSLSocketImpl.connect(Ljava/net/SocketAddress;I)V
-pub fn connect_within(vm: mut Vm, this: Ref, address: Ref, _millis: i32) ! Thrown {
-    try vm.not_null(this)
-    try vm.not_null(address)
-    let host = try socket_host(mut vm, address)
-    let name = if host == NULL { String("the server") } else { try vm.text(host) }
-    let port = try get_port(vm, address)
-    fail no_tls(mut vm, name, port)
-}
-
-// Who's trusted, and with what keys. Nothing asks these yet, as nothing gets as far as a certificate.
+// Who's trusted, and with what keys. No certificate of the client's is ever sent, so nothing asks for the keys.
 
 /// Where a factory has the certificates it trusts in place of the system's roots, or null.
 const ROOTS: usize = 1
@@ -238,12 +180,4 @@ pub fn issuers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let roots = try vm.get_r(this, 0)
     let all = if roots == NULL { List<Ref>() } else { try array_items(vm, roots) }
     return vm.new_array_of(X509_CERTIFICATE_ARRAY, all)
-}
-
-/// So it can't say of a certificate that it's trusted either.
-//@ sun/security/ssl/X509TrustManagerImpl.checkClientTrusted([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V
-//@ sun/security/ssl/X509TrustManagerImpl.checkServerTrusted([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V
-pub fn check_trusted(vm: mut Vm, this: Ref, _chain: Ref, _kind: Ref) ! Thrown {
-    try vm.not_null(this)
-    fail vm.raise(CERTIFICATE_EXCEPTION, "Calcite checks certificates itself and doesn't show plugins which ones it trusts")
 }

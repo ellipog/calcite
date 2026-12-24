@@ -246,11 +246,22 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `default: Access.Op, level: n` | `op_level_1` から `op_level_4` | レベル `n` 以上の OP。`level` は指定しなければ 1 です。 |
 | `default: Access.Nobody` | `nobody` | パーミッションプロバイダーが付与するまで、誰も持ちません。 |
 
-パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
+パーミッションプロバイダーを取得したプラグインは、どのプレイヤーにもどのノードでも許可または拒否できます。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。判断がない場合は既定値が適用されます。[プロバイダー](providers.md)を参照してください。どのプラグインも登録していないノードは、レベル 4 の OP だけが持ちます。
 
 `requires` を持つコマンドは、ノードを持たない各プレイヤーに送るツリーから除かれ、そのプレイヤーは実行できません。プレイヤーが使えるものが変わったとき（ノードが登録された、プラグインが読み込まれたかアンロードされた、パーミッションプロバイダーが `permission_invalidate` でそう伝えた、またはプレイヤーの OP レベルが変わったとき）、サーバーはそのプレイヤーに新しいツリーを送ります。コンソールと RCON は、ノードに関係なくすべてのグローバルコマンドを実行でき、リージョンのコマンドは実行できません。
 
 応答はそのティックの残りの間、各リージョンでキャッシュされるため、同じプレイヤーについて同じノードを再度確認するのは軽い処理です。
+
+### Minecraft のコマンド {#minecrafts-commands}
+
+`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、Minecraft のコマンドのノードや `minecraft.commandblock` を true にしても、有効なのは `session_op` もあるプラグインが設定したときだけです。コマンドを取り上げるのは、その場合も `player_admin` だけでできます。付与が必要なプラグインは、ログに一度だけ出ます。
+
+- OP レベルが必要なコマンドは、そのレベルかノードのどちらかを持つプレイヤーが使えます。ノードを取り上げても、OP は何も失いません。
+- `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help`、`/list` にレベルは必要ありません。プラグインがそのノードについて何か指定すると、OP に対してもノードだけで決まります。`/tell` と `/w` は `minecraft.command.msg`、`/help` は `bukkit.command.help` に従います。
+- `execute run` の後のコマンドには、そのコマンド自身のノードが必要です。`@a` などのセレクターには `minecraft.command.selector` が必要です。
+- ほかにも、レベルのないプレイヤーに対して働くノードがいくつかあります。`minecraft.commandblock` はクリエイティブモードでのコマンドブロックの変更と破壊、`minecraft.debugstick` は同じモードでのデバッグ棒、`minecraft.debugstick.always` はすべてのモードでのデバッグ棒、`minecraft.nbt.place` はデータ付きのスポナーの設置に使います。`minecraft.nbt.copy` はブロックをデータごとピックするためのもので、取り上げられるまでは全員ができます。`minecraft.admin.command_feedback` は、ほかの人が実行したコマンドを誰に知らせるかを単独で決めます。
+
+どのプラグインも何も指定していないプレイヤーは、OP レベルに応じたコマンドを使えます。プラグインの指定は、次に入力されたコマンドから有効です。クライアントにコマンドの一覧が送り直されることはありません。送り直すには、[アクション](entities.md#acts) `commands` を使います。
 
 ## 呼び出し {#calls}
 
@@ -272,7 +283,9 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `player_set_permissions(player, nodes)` | ほかの設定に関係なく、プレイヤーにノードを与えるか取り上げます。`nodes` はノードごとに 1 か 0 の byte を持つ NBT compound です。プラグインがそのプレイヤーについて前に指定したものをすべて置き換えるため、空の compound で取り消せます。プラグイン同士で食い違う場合は、最後の呼び出しが優先されます。プレイヤーが退出するか、プラグインが再読み込みされるまで有効です。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 無効なノードは `bad_argument`。4096 個を超えると `budget_exceeded`。すでにいないプレイヤーは `stale_handle`。 |
+| `permission_answers(on)` | `player_set_permissions` で何も指定していないノードについて、サーバーがプラグインに問い合わせるようにします。やめさせることもできます。以後、global または server スコープでの他のプラグインの `permission_check` は回答を待ちます。プラグインは、ターゲットが 0 の `provider` 種別の呼び出しで、パーミッションプロバイダーと同じ形で回答します。リージョンでのチェックは待ちません。回答は、プラグインがそのプレイヤーについて次に何かを指定するまで保持されます。複数のプラグインが呼び出した場合は、最後のものに問い合わせます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | |
+| `permission_nodes(seen)` | プラグインが登録したノードと、そのコマンドが必要とするノード。それぞれの `PermissionDefault` と、`version` が付きます。次にこれを `seen` として渡すと、変化がなければノードは省かれます。リージョン、グローバルインスタンス、net。 | |
 
-複数が当てはまる場合は、`player_set_permissions` がそのプレイヤーについて指定した内容、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
+複数が当てはまる場合は、`player_set_permissions` がそのプレイヤーについて指定した内容、`permission_answers` を呼び出したプラグインの回答、パーミッションプロバイダーの回答、ノード自身の登録、最も長い接頭辞の順に優先されます。
 
 リファレンス（英語）：[コマンド](../../../../../docs/plugins/api/command.md)、[パーミッション](../../../../../docs/plugins/api/permission.md)。
