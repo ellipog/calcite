@@ -54,6 +54,21 @@ Calls run on several worker threads at once, so the provider must not keep state
 
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
+## In the running plugin
+
+A provider runs in copies of the plugin, which know nothing of what the plugin has in memory. Where the generator is an object in the running plugin, as in one converted from Java, the plugin opens its world with [`world_open`](worlds-and-blocks.md) and names the stages it makes itself in `made`. The chunk workers then wait for the plugin.
+
+| Call | Returns | Rules and errors |
+| --- | --- | --- |
+| `terrain_next()` | The next chunk that waits, as an NBT compound: its `id`, the world's `name`, `x`, `z`, `stage`, `min_y`, `height`, its `biomes` so far and, once vanilla has made something of it, its `blocks`. | `not_found` when none waits. |
+| `terrain_make(id, blocks, biomes, again)` | Nothing. | Blocks and biomes go a section after the other in the form the [reference](api/world.md) gives, or are empty to stay as they are. Without `again` the plugin isn't asked for this stage of the world's other chunks. `bad_argument` for blocks or biomes that don't fit the world, and the chunk then still waits. |
+
+`"terrain_wanted"` says that chunks wait. It runs on the server's thread and holds the tick up, so make a few and return: the server asks again at once while more wait. `without` names what vanilla leaves out: 1 for the noise, 2 for the surface, 4 for caves, 8 for features and what structures are built of, and 16 for the mobs a chunk comes with.
+
+`chunk_load` can't wait for a chunk that waits for the same plugin, and returns 0. Make what waits, then load it again.
+
+Only WASM plugins can do this, and native ones get `unsupported`. Neither `made` nor `without` is saved, so give them each time the world is opened.
+
 ## Worker cache
 
 Opt into `init` (3) with `provider_claim_ops(claim, 9)` at load, or `init` and `shutdown` (4) with mask `25`. Only chunk claims support this; spawn and locate are unchanged. `init` receives the raw seed, minimum Y, height and world ID. Return up to 64 KiB with `invocation_output`. Chunk stages read those bytes after the op ID in `invocation_input`. The host keeps the bytes immutable for that claim in each worker copy.

@@ -94,7 +94,9 @@ import plugin.resource_assets.{Assets, Pack as PluginPackZip, merge as merge_plu
 import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD, EVENT_RESTART_HANDOFF}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
-import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, options_tag, parse_login_profile}
+import plugin.abi_v1.{EVENT_TERRAIN_WANTED}
+import plugin.asked_terrain.{TerrainDesk, TerrainPlan, asked_terrain, plan_of}
+import plugin.host.{ConnSnapshot, NetCall, NetSubject, Post, generation_nbt, options_tag, parse_login_profile}
 import plugin.host.{BanAction, BanFrame, WorldChange}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.host.{LentLive, LiveAct, LiveAnswer}
@@ -3624,10 +3626,10 @@ struct ChunkLoads {
 }
 
 impl LentChunks for ChunkLoads {
-    fn load(self, dim: usize, cx: i32, cz: i32, draws: mut EntityDraws?) -> bool {
+    fn load(self, dim: usize, cx: i32, cz: i32, by: String, draws: mut EntityDraws?) -> bool {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
-        let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, mut draws)
+        let there = network.value.plugin_chunk_load(dim, ChunkPos { x: cx, z: cz }, by, mut draws)
         unsafe { _ = network.into_ptr() }
         return there
     }
@@ -9285,6 +9287,8 @@ const LOCATE_WAIT_NANOS: u64 = 25000000
 // chunk before it gives up on it (CAL-478), in nanoseconds.
 const PASS_PARK_NANOS: u64 = 100000
 const PASS_GIVES_UP_NANOS: u64 = 60000000000
+// How long plugins make chunks for before the server goes back to the game, in nanoseconds (CAL-2839).
+const TERRAIN_SLICE_NS: u64 = 25000000
 // How many worlds plugins' calls can always open before the next tick, `room_for_worlds`.
 const WORLD_ROOM: usize = 128
 
@@ -11858,8 +11862,11 @@ pub struct Network {
     hurt_told: bool = false
     // Whether a plugin called off the explosion that was made last, `explosion` (CAL-2835).
     blast_off: bool = false
-    // How long the pass such a call makes may wait.
+    // How long the pass such a call makes may wait, and whose call it is.
     plugin_waits: u64? = none
+    waits_by: String = String()
+    // The chunks that wait for a plugin to make them, once a world has been opened that one does.
+    terrain_desk: TerrainDesk? = none
     late_loads: List<(usize, ChunkPos, bool)> = []
     // What plugins play, show and tell players they've just moved, for when they've arrived.
     late_shows: List<(usize, PlayerChange)> = []
@@ -12986,6 +12993,8 @@ impl Network {
         for d in self.all_levels() { self.levels[d].rest_generator_again() }
         while not self.rest_generators(true) {
             if unsafe { Instant.now() }.secs_since(start) >= REST_WAIT_S { return }
+            // Their chunks are asked for again after it.
+            if let desk = self.terrain_desk { for plugin in desk.waiting() { desk.refuse(plugin) } }
             self.dispatch_all()
             if not self.chunks_read_any() { unsafe { thread.sleep(200000) } }
         }
@@ -19847,7 +19856,35 @@ impl Network {
         }
     }
 
+    // Has plugins make the chunks that wait for them (CAL-2839), and goes back to the game after
+    // `TERRAIN_SLICE_NS`: what's left wakes it again. Chunks of one that doesn't answer are asked for
+    // anew later.
+    fn serve_terrain(mut self) {
+        let desk = self.terrain_desk.copy() else return
+        let began = unsafe { Instant.now() }
+        loop {
+            let waiting = desk.waiting()
+            if waiting.is_empty() { return }
+            for plugin in waiting {
+                let before = desk.answered()
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("plugin"), Tag.Str(plugin.copy()))
+                _ = self.ask_server(EVENT_TERRAIN_WANTED, fields)
+                if desk.answered() == before { desk.refuse(plugin) }
+            }
+            if unsafe { Instant.now() }.nanos_since(began) >= TERRAIN_SLICE_NS { break }
+        }
+        if let ok(waker) = self.link.waker() { waker.wake() }
+    }
+
+    // Has the workers wait for no plugin's terrain in any level while this waits for them, or again.
+    fn hold_terrain(self, still: bool) {
+        if self.terrain_desk == none { return }
+        for level in self.levels { level.hold_terrain(still) }
+    }
+
     fn drain_worker_results(mut self, now: u64, refill_pregen: bool) {
+        self.serve_terrain()
         self.pois_read()
         let batch = not self.link.replaying() and not self.link.recording()
         if batch {
@@ -22258,17 +22295,25 @@ impl ReloadRegistries for Network {
     }
 
     fn install(mut self, custom: Shared<PluginRegistries>, previous: PluginRegistries) -> (Shared<Registries>, Shared<ItemCodecs>) ! PluginProblem {
+        self.hold_terrain(true)
         let (registries, items, world, configuration, prepared) = match self.prepare_registry_reload(custom, previous) {
             ok(p) => p,
-            err(e) => fail PluginProblem.LoadFailed(e),
+            err(e) => {
+                self.hold_terrain(false)
+                fail PluginProblem.LoadFailed(e)
+            },
         }
         var fences = prepared
         let start = unsafe { Instant.now() }
         let timeout = 250000000u64
         for fence in mut fences {
             let spent = unsafe { Instant.now() }.nanos_since(start)
-            if spent >= timeout or not fence.wait(timeout - spent) { fail PluginProblem.ReloadBusy }
+            if spent >= timeout or not fence.wait(timeout - spent) {
+                self.hold_terrain(false)
+                fail PluginProblem.ReloadBusy
+            }
         }
+        self.hold_terrain(false)
         fences.reverse()
         self.start_registry_configuration()
         for level in mut self.levels {
@@ -38463,6 +38508,7 @@ impl Network {
             d.host.bindings.world_borders = some(borders)
             d.host.bindings.world_clocks = some(clocks)
             d.host.bindings.world_weather = some(weather)
+            d.host.bindings.terrain = self.terrain_desk.copy()
         }
     }
 
@@ -38478,12 +38524,15 @@ impl Network {
     // The entities a new chunk comes with take IDs and seeds, and `draws` is the call's own copy of
     // where those had got to. So what the call drew is given back before the pass, and after it the
     // call and the host, which gives back what it has if the call then faults, are lent them anew.
-    fn plugin_chunk_load(mut self, dim: usize, pos: ChunkPos, draws: mut EntityDraws?) -> bool {
+    //
+    // A chunk that waits for the plugin itself doesn't come while this waits, `terrain_stuck`.
+    fn plugin_chunk_load(mut self, dim: usize, pos: ChunkPos, by: String, draws: mut EntityDraws?) -> bool {
         if dim >= self.levels.len() or self.loading_for_plugin { return false }
         if self.levels[dim].full(pos) { return true }
         if not self.pass_allowed() { return false }
         let began = unsafe { Instant.now() }
         self.plugin_waits = some(if let d = self.driver.value { d.host.wait_left_ns() } else { 0 })
+        self.waits_by = by.copy()
         self.give_back_draws(draws)
         self.loading_for_plugin = true
         // The pass lends the random sequences to the level it reads, and what the call came from may
@@ -38535,6 +38584,8 @@ impl Network {
         let current = opens else fail STATUS_UNSUPPORTED
         if current.value.contains(name) or self.world.dimension_of(name) != none { fail STATUS_CONFLICT }
         let sequence = current.value.next_at_once() else fail STATUS_BUDGET_EXCEEDED
+        let plan = plan_of(try generation_nbt(settings), by)
+        if plan != none and self.terrain_desk == none { self.terrain_desk = some(TerrainDesk.new()) }
         let (dim, stores, id) = match self.world_made_now(sequence, name, settings) {
             ok(made) => made,
             err(why) => {
@@ -38544,7 +38595,7 @@ impl Network {
         }
         let rules = self.rule_window
         self.close_rules()
-        let d = self.publish_world(sequence, dim, some(stores), true)
+        let d = self.publish_world(sequence, dim, some(stores), true, plan)
         var state = current.value.copy()
         state.opened(name, d, id)
         if let driver = mut self.driver.value { driver.host.bindings.world_opens = some(Shared(state)) }
@@ -38598,6 +38649,7 @@ impl Network {
             b.world_borders = d.host.bindings.world_borders.copy()
             b.world_clocks = d.host.bindings.world_clocks.copy()
             b.world_weather = d.host.bindings.world_weather.copy()
+            b.terrain = d.host.bindings.terrain.copy()
         }
         b.worlds = some(worlds)
         if b.levels != none { b.levels = some(levels) }
@@ -38619,11 +38671,13 @@ impl Network {
         self.give_back_draws(b.draws)
         self.loading_for_plugin = true
         let previous = self.sequences_at
+        self.levels[d].hold_terrain(true)
         self.wait_for_level(d)
         let status = if save { self.flush_dynamic_world(d) } else {
             self.leave_unsaved(d)
             STATUS_OK
         }
+        if status != STATUS_OK { self.levels[d].hold_terrain(false) }
         if status == STATUS_OK {
             self.close_dynamic_world(d)
             var state = current.value.copy()
@@ -43618,7 +43672,7 @@ impl Network {
                 return
             }
             let default_anvil = self.pending_worlds == none
-            published = some(self.publish_world(record.request, template, stores, default_anvil))
+            published = some(self.publish_world(record.request, template, stores, default_anvil, none))
             self.worlds_told.push(WorldTold { opened: true, world: WorldOpens.handle(record.request).raw, name: name.to_string(), by: name.namespace.copy() })
         } else if let WorldOpenOutcome.Failed(why) = record.outcome {
             if self.pending_worlds == none { self.logs.push(Entry.error("Could not open world {name.to_string()}: {why}")) }
@@ -43628,7 +43682,7 @@ impl Network {
         if let d = mut self.driver.value { d.host.bindings.world_opens = some(Shared(state)) }
     }
 
-    fn publish_world(mut self, sequence: u64, dimension: own Dimension, stores: own DimensionStores?, anvil: bool) -> usize {
+    fn publish_world(mut self, sequence: u64, dimension: own Dimension, stores: own DimensionStores?, anvil: bool, plan: own TerrainPlan?) -> usize {
         let d = self.world.dims.len()
         var dim = dimension
         let key = dim.id.to_string()
@@ -43708,6 +43762,8 @@ impl Network {
                 self.stores.push(held)
             }
         }
+        var asked: (TerrainPlan, TerrainDesk)? = none
+        if let made = plan { if let desk = self.terrain_desk { asked = some((made, desk.copy())) } }
         if anvil {
             self.dynamic_handles.insert(d, WorldOpens.handle(sequence).raw)
             self.world.dims.push(dim.copy())
@@ -43720,6 +43776,10 @@ impl Network {
                     replay_targets = driver.host.replay_terrain(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height)
                 } else if let jobs = mut store_jobs {
                     if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) { jobs.bind_terrain(hook) }
+                    // The plugin that opens it makes it where it runs, rather than in copies of itself.
+                    if let (made, desk) = asked {
+                        if let ok(waker) = self.link.waker() { jobs.bind_terrain(TerrainHook.new(asked_terrain(made, key.copy(), desk, waker))) }
+                    }
                 }
             }
         }
@@ -45279,6 +45339,7 @@ impl Network {
             self.link.pass_end()
         }
         self.unloading_world = none
+        if let desk = self.terrain_desk { desk.forget(self.world.dims[d].id.to_string()) }
         if let chunk = self.journaled_dynamic_anvil.remove(d) {
             let folder = self.dim_folder(d)
             if let saving = mut self.saving { saving.retire_gates(folder, chunk) }
@@ -120577,6 +120638,7 @@ impl Network {
     // replay's never do (CAL-1321). Where a step light took then lost its engine, the steps are
     // recorded as a wait's are, by the dimension, so a replay takes the same steps (CAL-1050).
     fn close_level_chunks(mut self, d: usize) {
+        self.levels[d].hold_terrain(true)
         let drains = self.link.closing(d, self.levels[d].drains())
         let who = CLOSING_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
@@ -168357,6 +168419,24 @@ impl Network {
         }
     }
 
+    // Whether chunks wait for a plugin that can't be asked in the pass `p`, as it waits for what a
+    // plugin asked for itself (CAL-2839): that one's own, or some of the world it waits for. Without
+    // that, plugins are asked now.
+    fn terrain_stuck(mut self, p: Pass) -> bool {
+        let desk = self.terrain_desk.copy() else return false
+        if not self.loading_for_plugin and self.driver.value != none and not p.join {
+            if not desk.waiting().is_empty() { self.serve_terrain() }
+            return false
+        }
+        let world = if let d = p.level { self.world.dims[d].id.to_string() } else { String() }
+        // It closes, and its workers wait for nobody.
+        if self.plugin_waits == none {
+            desk.forget(world)
+            return false
+        }
+        return desk.waits(self.waits_by, world)
+    }
+
     // Whether the pass `p` takes another step, its wait over where `done` (CAL-478). Live, it
     // ends where it's done; else, past its first step, it parks for 100 microseconds, as
     // `waitForTasks` parks, and takes in what's come back, recording it as the loop records it,
@@ -168416,6 +168496,10 @@ impl Network {
                     return false
                 }
                 unsafe { thread.sleep(PASS_PARK_NANOS) }
+                if self.terrain_stuck(p) {
+                    self.link.pass_end()
+                    return false
+                }
                 var arrived = false
                 if not p.join {
                     if let target = p.level {

@@ -82,6 +82,7 @@ import protocol.ids.{DATA_VERSION, PROTOCOL_VERSION, game_version}
 import protocol.wire.{MAX_STRING, Reader as WireReader}
 import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_180, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
+import plugin.asked_terrain.{ASKED_STAGES, TerrainDesk, WITHOUT_ANY, chunk_of}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
@@ -892,9 +893,10 @@ pub interface LentWorlds {
 pub interface LentChunks {
     /// Loads the chunk `cx`, `cz` of world `dim`, making it where nothing has, and says whether it's
     /// full now. It isn't where the server can't wait for it, as in the middle of an entity's tick, or
-    /// where the tick has waited all it may. A chunk that's made can have entities, which take IDs and
-    /// seeds of the ones the call was lent, `draws`: it goes on with those given back.
-    fn load(self, dim: usize, cx: i32, cz: i32, draws: mut EntityDraws?) -> bool
+    /// where the tick has waited all it may, or where the plugin that loads it, `by`, has chunks of its
+    /// own to make first. A chunk that's made can have entities, which take IDs and seeds of the ones
+    /// the call was lent, `draws`: it goes on with those given back.
+    fn load(self, dim: usize, cx: i32, cz: i32, by: String, draws: mut EntityDraws?) -> bool
     /// The part `part` of world `dim`, as `world_look` has it. `none` for a part there isn't.
     fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
         return none
@@ -2350,6 +2352,8 @@ pub struct Bindings {
     pub world_weather: Shared<Map<u64, bool>>? = none
     pub world_borders_read_only: bool = false
     pub world_opens: Shared<WorldOpens>? = none
+    /// The chunks that wait for the plugin that makes their terrain (CAL-2839).
+    pub terrain: TerrainDesk? = none
     pub world_unloads: Shared<Map<u64, i32>>? = none
     pub world_lifecycle: Shared<Map<u64, (u8, i32)>>? = none
     pub anvil_worlds: bool = false
@@ -5495,7 +5499,7 @@ fn world_name_fits(name: String, id: Identifier) -> bool {
     return true
 }
 
-fn generation_nbt(nbt: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
+pub fn generation_nbt(nbt: List<u8>) -> JavaHashMap<String, Tag> ! i32 {
     var at: usize = 0
     var limit = Accounter.new(2097152, MAX_DEPTH - 2)
     let tag = match read_any(nbt, mut at, mut limit) {
@@ -6017,6 +6021,22 @@ fn ordered_targets(orders: List<EntityOrder>, out: mut List<u64>) {
     }
 }
 
+impl CoreHost {
+    // The chunks that wait for plugins, and which plugin asks. Chunk workers wait at the other end of
+    // queues, which a native plugin's call can't use, as for `chunk_load`.
+    fn terrain_desk(self) -> (TerrainDesk, String) ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        let native = s.value.native
+        let by = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        if native { fail STATUS_UNSUPPORTED }
+        let frame = b else fail STATUS_WRONG_PHASE
+        let desk = frame.terrain else fail STATUS_NOT_FOUND
+        return (desk.copy(), by)
+    }
+}
+
 impl HostV1 for CoreHost {
     fn server_worlds(mut self, ctx: CtxToken, out: mut List<WorldInfo>) -> i32 {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
@@ -6054,6 +6074,7 @@ impl HostV1 for CoreHost {
         let s = unsafe { state_at(self.state) }
         let b = s.value.bindings.copy()
         let native = s.value.native
+        let by = s.value.id.copy()
         unsafe { _ = s.into_ptr() }
         let frame = b else return STATUS_UNSUPPORTED
         // The workers that make chunks are asked over queues, and Calx ends a native plugin's call
@@ -6066,7 +6087,7 @@ impl HostV1 for CoreHost {
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
         var draws = frame.draws
-        let full = chunks.load(dim, chunk_x, chunk_z, mut draws)
+        let full = chunks.load(dim, chunk_x, chunk_z, by, mut draws)
         var drawn = unsafe { state_at(self.state) }
         if let current = mut drawn.value.bindings { current.draws = draws }
         if drawn.value.effects != 0 {
@@ -9225,6 +9246,12 @@ impl HostV1 for CoreHost {
         if let given = fields.find(String("flat")) { let Tag.Compound(_) = given else return STATUS_BAD_ARGUMENT }
         if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
         if fields.contains("storage") or fields.contains("source") { return STATUS_BAD_ARGUMENT }
+        for (part, all) in [("made", ASKED_STAGES), ("without", WITHOUT_ANY)] {
+            if let given = fields.find(String(part)) {
+                let Tag.Int(mask) = given else return STATUS_BAD_ARGUMENT
+                if u32.wrap(mask) & ~all != 0 { return STATUS_BAD_ARGUMENT }
+            }
+        }
         let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
         var held = frame
         let wall = call_begins_ns()
@@ -9253,6 +9280,26 @@ impl HostV1 for CoreHost {
         let closed = lent.close_world(world, save, by, mut held)
         self.world_changed(held, wall, cpu)
         return closed
+    }
+
+    fn terrain_next(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (desk, by) = match self.terrain_desk() { ok(d) => d, err(e) => return e }
+        let (id, ask) = desk.next(by) else return STATUS_NOT_FOUND
+        out = ask.written(id)
+        return STATUS_OK
+    }
+
+    fn terrain_make(mut self, ctx: CtxToken, id: u64, blocks: List<u8>, biomes: List<u8>, again: bool) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (desk, by) = match self.terrain_desk() { ok(d) => d, err(e) => return e }
+        let ask = desk.given(by, id) else return STATUS_NOT_FOUND
+        var made: Chunk? = none
+        if not blocks.is_empty() or not biomes.is_empty() {
+            made = chunk_of(ask, blocks, biomes)
+            if made == none { return STATUS_BAD_ARGUMENT }
+        }
+        return if desk.answer(id, made, again) { STATUS_OK } else { STATUS_NOT_FOUND }
     }
 
     fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {
