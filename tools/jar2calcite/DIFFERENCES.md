@@ -299,7 +299,7 @@ Byte Buddy's calls are in the library (D2935), so ProtocolLib can make the few c
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| `Math.sin`, `cos`, `tan`, `log` and `pow` come from Java, which works them out in another way on each kind of processor. | They can differ from those in the last digit. `StrictMath` gives the same as Java's. | Nothing: Java itself doesn't give the same everywhere. |
+| `Math.sin`, `cos`, `tan`, `exp`, `log` and `pow` come from Java, which works them out in another way on each kind of processor. | They can differ from those in the last digit. `StrictMath` gives the same as Java's. | Nothing: Java itself doesn't give the same everywhere. |
 
 ## Statistics for plugins' authors
 
