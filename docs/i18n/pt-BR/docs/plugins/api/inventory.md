@@ -260,19 +260,20 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## inventory_set_virtual_interactive
 
-Permite mover itens, segurar no cursor e arrastar e soltar como no vanilla em um menu virtual rastreado pendente. Espaços decorativos ainda podem ser bloqueados cancelando `inventory_click`. Quando ativado, os eventos de clique de `virtual_menu` disparam após o movimento com os espaços atualizados.
+Permite que os jogadores movam itens em um menu virtual monitorado, durante a chamada que o abre. `put` e `take` têm um bit para cada espaço, o mais baixo para o espaço 0: um espaço pode receber itens, entregá-los, fazer as duas coisas ou ficar bloqueado como um botão, com qualquer clique que um baú aceite. Sem nenhum bit, é um menu de botões, como sem esta chamada. `inventory_click` ainda vem antes de cada clique e pode cancelá-lo. Depois `virtual_menu` envia `click` quando os itens já se moveram, também para um clique que não moveu nada, e `closed` com o que havia nos espaços. Esses itens são do plugin, então ele deve salvá-los a cada clique: fechar o menu só devolve o que está no cursor. `conflict` para um menu que não é monitorado, `unsupported` para uma bigorna, `bad_argument` para um bit além do último espaço e `denied` para o menu de outro plugin ou um que já está aberto.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
 | 425 | 1.25 | region, server, live | `virtual` | `virtual` | independente da versão do protocolo |
 
 ```c
-int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 ```
 
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `inventory` | [`handle:inventory`](README.md#handles) | O inventário retornado por `inventory_open_virtual`. |
-| `interactive` | `bool` | True para permitir movimento de itens vanilla, false para um menu de botões somente leitura. |
+| `put` | `u64` | Os espaços em que os jogadores podem pôr itens. |
+| `take` | `u64` | Os espaços de que os jogadores podem tirar itens. |
 
 Retorna 0 se a operação for bem-sucedida.

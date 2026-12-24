@@ -260,19 +260,20 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 
 ## inventory_set_virtual_interactive
 
-保留中の追跡済み仮想メニューで、バニラ同様のアイテム移動、カーソル保持、ドラッグ＆ドロップを許可します。装飾スロットは `inventory_click` をキャンセルしてロックできます。有効時は移動後に更新済みスロットで `virtual_menu` クリックイベントが発火します。
+メニューを開く呼び出しの中で、追跡中の仮想メニューのアイテムをプレイヤーが動かせるようにします。`put` と `take` にはスロットごとに 1 ビットがあり、最下位がスロット 0 です。スロットごとに、入れられる、取り出せる、その両方、またはボタンとしてロックされたままのいずれかになり、チェストが受け付けるどのクリックにも当てはまります。ビットが 1 つもなければ、この呼び出しをしないときと同じボタンのメニューです。クリックの前には引き続き `inventory_click` が届き、キャンセルできます。アイテムが動いた後、`virtual_menu` が `click` を送り、何も動かさなかったクリックでも送ります。閉じたときは、スロットにあったものとともに `closed` を送ります。それらのアイテムはプラグインのものなので、クリックのたびに保存してください。メニューを閉じて戻るのはカーソルが持っているものだけです。追跡していないメニューは `conflict`、金床は `unsupported`、最後のスロットより先のビットは `bad_argument`、ほかのプラグインのメニューやすでに開いているメニューは `denied` になります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
 | 425 | 1.25 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 ```
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` が返したインベントリ。 |
-| `interactive` | `bool` | バニラのアイテム移動を許可する場合は true、読み取り専用ボタンメニューの場合は false。 |
+| `put` | `u64` | プレイヤーがアイテムを入れられるスロット。 |
+| `take` | `u64` | プレイヤーがアイテムを取り出せるスロット。 |
 
 成功時は 0 を返します。

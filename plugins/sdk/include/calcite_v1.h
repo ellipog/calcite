@@ -2290,7 +2290,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_state)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
-    int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint32_t interactive);
+    int32_t (*inventory_set_virtual_interactive)(void* host, uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4223,11 +4223,17 @@ CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t
  * `player_teleport` stops. Otherwise it works like `player_teleport`. (ID 424)
  */
 CALCITE_V1_IMPORT("player_move_by") int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
-/* Allow ordinary vanilla item movement, cursor carry and drag-and-drop in a pending tracked
- * virtual menu. Decorative slots can still be locked by cancelling `inventory_click`. When
- * enabled, `virtual_menu` click events fire after the move with the updated slots. (ID 425)
+/* Lets players move items in a tracked virtual menu, during the call that opens it. `put` and
+ * `take` each have a bit for every slot, the lowest for slot 0: a slot can take items in, give
+ * them out, do both, or stay locked as a button, by whatever click a chest takes. With no bit set,
+ * it's a menu of buttons, as without this call. `inventory_click` still comes before a click and
+ * can cancel it. `virtual_menu` then sends `click` once the items have moved, also for a click
+ * that moved nothing, and `closed` with what the slots held. Those items are the plugin's, so it
+ * saves them at each click: closing the menu gives back only what the cursor carries. `conflict`
+ * for a menu that isn't tracked, `unsupported` for an anvil, `bad_argument` for a bit past the
+ * last slot, and `denied` for another plugin's menu or one that's already open. (ID 425)
  */
-CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+CALCITE_V1_IMPORT("inventory_set_virtual_interactive") int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

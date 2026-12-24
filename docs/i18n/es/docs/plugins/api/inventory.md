@@ -260,19 +260,20 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## inventory_set_virtual_interactive
 
-Permite mover objetos, llevarlos en el cursor y arrastrar y soltar como en vanilla en un menú virtual rastreado pendiente. Las ranuras decorativas se pueden bloquear cancelando `inventory_click`. Cuando está activado, los eventos de clic de `virtual_menu` se disparan después del movimiento con las ranuras actualizadas.
+Permite a los jugadores mover objetos en un menú virtual en seguimiento, durante la llamada que lo abre. `put` y `take` tienen un bit por cada ranura, el más bajo para la ranura 0: una ranura puede aceptar objetos, darlos, hacer las dos cosas o quedar bloqueada como un botón, con cualquier clic que acepte un cofre. Sin ningún bit, es un menú de botones, como sin esta llamada. `inventory_click` sigue llegando antes de cada clic y puede cancelarlo. Después `virtual_menu` envía `click` cuando los objetos ya se han movido, también si el clic no movió nada, y `closed` con lo que había en las ranuras. Esos objetos son del plugin, así que debe guardarlos en cada clic: al cerrar el menú solo se devuelve lo que lleva el cursor. `conflict` para un menú sin seguimiento, `unsupported` para un yunque, `bad_argument` para un bit más allá de la última ranura y `denied` para el menú de otro plugin o uno que ya está abierto.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
 | 425 | 1.25 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 ```
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `inventory` | [`handle:inventory`](README.md#handles) | El inventario devuelto por `inventory_open_virtual`. |
-| `interactive` | `bool` | True para permitir el movimiento de objetos vanilla, false para un menú de botones de solo lectura. |
+| `put` | `u64` | Las ranuras en las que los jugadores pueden poner objetos. |
+| `take` | `u64` | Las ranuras de las que los jugadores pueden sacar objetos. |
 
 Devuelve 0 si la operación se completa correctamente.

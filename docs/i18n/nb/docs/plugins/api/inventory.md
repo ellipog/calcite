@@ -260,19 +260,20 @@ Returnerer 0 når kallet lykkes.
 
 ## inventory_set_virtual_interactive
 
-Tillat vanlig vanilla-flytting av gjenstander, pekerhold og dra-og-slipp i en ventende sporet virtuell meny. Dekorative spor kan fortsatt låses ved å avbryte `inventory_click`. Når aktivert, sendes `virtual_menu`-klikkhendelser etter flyttingen med oppdaterte spor.
+Lar spillere flytte items i en virtuell meny som følges, i kallet som åpner den. `put` og `take` har én bit for hver plass, den laveste for plass 0: en plass kan ta imot items, gi dem fra seg, gjøre begge deler eller være låst som en knapp, ved alle klikk en kiste godtar. Uten noen bit er det en meny med knapper, som uten dette kallet. `inventory_click` kommer fortsatt før et klikk og kan avbryte det. Deretter sender `virtual_menu` `click` når items er flyttet, også for et klikk som ikke flyttet noe, og `closed` med det som lå i plassene. De er pluginens, så den bør lagre dem ved hvert klikk: når menyen lukkes, gis bare det markøren holder, tilbake. `conflict` for en meny som ikke følges, `unsupported` for en ambolt, `bad_argument` for en bit etter den siste plassen, og `denied` for menyen til en annen plugin eller en som allerede er åpen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
 | 425 | 1.25 | region, server, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
 ```
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `inventory` | [`handle:inventory`](README.md#handles) | Beholdningen returnert av `inventory_open_virtual`. |
-| `interactive` | `bool` | True for å tillate vanilla-flytting av gjenstander, false for en skrivebeskyttet knappemeny. |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventaret som `inventory_open_virtual` returnerte. |
+| `put` | `u64` | Plassene spillere kan legge items i. |
+| `take` | `u64` | Plassene spillere kan ta items ut av. |
 
 Returnerer 0 når kallet lykkes.
