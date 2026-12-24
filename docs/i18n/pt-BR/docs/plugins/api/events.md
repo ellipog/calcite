@@ -2761,3 +2761,20 @@ Mudou o que um espaço do inventário de um jogador contém, seja qual for a cau
 | `old` | `item` | não | O que continha. Omitido se estava vazio. Opcional. |
 | `item` | `item` | não | O que contém agora. Omitido se está vazio. Opcional. |
 | `triggers` | `bool` | sim | Se os progressos que olham o inventário ficam sabendo. |
+
+## player_join_place
+
+Onde um jogador que está entrando aparece no jogo, antes de os chunks de lá serem carregados. Ele ainda não está online, mas o identificador já dá o nome e o UUID dele. Não é disparado para um jogador mantido em uma reinicialização a quente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | sim | O mundo em que ele entra. |
+| `at` | `vec3` | sim | Em que lugar dele. Um fora dos limites do mundo não muda nada. |
+| `yaw` | `f32` | sim | Para que lado ele vai olhar. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo. |
+| `first` | `bool` | não | Se ele não tem dados salvos aqui, sendo então um lugar no ponto de nascimento do mundo. |

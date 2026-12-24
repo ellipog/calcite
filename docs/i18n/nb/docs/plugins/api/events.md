@@ -2761,3 +2761,20 @@ Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som
 | `old` | `item` | nei | Det plassen holdt. Utelates hvis den var tom. Valgfritt. |
 | `item` | `item` | nei | Det plassen holder nå. Utelates hvis den er tom. Valgfritt. |
 | `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |
+
+## player_join_place
+
+Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | ja | Verdenen de kommer inn i. |
+| `at` | `vec3` | ja | Hvor i den. Et sted utenfor verdenens grenser endrer ingenting. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. |
+| `first` | `bool` | nei | Om de ikke har lagrede data her, så det er et sted ved verdenens startpunkt. |

@@ -2761,3 +2761,20 @@ What a slot of a player's own inventory holds changed, whatever changed it. The 
 | `old` | `item` | no | What it held. Left out if it was empty. Optional. |
 | `item` | `item` | no | What it holds now. Left out if it's empty. Optional. |
 | `triggers` | `bool` | yes | Whether advancements that look at the inventory hear of it. |
+
+## player_join_place
+
+Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | yes | The world they come into. |
+| `at` | `vec3` | yes | Where in it. One outside the world's bounds changes nothing. |
+| `yaw` | `f32` | yes | Which way they'll face. |
+| `pitch` | `f32` | yes | How far up or down. |
+| `first` | `bool` | no | Whether they have no saved data here, so it's a place at the world's spawn. |

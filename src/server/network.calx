@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JOIN_PLACE, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -1228,7 +1228,8 @@ struct Prepare {
     portal: bool = false
     keep_block: bool = false
     keep_all: bool = false
-    // Whether a guard refused them the place they'd have gone to, so it's the world's spawn.
+    // Whether a guard refused them the place they'd have gone to, so it's the world's spawn, or a plugin
+    // has them join somewhere else.
     rerouted: bool = false
 }
 
@@ -37298,6 +37299,7 @@ impl Network {
                 let origin = self.respawn.pos
                 self.search_new_spawn(mut con, d, origin)
             }
+            if con.prepare.found and not con.prepare.ticketed and not con.rejoin.carried { self.join_place_asked(mut con) }
             if con.prepare.found {
                 let chunk = con.prepare.chunk()
                 let d = con.prepare.dim
@@ -37319,6 +37321,47 @@ impl Network {
             let d = con.prepare.dim
             self.levels[d].keep_spawn(con.prepare.chunk())
         }
+    }
+
+    // Tells plugins where the joining player `con` comes in, once that's found and before anything there is
+    // loaded, `player_join_place`, and has them come in where a plugin says instead (CAL-2835). What they
+    // rode stays where it was then, as it does where a guard sent them to the world's spawn.
+    fn join_place_asked(mut self, con: mut Connection) {
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_JOIN_PLACE) { return }
+        let profile = con.profile.copy() else return
+        let player = plugin_player(con)
+        let had = (con.prepare.dim, con.prepare.x, con.prepare.y, con.prepare.z)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(had.0))))
+        fields.insert(String("at"), Tag.List([Tag.Double(had.1), Tag.Double(had.2), Tag.Double(had.3)]))
+        fields.insert(String("yaw"), Tag.Float(con.prepare.y_rot))
+        fields.insert(String("pitch"), Tag.Float(con.prepare.x_rot))
+        fields.insert(String("first"), Tag.Byte(if con.prepare.data == none { 1 } else { 0 }))
+        // Whether they're an operator may have changed since plugins were last told.
+        self.publish_facts()
+        if let d = mut self.driver.value {
+            let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+            d.host.bindings.net_subject = some(NetSubject { player: player, name: profile.name.copy(), uuid: uuid })
+        }
+        let outcome = self.global_event(EVENT_PLAYER_JOIN_PLACE, fields)
+        if let d = mut self.driver.value { d.host.bindings.net_subject = none }
+        if let Tag.Float(yaw) = outcome.field("yaw") ?? Tag.End { con.prepare.y_rot = if yaw.is_finite() { yaw } else { con.prepare.y_rot } }
+        if let Tag.Float(pitch) = outcome.field("pitch") ?? Tag.End { con.prepare.x_rot = if pitch.is_finite() { pitch } else { con.prepare.x_rot } }
+        var now = had
+        if outcome.changed("world") {
+            if let Tag.Long(raw) = outcome.field("world") ?? Tag.End { now.0 = self.plugin_world_slot(u64.wrap(raw)) ?? had.0 }
+        }
+        if outcome.changed("at") {
+            if let Tag.List(at) = outcome.field("at") ?? Tag.End {
+                if at.len() == 3 { now = (now.0, at[0].number_double() ?? had.1, at[1].number_double() ?? had.2, at[2].number_double() ?? had.3) }
+            }
+        }
+        // `isInSpawnableBounds`, which is false for what isn't a number too.
+        if now == had or not (now.1.abs() < 30000000.0 and now.2.abs() < 20000000.0 and now.3.abs() < 30000000.0) { return }
+        con.prepare.dim = now.0
+        con.prepare.place(now.1, now.2, now.3)
+        con.prepare.rerouted = true
     }
 
     // Starts the spawn task, as `PrepareSpawnTask.start`: the player's place and angle are where

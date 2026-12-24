@@ -2761,3 +2761,20 @@ Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad
 | `old` | `item` | nej | Det platsen innehöll. Utelämnas om den var tom. Valfritt. |
 | `item` | `item` | nej | Det platsen innehåller nu. Utelämnas om den är tom. Valfritt. |
 | `triggers` | `bool` | ja | Om framsteg som tittar på inventariet får veta det. |
+
+## player_join_place
+
+Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | ja | Världen de kommer in i. |
+| `at` | `vec3` | ja | Var i den. En plats utanför världens gränser ändrar ingenting. |
+| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta. |
+| `pitch` | `f32` | ja | Hur långt upp eller ner. |
+| `first` | `bool` | nej | Om de inte har några sparade data här, så att det är en plats vid världens startpunkt. |

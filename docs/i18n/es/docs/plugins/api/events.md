@@ -2761,3 +2761,20 @@ Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual s
 | `old` | `item` | no | Lo que contenía. Se omite si estaba vacía. Opcional. |
 | `item` | `item` | no | Lo que contiene ahora. Se omite si está vacía. Opcional. |
 | `triggers` | `bool` | sí | Si los progresos que miran el inventario se enteran. |
+
+## player_join_place
+
+Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que entra. |
+| `at` | `vec3` | sí | En qué lugar de él. Uno fuera de los límites del mundo no cambia nada. |
+| `yaw` | `f32` | sí | Hacia dónde mirará. |
+| `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo. |
+| `first` | `bool` | no | Si no tiene datos guardados aquí, por lo que es un lugar junto al punto de aparición del mundo. |
