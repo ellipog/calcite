@@ -7,9 +7,13 @@ description: プラグインの通知とログを確認し、両方のランタ�
 
 [初めての Calx ネイティブプラグイン](first-plugin.md)から始めます。稼働中のサーバーの `plugins` ディレクトリではなく、ガイドの一時ディレクトリと `src/try_hello.calx` を使ってください。
 
+ワールドジェネレーターは、テストプログラムを書かずに[描画と確認](../guide/maps.md#check-a-generator)もできます。
+
 ## 通知とログを確認する {#check-notices-and-logs}
 
 テスト用プラグインの設定で `PluginHost.start` を呼び出します。起動直後と、テストする各呼び出しの直後に通知を取得します。`Notice.Refused` または `Notice.Faulted` があればテストを失敗させます。`Notice.Loaded` のプラグイン名とバージョン、`Notice.Log` のプラグイン ID とメッセージが期待どおりか確認します。`hello` なら `0.1.0` と `Hello from Calx!` です。整形されたコンソール行やタイムスタンプではなく、これらのフィールドを比較します。最後にホストを停止します。
+
+[live インスタンス](live-instance.md#testing)にはワールドのあるサーバーが必要なので、テスト用サーバーでコマンドを使ってテストしてください。
 
 ## 記録とリプレイ {#record-and-replay}
 

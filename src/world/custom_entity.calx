@@ -8,8 +8,12 @@ module world.custom_entity
 
 import nbt.tag.{Tag}
 import server.log.{Entry}
-import world.body.{Body, bool_or, int_or}
-import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, marker_data}
+import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
+import world.collision.{CollisionBlocks}
+import world.damage.{DamageTypes}
+import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, marker_data}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told_for, touch_block_with}
+import worldgen.facts.{Facts}
 
 /// The keys `Body.load_from` reads and `Body.save_into` writes, `Passengers`, which its level
 /// reads and writes, and `Team`, which its level reads as it loads it and no entity saves
@@ -32,6 +36,26 @@ pub struct CustomFacts {
     pub callbacks: u32 = 0
     pub template: i32? = none
     pub display: bool = false
+    /// Whether its motion is sent as it changes, `trackDeltas`; whether
+    /// it has no gravity, and goes through blocks as its plugin moves it, from the start; and how
+    /// far from its feet what it rides holds it, `getVehicleAttachmentPoint` (CAL-2676).
+    pub deltas: bool = true
+    pub no_gravity: bool = false
+    pub no_physics: bool = false
+    pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    /// Whether it's saved with its chunk, `shouldBeSaved`, and whether one player alone on it takes it
+    /// along as they leave, `hasExactlyOnePlayerPassenger` (CAL-2676).
+    pub saved: bool = true
+    pub solo_rider: bool = true
+    /// Whether it hangs on a block, a `BlockAttachedEntity`: what moves or pushes it hurts it
+    /// instead, and what blew up in water, or leaves blocks alone, doesn't reach it (CAL-2676).
+    pub attached: bool = false
+    /// Whether projectiles and spears hit it, `isPickable` (CAL-2676).
+    pub pickable: bool = false
+    /// Whether what the client of a player riding it says of where it is does nothing but keep
+    /// them from idling, for a type that every client moves by itself while the plugin's place for
+    /// it counts (CAL-2676).
+    pub ignore_rider_moves: bool = false
 }
 
 pub struct CustomEntity {
@@ -45,15 +69,91 @@ pub struct CustomEntity {
     pub last_hurt: f32 = 0.0f32
     /// What it was saved with that isn't among `BODY_KEYS`, in the order it was read.
     pub kept: List<(String, Tag)> = List<(String, Tag)>()
+    /// Whether its plugin's own moves of it go through blocks, its `no_physics` for those, as its
+    /// type has it till its plugin says other; and what a client of its type gets as it comes to
+    /// see it, a channel and a payload. Neither is saved (CAL-2676).
+    pub ghost: bool = false
+    /// Its head's yaw, where its plugin gave it one, and whether fire doesn't hurt it, where its
+    /// plugin said other than its type does. Neither is saved (CAL-2676).
+    pub head: f32? = none
+    pub unburnt: bool? = none
+    /// Whether it's alive to what blocks do, as its plugin last said, `instanceof LivingEntity`,
+    /// so a stone pressure plate counts it. Not saved (CAL-2676).
+    pub alive: bool = false
+    pub client: (String, Shared<List<u8>>)? = none
+    /// Where its plugin seats those that ride it, by their entity IDs: from its position to their
+    /// feet. Not saved (CAL-2676).
+    pub seats: List<(i32, (f64, f64, f64))> = List<(i32, (f64, f64, f64))>()
+    /// What a client of its type gets in place of its `add_entity`; none where that's sent.
+    pub spawn: CustomSpawn? = none
+}
+
+/// What blocks did to a plugin's entity: what's its level's to do, each after so many of the sounds,
+/// and what would hurt it, each a damage type's ID and how much, which is its plugin's to deal
+/// (CAL-2676).
+pub struct CustomMet {
+    pub acted: List<Acted> = List<Acted>()
+    pub after: List<usize> = List<usize>()
+    pub hurts: List<(i32, f32)> = List<(i32, f32)>()
+}
+
+impl CustomMet {
+    fn act(mut self, a: own Acted, heard: usize) {
+        self.acted.push(a)
+        self.after.push(heard)
+    }
+}
+
+/// What a client gets as it comes to see a plugin's entity in place of `add_entity`: a payload on
+/// `channel` of `add_entity`'s body, then `payload`, which its plugin is asked for each time where
+/// `when_seen` (CAL-2676).
+pub struct CustomSpawn {
+    pub channel: String
+    pub payload: Shared<List<u8>>
+    pub when_seen: bool
 }
 
 impl CustomEntity {
+    /// Whether fire doesn't hurt it, `fireImmune`.
+    pub fn fire_immune(self) -> bool {
+        return self.unburnt ?? self.facts.fire_immune
+    }
+
+    /// Where its plugin seats `rider`, from its position; none where it has its type's own seat.
+    pub fn seat_of(self, rider: i32) -> (f64, f64, f64)? {
+        for (id, at) in self.seats {
+            if id == rider { return some(at) }
+        }
+        return none
+    }
+
+    /// Seats `rider` at `at` from its position from now on, or in its type's own seat.
+    pub fn seat(mut self, rider: i32, at: (f64, f64, f64)?) {
+        for i in 0..self.seats.len() {
+            if self.seats[i].0 != rider { continue }
+            if let to = at { self.seats[i] = (rider, to) } else { _ = self.seats.remove(i) }
+            return
+        }
+        let to = at else return
+        // Seats set for some that never got on don't stay for good.
+        if self.seats.len() >= self.body.passengers.len() + 64 {
+            let riding = self.body.passengers.copy()
+            self.seats = self.seats.filter(|s| riding.contains(s.0))
+        }
+        self.seats.push((rider, to))
+    }
+
     /// One of the type `kind`, `name`, as `EntityType.create` makes one: its random first, then
     /// its UUID, at the world's origin, of its type's size.
     pub fn new(kind: i32, name: own String, facts: CustomFacts, id: i32, seed: i64) -> CustomEntity {
         var body = Body.made(id, seed, 0.0, 0.0, 0.0, facts.width, facts.height, facts.eyes, 0.0)
         body.no_physics = true
-        return CustomEntity { body: body, data: marker_data(), kind: kind, name: name, facts: facts }
+        var data = marker_data()
+        if facts.no_gravity {
+            body.no_gravity = true
+            data.set(NO_GRAVITY, Value.Bool(true))
+        }
+        return CustomEntity { body: body, data: data, kind: kind, name: name, facts: facts, ghost: facts.no_physics }
     }
 
     /// One read from `tag`, or none where `Entity.load` would throw, logged in `lines`.
@@ -72,6 +172,7 @@ impl CustomEntity {
             return false
         }
         self.body.no_physics = true
+        if self.facts.no_gravity { self.body.no_gravity = true }
         self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
         if self.body.extras.contains("CustomName") {
             self.data.set(CUSTOM_NAME, Value.Name(self.body.extras["CustomName"].copy()))
@@ -92,13 +193,148 @@ impl CustomEntity {
         return true
     }
 
-    /// Its tick, which only counts, as a marker's.
+    /// Its value `value` under the key `key` from now on, where a synced data slot's is kept.
+    pub fn keep(mut self, key: String, value: own Tag) {
+        for i in 0..self.kept.len() {
+            if self.kept[i].0 == key {
+                self.kept[i] = (key.copy(), value)
+                return
+            }
+        }
+        self.kept.push((key.copy(), value))
+    }
+
+    /// Its tick, which only counts, as a marker's, and shows it on fire while it burns.
     pub fn tick(mut self) {
         self.body.xo = self.body.x
         self.body.yo = self.body.y
         self.body.zo = self.body.z
         self.body.count_down_unhurt()
         self.body.tick_count += 1
+        self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, self.body.fire_shown())
+    }
+
+    /// `handlePortal` of the portal `blocks_act` found it in: its cooldown a tick less, then its way
+    /// through, for its level to take it on, none where it stays (CAL-2676).
+    pub fn portal_way<G: Gateways>(mut self, blocks: G) -> Acted? {
+        if self.body.portal_cooldown > 0 { self.body.portal_cooldown -= 1 }
+        let may = not self.body.removed and self.body.vehicle == none
+        let p = self.body.portal_goes(may, PORTAL_DELAY) else return none
+        if p.within(blocks) { return self.body.gateway_goes(p, blocks, false, true) }
+        let saved = self.saved()
+        return some(Acted.Travel(self.body.travel(p, saved)))
+    }
+
+    /// `applyEffectsFromBlocks` of its move from `from` (CAL-2676), as its plugin asks for it: the
+    /// block it's on, `stepOn`, then the blocks and fluids it went through, as for anything else, and
+    /// as for what's alive where `alive`. It isn't hurt: what would is given, so its plugin deals
+    /// it, as it counts its fire down too.
+    pub fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, from: (f64, f64, f64), alive: bool, sounds: mut List<EntitySound>) -> CustomMet {
+        var met = CustomMet()
+        self.alive = alive
+        if self.body.removed or self.ghost { return met }
+        self.body.no_physics = false
+        if let a = self.body.step_on_block(f, t, blocks, none) { met.act(a, sounds.len()) }
+        if alive and self.body.on_ground {
+            let (sx, sy, sz) = self.body.on_pos(f, t, blocks, 0.2f32)
+            if f.is_a_str(f.block(blocks.collision_state(sx, sy, sz) ?? 0), "MagmaBlock") { met.hurts.push((types.id("hot_floor"), 1.0f32)) }
+        }
+        let immune = self.fire_immune()
+        let froze = self.body.extras.contains("TicksFrozen")
+        let was = (self.body.burning(immune), froze, self.body.fire)
+        let moves: List<Movement> = [Movement { from: from, to: (self.body.x, self.body.y, self.body.z) }]
+        let (inside, _) = inside_told_for(f, t.inside, blocks, moves, self.body.width, self.body.height, self.body.fall, false)
+        var c = Collector()
+        for i in inside {
+            if i.block {
+                c.advance(i.step)
+                match touch_block_with(f, t.inside, i, mut c, alive, false, self.body.on_ground, self.body.y) {
+                    Touched.Cactus => met.hurts.push((types.id("cactus"), 1.0f32)),
+                    Touched.Campfire(amount) => met.hurts.push((types.id("campfire"), amount)),
+                    Touched.Berry(age) => {
+                        self.body.make_stuck(f64(0.8f32), 0.75, f64(0.8f32))
+                        if age != 0 and self.body.moved_across() { met.hurts.push((types.id("sweet_berry_bush"), 1.0f32)) }
+                    },
+                    Touched.Missing(what) => met.act(Acted.Missing(what), sounds.len()),
+                    Touched.Plate(at) => {
+                        let by = self.body.event_source(none)
+                        met.act(Acted.Plate((at, by)), sounds.len())
+                    },
+                    Touched.Button(at) => met.act(Acted.Pressed(at), sounds.len()),
+                    Touched.Tripwire(at) => met.act(Acted.Tripwire(at), sounds.len()),
+                    Touched.Dripleaf(at) => met.act(Acted.Dripleaf(at), sounds.len()),
+                    Touched.Rail(at) => met.act(Acted.Rail(at), sounds.len()),
+                    Touched.Portal((px, py, pz)) => {
+                        if self.body.vehicle == none { self.body.inside_portal(px, py, pz, PORTAL_DELAY, false) }
+                    },
+                    Touched.EndPortal((px, py, pz)) => {
+                        if self.body.vehicle == none { self.body.inside_portal(px, py, pz, PORTAL_DELAY, true) }
+                    },
+                    Touched.Gateway((at, cursor)) => {
+                        let (gx, gy, gz) = at
+                        if self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                            self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
+                            met.act(Acted.Gateway((at, cursor)), sounds.len())
+                        }
+                    },
+                    Touched.Web => self.body.web(),
+                    Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
+                    Touched.PowderSnow((_, sy, _)) => {
+                        if self.body.powder_snow() { met.act(Acted.Snow((self.body.x, f64(sy + 1), self.body.z)), sounds.len()) }
+                    },
+                    Touched.Bubble((drag, (bx, by, bz))) => {
+                        let above = bubble_open_above(f, blocks, bx, by, bz)
+                        self.body.bubble_column(drag, above)
+                        if above { met.act(Acted.Bubbles((bx, by, bz)), sounds.len()) }
+                    },
+                    _ => {},
+                }
+            }
+            if i.fluid {
+                c.advance(i.step)
+                fluid_effects(f, i, mut c)
+            }
+        }
+        self.body.ask_inside(f, mut c)
+        for e in c.finish() {
+            match e {
+                BlockEffect.Apply(kind) => {
+                    if kind == FREEZE {
+                        _ = self.body.freeze(t.named_can_freeze(self.name))
+                    } else if kind == CLEAR_FREEZE {
+                        _ = self.body.set_frozen(0)
+                    } else if kind == FIRE_IGNITE {
+                        if self.body.fire_ignite(immune, 0) { _ = self.body.set_frozen(0) }
+                    } else if kind == LAVA_IGNITE {
+                        if not immune {
+                            self.body.ignite_for(300)
+                            _ = self.body.set_frozen(0)
+                        }
+                    } else if kind == EXTINGUISH {
+                        self.body.put_out()
+                    }
+                },
+                BlockEffect.InFire(amount) => {
+                    if not immune { met.hurts.push((types.id("in_fire"), amount)) }
+                },
+                BlockEffect.LavaHurt => {
+                    if not immune { met.hurts.push((types.id("lava"), 4.0f32)) }
+                },
+                BlockEffect.Doused(at) => {
+                    if self.body.burning(immune) { met.act(Acted.Doused(at), sounds.len()) }
+                },
+                BlockEffect.Melted(at) => {
+                    if self.body.burning(immune) { met.act(Acted.Melted(at), sounds.len()) }
+                },
+            }
+        }
+        let rained = self.body.fire > 0 and self.body.in_rain(blocks)
+        let freezing = self.body.extras.contains("TicksFrozen")
+        self.body.after_inside(immune, was, freezing, rained, mut sounds)
+        self.data.set(TICKS_FROZEN, Value.Number(self.body.frozen()))
+        self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, self.body.fire_shown())
+        self.body.no_physics = true
+        return met
     }
 
     /// What it's saved as: what every entity saves, its type's name its `id`, then what it kept,

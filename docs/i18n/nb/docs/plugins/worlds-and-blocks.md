@@ -5,7 +5,7 @@ description: Finn og opprett verdener, endre grensene og reglene deres, les og e
 
 # Verdener og blokker
 
-En plugin viser til en verden med et `World`-handle, ett per innlastet dimensjon. Blokkkall tar en verden og en `BlockPos` i regionen som gjør kallet. Blokker angis med ID-en blokktilstanden har under kjøring, som i [Verdensgenerering](worldgen.md).
+En plugin viser til en verden med et `World`-handle, ett per innlastet dimensjon. Blokkkall tar en verden og en `BlockPos` i regionen som gjør kallet. Blokker angis med ID-en blokktilstanden har under kjøring, som i [Verdensgenerering](worldgen.md). For maskiner der endringene avhenger av hverandre innenfor en tick, kan en native plugin ha en [live-instans](live-instance.md), som endrer blokker i alle verdener med en gang.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
-| `world_create(name, settings)` | Oppretter en verden i pluginens navnerom, eller åpner den som allerede er lagret under det navnet. Returnerer et handle til en verden som først er under klargjøring. | `denied` for navnerommet til en annen plugin. `bad_argument` for et navn på over 255 byte eller et navn som ikke kan brukes på en mappe, og for innstillinger der en nøkkel mangler eller har feil type. `conflict` for en verden som er lastet inn eller på vei inn. `unsupported` for en `source` når `storage` er noe annet enn `anvil`. `wrong_phase` under innlasting eller i et tjenestekall. |
+| `world_create(name, settings)` | Oppretter en verden i pluginens navnerom, eller åpner den som allerede er lagret under det navnet. Returnerer et handle til en verden som først er under klargjøring. | `denied` for navnerommet til en annen plugin. `bad_argument` for et navn på over 255 byte eller et navn som ikke kan brukes på en mappe, og for innstillinger der en nøkkel mangler eller har feil type. `conflict` for en verden som er lastet inn eller på vei inn. `unsupported` for en `source` når `storage` er noe annet enn `anvil`. `wrong_phase` under innlasting, i et tjenestekall eller i en hendelsesbehandler som kjører under et [live-kall](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, slik det var ved forrige tick-grense. Hvis verdenen ikke kunne åpnes, står årsaken i serverloggen. Du kan ikke finne en verden etter navn før den er klar. | `stale_handle` for et handle som ikke kommer fra disse kallene, eller for en verden som er borte. |
 | `world_unload(world, save)` | Lagrer og laster ut en verden pluginen har opprettet. `save` må være true. Kallet gir `pending` til det er ferdig, så gjenta det i senere tick. | `conflict` mens en spiller er i verdenen, eller mens den fortsatt laster inn eller lagrer chunker. Ingen flyttes, så teleporter spillerne ut og kall på nytt. `bad_argument` når `save` er false. `denied` for verdenen til en annen plugin. `io_error` når verdenen ikke kunne lagres. |
 | `world_snapshot(world)` | Lagrer og laster ut verdenen og tar så en kopi som erstatter den forrige. | Som `world_unload`, og se nedenfor. |
@@ -130,9 +130,17 @@ Hvis du vil klone en mal, setter du `world-templates` i `calcite.properties` til
 
 ### Øyeblikksbilder, rollback og sletting {#snapshots-rollback-and-deletion}
 
-`world_snapshot`, `world_rollback` og `world_delete` virker bare med `rescue-journal=false` i `calcite.properties`. Standardverdien er `true`, og da gir de `unsupported`. Det samme gjelder for en verden i lagringen til en plugin. Serveren må ha laget verdenen selv, fra bunnen av eller fra en mal. En mappe som fantes fra før, gir `conflict`. Det gjør også en verden som er opptatt eller har spillere i seg, og en verden der en annen av disse operasjonene eller en utlasting venter.
+`world_snapshot`, `world_rollback` og `world_delete` gir `unsupported` for en verden i lagringen til en plugin. Serveren må ha laget verdenen selv, fra bunnen av eller fra en mal. En mappe som fantes fra før, gir `conflict`. Det gjør også en verden som er opptatt eller har spillere i seg, og en verden der en annen av disse operasjonene eller en utlasting venter.
 
 Hvert kall gir `pending` til det er ferdig, så gjenta det samme kallet i senere tick. Etterpå er handlet ugyldig. Åpne verdenen igjen etter navn med `world_create` for å få et nytt.
+
+Ved `io_error` går ingenting tapt. En verden som ikke kunne lagres, er fortsatt åpen. En verden der filene ikke kunne endres, er som før, men lukket, så åpne den etter navn for å bruke den videre. Årsaken står i serverloggen. Så lenge serveren ikke får skrevet noe den har lagret før, for eksempel når disken er full, gir disse kallene `io_error`, til den får det til. Det gjør de også så lenge en [lagringsplugin](../../../../../docs/plugins/STORAGE.md) avviser en lagring, til den godtar den.
+
+Kallene er trygge med `rescue-journal=true`, som er standard. Før en verden slettes eller rulles tilbake, fjernes alt journalen har om den. Dermed kan ikke et senere krasj hente verdenen tilbake eller legge nyere chunker inn i den. Hvis serveren krasjer før filene til verdenen er endret, er verdenen slik den var da den ble lukket. Hvis serveren ikke har klart å fjerne en eldre journalfil, gir `world_delete` og `world_rollback` `conflict`, og verdenen forblir åpen. Ved neste fullstendige lagring prøver serveren å fjerne filen igjen.
+
+For å få til dette skriver serveren journalen på nytt uten verdenen, utenfor ticken. På maskinen det ble målt på, tok det opptil et kvart sekund for en journal på 32 MiB, omtrent ett sekund for 256 MiB, som er størrelsen filene slås sammen ved som standard, og to til tre sekunder for 500 MiB, som er omtrent det meste den inneholder. Når CPU-en og disken er opptatt, kan det ta flere ganger så lang tid. Til det er ferdig, må ticken vente hvis en annen verden lastes ut eller et av disse kallene gjøres for den. Skal du rydde flere verdener, bør du vente til én er ferdig før du begynner på den neste.
+
+Pluginens egne [varige poster](data-and-config.md) blir verken slettet eller rullet tilbake sammen med verdenen. Postene for verdenen og chunkene i den beholdes under navnet på verdenen, så en ny verden med samme navn får dem. Fjern dem du ikke vil ha, før du sletter verdenen eller når den nye er åpen.
 
 ### Lagring {#storage}
 

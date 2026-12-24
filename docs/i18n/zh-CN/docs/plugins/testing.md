@@ -7,9 +7,13 @@ description: 检查插件的通知和日志，并在两种运行时和回放中�
 
 先完成[编写第一个原生 Calx 插件](first-plugin.md)。使用该指南中的临时目录和 `src/try_hello.calx`，不要在正在运行的服务器的 `plugins` 目录里测试。
 
+世界生成器还可以不写测试程序，直接[绘制和检查](../guide/maps.md#check-a-generator)。
+
 ## 检查通知和日志 {#check-notices-and-logs}
 
 用测试插件的配置调用 `PluginHost.start`。启动后和每次被测调用后都取出通知。如果收到 `Notice.Refused` 或 `Notice.Faulted`，就让测试失败。检查 `Notice.Loaded` 中的插件和版本是否正确，再检查 `Notice.Log` 中的插件 ID 和消息。对 `hello`，预期版本是 `0.1.0`，消息是 `Hello from Calx!`。比较这些字段，不要比较格式化后的控制台行或时间戳。最后关闭宿主。
+
+[live 实例](live-instance.md#testing)需要有世界的服务器，因此请在测试服务器上通过命令测试它。
 
 ## 录制和回放 {#record-and-replay}
 

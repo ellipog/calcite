@@ -11,6 +11,7 @@ module server.updater
 
 import plugin.bundle.{Artifact, discover, target as plugin_target, wasm_bytes}
 import plugin.capabilities.{CAPABILITIES_FILE, Policy}
+import plugin.db_copy.{CopyAsk, CopyAsks}
 import plugin.directory_client.{FetchProblem, Source, build_time, check_directory, stage_release as stage_plugin_release}
 import plugin.directory_index.{Directory, Index, VerifiedFile, official_directory}
 import plugin.directory_setting.{DirectorySettings, SettingProblem}
@@ -52,6 +53,7 @@ import std.fs.{copy, is_dir, is_file, make_dir_all, metadata, read, read_text, r
 import std.hash.{sha256}
 import std.http.{Header, Version, get, head}
 import std.json.{Json, parse}
+import std.net.waker.{Waker}
 import std.path
 import std.process.{Command, current_exe}
 import std.tar.{Kind as TarKind, Tar}
@@ -682,8 +684,12 @@ pub fn check_writable_dir(exe_path: String) -> bool ! String {
     }
 }
 
+// Where a file that Windows holds open is put aside. Two, as the holder and the server may each run
+// from one that updates have replaced since (D2655).
+const ASIDE: [str; 2] = [".old", ".old2"]
+
 // Removes `p` if it's there. A file Windows holds open, a running program or a loaded library,
-// can't be removed but can be renamed, so it goes to `{p}.old` instead.
+// can't be removed but can be renamed, so it's put aside instead.
 fn drop_file(p: String) -> bool ! String {
     if not is_file(p.copy()) {
         return true
@@ -691,16 +697,36 @@ fn drop_file(p: String) -> bool ! String {
     match remove_file(p.copy()) {
         ok => return true,
         err(e) => {
-            let older = "{p}.old"
-            match remove_file(older.copy()) {
+            for end in ASIDE {
+                let older = "{p}{end}"
+                match remove_file(older.copy()) {
+                    ok => {},
+                    err(_) => {},
+                }
+                match rename(p.copy(), older) {
+                    ok => return true,
+                    err(_) => {},
+                }
+            }
+            fail ("can't remove {p}: {e}")
+        },
+    }
+}
+
+// Removes what `drop_file` put aside for a program that still ran, as the holder does on Windows
+// through every update till the last server ends (D2655). What's still held stays for a later start.
+fn drop_aside(exe_path: String) {
+    if os() != "windows" {
+        return
+    }
+    let lib = library_path(exe_path.copy())
+    for p in [kept_path(exe_path.copy()), prev_binary_path(exe_path.copy()), kept_path(lib), prev_library_path(exe_path.copy())] {
+        for end in ASIDE {
+            match remove_file("{p}{end}") {
                 ok => {},
                 err(_) => {},
             }
-            match rename(p.copy(), older) {
-                ok => return true,
-                err(_) => fail ("can't remove {p}: {e}"),
-            }
-        },
+        }
     }
 }
 
@@ -1065,6 +1091,7 @@ pub fn settle_update(exe: String, handed_over: bool, loc: Locale, out: mut Log) 
         }
         return true
     }
+    drop_aside(exe.copy())
     match settle_swap(exe.copy()) {
         ok(found) => {
             if let s = found {
@@ -1397,9 +1424,9 @@ pub enum RestartWay {
 /// How an update that's ready restarts the server. Windows always restarts cold. So does a
 /// plugin rollback waiting for the next boot (CAL-1732): during a hot restart the old process can
 /// take the server back and run on with the folders the rollback swapped under it. And so does a
-/// server whose own world a storage provider keeps, `provider_world`, which the new process doesn't
-/// open while the old one may run on (D2645).
-pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, restart_busy: bool, plugin_restore: bool, provider_world: bool) -> RestartWay {
+/// server that any restart stops first, `stops_first`: one whose own world a storage provider keeps
+/// (D2645), that records its inputs, or that still waits to recover a plugin's world (D2655).
+pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, restart_busy: bool, plugin_restore: bool, stops_first: bool) -> RestartWay {
     if auto_when_empty and players_on {
         return RestartWay.WaitEmpty
     }
@@ -1409,7 +1436,7 @@ pub fn restart_way(windows: bool, auto_when_empty: bool, players_on: bool, resta
     if restart_busy {
         return RestartWay.WaitRestart
     }
-    return if plugin_restore or provider_world { RestartWay.Cold } else { RestartWay.Hot }
+    return if plugin_restore or stops_first { RestartWay.Cold } else { RestartWay.Hot }
 }
 
 /// Whether `way` is a hot restart.
@@ -1423,8 +1450,8 @@ pub fn is_hot(way: RestartWay) -> bool {
 }
 
 /// How an update that waited restarts once its wait is over: `Cold` or `Hot`.
-pub fn restart_after_wait(windows: bool, plugin_restore: bool, provider_world: bool) -> RestartWay {
-    return if windows or plugin_restore or provider_world { RestartWay.Cold } else { RestartWay.Hot }
+pub fn restart_after_wait(windows: bool, plugin_restore: bool, stops_first: bool) -> RestartWay {
+    return if windows or plugin_restore or stops_first { RestartWay.Cold } else { RestartWay.Hot }
 }
 
 /// The server's plugin directory state: `plugin-directory/` beside `world_dir`, like
@@ -1691,6 +1718,11 @@ pub struct UpdaterSetup {
     /// Why calcite.properties' plugin directory settings can't be used, which stops
     /// `update --plugins` before anything is fetched (CAL-2088).
     pub plugin_setting_problem: SettingProblem? = none
+    /// Whether a server runs beside it that may have the plugins' databases open, and makes the
+    /// copies of them that `Updater.next_copy` gives.
+    pub copies_databases: bool = false
+    /// Wakes that server's loop once there's something for it, as it may sleep long while nobody's on.
+    pub waker: Waker? = none
 }
 
 impl UpdaterSetup {
@@ -1717,6 +1749,8 @@ struct UpdaterWorker {
     setup: UpdaterSetup
     inbox: Receiver<UpdateMsg>
     out: Sender<UpdateEvent>
+    // Who copies the plugins' databases for a backup.
+    copies: CopyAsks?
     permit: Receiver<bool>
     release: Sender<bool>
     staged_tag: String = String()
@@ -2138,11 +2172,17 @@ impl UpdaterWorker {
         })
     }
 
+    fn paths(self) -> PluginPaths {
+        var paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        paths.databases = self.copies.copy()
+        return paths
+    }
+
     // Puts `blobs` in after a backup. `with_binary` is for a Calcite build staged with them, which
     // `/update rollback` then puts back too. Where they `restart` the server, that starts them.
     // Otherwise the new ones wait for a restart, and the server reloads those that run.
     fn apply_plugins(mut self, blobs: PluginDownloads, with_binary: bool, restart: bool, new_only: bool = false) -> bool {
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         match install_verified(paths, self.setup.backups_dir.copy(), blobs.files.copy(), not with_binary, new_only: new_only) {
             ok(installed) => {
                 if restart {
@@ -2230,7 +2270,7 @@ impl UpdaterWorker {
             self.say(true, |loc| [plain_line(if data { store_data_waits(loc, id.copy(), again.copy()) } else { store_runs_on(loc, id.copy()) }, Level.Warn)])
             return
         }
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         match remove_plugin(paths, self.setup.backups_dir.copy(), id.copy(), data and not held, plugins_only: self.staged_tag.is_empty()) {
             ok(done) => {
                 self.fresh.retain(|f| f != id)
@@ -2492,7 +2532,7 @@ impl UpdaterWorker {
         }
         // Installed plugins are checked against the target before anything is backed up or
         // downloaded. Only `--force` goes past what doesn't fit or can't be checked.
-        let paths = PluginPaths.beside(self.setup.world_dir.copy(), self.setup.plugins_dir.copy())
+        let paths = self.paths()
         let has_plugins = paths.installed()
         let target = UpgradeTarget { api_major: advertised_api_major(line.plugin_api.copy()), mc_version: some(line.version.copy()), protocol: line.protocol, wasmtime_version: line.wasmtime_version.copy() }
         if has_plugins {
@@ -2743,6 +2783,7 @@ impl Task for UpdaterWorker {
                 let now = unsafe { Timestamp.now() }.unix_ms
                 if now >= next_auto_ms {
                     me.run_auto_tick()
+                    me.wake()
                     next_auto_ms = unsafe { Timestamp.now() }.unix_ms + i64.wrap(me.setup.check_interval_ms)
                     me.inbox.next()
                 } else {
@@ -2772,11 +2813,16 @@ impl Task for UpdaterWorker {
                     }
                 },
             }
+            me.wake()
         }
     }
 }
 
 impl UpdaterWorker {
+    fn wake(self) {
+        if let w = self.setup.waker { w.wake() }
+    }
+
     // Does what `m` asks; false where it's `Stop`.
     fn serve(mut self, m: own UpdateMsg) -> bool {
         match m {
@@ -2808,6 +2854,7 @@ impl UpdaterWorker {
 pub struct Updater {
     to: Sender<UpdateMsg>
     from: Receiver<UpdateEvent>
+    copies: Receiver<CopyAsk>
     worker: Thread
     permit: Receiver<bool>
     release: Sender<bool>
@@ -2823,7 +2870,7 @@ impl Updater {
 
     /// Spawns the background updater thread with default endpoints, `locale`, and the plugin
     /// directory that calcite.properties' settings in `plugins` pick.
-    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none) -> Updater {
+    pub fn start_in(exe_path: String, world_dir: String, auto_update: String, locale: Locale, plugins: DirectorySettings, plugin_settings: Settings, restarting: bool = false, test_port: u16? = none, waker: Waker? = none) -> Updater {
         let setup = UpdaterSetup {
             manifest_url: if let port = test_port { "http://127.0.0.1:{port}/api/releases.json" } else { String(DEFAULT_MANIFEST_URL) },
             release_base: if let port = test_port { "http://127.0.0.1:{port}/releases/download" } else { String(DEFAULT_RELEASE_BASE) },
@@ -2840,6 +2887,8 @@ impl Updater {
             locale: locale,
             plugin_settings: plugin_settings.copy(),
             plugin_state_dir: plugin_state_beside(world_dir),
+            copies_databases: true,
+            waker: waker,
         }
         return Updater.start_with(setup.with_plugin_directory(plugins), restarting)
     }
@@ -2850,11 +2899,13 @@ impl Updater {
         let to = inbox.sender()
         let from = Receiver<UpdateEvent>()
         let out = from.sender()
+        let copies = Receiver<CopyAsk>()
+        let copier: CopyAsks? = if setup.copies_databases { some(CopyAsks { to: copies.sender(), waker: setup.waker }) } else { none }
         let permit = Receiver<bool>()
         var release = permit.sender()
         if not restarting { release.send(true) }
-        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, permit: permit.share(), release: release.share() }) }
-        return Updater { to: to, from: from, worker: worker, permit: permit, release: release, restarting: restarting }
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, copies: copier, permit: permit.share(), release: release.share() }) }
+        return Updater { to: to, from: from, copies: copies, worker: worker, permit: permit, release: release, restarting: restarting }
     }
 
     /// Holds the swap permit until the child is done starting or the server takes back.
@@ -2887,9 +2938,16 @@ impl Updater {
         return self.pending.take() ?? self.from.next()
     }
 
-    /// Signals the background worker to exit and joins it cleanly.
+    /// Takes the next copy of a plugin's database a backup waits for, without blocking.
+    pub fn next_copy(mut self) -> CopyAsk? {
+        return self.copies.next()
+    }
+
+    /// Signals the background worker to exit and joins it cleanly. A backup that waits for a copy
+    /// fails.
     pub fn stop(own self) {
         var me = self
+        me.copies.close()
         me.to.send(UpdateMsg.Stop)
         me.to.close()
         me.worker.join()

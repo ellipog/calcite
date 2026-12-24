@@ -1,12 +1,21 @@
 module test.cal_2118
 
+import chat.language.{Language}
 import nbt.tag.{Tag}
 import pack.data.{Data, Place}
-import pack.vanilla.{data_path, vanilla_data}
+import pack.stretch.{stretch_files, stretch_zip}
+import pack.vanilla.{data_path, vanilla_data, vanilla_data_both, vanilla_data_disk}
+import protocol.wire.{Reader, Writer}
+import registry.registries.{Registries}
+import server.boot.{Boot, load_warm, save_boot}
 import server.light_service.{LightAsk, LightBody, LightService}
 import server.log.{Entry}
+import std.fs.{is_dir, list, make_dir_all, read, remove_dir_all, rename, temp_dir, write}
 import std.palette.{BitStorage, PalettedContainer, Strategy}
+import std.uuid.{Uuid}
+import std.zip.{Zip}
 import storage.chunk.{ChunkRest, PackedRest, RestStore, SavedTick}
+import storage.level.{DataPacks, VANILLA_FEATURES}
 import world.advancements.{decode_conditions_nbt, encode_conditions_nbt}
 import world.block_palette.{BlockContainer}
 import world.blocks.{STATE_COUNT}
@@ -51,6 +60,90 @@ fn test_data_of_zip_parity() {
     assert(fast.find(String("data/minecraft/does_not_exist.json")) == none, "missing find must be none")
     assert(fast.find_layers(String("data/minecraft/does_not_exist.json")).is_empty(), "missing layers must be empty")
     println("ok data_of_zip_parity")
+}
+
+// Vanilla's own data, which the start reads by the records behind its files (CAL-1818), is what
+// `Zip.walk` makes of it by inflating them all.
+fn test_stretch_parity() {
+    let bytes = match read(data_path()) { ok(b) => b, err(e) => panic("{data_path()}: {e}") }
+    let files = stretch_files(bytes) else panic("the ends of vanilla's files weren't found, so each start would inflate them all")
+    let walked = Zip.walk(bytes.copy())!
+    let fast = stretch_zip(bytes, some(files))!
+    let (a, b) = (walked.entries(), fast.entries())
+    assert(a.len() == b.len(), "{a.len()} files walked, {b.len()} found")
+    for i in 0..a.len() {
+        assert(a[i].name == b[i].name and a[i].size == b[i].size and a[i].mode == b[i].mode and a[i].modified == b[i].modified, a[i].name)
+        assert(a[i].method == b[i].method and a[i].crc == b[i].crc and a[i].compressed == b[i].compressed and a[i].offset == b[i].offset, a[i].name)
+    }
+    // As the world reads it, from the disk.
+    let slow = Data.of_zip(walked)
+    var lines = List<Entry>()
+    let disk = vanilla_data_disk(data_path(), mut lines)!
+    let (_, both) = vanilla_data_both(data_path(), mut lines)!
+    let second = both else panic("no data to read from the disk")
+    assert(lines.is_empty() and disk.len() == slow.len() and second.len() == slow.len(), "{disk.len()} and {second.len()} files, not {slow.len()}")
+    for i in 0..slow.len() {
+        assert(disk.name(i) == slow.name(i) and second.name(i) == slow.name(i), slow.name(i))
+        if i % 97 == 0 { assert(disk.read(i)! == slow.read(i)!, slow.name(i)) }
+    }
+    println("ok stretch_parity")
+}
+
+// How many files the program has open, where the system lists them.
+fn files_open() -> usize {
+    let open = "/proc/self/fd"
+    return if is_dir(open) { list(open)!.len() } else { 0 }
+}
+
+// The boot cache keeps where vanilla's files are, for a warm start to read them there once it has checked
+// the data they're in (CAL-1819). Where that's changed or gone, it says so, and the start gets it again.
+fn test_places_in_the_boot_cache() {
+    var lines = List<Entry>()
+    let (_, both) = vanilla_data_both(data_path(), mut lines)!
+    let files = both else panic("no data to read from the disk")
+    let want = files.copy()
+    let boot = Boot { language: Language.empty(), registries: Registries { synced: [], builtin: [] }, chat_types: [], packs: [], selected: DataPacks { enabled: ["vanilla"], disabled: [] }, features: VANILLA_FEATURES, logs: [], files: some(files) }
+    let folder = "{temp_dir()!}/calcite-2118-{Uuid.random().simple()}"
+    make_dir_all(folder)!
+    let cache = "{folder}/boot.bin"
+    let key = String("this build's")
+    save_boot(cache.copy(), key.copy(), boot)!
+    let warm = load_warm(cache.copy(), data_path(), key.copy()) else panic("the cache wasn't read")
+    let kept = warm.files else panic("the places weren't kept")
+    assert(kept.len() == want.len() and kept.len() > 1000, "{kept.len()} files, not {want.len()}")
+    for i in 0..want.len() {
+        assert(kept.name(i) == want.name(i), "{kept.name(i)}, not {want.name(i)}")
+        if i % 97 == 0 { assert(kept.read(i)! == want.read(i)!, want.name(i)) }
+    }
+    // One bit of the data changed, no data, and another build's cache.
+    let changed = "{folder}/changed.data"
+    var bytes = read(data_path())!
+    bytes[bytes.len() / 2] ^= 1
+    write(changed.copy(), bytes)!
+    bytes.push(0)
+    let longer = "{folder}/longer.data"
+    write(longer.copy(), bytes)!
+    let open = files_open()
+    for data in [changed.copy(), longer, "{folder}/missing.data"] {
+        let without = load_warm(cache.copy(), data.copy(), key.copy()) else panic("the cache wasn't read with {data}")
+        assert(without.files == none, "the files of {data} were taken as vanilla's")
+    }
+    // It's let go of, so the start can put the right one in its place, which Windows refuses for one
+    // that's open.
+    assert(files_open() == open, "{files_open()} files open, not {open}")
+    rename("{folder}/longer.data", changed)!
+    assert(load_warm(cache, data_path(), String("another build's")) == none, "another build's cache was read")
+    remove_dir_all(folder)!
+    // A table that isn't whole, and names it doesn't come to.
+    let wrong: List<(List<u8>, List<u8>)> = [([1, 2, 3], []), ([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [97, 98])]
+    for (table, names) in wrong {
+        var w = Writer.new()
+        w.byte_array(table)
+        w.byte_array(names)
+        var r = Reader.new(w.into_bytes())
+        if let ok(_) = Data.read_places(data_path(), mut r) { panic("places that don't add up were read") }
+    }
+    println("ok places_in_the_boot_cache")
 }
 
 fn test_section_boxed_noise_biomes() {
@@ -451,6 +544,8 @@ fn test_section_air_mask() {
 
 pub fn main() {
     test_data_of_zip_parity()
+    test_stretch_parity()
+    test_places_in_the_boot_cache()
     test_section_boxed_noise_biomes()
     test_light_sparse_compaction()
     test_advancement_conditions_nbt_roundtrip()

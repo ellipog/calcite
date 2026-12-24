@@ -1,24 +1,30 @@
 /// Checks that half-made chunks don't stop a hot restart, or keep the rescue journal from being pruned,
 /// in a world that's saved through the journal alone, as one a plugin made with its own storage is
-/// (CAL-2985). Its store refuses what the generator hands over of them.
+/// (CAL-2985). Its chunk thread hands them to the journal's saver (CAL-2890).
 ///
-/// - `chunk_thread`: a chunk thread whose store refused half-made chunks says all's written, and tells
-///   once that they aren't kept. A whole chunk refused there, and a half-made one a disk couldn't
-///   write, are saves that failed.
+/// - `chunk_thread`: a chunk thread asked for a flush, a sync, a seal or a close answers once the saver
+///   has said what came of the chunks it was handed. Where some couldn't be saved it still says all's
+///   written, and tells once that they aren't kept. One that a disk couldn't write is a save that
+///   failed.
+/// - `replaced`: a chunk saved again while the saver has the one before is read as it's now, and is
+///   written once the saver says so of the later one.
+/// - `sealed`: what the thread hands over once a hot restart has closed the journal isn't saved, and its
+///   store lets go. After a restart that failed the journal, opened again, takes what comes then.
 /// - `server`: a server with such an Overworld, whose generator has half-made chunks, lets go of the
-///   End's chunk once it's in its region file, and freezes for a hot restart. It tells once that
-///   half-made chunks aren't kept. Where the End's region file can't be written, the freeze fails and
-///   names it.
+///   End's chunk once it's in its region file, and freezes for a hot restart, with the half-made chunks
+///   at the provider. Where the End's region file can't be written, the freeze fails and names it.
 module test.cal_2985
 
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
-import server.chunk_jobs.{Ask, Done, open_io_state, step_io}
+import server.chunk_jobs.{Ask, ChunkGate, Done, HandedChunk, IoGenReader, IoState, PATCH_GEN, TakesChunks, ToSaver, Work, open_io_state, step_io}
 import server.i18n.{Locale, restart_stores}
 import server.link.{Link}
 import server.network.{RestartSettle}
+import server.saving.{Saving}
 import std.fs.{is_dir, make_dir_all, remove_dir_all, write}
 import std.net.{Net}
+import std.thread
 import std.time.{Instant}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
@@ -26,12 +32,13 @@ import storage.regions.{encode_tag}
 import storage.rescue.{JournalSetup, LiveJournal, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId, StoreOwners, WorldId}
 import test.cal_1877.{answered_save, journal_holds}
+import test.cal_2890.{kept}
 import test.forced_generation.{normal_world}
 import test.storage_refused.{MemoryFactory, Provider}
 import test.support.hostile.{Rig, WORLDS, answer, open_server_in}
 import world.pos.{ChunkPos}
 
-const NOT_KEPT: str = "Half-made chunks"
+const NOT_KEPT: str = "half-made chunks"
 const FAILED: str = "Failed to store chunk"
 
 fn check(holds: bool, what: String) {
@@ -50,13 +57,33 @@ fn a_chunk(status: str) -> List<u8> {
     return encode_tag(Tag.Compound(root), Compression.Deflate)
 }
 
-// What a chunk thread on `store` answers a flush after one chunk of each of `gens`, 0 for a save of the
-// server's and any other for a half-made chunk of the generator's, and the lines it logged.
-fn answered(net: Net, store: own RecordStore, gens: List<u64>) -> (bool?, List<String>) {
+// Takes a chunk thread's chunks in the saver's place, for the test to look at.
+struct Taker {
+    to: Sender<(List<HandedChunk>, bool)>
+}
+
+impl TakesChunks for Taker {
+    fn take_chunks(mut self, chunks: own List<HandedChunk>, now: bool) { self.to.send((chunks, now)) }
+}
+
+fn steps(io: mut IoState, inbox: mut Receiver<Ask>) {
+    for _ in 0..20 {
+        if not step_io(mut io, mut inbox, false) { break }
+    }
+}
+
+enum Asked { Flush, Sync, Seal, Close }
+
+// What a chunk thread on `store` answers when it's asked for `asked` after one chunk of each of `gens`,
+// 0 for a finished chunk and any other for a half-made one, and the lines it logged. It hands them to a
+// saver that says of each what `whys` has, where that's given.
+fn answered(net: Net, store: own RecordStore, gens: List<u64>, whys: List<String?>?, asked: Asked) -> (bool?, List<String>) {
     let (state, asks, to_asks, work, saves, back, gen) = open_io_state(store, net.waker()!)
     var io = state
     var inbox = asks
     var to = to_asks
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    if whys != none { to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() })))) }
     for i in 0..gens.len() {
         let pos = ChunkPos { x: i32.wrap(i), z: 0 }
         if gens[i] == 0 {
@@ -66,24 +93,48 @@ fn answered(net: Net, store: own RecordStore, gens: List<u64>) -> (bool?, List<S
         }
     }
     var reply = Receiver<bool>()
-    to.send(Ask.Flush(reply.sender()))
-    var said: bool? = none
-    for _ in 0..20 {
-        _ = step_io(mut io, mut inbox, false)
-        said = reply.next()
-        if said != none { break }
+    to.send(match asked {
+        Asked.Flush => Ask.Flush(reply.sender()),
+        Asked.Sync => Ask.Sync(reply.sender()),
+        Asked.Seal => Ask.Seal(reply.sender()),
+        Asked.Close => Ask.Close,
+    })
+    steps(mut io, mut inbox)
+    if let each = whys {
+        check(reply.next() == none and not io.closed, "{asked} was answered before the saver said what came of the chunks")
+        var chunks = List<HandedChunk>()
+        var hurried = false
+        while let (more, now) = handed.next() {
+            chunks.extend(more)
+            if now { hurried = true }
+        }
+        check(chunks.len() == gens.len() and hurried, "{asked} had the saver take {chunks.len()} of {gens.len()} chunks, at once: {hurried}")
+        var answers = List<(ChunkPos, u64, String?)>()
+        for i in 0..chunks.len() { answers.push((chunks[i].pos, chunks[i].number, each[usize.wrap(chunks[i].pos.x)].copy())) }
+        to.send(Ask.Taken(answers))
+        steps(mut io, mut inbox)
     }
+    if asked == Asked.Seal { to.send(Ask.Unseal) }
+    var said = reply.next()
+    if asked == Asked.Close { said = some(io.closed) }
     var lines = List<String>()
     var done = back
     while let d = done.next() {
         if let Done.Wrote(more) = d { lines.extend(more.map(|e| e.message.copy())) }
     }
     to.send(Ask.Close)
-    for _ in 0..20 {
-        if not step_io(mut io, mut inbox, false) { break }
-    }
+    steps(mut io, mut inbox)
     _ = (work, saves, gen)
     return (said, lines)
+}
+
+fn thread_store(folder: String) -> RecordStore {
+    var owners = StoreOwners.new()
+    let id = WorldId.mint()
+    var stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+    let store = stores.take(RecordKind.Chunk) else panic("cal_2985: no chunk store")
+    _ = stores.drain_rest()
+    return store
 }
 
 fn count(lines: List<String>, word: str) -> usize {
@@ -95,26 +146,193 @@ fn chunk_thread() {
     if is_dir(folder) { remove_dir_all(folder)! }
     make_dir_all(folder.copy())!
     let net = Net.new()!
-    let cases: List<(List<u64>, bool)> = [([7, 8], true), ([0], false), ([7, 0], false)]
-    for (gens, want) in cases {
-        var owners = StoreOwners.new()
-        let id = WorldId.mint()
-        var stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
-        let store = stores.take(RecordKind.Chunk) else panic("cal_2985: no chunk store")
-        _ = stores.drain_rest()
-        let (said, lines) = answered(net, store, gens)
-        check(said == some(want), "a flush after {gens} was answered {said}: {lines}")
-        let half = gens.filter(|g| g != 0).len()
-        check(count(lines, NOT_KEPT) == half.min(1), "after {gens} it logged {lines}")
-        check(count(lines, FAILED) == gens.len() - half, "after {gens} it logged {lines}")
+    let no: String? = some(String("no room"))
+    let cases: List<List<String?>> = [[none, none, none], [no.copy(), no.copy(), no.copy()], [none, no.copy(), none], [none, none, no.copy()]]
+    for asked in [Asked.Flush, Asked.Sync, Asked.Seal, Asked.Close] {
+        for whys in cases {
+            let (said, lines) = answered(net, thread_store(folder), [7, 8, 0], some(whys.copy()), asked)
+            check(said == some(true), "{asked} with {whys} was answered {said}: {lines}")
+            let refused = whys.filter(|w| w != none).len()
+            check(count(lines, NOT_KEPT) == refused.min(1) and count(lines, FAILED) == 0, "{asked} with {whys} logged {lines}")
+        }
     }
     // A file where the region files' folder would be: nothing can be written there.
     write("{folder}/region", [1u8])!
     let anvil = RecordStore.anvil(StoreId { world: String("world"), dimension: String("minecraft:overworld") }, RecordKind.Chunk, "{folder}/region", false)
-    let (said, lines) = answered(net, anvil, [7u64])
+    let (said, lines) = answered(net, anvil, [7u64], none, Asked.Flush)
     check(said == some(false) and count(lines, FAILED) == 1 and count(lines, NOT_KEPT) == 0, "a disk that can't be written was answered {said}: {lines}")
     remove_dir_all(folder)!
     println("ok chunk_thread")
+}
+
+// Has the chunk thread save the half-made chunk at `pos` as the generator does, with `status`: a
+// worker encodes it first.
+fn park(io: mut IoState, inbox: mut Receiver<Ask>, to: mut Sender<Ask>, saves: mut Receiver<Work>, pos: ChunkPos, gen: u64, status: str) {
+    to.send(Ask.ParkStarts(pos, gen, Shared(Tag.Compound(JavaHashMap<String, Tag>()))))
+    steps(mut io, mut inbox)
+    let Work.ParkStarts(_, n, its_gen, _) = saves.next() ?? panic("cal_2985: nothing was to be encoded") else panic("cal_2985: something else was to be encoded")
+    to.send(Ask.Saved(pos, n, its_gen, some(a_chunk(status))))
+    steps(mut io, mut inbox)
+}
+
+// The chunks that the generator's thread was told are written, since this was last asked, each with the
+// save it's of.
+fn told_written(gen: mut IoGenReader) -> List<(i64, u64)> {
+    var out = List<(i64, u64)>()
+    while let (keys, failed) = gen.next_written_gens() {
+        check(failed.is_empty(), "the thread said that {failed} failed")
+        out.extend(keys)
+    }
+    return out
+}
+
+fn replaced() {
+    let folder = "{WORLDS}/cal2985-replaced"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all(folder.copy())!
+    let net = Net.new()!
+    let (state, asks, to_asks, looks, encodes, done, reader) = open_io_state(thread_store(folder), net.waker()!)
+    var io = state
+    var saves = encodes
+    var inbox = asks
+    var to = to_asks
+    var gen = reader
+    var work = looks
+    var handed = Receiver<(List<HandedChunk>, bool)>()
+    to.send(Ask.HandOver(some(ToSaver.of(Taker { to: handed.sender() }))))
+    let pos = ChunkPos { x: 0, z: 0 }
+    park(mut io, mut inbox, mut to, mut saves, pos, 7, "minecraft:noise")
+    park(mut io, mut inbox, mut to, mut saves, pos, 8, "minecraft:carvers")
+    var numbers = List<u64>()
+    while let (more, _) = handed.next() {
+        for c in more { numbers.push(c.number) }
+    }
+    check(numbers == [1, 2], "the saver was handed {numbers}")
+    check(told_written(mut gen).is_empty(), String("a chunk is written that the saver only has"))
+    to.send(Ask.Taken([(pos, 1, none)]))
+    to.send(Ask.Peek(pos))
+    steps(mut io, mut inbox)
+    check(told_written(mut gen).is_empty(), String("the answer to the first save was taken for the second"))
+    let Work.Peek(_, stored, read_gen) = work.next() ?? panic("cal_2985: nothing was read") else panic("cal_2985: a look read something else")
+    check(stored.sectors == a_chunk("minecraft:carvers") and read_gen == 8, "a look at a chunk the saver has read save {read_gen}")
+    to.send(Ask.Taken([(pos, 2, none)]))
+    steps(mut io, mut inbox)
+    // The chunk's key is 0.
+    let told = told_written(mut gen)
+    check(told == [(0, 7), (0, 8)], "both saves were to be written, not {told}")
+
+    // Its starts change while the saver has it. The generator waits for its own save, so a look at the
+    // chunk is told of that one, and not of the change.
+    park(mut io, mut inbox, mut to, mut saves, pos, 9, "minecraft:noise")
+    to.send(Ask.PatchStarts(pos, Shared([]), 1))
+    steps(mut io, mut inbox)
+    let Work.PatchStarts(_, n, _, _) = saves.next() ?? panic("cal_2985: the change wasn't to be encoded") else panic("cal_2985: something else was to be encoded")
+    to.send(Ask.Saved(pos, n, 0, some(a_chunk("minecraft:carvers"))))
+    // Before the saver has the change, and after.
+    for when in ["before", "after"] {
+        to.send(Ask.Peek(pos))
+        steps(mut io, mut inbox)
+        let Work.Peek(_, changed, looked_at) = work.next() ?? panic("cal_2985: nothing was read") else panic("cal_2985: a look read something else")
+        check(changed.sectors == a_chunk("minecraft:carvers") and looked_at == 9, "a look at a chunk whose starts changed, {when} the saver has that, read save {looked_at}")
+    }
+    var last: u64 = 0
+    while let (more, _) = handed.next() {
+        for c in more { last = c.number }
+    }
+    check(last == 4, "the saver was handed the change as {last}")
+    to.send(Ask.Taken([(pos, 4, none)]))
+    steps(mut io, mut inbox)
+    let after = told_written(mut gen)
+    check(after == [(0, 9), (0, PATCH_GEN)], "the save and its change were to be written, not {after}")
+    to.send(Ask.Close)
+    steps(mut io, mut inbox)
+    check(io.closed, String("the thread didn't close"))
+    _ = done
+    remove_dir_all(folder)!
+    println("ok replaced")
+}
+
+// What the thread answers on `reply`, once the saver has answered it.
+fn once_answered(io: mut IoState, inbox: mut Receiver<Ask>, reply: mut Receiver<bool>, what: str) -> bool {
+    let start = unsafe { Instant.now() }
+    loop {
+        steps(mut io, mut inbox)
+        if let said = reply.next() { return said }
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{what} was never answered")
+        unsafe { thread.sleep(1000000) }
+    }
+}
+
+fn sealed() {
+    let folder = "{WORLDS}/cal2985-sealed"
+    if is_dir(folder) { remove_dir_all(folder)! }
+    make_dir_all("{folder}/world/players/data")!
+    let overworld = String("minecraft:overworld")
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    let id = WorldId.mint()
+    let provider = Provider.new()
+    let source = LiveJournal.new("world", "{folder}/world")
+    var stores = owners.open_pinned("{folder}/world", id, overworld, MemoryFactory { provider: provider.copy(), by_section: false }, source.for_provider(id.to_string()))!
+    var saving = Saving.start(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world", net.waker()!)
+    let setup = JournalSetup { folder: "{folder}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("2985"), started_ms: 1, prefix: String("journal") }
+    saving.open_journal_with(setup.copy(), some(source.copy()))
+    saving.provider(overworld.copy(), stores.shared_checkpoint() ?? panic("cal_2985: the store has no checkpoint"))
+    let store = stores.take(RecordKind.Chunk) ?? panic("cal_2985: no chunk store")
+    _ = stores.drain_rest()
+
+    let (state, asks, to_asks, work, encodes, back, gen) = open_io_state(store, net.waker()!)
+    var io = state
+    var saves = encodes
+    var inbox = asks
+    var to = to_asks
+    to.send(Ask.HandOver(some(ToSaver.of(saving.chunks_of(overworld, ChunkGate.of(to.copy()))))))
+    // One of the freeze, which settles once the saver has it.
+    let before = ChunkPos { x: 0, z: 0 }
+    park(mut io, mut inbox, mut to, mut saves, before, 1, "minecraft:noise")
+    var settled = Receiver<bool>()
+    to.send(Ask.Flush(settled.sender()))
+    check(once_answered(mut io, mut inbox, mut settled, "a flush"), String("the freeze didn't settle"))
+    check(provider.nbt_at(RecordKind.Chunk, before) != none, String("the provider lacks the freeze's chunk"))
+
+    // The journal goes, and one more chunk comes before the seal.
+    saving.clean()
+    saving.wait()
+    let late = ChunkPos { x: 1, z: 0 }
+    park(mut io, mut inbox, mut to, mut saves, late, 2, "minecraft:noise")
+    var let_go = Receiver<bool>()
+    to.send(Ask.Seal(let_go.sender()))
+    check(once_answered(mut io, mut inbox, mut let_go, "a seal"), String("a chunk that came late kept the store from letting go"))
+    check(provider.nbt_at(RecordKind.Chunk, late) == none, String("the provider has a chunk that isn't in the journal"))
+    var lines = List<String>()
+    var done = back
+    while let d = done.next() {
+        if let Done.Wrote(more) = d { lines.extend(more.map(|e| e.message.copy())) }
+    }
+    check(lines.len() == 1 and lines[0].contains(NOT_KEPT) and lines[0].contains("the rescue journal is closed"), "a chunk that came late is told of as {lines}")
+
+    // The restart fails, so the server runs on with a journal opened again.
+    var again = setup
+    again.id = String("2986")
+    saving.open_journal_with(again, some(source))
+    to.send(Ask.Unseal)
+    let after = ChunkPos { x: 2, z: 0 }
+    park(mut io, mut inbox, mut to, mut saves, after, 3, "minecraft:noise")
+    var written = Receiver<bool>()
+    to.send(Ask.Flush(written.sender()))
+    check(once_answered(mut io, mut inbox, mut written, "a flush after the restart failed"), String("a flush after the restart failed isn't done"))
+    check(provider.nbt_at(RecordKind.Chunk, after) != none, String("the provider lacks a chunk made after the restart failed"))
+    to.send(Ask.Close)
+    let start = unsafe { Instant.now() }
+    while not io.closed {
+        steps(mut io, mut inbox)
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, String("the thread didn't close"))
+    }
+    saving.clean()
+    saving.wait()
+    _ = (work, gen)
+    remove_dir_all(folder)!
+    println("ok sealed")
 }
 
 // Ticks till the answer to `command` has `want` in it.
@@ -178,7 +396,8 @@ fn server() {
     let net = Net.new()!
     var owners = StoreOwners.new()
     let id = WorldId.mint()
-    let stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: Provider.new(), by_section: false }, LiveJournal.new("world", id.to_string()))!
+    let provider = Provider.new()
+    let stores = owners.open_pinned("{folder}/world", id, "minecraft:overworld", MemoryFactory { provider: provider.copy(), by_section: false }, LiveJournal.new("world", id.to_string()))!
     let checkpoint = stores.shared_checkpoint() ?? panic("cal_2985: the store has no checkpoint")
     var made = open_server_in(normal_world(), Link.live(net), "{folder}/dims", false, true, none, none, -1, false, some(stores), none)
     made.open_saving(PlayerFiles { folder: "{folder}/world/players/data" }, "{folder}/world")
@@ -211,6 +430,8 @@ fn server() {
 
     let first = frozen(mut rig)
     if not first.is_empty() { wrong.push("the freeze failed: {first}") }
+    let (half, whole) = kept(provider)
+    if half <= whole or whole < 25 { wrong.push("the provider has {half} half-made chunks and {whole} finished ones") }
 
     // The restart came to nothing, and the server runs on. The generator's lines come with the next
     // chunk it's done with, so it makes more, twice, with half-made ones around them.
@@ -222,7 +443,7 @@ fn server() {
     }
     let lines = rig.server.take_logs().map(|e| e.message.copy())
     if count(lines, FAILED) > 0 { wrong.push("{count(lines, FAILED)} chunks were told of as failed") }
-    if count(lines, NOT_KEPT) != 1 { wrong.push("it was told {count(lines, NOT_KEPT)} times that half-made chunks aren't kept") }
+    if count(lines, NOT_KEPT) > 0 { wrong.push("it was told {count(lines, NOT_KEPT)} times that half-made chunks aren't kept") }
     check(wrong.is_empty(), "{wrong}")
 
     make_dir_all("{folder}/dims/dim2/region/r.6.0.mca")!
@@ -244,6 +465,8 @@ fn server() {
 
 pub fn main() {
     chunk_thread()
+    replaced()
+    sealed()
     server()
     println("ok")
 }

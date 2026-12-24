@@ -58,6 +58,8 @@ const SHULKER: u8 = 5
 // (CAL-392).
 const LAVA_SOURCE: u8 = 6
 const LAVA_FLOWING: u8 = 7
+// A custom block's whose shape isn't the same for all, `Facts.shapes_for`.
+const BY_WHO: u8 = 8
 
 // Per-state flags for `MovementStates.colliders`, combining empty/air, face-reach and special
 // cases into one lookup per swept block.
@@ -66,6 +68,11 @@ const SWEEP_FACE: u8 = 2
 const SWEEP_UNIT: u8 = 4
 const SWEEP_SHULKER: u8 = 8
 const SWEEP_LAVA: u8 = 16
+// One whose block may have boxes of its own where it is, `CollisionBlocks.own_shape`, which may
+// reach out of it.
+const SWEEP_OWN: u8 = 32
+// The same of one whose state's collision is empty: only its outline is by them.
+const SWEEP_OWN_OUTLINE: u8 = 64
 
 // What a state's visual shape is, `getVisualShape`, which a clip by sight reads (CAL-412): its
 // collision shape; none, `TransparentBlock`'s, `IronBarsBlock`'s and powder snow's; a whole
@@ -105,9 +112,16 @@ pub struct DirectMove {
     pub support: (i32, i32, i32)? = none
 }
 
+/// What an entity is to a custom block's `collision_for` (CAL-2676).
+pub const WHO_PLAYER: u8 = 1
+pub const WHO_ITEM: u8 = 2
+pub const WHO_MINECART: u8 = 3
+
 pub struct Mover {
     pub y: f64
     pub fall: f64
+    /// `WHO_PLAYER` and so on, or 0.
+    pub who: u8 = 0
     pub descending: bool = false
     pub walks_on_snow: bool = false
     pub falling_block: bool = false
@@ -222,6 +236,8 @@ pub struct MovementStates {
     sweep: List<u8>
     // The way each shulker box state's lid opens, its `facing`'s steps (D695).
     lids: Map<u32, (i32, i32, i32)>
+    // Each `BY_WHO` state's shape for a player, an item and a minecart.
+    by_who: Map<u32, (u32, u32, u32)>
     // Where each shape's boxes start in `boxes`, in boxes, and the boxes, six coordinates each.
     starts: List<u32>
     boxes: List<f64>
@@ -264,6 +280,18 @@ impl BlockFactors {
         var values = List<f32>()
         for bits in factors() {
             values.push(f32.from_bits(bits))
+        }
+        // A custom block with a bounce of its own has a row of its own, else its template's.
+        for block in 0..f.block_count {
+            let bounce = f.bounce(block) else continue
+            let slot = offsets[usize(block)]
+            let row: [f32; 5] = if slot == 0xFFFFu16 { [0.6f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32] } else {
+                let at = usize(slot)
+                [values[at], values[at + 1], values[at + 2], values[at + 3], values[at + 4]]
+            }
+            if values.len() + 5 >= 0xFFFF { break }
+            offsets[usize(block)] = u16.wrap(values.len())
+            values.extend([row[0], row[1], row[2], bounce, row[4]])
         }
         return BlockFactors { offsets: offsets, values: values }
     }
@@ -379,6 +407,7 @@ impl MovementStates {
         var kinds = List<u8>()
         var sweep = List<u8>()
         var lids = Map<u32, (i32, i32, i32)>()
+        var by_who = Map<u32, (u32, u32, u32)>()
         kinds.reserve(shapes.len())
         sweep.reserve(shapes.len())
         for s in 0..shapes.len() {
@@ -386,9 +415,16 @@ impl MovementStates {
             let block = f.block(state)
             let shape = shapes[s]
             let state_flags = f.flags(state)
-            let face = if state_flags & LARGE_COLLISION != 0 { SWEEP_FACE } else { 0u8 }
+            var face = if state_flags & LARGE_COLLISION != 0 { SWEEP_FACE } else { 0u8 }
             var kind = PLAIN
-            if block == scaffolding {
+            if let (p, i, c) = f.shapes_for(state) {
+                kind = BY_WHO
+                by_who.insert(state, (p, i, c))
+                // One of them may reach out of its block where its own doesn't.
+                face = SWEEP_FACE
+            } else if f.scaffolds(state) {
+                kind = SCAFFOLD
+            } else if block == scaffolding {
                 let distance = f.get_int(state, "distance") ?? 0
                 kind = if distance != 0 and f.get_bool(state, "bottom") { SCAFFOLD_UNSTABLE } else { SCAFFOLD }
             } else if block == powder_snow {
@@ -414,6 +450,9 @@ impl MovementStates {
             } else if kind != LAVA_FLOWING {
                 flags = SWEEP_HIT | face
             }
+            if f.own_shaped(state) {
+                flags = if f.collision_empty(state) { flags | SWEEP_OWN_OUTLINE } else { SWEEP_HIT | SWEEP_FACE | SWEEP_OWN }
+            }
             sweep.push(flags)
         }
         let grids = Shared(ShapeGrids { starts: grid_starts(), lines: grid_lines() })
@@ -431,7 +470,7 @@ impl MovementStates {
             visuals.push(seen)
         }
         let interactions = interaction_shapes(f, shapes.len())
-        return MovementStates { shapes: shapes, kinds: kinds, sweep: sweep, lids: lids, starts: rows.starts, boxes: rows.boxes, factors: BlockFactors.new(f), outlines: Outlines.with_table(some(f.table.copy())), visuals: visuals, grids: grids, interactions: interactions }
+        return MovementStates { shapes: shapes, kinds: kinds, sweep: sweep, lids: lids, by_who: by_who, starts: rows.starts, boxes: rows.boxes, factors: BlockFactors.new(f), outlines: Outlines.with_table(some(f.table.copy())), visuals: visuals, grids: grids, interactions: interactions }
     }
 
     /// The boxes of `state`'s interaction shape, `getInteractionShape`, from its block's least
@@ -462,7 +501,7 @@ impl MovementStates {
             return [Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 }]
         }
         if seen == SEEN_OUTLINE {
-            return self.outline_boxes(f, state, x, z)
+            return self.outline_at(f, blocks, state, x, y, z)
         }
         return self.boxes_at(f, blocks, state, x, y, z, mover)
     }
@@ -471,6 +510,15 @@ impl MovementStates {
     /// `world.outline` has it (CAL-159).
     pub fn outline_boxes(self, f: Facts, state: u32, x: i32, z: i32) -> List<Aabb> {
         return self.outlines.state_boxes(f, state, x, z)
+    }
+
+    /// `outline_boxes` of the block at x, y, z, one a plugin gave boxes of its own by those
+    /// (CAL-2676).
+    pub fn outline_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32) -> List<Aabb> {
+        if self.sweep[usize(state)] & (SWEEP_OWN | SWEEP_OWN_OUTLINE) != 0u8 {
+            if let own_boxes = blocks.own_shape(x, y, z) { return own_boxes }
+        }
+        return self.outline_boxes(f, state, x, z)
     }
 
     /// The block's friction, `getFriction`: 0.6 but for ice and the like.
@@ -498,6 +546,17 @@ impl MovementStates {
     /// and shelf mushrooms, which take half.
     pub fn fall_reduction(self, block: u32) -> f32 {
         return self.factors.factor(block, 4, 0.0f32)
+    }
+
+    /// How slippery the state `state` is: a custom state's own `friction`, else its block's.
+    pub fn friction_of(self, f: Facts, state: u32) -> f32 {
+        return f.own_friction(state) ?? self.friction(f.block(state))
+    }
+
+    /// How much of a fall onto the state `state` is left to hurt: a custom state's own
+    /// `fall_damage`, else 1 less its block's `fall_reduction`.
+    pub fn fall_left(self, f: Facts, state: u32) -> f32 {
+        return f.fall_damage(state) ?? (1.0f32 - self.fall_reduction(f.block(state)))
     }
 
     /// The top of the state's collision shape with an empty context at `x`, `z`, which an offset
@@ -529,7 +588,7 @@ impl MovementStates {
     /// `shape_top` evaluating live block-entity collision shapes at `x`, `y`, `z`: open
     /// `ShulkerBoxBlock` lids (`lid_box`) and `minecraft:moving_piston` pieces (`moving_shape`),
     /// matching `BlockStateBase.getCollisionShape(level, pos).max(Y)` (`EvokerAttackSpellGoal`,
-    /// CAL-1471).
+    /// CAL-1471); and of the boxes a plugin gave the block, none where it gave it none (CAL-2676).
     pub fn shape_top_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32) -> f64? {
         if self.kinds[usize(state)] == SHULKER {
             let progress = blocks.shulker_progress(x, y, z)
@@ -537,6 +596,13 @@ impl MovementStates {
                 return some(self.lid_box(state, progress).max_y)
             }
             return some(1.0)
+        }
+        if self.sweep[usize(state)] & SWEEP_OWN != 0u8 {
+            if let own_boxes = blocks.own_shape(x, y, z) {
+                var highest: f64? = none
+                for b in own_boxes { highest = some(b.max_y.max(highest ?? b.max_y)) }
+                return highest
+            }
         }
         if f.block(state) == f.ids.moving_piston {
             let pieces = blocks.moving_shape(x, y, z, -1) else return none
@@ -584,7 +650,7 @@ impl MovementStates {
     /// `shape_bottom` evaluating live block-entity collision shapes at `x`, `y`, `z`: open
     /// `ShulkerBoxBlock` lids (`lid_box`) and `minecraft:moving_piston` pieces (`moving_shape`),
     /// matching `BlockStateBase.getCollisionShape(level, pos).min(Y)` (`DismountHelper.findCeilingFrom`,
-    /// CAL-1477).
+    /// CAL-1477); and of the boxes a plugin gave the block, as `shape_top_at` has it (CAL-2676).
     pub fn shape_bottom_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32) -> f64? {
         if self.kinds[usize(state)] == SHULKER {
             let progress = blocks.shulker_progress(x, y, z)
@@ -592,6 +658,13 @@ impl MovementStates {
                 return some(self.lid_box(state, progress).min_y)
             }
             return some(0.0)
+        }
+        if self.sweep[usize(state)] & SWEEP_OWN != 0u8 {
+            if let own_boxes = blocks.own_shape(x, y, z) {
+                var lowest: f64? = none
+                for b in own_boxes { lowest = some(b.min_y.min(lowest ?? b.min_y)) }
+                return lowest
+            }
         }
         if f.block(state) == f.ids.moving_piston {
             let pieces = blocks.moving_shape(x, y, z, -1) else return none
@@ -628,6 +701,9 @@ impl MovementStates {
     pub fn boxes_at<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32, mover: Mover) -> List<Aabb> {
         if self.kinds[usize(state)] == SHULKER {
             return [self.lid_box(state, blocks.shulker_progress(x, y, z))]
+        }
+        if self.sweep[usize(state)] & SWEEP_OWN != 0u8 {
+            if let own_boxes = blocks.own_shape(x, y, z) { return own_boxes }
         }
         if f.block(state) == f.ids.moving_piston {
             var out = List<Aabb>()
@@ -702,7 +778,7 @@ impl MovementStates {
         if sw & SWEEP_UNIT != 0u8 {
             return if aabb_clip_hits(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, fx, fy, fz, ax, ay, az, dx, dy, dz, tx, ty, tz) { 1 } else { 0 }
         }
-        if self.kinds[s] == PLAIN and f.block(state) != f.ids.moving_piston {
+        if self.kinds[s] == PLAIN and sw & SWEEP_OWN == 0u8 and f.block(state) != f.ids.moving_piston {
             let shape = usize(self.shapes[s])
             if shape == 0 {
                 return 0
@@ -752,7 +828,7 @@ impl MovementStates {
         if sw & SWEEP_UNIT != 0u8 {
             return aabb_clip_hits(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, fx, fy, fz, ax, ay, az, dx, dy, dz, tx, ty, tz)
         }
-        if self.kinds[s] == PLAIN and f.block(state) != f.ids.moving_piston {
+        if self.kinds[s] == PLAIN and sw & SWEEP_OWN == 0u8 and f.block(state) != f.ids.moving_piston {
             let shape = usize(self.shapes[s])
             if shape == 0 {
                 return false
@@ -794,12 +870,18 @@ impl MovementStates {
             }
             return true
         }
+        if self.sweep[usize(state)] & SWEEP_OWN != 0u8 {
+            if let own_boxes = blocks.own_shape(x, y, z) { return own_boxes.is_empty() }
+        }
         let kind = self.kinds[usize(state)]
         if kind == SHULKER or kind == MOVED {
             return false
         }
         if kind == PLAIN {
             return self.shapes[usize(state)] == 0
+        }
+        if kind == BY_WHO {
+            return self.shape_for(state, mover) == 0
         }
         if kind == LAVA_SOURCE {
             return not self.on_lava(blocks, state, x, y, z, mover)
@@ -830,6 +912,18 @@ impl MovementStates {
             return true
         }
         return true
+    }
+
+    // The shape of `state`, a `BY_WHO` one, for what `mover` is.
+    fn shape_for(self, state: u32, mover: Mover) -> usize {
+        let usual = self.shapes[usize(state)]
+        let (p, i, c) = self.by_who.get(state) ?? (usual, usual, usual)
+        return usize(match mover.who {
+            WHO_PLAYER => p,
+            WHO_ITEM => i,
+            WHO_MINECART => c,
+            _ => usual,
+        })
     }
 
     // Whether `mover` stands on the lava `state` at x, y, z, as `LiquidBlock.getCollisionShape`
@@ -874,6 +968,11 @@ impl MovementStates {
         if kind == MOVED {
             let (ox, oy, oz) = f.offset(state, x, z)
             self.push_boxes(mut out, shape, ox, oy, oz)
+            return out
+        }
+        if kind == BY_WHO {
+            let theirs = self.shape_for(state, mover)
+            if theirs != 0 { self.push_boxes(mut out, theirs, 0.0, 0.0, 0.0) }
             return out
         }
         if mover.placement and (kind == SCAFFOLD or kind == SCAFFOLD_UNSTABLE or kind == POWDER_SNOW) {
@@ -1210,7 +1309,9 @@ impl MovementStates {
                         }
                         continue
                     }
-                    if flags & SWEEP_SHULKER != 0 {
+                    if flags & SWEEP_OWN != 0 {
+                        self.add_own(f, blocks, mut out, state, x, y, z, b, mover, sized)
+                    } else if flags & SWEEP_SHULKER != 0 {
                         self.add_lid(mut out, state, blocks.shulker_progress(x, y, z), x, y, z, b, sized)
                     } else if flags & SWEEP_LAVA != 0 {
                         if self.on_lava(blocks, state, x, y, z, mover) {
@@ -1310,7 +1411,9 @@ impl MovementStates {
                         ry = gap
                     }
                 }
-                if try_support and dy < 0.0 and dy != ry {
+                // Over the edge of a chunk what it lands on is looked for by itself, as that asks for
+                // the chunks once more, `findSupportingBlock` (CAL-3031).
+                if try_support and dy < 0.0 and dy != ry and (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4) {
                     let asked = dx * dx + dy * dy + dz * dz
                     let length = rx * rx + ry * ry + rz * rz
                     let moved_ok = length > 1.0e-7 or asked - length < 1.0e-7
@@ -1550,7 +1653,8 @@ impl MovementStates {
     /// Puts in `box` the blocks a move of `mover` through it may meet, all read at once, and asks the
     /// chunk cache what reading each would have (CAL-2849), where no block is a moving piston. False, with
     /// nothing asked, where they have to be read each on its own: the level can't, `mover` passes through
-    /// one, or there's one whose shape is asked of the level, a shulker box, or lava for what stands on it.
+    /// one, or there's one whose shape is asked of the level, a shulker box, one with boxes of its own
+    /// where it is, or lava for what stands on it.
     pub fn sweep_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
         if not self.read_at_once(blocks, mover, mut box) {
             return false
@@ -1561,7 +1665,7 @@ impl MovementStates {
 
     // `sweep_at_once`, the chunk cache not asked yet.
     fn read_at_once<B: CollisionBlocks>(self, blocks: B, mover: Mover, box: mut Swept) -> bool {
-        let asked = SWEEP_SHULKER | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
+        let asked = SWEEP_SHULKER | SWEEP_OWN | (if mover.stands_on_lava { SWEEP_LAVA } else { 0u8 })
         return mover.skip_a == none and mover.skip_b == none and box.fits() and blocks.swept_box(self.sweep, mut box) and box.flags & asked == 0u8
     }
 
@@ -1574,7 +1678,9 @@ impl MovementStates {
         met.promote()
         let had = met.out.ends.len()
         let (fx, fy, fz) = (f64(x), f64(y), f64(z))
-        if flags & SWEEP_SHULKER != 0u8 {
+        if flags & SWEEP_OWN != 0u8 {
+            self.add_own(f, blocks, mut met.out, state, x, y, z, area, mover, sized)
+        } else if flags & SWEEP_SHULKER != 0u8 {
             let progress = blocks.shulker_progress(x, y, z)
             if progress == 0.0f32 {
                 if area.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0) {
@@ -1604,6 +1710,9 @@ impl MovementStates {
         let (fx, fy, fz) = (f64(x), f64(y), f64(z))
         if flags & SWEEP_UNIT != 0u8 {
             return b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+        }
+        if flags & SWEEP_OWN != 0u8 {
+            return self.own_meets(f, blocks, state, x, y, z, b, mover, sized)
         }
         if flags & SWEEP_SHULKER != 0u8 {
             let progress = blocks.shulker_progress(x, y, z)
@@ -1914,6 +2023,28 @@ impl MovementStates {
         return false
     }
 
+    // `shape_meets` of a block that may have boxes of its own where it is (CAL-2676).
+    fn own_meets<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, x: i32, y: i32, z: i32, b: Aabb, mover: Mover, sized: bool) -> bool {
+        if not sized { return false }
+        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+        for part in blocks.own_shape(x, y, z) ?? self.state_boxes(f, state, x, y, z, mover) {
+            if meets(Aabb { min_x: part.min_x + fx, min_y: part.min_y + fy, min_z: part.min_z + fz, max_x: part.max_x + fx, max_y: part.max_y + fy, max_z: part.max_z + fz }, b) { return true }
+        }
+        return false
+    }
+
+    // `add_shape` of the same, its grid its boxes' edges.
+    fn add_own<B: CollisionBlocks>(self, f: Facts, blocks: B, out: mut Colliders, state: u32, x: i32, y: i32, z: i32, b: Aabb, mover: Mover, sized: bool) {
+        if not self.own_meets(f, blocks, state, x, y, z, b, mover, sized) { return }
+        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+        for part in blocks.own_shape(x, y, z) ?? self.state_boxes(f, state, x, y, z, mover) {
+            out.boxes.push(Aabb { min_x: part.min_x + fx, min_y: part.min_y + fy, min_z: part.min_z + fz, max_x: part.max_x + fx, max_y: part.max_y + fy, max_z: part.max_z + fz })
+        }
+        while out.grids.len() < out.ends.len() { out.grids.push(none) }
+        out.ends.push(out.boxes.len())
+        out.grids.push(none)
+    }
+
     fn shape_meets(self, f: Facts, state: u32, x: i32, y: i32, z: i32, b: Aabb, mover: Mover, sized: bool) -> bool {
         let kind = self.kinds[usize(state)]
         let shape = usize(self.shapes[usize(state)])
@@ -1926,6 +2057,10 @@ impl MovementStates {
         if kind == MOVED {
             let (ox, oy, oz) = f.offset(state, x, z)
             return self.boxes_meet(shape, ox, oy, oz, fx, fy, fz, b, sized)
+        }
+        if kind == BY_WHO {
+            let theirs = self.shape_for(state, mover)
+            return theirs != 0 and self.boxes_meet(theirs, 0.0, 0.0, 0.0, fx, fy, fz, b, sized)
         }
         if mover.placement and (kind == SCAFFOLD or kind == SCAFFOLD_UNSTABLE or kind == POWDER_SNOW) {
             return false
@@ -2030,6 +2165,11 @@ impl MovementStates {
         if kind == MOVED {
             let (ox, oy, oz) = f.offset(state, x, z)
             self.add_boxes(mut out, shape, ox, oy, oz, fx, fy, fz, b, sized)
+            return
+        }
+        if kind == BY_WHO {
+            let theirs = self.shape_for(state, mover)
+            if theirs != 0 { self.add_boxes(mut out, theirs, 0.0, 0.0, 0.0, fx, fy, fz, b, sized) }
             return
         }
         // A placement's context, `isPlacement`, as before a player's move (D698): none of

@@ -10,7 +10,7 @@ import java.uuid.{Uuid}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
-import pack.vanilla.{data_path, vanilla_data, vanilla_jar, vanilla_only}
+import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{Abilities, AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, FEATURE_DYNAMIC_WORLDS, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_MESSAGE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_PLAY, SCOPE_NET}
 import plugin.host.{OnlinePlayer, PlayerChange, PlayerItems}
@@ -44,13 +44,15 @@ import server.play.{Dimension, World}
 import server.properties.{ServerProperties}
 import server.saving.{SAVER_FLUSH_TRIM_INTERVAL_NANOS, SAVER_IDLE_NANOS, Save, Saving}
 import std.bytes.{hex, u64_le}
-import std.env.{variable}
+import std.env.{os, variable}
 import std.fs.{Kind, absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, read, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write as write_bytes, write_text}
 import std.path.{join}
 import std.process.{Command, Stdio, current_exe, exit, which}
+import std.sqlite.{Database}
 import std.net.{Net}
 import std.nbt.{NbtFile, Tag as DataTag}
 import std.thread.{sleep}
+import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest}
 import storage.held.{Contents}
 import storage.players.{PlayerFiles}
@@ -64,9 +66,11 @@ import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRe
 import storage.store.{JournalRevision, JournalWrite, ProviderRevision, RevisionRead}
 import storage.world_gen.{WorldGenSettings}
 import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
-import test.support.kept_world.{RELAY, build_keeper, kept_world_restarts, relay}
+import test.support.kept_world.{build_keeper, kept_world_restarts}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.rescue_handles.{check_rescue_handles_closed}
+import test.support.server_console.{clear_folder, give_vanilla}
+import test.support.whole_journal.{WholeJournal}
 import test.login.{auth_provider, bridge_services}
 import test.plugin_net_hooks.{loaded_tcp}
 import test.support.local_identity_claims.{port_fixture, run as test_identity_claims}
@@ -1413,15 +1417,6 @@ fn real_server(startup: String) -> Command {
     }
 }
 
-/// Puts vanilla's data where a server in `startup` looks for it, so only the first one ever
-/// downloads it.
-fn give_vanilla(startup: String) {
-    var lines = List<Entry>()
-    if let err(e) = vanilla_data(data_path(), mut lines) { panic("the storage tests' server needs vanilla's data: {e}") }
-    make_dir_all(join(startup.copy(), "cache"))!
-    copy(data_path(), join(startup, data_path()))!
-}
-
 fn startup_fixture(dir: String, name: String) -> String {
     let startup = join(dir, name)
     give_vanilla(startup)
@@ -1453,6 +1448,63 @@ fn run_startup(startup: String) -> (bool, bool, String) {
     let result = child.wait()
     let output = "{result.status}:\n{logs.join(String("\n"))}\n{result.text()}"
     return (ready, result.status.success(), output)
+}
+
+// `/plugin remove` on a real server backs up plugins/ first. The updater's thread waits for the server's
+// loop to have each plugin's database copied (CAL-3019). Another program has this one open, with a row in
+// its log that isn't in the database itself yet. Where the server has a plugin, SQLite makes the copy, so
+// it's one file. Without any, it's a copy of the files, and the loop sleeps up to 30 seconds at a time, so it
+// has to be woken for each.
+fn backed_up_while_running(dir: String, loads: bool) {
+    let startup = join(dir, "production-backup-{loads}")
+    give_vanilla(startup)
+    if loads { copy_dir_all(join(dir, "plugins"), join(startup, "plugins"))! }
+    make_dir_all(join(startup, "plugins/homes"))!
+    let database = Database.open(join(startup, "plugins/homes/plugin.sqlite"))!
+    _ = database.query("PRAGMA journal_mode = wal")!
+    database.execute_script("CREATE TABLE homes (name TEXT); INSERT INTO homes VALUES ('spawn')")!
+    write_text(join(startup, "plugins/other.calcite"), "not a plugin")!
+    write_text(join(startup, "eula.txt"), "eula=true\n")!
+    write_text(join(startup, "server.properties"), "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\nlevel-type=minecraft:flat\npause-when-empty-seconds=1\n")!
+    write_text(join(startup, "calcite.properties"), "console-dashboard=off\ncrash-guard=false\nheartbeat=false\ntrusted-plugins=testmod,broken\nplugin-tick-budget-ms=500\n")!
+    var child = real_server(startup).spawn()!
+    var logs = List<String>()
+    var removed = false
+    var asked = unsafe { Instant.now() }
+    var took = 0.0
+    while let line = child.read_line(SERVER_MS) {
+        logs.push(line.copy())
+        if line.contains("Done (") {
+            // It has paused by then, as nobody has been on for a second.
+            unsafe { sleep(3000000000) }
+            asked = unsafe { Instant.now() }
+            if let err(_) = child.write_text("plugin remove other\n") { break }
+        }
+        if line.contains("Removed other") {
+            removed = true
+            took = unsafe { Instant.now() }.secs_since(asked)
+            break
+        }
+    }
+    if removed {
+        if let err(_) = child.write_text("stop\n") { child.kill() }
+    } else { child.kill() }
+    if child.wait_timeout(SERVER_MS) == none { child.kill() }
+    let result = child.wait()
+    let log = logs.join(String("\n"))
+    check(removed and result.status.success(), "a plugin wasn't removed while the server ran:\n{log}\n{result.text()}")
+    check(took < 20.0, "it took {took} s to remove a plugin:\n{log}")
+    check(log.contains("Server empty for 1 seconds, pausing"), "it didn't pause:\n{log}")
+    var copies = List<String>()
+    for entry in walk(startup.copy())! {
+        if entry.path.contains("backups") and entry.path.contains("plugin.sqlite") { copies.push(entry.path.copy()) }
+    }
+    copies.sort()
+    check(copies[0].ends_with("plugin.sqlite") and copies.len() == if loads { 1 } else { 2 }, "with a plugin: {loads}, the backup has these of the database: {copies}\n{log}")
+    let copied = Database.open(copies[0].copy())!
+    check(copied.query("SELECT name FROM homes")!.len() == 1, "the backup's database is without its row")
+    copied.close()!
+    database.close()!
 }
 
 fn pinned_startup(dir: String, key: String, prior: List<u8>, expected: List<u8>, opens: bool) {
@@ -1580,17 +1632,18 @@ fn pinned_crash_parity(dir: String, parity: String, factory: StorageFactory, reg
                 Save.Chunk(region.copy(), pos, some(whole)),
                 Save.Entities("{PARITY_ROOT}/entities", pos, some(entity)),
                 Save.Poi("{PARITY_ROOT}/poi", pos, poi),
-            ], live: [Save.Player(uuid, String("CrashProbe"), player)], batch_seq: tick)
+            ], live: [Save.Player(uuid, String("CrashProbe"), Shared(player))], batch_seq: tick)
             saver.wait()
             var failed = false
             for batch in saver.take_done() {
                 for line in batch {
-                    check(line.message.contains("Failed to save player data for CrashProbe"), "unexpected crash fixture save failure: {line}")
+                    check(line.message.contains("Failed to save player data for CrashProbe") or line.message.contains("Couldn't write to the world folder"), "unexpected crash fixture save failure: {line}")
                     failed = true
                 }
             }
             check(failed == (fail_player and tick == 2), "crash fixture did not reach its intended player-write outcome (fault enabled: {fail_player}, tick: {tick}, failed: {failed})")
-            check(saver.take_journal_durable() == (if failed { 0 } else { tick }), "crash fixture reported the wrong saver fence")
+            // The journal has the player's file, which is written later (CAL-2891).
+            check(saver.take_journal_durable() == tick, "crash fixture reported the wrong saver fence")
             if tick == 1 {
                 for file in provider_files { old.push(read("{root}/{file}")!) }
                 old_player = read("{players}/{player_file}")!
@@ -1673,7 +1726,7 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     let setup = JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1048576, id: String("0112"), started_ms: 1, prefix: String("journal") }
     saving.open_journal_with(setup, some(source))
     saving.provider(dimension.copy(), stores.shared_checkpoint()!)
-    if fail_sync { saving.fail_next_journal_sync() }
+    if fail_sync { saving.fail_journal_syncs(1000000) }
     let pos = ChunkPos { x: 9, z: 0 }
     let entity_folder = String("dimensions/testmod/world/entities")
     let player = Uuid.parse("e39e5865-8988-44cc-a9d5-9c3fbc8f802a")!
@@ -1681,17 +1734,22 @@ fn shared_provider_gate(dir: String, host: mut PluginHost, fail_sync: bool) {
     player_data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
     player_data.insert(String("UUID"), Tag.IntArray(player.ints()))
     saving.snapshot(1, [
-        Save.Player(player, String("Gate"), Tag.Compound(player_data)),
+        Save.Player(player, String("Gate"), Shared(Tag.Compound(player_data))),
         Save.Entities(entity_folder.copy(), pos, none),
     ], batch_seq: 1, entity_tick: some(2))
     saving.wait()
     let durable = saving.take_journal_durable()
-    let synced = playback.snapshot(id)!
+    let synced = playback.snapshot(id.copy())!
     var lines = List<Entry>()
     var entities = stores.take(RecordKind.Entities)!
     let got = entities.read_revision(pos, mut lines)
     if fail_sync {
         check(durable == 0 and synced.is_empty() and got == RevisionRead.Absent, "provider mutation escaped a failed shared batch: {got}")
+        saving.fail_journal_syncs(0)
+        saving.begin_flush()
+        check(saving.flush_status() == (true, true) and saving.take_journal_durable() == 1, "the shared batch isn't saved once the journal can be written")
+        let later = playback.snapshot(id)!
+        check(later.len() == 1 and entities.read_revision(pos, mut lines) == RevisionRead.Found(later[0].provider!.next, none), "the shared batch's provider record was never dispatched")
     } else {
         check(durable == 1 and synced.len() == 1 and got == RevisionRead.Found(synced[0].provider!.next, none), "the synced shared provider record was not dispatched")
         let files = journal_files(rescue.copy(), "journal")
@@ -2070,7 +2128,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     let section_journal = LiveProviderJournal.open(section_setup, section_folder, id.dimension, source.copy(), mut lines)!
     let section_dimension_factory = section_factory.in_dimension(section_folder, id.dimension)!
     let root = section_dimension_factory.root.copy()
-    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, section_journal)!
+    var section_stores = owners.open_pinned(section_folder, section_pin.world.copy(), id.dimension.copy(), section_dimension_factory, WholeJournal { of: section_journal })!
     check(section_stores.open_provider(mut lines) == none, "wire section open")
     var section_checkpoint = section_stores.checkpoint()!
     let saver_checkpoint = section_stores.checkpoint()!
@@ -2227,7 +2285,7 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
     var stale: List<u8> = [40u8; 16]
     stale.push(255)
     pinned_startup(dir, key, stale, expected, false)
-    let preview = preview_pinned_recovery(rescue.copy(), folder.copy(), "world", pin.world.to_string(), Locale.En, mut lines)!
+    let preview = preview_pinned_recovery(rescue.copy(), folder.copy(), "world", pin.world.to_string(), Locale.En, mut lines, none)!
     check(preview.level == some(recovered.copy()) and read("{folder}/level.dat")! == initial, "preview did not expose the recovered level without applying it")
     let view = DiskFiles { root: dir.copy(), recovered: some(Shared(preview.plugin_data.copy())) }
     check(view.read_file(put.copy())! == some(plugin_bytes) and view.read_file(gone.copy())! == none and view.read_file(kept.copy())! == some([1u8]), "preview plugin data view")
@@ -2588,10 +2646,6 @@ pub fn main() {
         }
         return
     }
-    if let server = variable(RELAY) {
-        relay(server)
-        return
-    }
     if let dir = variable("CALCITE_BOOT_PAYLOAD_DIR") {
         let backend = variable("CALCITE_BOOT_BACKEND")!
         check(backend == "native" or backend == "wasm", "unknown payload backend")
@@ -2652,6 +2706,10 @@ pub fn main() {
             remove_dir_all(dir)!
             continue
         }
+        if not wasm {
+            backed_up_while_running(dir, false)
+            backed_up_while_running(dir, true)
+        }
         let channels = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_PAYLOAD_DIR", dir.copy()).env("CALCITE_BOOT_BACKEND", kind.copy()).output()!
         check(channels.status.success() and channels.text().contains("passed {kind} payload channels"), "{kind} payloads:\n{channels.text()}{channels.error_text()}")
         print(channels.text())
@@ -2671,11 +2729,11 @@ pub fn main() {
         }
         for guarded in [true, false] {
             if wasm { break }
-            let startup = join(dir.copy(), "kept-{guarded}")
-            give_vanilla(startup)
-            kept_world_restarts(startup, join(dir.copy(), "keeper/plugins"), guarded, variable("CALCITE_TEST_SERVER") ?? current_exe(), "plugin_boot")
+            // One process on Windows, which `restart` only stops: `cal_3089` has it.
+            if os() == "windows" and not guarded { continue }
+            kept_world_restarts(join(dir.copy(), "kept-{guarded}"), join(dir.copy(), "keeper/plugins"), guarded, variable("CALCITE_TEST_SERVER") ?? current_exe())
         }
-        remove_dir_all(dir)!
+        clear_folder(dir)
     }
     remove_dir_all(parity)!
     println("ok")

@@ -151,7 +151,7 @@ When it's ready, a terminal shows its card, here for a later start:
   ›  Players    up to 20
 ```
 
-A file or a pipe, which is how hosting panels run a server, gets vanilla's exact lines instead ([The console](console.md)). The first start makes the boot cache, `cache/boot.bin`, which takes about 50 ms more, or half a second with the download. Later starts read it, and listen a few milliseconds after they start.
+A file or a pipe, which is how hosting panels run a server, gets vanilla's exact lines instead ([The console](console.md)). The first start makes the boot cache, `cache/boot.bin`, which takes about a tenth of a second more, or half a second with the download. Later starts read it, and listen within a tenth of a second.
 
 ## Let players in
 

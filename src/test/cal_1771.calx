@@ -594,6 +594,9 @@ fn test_entity_io_second_cross_region_move_atomicity() {
     cleanup_dir(base)
 }
 
+// More of the journal's batches than any test hands over.
+const ALWAYS: u32 = 1000000
+
 fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own String, folder_key: own String, a: ChunkPos, b: ChunkPos, c: ChunkPos, tag_b: own Tag, tag_c: own Tag) {
     let net = Net.new()!
     let store = RecordStore.anvil(StoreId.of_folder(ents.copy()), RecordKind.Entities, ents, false)
@@ -612,12 +615,10 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
     assert(s.writes.len() == 1, "expected only B remaining after first flush")
     assert(s.writes.list[0].journaled, "B should be marked journaled after successful commit")
 
-    // Block creation of -3.bin.tmp cross-platform by creating a directory at that exact temp path.
-    let blocker = join(rescue.copy(), "entities-minecraft_overworld-3.bin.tmp")
-    make_dir_all(blocker.copy())!
+    s.fail_wal_syncs(ALWAYS)
 
     // Queue coalesced A-B-A writes on C (populated at 21, cleared at 22) before the next flush
-    // deadline, then advance past WRITE_WAIT_NS to trigger the failing journal rotation.
+    // deadline, then advance past WRITE_WAIT_NS to trigger the failing journal write.
     s.clock_override = some(1000u64 + 50)
     to_asks.send(Ask.Write(c, some(tag_c), 21))
     to_asks.send(Ask.Write(c, none, 22))
@@ -626,10 +627,10 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
     s.clock_override = some(1000u64 + WRITE_WAIT_NS + 100)
     _ = step_entity_io(mut s, mut asks, false)
 
-    // Journal rotation failed: neither region may flush partially, all pending journaled flags
-    // must be invalidated, C's coalesced flag must be preserved, and -2.bin must stay intact.
+    // The journal write failed: neither region may flush partially, all pending journaled flags
+    // must be invalidated, C's coalesced flag must be preserved, and -2.bin must stay.
     assert(s.writes.len() == 2, "failed journal must not partially flush a region, got {s.writes.len()} pending")
-    assert(not journal_files(rescue.copy(), String("entities-minecraft_overworld")).is_empty(), "failed rotation must keep previous valid journal file on disk")
+    assert(not journal_files(rescue.copy(), String("entities-minecraft_overworld")).is_empty(), "a failed write must keep the journal file on disk")
     for i in 0..s.writes.list.len() {
         assert(not s.writes.list[i].journaled, "failed journal left pending write marked journaled")
         if s.writes.list[i].pos == c {
@@ -637,9 +638,9 @@ fn run_journal_transient_failure_partial_flush(ents: own String, rescue: own Str
         }
     }
 
-    // Remove blocker so journal becomes writable again, advance past backoff, and flush one region.
-    // Retry must rotate with Keep.All, preserving already-flushed A's tick-10 clear alongside B and C.
-    remove_dir_all(blocker)!
+    // The journal can be written again: advance past backoff, and flush one region. The retry keeps
+    // already-flushed A's tick-10 clear alongside B and C.
+    s.fail_wal_syncs(0)
     s.clock_override = some(1000u64 + WRITE_WAIT_NS + WRITE_COALESCE_NS + 200)
     assert(step_entity_io(mut s, mut asks, false), "recovered journal flush step")
     assert(s.writes.len() == 1, "expected one region left pending after recovered journal flush, got {s.writes.len()}")
@@ -745,11 +746,10 @@ fn open_disconnected_backoff_state(ents: own String, rescue: own String, folder_
     to_asks.send(Ask.Journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1, id: String("dc"), started_ms: 1, prefix: String("entities-minecraft_overworld") }, folder_key))
     to_asks.send(Ask.WriteBatch([(a, none, 10u64), (b, some(tag_b), 10u64)]))
     while step_entity_io(mut s, mut asks, false) {}
-    // Flush A with clock_override, then block -3.bin.tmp and fail rotation to enter real-clock backoff.
+    // Flush A with clock_override, then fail the journal's writes to enter real-clock backoff.
     s.clock_override = some(1000u64 + WRITE_COALESCE_NS + 10)
     assert(step_entity_io(mut s, mut asks, false), "flush A before disconnect test")
-    let blocker = join(rescue.copy(), "entities-minecraft_overworld-3.bin.tmp")
-    make_dir_all(blocker)!
+    s.fail_wal_syncs(ALWAYS)
     s.clock_override = some(1000u64 + 50)
     to_asks.send(Ask.Write(c, some(tag_c), 20))
     while step_entity_io(mut s, mut asks, false) {}
@@ -789,8 +789,7 @@ fn test_entity_io_idle_retry_liveness_and_disconnect() {
     while step_entity_io(mut s, mut asks, false) {}
     s.clock_override = some(1000u64 + WRITE_COALESCE_NS + 10)
     assert(step_entity_io(mut s, mut asks, false), "initial flush A")
-    let blocker = join(rescue.copy(), "entities-minecraft_overworld-3.bin.tmp")
-    make_dir_all(blocker.copy())!
+    s.fail_wal_syncs(ALWAYS)
     s.clock_override = some(1000u64 + 50)
     to_asks.send(Ask.Write(c, some(tag_c.copy()), 20))
     while step_entity_io(mut s, mut asks, false) {}
@@ -801,8 +800,9 @@ fn test_entity_io_idle_retry_liveness_and_disconnect() {
     let alive = step_entity_io(mut s, mut asks, true)
     assert(alive, "production idle retry path must NOT terminate worker on transient journal failure")
     assert(s.writes.len() == 2, "failed idle retry must keep B and C pending")
-    // Removing the blocker and advancing past backoff must allow the still-alive worker to recover.
-    remove_dir_all(blocker)!
+    // Once the journal can be written, advancing past backoff must allow the still-alive worker to
+    // recover.
+    s.fail_wal_syncs(0)
     s.clock_override = some(1000u64 + WRITE_COALESCE_NS * 2 + 100)
     assert(step_entity_io(mut s, mut asks, true), "recovered worker must flush after backoff expires")
     assert(s.writes.len() == 1, "expected 1 region remaining after recovered flush, got {s.writes.len()}")
@@ -821,7 +821,7 @@ fn test_entity_io_idle_retry_liveness_and_disconnect() {
     let elapsed_ms = unsafe { Instant.now() }.nanos_since(began) / 1000000
     assert(not still_running, "disconnected sender during backoff must cleanly terminate worker")
     assert(elapsed_ms < 200, "disconnect detection waited {elapsed_ms} ms instead of exiting promptly")
-    // Because the journal blocker is still present, B4 forbids writing unjournaled C ahead of the
+    // Because the journal still can't be written, B4 forbids writing unjournaled C ahead of the
     // synced journal on disconnect; the worker must exit promptly without advancing disk past WAL.
     assert(not sd.writes.is_empty(), "disconnect with blocked journal must not write unjournaled chunks to disk")
     _ = done_d.next()
@@ -1448,18 +1448,17 @@ fn test_journal_full_frame_sync_failure_then_retry() {
     let size_after_fail = read(files1[0].1.copy())!.len()
     assert(size_after_fail > size_before, "injected sync failure must leave complete unsynced frame on disk")
 
-    // Retry with k2@30: Keep.All rotation must read only the synced prefix [0..self.size],
-    // validate k1@10 cleanly (no deadlock on the trailing unsynced frame), rotate to -2.bin,
-    // delete -1.bin, and commit k2@30.
+    // Retry with k2@30: it's written over the unsynced frame, right after the synced one, so k1@10
+    // stays the last of k1 (CAL-2891).
     lines.clear()
     j.add(30, [(k2.copy(), 30u64, b2)], mut lines)
-    assert(j.active() and lines.is_empty(), "retry after full-frame sync failure deadlocked: {lines}")
+    assert(j.active() and j.took() and lines.len() == 1, "retry after full-frame sync failure: {lines}")
     let files2 = journal_files(rescue.copy(), String("entities-minecraft_overworld"))
-    assert(files2.len() == 1 and files2[0].0 > files1[0].0, "retry must rotate to a new journal and drop the unsynced file")
+    assert(files2.len() == 1 and files2[0].0 == files1[0].0, "retry must go on in the same journal")
 
     let rescue_copy = join(base.copy(), "rescue_copy")
     make_dir_all(rescue_copy.copy())!
-    write(join(rescue_copy.copy(), "entities-minecraft_overworld-2.bin"), read(files2[0].1.copy())!)!
+    write(join(rescue_copy.copy(), "entities-minecraft_overworld-1.bin"), read(files2[0].1.copy())!)!
     var rec_lines = List<Entry>()
     match recover(rescue_copy, world.copy(), String("world"), String("rec"), none, mut rec_lines) {
         Recovery.Done(_) => {},
@@ -1503,11 +1502,8 @@ fn test_entity_io_failed_append_then_flush_recovery() {
     while step_entity_io(mut s, mut asks, false) {}
     assert(f1.next() == some(true), "initial entity flush did not complete")
 
-    // Block journal rotation AND fail next sync so both the failed append and Ask.Flush cannot
-    // commit A2@20 to WAL.
-    s.fail_next_wal_sync()
-    let blocker = join(rescue.copy(), "entities-minecraft_overworld-2.bin.tmp")
-    make_dir_all(blocker.copy())!
+    // Fail every sync so neither the append nor Ask.Flush can commit A2@20 to WAL.
+    s.fail_wal_syncs(ALWAYS)
     to_asks.send(Ask.Write(pos_a, some(tag_a2), 20))
     var f2 = Receiver<bool>()
     to_asks.send(Ask.Flush(f2.sender()))
@@ -1538,9 +1534,7 @@ fn test_entity_io_failed_append_then_flush_recovery() {
     after_close.close()!
     assert("{closed_disk}".contains("minecraft:pig"), "Ask.Close wrote ungated A2 to region disk ahead of WAL: {closed_disk}")
 
-    // Crash recovery on the last synced journal (without the unsynced trailing frame from fail_next_wal_sync,
-    // wait: fail_next_wal_sync wrote A2's frame into -1.bin while blocker stopped -2.bin; verify consistent disk+journal state).
-    remove_dir_all(blocker)!
+    // Crash recovery on the journal, with A2's unsynced frame at its end: either is consistent.
     let copy_world = join(base.copy(), "rec_world")
     let copy_ents = join(copy_world.copy(), "dimensions/minecraft/overworld/entities")
     make_dir_all(copy_ents.copy())!
@@ -1576,14 +1570,14 @@ fn test_saving_failed_append_then_flush_recovery() {
     // Open rescue journal and commit Bob Score=10 at tick 10.
     saving.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("pf"), started_ms: 1, prefix: String("journal") })
     saving.tick = 10
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(bob, 10)))
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(bob, 10))))
     saving.wait()
     _ = saving.take_done()
 
     // Inject sync failure on the next journal append and save Bob Score=20 at tick 20, then wait (Flush).
     saving.fail_next_journal_sync()
     saving.tick = 20
-    saving.save(Save.Player(bob, String("Bob"), player_nbt(bob, 20)))
+    saving.save(Save.Player(bob, String("Bob"), Shared(player_nbt(bob, 20))))
     saving.wait()
     let done_lines = saving.take_done()
     var saw_err = false
@@ -1600,25 +1594,19 @@ fn test_saving_failed_append_then_flush_recovery() {
     let Tag.Int(disk_score) = on_disk["Score"] else panic("missing Score on disk")
     assert(disk_score == 10, "Saver.flush wrote unjournaled Score={disk_score} to live player file after journal append failed")
 
-    // Ask.Base and Ask.Clean must NOT remove the journal once `failed` is set.
+    // A full save's base keeps the journal, and a clean stop writes what the failed append had, then
+    // lets go of it (CAL-2891).
     saving.base()
+    saving.wait()
+    _ = saving.take_done()
+    assert(not journal_files(rescue.copy(), String("journal")).is_empty(), "failed journal append must preserve rescue journal through base")
     saving.clean()
     saving.wait()
     _ = saving.take_done()
-    let left = journal_files(rescue.copy(), String("journal"))
-    assert(not left.is_empty(), "failed journal append must preserve rescue journal through base/clean")
-
-    // Verify recovery applies cleanly with no older-journal-over-newer-disk regression.
-    var rec_lines = List<Entry>()
-    match recover(rescue, world.copy(), String("world"), String("rec"), none, mut rec_lines) {
-        Recovery.Done(_) | Recovery.Matched => {},
-        Recovery.Nothing => panic("player failed-append recovery returned Nothing: {rec_lines}"),
-        Recovery.Refused(why) => panic("player failed-append recovery refused: {why}, lines={rec_lines}"),
-        Recovery.Retry(why) => panic("player failed-append recovery retry: {why}, lines={rec_lines}"),
-    }
-    let after_rec = PlayerFiles { folder: pdir }.load(bob, String("Bob"), dt, mut rec_lines)! ?? panic("Bob's file missing after recovery")
-    let Tag.Int(rec_score) = after_rec["Score"] else panic("missing Score after recovery")
-    assert(rec_score == 10 or rec_score == 20, "unexpected recovered Score={rec_score}")
+    let after = PlayerFiles { folder: pdir }.load(bob, String("Bob"), dt, mut lines)! ?? panic("Bob's file missing after a stop")
+    let Tag.Int(score) = after["Score"] else panic("missing Score after a stop")
+    assert(score == 20, "a clean stop after a failed journal append left Score={score}")
+    assert(journal_files(rescue, String("journal")).is_empty(), "a clean stop left its journal")
     cleanup_dir(base)
 }
 
@@ -1642,8 +1630,8 @@ fn test_entity_journal_start_failure_uses_locale() {
     server.install_entity_jobs_for_test(0, jobs)
     server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 20, id: String("locale"), started_ms: 1, prefix: String("journal"), locale: Locale.Es }, 1000)
 
-    let wanted = log_rescue_start_failed(Locale.Es, journal.copy())
-    let english = log_rescue_start_failed(Locale.En, journal.copy())
+    let wanted = log_rescue_start_failed(Locale.Es, journal.copy(), String())
+    let english = log_rescue_start_failed(Locale.En, journal.copy(), String())
     server.halt()
     let began = unsafe { Instant.now() }
     var logs = server.take_logs()
@@ -1655,10 +1643,10 @@ fn test_entity_journal_start_failure_uses_locale() {
     let lines = logs.map(|line| line.message.copy())
     let away = server.saves_away()
     assert(away == 0, "the entity journal test did not shut down: {away} saves pending, log: {lines}")
-    let said = lines.filter(|line| line == wanted or line == english)
+    let said = lines.filter(|line| line.starts_with(wanted) or line.starts_with(english))
     let blocked = is_dir("{journal}.tmp")
     let opened = exists(journal.copy())
-    assert(said == [wanted], "the entity log's start failure did not use the configured locale: temp is a directory={blocked}, journal exists={opened}, log: {lines}")
+    assert(said.len() == 1 and said[0].starts_with(wanted) and said[0] != wanted, "the entity log's start failure did not use the configured locale: temp is a directory={blocked}, journal exists={opened}, log: {lines}")
     cleanup_dir(base)
 }
 

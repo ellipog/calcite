@@ -43,6 +43,12 @@ Pack links 发布资源包并向玩家提供下载链接。`/pack` 列出资源�
 
 请在测试服务器上使用：客户端必须在回复 Select Known Packs 前通过 `minecraft:register` 声明 `modded_showcase:version`，否则无法加入。服务器同步 `modded_showcase:resonance` 伤害类型，并通过 `modded_showcase:version` 发送一个字节（`1`）作为版本挑战。客户端检查注册表条目，再通过同一频道用一个字节回复它支持的版本。只有版本 `1` 能完成配置。TCP 测试模拟这个客户端，不包含 Fabric 或 NeoForge 客户端模组。
 
+## live 实例示例 {#live-showcase}
+
+[`live_showcase.calx`](../../../../../plugins/samples/live_showcase/live_showcase.calx) 添加了一种由 [live 实例](../../docs/plugins/live-instance.md)驱动的仪表。使用其中一个会使它以及与它相连的所有仪表加一，最高为 15，然后回到 0。它们会发光，每秒减一，比较器可以读取它们。显示的数值保存在其方块实体中。用 `/give @s live_showcase:gauge` 获取一个。
+
+在 `live_showcase/` 中用 `calx build --plugin --release live_showcase.calx` 构建。它仅支持原生。将库文件放在 [`live_showcase.toml`](../../../../../plugins/samples/live_showcase/live_showcase.toml) 旁边，并把 `data/` 复制到 `plugins/live_showcase/data/`，以提供其战利品表。设置 `require-trusted-plugins=true` 时，需要授予 `live` 和 `registries`。
+
 ## 世界生成、生物 AI 与战斗示例 {#world-generation-and-mob-aicombat-showcases}
 
 - [世界生成](../../../../../plugins/samples/worldgen_showcase/README.md)：用花岗岩山脊和由种子决定的闪长岩条带替换主世界地形。

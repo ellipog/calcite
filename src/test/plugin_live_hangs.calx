@@ -1,0 +1,240 @@
+/// Checks a plugin's entity that hangs on a block (CAL-2676): a piston takes it down instead of
+/// pushing it, an explosion that leaves blocks alone doesn't reach it while one that doesn't does,
+/// and one that doesn't hang is hurt by both. And boxes a plugin gives a block of its own where it
+/// is, for what moves and for lines, until they're taken back or the block is broken; whether
+/// someone who isn't there may build by the spawn; and what `/data` and `nbt=` find of an entity,
+/// which its plugin is asked for once a tick, and that it's told of what `/data merge` writes; what a
+/// player in adventure mode may use a stack on and break; and that a `heavy` one doesn't swim.
+module test.plugin_live_hangs
+
+import protocol.play.{ServerboundPlayerCommand}
+import protocol.state.{State}
+import server.rpc.{Setting, Value}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, Entity, EntityHurtCall, LiveEntityCall, LIVE_CALL_ENTITY_LOAD, LIVE_CALL_ENTITY_SAVE, LIVE_FIELD_HEAVY, LIVE_CLIP_COLLIDER, LIVE_CLIP_OUTLINE, LIVE_ENTITIES_OWN, LIVE_REMOVE_DISCARD, Location, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, RegistryEntry, Uuid, Vec3"
+
+const CODE: str = #"
+import std.bytes.{put_f32_le}
+
+struct Probe {
+    names: List<(u64, String)> = List<(u64, String)>()
+    saves: i32 = 0
+    loads: bool = false
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "print", nbt("\{template:'minecraft:interaction',width:0.8f,height:0.8f,attached:1b,callbacks:['hurt']\}"))
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:0.8f,height:0.8f,callbacks:['hurt']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "gauge", nbt("\{blocks:['probe:gauge','probe:panel']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "gauge", nbt("\{template:'minecraft:stone',block_entity:'probe:gauge',own_shape:1b,collision:[[0,0,0,16,2,16]],outline:[[0,0,0,16,2,16]]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "panel", nbt("\{template:'minecraft:stone',block_entity:'probe:gauge',own_shape:1b,collision:[],outline:[[0,0,0,16,2,16]]\}"))
+}
+
+fn boxes(of: List<f32>) -> List<u8> {
+    var out = List<u8>()
+    for v in of { put_f32_le(mut out, v) }
+    return out
+}
+
+// How far a box half a block wide falls onto the block at 24, -60, 6 from 2 above it, by its
+// middle and by its corner, and where lines down there meet it.
+fn felt(ctx: LiveCtx, world: World) -> String ! AbiError {
+    var out = List<String>()
+    for (x, z) in [(24.5, 6.5), (24.1, 6.1)] {
+        let fell = try ctx.live_collide(world, Aabb { min_x: x - 0.05, min_y: -58.0, min_z: z - 0.05, max_x: x + 0.05, max_y: -57.5, max_z: z + 0.05 }, Vec3 { x: 0.0, y: -3.0, z: 0.0 }, none)
+        let solid = try ctx.live_clip(world, Vec3 { x: x, y: -57.0, z: z }, Vec3 { x: x, y: -61.5, z: z }, LIVE_CLIP_COLLIDER, 0)
+        let seen = try ctx.live_clip(world, Vec3 { x: x, y: -57.0, z: z }, Vec3 { x: x, y: -61.5, z: z }, LIVE_CLIP_OUTLINE, 0)
+        out.push("{fell.y:.3} {solid.y:.3} {seen.y:.3}")
+    }
+    return "{out}"
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what == LIVE_CALL_ENTITY_SAVE {
+            self.saves += 1
+            _ = abi.invocation_output(ctx.token, nbt("\{Weight:{self.saves}\}"))
+        }
+        if what == LIVE_CALL_ENTITY_LOAD and self.loads {
+            let kept = text(try ctx.live_entity_kept(Entity { raw: LiveEntityCall.read(input, 0).entity }))
+            say(ctx, "loaded {kept}, written {u32_le(input, 32)}")
+            if kept.contains("50") { self.saves = 50 }
+        }
+        if what != 1000 { return false }
+        let c = EntityHurtCall.read(input, 4)
+        let by = try ctx.id_name(RegistryEntry { raw: c.damage_type })
+        var name = String("?")
+        for (raw, of) in self.names {
+            if raw == c.entity { name = of.copy() }
+        }
+        say(ctx, "{name} by {by}{if c.amount > 1000.0f32 { ", all of it" } else { "" }}{if c.direct != 0 { " from something" } else { "" }}")
+        if name.starts_with("print") {
+            try ctx.live_entity_remove(Entity { raw: c.entity }, LIVE_REMOVE_DISCARD)
+            self.names.retain(|n| n.0 != c.entity)
+        }
+        return true
+    }
+
+    fn put(mut self, ctx: LiveCtx, world: World, kind: str, x: f64) ! AbiError {
+        let e = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:{kind}"), Location { x: x, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }, [])
+        self.names.push((e.raw, "{kind} {x}"))
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        if n == 0 {
+            try self.put(ctx, world, "print", 10.5)
+            try self.put(ctx, world, "crate", 14.5)
+        } else if n == 1 {
+            for (raw, name) in self.names { say(ctx, "{name} at {(try ctx.live_entity(Entity { raw: raw })).x:.2}") }
+            try self.put(ctx, world, "print", 18.5)
+        } else if n == 2 {
+            let gone = try ctx.live_entities(world, Aabb { min_x: 9.0, min_y: -61.0, min_z: 5.0, max_x: 20.0, max_y: -58.0, max_z: 8.0 }, LIVE_ENTITIES_OWN)
+            say(ctx, "left {gone.len()}")
+        } else if n == 3 {
+            say(ctx, "state's {try felt(ctx, world)}")
+            try ctx.live_block_boxes(world, 24, -60, 6, boxes([4.0f32, 0.0f32, 4.0f32, 12.0f32, 8.0f32, 12.0f32]), true)
+            say(ctx, "its own {try felt(ctx, world)}")
+            try ctx.live_block_boxes(world, 24, -60, 6, [], true)
+            say(ctx, "none {try felt(ctx, world)}")
+            try ctx.live_block_boxes(world, 24, -60, 6, [], false)
+            say(ctx, "back {try felt(ctx, world)}")
+            try ctx.live_block_boxes(world, 24, -60, 6, boxes([0.0f32, 0.0f32, 0.0f32, 4.0f32, 12.0f32, 4.0f32, 4.0f32, 0.0f32, 4.0f32, 12.0f32, 8.0f32, 12.0f32]), true)
+            say(ctx, "two {try felt(ctx, world)}")
+            if let err(e) = ctx.live_block_boxes(world, 24, -61, 6, [], true) { say(ctx, "grass: {e.name()}") }
+            if let err(e) = ctx.live_block_boxes(world, 24, -60, 6, boxes([0.0f32, 0.0f32, 0.0f32, 40.0f32, 1.0f32, 1.0f32]), true) { say(ctx, "too wide: {e.name()}") }
+            if let err(e) = ctx.live_block_boxes(world, 24000, -60, 6, [], true) { say(ctx, "far: {e.name()}") }
+        } else if n == 4 {
+            say(ctx, "{try felt(ctx, world)}")
+        } else if n == 5 {
+            let me = try ctx.live_entity(Entity { raw: (try ctx.live_player(player)).entity })
+            let steve = Uuid { most: me.uuid_most, least: me.uuid_least }
+            let nobody = Uuid { most: 1, least: 2 }
+            say(ctx, "nobody {try ctx.live_may_build_as(world, nobody, 3, -60, 3)}, away {try ctx.live_may_build_as(world, nobody, 40, -60, 3)}, below {try ctx.live_may_build_as(world, nobody, 40, -90, 3)}")
+            say(ctx, "an operator {try ctx.live_may_build_as(world, steve, 3, -60, 3)}")
+        } else if n == 6 {
+            try self.put(ctx, world, "crate", 30.5)
+            self.saves = 0
+            self.loads = true
+        } else if n == 7 {
+            say(ctx, "last {self.saves}, kept {text(try ctx.live_entity_kept(Entity { raw: self.names[self.names.len() - 1].0 }))}")
+        } else if n == 8 {
+            let plain = try ctx.live_stack_json("\{\"id\":\"minecraft:stick\"\}")
+            let marked = try ctx.live_stack_json("\{\"id\":\"minecraft:stick\",\"components\":\{\"minecraft:can_place_on\":[\{\"blocks\":\"minecraft:grass_block\"\}],\"minecraft:can_break\":[\{\"blocks\":\"probe:gauge\"\}]\}\}")
+            var out = List<String>()
+            for held in [List<u8>(), plain, marked] {
+                out.push("{try ctx.live_may_use(player, 3, -61, 3, held, false)}{try ctx.live_may_use(player, 3, -61, 3, held, true)} {try ctx.live_may_use(player, 24, -60, 6, held, false)}{try ctx.live_may_use(player, 24, -60, 6, held, true)}")
+            }
+            say(ctx, "{out.join(", ")}")
+            if let err(e) = ctx.live_may_use(player, 24000, -60, 6, [], true) { say(ctx, "far: {e.name()}") }
+        } else if n == 9 {
+            say(ctx, "swims {(try ctx.live_player(player)).flags & 128}")
+        } else if n == 10 {
+            try ctx.live_entity_set(Entity { raw: (try ctx.live_player(player)).entity }, LIVE_FIELD_HEAVY, 1.0)
+        } else if n == 11 {
+            // Nothing that moves is stopped by a block without a collision, whatever its boxes.
+            say(ctx, "state's {try felt(ctx, world)}")
+            try ctx.live_block_boxes(world, 24, -60, 6, boxes([4.0f32, 0.0f32, 4.0f32, 12.0f32, 8.0f32, 12.0f32]), true)
+            say(ctx, "its own {try felt(ctx, world)}")
+        }
+    }
+}
+"#
+
+// Has the client `at` start (1) or stop (2) sprinting, and lets their swimming follow.
+fn sprints(rig: mut Rig, at: usize, action: i32) {
+    rig.accept_pending(at)
+    rig.send(at, packet(ServerboundPlayerCommand { entity_id: 0, action: action, data: 0 }, State.Play))
+    rig.tick_n(3)
+}
+
+// What the plugin says as the commands are run and in the ticks after.
+fn said(rig: mut Rig, commands: List<str>) -> List<String> {
+    for c in commands { rig.console(String(c)) }
+    rig.tick_n(6)
+    return lines(mut rig)
+}
+
+pub fn main() {
+    if variable("CALCITE_LIVE_HANGS") == none {
+        let built = live_fixture("hangs", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
+        run_child("plugin_live_hangs", "CALCITE_LIVE_HANGS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_HANGS")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    _ = said(mut rig, ["setblock 9 -60 6 piston[facing=east]", "setblock 13 -60 6 piston[facing=east]", "setblock 24 -60 6 probe:gauge"])
+    got.push("0: {step(mut rig, steve, 0)}")
+    got.push("pushed {said(mut rig, ["setblock 9 -59 6 redstone_block", "setblock 13 -59 6 redstone_block"])}")
+    got.push("1: {step(mut rig, steve, 1)}")
+    got.push("quiet blast {said(mut rig, ["gamerule mob_griefing false", "summon creeper 16.5 -60 6.5 \{Fuse:0,ignited:1b,NoAI:1b\}"])}")
+    got.push("blast {said(mut rig, ["gamerule mob_griefing true", "summon creeper 16.5 -60 6.5 \{Fuse:0,ignited:1b,NoAI:1b\}"])}")
+    got.push("2: {step(mut rig, steve, 2)}")
+    _ = said(mut rig, ["fill 23 -60 5 25 -58 7 air", "fill 23 -61 5 25 -61 7 grass_block", "setblock 24 -60 6 probe:gauge"])
+    got.push("3: {step(mut rig, steve, 3)}")
+    // Another gauge in its place has its state's shape again.
+    _ = said(mut rig, ["setblock 24 -60 6 air", "setblock 24 -60 6 probe:gauge"])
+    got.push("another {step(mut rig, steve, 4)}")
+    _ = said(mut rig, ["setblock 24 -60 6 probe:panel"])
+    got.push("panel {step(mut rig, steve, 11)}")
+    _ = said(mut rig, ["setblock 24 -60 6 probe:gauge"])
+    _ = rig.server.rpc_set(Setting.SpawnProtection, Value.Int(16))
+    got.push("5: {step(mut rig, steve, 5)}")
+    _ = rig.server.rpc_set(Setting.SpawnProtection, Value.Int(0))
+    _ = step(mut rig, steve, 6)
+    let crate = "type=probe:crate,x=30,y=-60,z=6,dx=1,dy=1,dz=1,limit=1"
+    got.push("data {answer(mut rig, "data get entity @e[{crate}] Weight")}")
+    got.push("the same tick {answer(mut rig, "execute if entity @e[{crate},nbt=\{Weight:1\}]")}")
+    rig.tick()
+    got.push("the next {answer(mut rig, "execute if entity @e[{crate},nbt=\{Weight:2\}]")}")
+    got.push("others {answer(mut rig, "execute if entity @e[type=!probe:crate,nbt=\{Weight:3\}]")}")
+    got.push("merged {said(mut rig, ["data merge entity @e[type=probe:crate,x=30,y=-60,z=6,dx=1,dy=1,dz=1,limit=1] \{Weight:50\}"])}")
+    got.push("then {answer(mut rig, "data get entity @e[{crate}] Weight")}")
+    got.push("7: {step(mut rig, steve, 7)}")
+    for mode in ["creative", "adventure"] {
+        rig.console("gamemode {mode} Steve")
+        got.push("{mode} {step(mut rig, steve, 8)}")
+    }
+    rig.console(String("gamemode creative Steve"))
+    _ = said(mut rig, ["fill 0 -60 0 4 -56 4 water"])
+    sprints(mut rig, steve, 1)
+    got.push("light {step(mut rig, steve, 9)}")
+    sprints(mut rig, steve, 2)
+    got.push("still {step(mut rig, steve, 9)}")
+    _ = step(mut rig, steve, 10)
+    sprints(mut rig, steve, 1)
+    got.push("heavy {step(mut rig, steve, 9)}")
+    stopped(mut rig)
+    went(got, [
+        "0: []",
+        "pushed [print 10.5 by minecraft:generic_kill, all of it]",
+        "1: [crate 14.5 at 14.50]",
+        "quiet blast [crate 14.5 by minecraft:player_explosion from something]",
+        "blast [print 18.5 by minecraft:player_explosion from something]",
+        "2: [left 1]",
+        "3: [state's [-1.875 -59.875 -59.875, -1.875 -59.875 -59.875], its own [-1.500 -59.500 -59.500, -2.000 -60.000 -60.000], none [-2.000 -60.000 -60.000, -2.000 -60.000 -60.000], back [-1.875 -59.875 -59.875, -1.875 -59.875 -59.875], two [-1.500 -59.500 -59.500, -1.250 -59.250 -59.250], grass: unsupported, too wide: bad_argument, far: not_found]",
+        "another [[-1.875 -59.875 -59.875, -1.875 -59.875 -59.875]]",
+        "panel [state's [-2.000 -60.000 -59.875, -2.000 -60.000 -59.875], its own [-2.000 -60.000 -59.500, -2.000 -60.000 -60.000]]",
+        "5: [nobody false, away true, below false, an operator true]",
+        "data entity.probe.crate has the following entity data: 1",
+        "the same tick Test passed. Count: 1",
+        "the next Test passed. Count: 1",
+        "others Test failed",
+        "merged [loaded \{Weight:50\}, written 1]",
+        "then entity.probe.crate has the following entity data: 51",
+        "7: [last 51, kept \{Weight:51\}]",
+        "creative [truetrue truetrue, truetrue truetrue, truetrue truetrue, far: not_found]",
+        "adventure [falsefalse falsefalse, falsefalse falsefalse, truefalse falsetrue, far: not_found]",
+        "light [swims 128]",
+        "still [swims 0]",
+        "heavy [swims 0]",
+    ])
+}

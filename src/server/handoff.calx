@@ -25,7 +25,7 @@ module server.handoff
 
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
-import plugin.net_hooks.{HandshakeInfo, MAX_CONN_STATE}
+import plugin.net_hooks.{HandshakeInfo, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, MAX_CONN_STATE}
 import protocol.chat.{ChatSession}
 import protocol.common.{ClientInformation}
 import protocol.handshake.{ClientIntent, ClientIntention}
@@ -48,10 +48,13 @@ import world.pos.{BlockPos}
 /// break guard (CAL-1711). Format 10 adds block entities waiting for the ack (CAL-1813).
 /// Format 11 adds the login check waived by a plugin (CAL-2036). Format 12 adds what a plugin needs
 /// to take up again each connection it translates (`HandedClaim`), and format 13 where each player's
-/// client connected (CAL-2821).
-pub const FORMAT: i32 = 13
+/// client connected (CAL-2821). Format 14 adds the pack of the plugins' assets each client has
+/// (CAL-3091), and format 15 what plugins know of each connection, `HandedHooks` (CAL-2676).
+pub const FORMAT: i32 = 15
 
-/// The oldest format a child reads: format 12 is format 13 without where the clients connected, which
+/// The oldest format a child reads: format 14 is format 15 without what plugins know of each connection,
+/// which is then nothing, format 13 is format 14 without the clients' packs, which are then
+/// unknown, format 12 is format 13 without where the clients connected, which
 /// is then unknown, format 7 is format 8 without the plugins' services, which
 /// then start empty, format 6 is format 7 without the listening socket's
 /// `server-ip`, which is then unknown, format 5 is format 6 without the server and player locales,
@@ -62,6 +65,9 @@ pub const OLDEST_FORMAT: i32 = 3
 
 // The most characters of a host, `ClientIntention.host_name`'s.
 const HOST_MOST: i32 = 1024
+
+// The most characters of a resource pack's hash, `ClientboundResourcePackPush`'s.
+const HASH_MOST: i32 = 40
 
 /// What a blob starts with.
 pub const MAGIC: str = "calcite-handoff"
@@ -103,6 +109,96 @@ pub struct HandedServer {
     pub format: i32 = FORMAT
 }
 
+/// What plugins know of a player's connection and keep for it, `ConnHooks`, that a client says or
+/// is told once and the child would have no way to ask for again (CAL-2676). What only a login or
+/// a configuration has isn't in it, nor what the plugin that translates its packets keeps, which
+/// `HandedClaim` has. Plugins are named by their IDs, since the child may number them otherwise.
+pub struct HandedHooks {
+    /// The channels the client said it takes.
+    pub channels: List<String> = List<String>()
+    /// The IDs the client knows each registry's entries by, where a plugin gave it others, as
+    /// `RemapTable.pairs` writes them.
+    pub remaps: List<(u32, List<u8>)> = List<(u32, List<u8>)>()
+    /// What each plugin keeps for the connection.
+    pub states: List<(String, List<u8>)> = List<(String, List<u8>)>()
+    /// The plugins' interceptions switched on or off for this connection alone.
+    pub intercepts: List<HandedIntercept> = List<HandedIntercept>()
+    pub server_steers: bool = false
+    pub clicks_by_item: bool = false
+    pub use_once: bool = false
+    pub resend: bool = false
+}
+
+/// One of a plugin's interceptions of a packet the server sends, `nth` of those it has of that
+/// packet, and whether it's on.
+pub struct HandedIntercept {
+    pub plugin: String
+    pub state: u32
+    pub packet: u32
+    pub nth: u32
+    pub on: bool
+}
+
+impl HandedHooks {
+    /// Whether plugins know nothing of the connection, so that an older format holds all of it.
+    pub fn is_plain(self) -> bool {
+        return self.channels.is_empty() and self.remaps.is_empty() and self.states.is_empty() and self.intercepts.is_empty() and
+            not self.server_steers and not self.clicks_by_item and not self.use_once and not self.resend
+    }
+
+    fn write(self, w: mut Writer) {
+        write_count(mut w, self.channels.len())
+        for c in self.channels { w.string(c, i32.wrap(MAX_CHANNEL_NAME)) }
+        write_count(mut w, self.remaps.len())
+        for (registry, pairs) in self.remaps {
+            w.varint(i32.wrap(registry))
+            w.byte_array(pairs)
+        }
+        write_count(mut w, self.states.len())
+        for (plugin, data) in self.states {
+            w.string(plugin, 256)
+            w.byte_array(data)
+        }
+        write_count(mut w, self.intercepts.len())
+        for i in self.intercepts {
+            w.string(i.plugin, 256)
+            w.varint(i32.wrap(i.state))
+            w.varint(i32.wrap(i.packet))
+            w.varint(i32.wrap(i.nth))
+            w.bool(i.on)
+        }
+        w.bool(self.server_steers)
+        w.bool(self.clicks_by_item)
+        w.bool(self.use_once)
+        w.bool(self.resend)
+    }
+
+    fn read(r: mut Reader) -> HandedHooks ! DecodeError {
+        var out = HandedHooks()
+        let channels = try read_count(mut r, MAX_CLIENT_CHANNELS)
+        for _ in 0..channels { out.channels.push(try r.string(i32.wrap(MAX_CHANNEL_NAME))) }
+        let remaps = try read_count(mut r, 256)
+        for _ in 0..remaps {
+            let registry = u32.wrap(try r.varint())
+            out.remaps.push((registry, try read_bytes(mut r)))
+        }
+        let states = try read_count(mut r, 65536)
+        for _ in 0..states {
+            let plugin = try r.string(256)
+            out.states.push((plugin, try read_bytes(mut r)))
+        }
+        let intercepts = try read_count(mut r, 65536)
+        for _ in 0..intercepts {
+            out.intercepts.push(HandedIntercept { plugin: try r.string(256), state: u32.wrap(try r.varint()), packet: u32.wrap(try r.varint()), nth: u32.wrap(try r.varint()), on: try r.bool() })
+        }
+        out.server_steers = try r.bool()
+        out.clicks_by_item = try r.bool()
+        out.use_once = try r.bool()
+        out.resend = try r.bool()
+        return out
+    }
+}
+
 /// A connection a plugin translates for, `TranslateFlag.resume`.
 pub struct HandedClaim {
     /// What the client's handshake said, before any plugin changed it.
@@ -123,6 +219,27 @@ impl HandedClaim {
         let handshake = try ClientIntention.read(mut r)
         let plugin = try r.string(256)
         return HandedClaim { handshake: handshake, plugin: plugin, state: try r.byte_array(MAX_CONN_STATE) }
+    }
+}
+
+/// The resource pack made of the plugins' assets that a player's client was last told to get.
+pub struct HandedPack {
+    pub id: Uuid
+    /// Its SHA-1, as the client was told it.
+    pub hash: String
+    /// Whether the client said it has loaded.
+    pub loaded: bool
+}
+
+impl HandedPack {
+    fn write(self, w: mut Writer) {
+        w.uuid(self.id)
+        w.string(self.hash, HASH_MOST)
+        w.bool(self.loaded)
+    }
+
+    fn read(r: mut Reader) -> HandedPack ! DecodeError {
+        return HandedPack { id: try r.uuid(), hash: try r.string(HASH_MOST), loaded: try r.bool() }
     }
 }
 
@@ -172,6 +289,10 @@ pub struct HandedPlayer {
     /// The protocol version their client speaks, as it said itself or a plugin that translates it did.
     /// Handed over with `handshake`, whose own may be one a plugin put there.
     pub client_protocol: i32 = 0
+    /// The pack of the plugins' assets their client has, where it has one, and whether that's known at
+    /// all, which it isn't from a build before.
+    pub pack: HandedPack? = none
+    pub pack_known: bool = false
     pub profile: GameProfile
     pub information: ClientInformation
     /// The last keep-alive's challenge, how long ago it was sent in milliseconds, whether it's
@@ -237,6 +358,8 @@ pub struct HandedPlayer {
     pub peer: String = "-"
     /// Per-player `/language` override (`""` = follow client/server, else `"en"`/`"zh"`/`"ja"`/`"es"`/`"pt"`/`"nb"`/`"sv"`).
     pub locale_override: String = String()
+    /// What plugins know of their connection (CAL-2676).
+    pub hooks: HandedHooks = HandedHooks()
 }
 
 fn write_count(w: mut Writer, n: usize) {
@@ -286,6 +409,11 @@ impl HandedPlayer {
                 w.i32(self.client_protocol)
             }
         }
+        if format >= 14 {
+            w.bool(self.pack != none)
+            if let pack = self.pack { pack.write(mut w) }
+        }
+        if format >= 15 { self.hooks.write(mut w) }
     }
 
     // The original Stage payload, without the socket, unsent bytes or ciphers.
@@ -465,7 +593,12 @@ impl HandedPlayer {
                 client_protocol = try r.i32()
             }
         }
-        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, claim: claim, handshake: handshake, client_protocol: client_protocol, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
+        var pack: HandedPack? = none
+        if format >= 14 {
+            if try r.bool() { pack = some(try HandedPack.read(mut r)) }
+        }
+        let hooks = if format >= 15 { try HandedHooks.read(mut r) } else { HandedHooks() }
+        return HandedPlayer { socket: -1, unsent: [], decoder: [], encoder: [], accepted: accepted, transferred: transferred, waived: waived, claim: claim, handshake: handshake, client_protocol: client_protocol, pack: pack, pack_known: format >= 14, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, kept_entities: kept_entities, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override, hooks: hooks }
     }
 }
 
@@ -473,7 +606,7 @@ impl HandedServer {
     /// Keep writing the older formats when they can carry everything, so a restart into
     /// an older build still works.
     pub fn to_blob(self) -> List<u8> {
-        let format = if self.players.any(|p| p.handshake != none) { 13 } else if self.players.any(|p| p.claim != none) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
+        let format = if self.players.any(|p| not p.hooks.is_plain()) { 15 } else if self.players.any(|p| p.pack_known) { 14 } else if self.players.any(|p| p.handshake != none) { 13 } else if self.players.any(|p| p.claim != none) { 12 } else if self.players.any(|p| p.waived != 0) { 11 } else if self.players.any(|p| not p.kept_entities.is_empty()) { 10 } else if self.players.any(|p| p.digging.stop_cancelled) { 9 } else if self.plugins.is_empty() { 7 } else { 8 }
         var w = Writer.new()
         w.string(String(MAGIC), 64)
         w.i32(format)
@@ -667,7 +800,7 @@ pub enum Tier {
 /// One this build doesn't know, as another build's, is configured again, which tells a client
 /// all of it.
 pub fn change_tier(name: String) -> Tier {
-    for game in ["links", "tags", "recipes", "view distance", "simulation distance", "login rules", "resource pack", "anti-xray"] {
+    for game in ["links", "tags", "recipes", "view distance", "simulation distance", "login rules", "resource pack", "anti-xray", "plugin channels"] {
         if name == game {
             return Tier.Game
         }

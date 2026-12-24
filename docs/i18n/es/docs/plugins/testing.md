@@ -7,9 +7,13 @@ description: Comprueba los avisos y registros de un plugin, y prueba su comporta
 
 Empieza con [Tu primer plugin nativo en Calx](first-plugin.md). Usa su directorio temporal y el programa `src/try_hello.calx`, no el directorio `plugins` de un servidor en marcha.
 
+Un generador de mundo también se puede [dibujar y comprobar](../guide/maps.md#check-a-generator) sin un programa de prueba.
+
 ## Comprobar avisos y registros {#check-notices-and-logs}
 
 Llama a `PluginHost.start` con la configuración del plugin de prueba. Recoge los avisos justo después del arranque y después de cada llamada que pruebes. Haz fallar la prueba si aparece `Notice.Refused` o `Notice.Faulted`. Comprueba que `Notice.Loaded` indica el plugin y la versión esperados y que `Notice.Log` contiene el identificador y el mensaje esperados. Para `hello`, espera `0.1.0` y `Hello from Calx!`. Compara esos campos, no la línea formateada de la consola ni una marca de tiempo. Detén el host al final.
+
+Una [instancia live](live-instance.md#testing) necesita un servidor con mundos, así que pruébala con comandos en un servidor de pruebas.
 
 ## Grabar y reproducir {#record-and-replay}
 

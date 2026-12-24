@@ -1,0 +1,566 @@
+/// `calcite --render-generator` and `calcite --check-generator`, for whoever writes a generator
+/// (CAL-2493):
+///
+/// ```
+/// calcite --render-generator PLUGIN|vanilla [--seed N] [--view blocks|biomes|heights]
+///         [--area X1,Z1,X2,Z2] [--dimension ID] [--scale N] [--out FILE.png]
+/// calcite --render-generator PLUGIN|vanilla --view density --function ID [--y Y] ...
+/// calcite --render-generator PLUGIN|vanilla --slice X1,Z1,X2,Z2 [--y LOW,HIGH]
+///         [--view blocks|biomes|density] ...
+/// calcite --render-generator PLUGIN|vanilla --look YAW,PITCH, with what `--render` takes with it
+/// calcite --check-generator PLUGIN|vanilla [--seed N] [--area X1,Z1,X2,Z2] [--dimension ID]
+///         [--workers 1,4,8]
+/// ```
+///
+/// The first draws what the generator makes, from above, in a slice (CAL-2497) or in 3D (CAL-2498). The
+/// second makes the same chunks once for each number of threads, and once more in reverse order, and
+/// says whether they're the same each time. Neither starts a server or touches a world: the chunks go
+/// into a folder of their own, which is removed.
+module render.generate
+
+import nbt.tag.{Tag}
+import plugin.escape.{escaped, escaped_path}
+import plugin.loader.{Settings}
+import render.command.{Job, Outcome, STRUCTURES, Words, check_area, check_heights, check_picture, check_size, done, free_name, placed, save, scene, view_named, word_of}
+import render.compare.{Difference, difference}
+import render.density.{draw as draw_density}
+import render.generator.{Fresh, Grown, Making, VANILLA, open}
+import render.map.{Area, Drawn, MOST_PIXELS, View, chunks_read, draw}
+import render.scene.{chunks_of}
+import render.slice.{Cut, Line, chunks_along, draw as draw_slice}
+import render.world.{World}
+import resources.identifier.{Identifier}
+import server.config.{MOST_CHUNK_WORKERS}
+import server.i18n.{Locale, check_biome, check_block, check_differs, check_failed, check_part, check_same, generate_bad_density, generate_bad_function, generate_bad_view, generate_bad_workers, generate_density_done, generate_density_slice_done, generate_faulted, generate_needs_function, generate_no_function, generate_not_made, generate_not_stored, generate_stopped, generate_too_many, render_bad_y, render_failed, render_none_drawn, render_not_together, render_only_with, render_too_large}
+import server.play.{parse_seed}
+import std.fs.{is_file, real_path, remove_dir_all, temp_dir}
+import std.path.{file_name, join}
+import std.zip.{Zip}
+import world.pos.{ChunkPos}
+import worldgen.density.{data_json}
+
+/// The area where none's given: 512 × 512 blocks around 0, 0.
+const HERE: Area = Area { x1: -256, z1: -256, x2: 255, z2: 255 }
+
+/// The most chunks made, as many as a picture of 8,192 × 8,192 blocks has.
+const MOST_CHUNKS: i64 = 262144
+
+/// How many chunks are asked for at a time.
+const BATCH: usize = 1024
+
+/// The height a density function is drawn at where none's given.
+const LEVEL: i32 = 64
+
+/// What `--render-generator` draws.
+pub struct Drawing {
+    /// The picture, and as its `world` the plugin or `vanilla`. From above, its `heights` are both the
+    /// one a density function is drawn at.
+    pub picture: Job
+    pub seed: i64
+    /// Whether it's of a density function rather than of `picture`'s view, and which.
+    pub density: bool
+    pub function: Identifier?
+}
+
+/// What `--check-generator` checks.
+pub struct Check {
+    pub generator: String
+    pub seed: i64
+    pub area: Area
+    pub dimension: Identifier
+    /// How many threads each run makes the chunks on.
+    pub workers: List<i32>
+}
+
+/// What `args` ask `--render-generator` for, as `Words.new` takes them. Fails with why it can't be.
+pub fn read_drawing(loc: Locale, args: List<String>, rest: List<String>) -> Drawing ! String {
+    var words = try Words.new(loc, "--render-generator", ["--view", "--area", "--slice", "--y", "--dimension", "--scale", "--out", "--only", "--without", "--look", "--fov", "--from", "--size", "--structure", STRUCTURES, "--seed", "--function"], args, rest)
+    var job = Drawing { picture: Job.of(String()), seed: 0, density: false, function: none }
+    // As it was given, for what's said of it.
+    var y = String()
+    while let (name, value) = try words.next(loc) {
+        match name {
+            "--render-generator" => job.picture.world = value,
+            "--view" => {
+                job.density = value == "density"
+                if job.density {
+                    job.picture.view = View.Blocks
+                } else {
+                    let view = view_named(value) else fail generate_bad_view(loc, escaped(value))
+                    job.picture.view = view
+                }
+            },
+            "--seed" => job.seed = parse_seed(value) ?? 0,
+            "--function" => {
+                job.function = match Identifier.parse(value) {
+                    ok(id) => some(id),
+                    err(_) => fail generate_bad_function(loc, escaped(value)),
+                }
+            },
+            "--y" => {
+                try job.picture.set(loc, name, value)
+                y = value
+            },
+            _ => try job.picture.set(loc, name, value),
+        }
+    }
+    try job.picture.settled(loc)
+    if job.density and job.function == none {
+        fail generate_needs_function(loc)
+    }
+    if job.function != none and not job.density {
+        fail render_only_with(loc, "--function", ["--view density"])
+    }
+    if job.density {
+        if job.picture.sight.look != none {
+            fail render_not_together(loc, "--view density", "--look")
+        }
+        if job.picture.only != none or job.picture.without != none {
+            fail render_not_together(loc, "--view density", if job.picture.only != none { "--only" } else { "--without" })
+        }
+    }
+    if let (low, high) = job.picture.heights {
+        if job.picture.slice == none and job.picture.sight.look == none {
+            if not job.density {
+                fail render_only_with(loc, "--y", ["--view density", "--slice", "--look"])
+            }
+            if low != high {
+                fail render_bad_y(loc, escaped(y))
+            }
+        }
+    }
+    return job
+}
+
+/// What `args` ask `--check-generator` for, as `Words.new` takes them. Fails with why it can't be.
+pub fn read_check(loc: Locale, args: List<String>, rest: List<String>) -> Check ! String {
+    var words = try Words.new(loc, "--check-generator", ["--area", "--dimension", "--seed", "--workers"], args, rest)
+    var job = Job.of(String())
+    var seed: i64 = 0
+    var workers: List<i32> = [1, 4, 8]
+    while let (name, value) = try words.next(loc) {
+        match name {
+            "--check-generator" => job.world = value,
+            "--seed" => seed = parse_seed(value) ?? 0,
+            "--workers" => {
+                let given = workers_of(value) else fail generate_bad_workers(loc, MOST_CHUNK_WORKERS, escaped(value))
+                workers = given
+            },
+            _ => try job.set(loc, name, value),
+        }
+    }
+    return Check { generator: job.world, seed: seed, area: job.area ?? HERE, dimension: job.dimension, workers: workers }
+}
+
+fn workers_of(text: String) -> List<i32>? {
+    var out = List<i32>()
+    for part in text.split(",") {
+        let n = i32.parse(part.trim()) else return none
+        if n < 1 or n > MOST_CHUNK_WORKERS or out.len() == 8 {
+            return none
+        }
+        out.push(n)
+    }
+    return some(out)
+}
+
+/// Draws `job`'s picture, its plugin loaded as `settings` says and with the game's data `game`, as
+/// `render.generator.open` takes them, and says what came of it.
+pub fn run_drawing(loc: Locale, job: Drawing, settings: own Settings, game: Zip?) -> Outcome {
+    var out = Outcome {}
+    let name = job.picture.world.copy()
+    match temp_dir() {
+        ok(folder) => {
+            match drawn(loc, job, settings, game, folder, mut out.lines) {
+                ok => {},
+                err(why) => out.failed = some(render_failed(loc, escaped_path(name), why)),
+            }
+            forget(folder)
+        },
+        err(e) => out.failed = some(render_failed(loc, escaped_path(name), "{e}")),
+    }
+    return out
+}
+
+/// Makes `check`'s chunks each way, its plugin loaded and the game's data as `run_drawing` has them,
+/// and says what came of it.
+pub fn run_check(loc: Locale, check: Check, settings: own Settings, game: Zip?) -> Outcome {
+    var out = Outcome {}
+    match temp_dir() {
+        ok(folder) => {
+            match checked(loc, check, settings, game, folder, mut out.lines) {
+                ok(different) => out.failed = different,
+                err(why) => out.failed = some(check_failed(loc, escaped_path(check.generator), why)),
+            }
+            forget(folder)
+        },
+        err(e) => out.failed = some(check_failed(loc, escaped_path(check.generator), "{e}")),
+    }
+    return out
+}
+
+// Removes what a run made. What can't be removed is in the system's folder for such things, which
+// empties itself.
+fn forget(folder: String) {
+    match remove_dir_all(folder) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn drawn(loc: Locale, job: Drawing, settings: own Settings, game: Zip?, folder: String, lines: mut List<String>) ! String {
+    let picture = job.picture.copy()
+    var area = picture.area ?? HERE
+    let one = picture.sight.structure != none
+    if picture.sight.look != none {
+        try check_picture(loc, picture)
+        if one {
+            try check_chunks(loc, "--area", chunks_of(area))
+        } else {
+            try check_area(loc, area)
+        }
+    } else if let line = picture.slice {
+        // Without `--y` how high it is shows only once the generator's there.
+        if let (low, high) = picture.heights {
+            try check_size(loc, Cut { line: line, low: low, high: high }, picture.scale)
+        }
+        if not job.density {
+            try check_chunks(loc, "--slice", i64.wrap(chunks_along(line, picture.scale)))
+        }
+    } else {
+        let (w, h) = area.pixels(picture.scale)
+        if not area.fits(picture.scale) {
+            fail render_too_large(loc, "--area", w, h, MOST_PIXELS, area.least_scale())
+        }
+        if not job.density {
+            try check_chunks(loc, "--area", w.min(across(area.x1, area.x2)) * h.min(across(area.z1, area.z2)))
+        }
+    }
+    let dimension = picture.dimension.to_string()
+    let named = level_of(picture.world)
+    var fresh = try open(loc, picture.world, job.seed, folder, settings, game, mut lines)
+    var cut: Cut? = none
+    if let line = picture.slice {
+        match cut_along(loc, job, line, fresh) {
+            ok(c) => cut = some(c),
+            err(why) => {
+                fresh.close()
+                fail why
+            },
+        }
+    }
+    if job.density {
+        match density_drawn(loc, job, fresh, area, cut, named) {
+            ok(line) => lines.push(line),
+            err(why) => {
+                fresh.close()
+                fail why
+            },
+        }
+        fresh.close()
+        return
+    }
+    let filter = match picture.filter(loc, fresh.blocks()) {
+        ok(f) => f,
+        err(why) => {
+            fresh.close()
+            fail why
+        },
+    }
+    var ground = try Grown.new(fresh, picture.dimension, join(folder.copy(), "region"))
+    ground.saved.palette.filter = filter
+    ground.saved.structures = one or picture.sight.boxes
+    var drawing: Drawn? = none
+    var failed: String? = none
+    if let look = picture.sight.look {
+        ground.making.total = usize.wrap(chunks_of(area))
+        match placed(loc, mut ground, none, picture, area, mut lines) {
+            ok(at) => {
+                area = at.area
+                if one {
+                    ground.making.total += usize.wrap(chunks_of(area))
+                }
+                match scene(loc, mut ground, none, picture, look, at, mut lines) {
+                    ok(d) => drawing = some(d),
+                    err(why) => failed = some(why),
+                }
+            },
+            err(why) => failed = some(why),
+        }
+    } else if let c = cut {
+        ground.making.total = chunks_along(c.line, picture.scale)
+        drawing = some(draw_slice(mut ground, none, picture.view, c, picture.scale))
+    } else {
+        let regions = regions_of(area)
+        ground.making.total = chunks_read(regions, picture.view, area, picture.scale)
+        drawing = some(draw(mut ground, regions, picture.view, area, picture.scale))
+    }
+    let turned_off = ground.close()
+    if let why = cut_short(loc, ground.making, folder) {
+        fail why
+    }
+    if turned_off {
+        fail generate_faulted(loc, ground.making.lines.join("\n"))
+    }
+    lines.extend(ground.making.lines)
+    let missing = ground.making.failed.len()
+    if missing > 0 {
+        let pos = ground.making.failed[0]
+        lines.push(generate_not_made(loc, missing, (pos.x, pos.z)))
+    }
+    if let why = failed {
+        fail why
+    }
+    let map = drawing else fail render_none_drawn(loc)
+    if map.chunks == 0 {
+        fail render_none_drawn(loc)
+    }
+    let file = picture.out.copy() ?? free_name(".", named, picture.dimension, picture.called(word_of(picture.view)))
+    try save(loc, file, map.image)
+    lines.push(done(loc, map, dimension, area, cut, file))
+}
+
+// The block of the pixel `right` from the left and `up` from the bottom of a picture of `cut`.
+fn in_slice(cut: Cut, scale: i32, right: i32, up: i32) -> (i32, i32, i32) {
+    let (x, z) = cut.line.at(i64(right) * i64(scale))
+    return (x, i32.wrap(i64(cut.low) + i64(up) * i64(scale)), z)
+}
+
+// The regions a map of `area` is made from: its slopes are taken from the row north of it.
+fn regions_of(area: Area) -> List<ChunkPos> {
+    var regions = List<ChunkPos>()
+    for z in ((area.z1 - 1) >> 9)..(area.z2 >> 9) + 1 {
+        for x in (area.x1 >> 9)..(area.x2 >> 9) + 1 {
+            regions.push(ChunkPos { x: x, z: z })
+        }
+    }
+    return regions
+}
+
+// Fails where what `option` asks for takes more chunks than are made.
+fn check_chunks(loc: Locale, option: String, chunks: i64) ! String {
+    if chunks > MOST_CHUNKS {
+        fail generate_too_many(loc, chunks, MOST_CHUNKS, option)
+    }
+}
+
+// The slice along `line` that `job` asks for: from the bottom of the world to its top where it
+// doesn't say. Fails where it's too large, or where there are no blocks at its heights.
+fn cut_along(loc: Locale, job: Drawing, line: Line, fresh: Fresh) -> Cut ! String {
+    let all = try fresh.heights(job.picture.dimension)
+    let (low, high) = job.picture.heights ?? all
+    let cut = Cut { line: line, low: low, high: high }
+    try check_size(loc, cut, job.picture.scale)
+    if not job.density {
+        try check_heights(loc, cut, job.picture.dimension.to_string(), all)
+    }
+    return cut
+}
+
+// Draws the density function `job` asks for, over `area` or in the slice `cut`, and gives the line
+// that says so.
+fn density_drawn(loc: Locale, job: Drawing, fresh: Fresh, area: Area, cut: Cut?, named: String) -> String ! String {
+    let picture = job.picture.copy()
+    let function = job.function else fail generate_needs_function(loc)
+    let id = function.to_string()
+    let (functions, data) = try fresh.density(picture.dimension)
+    if let err(_) = data_json(data.value, id.copy(), String("density_function")) {
+        fail generate_no_function(loc, id)
+    }
+    let scale = picture.scale
+    let (w, h) = if let c = cut { c.pixels(scale) } else { area.pixels(scale) }
+    let (y, _) = picture.heights ?? (LEVEL, LEVEL)
+    let bottom = i32.wrap(h) - 1
+    let shown = match draw_density(functions.value, data.value, id, w, h, |right, down| if let c = cut { in_slice(c, scale, right, bottom - down) } else { (area.x1 + right * scale, y, area.z1 + down * scale) }) {
+        ok(d) => d,
+        err(why) => fail generate_bad_density(loc, id, why),
+    }
+    let file = picture.out.copy() ?? free_name(".", named, picture.dimension, picture.called("density"))
+    try save(loc, file, shown.image)
+    let size = (shown.image.width(), shown.image.height())
+    let range = ("{shown.least}", "{shown.most}")
+    if let c = cut {
+        return generate_density_slice_done(loc, id, (c.line.x1, c.line.z1), (c.line.x2, c.line.z2), (c.low, c.high), escaped_path(file), size, range)
+    }
+    return generate_density_done(loc, id, y, (area.x1, area.z1), (area.x2, area.z2), escaped_path(file), size, range)
+}
+
+// How many chunks the blocks from `a` to `b` are in.
+fn across(a: i32, b: i32) -> i64 {
+    return i64(b >> 4) - i64(a >> 4) + 1
+}
+
+// What a picture's file is named after: the plugin's folder or file, without what kind of file it is.
+fn level_of(name: String) -> String {
+    if name == VANILLA {
+        return name.copy()
+    }
+    let at = match real_path(name) {
+        ok(p) => p,
+        err(_) => name.copy(),
+    }
+    let last = file_name(at) ?? String("plugin")
+    if is_file(at) {
+        if let dot = last.find_last(".") {
+            if dot > 0 {
+                return last[..dot].copy()
+            }
+        }
+    }
+    return last
+}
+
+// One making of all the chunks: on how many threads, and whether the last is asked for first.
+struct Run {
+    workers: i32
+    reversed: bool
+}
+
+// Why not every chunk is in `folder`, or none if that's nothing to do with the generator.
+fn cut_short(loc: Locale, making: Making, folder: String) -> String? {
+    if making.stopped {
+        return some(generate_stopped(loc))
+    }
+    if not making.stored {
+        return some(generate_not_stored(loc, escaped_path(folder), making.lines.join("\n")))
+    }
+    return none
+}
+
+// Loads the plugin, and gives where its chunks weren't the same each way, or none if they were.
+fn checked(loc: Locale, check: Check, settings: own Settings, game: Zip?, folder: String, lines: mut List<String>) -> String? ! String {
+    try check_chunks(loc, "--area", across(check.area.x1, check.area.x2) * across(check.area.z1, check.area.z2))
+    var fresh = try open(loc, check.generator, check.seed, folder, settings, game, mut lines)
+    match each_way(loc, check, mut fresh, folder, mut lines) {
+        ok(different) => {
+            fresh.close()
+            return different
+        },
+        err(why) => {
+            fresh.close()
+            fail why
+        },
+    }
+}
+
+// Makes the chunks each way, and gives where they weren't the same, or none if they were.
+fn each_way(loc: Locale, check: Check, fresh: mut Fresh, folder: String, lines: mut List<String>) -> String? ! String {
+    let area = check.area
+    var chunks = List<ChunkPos>()
+    for z in (area.z1 >> 4)..(area.z2 >> 4) + 1 {
+        for x in (area.x1 >> 4)..(area.x2 >> 4) + 1 {
+            chunks.push(ChunkPos { x: x, z: z })
+        }
+    }
+    var backwards = chunks.copy()
+    backwards.reverse()
+    var runs = List<Run>()
+    for n in check.workers {
+        runs.push(Run { workers: n, reversed: false })
+    }
+    let last = check.workers[check.workers.len() - 1]
+    runs.push(Run { workers: last, reversed: true })
+
+    let first = join(folder.copy(), "run-1")
+    var entities = Map<ChunkPos, List<Tag>>()
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let into = join(folder.copy(), "run-{i + 1}")
+        var making = try fresh.start(check.dimension, into, run.workers)
+        making.keeps_entities = true
+        making.total = chunks.len() * runs.len()
+        making.before = chunks.len() * i
+        let order = if run.reversed { backwards.copy() } else { chunks.copy() }
+        var at: usize = 0
+        while at < order.len() {
+            let to = (at + BATCH).min(order.len())
+            making.make(mut fresh.host, loc, order[at..to])
+            at = to
+        }
+        making.close()
+        if let why = cut_short(loc, making, folder) {
+            fail why
+        }
+        if making.faults > 0 or fresh.stopped() {
+            fail generate_faulted(loc, making.lines.join("\n"))
+        }
+        for line in making.lines {
+            if not lines.contains(line) {
+                lines.push(line.copy())
+            }
+        }
+        if not making.failed.is_empty() {
+            fail generate_not_made(loc, making.failed.len(), (making.failed[0].x, making.failed[0].z))
+        }
+        if i == 0 {
+            entities = making.entities.copy()
+            continue
+        }
+        if let (pos, what) = try changed(loc, first, into, check.dimension.to_string(), chunks, entities, making.entities) {
+            return some(said(loc, pos, what, runs[0], run))
+        }
+        forget(into)
+    }
+    let from = chunks[0]
+    let to = chunks[chunks.len() - 1]
+    var words = List<String>()
+    for n in check.workers {
+        words.push("{n}")
+    }
+    lines.push(check_same(loc, chunks.len(), check.dimension.to_string(), (from.x * 16, from.z * 16), (to.x * 16 + 15, to.z * 16 + 15), words.join(","), last))
+    return none
+}
+
+// The first of `chunks` that isn't the same in the region files of the folders `first` and `now`, or
+// whose entities aren't in `had` and `have`, and what isn't: they're gone through a region at a time,
+// from the north and the west. Fails where one isn't in the files at all.
+fn changed(loc: Locale, first: String, now: String, dimension: String, chunks: List<ChunkPos>, had: Map<ChunkPos, List<Tag>>, have: Map<ChunkPos, List<Tag>>) -> (ChunkPos, Difference)? ! String {
+    var before = World.new(first, dimension)
+    var after = World.new(now, dimension)
+    var regions = List<ChunkPos>()
+    for pos in chunks {
+        let r = ChunkPos { x: pos.x >> 5, z: pos.z >> 5 }
+        if regions.is_empty() or regions[regions.len() - 1] != r {
+            if not regions.contains(r) {
+                regions.push(r)
+            }
+        }
+    }
+    regions.sort_by(|a, b| if a.z != b.z { a.z.cmp(b.z) } else { a.x.cmp(b.x) })
+    for r in regions {
+        before.open(r, List<ChunkPos>())
+        after.open(r, List<ChunkPos>())
+        for i in 0..1024 {
+            let pos = ChunkPos { x: r.x * 32 + i % 32, z: r.z * 32 + i / 32 }
+            if pos.x < chunks[0].x or pos.z < chunks[0].z or pos.x > chunks[chunks.len() - 1].x or pos.z > chunks[chunks.len() - 1].z {
+                continue
+            }
+            let was = before.saved(pos) else fail generate_not_made(loc, 1, (pos.x, pos.z))
+            let is = after.saved(pos) else fail generate_not_made(loc, 1, (pos.x, pos.z))
+            if let what = difference(was, is) {
+                return some((pos, what))
+            }
+            if entities_of(had, pos) != entities_of(have, pos) {
+                return some((pos, Difference.Parts([String("entities")])))
+            }
+        }
+    }
+    return none
+}
+
+fn entities_of(all: Map<ChunkPos, List<Tag>>, pos: ChunkPos) -> List<Tag> {
+    if let some_here = all.find(pos) {
+        return some_here.copy()
+    }
+    return List<Tag>()
+}
+
+fn said(loc: Locale, pos: ChunkPos, what: Difference, first: Run, now: Run) -> String {
+    let where_it_is = check_differs(loc, pos.x, pos.z, first.workers, now.workers, now.reversed)
+    let detail = match what {
+        Difference.Block(x, y, z, a, b) => check_block(loc, pos.x * 16 + x, y, pos.z * 16 + z, escaped(a), escaped(b)),
+        Difference.Biome(x, y, z, a, b) => check_biome(loc, pos.x * 16 + x, y, pos.z * 16 + z, escaped(a), escaped(b)),
+        Difference.Parts(keys) => check_part(loc, keys.join(", ")),
+    }
+    return "{where_it_is}\n{detail}"
+}

@@ -27,6 +27,8 @@ import std.time.{Instant}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
 
+extern "C" fn cx_clock_ns() -> u64
+
 // Both plugins' code but for the name.
 const SPINS: str = #"
 import calcite.{GlobalCtx}
@@ -208,7 +210,7 @@ fn exercise(dir: String, runtime: String) {
     // The plugin beside it is stopped where it always was.
     let refused = run(mut rig, ann, "plain:spin {millions / 2}")
     let stopped_one = heard(mut rig)
-    assert(not refused.any(|l| l.contains("spun")) and stopped_one.faults.len() == 1 and stopped_one.faults[0].contains("ran past its 10 ms budget") and stopped_one.held.is_empty(), "the other plugin's budget is as it was: {refused}, {stopped_one.faults}")
+    assert(not refused.any(|l| l.contains("spun")) and stopped_one.faults.len() == 1 and stopped_one.faults[0].contains("its 10 ms budget") and stopped_one.held.is_empty(), "the other plugin's budget is as it was: {refused}, {stopped_one.faults}")
     assert(run(mut rig, ann, "slow:quick").any(|l| l.contains("quick at true")), "the slow one goes on")
 
     // What it holds up between two ticks, for a command from RCON, counts in the next one, as the hang
@@ -231,7 +233,7 @@ fn exercise(dir: String, runtime: String) {
     _ = run(mut rig, ann, "slow:forever")
     let ended = unsafe { Instant.now() }.secs_since(start)
     let endless = heard(mut rig)
-    assert(endless.faults.len() == 1 and endless.faults[0].starts_with("slow ran past its {HOLD_MS} ms budget"), "an endless call is a fault: {endless.faults}")
+    assert(endless.faults.len() == 1 and (endless.faults[0].contains("its {HOLD_MS} ms budget") or endless.faults[0].contains(" ms on the wall clock / ")), "an endless call is a fault: {endless.faults}")
     // On a busy machine that takes longer than its limit, but the hang restart comes after 25 seconds.
     assert(ended < 20.0, "it was stopped after {ended} s")
     let before = rig.game_time()
@@ -286,6 +288,36 @@ fn policy() {
     assert(g.backstop_left_ns(Budget.Frame) == FRAME_BACKSTOP_NS and g.backstop_left_ns(Budget.InboundFrame) == FRAME_BACKSTOP_NS)
     // A call for what a client sent keeps the longer clock too, once it's begun (CAL-2135).
     assert(g.call_limits(Budget.Client, 5000) == (5000000000, 7500000000) and other.call_limits(Budget.Client, 10) == (10000000, backstop_ns(10000000)))
+    // The hang restart counts what the machine held a call back for too, so on the real clock it has that
+    // long whatever its operator gave it, unless that's more. The others have no such limit (CAL-3082).
+    for (budgets, ns) in [(b, 7500000000u64), (named, 7500000000), (Budgets { tick_ms: 9000, holds: true, hold_ms: 5000 }, 13500000000)] {
+        let slow = Guard.new("slow", budgets, 5, 60, native: false)!
+        let now = unsafe { cx_clock_ns() }
+        let end = slow.real_end_ns(Budget.Tick)
+        assert(end >= now + ns and end < now + ns + 1000000000, "{budgets.tick_ms} ms: {end - now} ns")
+        assert(slow.real_end_ns(Budget.Client) != 0 and slow.real_end_ns(Budget.Frame) == 0 and slow.real_end_ns(Budget.Load) == 0)
+    }
+    assert(other.real_end_ns(Budget.Tick) == 0)
+    // Each call of a live instance fits under the hang restart too, with `hold_tick` or without it,
+    // unless its operator gave the plugin more by name (CAL-2676).
+    assert(usual.budgets_with("homes", 0, 600).live_ms == 600 and usual.budgets_with("homes", bit, 600).live_ms == 600 and usual.budgets_with("named", 0, 600).live_ms == 600)
+    assert(Policy.parse("[plugins.homes]\ntick-budget-ms = 9000", [], Budgets {})!.budgets_with("homes", 0, 5000).live_ms == 9000, "the operator's own limit counts")
+    // Its `start` has twice as long, or as long as its operator gave it.
+    assert(usual.budgets_with("homes", 0, 600).live_start_ms == 1200 and usual.budgets_with("named", 0, 600).live_start_ms == 1200)
+    assert(Policy.parse("[plugins.homes]\ntick-budget-ms = 12000", [], Budgets {})!.budgets_with("homes", 0, 5000).live_start_ms == 12000)
+    var live = Guard.new("live", Budgets { live_ms: 600 }, 5, 60, native: false)!
+    let now = unsafe { cx_clock_ns() }
+    assert(live.call_ms(Budget.Live) == 600 and live.backstop_left_ns(Budget.Live) == 900000000 and live.real_end_ns(Budget.Live) >= now + 900000000)
+    var first = Guard.new("first", Budgets { live_ms: 600, live_start_ms: 1200 }, 5, 60, native: false)!
+    first.starts_live = true
+    assert(first.call_ms(Budget.Live) == 1200 and first.backstop_left_ns(Budget.Live) == 1800000000 and first.real_end_ns(Budget.Live) >= now + 1800000000)
+    first.starts_live = false
+    assert(first.call_ms(Budget.Live) == 600)
+    // After one that ran out of it, none starts till the next tick.
+    assert(live.settle("live", Budget.Live, true, 600, some(0), none, 1000000000).fault != none and not live.takes_live() and live.call_ms(Budget.Live) == 0 and live.call_ms(Budget.Tick) == 10)
+    live.new_tick(0)
+    assert(live.takes_live() and live.call_ms(Budget.Live) == 600)
+    assert(live.settle("live", Budget.Live, true, 600, some(-1), none, 1000).fault != none and live.call_ms(Budget.Live) == 600, "one that failed for another reason doesn't end the tick's")
     // The tick's deadline stops the others' calls, never its.
     g.new_tick(1)
     other.new_tick(1)

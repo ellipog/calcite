@@ -1,0 +1,523 @@
+/// Checks deleting, rolling back and snapshotting a plugin's world with the rescue journal on,
+/// natively and on Wasmtime: a crash at any step leaves the world whole or gone for good, never half
+/// of it or something older, no other world loses anything the journal holds, and one made again
+/// under the same name starts clean.
+module test.plugin_world_journal
+
+import plugin.abi_v1.{STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_OK, STATUS_PENDING}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.env.{variable}
+import std.fs.{copy, copy_dir_all, exists, is_dir, is_file, list, make_dir_all, read, remove_dir_all, remove_file, rename, temp_dir, write, write_text}
+import std.hash.{sha256}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import storage.players.{PlayerFiles}
+import storage.region.{stored_in, unpack}
+import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover}
+import storage.world_templates.{DELETE as DELETE_FOLDER, SNAPSHOT as SNAPSHOT_FOLDER, lifecycle, mark_managed, recover_world}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.pos.{ChunkPos}
+
+const ID: str = "vault"
+const CAPABILITIES: str = "\"commands\", \"dynamic_worlds\", \"persistence\", \"world_write\""
+const ARENA: str = "dimensions/vault/arena"
+
+const OPEN: i32 = 0
+const READY: i32 = 1
+const SNAPSHOT: i32 = 2
+const ROLLBACK: i32 = 3
+const DELETE: i32 = 4
+const TIME: i32 = 5
+
+const VAULT: str = #"
+import calcite.{AbiError, GlobalCtx, World}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text, recall, remember}
+import calcite.world_tools.{world_like}
+
+@plugin(id: "vault")
+pub struct Vault {
+    keep: Keep
+}
+
+fn kept(ctx: GlobalCtx, op: i32, at: i32) -> i32 ! AbiError {
+    let name = String(match at { 0 => "vault:arena", 1 => "vault:other", 2 => "vault:nest", _ => "vault:nest/side" })
+    if op == 0 {
+        let made = try world_like(ctx, name.copy(), String("minecraft:overworld"))
+        try remember(ctx.token, name, made.raw)
+        return 0
+    }
+    if op == 1 {
+        _ = try ctx.world_by_name(name)
+        return 0
+    }
+    let world = World { raw: recall(ctx.token, name) ?? 0 }
+    if op == 2 { try ctx.world_snapshot(world) } else if op == 3 { try ctx.world_rollback(world) } else if op == 4 { try ctx.world_delete(world) } else { try ctx.world_set_time(world, 6000) }
+    return 0
+}
+
+@command("keep")
+pub fn keep(ctx: GlobalCtx, op: i32, at: i32) -> Text { return Text.plain("status {match kept(ctx, op, at) { ok(code) => code, err(e) => e.code }}.") }
+"#
+
+fn host_in(dir: String, replays: bool) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String(ID)], wasm: some(WasmConfig { allow_download: true }), fault_limit: 1, replays: replays }
+    settings.budgets.tick_ms = 5000
+    settings.configure_dynamic_worlds()
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    return host
+}
+
+// What the plugin's command says of `op` on the world `at`, as its status.
+fn asked(rig: mut Rig, op: i32, at: i32) -> i32 {
+    rig.clients[0].command_packets = some([])
+    rig.send(0, packet(ServerboundChatCommand { command: "keep {op} {at}" }, State.Play))
+    for _ in 0..400 {
+        rig.tick()
+        if let packets = mut rig.clients[0].command_packets {
+            while let (name, body) = packets.pop() {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body)
+                let said = ClientboundSystemChat.read(mut r)!.content.to_json()
+                let from = said.find("status ") else continue
+                let rest = said[from + 7..].copy()
+                return i32.parse(rest[..rest.find(".")!].copy())!
+            }
+        }
+    }
+    panic("keep {op} {at} said nothing")
+}
+
+// What it says of `op` once it's no longer waiting.
+fn done(rig: mut Rig, op: i32, at: i32) -> i32 {
+    for _ in 0..20000 {
+        let status = asked(mut rig, op, at)
+        if status != STATUS_PENDING { return status }
+        rig.wait_step()
+    }
+    panic("keep {op} {at} never finished")
+}
+
+// Opens the world `at`, `name`, with its first chunk and `more` each way kept loaded.
+fn opened(rig: mut Rig, at: i32, name: str, more: i32 = 0) {
+    assert(asked(mut rig, OPEN, at) == STATUS_OK, "{name} wasn't opened")
+    for _ in 0..20000 {
+        if asked(mut rig, READY, at) == STATUS_OK { break }
+        rig.wait_step()
+    }
+    rig.console("execute in vault:{name} run forceload add 0 0 {more * 16 + 15} {more * 16 + 15}")
+    for _ in 0..20000 {
+        rig.tick()
+        if holds(mut rig, name, "if loaded {more * 16} 0 {more * 16}") and holds(mut rig, name, "if loaded 0 0 0") {
+            rig.tick_n(5)
+            return
+        }
+        rig.wait_step()
+    }
+    panic("{name} never loaded")
+}
+
+fn holds(rig: mut Rig, name: str, check: String) -> bool {
+    return answer(mut rig, "execute in vault:{name} {check}").contains("passed")
+}
+
+// Leaves `mark` in the world's first chunk, as a barrel's and an entity's name, for the last one.
+fn marked(rig: mut Rig, name: str, mark: str) {
+    let there = "execute in vault:{name} run"
+    rig.console("{there} setblock 1 100 1 air")
+    rig.console("{there} setblock 1 100 1 barrel\{CustomName:\"{mark}\"\}")
+    rig.console("{there} kill @e[type=armor_stand,x=0,y=90,z=0,dx=16,dy=30,dz=16]")
+    rig.console("{there} summon armor_stand 3.5 100.0 3.5 \{Tags:[\"{mark}\"],NoGravity:1b\}")
+    rig.tick_n(8)
+}
+
+fn has(bytes: List<u8>, word: str) -> bool {
+    let want = String(word).to_bytes()
+    if bytes.len() < want.len() { return false }
+    for i in 0..bytes.len() - want.len() + 1 {
+        if bytes[i..i + want.len()] == want[..] { return true }
+    }
+    return false
+}
+
+// The marks the world in `folder` holds on the disk, in its blocks and then its entities, or that
+// it isn't there.
+fn on_disk(folder: String) -> String {
+    if not is_dir(folder.copy()) { return String("gone") }
+    var out = List<String>()
+    for part in ["region", "entities"] {
+        let file = "{folder}/{part}/r.0.0.mca"
+        if not is_file(file.copy()) { continue }
+        var lines = List<Entry>()
+        let stored = stored_in(read(file)!, 0) else continue
+        let bytes = unpack(ChunkPos { x: 0, z: 0 }, stored, mut lines)! else continue
+        for mark in ["first", "second", "third", "kept"] { if has(bytes, mark) { out.push(String(mark)) } }
+    }
+    return if out.is_empty() { String("clean") } else { out.join(" ") }
+}
+
+// The world and its rescue folder as they are now, as a kill here leaves them.
+fn killed(root: String, name: String) {
+    let copied = "{root}/killed/{name}"
+    make_dir_all(copied.copy())!
+    copy_dir_all("{root}/world", "{copied}/world")!
+    copy_dir_all("{root}/rescue", "{copied}/rescue")!
+}
+
+// What the start after the kill `name` finds of the arena, once the journal's recovered and a
+// deletion or rollback cut short is seen to, as opening it does. The other world is always whole.
+fn restarted(root: String, name: String) -> String {
+    let copied = "{root}/killed/{name}"
+    let world = "{copied}/world"
+    var lines = List<Entry>()
+    let result = recover("{copied}/rescue", world.copy(), "world", "crash", none, mut lines)
+    let Recovery.Done(_) = result else panic("{name}: {result}, {lines}")
+    recover_world(world.copy(), "vault:arena", "{world}/{ARENA}")!
+    let other = on_disk("{world}/dimensions/vault/other")
+    assert(other == "kept kept", "{name}: the other world has {other}")
+    return on_disk("{world}/{ARENA}")
+}
+
+// The last record of each key outside the arena in the saver's journals after the kill `name`.
+fn others(root: String, name: String) -> LinkedMap<String, (u64, List<u8>)> {
+    var out = LinkedMap<String, (u64, List<u8>)>()
+    for (_, file) in journal_files("{root}/killed/{name}/rescue", String("journal")) {
+        for batch in read_journal(read(file.copy())!).batches {
+            for r in batch.records {
+                if not r.key.starts_with("{ARENA}/") { out.insert(r.key.copy(), (r.tick, r.payload.copy())) }
+            }
+        }
+    }
+    return out
+}
+
+fn holds_world(records: LinkedMap<String, (u64, List<u8>)>, name: str) -> bool {
+    for (key, _) in records { if key.starts_with("dimensions/vault/{name}/region/") { return true } }
+    return false
+}
+
+// Asks for the arena to be deleted or rolled back till it's under way, and waits for its first
+// step. Where it `fills`, some chunks wait for the journal as it's asked for: they're filled each
+// time, as those a busy world refused it with may be written by the next.
+fn begun(rig: mut Rig, op: i32, fills: bool = false) -> (Receiver<u8>, Sender<bool>) {
+    let (steps, go) = rig.server.step_world_lifecycle_for_test()
+    var reached = steps
+    for turn in 0..200 {
+        if fills {
+            rig.console("execute in vault:arena run fill 0 -62 0 159 -62 159 {if turn % 2 == 0 { "stone" } else { "dirt" }}")
+            // On a slow disk the saver may be busy for seconds before it takes more.
+            var waits = 0
+            while rig.server.journal_staged_chunks() == 0 {
+                assert(waits < 20000, "no chunk waited for the journal")
+                rig.tick()
+                rig.wait_step()
+                waits += 1
+            }
+        }
+        // What it says is of the call before, as each asks for it anew: it's taken where the world is
+        // closed.
+        let said = asked(mut rig, op, 0)
+        assert(said == STATUS_PENDING or said == STATUS_CONFLICT, "op {op} said {said}")
+        let closed = asked(mut rig, READY, 0) != STATUS_OK
+        // A chunk still being lit or saved keeps the world busy.
+        for _ in 0..(if closed { 20000 } else { 20 + turn }) {
+            if let step = reached.next() {
+                assert(closed and step == 1u8)
+                return (reached, go)
+            }
+            rig.wait_step()
+        }
+        assert(not closed, "op {op} never reached its first step")
+    }
+    panic("op {op} never began")
+}
+
+// Deletes the arena or rolls it back, killed before each step and after the last: `whole` is what
+// it has till the folder changes, and `after` what it has then. It has a time of its own, which goes
+// no further once it's closed: the server ticks on before the last kill with its folder unchanged.
+fn stepped(rig: mut Rig, root: String, op: i32, whole: str, after: str, fills: bool = false) {
+    assert(asked(mut rig, TIME, 0) == STATUS_OK)
+    rig.tick_n(5)
+    let (steps, sender) = begun(mut rig, op, fills)
+    var reached = steps
+    var go = sender
+    for step in [1u8, 2u8, 3u8] {
+        assert(step == 1 or reached.wait() == some(step))
+        if step == 3 {
+            rig.tick_n(8)
+            while rig.server.saves_away() > 0 { rig.wait_step() }
+        }
+        killed(root, "{op}-{step}")
+        go.send(true)
+    }
+    rig.server.await_world_lifecycle_for_test()
+    killed(root, "{op}-4")
+    let ended = done(mut rig, op, 0)
+    assert(ended == STATUS_OK, "op {op} ended with {ended}")
+    // A kill after the world's folder is moved away: a deletion is as good as done, and a rollback
+    // hasn't happened.
+    let moved = "{root}/killed/{op}-moved"
+    copy_dir_all("{root}/killed/{op}-3", moved.copy())!
+    make_dir_all("{moved}/world/.calcite-world-ops")!
+    rename("{moved}/world/{ARENA}", "{moved}/world/.calcite-world-ops/{hex(sha256(String("vault:arena").to_bytes()))}-{if op == DELETE { "deleted" } else { "previous" }}")!
+    // And ones partway through a step: the new journal beside the one before, and only the newest of
+    // the entity logs left.
+    var kept_all = List<String>()
+    for (name, at, prefix) in [("rewritten", 2, "journal-"), ("unlogged", 3, "entities-dynamic-")] {
+        copy_dir_all("{root}/killed/{op}-{at}", "{root}/killed/{op}-{name}")!
+        var newest = String()
+        var most = 0u64
+        for file in list("{root}/killed/{op}-{at - 1}/rescue")! {
+            if not file.starts_with(prefix) or not file.ends_with(".bin") or is_file("{root}/killed/{op}-{at}/rescue/{file}") { continue }
+            let n = u64.parse(file[file.find_last("-")! + 1..file.len() - 4].copy())!
+            if n > most {
+                most = n
+                newest = file.copy()
+            }
+        }
+        if most > 0 { copy("{root}/killed/{op}-{at - 1}/rescue/{newest}", "{root}/killed/{op}-{name}/rescue/{newest}")! } else { kept_all.push("{at}") }
+    }
+    let before = others(root, "{op}-1")
+    let kept = others(root, "{op}-2")
+    assert(before.len() > 3 and holds_world(before, "other") and before.len() == kept.len(), "op {op}: {before.len()} records of other worlds, then {kept.len()}")
+    for (key, record) in before {
+        let held = kept.find(key) else panic("op {op}: {key} is gone")
+        assert(held == record, "op {op}: {key} changed")
+    }
+    for step in 1..5 {
+        let found = restarted(root, "{op}-{step}")
+        assert(found == (if step < 4 { whole } else { after }), "op {op} killed at step {step}: the arena has {found}")
+    }
+    assert(kept_all.is_empty(), "op {op}: step {kept_all.join(" and ")} removed no file")
+    for name in ["rewritten", "unlogged", "moved"] {
+        let found = restarted(root, "{op}-{name}")
+        assert(found == (if name == "moved" and op == DELETE { after } else { whole }), "op {op} killed {name}: the arena has {found}")
+    }
+}
+
+// The files of the entity threads in the rescue folder.
+fn logs(rescue: String) -> List<String> {
+    var out = List<String>()
+    for name in list(rescue.copy())! {
+        if name.starts_with("entities-dynamic-") and name.ends_with(".bin") { out.push(join(rescue.copy(), name)) }
+    }
+    return out
+}
+
+// The arena can't be deleted, as `step`'s files can't be changed: the journal can't be written anew,
+// or an entity log can't be removed. A folder is where each would be moved to.
+fn refused(rig: mut Rig, root: String, step: u8) {
+    let rescue = "{root}/rescue"
+    var (reached, go) = begun(mut rig, DELETE)
+    if step == 2 {
+        go.send(true)
+        assert(reached.wait() == some(step))
+    }
+    var blocks = List<String>()
+    var named = String("entities-dynamic-")
+    if step == 1 {
+        var top = 0u64
+        for (n, _) in journal_files(rescue.copy(), String("journal")) { top = n }
+        named = "journal-{top + 1}.bin"
+        blocks.push("{rescue}/{named}.tmp")
+    } else {
+        for log in logs(rescue.copy()) { blocks.push("{log}.gone") }
+    }
+    assert(not blocks.is_empty())
+    for at in blocks { make_dir_all("{at}/held")! }
+    go.send(true)
+    rig.server.await_world_lifecycle_for_test()
+    for at in blocks { remove_dir_all(at.copy())! }
+    assert(done(mut rig, DELETE, 0) == STATUS_IO_ERROR)
+    let told = rig.server.take_logs().filter(|e| e.message.starts_with("Couldn't delete the world vault:arena: "))
+    assert(told.len() == 1 and told[0].message.contains(named), "refused at step {step}, the log says {told}")
+    killed(root, "refused-{step}")
+    let found = restarted(root, "refused-{step}")
+    assert(found == "third third", "refused at step {step}, the arena has {found}")
+}
+
+// The folder of a world whose rollback or deletion was cut short, or can't be cleared away, with no
+// server: its files are never lost for a folder in its place, and a deletion is done once it's moved.
+fn folders() {
+    let root = temp_dir()!
+    let target = "{root}/{ARENA}"
+    let aside = "{root}/.calcite-world-ops/{hex(sha256(String("vault:arena").to_bytes()))}"
+    make_dir_all("{target}/region")!
+    write("{target}/calcite-world.dat", [])!
+    mark_managed(target.copy())!
+    lifecycle(root.copy(), "vault", "arena", SNAPSHOT_FOLDER, none)!
+    write("{target}/region/r.0.0.mca", [1u8])!
+    // Cut between a rollback's two moves, and then a world inside it opened first.
+    rename(target.copy(), "{aside}-previous")!
+    make_dir_all("{target}/side")!
+    match recover_world(root.copy(), "vault:arena", target.copy()) {
+        ok => panic("a folder in the world's place was taken for it"),
+        err(problem) => assert(problem.contains("-previous"), problem),
+    }
+    remove_dir_all(target.copy())!
+    recover_world(root.copy(), "vault:arena", target.copy())!
+    assert(is_file("{target}/region/r.0.0.mca") and not exists("{aside}-previous"), "the world's files weren't put back")
+    // Something in place of its snapshot can't be removed.
+    remove_dir_all("{aside}-snapshot")!
+    write("{aside}-snapshot", [])!
+    lifecycle(root.copy(), "vault", "arena", DELETE_FOLDER, none)!
+    assert(not exists(target.copy()) and exists("{aside}-deleted"))
+    remove_file("{aside}-snapshot")!
+    recover_world(root.copy(), "vault:arena", target)!
+    assert(not exists("{aside}-deleted"), "what was left of the deleted world is still there")
+    remove_dir_all(root)!
+}
+
+fn run(dir: String) {
+    let net = Net.new()!
+    let root = join(dir.copy(), "run")
+    let world = "{root}/world"
+    let rescue = "{root}/rescue"
+    let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), false))
+    var server = open_server_on(vanilla, Link.record(net), world.copy(), true)
+    server.install_plugins(ready)
+    make_dir_all("{root}/players")!
+    make_dir_all(rescue.copy())!
+    server.open_saving(PlayerFiles { folder: "{root}/players" }, world.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    // For the journals' headers to know the world by, as the rig writes none.
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("w0rld"), started_ms: 0, prefix: String("journal") }, 2)
+    rig.tick_n(5)
+    opened(mut rig, 0, "arena")
+    opened(mut rig, 1, "other")
+    marked(mut rig, "other", "kept")
+    marked(mut rig, "arena", "first")
+
+    // A snapshot leaves the journal alone.
+    let taken = done(mut rig, SNAPSHOT, 0)
+    assert(taken == STATUS_OK, "the snapshot ended with {taken}")
+    assert(on_disk("{world}/{ARENA}") == "first first")
+    opened(mut rig, 0, "arena")
+    assert(holds(mut rig, "arena", String("if block 1 100 1 barrel")))
+
+    // Rolled back, it has nothing newer than the snapshot, in the journal either.
+    marked(mut rig, "arena", "second")
+    stepped(mut rig, root.copy(), ROLLBACK, "second second", "first first")
+    opened(mut rig, 0, "arena")
+
+    // One that can't be let go of leaves the world as it was, and the journal goes on.
+    marked(mut rig, "arena", "third")
+    refused(mut rig, root.copy(), 1)
+    opened(mut rig, 0, "arena")
+    assert(holds(mut rig, "arena", String("if entity @e[tag=third]")))
+    refused(mut rig, root.copy(), 2)
+
+    // Nor does it touch a journal this server didn't write.
+    opened(mut rig, 0, "arena", 9)
+    for (_, file) in journal_files(rescue.copy(), String("journal")) { copy(file.copy(), "{rescue}/journal-900.bin")! }
+    for op in [ROLLBACK, DELETE] { assert(done(mut rig, op, 0) == STATUS_CONFLICT) }
+    remove_file("{rescue}/journal-900.bin")!
+    assert(holds(mut rig, "arena", String("if entity @e[tag=third]")))
+
+    // Deleted, it's gone for good, with chunks on their way to the journal too.
+    rig.server.journal_budget_by_chunks_for_test()
+    stepped(mut rig, root.copy(), DELETE, "third third", "gone", true)
+    assert(not is_dir("{world}/{ARENA}"))
+
+    // One with another world in its folder can't be, and the journal keeps what it has of both.
+    opened(mut rig, 2, "nest")
+    marked(mut rig, "nest", "first")
+    opened(mut rig, 3, "nest/side")
+    marked(mut rig, "nest/side", "second")
+    assert(done(mut rig, DELETE, 2) == STATUS_IO_ERROR)
+    rig.settle()
+    killed(root.copy(), "nested")
+    let nested = others(root.copy(), "nested")
+    assert(holds_world(nested, "nest") and holds_world(nested, "nest/side"))
+    assert(restarted(root.copy(), "nested") == "gone")
+    assert(on_disk("{root}/killed/nested/world/dimensions/vault/nest") == "first first")
+
+    // Made again, it starts clean, and stays so.
+    opened(mut rig, 0, "arena")
+    assert(not holds(mut rig, "arena", String("if block 1 100 1 barrel")) and not holds(mut rig, "arena", String("if entity @e[tag=third]")))
+    rig.tick_n(5)
+    // A file copied as it's written has parts of before and after, which no kill leaves.
+    rig.settle()
+    killed(root.copy(), "again")
+    let clean = restarted(root.copy(), "again")
+    assert(clean == "clean" or clean == "gone", "made again, it has {clean}")
+
+    rig.server.halt()
+    var waits = 0
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
+        assert(waits < 20000, "the server never stopped")
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
+    assert(journal_files(rescue.copy(), String("journal")).is_empty() and logs(rescue).is_empty(), "a clean stop left a journal")
+    _ = rig.server.take_logs()
+    write(join(dir, "run.log"), rig.server.take_log())!
+}
+
+// The run played back from its recording is the same, on however many workers, with no file of the
+// world touched.
+fn replay(dir: String) {
+    set_workers(case_workers())
+    let (vanilla, ready) = load_vanilla_data_for(host_in(dir.copy(), true))
+    let world = join(dir.copy(), "replay-{case_workers()}")
+    var server = open_server_on(vanilla, Link.replay(read(join(dir, "run.log"))!)!, world.copy(), true, false)
+    server.install_plugins(ready)
+    let report = server.replay_all()
+    println("{case_workers()} workers: {report.to_string()}")
+    assert(report.same(), report.to_string())
+    assert(not is_dir("{world}/dimensions"))
+}
+
+pub fn main() {
+    // A native library stays loaded till its process exits, so each run is a child of its own.
+    if let dir = variable("CALCITE_WORLD_JOURNAL_DIR") {
+        write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.vault]\ngrant = [\"dynamic_worlds\"]\n")!
+        run(dir)
+        return
+    }
+    if let dir = variable("CALCITE_WORLD_JOURNAL_REPLAY") {
+        replay(dir)
+        return
+    }
+    folders()
+    let prebuilt = variable("CALCITE_WORLD_JOURNAL_FIXTURES")
+    let publish = "CALCITE_BUILD_WORLD_JOURNAL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(VAULT), CAPABILITIES, runtime == "wasm", "1.11"), "building vault needs calx")
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_world_journal", "CALCITE_WORLD_JOURNAL_DIR", dir.copy(), true)
+            for workers in [1usize, 4usize] { run_child_on("plugin_world_journal", "CALCITE_WORLD_JOURNAL_REPLAY", dir.copy(), workers, true) }
+            remove_dir_all(dir)!
+            println("{runtime} deletions and rollbacks checked")
+        }
+    }
+    println("ok")
+}

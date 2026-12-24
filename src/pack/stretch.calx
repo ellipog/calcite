@@ -1,0 +1,108 @@
+/// The files in the stretch of Mojang's client jar that holds vanilla's data. The jar's directory,
+/// which says where each file is, comes after the stretch, and each file's own header leaves its sizes
+/// to a record behind its data. `Zip.walk` inflates every file to find where it ends, all 10 MB of
+/// them. This looks for the records instead and checks what they say against the bytes around them,
+/// which is enough for a stretch whose SHA-256 is pinned. The archive made of them checks each file
+/// against its CRC-32 as it's read, too.
+module pack.stretch
+
+import std.bytes.{find, put_u16_le, put_u32_le, u16_le, u32_le}
+import std.zip.{Zip}
+
+const LOCAL: u32 = 0x04034b50
+const CENTRAL: u32 = 0x02014b50
+const END: u32 = 0x06054b50
+
+/// A file in the stretch: where its header and its data are, how it's compressed, and its sizes.
+pub struct StretchFile {
+    pub name: String
+    pub header: usize
+    pub start: usize
+    pub method: u16
+    pub crc: u32
+    pub compressed: u32
+    pub size: u32
+}
+
+/// The files in `bytes`, one after another from its start to its end, or `none` where one's end isn't
+/// plain to see, which `Zip.walk` may still find.
+pub fn stretch_files(bytes: List<u8>) -> List<StretchFile>? {
+    let n = bytes.len()
+    let descriptor: List<u8> = [0x50, 0x4b, 7, 8]
+    var files = List<StretchFile>()
+    var at: usize = 0
+    while at < n {
+        if n - at < 30 or u32_le(bytes, at) != LOCAL { return none }
+        let flags = u16_le(bytes, at + 6)
+        let method = u16_le(bytes, at + 8)
+        let name_end = at + 30 + usize(u16_le(bytes, at + 26))
+        let start = name_end + usize(u16_le(bytes, at + 28))
+        if start > n or flags & 1 != 0 or (method != 0 and method != 8) { return none }
+        let name = String.from_utf8(bytes[at + 30..name_end].copy()) else return none
+        // Where its CRC-32 and its sizes are, and where the next file begins.
+        var sums = at + 14
+        var next: usize? = none
+        if flags & 8 == 0 {
+            next = some(start + usize(u32_le(bytes, at + 18)))
+        } else if method == 8 {
+            var from = start
+            while next == none {
+                let d = find(bytes, descriptor, from) else return none
+                if n - d < 16 { return none }
+                let after = d + 16
+                if usize(u32_le(bytes, d + 8)) == d - start and (after == n or (n - after >= 4 and u32_le(bytes, after) == LOCAL)) {
+                    sums = d + 4
+                    next = some(after)
+                }
+                from = d + 1
+            }
+        }
+        let end = next else return none
+        let compressed = u32_le(bytes, sums + 4)
+        let size = u32_le(bytes, sums + 8)
+        // Deflate makes at most about 1,032 bytes of each byte it reads. The last is Zip64's mark.
+        if end > n or u64(size) > u64(compressed) * 1032 + 1024 or size == 0xFFFFFFFF { return none }
+        files.push(StretchFile { name: name, header: at, start: start, method: method, crc: u32_le(bytes, sums), compressed: compressed, size: size })
+        at = end
+    }
+    return some(files)
+}
+
+/// The archive of the files in `bytes`, as `Zip.walk` makes it.
+pub fn stretch_zip(bytes: own List<u8>, files: List<StretchFile>?) -> Zip ! String {
+    let known = files else return try Zip.walk(bytes)
+    // More than this takes a Zip64 record.
+    if known.len() >= 0xFFFF or bytes.len() >= 0xFFFFFFFF { return try Zip.walk(bytes) }
+    var directory = List<u8>()
+    var names: usize = 0
+    for f in known { names += f.name.len() }
+    directory.reserve(names + 46 * known.len() + 22)
+    for f in known {
+        put_u32_le(mut directory, CENTRAL)
+        // The version it's made by, and the one it takes.
+        put_u16_le(mut directory, 20)
+        put_u16_le(mut directory, 20)
+        // Its flags, its method and when it was changed are as in its own header.
+        directory.extend(bytes[f.header + 6..f.header + 14])
+        put_u32_le(mut directory, f.crc)
+        put_u32_le(mut directory, f.compressed)
+        put_u32_le(mut directory, f.size)
+        put_u16_le(mut directory, u16.wrap(f.name.len()))
+        // No extra field, comment, disk or attributes.
+        for _ in 0..3 { put_u32_le(mut directory, 0) }
+        put_u32_le(mut directory, u32.wrap(f.header))
+        directory.extend(f.name.to_bytes())
+    }
+    let size = directory.len()
+    let count = u16.wrap(known.len())
+    put_u32_le(mut directory, END)
+    put_u32_le(mut directory, 0)
+    put_u16_le(mut directory, count)
+    put_u16_le(mut directory, count)
+    put_u32_le(mut directory, u32.wrap(size))
+    put_u32_le(mut directory, u32.wrap(bytes.len()))
+    put_u16_le(mut directory, 0)
+    var whole = bytes
+    whole.extend(directory)
+    return try Zip.open(whole)
+}

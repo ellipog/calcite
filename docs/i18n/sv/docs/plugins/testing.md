@@ -7,9 +7,13 @@ description: Kontrollera en plugins notiser och loggar, och testa sedan dess bet
 
 Börja med [Din första native Calx-plugin](first-plugin.md). Använd dess tillfälliga katalog och körprogrammet `src/try_hello.calx`, inte `plugins`-katalogen på en server som används.
 
+En världsgenerator kan också [ritas och kontrolleras](../guide/maps.md#check-a-generator) utan ett testprogram.
+
 ## Kontrollera notiser och loggar {#check-notices-and-logs}
 
 Anropa `PluginHost.start` med testpluginens inställningar. Hämta notiser direkt efter starten och efter varje anrop du testar. Misslyckas vid `Notice.Refused` eller `Notice.Faulted`. Kontrollera att `Notice.Loaded` namnger den förväntade pluginen och versionen, och att `Notice.Log` har det förväntade plugin-id:t och meddelandet. För `hello`, förvänta dig `0.1.0` och `Hello from Calx!`. Jämför de fälten, inte konsolens formaterade rad eller en tidsstämpel. Stäng av värden i slutet.
+
+En [liveinstans](live-instance.md#testing) behöver en server med världar, så testa den med kommandon på en testserver.
 
 ## Spela in och spela upp {#record-and-replay}
 

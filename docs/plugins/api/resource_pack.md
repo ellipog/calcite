@@ -11,11 +11,11 @@ Packs a plugin publishes while the server runs, and the address a player downloa
 
 ## resource_pack_publish
 
-Publishes a resource pack for players to download, off the tick. Calcite reads or zips it, checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so later changes to the plugin's files don't change what is served. The pack is up when the callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload and a hot restart keep it; publish it again after an ordinary start. Publishing the same name again replaces the pack once the new one is ready, and leaves the old one up if it fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack can be 64 MiB, and a plugin can have 128 packs of 512 MiB together. Returns `denied` for a path outside the folder or with 256 operations in flight.
+Publishes a resource pack for players to download, off the tick. Calcite reads or zips it, checks that it is a zip with a `pack.mcmeta` at its root, hashes it and keeps its own copy, so later changes to the plugin's files don't change what is served. The pack is up when the callback runs, and stays up until it is withdrawn, replaced or the plugin unloads. A live reload and a hot restart keep it; publish it again after an ordinary start. Publishing the same name again replaces the pack once the new one is ready, and leaves the old one up if it fails. No player is offered the pack: give them the address from `resource_pack_url`. A pack can be 250 MiB, the most a client downloads, and a plugin can have 128 packs of 1 GiB together. Returns `denied` for a path outside the folder or with 256 operations in flight.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 249 | 1.8 | region, global, server | none | `resource_packs` | version-resilient |
+| 249 | 1.8 | region, global, server, live | none | `resource_packs` | version-resilient |
 
 ```c
 int32_t calcite_v1_resource_pack_publish(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t source, const uint8_t* data_ptr, size_t data_len, const uint8_t* file_name_ptr, size_t file_name_len, uint32_t callback, uint64_t* out);
@@ -37,7 +37,7 @@ Takes back one of this plugin's published packs, or all of them. From the region
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 250 | 1.8 | region, global, server | none | `resource_packs` | version-resilient |
+| 250 | 1.8 | region, global, server, live | none | `resource_packs` | version-resilient |
 
 ```c
 int32_t calcite_v1_resource_pack_withdraw(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -55,7 +55,7 @@ Lists this plugin's published packs by name.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 251 | 1.8 | region, global, net, server | none | `resource_packs` | version-resilient |
+| 251 | 1.8 | region, global, net, server, live | none | `resource_packs` | version-resilient |
 
 ```c
 int32_t calcite_v1_resource_pack_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -69,7 +69,7 @@ The address a player downloads one of this plugin's packs from. It is `plugin-re
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 252 | 1.8 | region, global, net, server | none | `resource_packs` | version-resilient |
+| 252 | 1.8 | region, global, net, server, live | none | `resource_packs` | version-resilient |
 
 ```c
 int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);

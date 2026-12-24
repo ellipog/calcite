@@ -34,7 +34,7 @@ Whether a player has a permission node, asking the permission provider if one is
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 84 | 1.0 | region, global, net, server | none | `core` | version-resilient |
+| 84 | 1.0 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_check(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len);
@@ -72,7 +72,7 @@ Whether a player has a permission node, as `permission_check` says it, but with 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, server | none | `core` | version-resilient |
+| 299 | 1.20 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

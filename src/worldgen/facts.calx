@@ -4,11 +4,13 @@
 /// registries.
 module worldgen.facts
 
+import nbt.tag.{Tag}
 import random.source.{position_seed}
-import world.callbacks.{BLOCK_NEIGHBOR}
+import world.callbacks.{BLOCK_HOLDS, BLOCK_NEIGHBOR, BLOCK_SHAPE}
 import registry.registry.{Registry}
-import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, FLUID_SOURCE, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, flammable_blocks, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
-import world.block_flags.{AIR, BLOCK_ENTITY, COLLISION_TOP_FULL, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, RANDOMLY_TICKING, SOLID_RENDER, state_flags}
+import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, FLUID_SOURCE, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
+import world.blocks.{STATE_COUNT}
+import world.block_flags.{AIR, BLOCK_ENTITY, CAN_OCCLUDE, COLLISION_TOP_FULL, FLUID, FLUID_RANDOMLY_TICKING, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, PROPAGATES_SKYLIGHT_DOWN, RANDOMLY_TICKING, SHAPE_FOR_LIGHT_OCCLUSION, SOLID_RENDER, state_flags}
 import world.chunk.{BlockStates}
 import world.block_facts.{block_sound_set_keys, destroy_speeds, explosion_resistances, loot_table_blocks, loot_table_names, state_place_sounds, xp_range_blocks}
 import world.state_shapes.{ShapeTable}
@@ -20,6 +22,11 @@ import worldgen.interval.{Thrown}
 /// `Direction`, by its ordinal: down, up, north, south, west, east.
 pub const DOWN: i32 = 0
 pub const EXP_TRIGGERED: u16 = 1
+/// What kind of door a custom block's `door` says it is: one opened by hand, by redstone alone, or
+/// a trapdoor opened by hand (CAL-2676).
+pub const DOOR_WOODEN: u8 = 1
+pub const DOOR_IRON: u8 = 2
+pub const DOOR_TRAPDOOR: u8 = 3
 pub const EXP_CREAKING_HEART: u16 = 2
 pub const EXP_TNT: u16 = 4
 pub const EXP_BEEHIVE: u16 = 8
@@ -83,6 +90,34 @@ fn inside(xs: mut List<f64>, x: f64) {
     if x > 0.0 and x < 1.0 {
         xs.push(x)
     }
+}
+
+// Adds where the box `b`, its corners shifted, meets the face toward `d`, `getFaceShape`: from
+// u0, v0 to u1, v1 on the face's axes, `(X, Z)` for DOWN/UP, `(X, Y)` for NORTH/SOUTH and `(Y, Z)`
+// for WEST/EAST.
+fn face_rect(rects: mut List<f64>, b: [f64; 6], d: i32) {
+    let c = if d % 2 == 1 { 0.9999999 } else { 1.0e-7 }
+    let (across, u, v) = if d <= UP { (1usize, 0usize, 2usize) } else if d <= SOUTH { (2usize, 0usize, 1usize) } else { (0usize, 1usize, 2usize) }
+    if b[across] <= c and b[across + 3] > c {
+        for at in [u, v, u + 3, v + 3] { rects.push(b[at]) }
+    }
+}
+
+// Whether a face whose shape is `rects`, as `face_rect` adds them, holds what needs `support`:
+// all of it for `FULL`; `Block.column(2.0, 0.0, 10.0)` for `CENTER`, its middle seen from above
+// and from the bottom to 10 sixteenths up on a side; and all but `Block.column(12.0, 0.0, 16.0)`
+// for `RIGID`, a ring from above and a whole side.
+fn rects_hold(rects: List<f64>, d: i32, support: i32) -> bool {
+    if rects.is_empty() { return false }
+    let level = d <= UP
+    if support == CENTER {
+        if level { return rects_cover(rects, 0.4375, 0.4375, 0.5625, 0.5625) }
+        return if d <= SOUTH { rects_cover(rects, 0.4375, 0.0, 0.5625, 0.625) } else { rects_cover(rects, 0.0, 0.4375, 0.625, 0.5625) }
+    }
+    if support == RIGID and level {
+        return rects_cover(rects, 0.0, 0.0, 0.125, 1.0) and rects_cover(rects, 0.875, 0.0, 1.0, 1.0) and rects_cover(rects, 0.125, 0.0, 0.875, 0.125) and rects_cover(rects, 0.125, 0.875, 0.875, 1.0)
+    }
+    return rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
 }
 
 // Whether the rectangles, four numbers each, from u, v to u, v, cover the rectangle from u0, v0
@@ -465,6 +500,8 @@ pub const RIGID: i32 = 2
 pub const EMPTY_FLUID: u32 = 0
 pub const WATER_FLUID: u32 = 1
 pub const LAVA_FLUID: u32 = 2
+// What the 3 bits a state's fluid has say where its ID doesn't fit: `Tables.far_fluids` has it.
+const FAR_FLUID: u32 = 7
 
 /// A set of blocks, by ID.
 pub struct BlockSet {
@@ -488,7 +525,18 @@ impl BlockSet {
 
     pub fn add(mut self, block: u32) {
         let w = usize(block >> 6)
+        // A tag may hold plugins' blocks, past vanilla's (CAL-2676).
+        while w >= self.words.len() {
+            self.words.push(0)
+        }
         self.words[w] = self.words[w] | (1u64 << u64(block & 63))
+    }
+
+    pub fn remove(mut self, block: u32) {
+        let w = usize(block >> 6)
+        if w < self.words.len() {
+            self.words[w] = self.words[w] & ~(1u64 << u64(block & 63))
+        }
     }
 
     pub fn contains(self, block: u32) -> bool {
@@ -544,9 +592,9 @@ struct Tables {
     occlusion: List<u8>
     /// How far each state is from what it turns to clockwise a quarter, and what it mirrors to
     /// left to right and front to back.
-    turns: List<i16>
-    mirrors_left_right: List<i16>
-    mirrors_front_back: List<i16>
+    turns: List<i32>
+    mirrors_left_right: List<i32>
+    mirrors_front_back: List<i32>
     classes: List<u32>
     survive: List<u32>
     place_on: List<u32>
@@ -559,6 +607,8 @@ struct Tables {
     // block's `neighbor` callback does (CAL-2160). One row, so the fast neighbour updates read
     // no more than the class did.
     plain_neighbours: List<bool>
+    // Whether each block's shape updates may be skipped, in the same way.
+    plain_shapes: List<bool>
     places: List<u32>
     removals: List<u32>
     ticks: List<u32>
@@ -589,7 +639,6 @@ struct Tables {
     button_ticks: Map<u32, i32>
     plate_weights: Map<u32, i32>
     names: List<String>
-    flammable: BlockSet
     // `FireBlock`'s odds of each block catching and of its burning away, by block ID (D339).
     ignite: List<u8>
     burn: List<u8>
@@ -597,6 +646,11 @@ struct Tables {
     containers: BlockSet
     dynamic: BlockSet
     lid_blocks: List<bool>
+    // The states whose collision shape reaches out of its block another way than up: only custom
+    // blocks', from their plugins. And the blocks a shape of which may: those, moving pistons and
+    // shulker boxes (CAL-3045).
+    wide_states: Set<u32> = Set<u32>()
+    reaching: Shared<BlockSet>
     parents: List<u32>
     poi_types: Map<u32, i32>
     // Each block's block entity type, as an index into `entity_names`.
@@ -609,6 +663,43 @@ struct Tables {
     wall_covers: Map<u32, u32>
     // Each custom block's callbacks its plugin handles, where it has any (CAL-2160).
     block_callbacks: Map<u32, u32> = Map<u32, u32>()
+    // Every custom block's callbacks together.
+    all_callbacks: u32 = 0
+    // What custom states say of themselves that vanilla's rows have no place for, for those that
+    // do, and the items those that say so are picked as (CAL-2676).
+    own_facts: Map<u32, OwnFacts> = Map<u32, OwnFacts>()
+    picked: Map<u32, String> = Map<u32, String>()
+    // What's gone as it hits a state, and which way a fluid over one doesn't flow (CAL-2676).
+    absorbs: Map<u32, List<String>> = Map<u32, List<String>>()
+    no_flow: Map<u32, NoFlow> = Map<u32, NoFlow>()
+    // The plugins' fluids, from the first ID after vanilla's, with a bit of each fluid that's a
+    // liquid to what's in it, is one as water is, and turns lava to something (CAL-2676).
+    own_fluids: List<OwnFluid> = List<OwnFluid>()
+    // The fluid of each state whose fluid's ID is past the 3 bits `fluids` has for it.
+    far_fluids: Map<u32, u32> = Map<u32, u32>()
+    own_liquids: u32 = 0
+    own_waters: u32 = 0
+    lava_turners: u32 = 0
+    // The custom rails that do only what every rail does.
+    plain_rails: Set<u32> = Set<u32>()
+    // Where in its block entity's data a custom block that counts as another has that one's state,
+    // by block (CAL-2676).
+    counted: Map<u32, String> = Map<u32, String>()
+    // The custom blocks whose plugin may give one boxes of its own where it is (CAL-2676).
+    own_shapes: Set<u32> = Set<u32>()
+    // The shapes a custom state's collision has for a player, an item and a minecart, where they
+    // aren't all its own; the states whose collision is only for what's above them, as
+    // scaffolding's, and the blocks that have any (CAL-2676).
+    shapes_for: Map<u32, (u32, u32, u32)> = Map<u32, (u32, u32, u32)>()
+    scaffolds: Set<u32> = Set<u32>()
+    scaffold_blocks: Set<u32> = Set<u32>()
+    // The loot table of its own ID of each custom block whose definition names none, which it has
+    // where a pack does and its template's otherwise (CAL-2676).
+    own_loot: Map<u32, String> = Map<u32, String>()
+    // What kind of door each custom block that's one is, `DOOR_WOODEN` and so on.
+    door_kinds: Map<u32, u8> = Map<u32, u8>()
+    // What the custom blocks that weather or wax as copper does say of it, by block (CAL-2676).
+    copper: Map<u32, CopperFacts> = Map<u32, CopperFacts>()
     // The states whose suffocation is their block's own, and whether they suffocate (D425).
     own_suffocation: Map<u32, bool>
     entity_names: List<String>
@@ -648,6 +739,10 @@ struct Tables {
     brushable_class: u32
     exp_flags: List<u16>
     loot_tables: List<String?>
+    /// What custom blocks give back of a fall, where it's their own.
+    bounces: Map<u32, f32> = Map<u32, f32>()
+    /// Whether custom blocks that say so need the right tool.
+    own_tools: Map<u32, bool> = Map<u32, bool>()
     wire_power_of: List<u8>
     wire_mask_of: List<u8>
     wire_power_prop: Prop?
@@ -958,7 +1053,7 @@ impl TagTables {
         for t in fluids.tags {
             var mask: u32 = 0
             for v in t.values {
-                mask |= 1u32 << u32.wrap(v)
+                if v < 32 { mask |= 1u32 << u32.wrap(v) }
             }
             fluid_tags.insert(t.name.to_string(), mask)
         }
@@ -1192,6 +1287,77 @@ pub struct ExtraBlockFacts {
     pub states: List<ExtraStateFacts>
     /// The callbacks its plugin handles for it, `world.callbacks`'s bits (CAL-2160).
     pub callbacks: u32 = 0
+    /// What a piston does to it, whether a comparator reads it, its loot table, whether it's a
+    /// `SimpleWaterloggedBlock`, and how much of a fall it gives back.
+    pub push: u32? = none
+    pub analog: bool? = none
+    /// None for the one of its own ID, `<namespace>:blocks/<path>`.
+    pub loot_table: String? = none
+    pub waterlogged: bool = false
+    pub bounce: f32? = none
+    /// Whether it needs the right tool to drop, its own tags saying which that is.
+    pub tool: bool? = none
+    /// The block it weathers into, how weathered it is, from 0 to 3, and the block it's waxed as, for
+    /// one that's like copper in that.
+    pub weathers: String? = none
+    pub age: i32? = none
+    pub waxed: String? = none
+    /// Whether it's a rail that does only what every rail does, whatever its template's does more.
+    pub plain_rail: bool = false
+    /// The key in its block entity's data of the state it counts as, `Facts.counted_as`.
+    pub counts_as: String? = none
+    /// Whether its plugin may give one boxes of its own where it is, `Facts.own_shaped`.
+    pub own_shape: bool = false
+    /// The kind of door it is, `DOOR_WOODEN` and so on, or 0.
+    pub door: u8 = 0
+    /// How likely fire beside it catches it and burns it away, where it's not its template's.
+    pub ignite: i32? = none
+    pub burn: i32? = none
+    /// Which of its states each one is after a quarter turn clockwise, and mirrored left to right
+    /// and front to back, or none where none changes.
+    pub turned: List<i32>? = none
+    pub left_right: List<i32>? = none
+    pub front_back: List<i32>? = none
+}
+
+/// How a custom block weathers, as `WeatheringCopper`'s and `HoneycombItem`'s maps have vanilla's
+/// copper: its age, where it's one that weathers, and the blocks next to it in those maps.
+pub struct CopperFacts {
+    pub age: i32? = none
+    pub next: u32? = none
+    pub previous: u32? = none
+    pub waxed: u32? = none
+    pub unwaxed: u32? = none
+}
+
+/// Which way a fluid over a custom block doesn't flow: along X, or Z where not `x`, or as the block
+/// so far from it says (CAL-2676).
+pub enum NoFlow {
+    Axis(bool)
+    As(i32, i32, i32)
+}
+
+/// A plugin's fluid as the world has it, `FlowingFluid`'s and `Fluid.Properties`' own (CAL-2676).
+pub struct OwnFluid {
+    /// The state of its block at each level, 0 for a source, 1 to 7 less and less, 8 for falling;
+    /// empty for a fluid with no block, or one whose block has no such levels, which doesn't flow.
+    pub states: List<u32> = List<u32>()
+    /// How much less of it there is a block on, how far it looks for a way down, its tick delay,
+    /// and whether two sources make a third.
+    pub drop_off: i32 = 1
+    pub slope: i32 = 4
+    pub delay: i32 = 5
+    pub converts: bool = true
+    /// Its bucket's item.
+    pub bucket: String? = none
+    /// What it turns a source of lava and flowing lava beside it to.
+    pub turns_lava: (u32, u32)? = none
+    /// Whether what's in it swims, jumps, is pushed and falls slower, and whether it does as in
+    /// water, not lava.
+    pub liquid: bool = false
+    pub like_water: bool = false
+    /// The share of a fall that's left after each move in it.
+    pub fall_left: f64 = 1.0
 }
 
 /// One of a custom block's states: the vanilla state whose flags, facts, fluid, occlusion and
@@ -1209,9 +1375,64 @@ pub struct ExtraStateFacts {
     /// legacy solidity, sturdy faces, full faces and top are worked out.
     pub collision: List<List<f64>>? = none
     pub outline: List<List<f64>>? = none
+    /// The shape its sturdy faces are worked out from, `getBlockSupportShape`, where it's not its
+    /// collision shape.
+    pub support: List<List<f64>>? = none
     /// Its weak and strong signal toward each direction, 6 each in `Direction` order.
     pub weak: List<u8>? = none
     pub strong: List<u8>? = none
+    /// Its fluid, packed as `state_fluids` packs one.
+    /// The amount in bits 0 to 3, `FLUID_SOURCE` for a source, and the fluid's ID from bit 8.
+    pub fluid: u32? = none
+    /// The faces its occlusion shape covers, a bit each.
+    pub occlusion: u8? = none
+    pub occludes: bool? = none
+    pub shape_occludes: bool? = none
+    pub skylight: bool? = none
+    pub solid: bool? = none
+    pub suffocates: bool? = none
+    pub burns: bool? = none
+    pub air: bool? = none
+    /// The share of a fall onto it that's left to hurt.
+    pub fall_damage: f32? = none
+    /// Whether what's alive throws up its dust as it lands on it.
+    pub landing_particles: bool? = none
+    /// Whether it passes on the power around it where it conducts.
+    pub passes_power: bool? = none
+    /// The sides redstone wire connects to it from, as `Facts.wire_sides` has them.
+    pub wire: u32? = none
+    pub pathfindable: bool? = none
+    pub friction: f32? = none
+    pub resistance: f32? = none
+    /// The item it's picked as.
+    pub picked: String? = none
+    /// The thrown items that are gone as they hit it, by their entity types.
+    pub absorbs: List<String> = List<String>()
+    /// The axis a fluid over it doesn't flow along, or where the block is whose axis it takes.
+    pub no_flow: NoFlow? = none
+    /// Its collision shape for a player, an item and a minecart, where it's another.
+    pub for_player: List<List<f64>>? = none
+    pub for_item: List<List<f64>>? = none
+    pub for_minecart: List<List<f64>>? = none
+    /// Whether its collision is only for what's above it and isn't going down.
+    pub scaffold: bool = false
+}
+
+// What a custom state says of itself that vanilla's rows have no place for.
+struct OwnFacts {
+    fall_damage: f32?
+    dustless: bool
+    powerless: bool
+    wire: u32?
+    pathfindable: bool?
+    friction: f32?
+    resistance: f32?
+}
+
+impl OwnFacts {
+    fn says(self) -> bool {
+        return self.fall_damage != none or self.dustless or self.powerless or self.wire != none or self.pathfindable != none or self.friction != none or self.resistance != none
+    }
 }
 
 impl Facts {
@@ -1399,6 +1620,10 @@ impl Facts {
             }
         }
         let neighbours = neighbour_classes()
+        var plain_shapes = List<bool>()
+        for class in shape_classes() {
+            plain_shapes.push(class == plain_class)
+        }
         var plain_neighbours = List<bool>()
         for class in neighbours {
             plain_neighbours.push(class == plain_class)
@@ -2060,6 +2285,13 @@ impl Facts {
             }
         }
         let tags_built = TagTables.of(blocks, fluids, count, block)
+        var reaching = BlockSet.empty(count)
+        reaching.add(known.moving_piston)
+        for b in 0..lid_blocks.len() {
+            if lid_blocks[b] {
+                reaching.add(u32.wrap(b))
+            }
+        }
         return Facts {
             codec: codec,
             table: table,
@@ -2080,6 +2312,7 @@ impl Facts {
                 shapes: shape_arr,
                 neighbours: neighbours,
                 plain_neighbours: plain_neighbours,
+                plain_shapes: plain_shapes,
                 places: place_classes(),
                 removals: removal_classes(),
                 ticks: tick_classes(),
@@ -2098,13 +2331,13 @@ impl Facts {
                 toggle_off: toggle_off,
                 button_ticks: button_ticks_of,
                 plate_weights: plate_weights_of,
-                flammable: BlockSet.of(block_ids(flammable_blocks()), count),
                 ignite: ignite,
                 burn: burn,
                 waterlogged_blocks: BlockSet.of(block_ids(waterloggable_blocks()), count),
                 containers: BlockSet.of(block_ids(liquid_containers()), count),
                 dynamic: dynamic,
                 lid_blocks: lid_blocks,
+                reaching: Shared(reaching),
                 names: names,
                 parents: parents,
                 poi_types: poi,
@@ -2190,6 +2423,26 @@ impl Facts {
         return out
     }
 
+    /// These facts with the plugins' fluids `fluids`, in the order of their IDs from the first
+    /// after vanilla's. These where there are none.
+    pub fn with_fluids(self, fluids: own List<OwnFluid>) -> Facts {
+        if fluids.is_empty() { return self.copy() }
+        var t = self.t.value.copy()
+        t.own_liquids = 0
+        t.own_waters = 0
+        t.lava_turners = 0
+        for i in 0..fluids.len().min(29) {
+            let bit = 1u32 << (LAVA_FLUID + 1 + u32.wrap(i))
+            if fluids[i].liquid { t.own_liquids |= bit }
+            if fluids[i].liquid and fluids[i].like_water { t.own_waters |= bit }
+            if fluids[i].turns_lava != none { t.lava_turners |= bit }
+        }
+        t.own_fluids = fluids
+        var out = self.copy()
+        out.t = Shared(t)
+        return out
+    }
+
     /// These facts with plugins' custom blocks after vanilla's (CAL-1565), `codec` these facts'
     /// codec with the same blocks added by `StateCodec.with_blocks` and `table` the heightmaps'
     /// view with their states, `BlockStates.with_states`. Each block and state gets a row in every
@@ -2209,6 +2462,8 @@ impl Facts {
         var shape_ids = Map<List<u64>, u32>()
         var coverage = Map<u32, (u32, u32)>()
         t.unbreakable = t.unbreakable.widened(count + u32.wrap(extra.len()))
+        let copper_block = usize(self.block_named("minecraft:copper_block") ?? 0)
+        var reaching = t.reaching.value.widened(count + u32.wrap(extra.len()))
         for b in extra {
             if b.template >= self.block_count {
                 panic("custom block {count}'s template {b.template} isn't a vanilla block")
@@ -2220,7 +2475,11 @@ impl Facts {
             t.templates.push(b.template)
             if b.callbacks != 0 {
                 t.block_callbacks.insert(count, b.callbacks)
+                t.all_callbacks = t.all_callbacks | b.callbacks
             }
+            if b.plain_rail { t.plain_rails.insert(count) }
+            if let key = b.counts_as { t.counted.insert(count, key.copy()) }
+            if b.own_shape { t.own_shapes.insert(count) }
             let hardness = b.hardness ?? t.hardness[from]
             t.hardness.push(hardness)
             if hardness == -1.0f32 {
@@ -2242,11 +2501,17 @@ impl Facts {
             t.shapes.push(t.shapes[from])
             t.neighbours.push(t.neighbours[from])
             t.plain_neighbours.push(t.plain_neighbours[from] and b.callbacks & BLOCK_NEIGHBOR == 0)
+            t.plain_shapes.push(t.plain_shapes[from] and b.callbacks & BLOCK_SHAPE == 0)
             t.lid_blocks.push(t.lid_blocks[from])
+            if t.lid_blocks[from] {
+                reaching.add(count)
+            }
             t.places.push(t.places[from])
             t.removals.push(t.removals[from])
             t.ticks.push(t.ticks[from])
-            t.random_ticks.push(t.random_ticks[from])
+            // One that weathers ticks at random as copper does, unless its template does already.
+            let copper_ticks = if b.weathers != none and not t.names[usize(t.random_ticks[from])].starts_with("WeatheringCopper") { copper_block } else { from }
+            t.random_ticks.push(t.random_ticks[copper_ticks])
             t.precipitation.push(t.precipitation[from])
             t.tick_kind_of.push(t.tick_kind_of[from])
             t.neighbour_kind_of.push(t.neighbour_kind_of[from])
@@ -2256,14 +2521,28 @@ impl Facts {
             t.block_fast_bits.push(t.block_fast_bits[from])
             t.signal_kinds.push(t.signal_kinds[from])
             t.analogs.push(t.analogs[from])
-            t.push_reactions.push(t.push_reactions[from])
-            t.ignite.push(t.ignite[from])
-            t.burn.push(t.burn[from])
+            t.push_reactions.push(b.push ?? t.push_reactions[from])
+            t.ignite.push(if let odds = b.ignite { u8.wrap(odds) } else { t.ignite[from] })
+            t.burn.push(if let odds = b.burn { u8.wrap(odds) } else { t.burn[from] })
             t.instruments.push(t.instruments[from])
             t.multiface_has_faces.push(0)
             t.multiface_slot.push(0xFFFF)
-            t.exp_flags.push(t.exp_flags[from])
-            t.loot_tables.push(t.loot_tables[from].copy())
+            t.exp_flags.push(if b.door != 0 { t.exp_flags[from] | EXP_TRIGGERED } else { t.exp_flags[from] })
+            if b.door != 0 { t.door_kinds.insert(count, b.door) }
+            if let given = b.loot_table {
+                t.loot_tables.push(if given == "minecraft:empty" { none } else { some(given.copy()) })
+            } else {
+                let full = codec.blocks.name(count)
+                let colon = full.find(":") ?? 0
+                t.own_loot.insert(count, "{full[..colon]}:blocks/{full[colon + 1..]}")
+                t.loot_tables.push(t.loot_tables[from].copy())
+            }
+            if let needs = b.tool {
+                t.own_tools.insert(count, needs)
+            }
+            if let bounce = b.bounce {
+                t.bounces.insert(count, bounce)
+            }
             if let be = b.block_entity {
                 var kind: u32? = none
                 for i in 0..t.entity_names.len() {
@@ -2281,6 +2560,7 @@ impl Facts {
                 }
                 t.entity_kinds.insert(count, index)
             }
+            let first_of_block = u32.wrap(t.facts.len())
             for s in b.states {
                 if s.template >= vanilla_states {
                     panic("custom block {count}'s state template {s.template} isn't a vanilla state")
@@ -2291,6 +2571,14 @@ impl Facts {
                 let state = u32.wrap(t.facts.len())
                 let bits = extra_facts(t.facts[at], s)
                 t.facts.push(bits)
+                if let boxes = s.collision {
+                    for a in boxes {
+                        if a[0] < 0.0 or a[1] < 0.0 or a[2] < 0.0 or a[3] > 1.0 or a[5] > 1.0 {
+                            t.wide_states.insert(state)
+                            reaching.add(count)
+                        }
+                    }
+                }
                 let outline_full = match s.outline {
                     some(boxes) => full_shape(boxes),
                     none => self.shape_full_block(s.template),
@@ -2298,10 +2586,29 @@ impl Facts {
                 if outline_full != (bits & COLLISION_FULL_BLOCK != 0) {
                     t.outline_flipped.insert(state)
                 }
-                if let own_rule = self.t.value.own_suffocation.get(s.template) {
+                if let own_rule = s.suffocates {
+                    t.own_suffocation.insert(state, own_rule)
+                } else if let own_rule = self.t.value.own_suffocation.get(s.template) {
                     t.own_suffocation.insert(state, own_rule)
                 }
                 t.movement.append(s.template, s.collision, mut shape_ids)
+                if s.for_player != none or s.for_item != none or s.for_minecart != none {
+                    let own_shape = t.movement.shapes[usize(state)]
+                    let p = if let boxes = s.for_player { t.movement.intern(boxes, mut shape_ids) } else { own_shape }
+                    let i = if let boxes = s.for_item { t.movement.intern(boxes, mut shape_ids) } else { own_shape }
+                    let c = if let boxes = s.for_minecart { t.movement.intern(boxes, mut shape_ids) } else { own_shape }
+                    t.shapes_for.insert(state, (p, i, c))
+                }
+                // A shape for some alone may reach out too, and so may the boxes a plugin gives one where
+                // it is, which nothing here knows yet (CAL-2676).
+                if goes_out(s.for_player) or goes_out(s.for_item) or goes_out(s.for_minecart) or (b.own_shape and bits & COLLISION_EMPTY == 0) {
+                    t.wide_states.insert(state)
+                    reaching.add(count)
+                }
+                if s.scaffold {
+                    t.scaffolds.insert(state)
+                    t.scaffold_blocks.insert(count)
+                }
                 if let boxes = s.collision {
                     let shape = t.movement.shapes[usize(state)]
                     if not coverage.contains(shape) {
@@ -2317,11 +2624,31 @@ impl Facts {
                         t.wall_covers.insert(state, mask)
                     }
                 }
-                t.fluids.push(t.fluids[at])
-                t.occlusion.push(t.occlusion[at])
-                t.turns.push(0)
-                t.mirrors_left_right.push(0)
-                t.mirrors_front_back.push(0)
+                let own_rows = OwnFacts {
+                    fall_damage: s.fall_damage,
+                    dustless: s.landing_particles == some(false),
+                    powerless: s.passes_power == some(false),
+                    wire: s.wire,
+                    pathfindable: s.pathfindable,
+                    friction: s.friction,
+                    resistance: if s.resistance == b.resistance { none } else { s.resistance },
+                }
+                if own_rows.says() { t.own_facts.insert(state, own_rows) }
+                if let item = s.picked { t.picked.insert(state, item.copy()) }
+                if not s.absorbs.is_empty() { t.absorbs.insert(state, s.absorbs.copy()) }
+                if let way = s.no_flow { t.no_flow.insert(state, way) }
+                if let packed = s.fluid {
+                    let id = packed >> 8
+                    if id >= FAR_FLUID { t.far_fluids.insert(state, id) }
+                    t.fluids.push(u8.wrap((packed & (FLUID_SOURCE | 15)) | (id.min(FAR_FLUID) << 4)))
+                } else {
+                    t.fluids.push(t.fluids[at])
+                }
+                t.occlusion.push(s.occlusion ?? t.occlusion[at])
+                let nth = i32.wrap(state - first_of_block)
+                t.turns.push(if let to = b.turned { to[usize.wrap(nth)] - nth } else { 0 })
+                t.mirrors_left_right.push(if let to = b.left_right { to[usize.wrap(nth)] - nth } else { 0 })
+                t.mirrors_front_back.push(if let to = b.front_back { to[usize.wrap(nth)] - nth } else { 0 })
                 t.sounds.push(sound ?? t.sounds[at])
                 t.multiface_faces.push(0)
                 t.poi_id.push(-1i16)
@@ -2343,6 +2670,33 @@ impl Facts {
         if codec.total() != u32.wrap(t.blocks_of.len()) {
             panic("the codec has {codec.total()} states, and the facts {t.blocks_of.len()}")
         }
+        for i in 0..extra.len() {
+            if extra[i].weathers == none and extra[i].age == none and extra[i].waxed == none { continue }
+            let me = self.block_count + u32.wrap(i)
+            var mine = t.copper.get(me) ?? CopperFacts()
+            if extra[i].weathers != none or extra[i].age != none { mine.age = some(extra[i].age ?? 0) }
+            if let name = extra[i].weathers {
+                if let ok(to) = codec.blocks.parse(name) { mine.next = some(to) }
+            }
+            if let name = extra[i].waxed {
+                if let ok(to) = codec.blocks.parse(name) { mine.waxed = some(to) }
+            }
+            t.copper.insert(me, mine)
+            if let to = mine.next {
+                if to >= self.block_count {
+                    var other = t.copper.get(to) ?? CopperFacts()
+                    other.previous = some(me)
+                    t.copper.insert(to, other)
+                }
+            }
+            if let to = mine.waxed {
+                if to >= self.block_count {
+                    var other = t.copper.get(to) ?? CopperFacts()
+                    other.unwaxed = some(me)
+                    t.copper.insert(to, other)
+                }
+            }
+        }
         // The sets a block is in, as its template is.
         t.signal_sources = widened_like(t.signal_sources, extra, self.block_count, count)
         for i in 0..extra.len() {
@@ -2351,10 +2705,24 @@ impl Facts {
             }
         }
         t.analog_blocks = widened_like(t.analog_blocks, extra, self.block_count, count)
-        t.flammable = widened_like(t.flammable, extra, self.block_count, count)
+        for i in 0..extra.len() {
+            if let read = extra[i].analog {
+                if read {
+                    t.analog_blocks.add(self.block_count + u32.wrap(i))
+                } else {
+                    t.analog_blocks.remove(self.block_count + u32.wrap(i))
+                }
+            }
+        }
         t.waterlogged_blocks = widened_like(t.waterlogged_blocks, extra, self.block_count, count)
+        for i in 0..extra.len() {
+            if extra[i].waterlogged {
+                t.waterlogged_blocks.add(self.block_count + u32.wrap(i))
+            }
+        }
         t.containers = widened_like(t.containers, extra, self.block_count, count)
         t.dynamic = widened_like(t.dynamic, extra, self.block_count, count)
+        t.reaching = Shared(reaching)
         t.is_multiface = t.is_multiface.widened(count)
         t.is_sculk_vein_class = t.is_sculk_vein_class.widened(count)
         var out = self.copy()
@@ -2366,6 +2734,93 @@ impl Facts {
         out.tags = Shared(next_tags)
         out.t = Shared(t)
         return out
+    }
+
+    /// The block whose tags say which tools dig `block`, and whether it needs the right one where
+    /// it's a custom block that says so: itself then, else its template.
+    pub fn dug_as(self, block: u32) -> (i32, bool?) {
+        if let needs = self.t.value.own_tools.get(block) {
+            return (i32.wrap(block), some(needs))
+        }
+        return (i32.wrap(self.template(block)), none)
+    }
+
+    /// The shapes, as `movement_shapes` numbers them, `state`'s collision has for a player, an item
+    /// and a minecart, or none where it's the same for all (CAL-2676).
+    pub fn shapes_for(self, state: u32) -> (u32, u32, u32)? {
+        return self.t.value.shapes_for.get(state)
+    }
+
+    /// Whether the custom state `state`'s collision is only for what's above it and isn't going
+    /// down, as scaffolding's is.
+    pub fn scaffolds(self, state: u32) -> bool {
+        if self.t.value.scaffolds.is_empty() { return false }
+        return self.t.value.scaffolds.contains(state)
+    }
+
+    /// Whether the custom block `block` is one to climb down in by sneaking, as scaffolding.
+    pub fn is_scaffold(self, block: u32) -> bool {
+        if self.t.value.scaffold_blocks.is_empty() { return false }
+        return self.t.value.scaffold_blocks.contains(block)
+    }
+
+    /// The kind of door the custom block `block` is, `DOOR_WOODEN` and so on, or 0 (CAL-2676).
+    pub fn door_kind(self, block: u32) -> u8 {
+        if self.t.value.door_kinds.is_empty() { return 0 }
+        return self.t.value.door_kinds.get(block) ?? 0
+    }
+
+    /// Whether `block` is a `DoorBlock`.
+    pub fn is_door(self, block: u32) -> bool {
+        let kind = self.door_kind(block)
+        return kind == DOOR_WOODEN or kind == DOOR_IRON or self.is_a(block, "DoorBlock")
+    }
+
+    /// Whether `block` is a `TrapDoorBlock`.
+    pub fn is_trapdoor(self, block: u32) -> bool {
+        return self.door_kind(block) == DOOR_TRAPDOOR or self.is_a(block, "TrapDoorBlock")
+    }
+
+    /// Whether `state`'s collision goes by what meets it.
+    pub fn collides_by_who(self, state: u32) -> bool {
+        return self.scaffolds(state) or (not self.t.value.shapes_for.is_empty() and self.t.value.shapes_for.contains(state))
+    }
+
+    /// Whether `state` is of a custom block whose plugin may give one boxes of its own where it is,
+    /// `CollisionBlocks.own_shape` (CAL-2676).
+    pub fn own_shaped(self, state: u32) -> bool {
+        return not self.t.value.own_shapes.is_empty() and self.t.value.own_shapes.contains(self.block(state))
+    }
+
+    /// Whether any custom block may count as another, as `may_count_as` says of one (CAL-2676).
+    pub fn any_may_count(self) -> bool {
+        return not self.t.value.counted.is_empty()
+    }
+
+    /// Whether `state` is of a custom block that may count as another, which its block entity says,
+    /// for `counted_as` to read (CAL-2676).
+    pub fn may_count_as(self, state: u32) -> bool {
+        if self.t.value.counted.is_empty() { return false }
+        return self.t.value.counted.contains(self.block(state))
+    }
+
+    /// The state the block `state` counts as, with the block entity `saved`, for how slippery,
+    /// hard, loud and blast resistant it is, what digs it, what bosses break and whether it powers
+    /// enchanting tables: the one its data has where its definition's `counts_as` says, or itself.
+    pub fn counted_as(self, state: u32, saved: Tag?) -> u32 {
+        let key = self.t.value.counted.find(self.block(state)) else return state
+        let tag = saved else return state
+        let Tag.Compound(m) = tag else return state
+        let kept = m.find(key) else return state
+        return match self.codec.decode(kept) {
+            ok(other) => other,
+            err(_) => state,
+        }
+    }
+
+    /// How much of a fall a custom block with a bounce of its own gives back.
+    pub fn bounce(self, block: u32) -> f32? {
+        return self.t.value.bounces.get(block)
     }
 
     /// The vanilla row for sparse tables, including loot exceptions and tool rules.
@@ -2523,38 +2978,12 @@ impl Tables {
     // `(u0, v0, u1, v1)` on the face's orthogonal axes: `(X, Z)` for DOWN/UP, `(X, Y)` for
     // NORTH/SOUTH, `(Y, Z)` for WEST/EAST (CAL-1451).
     fn pieces_face_rects(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> List<f64> {
-        let c = if d % 2 == 1 { 0.9999999 } else { 1.0e-7 }
         var rects = List<f64>()
         for (s, dx, dy, dz) in pieces {
             let shape = usize(self.movement.shapes[usize(s)])
             for i in usize(self.movement.starts[shape])..usize(self.movement.starts[shape + 1]) {
                 let at = i * 6
-                let x0 = self.movement.boxes[at] + dx
-                let y0 = self.movement.boxes[at + 1] + dy
-                let z0 = self.movement.boxes[at + 2] + dz
-                let x1 = self.movement.boxes[at + 3] + dx
-                let y1 = self.movement.boxes[at + 4] + dy
-                let z1 = self.movement.boxes[at + 5] + dz
-                if d == DOWN or d == UP {
-                    if y0 <= c and y1 > c {
-                        rects.push(x0)
-                        rects.push(z0)
-                        rects.push(x1)
-                        rects.push(z1)
-                    }
-                } else if d == NORTH or d == SOUTH {
-                    if z0 <= c and z1 > c {
-                        rects.push(x0)
-                        rects.push(y0)
-                        rects.push(x1)
-                        rects.push(y1)
-                    }
-                } else if x0 <= c and x1 > c {
-                    rects.push(y0)
-                    rects.push(z0)
-                    rects.push(y1)
-                    rects.push(z1)
-                }
+                face_rect(mut rects, [self.movement.boxes[at] + dx, self.movement.boxes[at + 1] + dy, self.movement.boxes[at + 2] + dz, self.movement.boxes[at + 3] + dx, self.movement.boxes[at + 4] + dy, self.movement.boxes[at + 5] + dz], d)
             }
         }
         return rects
@@ -2568,6 +2997,15 @@ impl Facts {
         return not rects.is_empty() and rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
     }
 
+    /// `Block.isFaceFull(shape, d)` for a shape of `boxes`, each its least corner and its greatest
+    /// (CAL-2676).
+    pub fn boxes_face_full(self, boxes: List<[f64; 6]>, d: i32) -> bool {
+        _ = self
+        var rects = List<f64>()
+        for b in boxes { face_rect(mut rects, b, d) }
+        return rects_hold(rects, d, FULL)
+    }
+
     /// `!shape.getFaceShape(d).isEmpty()` for a union of shifted state collision shapes (CAL-1451).
     pub fn pieces_face_non_empty(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> bool {
         return not self.t.value.pieces_face_rects(pieces, d).is_empty()
@@ -2576,26 +3014,7 @@ impl Facts {
     /// `SupportType.isSupporting` of a union of shifted state collision shapes toward `d` for
     /// `support` (`FULL`, `CENTER`, or `RIGID`) (CAL-1451).
     pub fn pieces_face_sturdy(self, pieces: List<(u32, f64, f64, f64)>, d: i32, support: i32) -> bool {
-        let rects = self.t.value.pieces_face_rects(pieces, d)
-        if rects.is_empty() {
-            return false
-        }
-        if support == FULL {
-            return rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
-        }
-        if support == CENTER {
-            if d == DOWN or d == UP {
-                return rects_cover(rects, 7.0 / 16.0, 7.0 / 16.0, 9.0 / 16.0, 9.0 / 16.0)
-            }
-            if d == NORTH or d == SOUTH {
-                return rects_cover(rects, 7.0 / 16.0, 0.0, 9.0 / 16.0, 10.0 / 16.0)
-            }
-            return rects_cover(rects, 0.0, 7.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0)
-        }
-        if d == DOWN or d == UP {
-            return rects_cover(rects, 0.0, 0.0, 2.0 / 16.0, 1.0) and rects_cover(rects, 14.0 / 16.0, 0.0, 1.0, 1.0) and rects_cover(rects, 2.0 / 16.0, 0.0, 14.0 / 16.0, 2.0 / 16.0) and rects_cover(rects, 2.0 / 16.0, 14.0 / 16.0, 14.0 / 16.0, 1.0)
-        }
-        return rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
+        return rects_hold(self.t.value.pieces_face_rects(pieces, d), d, support)
     }
 
     /// `isFaceSturdy` of an XZ-offset collision block (`bamboo`, `pointed_dripstone`,
@@ -2712,6 +3131,13 @@ impl Facts {
         return some(self.t.value.entity_names[usize(i)].copy())
     }
 
+    /// `block_entity_kind` of the state's block where the state itself has one, as a plugin may
+    /// say one of its block's doesn't (CAL-2676).
+    pub fn state_entity_kind(self, state: u32) -> String? {
+        if not self.has_block_entity(state) { return none }
+        return self.block_entity_kind(self.block(state))
+    }
+
     pub fn block_entity_kind_is(self, block: u32, name: String) -> bool {
         let i = self.t.value.entity_kinds.get(block) else return false
         return self.t.value.entity_names[usize(i)] == name
@@ -2753,7 +3179,84 @@ impl Facts {
                 err(_) => state,
             }
         }
-        return if self.is_lava(state) { self.ids.lava_state } else { self.ids.water_state }
+        let fluid = self.fluid(state)
+        if fluid > LAVA_FLUID {
+            let level = if self.is_source(state) { 0 } else if self.fluid_falling(state) { 8 } else { 8 - self.fluid_amount(state) }
+            return self.own_fluid_state(fluid, level) ?? self.ids.air_state
+        }
+        return if fluid == LAVA_FLUID { self.ids.lava_state } else { self.ids.water_state }
+    }
+
+    /// The block of the plugin's fluid `fluid` at `level`, 0 for a source, 8 for falling, none
+    /// where it has none.
+    pub fn own_fluid_state(self, fluid: u32, level: i32) -> u32? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return none }
+        let at = usize.wrap(level)
+        if at >= self.t.value.own_fluids[i].states.len() { return none }
+        return some(self.t.value.own_fluids[i].states[at])
+    }
+
+    /// Whether the plugin's fluid `fluid` flows, having a block to: how much less of it there is a
+    /// block on, how far it looks for a way down, its tick delay, and whether two sources make a
+    /// third.
+    pub fn own_flow(self, fluid: u32) -> (i32, i32, i32, bool)? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() or self.t.value.own_fluids[i].states.is_empty() { return none }
+        return some((self.t.value.own_fluids[i].drop_off, self.t.value.own_fluids[i].slope, self.t.value.own_fluids[i].delay, self.t.value.own_fluids[i].converts))
+    }
+
+    /// The tick delay of the plugin's fluid `fluid`.
+    pub fn own_fluid_delay(self, fluid: u32) -> i32 {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return 5 }
+        return self.t.value.own_fluids[i].delay
+    }
+
+    /// What the plugin's fluid `fluid` turns lava to, a source and what flows.
+    pub fn own_fluid_turns_lava(self, fluid: u32) -> (u32, u32)? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return none }
+        return self.t.value.own_fluids[i].turns_lava
+    }
+
+    /// The share of a fall that's left after each move in the plugin's fluid `fluid`.
+    pub fn own_fluid_fall(self, fluid: u32) -> f64 {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return 1.0 }
+        return self.t.value.own_fluids[i].fall_left
+    }
+
+    /// The bucket of the plugin's fluid `fluid`, where it has one.
+    pub fn own_fluid_bucket(self, fluid: u32) -> String? {
+        let i = usize(fluid - LAVA_FLUID - 1)
+        if i >= self.t.value.own_fluids.len() { return none }
+        return self.t.value.own_fluids[i].bucket.copy()
+    }
+
+    /// The plugin's fluid whose bucket is `item`, where its source has a block to put down.
+    pub fn own_bucket_fluid(self, item: String) -> u32? {
+        for i in 0..self.t.value.own_fluids.len() {
+            if let bucket = self.t.value.own_fluids[i].bucket {
+                if bucket == item and not self.t.value.own_fluids[i].states.is_empty() { return some(LAVA_FLUID + 1 + u32.wrap(i)) }
+            }
+        }
+        return none
+    }
+
+    /// The plugins' fluids that are liquids to what's in them, a bit each by ID: 0 with none.
+    pub fn own_liquids(self) -> u32 {
+        return self.t.value.own_liquids
+    }
+
+    /// Those of them in which it's as in water.
+    pub fn own_waters(self) -> u32 {
+        return self.t.value.own_waters
+    }
+
+    /// The plugins' fluids that turn lava to something, a bit each by ID.
+    pub fn lava_turners(self) -> u32 {
+        return self.t.value.lava_turners
     }
 
     /// The point of interest type the state is, by its ID, or -1: `PoiTypes.forState`.
@@ -2794,6 +3297,117 @@ impl Facts {
             return 0
         }
         return self.t.value.block_callbacks.get(block) ?? 0
+    }
+
+    /// Whether the state is of a plugin's block that's a container as its live instance answers,
+    /// its definition's `container` (CAL-2676).
+    pub fn holds(self, state: u32) -> bool {
+        return self.calls_back(state, BLOCK_HOLDS)
+    }
+
+    /// Whether the thrown item of the type `kind` is gone as it hits the state `state`, with
+    /// nothing else coming of it, where that's a custom one that says so (CAL-2676).
+    pub fn absorbs(self, state: u32, kind: str) -> bool {
+        if state < STATE_COUNT { return false }
+        let kinds = self.t.value.absorbs.find(state) else return false
+        return kinds.contains(kind)
+    }
+
+    /// Whether any custom block keeps a fluid over it from flowing some way.
+    pub fn any_no_flow(self) -> bool {
+        return not self.t.value.no_flow.is_empty()
+    }
+
+    /// Which way a fluid over the state `state` doesn't flow, where that's a custom one that says.
+    pub fn no_flow(self, state: u32) -> NoFlow? {
+        if state < STATE_COUNT { return none }
+        return self.t.value.no_flow.get(state)
+    }
+
+    /// Whether the block `block` is a custom rail that does only what every rail does.
+    pub fn plain_rail(self, block: u32) -> bool {
+        return self.t.value.plain_rails.contains(block)
+    }
+
+    /// How the custom block `block` weathers and waxes, where it says.
+    pub fn copper(self, block: u32) -> CopperFacts? {
+        if self.t.value.copper.is_empty() { return none }
+        return self.t.value.copper.get(block)
+    }
+
+    /// Whether any custom block's plugin handles one of the callbacks `bits`.
+    pub fn any_callbacks(self, bits: u32) -> bool {
+        return self.t.value.all_callbacks & bits != 0
+    }
+
+    /// Whether the plugin of the block whose state `state` is handles the callback `bit` for it.
+    pub fn calls_back(self, state: u32, bit: u32) -> bool {
+        return state >= STATE_COUNT and self.t.value.all_callbacks & bit != 0 and self.block_callbacks(self.block(state)) & bit != 0
+    }
+
+    /// The share of a fall onto the state `state` that's left to hurt, where it's a custom one that
+    /// says, `fall_damage`.
+    pub fn fall_damage(self, state: u32) -> f32? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.fall_damage
+    }
+
+    // What the state `state` says of itself, where it's a custom one that does.
+    fn own_facts(self, state: u32) -> OwnFacts? {
+        if state < STATE_COUNT { return none }
+        return self.t.value.own_facts.get(state)
+    }
+
+    /// Whether the state `state`, a redstone conductor, passes on the power around it,
+    /// `shouldCheckWeakPower`: all but the custom ones that say they don't.
+    pub fn passes_power(self, state: u32) -> bool {
+        let own_rows = self.own_facts(state) else return true
+        return not own_rows.powerless
+    }
+
+    /// The sides redstone wire connects to the state `state` from, where it's a custom one that
+    /// says: a bit for each way from the wire to it in `Direction` order, and 64 for wire above
+    /// or below it.
+    pub fn wire_sides(self, state: u32) -> u32? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.wire
+    }
+
+    /// Whether mobs can path through the state `state`, `isPathfindable`, where it's a custom one
+    /// that says.
+    pub fn pathfindable(self, state: u32) -> bool? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.pathfindable
+    }
+
+    /// How slippery the state `state` is, `getFriction`, where it's a custom one that says.
+    pub fn own_friction(self, state: u32) -> f32? {
+        let own_rows = self.own_facts(state) else return none
+        return own_rows.friction
+    }
+
+    /// The explosion resistance of the state `state`: its own where it's a custom one that says,
+    /// else its block's.
+    pub fn state_resistance(self, state: u32) -> f32 {
+        if let own_rows = self.own_facts(state) {
+            if let r = own_rows.resistance { return r }
+        }
+        return self.blast_resistance(self.block(state))
+    }
+
+    /// The item the state `state` is picked as, where it's a custom one that says.
+    pub fn picked_item(self, state: u32) -> String? {
+        if state < STATE_COUNT { return none }
+        if let item = self.t.value.picked.find(state) { return some(item.copy()) }
+        return none
+    }
+
+    /// Whether what's alive throws up the dust of the state `state` as it lands on it, as all but
+    /// air and the custom ones that don't do.
+    pub fn throws_dust(self, state: u32) -> bool {
+        if self.is_air(state) { return false }
+        let own_rows = self.own_facts(state) else return true
+        return not own_rows.dustless
     }
 
     pub unsafe fn flag_bits_ptr(self) -> *const u32 {
@@ -2900,6 +3514,28 @@ impl Facts {
         return self.t.value.lid_blocks[usize(self.block(state))] and not self.table.overrides_collision(state)
     }
 
+    /// Whether `state`'s collision shape may stand out of its block, `hasLargeCollisionShape`: a fence's, a
+    /// wall's or a closed gate's half a block up into the one above.
+    pub fn stands_out(self, state: u32) -> bool {
+        return self.t.value.flag_bits[usize(state)] & LARGE_COLLISION != 0u32
+    }
+
+    /// The blocks whose shape may reach into the ones beside or under them: moving pistons, shulker boxes
+    /// and custom blocks with a shape as wide (CAL-3045).
+    pub fn reaching_blocks(self) -> Shared<BlockSet> {
+        return self.t.value.reaching.copy()
+    }
+
+    /// Whether any custom state's shape reaches into the blocks beside or under it, and whether `state`'s
+    /// does (CAL-3045), or may where it stands, `own_shaped`, or for some (CAL-2676).
+    pub fn has_wide(self) -> bool {
+        return not self.t.value.wide_states.is_empty()
+    }
+
+    pub fn is_wide(self, state: u32) -> bool {
+        return not self.t.value.wide_states.is_empty() and self.t.value.wide_states.contains(state)
+    }
+
     /// `isFaceSturdy` toward `d` of the shulker box `state` while its lid isn't closed, any
     /// support: `SHAPES_OPEN_SUPPORT.get(facing.getOpposite())`, a 1/16 plate on the face away
     /// from its `facing`, which covers that face whole and no other face as any support needs it
@@ -2921,7 +3557,8 @@ impl Facts {
 
     /// The state's fluid, by its ID in the fluid registry: `getFluidState().getType()`.
     pub fn fluid(self, state: u32) -> u32 {
-        return (u32(self.t.value.fluids[usize(state)]) >> 4) & 7
+        let id = (u32(self.t.value.fluids[usize(state)]) >> 4) & 7
+        return if id < FAR_FLUID { id } else { self.t.value.far_fluids.get(state) ?? EMPTY_FLUID }
     }
 
     /// The state's fluid's amount, 0 to 8.
@@ -3028,6 +3665,12 @@ impl Facts {
             return set.contains(u32(self.t.value.blocks_of[usize(state)]))
         }
         return false
+    }
+
+    /// `in_tag` of a tag whose name isn't known before.
+    pub fn in_named_tag(self, state: u32, name: String) -> bool {
+        let set = self.tags.value.tags.find(name) else return false
+        return set.contains(u32(self.t.value.blocks_of[usize(state)]))
     }
 
     pub fn in_sculk_replaceable(self, state: u32) -> bool {
@@ -3289,7 +3932,7 @@ impl Facts {
 
     /// `FireBlock.canBurn`: a block fire burns, not waterlogged.
     pub fn can_burn(self, state: u32) -> bool {
-        return self.in_set(state, self.t.value.flammable) and not self.get_bool(state, "waterlogged")
+        return self.ignite_odds(state) > 0
     }
 
     /// `FireBlock.getIgniteOdds` of the state: how likely fire beside it is to catch it, 0 where
@@ -3357,7 +4000,12 @@ impl Facts {
     }
 
     pub fn is_plain_shape(self, block: u32) -> bool {
-        return self.t.value.shapes[usize(block)] == self.t.value.plain_class
+        return self.t.value.plain_shapes[usize(block)]
+    }
+
+    /// Whether all its shape updates do is schedule its water, so a dry one's may be skipped.
+    pub fn is_water_shape(self, block: u32) -> bool {
+        return self.shape_kind(block) == SHAPE_WATERLOGGED_ONLY and self.block_callbacks(block) & BLOCK_SHAPE == 0
     }
 
     pub fn is_falling_shape(self, block: u32) -> bool {
@@ -3449,8 +4097,17 @@ impl Facts {
         return self.t.value.exp_flags[usize(block)]
     }
 
+    /// The block's loot table, or for a custom one whose definition names none its template's.
     pub fn block_loot_table(self, block: u32) -> String? {
         return self.t.value.loot_tables[usize(block)].copy()
+    }
+
+    /// The loot table of its own ID a custom block whose definition names none has where a pack
+    /// does.
+    pub fn own_loot_table(self, block: u32) -> String? {
+        if self.t.value.own_loot.is_empty() { return none }
+        let mine = self.t.value.own_loot.find(block) else return none
+        return some(mine.copy())
     }
 
     /// The class whose `tick`, what its scheduled tick does, the block runs (D325).
@@ -4342,7 +4999,7 @@ pub fn extra_state_flags(template: u32, s: ExtraStateFacts) -> u32 {
         if not full_shape(boxes) {
             f &= ~SOLID_RENDER
         }
-        if face_covered(boxes, UP, 0, 16) {
+        if face_held(boxes, UP, FULL) {
             f |= COLLISION_TOP_FULL
         }
         for b in boxes {
@@ -4351,15 +5008,34 @@ pub fn extra_state_flags(template: u32, s: ExtraStateFacts) -> u32 {
             }
         }
     }
+    if let fluid = s.fluid {
+        f = with_flag(f & ~FLUID_RANDOMLY_TICKING, FLUID, fluid != 0)
+    }
+    if let occludes = s.occludes {
+        f = with_flag(f, CAN_OCCLUDE, occludes)
+    }
+    if let faces = s.occlusion {
+        f = with_flag(f, SOLID_RENDER, faces == 63 and f & CAN_OCCLUDE != 0)
+    }
+    if let shaped = s.shape_occludes {
+        f = with_flag(f, SHAPE_FOR_LIGHT_OCCLUSION, shaped)
+    }
+    if let falls = s.skylight {
+        f = with_flag(f, PROPAGATES_SKYLIGHT_DOWN, falls)
+    }
+    if let air = s.air {
+        f = with_flag(f, AIR, air)
+    }
     return f
 }
 
+fn with_flag(flags: u32, bit: u32, on: bool) -> u32 {
+    return if on { flags | bit } else { flags & ~bit }
+}
+
 fn full_shape(boxes: List<List<f64>>) -> bool {
-    if boxes.len() == 1 {
-        return boxes[0][0] <= 0.0 and boxes[0][1] <= 0.0 and boxes[0][2] <= 0.0 and boxes[0][3] >= 1.0 and boxes[0][4] >= 1.0 and boxes[0][5] >= 1.0
-    }
     for d in 0..6 {
-        if not face_covered(boxes, d, 0, 16) {
+        if not face_held(boxes, d, FULL) {
             return false
         }
     }
@@ -4369,9 +5045,21 @@ fn full_shape(boxes: List<List<f64>>) -> bool {
 // A custom state's facts, as `world.block_facts` names them: its template's, `template`, with its
 // own replaceability, conduction and collision shape in their place. Its legacy solidity is
 // `calculateSolid`'s: a shape whose bounds average at least 0.7291666666666666 on a side, or
-// reach a block's height. A face is sturdy as `isFaceSturdy` has it of a shape on sixteenths:
-// `FULL` where the face is covered, `CENTER` its middle 4 by 4, and `RIGID` its ring 2 wide.
+// reach a block's height.
 fn extra_facts(template: u32, s: ExtraStateFacts) -> u32 {
+    let shaped = shape_facts(template, s)
+    let f = if let boxes = s.support { (shaped & ~STURDY_FACES) | sturdy_faces(boxes) } else { shaped }
+    let solid = if let own_rule = s.solid { with_flag(f, SOLID, own_rule) } else { f }
+    return if let burns = s.burns { with_flag(solid, IGNITED_BY_LAVA, burns) } else { solid }
+}
+
+// Whether one of `boxes`, where there are any, reaches out of its block.
+fn goes_out(boxes: List<List<f64>>?) -> bool {
+    let all = boxes else return false
+    return all.any(|a| a[0] < 0.0 or a[1] < 0.0 or a[2] < 0.0 or a[3] > 1.0 or a[4] > 1.0 or a[5] > 1.0)
+}
+
+fn shape_facts(template: u32, s: ExtraStateFacts) -> u32 {
     var f = template
     if let r = s.replaceable {
         f = if r { f | REPLACEABLE } else { f & ~REPLACEABLE }
@@ -4381,7 +5069,7 @@ fn extra_facts(template: u32, s: ExtraStateFacts) -> u32 {
     }
     let boxes = s.collision else return f
     let faces = 63u32
-    f &= ~(SOLID | COLLISION_EMPTY | COLLISION_FULL_BLOCK | COLLISION_TOP_ANY | (faces << STURDY_FULL_SHIFT) | (faces << STURDY_CENTER_SHIFT) | (faces << STURDY_RIGID_SHIFT) | (faces << COLLISION_FACE_SHIFT))
+    f &= ~(SOLID | COLLISION_EMPTY | COLLISION_FULL_BLOCK | COLLISION_TOP_ANY | STURDY_FACES | (faces << COLLISION_FACE_SHIFT))
     if boxes.is_empty() {
         return f | COLLISION_EMPTY
     }
@@ -4403,71 +5091,47 @@ fn extra_facts(template: u32, s: ExtraStateFacts) -> u32 {
     var full_faces: u32 = 0
     for d in 0..6 {
         let bit = 1u32 << u32.wrap(d)
-        if face_covered(boxes, d, 0, 16) {
+        if face_held(boxes, d, FULL) {
             full_faces |= bit
-            f |= (bit << STURDY_FULL_SHIFT) | (bit << COLLISION_FACE_SHIFT)
-        }
-        if face_covered(boxes, d, 6, 10) {
-            f |= bit << STURDY_CENTER_SHIFT
-        }
-        if ring_covered(boxes, d) {
-            f |= bit << STURDY_RIGID_SHIFT
+            f |= bit << COLLISION_FACE_SHIFT
         }
     }
     if full_faces == faces {
         f |= COLLISION_FULL_BLOCK
     }
+    return f | sturdy_faces(boxes)
+}
+
+// Where the sturdy faces are in a state's facts.
+const STURDY_FACES: u32 = (63u32 << STURDY_FULL_SHIFT) | (63u32 << STURDY_CENTER_SHIFT) | (63u32 << STURDY_RIGID_SHIFT)
+
+// The faces of the shape `boxes` that are sturdy, as a state's facts have them.
+fn sturdy_faces(boxes: List<List<f64>>) -> u32 {
+    var f = 0u32
+    for d in 0..6 {
+        let bit = 1u32 << u32.wrap(d)
+        if face_held(boxes, d, FULL) { f |= bit << STURDY_FULL_SHIFT }
+        if face_held(boxes, d, CENTER) { f |= bit << STURDY_CENTER_SHIFT }
+        if face_held(boxes, d, RIGID) { f |= bit << STURDY_RIGID_SHIFT }
+    }
     return f
 }
 
-// Whether `boxes` cover their block's face toward `d` from sixteenth `from` to `to` on both of
-// the face's axes, each sixteenth by its middle.
-fn face_covered(boxes: List<List<f64>>, d: i32, from: i32, to: i32) -> bool {
-    for u in from..to {
-        for v in from..to {
-            if not cell_covered(boxes, d, u, v) {
-                return false
-            }
-        }
-    }
-    return true
+// `SupportType.isSupporting` of the shape `boxes` toward `d` for `support`. `FULL` is
+// `isShapeFullBlock` of the face, which one that goes past the block's isn't.
+fn face_held(boxes: List<List<f64>>, d: i32, support: i32) -> bool {
+    var rects = List<f64>()
+    for b in boxes { face_rect(mut rects, [b[0], b[1], b[2], b[3], b[4], b[5]], d) }
+    if support == FULL and rects.any(|at| at < -1.0e-7 or at > 1.0000001) { return false }
+    return rects_hold(rects, d, support)
 }
 
-// Whether `boxes` cover the ring 2 sixteenths wide round the face toward `d`.
-fn ring_covered(boxes: List<List<f64>>, d: i32) -> bool {
-    for u in 0..16 {
-        for v in 0..16 {
-            if (u < 2 or u >= 14 or v < 2 or v >= 14) and not cell_covered(boxes, d, u, v) {
-                return false
-            }
-        }
-    }
-    return true
-}
-
-// Whether a box touching the face toward `d` covers its sixteenth `u`, `v` there.
-fn cell_covered(boxes: List<List<f64>>, d: i32, u: i32, v: i32) -> bool {
-    let cu = (f64(u) + 0.5) / 16.0
-    let cv = (f64(v) + 0.5) / 16.0
-    // The axis the face is across, and the two along it.
-    let across = if d <= UP { 1usize } else if d <= SOUTH { 2usize } else { 0usize }
-    let (a, b) = if across == 1 { (0usize, 2usize) } else if across == 2 { (0usize, 1usize) } else { (2usize, 1usize) }
-    let positive = d == UP or d == SOUTH or d == EAST
-    for x in boxes {
-        let touches = if positive { x[across] < 1.0 and x[across + 3] >= 1.0 } else { x[across] <= 0.0 and x[across + 3] > 0.0 }
-        if touches and x[a] <= cu and cu <= x[a + 3] and x[b] <= cv and cv <= x[b + 3] {
-            return true
-        }
-    }
-    return false
-}
-
-// A table of how far states are from others, as u32s that wrap, as small signed numbers.
-fn deltas(table: List<u32>) -> List<i16> {
-    var out = List<i16>()
+// A table of how far states are from others, as u32s that wrap, as signed numbers.
+fn deltas(table: List<u32>) -> List<i32> {
+    var out = List<i32>()
     out.reserve(table.len())
     for v in table {
-        out.push(i16.wrap(i32.wrap(v)))
+        out.push(i32.wrap(v))
     }
     return out
 }

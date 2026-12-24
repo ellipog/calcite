@@ -6,6 +6,11 @@
 ///
 /// Reading and writing are one thread's, as vanilla's `IOWorker` has them. Encoding a chunk's NBT,
 /// which takes the time, can be done on any thread first, with `encode_tag`.
+///
+/// With `sync-chunk-writes` off, what's written isn't on the disk till its file is synced. A system
+/// that couldn't put it there says so once, and then has a later sync work. So after the first sync
+/// or close that fails, nothing in the folder counts as saved till the server starts again, `why_lost`,
+/// and the rescue journal, which has it all, stays (CAL-2864, D2665).
 module storage.regions
 
 import nbt.tag.{Accounter, Tag, read_unnamed}
@@ -16,6 +21,9 @@ import world.pos.{ChunkPos}
 
 /// How many region files are kept in the LRU cache.
 pub const KEPT: usize = 64
+
+/// What the line begins with that a region file couldn't be closed or synced as another took its place.
+pub const CLOSE_FAILED: str = "Failed to close region file"
 
 /// Minimum chunk `DataVersion` that doesn't trigger blending (`IOWorker.isOldChunk` /
 /// `DataFixers.BLENDING_VERSION`, 5122 in 26.4).
@@ -86,8 +94,8 @@ pub struct RegionStorage {
     sync_observer: Sender<i64>? = none
     // By region, packed as `ChunkPos.pack` packs one, the one used last first.
     kept: LinkedMap<i64, Kept>
-    // The regions whose file a failed write let go of, `gave_up`.
-    unsynced: Set<i64> = Set<i64>()
+    // Why something written may never reach the disk, the first time, with `sync` off.
+    lost: FsError? = none
     // Single shared staging buffer loaned to each region file during a write batch so open
     // regions do not retain up to KEPT * 2 MiB of idle buffers.
     staging: List<u8>? = none
@@ -210,7 +218,7 @@ impl RegionStorage {
                 err(e) => failed = some(e),
             }
             if let e = failed {
-                self.gave_up(key, file)
+                self.gave_up(key, file, mut lines)
                 fail e
             }
             self.kept.insert_first(key, Kept.Open(file))
@@ -249,7 +257,7 @@ impl RegionStorage {
             }
             self.staging = file.take_staging()
             if let e = failed {
-                self.gave_up(key, file)
+                self.gave_up(key, file, mut lines)
                 fail e
             }
             self.kept.insert_first(key, Kept.Open(file))
@@ -261,34 +269,77 @@ impl RegionStorage {
     }
 
     /// Forces every region file kept open to the disk, as `RegionFileStorage.flush` does
-    /// (CAL-1130): the first that fails is what fails it, after the rest are synced.
+    /// (CAL-1130): the first that fails is what fails it, after the rest are synced. It fails too
+    /// where something written may never reach the disk, `lost`.
     pub fn sync_all(mut self) ! FsError {
+        var keys = List<i64>()
+        for (key, _) in self.kept { keys.push(key) }
         var failed: FsError? = none
-        for (key, kept) in self.kept {
-            match kept {
-                Kept.Open(file) => {
-                    if let observer = mut self.sync_observer { observer.send(key) }
-                    match file.sync() {
-                        ok => {},
-                        err(e) => {
-                            if let first = failed.take() {
-                                failed = some(first)
-                            } else {
-                                failed = some(e)
-                            }
-                        },
-                    }
-                },
-                Kept.Missing => {},
+        for key in keys {
+            match self.sync_region(key) {
+                ok => {},
+                err(e) => if failed == none { failed = some(e) },
             }
         }
+        if let e = self.lost { fail e }
         if let e = failed {
             fail e
         }
     }
 
+    // Forces the region's file to the disk, where it's kept open.
+    fn sync_region(mut self, key: i64) ! FsError {
+        var failed: FsError? = none
+        if let Kept.Open(file) = mut self.kept.find(key) {
+            if let observer = mut self.sync_observer { observer.send(key) }
+            match file.sync() {
+                ok => {},
+                err(e) => failed = some(e),
+            }
+        }
+        if let e = failed {
+            self.lose(e)
+            fail e
+        }
+    }
+
+    /// The regions with something written that may not be on the disk yet, for `sync_late`: none with
+    /// `sync`, as each write was synced by itself, and none once something's lost, as syncing the rest
+    /// doesn't bring it back. One whose file was closed since was synced then.
+    pub fn late(self) -> List<i64> {
+        var out = List<i64>()
+        if self.sync or self.lost != none { return out }
+        for (key, kept) in self.kept {
+            if let Kept.Open(file) = kept {
+                if file.is_late() { out.push(key) }
+            }
+        }
+        return out
+    }
+
+    /// Forces one of the regions `late` gave to the disk, unless it's there by now.
+    pub fn sync_late(mut self, key: i64) ! FsError {
+        if let Kept.Open(file) = self.kept.find(key) {
+            if not file.is_late() { return }
+        }
+        try self.sync_region(key)
+    }
+
+    /// Why something written may never reach the disk, none where nothing is lost: with `sync` off, the
+    /// first sync or close that failed.
+    pub fn why_lost(self) -> FsError? {
+        return self.lost
+    }
+
+    // Something written may never reach the disk. With `sync`, each write was synced by itself, and one
+    // that failed was told as such.
+    fn lose(mut self, why: FsError) {
+        if not self.sync and self.lost == none { self.lost = some(why) }
+    }
+
     /// Closes every region file kept, as `close` does, each padded to whole sectors: the first
-    /// that fails is what fails it, after the rest are closed.
+    /// that fails is what fails it, after the rest are closed. Where that works, something written
+    /// before may still be lost, `why_lost`.
     pub fn close(mut self) ! FsError {
         var failed: FsError? = none
         loop {
@@ -312,6 +363,7 @@ impl RegionStorage {
             }
         }
         if let e = failed {
+            self.lose(e)
             fail e
         }
     }
@@ -346,12 +398,23 @@ impl RegionStorage {
 
     // Lets go of the region's file after a write that failed. Its header in memory has the chunks where
     // they weren't written, and the next write would put that on the disk, so it's opened again instead,
-    // with the disk's. What was written to it before may not be synced yet, so it counts as written then,
-    // and is synced as it's closed (CAL-2963).
-    fn gave_up(mut self, key: i64, file: own RegionFile) {
+    // with the disk's (CAL-2963). What was written to it before may not be synced yet, so with `sync`
+    // off it's synced first: nobody may ask for that region again (CAL-2864).
+    fn gave_up(mut self, key: i64, file: own RegionFile, lines: mut List<Entry>) {
         var gone = file
+        if not self.sync and gone.is_late() {
+            match gone.sync() {
+                ok => {},
+                err(e) => self.told_lost(key, e, mut lines),
+            }
+        }
         gone.let_go()
-        self.unsynced.insert(key)
+    }
+
+    // `lose`, with a line that names the region's file, as what comes of it is another's.
+    fn told_lost(mut self, key: i64, why: FsError, lines: mut List<Entry>) {
+        lines.push(Entry.error("{CLOSE_FAILED} {self.folder}/r.{i32.wrap(key)}.{i32.wrap(key >> 32)}.mca: {why}"))
+        self.lose(why)
     }
 
     // The region file `pos` is in, as `getRegionFile` finds it, taken out to be used and put back
@@ -376,14 +439,14 @@ impl RegionStorage {
         let path = "{self.folder}/r.{region.x}.{region.z}.mca"
         if not create and not is_file(path) {
             self.kept.insert_first(key, Kept.Missing)
-            try self.make_room()
+            self.make_room(mut lines)
             return none
         }
         if not self.dir_ready {
             try make_dir_all(self.folder)
             self.dir_ready = true
         }
-        var file = match RegionFile.open(path, self.folder, mut lines) {
+        let file = match RegionFile.open(path, self.folder, mut lines) {
             ok(f) => f,
             err(FsError.NotFound) => {
                 self.dir_ready = false
@@ -393,12 +456,8 @@ impl RegionStorage {
             },
             err(e) => fail e,
         }
-        if self.unsynced.contains(key) {
-            self.unsynced.remove(key)
-            file.count_written()
-        }
         self.kept.insert_first(key, Kept.Open(file))
-        try self.make_room()
+        self.make_room(mut lines)
         return match self.kept.remove(key) {
             some(Kept.Open(f)) => some(f),
             _ => none,
@@ -406,17 +465,21 @@ impl RegionStorage {
     }
 
     // Drops the region file used longest ago, closing it, once there are more than are kept, as
-    // vanilla drops one once it's put a new one first.
-    fn make_room(mut self) ! FsError {
+    // vanilla drops one once it's put a new one first. Where that fails, vanilla fails the chunk that's
+    // being read or written, which has nothing to do with it; here it's logged, and `lose` (CAL-2864).
+    fn make_room(mut self, lines: mut List<Entry>) {
         if self.kept.len() <= KEPT {
             return
         }
         let entry = self.kept.pop_last() else return
-        let (_, kept) = entry
+        let (key, kept) = entry
         match kept {
             Kept.Open(f) => {
                 var file = f
-                try file.close()
+                match file.close() {
+                    ok => {},
+                    err(e) => self.told_lost(key, e, mut lines),
+                }
             },
             Kept.Missing => {},
         }
