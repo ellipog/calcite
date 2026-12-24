@@ -6,7 +6,7 @@ import jrt.chat_read.{from_json_in}
 import jrt.classes.{BUNGEE_CHAT_COLOR, CHAT_COLOR, GSON_COMPONENT_SERIALIZER_IMPL, ILLEGAL_ARGUMENT_EXCEPTION, LEGACY_COMPONENT_SERIALIZER_IMPL, LEGACY_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL, NO_SUCH_ELEMENT_EXCEPTION, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL}
 import jrt.builder.{append}
 import jrt.component.{BUNGEE_COLORS, CHAT_COLORS, constant, enum_value_of, enum_values, is_link, new_component, node_of}
-import jrt.flattener.{said_runs}
+import jrt.flattener.{said_by}
 import jrt.game.{need}
 import jrt.vm.{Vm, char_text}
 import std.json.{parse}
@@ -259,6 +259,21 @@ enum Code {
     Reset
 }
 
+struct Look {
+    color: i32? = none
+    marks: [bool; 5] = [false; 5]
+}
+
+struct Writing {
+    out: String = String()
+    look: Look = Look()
+    /// The code written last. None is a reset, as nothing comes before the first text either.
+    last: Code? = none
+    /// For each depth, whether a piece turned a decoration off that no text there has had codes for. It stays
+    /// till one has, for the next piece at that depth too.
+    turned_off: List<bool> = []
+}
+
 impl Legacy {
     /// The component in a text with codes.
     pub fn read(self, text: String) -> Node {
@@ -347,42 +362,83 @@ impl Legacy {
 
     /// A component as text with codes. Only what a code can say is left.
     pub fn write(self, n: Node) -> String {
-        var runs: List<(String, Style)> = []
-        n.runs(Style(), mut runs)
-        return self.write_runs(runs)
+        var to = Writing()
+        self.write_piece(n, Look(), 0, mut to)
+        return to.out
     }
 
-    /// Texts with `§` codes for the style each is shown in.
-    pub fn write_runs(self, runs: List<(String, Style)>) -> String {
-        var out = String()
-        var color: i32? = none
-        var marks: [bool; 5] = [false; 5]
-        for (text, style) in runs {
-            let wanted: i32? = if let c = style.color { some(if self.writes_hex { c } else { nearest_color(c) }) } else { none }
-            var loses = false
-            for i in 0usize..5 {
-                loses = loses or (marks[i] and not (style.marks[i] ?? false))
-            }
-            // Nothing turns a decoration off but a color or a reset, which turn them all off.
-            if wanted != color or loses {
-                out.push_str(self.color_code(wanted))
-                marks = [false; 5]
-                color = wanted
-            }
-            for code in 16usize..21 {
-                let i = mark_for(code)
-                if (style.marks[i] ?? false) and not marks[i] {
-                    out.push_str("{self.character}{CODES[code..code + 1]}")
-                    marks[i] = true
-                }
-            }
-            out.push_str(text)
+    fn write_piece(self, n: Node, around: Look, depth: usize, to: mut Writing) {
+        var look = around
+        if n.style.color != none {
+            look.color = n.style.color
         }
-        return out
+        if to.turned_off.len() <= depth {
+            to.turned_off.push(false)
+        }
+        for i in 0usize..5 {
+            if let on = n.style.marks[i] {
+                if look.marks[i] and not on {
+                    to.turned_off[depth] = true
+                }
+                look.marks[i] = on
+            }
+        }
+        let text = n.own_text()
+        if not text.is_empty() {
+            let turned_off = to.turned_off[depth]
+            to.turned_off[depth] = false
+            self.switch(look, turned_off, mut to)
+            to.out.push_str(text)
+        }
+        for e in n.extra {
+            self.write_piece(e, look, depth + 1, mut to)
+        }
     }
 
-    fn color_code(self, color: i32?) -> String {
-        let c = color else return "{self.character}r"
+    // Writes the codes that a text needs after what's there.
+    fn switch(self, look: Look, turned_off: bool, to: mut Writing) {
+        let had = to.look
+        if turned_off and look.color == had.color {
+            self.write_code(none, mut to)
+        }
+        var loses = false
+        for i in 0usize..5 {
+            loses = loses or (had.marks[i] and not look.marks[i])
+        }
+        // Nothing turns a decoration off but a color or a reset, which turn them all off.
+        let is_new = look.color != had.color or loses or to.last == none
+        if is_new {
+            self.write_code(if let c = look.color { some(Code.Color(c)) } else { none }, mut to)
+        }
+        for code in 16usize..21 {
+            let i = mark_for(code)
+            if look.marks[i] and (is_new or not had.marks[i]) {
+                self.write_code(some(Code.Mark(i)), mut to)
+            }
+        }
+        to.look = look
+    }
+
+    // The same one isn't written twice.
+    fn write_code(self, code: Code?, to: mut Writing) {
+        if code == to.last {
+            return
+        }
+        to.last = code
+        match code ?? Code.Reset {
+            Color(c) => to.out.push_str(self.color_code(if self.writes_hex { c } else { nearest_color(c) })),
+            Mark(mark) => {
+                for at in 16usize..21 {
+                    if mark_for(at) == mark {
+                        to.out.push_str("{self.character}{CODES[at..at + 1]}")
+                    }
+                }
+            },
+            Reset => to.out.push_str("{self.character}r"),
+        }
+    }
+
+    fn color_code(self, c: i32) -> String {
         if let name = color_name(c) {
             let i = COLOR_NAMES.position(|n| n == name) ?? 0
             return "{self.character}{CODES[i..i + 1]}"
@@ -523,8 +579,8 @@ pub fn legacy_serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
     let l = try legacy_of(vm, this)
     try need(mut vm, component, "input")
     let flattener = vm.peek_r(this, FLATTENER)
-    let said = try said_runs(mut vm, flattener, component)
-    return vm.new_text(l.write_runs(said))
+    let said = try said_by(mut vm, flattener, component)
+    return vm.new_text(l.write(said))
 }
 
 //@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.flattener(Lnet/kyori/adventure/text/flattener/ComponentFlattener;)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
@@ -568,9 +624,7 @@ fn plain_of(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
     let flattener = try vm.get_r(this, FLATTENER)
     try need(mut vm, component, "component")
     var out = String()
-    for (said, _) in try said_runs(mut vm, flattener, component) {
-        out.push_str(said)
-    }
+    (try said_by(mut vm, flattener, component)).say(mut out)
     return vm.new_text(out)
 }
 

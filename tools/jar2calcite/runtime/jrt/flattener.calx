@@ -4,7 +4,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.chat.{Contents, Node, Style}
 import jrt.classes.{COMPONENT_FLATTENER_IMPL, COMPONENT_FLATTENER_IMPL_BUILDER_IMPL, COMPONENT_FLATTENER_IMPL_NESTED, COMPONENT_FLATTENER_IMPL_RUNS, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, KEYBIND_COMPONENT, OBJECT_ARRAY, OBJECT_COMPONENT, SELECTOR_COMPONENT, STYLE_IMPL, TEXT_COMPONENT, TRANSLATABLE_COMPONENT}
 import jrt.component.{new_component, new_styled, node_of}
-import jrt.data.{Data}
+
 import jrt.game.{need}
 import jrt.game_words.{pieces, words_under}
 import jrt.object.{text_of}
@@ -211,32 +211,62 @@ pub fn nesting_limit(vm: mut Vm, this: Ref, limit: i32) -> Ref ! Thrown {
     return this
 }
 
-// Where what's said goes: a plugin's `FlattenerListener`, or an object of the library's that keeps each text with
-// the style it's shown in.
+// Where what's said goes: a plugin's `FlattenerListener`, or an object of the library's that keeps the texts in
+// their styles, with those a component has in it.
+
+// The piece of what's said so far that's open.
+fn open_piece(n: mut Node, depth: i32, change: fn(mut Node, own Node), to: own Node) {
+    let last = n.extra.len()
+    if depth > 0 and last > 0 {
+        open_piece(mut n.extra[last - 1], depth - 1, change, to)
+    } else {
+        change(mut n, to)
+    }
+}
+
+fn add_piece(n: mut Node, to: own Node) {
+    n.extra.push(to)
+}
+
+fn put_text(n: mut Node, to: own Node) {
+    n.contents = to.contents
+}
+
+fn keep(vm: mut Vm, to: Ref, change: fn(mut Node, own Node), piece: own Node) {
+    let depth = vm.peek_i(to, 0)
+    if let Chat(all) = mut vm.objects[to.page()].value[to.slot()].data {
+        open_piece(mut all.value, depth, change, piece)
+    }
+}
 
 fn opens(vm: mut Vm, to: Ref, style: Style) ! Thrown {
     if vm.class_at(to) != COMPONENT_FLATTENER_IMPL_RUNS {
         let given = new_styled(mut vm, STYLE_IMPL, style.copy())
         try (vm.hooks.push_style)(mut vm, to, given)
+        return
     }
+    keep(mut vm, to, add_piece, Node { contents: Contents.Text(""), style: style.copy() })
+    let depth = vm.peek_i(to, 0)
+    vm.put_i(to, 0, depth + 1)
 }
 
 fn closes(vm: mut Vm, to: Ref, style: Style) ! Thrown {
     if vm.class_at(to) != COMPONENT_FLATTENER_IMPL_RUNS {
         let given = new_styled(mut vm, STYLE_IMPL, style.copy())
         try (vm.hooks.pop_style)(mut vm, to, given)
+        return
     }
+    let depth = vm.peek_i(to, 0)
+    vm.put_i(to, 0, depth - 1)
 }
 
-fn says(vm: mut Vm, to: Ref, text: Ref, whole: Style) ! Thrown {
+fn says(vm: mut Vm, to: Ref, text: Ref) ! Thrown {
     if vm.class_at(to) != COMPONENT_FLATTENER_IMPL_RUNS {
         try (vm.hooks.flat_text)(mut vm, to, text)
         return
     }
-    var all = try node_of(vm, to)
     let said = if text == NULL { String("null") } else { try vm.text(text) }
-    all.extra.push(Node { contents: Contents.Text(said), style: whole.copy() })
-    vm.set_data(to, Data.Chat(Box(all)))
+    keep(mut vm, to, put_text, Node { contents: Contents.Text(said) })
 }
 
 fn walk(vm: mut Vm, this: Ref, n: Node, to: Ref, around: Style, depth: i32, nested: i32) ! Thrown {
@@ -265,7 +295,7 @@ fn say_own(vm: mut Vm, this: Ref, n: Node, to: Ref, whole: Style, depth: i32, ne
     }
     if vm.peek_i(this, KNOWS) & kind != 0 {
         let text = vm.new_text(n.own_text())
-        try says(mut vm, to, text, whole)
+        try says(mut vm, to, text)
         return
     }
     let all = try mappers(vm, this)
@@ -279,7 +309,7 @@ fn say_own(vm: mut Vm, this: Ref, n: Node, to: Ref, whole: Style, depth: i32, ne
         if vm.is_a(component, vm.peek_i(all[i], 0)) {
             if all[i + 1] != NULL {
                 let text = try (vm.hooks.apply)(mut vm, all[i + 1], component)
-                try says(mut vm, to, text, whole)
+                try says(mut vm, to, text)
                 return
             }
             let sink = new_styled(mut vm, COMPONENT_FLATTENER_IMPL_NESTED, whole.copy())
@@ -294,7 +324,7 @@ fn say_own(vm: mut Vm, this: Ref, n: Node, to: Ref, whole: Style, depth: i32, ne
     }
     if unknown != NULL {
         let text = try (vm.hooks.apply)(mut vm, unknown, component)
-        try says(mut vm, to, text, whole)
+        try says(mut vm, to, text)
     }
 }
 
@@ -330,20 +360,15 @@ pub fn flatten(vm: mut Vm, this: Ref, component: Ref, listener: Ref) ! Thrown {
     try begin(mut vm, this, component, listener, Style(), 0, 0)
 }
 
-/// Each text a component says through a flattener, or through Paper's own for null, with the style it's shown in.
-pub fn said_runs(vm: mut Vm, flattener: Ref, component: Ref) -> List<(String, Style)> ! Thrown {
-    var out: List<(String, Style)> = []
+/// The texts a component says through a flattener, or through Paper's own for null, each in its style.
+pub fn said_by(vm: mut Vm, flattener: Ref, component: Ref) -> Node ! Thrown {
     if flattener == NULL {
         let n = try node_of(vm, component)
-        with_words(mut vm, n).runs(Style(), mut out)
-        return out
+        return with_words(mut vm, n)
     }
     let to = new_styled(mut vm, COMPONENT_FLATTENER_IMPL_RUNS, Style())
     try begin(mut vm, flattener, component, to, Style(), 0, 0)
-    for piece in (try node_of(vm, to)).extra {
-        out.push((piece.own_text(), piece.style.copy()))
-    }
-    return out
+    return try node_of(vm, to)
 }
 
 // What a listener that leaves these out does.
