@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The recipe's ID, in any namespace. |
-| `recipe` | `bytes` | An NBT compound with the fields a data pack's recipe has. The result is a whole item stack with any components. An ingredient can be a compound with `calcite:exact`, a list of item stacks, to take only those. |
+| `recipe` | `bytes` | An NBT compound with the fields a data pack's recipe has. The result is a whole item stack with any components. An ingredient can be a compound with `calcite:exact`, a list of item stacks, to take only those. A smithing recipe's result has its base's components too, unless `calcite:copies` is false. |
 
 Returns 0 on success.
 
@@ -208,7 +208,7 @@ Result: `bytes`. An NBT compound with `recipe`, its ID, `result`, the item stack
 
 ## brew_mix_add
 
-Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns each bottle it takes into the result. Mixes come before recipes, in the order they were added, and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix with its ID, and `bad_argument` if it isn't a mix.
+Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns each bottle it takes into the result. Mixes come before recipes, the last one added first. They aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix or a recipe with its ID, and `bad_argument` if it isn't a mix.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
