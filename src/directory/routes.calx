@@ -200,13 +200,16 @@ import plugin.directory_listing.{FieldProblem, NOT_TEXT, characters, field_probl
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
 import server.i18n.{Locale, directory_account_busy, directory_bad_field, directory_bad_request, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
-import std.http.server.{Response}
+import std.http.{Header}
+import std.http.server.{Request, Response}
 import std.json
 import std.json.{Json}
 import std.url.{form_decode}
 
 /// How long, in seconds, a cache may keep keys.json and index.json.
 pub const DOCUMENT_MAX_AGE: i64 = 60
+/// How long a request the service is too busy for is asked to wait, in seconds.
+pub const BUSY_SECONDS: i64 = 10
 /// The most bytes the JSON body of a route other than an upload may have.
 pub const BODY_MAX: usize = 16384
 /// The most bytes a decision with feedback, or the featured shelves, may have.
@@ -748,10 +751,10 @@ pub fn over_limit(over: Over, loc: Locale) -> Response {
     return r.with_header(String("Retry-After"), "{wait}")
 }
 
-/// The answer past one of the service's caps on calls to the sign-in provider and on requests
-/// waiting for the store.
+/// The answer past one of the service's caps on calls to the sign-in provider, on requests
+/// waiting for the store and on long bodies.
 pub fn too_busy(loc: Locale) -> Response {
-    return refusal(503, "busy", directory_service_busy(loc)).with_header(String("Retry-After"), String("10"))
+    return refusal(503, "busy", directory_service_busy(loc, BUSY_SECONDS)).with_header(String("Retry-After"), "{BUSY_SECONDS}")
 }
 
 /// keys.json or index.json, as signed, for caches to keep `DOCUMENT_MAX_AGE` seconds.
@@ -759,16 +762,41 @@ pub fn document(bytes: own List<u8>) -> Response {
     return Response.new(200, String("application/json"), bytes).with_header(String("Cache-Control"), "public, max-age={DOCUMENT_MAX_AGE}").with_header(String("X-Content-Type-Options"), String("nosniff"))
 }
 
-/// A published blob, which never changes, for caches to keep a year.
-pub fn blob(bytes: own List<u8>, id: String, version: String) -> Response {
-    let response = Response.new(200, String("application/octet-stream"), bytes).with_header(String("Cache-Control"), String("private, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+/// The headers of a published blob, which never changes, for its client to keep a year.
+pub fn blob_headers(id: String, version: String) -> List<Header> {
+    var headers = [
+        Header { name: "Content-Type", value: "application/octet-stream" },
+        Header { name: "Cache-Control", value: "private, max-age=31536000, immutable" },
+        Header { name: "X-Content-Type-Options", value: "nosniff" },
+    ].to_list()
     let filename = "{id}-{version}.calcite"
     for c in filename.to_bytes() {
         if not ((c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'.' or c == b'-' or c == b'_') {
-            return response
+            return headers
         }
     }
-    return response.with_header(String("Content-Disposition"), #"attachment; filename="#{filename}""#)
+    headers.push(Header { name: "Content-Disposition", value: #"attachment; filename="#{filename}""# })
+    return headers
+}
+
+/// A published blob from its bytes.
+pub fn blob(bytes: own List<u8>, id: String, version: String) -> Response {
+    return Response { status: 200, headers: blob_headers(id, version), body: bytes }
+}
+
+/// `req` without the headers that ask for a part of a file, or for it only if it changed. Each
+/// blob served counts as a download, so it's always served whole.
+pub fn asking_for_all(req: own Request) -> Request {
+    var all = req
+    var kept: List<Header> = []
+    for h in all.headers {
+        match h.name.to_lower_root() {
+            "range" | "if-range" | "if-none-match" | "if-modified-since" => {},
+            _ => kept.push(h.copy()),
+        }
+    }
+    all.headers = kept
+    return all
 }
 
 /// The answer to `HEAD` of a published blob of `size` bytes: its headers, without its bytes.
