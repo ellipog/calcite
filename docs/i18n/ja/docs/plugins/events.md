@@ -461,13 +461,13 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
-| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_spawn"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | いいえ | `entity`, `world` |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | はい | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | いいえ | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
-| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
+| `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`*, `gone`? |
 | `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | はい | `entity`, `amount`*, `reason` |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
@@ -478,35 +478,37 @@ API 1.4 では画面を開き直さずにボタンを更新できます。`event
 | `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | いいえ | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | はい | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
-| `"explosion_blocks"` | はい | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
+| `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*?, `gone`? |
+| `"explosion_blocks"` | はい | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`?, `gone`? |
 | `"entity_target"` | はい | `entity`, `target`*?, `was`?, `why`? |
-| `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_combust"` | はい | `entity`, `seconds`*, `by`?, `why`, `gone`? |
 | `"entity_interact"` | はい | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | はい | `entity`, `vehicle`, `on`, `asked` |
-| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"vehicle_damage"` | はい | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks`, `gone`? |
 | `"vehicle_move"` | いいえ | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
-| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
+| `"hanging_break"` | はい | `entity`, `cause`, `by`?, `direct`?, `source`?, `item`, `gone`? |
 | `"entity_leash"` | はい | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | はい | `entity`, `owner` |
 | `"creeper_charge"` | はい | `entity`, `bolt`? |
-| `"entity_knockback"` | はい | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
+| `"entity_knockback"` | はい | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`*, `gone`? |
 | `"item_despawn"` | はい | `entity`, `at` |
 | `"item_merge"` | はい | `entity`, `target` |
-| `"potion_splash"` | はい | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
+| `"potion_splash"` | はい | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`?, `gone`? |
 | `"entity_breed"` | はい | `entity`, `mother`, `father`, `breeder`?, `xp`* |
 | `"player_totem"` | いいえ | `player`, `hand`?, `saves`* |
 | `"slime_split"` | はい | `body`, `world`, `count`* |
 | `"stand_swap"` | はい | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
 | `"entity_air"` | はい | `entity`, `had`, `air`* |
 | `"merchant_offer"` | はい | `entity`, `offer`* |
-| `"xp_bottle"` | いいえ | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"xp_bottle"` | いいえ | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`*, `gone`? |
 | `"cloud_apply"` | はい | `entity`, `targets`* |
 | `"entity_moved"` | はい | `entity`, `world`, `from`, `to_world`*, `to`* |
 | `"portal_touch"` | はい | `entity`, `world`, `pos`, `kind` |
 | `"portal_use"` | はい | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
 `"entity_add"`、`"entity_remove"`、`"vehicle_move"`、`"portal_touch"` は、ティックの終わりに、そのティックで起きたことについて発火します。`"entity_remove"` のエンティティはそのときもういないため、`body` を読んでください。`"entity_spawn"` と違い、`"entity_add"` はチャンクと一緒に読み込まれたものや、ほかのディメンションから来たものでも発火します。
+
+ダメージの原因は、イベントがそれを指すときにはもういないことがあります。当たった雪玉、割れたポーション、爆発した TNT などです。そのハンドルで呼び出しても何も見つからないため、何だったかは `gone` を読んでください。
 
 `"entity_air"`、`"vehicle_move"`、`"portal_touch"`、`"player_exhaustion"` は、対象のエンティティごとに毎ティック発火することがあります。これらのハンドラーは短時間で終わるようにしてください。
 
