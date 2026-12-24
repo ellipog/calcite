@@ -931,7 +931,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `button` | `i32` | 否 | 鼠标按键或快捷栏按键。 可选。 |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | 否 | 点击执行的操作。 可选。 |
 | `carried` | `item` | 否 | 光标上的物品堆，为空时省略。 可选。 |
-| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。 可选。 |
+| `inventory` | [`handle:inventory`](README.md#handles) | 否 | 按菜单槽位顺序排列的只读快照，仅在本次回调中有效。`click` 时先是菜单的槽位，然后是玩家的槽位。`closed` 时只有菜单自己的槽位，且仅当玩家可以在菜单中移动物品时才有。 可选。 |
 
 ## block_break_check
 

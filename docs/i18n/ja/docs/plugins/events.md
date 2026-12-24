@@ -389,7 +389,7 @@ API 1.6 の `player_break_result` で `reason = "denied"` かつ `check_failed =
 
 API 1.4 では画面を開き直さずにボタンを更新できます。`events` と `virtual` で `"virtual_menu"` を購読します。`inventory_open_virtual` を呼んだコールバック内で `inventory_track_virtual(inventory, key)` を一度だけ呼び、返された `view` をプレイヤーの UUID と一緒に保存します。別のプレイヤーが同じ `key` を使っても構いません。
 
-`opened` を待ちます。`click` のスナップショットは読み取り専用です。同じプレイヤーのリージョンコールバックで `inventory_edit_virtual(player, view)` と `inventory_set` を使い、`world_write` 権限で上部の `size` スロットだけを変更します。サーバーはウィンドウとカーソル上のスタックを保ったまま変更を一括で適用します。書き込みやコールバックの失敗時には編集を破棄します。`inventory_click` をキャンセルすると所有者にクリックは通知されません。一つのビューで保留できるのは編集か終了のどちらか一件です。サーバーが処理するまで、後続のハンドラーには `STATUS_CONFLICT` が返ります。ハンドラーが失敗したり編集が破棄されたりした場合は、次のハンドラーが再試行できます。
+`opened` を待ちます。`click` のスナップショットは読み取り専用です。同じプレイヤーのリージョンコールバックで `inventory_edit_virtual(player, view)` と `inventory_set` を使い、`world_write` 権限で上部の `size` スロットだけを変更します。サーバーはウィンドウとカーソル上のスタックを保ったまま変更を一括で適用します。書き込みやコールバックの失敗時には編集を破棄します。`inventory_click` をキャンセルすると所有者にクリックは通知されません。`inventory_set_virtual_interactive` でプレイヤーがアイテムを動かせるメニューでは、`click` はアイテムが動いた後に届き、`closed` にもメニューのスロットの内容を持つ `inventory` があります。一つのビューで保留できるのは編集か終了のどちらか一件です。サーバーが処理するまで、後続のハンドラーには `STATUS_CONFLICT` が返ります。ハンドラーが失敗したり編集が破棄されたりした場合は、次のハンドラーが再試行できます。
 
 `inventory_close_virtual(player, view)` でメニューを閉じます。`closed`、`rejected` または再読み込み時にビューを破棄します。切断後は `uuid` しかない場合があります。インベントリのハンドルを次のコールバックに持ち越さないでください。プレイヤーの切断時や `"hot_restart_adopt"` を受け取ったときは、保存したビュー ID を破棄してください。サーバーの再起動後は使えません。
 

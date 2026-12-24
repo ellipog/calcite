@@ -201,12 +201,13 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 ## Virtual containers
 
-A plugin can open a container screen that no block backs, for a menu of buttons. Items in it are only shown: a click never moves anything in the menu or the player's inventory, and closing it puts the cursor back. These calls need `virtual`, and a player in the calling region.
+A plugin can open a container screen that no block backs, for a menu of buttons. Items in it are only shown: a click never moves anything in the menu or the player's inventory, and closing it puts the cursor back, unless the plugin lets players move items in it. These calls need `virtual`, and a player in the calling region.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `inventory_open_virtual(player, menu, title)` | Opens the screen once the call succeeds and returns its inventory, to fill with `inventory_set` in the same call. `menu` is `minecraft:generic_9x1` to `minecraft:generic_9x6` (9 to 54 slots), `minecraft:anvil` (3) or `minecraft:hopper` (5). `title` is a text component. | `unsupported` for another menu. `bad_handle` for something that isn't a menu. `denied` in a `"container_open"` or `"container_close"` handler. `bad_layout` or `bad_argument` for the title. |
 | `inventory_track_virtual(inventory, key)` | In the same call, asks for `"virtual_menu"` events about this screen, and returns its view number. `key` is a number the plugin picks to tell its menus apart. | `bad_argument` for a negative key. `conflict` when it's tracked already. `denied` for another plugin's screen. |
+| `inventory_set_virtual_interactive(inventory, put, take)` | In the same call, once the screen is tracked, lets players put items into some slots and take them out of some. `put` and `take` have a bit for each slot, the lowest for slot 0. | `conflict` when it isn't tracked. `unsupported` for an anvil. `bad_argument` for a bit past the last slot. `denied` for another plugin's screen, or one that's open already. |
 | `inventory_edit_virtual(player, view)` | A copy of the open screen's slots to change with `inventory_set`. They all change together once the call succeeds. | `stale_handle` when that screen isn't open any more. `denied` for another plugin's. `conflict` when an edit or a close is waiting. |
 | `inventory_set_virtual_title(inventory, title)` | Changes the title with such an edit, without closing the screen. | `unsupported` for an anvil or a hopper. `denied` for an inventory that isn't an edit. |
 | `inventory_close_virtual(player, view)` | Closes the screen, if it's still the one open. | As `inventory_edit_virtual`. |
@@ -263,6 +264,8 @@ pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 It requests `commands`, `events`, `persistence`, `virtual` and `world_write`. [Events](events.md#blocks-items-and-inventories) has more on the phases, and on how `"inventory_click"` can stop a click first. A second click sent before the client saw the first one's result isn't passed on: the server resends the screen instead.
+
+To let players keep items in such a screen, call `inventory_set_virtual_interactive` after `inventory_track_virtual`. For the first two rows of a chest, `put` and `take` are both `(1u64 << 18) - 1`, and every other slot stays a button. Items move there as in a chest, and `"virtual_menu"` comes after each click with the slots as it left them. The items in those slots are the plugin's, so save them at each click. Closing the screen gives players back only what's on the cursor, and `closed` has the slots once more.
 
 ## Giving a whole kit
 

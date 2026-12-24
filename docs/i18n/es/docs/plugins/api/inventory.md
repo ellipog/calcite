@@ -257,3 +257,23 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Compuesto NBT con hasta 32 ID y 16 líneas por ID, 256 bytes UTF-8 por línea y 8192 bytes en total. Una lista vacía oculta la descripción. Envía cero bytes para borrar los cambios. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## inventory_set_virtual_interactive
+
+Permite a los jugadores mover objetos en un menú virtual en seguimiento, durante la llamada que lo abre. `put` y `take` tienen un bit por cada ranura, el más bajo para la ranura 0: una ranura puede aceptar objetos, darlos, hacer las dos cosas o quedar bloqueada como un botón, con cualquier clic que acepte un cofre. Sin ningún bit, es un menú de botones, como sin esta llamada. `inventory_click` sigue llegando antes de cada clic y puede cancelarlo. Después `virtual_menu` envía `click` cuando los objetos ya se han movido, también si el clic no movió nada, y `closed` con lo que había en las ranuras. Esos objetos son del plugin, así que debe guardarlos en cada clic: al cerrar el menú solo se devuelve lo que lleva el cursor. `conflict` para un menú sin seguimiento, `unsupported` para un yunque, `bad_argument` para un bit más allá de la última ranura y `denied` para el menú de otro plugin o uno que ya está abierto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | El inventario devuelto por `inventory_open_virtual`. |
+| `put` | `u64` | Las ranuras en las que los jugadores pueden poner objetos. |
+| `take` | `u64` | Las ranuras de las que los jugadores pueden sacar objetos. |
+
+Devuelve 0 si la operación se completa correctamente.
