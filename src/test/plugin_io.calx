@@ -10,7 +10,7 @@ module test.plugin_io
 
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_NET_HTTP, CAP_SOCKETS, CAP_SQLITE, CAP_UDP_LISTEN, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
-    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, HANDLE_ASYNC_OP, HANDLE_PLAYER, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
+    FN_ASYNC_FILE, FN_ASYNC_HTTP, FN_ASYNC_SOCKET, FN_ASYNC_SQL, FN_ASYNC_UDP_LISTEN, HANDLE_ASYNC_OP, HANDLE_PLAYER, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
     STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
     CtxToken, check_call,
 }
@@ -126,6 +126,11 @@ fn checks(dir: String) {
     check(io.socket(mut none_q, String("homes"), SOCKET_KIND_UDP, String("example.com:53"), 1).0 == STATUS_BAD_ARGUMENT, String("UDP to a name, which would be looked up on the tick"))
     check(io.socket(mut none_q, String("homes"), SOCKET_KIND_WEBSOCKET, String("http://x/"), 1).0 == STATUS_BAD_ARGUMENT, String("a WebSocket that isn't ws://"))
     check(io.socket(mut none_q, String("homes"), 9, String("x:1"), 1).0 == STATUS_BAD_ARGUMENT, String("a socket kind there isn't"))
+    // `[` and `]` stand for the lines around a certificate.
+    for address in ["nope", "x:0", "x:1\n", "x:1\nnot a certificate", "x:1\n[*]", "x:1\n[]", "x:1\n[MAA=", "x:1\n[MAA=]and more"] {
+        let given = address.replace("[", "-----BEGIN CERTIFICATE-----\n").replace("]", "\n-----END CERTIFICATE-----\n")
+        same(io.socket(mut none_q, String("homes"), SOCKET_KIND_TLS, given, 1).0, STATUS_BAD_ARGUMENT, "a TLS address with no host or no certificates")
+    }
     check(io.http(mut none_q, String("homes"), [1, 2], 1).0 == STATUS_BAD_ARGUMENT, String("a request that isn't NBT"))
     check(io.sql(mut none_q, String("homes"), String("  "), [], 1).0 == STATUS_BAD_ARGUMENT, String("an empty statement"))
 
@@ -812,13 +817,58 @@ fn refused_handshake(r: mut Runner, srv: mut Server, what: str) {
     check(got.contains("ok:0b") and got.contains("the TLS handshake failed"), "{what}: the HTTPS request failed in the TLS handshake: {r.seen}")
 }
 
+// Has `r` open a TLS socket and send on it at once, to a server that sends the same back and closes:
+// what the plugin got of it.
+fn over_tls(r: mut Runner, server: Net, address: String, what: str) -> List<String> {
+    let op = r.ops.len()
+    let before = r.seen.len()
+    r.live(Act.Socket(SOCKET_KIND_TLS, address.copy()))
+    r.live(Act.Send(op, "echo".to_bytes()))
+    var mine = List<String>()
+    let start = unsafe { Instant.now() }
+    while mine.is_empty() or not mine[mine.len() - 1].contains("ok:0b") {
+        check(unsafe { Instant.now() }.nanos_since(start) < 20000000000, "{what}: it goes on: {mine}")
+        var events = List<Event>()
+        server.poll(1, mut events)
+        for e in events {
+            if let Event.Received(c) = e {
+                var bytes = List<u8>()
+                _ = server.read(c, mut bytes)
+                server.write(c, bytes)
+                server.close(c)
+            }
+        }
+        server.flush()
+        r.live(Act.Cut)
+        mine = List<String>()
+        for i in before..r.seen.len() {
+            if r.seen[i].starts_with("op {op} cb ") { mine.push(r.seen[i].copy()) }
+        }
+    }
+    return mine
+}
+
+fn echoed_over_tls(r: mut Runner, server: Net, address: String, what: str) {
+    let got = over_tls(mut r, server, address, what)
+    check(got.len() == 3, "{what}: it's open, the echo and the end: {got}")
+    // TLS 1.3 is all std.net's servers speak. A system that doesn't say has 0.
+    check(got[0].contains("ok:1b") and (got[0].contains("version:772") or got[0].contains("version:0")) and got[0].contains("certificates:[[B;48B,"), "{what}: what was agreed: {got[0]}")
+    check(got[1].contains("data:[B;101B,99B,104B,111B]"), "{what}: the echo: {got[1]}")
+    check(got[2].contains("the connection is closed"), "{what}: the end: {got[2]}")
+}
+
+fn refused_over_tls(r: mut Runner, server: Net, address: String, what: str) {
+    let got = over_tls(mut r, server, address, what)
+    check(got.len() == 1 and got[0].contains("the TLS handshake failed"), "{what}: nothing but why: {got}")
+}
+
 fn recorded_and_replayed(dir: String) {
     let plugins = path.join(dir.copy(), "plugins")
     var r = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
     // HTTPS requests trust `root_pem`, `served`'s certificate, in place of the system's roots.
     let (root_pem, served) = self_signed()
-    let (_, stranger) = self_signed()
-    r.io.set_trust_for_test([root_pem])
+    let (strange_pem, stranger) = self_signed()
+    r.io.set_trust_for_test([root_pem.copy()])
 
     // Files: written whole, appended, read, listed, removed, and read once gone.
     r.live(Act.File(FILE_OP_WRITE, String("notes/a.txt"), "hello".to_bytes()))
@@ -1008,6 +1058,17 @@ fn recorded_and_replayed(dir: String) {
     // own tape, so the replay below doesn't see it.
     var plain = Runner { io: AsyncIo.new(plugins.copy(), false), tape: MemoryTape.recording(), ops: [], script: [], seen: [] }
     refused_handshake(mut plain, mut trusted_srv, "a driver without the roots")
+
+    // TLS for a protocol of the plugin's own. The certificate is always checked: against the
+    // system's, or against those the plugin gives with the address, and those only.
+    let secure = Net.new()!
+    let secure_port = secure.listen_tls(String("127.0.0.1"), 0, served)!
+    let place = "127.0.0.1:{secure_port}"
+    echoed_over_tls(mut r, secure, place, "a TLS socket")
+    refused_over_tls(mut plain, secure, place, "one without the roots")
+    echoed_over_tls(mut plain, secure, "{place}\n{root_pem}", "one with the server's certificate")
+    refused_over_tls(mut plain, secure, "{place}\n{strange_pem}", "one with another's")
+    refused_over_tls(mut r, secure, "{place}\n{strange_pem}", "one with another's in place of the roots")
     plain.io.stop()
     trusted_srv.shutdown(1000)
     ws_srv.shutdown(1000)
