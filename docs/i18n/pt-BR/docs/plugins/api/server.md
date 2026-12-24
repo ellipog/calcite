@@ -320,3 +320,17 @@ int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* ou
 | `refresh` | `bool` | Se deve procurar os pacotes de novo antes, como o `/datapack list` faz. Só é possível no escopo do servidor; nos outros dá `wrong_scope`. Um pacote que sumiu fica desativado, e nada mais muda até a próxima recarga. |
 
 Resultado: `bytes`. Os pacotes, um compound NBT.
+
+## server_time_zone
+
+O nome do fuso horário da máquina do servidor no banco de dados tz, como `Europe/Oslo`. É para um plugin que mostra uma hora do dia ou espera por uma. A diferença para o UTC muda ao longo do ano, então consulte-a para o momento em questão. É `UTC` quando a máquina não informa. Ele é lido quando o servidor inicia e gravado no log de entrada, então `--replay` dá o mesmo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.23 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. O nome, como `Europe/Oslo`.

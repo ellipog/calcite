@@ -62,6 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
 | `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
+| `server_time_zone` | Namnet på tidszonen som serverns maskin är i, så som tz-databasen har det, till exempel `Europe/Oslo`. `UTC` när maskinen inte säger något. | |
 | `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
 | `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent eller behörigheten inte är en giltig nod. |
 | `server_protocol` | Protokollversionen som servern talar. | |

@@ -4176,6 +4176,14 @@ int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t f
     return t->command_check(t->host, ctx, from_ptr, from_len, line_ptr, line_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 670u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_time_zone) + sizeof(t->server_time_zone) || t->server_time_zone == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_time_zone(t->host, ctx, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 700u || (size_t)t->struct_size < offsetof(CalciteHostV1, brew_mix_add) + sizeof(t->brew_mix_add) || t->brew_mix_add == NULL) {

@@ -2573,7 +2573,9 @@ typedef struct CalciteHostV1 {
     void* reserved_642[18];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_662[38];
+    void* reserved_662[8];
+    int32_t (*server_time_zone)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_671[29];
     int32_t (*brew_mix_add)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
     int32_t (*brew_mix_remove)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
     int32_t (*brew_mix_reset)(void* host, uint64_t ctx);
@@ -4976,6 +4978,13 @@ CALCITE_V1_IMPORT("command_turn") int32_t calcite_v1_command_turn(uint64_t ctx, 
  * told. (ID 661)
  */
 CALCITE_V1_IMPORT("command_check") int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* The name of the time zone the server's machine is in, as the tz database has it, such as
+ * `Europe/Oslo`. It's for a plugin that shows a time of day or waits for one. How far the zone is
+ * ahead of UTC changes over the year, so look that up for the moment it's about. The name is `UTC`
+ * where the machine doesn't say. It's read as the server starts and recorded in the input log, so
+ * `--replay` gives the same one. (ID 670)
+ */
+CALCITE_V1_IMPORT("server_time_zone") int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns
  * each bottle it takes into the result. Mixes come before recipes, the last one added first. They
  * aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there
