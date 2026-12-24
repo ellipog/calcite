@@ -5,7 +5,7 @@ import jrt.classes.{CLASS_CAST_EXCEPTION, CLASS_NOT_FOUND_EXCEPTION, CONSTRUCTOR
 import jrt.data.{Data}
 import jrt.generics.{type_parameters, type_text}
 import jrt.lang.{all_constants}
-import jrt.members.{construct, field_info, left_out, method_info, own_constructors, own_fields, own_methods}
+import jrt.members.{construct, field_info, fields_called, left_out, method_info, methods_called, own_constructors, own_fields, own_methods}
 import jrt.meta.{types_of}
 import jrt.mirrors.{ABSTRACT, ANNOTATION, FINAL, INTERFACE, PUBLIC, STATIC, SYNTHETIC, array_depth, check_use, class_array, class_flags, class_of_type, elements, flag_words, interfaces_of, is_primitive_name, member_class, member_name, member_type, notes_of, number_of, outer_of, slashed, type_name, type_of}
 import jrt.sources.{callers, class_seen, number_of_loader}
@@ -469,23 +469,24 @@ pub fn get_constructors(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return vm.new_array_of(CONSTRUCTOR_ARRAY, out)
 }
 
-// The public fields of a class: its own, then its interfaces' and then its parent's.
-fn public_fields(vm: mut Vm, class: i32, seen: mut List<i32>, out: mut List<Ref>) ! Thrown {
+// The public fields of a class: its own, then its interfaces' and then its parent's. Only those called
+// `wanted`, if that's not empty.
+fn public_fields(vm: mut Vm, class: i32, wanted: String, seen: mut List<i32>, out: mut List<Ref>) ! Thrown {
     if seen.contains(class) {
         return
     }
     seen.push(class)
-    for f in try own_fields(mut vm, class) {
+    for f in try fields_called(mut vm, class, wanted) {
         if (try field_info(mut vm, f)).flags & PUBLIC != 0 {
             out.push(f)
         }
     }
     for i in interfaces_of(mut vm, class) {
-        try public_fields(mut vm, i, mut seen, mut out)
+        try public_fields(mut vm, i, wanted, mut seen, mut out)
     }
     let parent = vm.classes[usize.wrap(class)].parent
     if parent >= 0 and not vm.classes[usize.wrap(class)].is_interface {
-        try public_fields(mut vm, parent, mut seen, mut out)
+        try public_fields(mut vm, parent, wanted, mut seen, mut out)
     }
 }
 
@@ -494,7 +495,7 @@ pub fn get_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     var seen: List<i32> = []
     var out: List<Ref> = []
     let class = try number_of(vm, this)
-    try public_fields(mut vm, class, mut seen, mut out)
+    try public_fields(mut vm, class, "", mut seen, mut out)
     return vm.new_array_of(FIELD_ARRAY, out)
 }
 
@@ -503,20 +504,25 @@ pub fn get_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 /// Two with the same name and parameters are both there if they give different types, as a method and
 /// the one the compiler adds for the type it overrides do.
 pub fn public_methods(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
+    return try public_called(mut vm, class, "")
+}
+
+// Those of them that are called `wanted`, or all of them if that's empty.
+fn public_called(vm: mut Vm, class: i32, wanted: String) -> List<Ref> ! Thrown {
     var out: List<Ref> = []
-    for m in try own_methods(mut vm, class) {
+    for m in try methods_called(mut vm, class, wanted) {
         if (try method_info(mut vm, m)).flags & PUBLIC != 0 {
             out.push(m)
         }
     }
     let parent = vm.classes[usize.wrap(class)].parent
     if parent >= 0 and not vm.classes[usize.wrap(class)].is_interface {
-        for m in try public_methods(mut vm, parent) {
+        for m in try public_called(mut vm, parent, wanted) {
             try add_method(vm, mut out, m)
         }
     }
     for i in interfaces_of(mut vm, class) {
-        for m in try public_methods(mut vm, i) {
+        for m in try public_called(mut vm, i, wanted) {
             if (try method_info(mut vm, m)).flags & STATIC == 0 {
                 try add_method(vm, mut out, m)
             }
@@ -566,7 +572,8 @@ fn field_called(vm: mut Vm, all: List<Ref>, name: Ref) -> Ref ! Thrown {
 //@ java/lang/Class.getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
 pub fn get_declared_field(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let class = try number_of(vm, this)
-    let all = try own_fields(mut vm, class)
+    let wanted = try vm.text(name)
+    let all = try fields_called(mut vm, class, wanted)
     return try field_called(mut vm, all, name)
 }
 
@@ -575,7 +582,8 @@ pub fn get_field(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     var seen: List<i32> = []
     var all: List<Ref> = []
     let class = try number_of(vm, this)
-    try public_fields(mut vm, class, mut seen, mut all)
+    let wanted = try vm.text(name)
+    try public_fields(mut vm, class, wanted, mut seen, mut all)
     return try field_called(mut vm, all, name)
 }
 
@@ -625,11 +633,11 @@ fn method_called(vm: mut Vm, class: i32, all: List<Ref>, name: String, types: Re
 pub fn get_declared_method(vm: mut Vm, this: Ref, name: Ref, types: Ref) -> Ref ! Thrown {
     let class = try number_of(vm, this)
     let wanted = try vm.text(name)
-    var all = try own_methods(mut vm, class)
+    var all = try methods_called(mut vm, class, wanted)
     // The library has a method once, on the interface, where Paper's class below it has its own:
     // `CraftServer.getCommandMap()`, which command libraries ask for, is `Server`'s here.
     if class < FIRST_PLUGIN_CLASS and not vm.classes[usize.wrap(class)].is_interface {
-        for m in try public_methods(mut vm, class) {
+        for m in try public_called(mut vm, class, wanted) {
             let of = try member_class(vm, m)
             if vm.classes[usize.wrap(of)].is_interface {
                 try add_method(vm, mut all, m)
@@ -643,7 +651,7 @@ pub fn get_declared_method(vm: mut Vm, this: Ref, name: Ref, types: Ref) -> Ref 
 pub fn get_method(vm: mut Vm, this: Ref, name: Ref, types: Ref) -> Ref ! Thrown {
     let class = try number_of(vm, this)
     let wanted = try vm.text(name)
-    let all = try public_methods(mut vm, class)
+    let all = try public_called(mut vm, class, wanted)
     return try method_called(mut vm, class, all, wanted, types)
 }
 
