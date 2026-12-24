@@ -21,7 +21,7 @@ import tools.jar2calcite.classfile.{ClassFile, Const}
 //   library's whole context, `hashAdvanced` and the like, stays as it was and throws as it's called.
 // - Bouncy Castle's Argon2, which is Java and works as it is, but a hash with 64 MiB takes longer converted than a plugin
 //   may take for a call. Its method that makes the hash asks the one in Calx too.
-// - BCrypt of at.favre.lib's, Bouncy Castle's and jBCrypt, for the same reason.
+// - BCrypt of at.favre.lib's, Bouncy Castle's and jBCrypt, for the same reason, and Bouncy Castle's PBKDF2.
 
 // And one that Paper does itself as it loads a plugin: Bukkit had a `Consumer` of its own before Java's took its place,
 // and a call of the API that has the old one in its parameters is the one with Java's.
@@ -32,6 +32,7 @@ const HASHES: str = "argon2/BaseArgon2"
 const KINDS: str = "argon2/Argon2Factory$Argon2Types"
 const GENERATES: str = "crypto/generators/Argon2BytesGenerator"
 const BLOWFISH: [str; 3] = ["crypto/bcrypt/BCryptOpenBSDProtocol", "crypto/generators/BCrypt", "bcrypt/BCrypt"]
+const STRETCHES: str = "crypto/generators/PKCS5S2ParametersGenerator"
 
 const NOP: u8 = 0x00
 const ACONST_NULL: u8 = 0x01
@@ -55,6 +56,7 @@ const ASTORE: u8 = 0x3A
 const ASTORE_2: u8 = 0x4D
 const ASTORE_3: u8 = 0x4E
 const AASTORE: u8 = 0x53
+const POP: u8 = 0x57
 const DUP: u8 = 0x59
 const IADD: u8 = 0x60
 const IMUL: u8 = 0x68
@@ -101,6 +103,10 @@ pub fn rewritten(given: own ClassFile) -> ClassFile {
     }
     if BLOWFISH.any(|n| c.name.ends_with(n)) {
         return with_its_blowfish(c)
+    }
+    if c.name.ends_with(STRETCHES) {
+        let its = c.name.trim_suffix("generators/PKCS5S2ParametersGenerator").copy()
+        return stretching_here(c, its)
     }
     return c
 }
@@ -348,6 +354,38 @@ fn with_its_blowfish(c: own ClassFile) -> ClassFile {
         return with_code(c, i, w, 5)
     }
     return c
+}
+
+// `calcite.Pbkdf2` makes the key where it knows the hash, and else what's there does.
+fn stretching_here(c: own ClassFile, its: String) -> ClassFile {
+    let i = c.find_method("generateDerivedKey", "(I)[B") else return c
+    let mac = "{its}Mac"
+    let had = c.methods[i].code.copy() else return c
+    if not had.handlers.is_empty() or not c.fields.any(|f| f.name == "hMac" and f.desc == "L{mac};") {
+        return c
+    }
+    let base = c.name.copy()
+    var w = Writer { consts: c.consts.value.copy() }
+    w.op([ALOAD_0])
+    w.call(GETFIELD, base, "hMac", "L{mac};")
+    w.call(INVOKEINTERFACE, mac, "getAlgorithmName", "()Ljava/lang/String;")
+    for (name, desc) in [("password", "[B"), ("salt", "[B"), ("iterationCount", "I")] {
+        w.op([ALOAD_0])
+        w.call(GETFIELD, base, name, desc)
+    }
+    w.op([ILOAD_1])
+    w.call(INVOKESTATIC, "calcite/Pbkdf2", "raw", "(Ljava/lang/String;[B[BII)[B")
+    w.op([DUP])
+    let without = w.jump(IFNULL)
+    w.op([ARETURN])
+    w.land(without)
+    w.op([POP])
+    // A `tableswitch` counts from a multiple of four.
+    while w.bytes.len() % 4 != 0 {
+        w.op([NOP])
+    }
+    w.op(had.bytes)
+    return with_code(c, i, w, 0)
 }
 
 // `return chain.proceed(chain.request())`.

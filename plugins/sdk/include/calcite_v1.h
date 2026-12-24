@@ -871,6 +871,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_INVENTORY_SLOT_CHANGE 197u
 #define CALCITE_V1_EVENT_CONTAINER_CLOSING 200u
 #define CALCITE_V1_EVENT_PLAYER_OP_CHANGE 215u
+#define CALCITE_V1_EVENT_PLAYER_ARRIVING 216u
 #define CALCITE_V1_EVENT_ENTITY_ACT 220u
 #define CALCITE_V1_EVENT_ENTITY_GO 221u
 #define CALCITE_V1_EVENT_PLAYER_STATISTIC 222u
@@ -2660,7 +2661,9 @@ typedef struct CalciteHostV1 {
     int32_t (*console_send)(void* host, uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
     int32_t (*permission_nodes)(void* host, uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
     int32_t (*part_running)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
-    void* reserved_654[6];
+    int32_t (*async_hash)(void* host, uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+    int32_t (*guards_logins)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+    void* reserved_656[4];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -5223,6 +5226,19 @@ CALCITE_V1_IMPORT("permission_nodes") int32_t calcite_v1_permission_nodes(uint64
  * that's another. An empty name ends that, and each call begins with none. (ID 653)
  */
 CALCITE_V1_IMPORT("part_running") int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+/* Hashes a password off the tick, as storing and checking one should take long: with Argon2,
+ * BCrypt or PBKDF2. A few hashes run at the same time, with 256 MiB of memory together, and the
+ * others wait their turn. `bad_argument` for a request that can't be read or asks for more than
+ * one hash may cost. In net scope, only the auth provider's login callback and a translator
+ * plugin's login `frame` calls (excluding `closed` and `accepted`) may start one. (ID 654)
+ */
+CALCITE_V1_IMPORT("async_hash") int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
+/* Says that the plugin checks who may play, as one does that asks players for a password, or that
+ * it doesn't any more. When a plugin that said so goes off, for its faults or by saying so itself,
+ * the log and the operators are told that logins aren't checked, or which other plugin still does.
+ * A new version says it again as it loads. (ID 655)
+ */
+CALCITE_V1_IMPORT("guards_logins") int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
