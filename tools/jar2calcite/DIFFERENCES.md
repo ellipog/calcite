@@ -126,6 +126,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | InteractiveChat's add-on for DiscordSRV asks its author's site which libraries to download. | They aren't there, so what needs them fails. The converter asks no such site. | A list in the plugin's jar, or the jars themselves given with `--libraries`. |
 | A plugin with `libraries` in its `plugin.yml`, as DonateCase, has `Loading 4 libraries... please wait` in the log as it's loaded, and a `Loaded library` line for each. | The converter has put them in the bundle, so nothing is loaded and nothing is said of it. | Nothing: no library is downloaded as the server starts. |
 | libby finds out what a library needs as the server starts, with a jar of Maven's resolver it downloads. | It gets what the converter found when the plugin was converted. For a library the converter didn't look at, the log names it and nothing more is loaded for it. | Nothing: a converted plugin can't run a jar it downloads. |
+| A plugin that downloads a library whose version ends in `-SNAPSHOT` has the newest build at each start. | It has the build there was when it was converted, which the converter names. Once there's a newer one, the plugin goes on with the classes it has or doesn't find them, and the log says so. | Converting it again. |
 
 ## Databases
 
