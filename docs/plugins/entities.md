@@ -296,7 +296,8 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | --- | --- |
 | Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set. |
 | Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
-| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
+| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. `size`, how wide and how high it is, two floats, which holds until something of it that decides its size changes; an empty list goes back to its usual size. Only to look at: `controller`, who steers it. |
+| Mobs | Only to look at: `seats`, where those riding it are held before it turns, a list of three doubles for each. |
 | Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw` and `head_yaw`, where its body and its head face. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
 | Mobs | `aware`, 0 so that it does nothing by itself, though it still falls and is pushed. `aggressive`, whether it looks ready to attack. `idle_ticks`, how long it has had no player near, after which it can despawn. `burns_in_day`, whether daylight burns it. `raid_ticks_outside`, how long it has been away from its raid. Only to look at: `stays_in_peaceful`. `floats`, `opens_doors` and `passes_doors`, whether its paths go through water, shut doors and open ones. |
 | Horses and the like | `rearing`. `most_temper`, how high its temper goes, 100 or 30 for a llama. |
@@ -333,7 +334,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Raiders | `celebrating`. |
 | Evokers, illusioners | `spell`: 0 none, 1 vexes, 2 fangs, 3 wololo, 4 vanishing, 5 blindness. An evoker has `wololo` too, the sheep it means to turn red. |
 | Witches | `drinking`, and `using_ticks`, how long until its potion is empty. |
-| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. |
+| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. Only to look at: `head_turns`, which way the two side heads face and then how far down, four floats. |
 | Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
 | Items | `mob_pickup`, 0 to keep mobs from picking it up. |
 | Falling blocks | `expires`, 0 to let it fall for as long as it takes. |

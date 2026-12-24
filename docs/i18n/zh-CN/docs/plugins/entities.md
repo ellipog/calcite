@@ -296,7 +296,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- |
 | 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值。 |
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
-| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
+| 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它。 |
+| 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。 |
 | 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
 | 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
@@ -333,7 +334,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 袭击者 | `celebrating`。 |
 | 唤魔者、幻术师 | `spell`：0 无，1 恼鬼，2 尖牙，3 wololo，4 消失，5 失明。唤魔者还有 `wololo`，它想染红的绵羊。 |
 | 女巫 | `drinking`；以及 `using_ticks`，喝完药水前的时间。 |
-| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。 |
+| 凋灵 | `head_0`、`head_1` 和 `head_2`，每个头的目标，中间的在先。 只能查看：`head_turns`，两侧的头朝向哪里，然后是向下多少，四个 float。 |
 | 盔甲架 | `moves`，为 0 时停在原处。`ticks_itself`，为 0 时它不会发生任何变化。 |
 | 物品 | `mob_pickup`，为 0 时生物不能捡起它。 |
 | 下落的方块 | `expires`，为 0 时可以一直下落。 |

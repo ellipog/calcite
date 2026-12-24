@@ -128,6 +128,7 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | A menu that a plugin runs itself with packets, as the library InvUI does, holds back what the server sends of the player's own inventory. | Those packets go out all the same. In a window with a lower half of its own, an item that comes to the player shows there until the plugin sends that slot again. | Letting plugins hold back `container_set_slot` and `container_set_content`, which the server counts on having arrived (CAL-2072). |
 | In such a menu, scrolling over a bundle picks the item that comes out of it next. | The first one always does. | An item in the library that keeps which one is picked. |
 | An entity a plugin makes with `new` keeps the number it was made with when it's put into a world. | It has a number of its own from 1,500,000,000 on for as long as it's only the plugin's, which is what its packets say. Put into a world, it gets another one from the server, and `getId()` says that one from then on. | Letting a plugin name the number of an entity it brings into a world. |
+| A plugin can say from how far an entity is seen, by the tracker the server keeps of it. | Each is seen as far as its type is. MagmaGuy's models say in the log that they can't, and are shown to that distance. | A word of the server's for how far an entity is seen, and the tracker's own members in the library, which plugins look for by their types. |
 
 ## Connections and their packets
 
