@@ -3157,6 +3157,106 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 | `was` | `i32` | nei | @@ to be translated |
 | `now` | `i32` | nei | @@ to be translated |
 
+## piglin_barter
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 204 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+| `item` | `item` | nei | @@ to be translated |
+| `items` | `list:item` | ja | @@ to be translated |
+
+## player_trade
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 205 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | @@ to be translated |
+| `merchant` | [`handle:entity`](README.md#handles) | nei | @@ to be translated Valgfritt. |
+| `offer` | `nbt` | ja | @@ to be translated |
+| `gives_xp` | `bool` | ja | @@ to be translated |
+| `counts` | `bool` | ja | @@ to be translated |
+
+## player_spawn_set
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 206 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | @@ to be translated |
+| `why` | `str` | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | ja | @@ to be translated |
+| `to` | `vec3` | ja | @@ to be translated |
+| `yaw` | `f32` | ja | @@ to be translated |
+| `pitch` | `f32` | ja | @@ to be translated |
+| `forced` | `bool` | ja | @@ to be translated |
+| `tells` | `bool` | ja | @@ to be translated |
+| `message` | `text` | ja | @@ to be translated |
+
+## vehicle_meet
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 207 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | nei | @@ to be translated Valgfritt. |
+| `pos` | `block_pos` | nei | @@ to be translated Valgfritt. |
+| `motion` | `vec3` | nei | @@ to be translated Valgfritt. |
+| `boards` | `bool` | nei | @@ to be translated |
+
+## mob_move
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 208 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+| `from` | `vec3` | nei | @@ to be translated |
+| `to` | `vec3` | ja | @@ to be translated |
+| `from_yaw` | `f32` | nei | @@ to be translated |
+| `from_pitch` | `f32` | nei | @@ to be translated |
+| `yaw` | `f32` | ja | @@ to be translated |
+| `pitch` | `f32` | ja | @@ to be translated |
+
+## vehicle_tick
+
+@@ to be translated
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 209 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nei | @@ to be translated |
+
 ## player_join_place
 
 Hvor en spiller som er på vei inn, kommer inn i spillet, før chunkene der er lastet. De er ikke pålogget ennå, men håndtaket gir navnet og UUID-en deres så lenge. Den utløses ikke for en spiller som en varm omstart tok med seg.

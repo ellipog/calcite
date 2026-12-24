@@ -3157,6 +3157,106 @@ One of a player's statistics was counted up in their last tick, but for how long
 | `was` | `i32` | no | How many it was. |
 | `now` | `i32` | no | How many it is. |
 
+## piglin_barter
+
+A piglin is about to throw what it gives for an item it was given. Cancelling keeps it from giving anything, and the item is gone.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 204 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The piglin. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `item` | `item` | no | What it was given. |
+| `items` | `list:item` | yes | What it gives for it. |
+
+## player_trade
+
+A player is about to take what a trade gives in a merchant's menu, asked for each time it's traded, also where they take it as often as they can pay for. Cancelling leaves the trade and what they pay as they are.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 205 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `merchant` | [`handle:entity`](README.md#handles) | no | The villager or the wandering trader, left out where it's a plugin's own merchant. Optional. |
+| `offer` | `nbt` | yes | The trade, as a villager saves it. Another one in its place says what's taken in payment, not what's given. |
+| `gives_xp` | `bool` | yes | Whether it gives experience, to the merchant too. |
+| `counts` | `bool` | yes | Whether the trade counts as used. |
+
+## player_spawn_set
+
+A player's spawn point is about to be set, by a bed, a respawn anchor or `/spawnpoint`. Cancelling leaves it where it was.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 206 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `why` | `str` | no | What sets it: `bed`, `anchor` or `command`. |
+| `world` | [`handle:world`](README.md#handles) | yes | The world it's in. |
+| `to` | `vec3` | yes | The block. |
+| `yaw` | `f32` | yes | The yaw they spawn with. |
+| `pitch` | `f32` | yes | The pitch they spawn with. |
+| `forced` | `bool` | yes | Whether they spawn there without a bed or an anchor. |
+| `tells` | `bool` | yes | Whether they're told. |
+| `message` | `text` | yes | What they're told. |
+
+## vehicle_meet
+
+A boat or a minecart ran into an entity in the last tick, an entity ran into it, or it ran into a block. Asked in every tick they meet. Cancelling keeps the two from pushing each other in the next tick, and what a minecart would take in from boarding, which waits for the answer. A block can't be let through.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 207 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The boat or the minecart. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `other` | [`handle:entity`](README.md#handles) | no | The other entity, a player too. Optional. |
+| `pos` | `block_pos` | no | The block, where it's one. Optional. |
+| `motion` | `vec3` | no | How it moved as it ran into the block. Optional. |
+| `boards` | `bool` | no | Whether the other entity would board it. |
+
+## mob_move
+
+A mob or an armor stand moved or turned in the last tick. Cancelling puts it back where it was. A plugin that listens to it hears of every mob that moves in every tick, so it costs time.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 208 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or the armor stand. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `from` | `vec3` | no | Where it was. |
+| `to` | `vec3` | yes | Where it is now. |
+| `from_yaw` | `f32` | no | The yaw it had. |
+| `from_pitch` | `f32` | no | The pitch it had. |
+| `yaw` | `f32` | yes | The yaw it has now. |
+| `pitch` | `f32` | yes | The pitch it has now. |
+
+## vehicle_tick
+
+A boat or a minecart was there in the last tick, whether it moved or not. A plugin that listens to it hears of every one in every tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 209 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The boat or the minecart. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.

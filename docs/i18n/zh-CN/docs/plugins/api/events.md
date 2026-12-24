@@ -3157,6 +3157,106 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `was` | `i32` | 否 | @@ to be translated |
 | `now` | `i32` | 否 | @@ to be translated |
 
+## piglin_barter
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 204 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+| `item` | `item` | 否 | @@ to be translated |
+| `items` | `list:item` | 是 | @@ to be translated |
+
+## player_trade
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 205 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | @@ to be translated |
+| `merchant` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated 可选。 |
+| `offer` | `nbt` | 是 | @@ to be translated |
+| `gives_xp` | `bool` | 是 | @@ to be translated |
+| `counts` | `bool` | 是 | @@ to be translated |
+
+## player_spawn_set
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 206 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | @@ to be translated |
+| `why` | `str` | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 是 | @@ to be translated |
+| `to` | `vec3` | 是 | @@ to be translated |
+| `yaw` | `f32` | 是 | @@ to be translated |
+| `pitch` | `f32` | 是 | @@ to be translated |
+| `forced` | `bool` | 是 | @@ to be translated |
+| `tells` | `bool` | 是 | @@ to be translated |
+| `message` | `text` | 是 | @@ to be translated |
+
+## vehicle_meet
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 207 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated 可选。 |
+| `pos` | `block_pos` | 否 | @@ to be translated 可选。 |
+| `motion` | `vec3` | 否 | @@ to be translated 可选。 |
+| `boards` | `bool` | 否 | @@ to be translated |
+
+## mob_move
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 208 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+| `from` | `vec3` | 否 | @@ to be translated |
+| `to` | `vec3` | 是 | @@ to be translated |
+| `from_yaw` | `f32` | 否 | @@ to be translated |
+| `from_pitch` | `f32` | 否 | @@ to be translated |
+| `yaw` | `f32` | 是 | @@ to be translated |
+| `pitch` | `f32` | 是 | @@ to be translated |
+
+## vehicle_tick
+
+@@ to be translated
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 209 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | 否 | @@ to be translated |
+
 ## player_join_place
 
 正在加入的玩家进入游戏的位置，在那里的区块加载之前触发。玩家此时还不在线，但可以通过句柄获得其名称和 UUID。热重启保留下来的玩家不会触发。

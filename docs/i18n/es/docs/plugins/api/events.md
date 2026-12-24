@@ -3157,6 +3157,106 @@ El menú que un jugador tiene abierto está a punto de cerrarse, con todo aún e
 | `was` | `i32` | no | @@ to be translated |
 | `now` | `i32` | no | @@ to be translated |
 
+## piglin_barter
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 204 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | no | @@ to be translated |
+| `item` | `item` | no | @@ to be translated |
+| `items` | `list:item` | sí | @@ to be translated |
+
+## player_trade
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 205 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | @@ to be translated |
+| `merchant` | [`handle:entity`](README.md#handles) | no | @@ to be translated Opcional. |
+| `offer` | `nbt` | sí | @@ to be translated |
+| `gives_xp` | `bool` | sí | @@ to be translated |
+| `counts` | `bool` | sí | @@ to be translated |
+
+## player_spawn_set
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 206 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | @@ to be translated |
+| `why` | `str` | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | sí | @@ to be translated |
+| `to` | `vec3` | sí | @@ to be translated |
+| `yaw` | `f32` | sí | @@ to be translated |
+| `pitch` | `f32` | sí | @@ to be translated |
+| `forced` | `bool` | sí | @@ to be translated |
+| `tells` | `bool` | sí | @@ to be translated |
+| `message` | `text` | sí | @@ to be translated |
+
+## vehicle_meet
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 207 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | no | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | no | @@ to be translated Opcional. |
+| `pos` | `block_pos` | no | @@ to be translated Opcional. |
+| `motion` | `vec3` | no | @@ to be translated Opcional. |
+| `boards` | `bool` | no | @@ to be translated |
+
+## mob_move
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 208 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | no | @@ to be translated |
+| `from` | `vec3` | no | @@ to be translated |
+| `to` | `vec3` | sí | @@ to be translated |
+| `from_yaw` | `f32` | no | @@ to be translated |
+| `from_pitch` | `f32` | no | @@ to be translated |
+| `yaw` | `f32` | sí | @@ to be translated |
+| `pitch` | `f32` | sí | @@ to be translated |
+
+## vehicle_tick
+
+@@ to be translated
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 209 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | no | @@ to be translated |
+
 ## player_join_place
 
 Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.

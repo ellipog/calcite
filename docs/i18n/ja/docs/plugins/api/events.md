@@ -3157,6 +3157,106 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `was` | `i32` | いいえ | @@ to be translated |
 | `now` | `i32` | いいえ | @@ to be translated |
 
+## piglin_barter
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 204 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+| `item` | `item` | いいえ | @@ to be translated |
+| `items` | `list:item` | はい | @@ to be translated |
+
+## player_trade
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 205 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | @@ to be translated |
+| `merchant` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated 省略できます。 |
+| `offer` | `nbt` | はい | @@ to be translated |
+| `gives_xp` | `bool` | はい | @@ to be translated |
+| `counts` | `bool` | はい | @@ to be translated |
+
+## player_spawn_set
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 206 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | @@ to be translated |
+| `why` | `str` | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | はい | @@ to be translated |
+| `to` | `vec3` | はい | @@ to be translated |
+| `yaw` | `f32` | はい | @@ to be translated |
+| `pitch` | `f32` | はい | @@ to be translated |
+| `forced` | `bool` | はい | @@ to be translated |
+| `tells` | `bool` | はい | @@ to be translated |
+| `message` | `text` | はい | @@ to be translated |
+
+## vehicle_meet
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 207 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated 省略できます。 |
+| `pos` | `block_pos` | いいえ | @@ to be translated 省略できます。 |
+| `motion` | `vec3` | いいえ | @@ to be translated 省略できます。 |
+| `boards` | `bool` | いいえ | @@ to be translated |
+
+## mob_move
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 208 | 1.21 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+| `from` | `vec3` | いいえ | @@ to be translated |
+| `to` | `vec3` | はい | @@ to be translated |
+| `from_yaw` | `f32` | いいえ | @@ to be translated |
+| `from_pitch` | `f32` | いいえ | @@ to be translated |
+| `yaw` | `f32` | はい | @@ to be translated |
+| `pitch` | `f32` | はい | @@ to be translated |
+
+## vehicle_tick
+
+@@ to be translated
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 209 | 1.21 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | いいえ | @@ to be translated |
+
 ## player_join_place
 
 参加中のプレイヤーがゲームに入る場所です。そこのチャンクが読み込まれる前に発生します。まだオンラインではありませんが、ハンドルから名前と UUID を取得できます。ホットリスタートで引き継がれたプレイヤーでは発生しません。

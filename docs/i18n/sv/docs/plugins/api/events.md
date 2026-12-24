@@ -3157,6 +3157,106 @@ Menyn en spelare har öppen är på väg att stängas, med allt kvar på platser
 | `was` | `i32` | nej | @@ to be translated |
 | `now` | `i32` | nej | @@ to be translated |
 
+## piglin_barter
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 204 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+| `item` | `item` | nej | @@ to be translated |
+| `items` | `list:item` | ja | @@ to be translated |
+
+## player_trade
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 205 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | @@ to be translated |
+| `merchant` | [`handle:entity`](README.md#handles) | nej | @@ to be translated Valfritt. |
+| `offer` | `nbt` | ja | @@ to be translated |
+| `gives_xp` | `bool` | ja | @@ to be translated |
+| `counts` | `bool` | ja | @@ to be translated |
+
+## player_spawn_set
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 206 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | @@ to be translated |
+| `why` | `str` | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | ja | @@ to be translated |
+| `to` | `vec3` | ja | @@ to be translated |
+| `yaw` | `f32` | ja | @@ to be translated |
+| `pitch` | `f32` | ja | @@ to be translated |
+| `forced` | `bool` | ja | @@ to be translated |
+| `tells` | `bool` | ja | @@ to be translated |
+| `message` | `text` | ja | @@ to be translated |
+
+## vehicle_meet
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 207 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+| `other` | [`handle:entity`](README.md#handles) | nej | @@ to be translated Valfritt. |
+| `pos` | `block_pos` | nej | @@ to be translated Valfritt. |
+| `motion` | `vec3` | nej | @@ to be translated Valfritt. |
+| `boards` | `bool` | nej | @@ to be translated |
+
+## mob_move
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 208 | 1.21 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+| `from` | `vec3` | nej | @@ to be translated |
+| `to` | `vec3` | ja | @@ to be translated |
+| `from_yaw` | `f32` | nej | @@ to be translated |
+| `from_pitch` | `f32` | nej | @@ to be translated |
+| `yaw` | `f32` | ja | @@ to be translated |
+| `pitch` | `f32` | ja | @@ to be translated |
+
+## vehicle_tick
+
+@@ to be translated
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 209 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | @@ to be translated |
+| `world` | [`handle:world`](README.md#handles) | nej | @@ to be translated |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.

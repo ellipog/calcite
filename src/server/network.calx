@@ -478,9 +478,9 @@ import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_SPAWN
 import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_REMOVE, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
-import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_STATISTIC, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MOVE, EVENT_XP_BOTTLE}
+import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_MOB_MOVE, EVENT_PIGLIN_BARTER, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TRADE, EVENT_PORTAL_TOUCH, EVENT_VEHICLE_MEET, EVENT_VEHICLE_MOVE, EVENT_VEHICLE_TICK, EVENT_XP_BOTTLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
-import world.entities.{Departed, Synced, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
+import world.entities.{Departed, Synced, Traveler, entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
 import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
 import plugin.abi_v1.{EVENT_BLOCK_COOK, EVENT_BLOCK_DESTROY, EVENT_BLOCK_RING, EVENT_CRAFTER_CRAFT, EVENT_LOOT_GENERATE, EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
@@ -5825,6 +5825,9 @@ struct Player {
     known_pose: i32 = -1
     cooled: (i32, f32, i32)? = none
     xp_slowed: bool = false
+    // Whether plugins have the trade they're about to make give experience, whether it counts, and the
+    // trade they pay for instead, `trade_let` (CAL-2835).
+    trade_told: (bool, bool, Tag?)? = none
     respawn: RespawnConfig? = none
     // What sits on their shoulders, a parrot as it's saved with its type, `shoulderEntityLeft`
     // and `shoulderEntityRight`, saved as `ShoulderEntityLeft` and `ShoulderEntityRight`; and the
@@ -11381,7 +11384,9 @@ pub struct Network {
     kept_away: Everyone = Everyone()
     // Where each boat and minecart was as the last tick ended, with its level and how it was turned, while
     // plugins hear of those that move; and whether they hear of what comes and goes (CAL-2835).
-    vehicles_at: Map<i32, (usize, (f64, f64, f64, f32, f32))> = Map<i32, (usize, (f64, f64, f64, f32, f32))>()
+    vehicles_at: Map<i32, (usize, Traveler)> = Map<i32, (usize, Traveler)>()
+    mobs_at: Map<i32, (usize, (f64, f64, f64, f32, f32))> = Map<i32, (usize, (f64, f64, f64, f32, f32))>()
+    telling_meets: bool = false
     telling_ways: bool = false
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
@@ -57728,6 +57733,38 @@ impl Network {
         self.send_level_events_with(d, mut con)
     }
 
+    // Whether plugins let the player `con` take what the trade they've paid for gives, `slots` being what
+    // the merchant's menu has, `player_trade`; how they have it then is `trade_told` (CAL-2835).
+    fn trade_let(mut self, con: mut Connection, slots: Slots) -> bool {
+        con.player.trade_told = none
+        if self.dry != none or not self.plugins_listen(EVENT_PLAYER_TRADE) { return true }
+        if slots.active < 0 or usize.wrap(slots.active) >= slots.offers.len() or stack_in(slots, 2) == none { return true }
+        let offer = slots.offers[usize.wrap(slots.active)].copy()
+        // A villager's gives some where it doesn't say.
+        let gives = if let Tag.Byte(yes) = field_of(offer, "rewardExp") { yes != 0 } else { trader_of(con) != none }
+        var fields = JavaHashMap<String, Tag>()
+        if let trader = trader_of(con) { fields.insert(String("merchant"), Tag.Long(i64.wrap(mob_handle(trader)))) }
+        fields.insert(String("offer"), offer)
+        fields.insert(String("gives_xp"), Tag.Byte(if gives { 1i8 } else { 0i8 }))
+        fields.insert(String("counts"), Tag.Byte(1i8))
+        let outcome = self.client_player_event(mut con, EVENT_PLAYER_TRADE, fields)
+        if outcome.cancelled { return false }
+        let left = if outcome.changed("offer") { outcome.field("offer") } else { none }
+        let still = if outcome.changed("gives_xp") { (outcome.field("gives_xp") ?? Tag.End).number_int() != some(0) } else { gives }
+        let counts = if outcome.changed("counts") { (outcome.field("counts") ?? Tag.End).number_int() != some(0) } else { true }
+        if still != gives or not counts or left != none { con.player.trade_told = some((still, counts, left)) }
+        return true
+    }
+
+    // The same of the next one, where they take as many as they can, `last` being what they had of it.
+    fn trades_on(mut self, con: mut Connection, last: Tag?) -> bool {
+        if not self.plugins_listen(EVENT_PLAYER_TRADE) { return true }
+        let slots = self.container_slots(con)
+        if stack_item(stack_in(slots, 2)) != stack_item(last) { return true }
+        let menu = menu_identity(con)
+        return self.trade_let(mut con, slots) and menu_identity(con) == menu and not con.closing and not con.gone
+    }
+
     // `notifyTrade` of the merchant whose menu the player has open, its offer at `index` traded
     // (CAL-160): its uses and experience, `rewardTradeXp`; where it went up a level, the next
     // level's offers added, `updateTrades`, priced for the player, and 10 seconds of regeneration
@@ -57746,7 +57783,15 @@ impl Network {
             self.put_entities(d, es)
             return
         }
-        let reward = mob.notify_trade(index)
+        var (gives, counts): (bool?, bool) = (none, true)
+        var other_trade = false
+        if let (gave, used, instead) = con.player.trade_told {
+            gives = some(gave)
+            counts = used
+            other_trade = instead != none
+        }
+        con.player.trade_told = none
+        let reward = mob.notify_trade(index, gives, counts)
         var repriced = false
         if reward.leveled {
             var more = self.draw_offers(d, mob, none)
@@ -57778,10 +57823,10 @@ impl Network {
         let villager = mob.loot_entity()
         es.list.give_back_mob(mob)
         self.put_entities(d, es)
-        if repriced {
+        if repriced or other_trade {
             let fx = self.resold(mut con)
             self.menu_effects(mut con, fx)
-            self.send_offers(mut con, offers, level, xp, true)
+            if repriced { self.send_offers(mut con, offers, level, xp, true) }
         }
         if let value = reward.orb {
             let id = self.take_entity_id()
@@ -57798,12 +57843,21 @@ impl Network {
     // where it rewards experience (CAL-2835).
     fn traded_with_plugin(mut self, con: mut Connection, index: i32) {
         var rewards = false
+        let told = con.player.trade_told.copy()
+        con.player.trade_told = none
         if let open = mut con.player.container {
             if let sold = mut open.sells {
                 if index >= 0 and usize.wrap(index) < sold.len() {
-                    sold[usize.wrap(index)] = offer_used(sold[usize.wrap(index)])
+                    if told == none or told!.1 { sold[usize.wrap(index)] = offer_used(sold[usize.wrap(index)]) }
                     if let Tag.Byte(yes) = field_of(sold[usize.wrap(index)], "rewardExp") { rewards = yes != 0 }
                 }
+            }
+        }
+        if let (gave, _, instead) = told {
+            rewards = gave
+            if instead != none {
+                let fx = self.resold(mut con)
+                self.menu_effects(mut con, fx)
             }
         }
         if not rewards { return }
@@ -58325,6 +58379,23 @@ impl Network {
             if is_same { self.click_stopped(mut con, c, click, c.state_id != shown) } else { self.send_unclicked(mut con) }
             return true
         }
+        con.player.trade_told = none
+        if slot == 2 and input != CLONE and input != PICKUP_ALL and input != QUICK_CRAFT and (trader_of(con) != none or trades_with_plugin(con)) and self.plugins_listen(EVENT_PLAYER_TRADE) {
+            let trade = self.container_slots(con)
+            let menu = menu_identity(con)
+            // What they carry has to be the same to take more of it.
+            let on_cursor = if let open = con.player.container { open.menu.carried.copy() } else { none }
+            let takes = input != PICKUP or on_cursor == none or stack_item(on_cursor) == stack_item(stack_in(trade, 2))
+            let may = not takes or self.trade_let(mut con, trade)
+            if menu_identity(con) != menu or con.closing or con.gone or not self.container_valid(con) {
+                self.send_unclicked(mut con)
+                return true
+            }
+            if not may {
+                self.click_stopped(mut con, c, click, c.state_id != shown)
+                return true
+            }
+        }
         let who = clicker(con)
         self.ready_menu_maps(con)
         // What they carry, and the container's stacks, with predicates of their own where they
@@ -58333,6 +58404,7 @@ impl Network {
         // (CAL-665).
         self.mark_carried(mut con)
         var slots = self.container_slots(con)
+        trade_as_told(con, mut slots)
         for i in 0..slots.container.len() {
             if wants_mark(slots.container[i]) {
                 slots.container[i] = self.adventure_kept.marked(slots.container[i].copy())
@@ -58444,8 +58516,13 @@ impl Network {
         // iteration, so newly unlocked level-up offers are visible to the next iteration
         // (CAL-1458).
         var chained = slots.quick_clicked.copy()
-        while chained != none and trader_of(con) != none {
+        while chained != none and (trader_of(con) != none or trades_with_plugin(con)) {
+            if not self.trades_on(mut con, chained) {
+                resync = true
+                break
+            }
             var next_slots = self.container_slots(con)
+            trade_as_told(con, mut next_slots)
             let next_items = self.items.take() else break
             var next_fx = List<Effect>()
             chained = continue_quick_move(mut next_slots, 2, next_items, who, chained, mut next_fx)
@@ -58469,8 +58546,13 @@ impl Network {
         // the next iteration (CAL-1470).
         var thrown_chain = slots.throw_clicked.copy()
         let thrown_amount = slots.throw_amount
-        while thrown_chain != none and trader_of(con) != none {
+        while thrown_chain != none and (trader_of(con) != none or trades_with_plugin(con)) {
+            if not self.trades_on(mut con, thrown_chain) {
+                resync = true
+                break
+            }
             var next_slots = self.container_slots(con)
+            trade_as_told(con, mut next_slots)
             let next_items = self.items.take() else break
             var next_fx = List<Effect>()
             thrown_chain = continue_throw(mut next_slots, 2, thrown_amount, next_items, who, thrown_chain, mut next_fx)
@@ -70740,6 +70822,24 @@ impl Network {
         return all
     }
 
+    // What the piglin `id` of the level `d` gives for `given` where plugins let it, `rolled` as they have it.
+    fn barter_let(mut self, d: usize, id: i32, given: Tag, rolled: own List<Tag?>) -> List<Tag?> {
+        let (x, z) = self.entity_column(d, id) else return rolled
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("item"), bundle_unmarked(given).0)
+        var gives = List<Tag>()
+        for stack in rolled { if let s = stack { gives.push(s.copy()) } }
+        fields.insert(String("items"), Tag.List(gives))
+        let outcome = self.located_region_event(d, EVENT_PIGLIN_BARTER, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        if outcome.cancelled { return List<Tag?>() }
+        if not outcome.changed("items") { return rolled }
+        var out = List<Tag?>()
+        if let Tag.List(left) = outcome.field("items") ?? Tag.End { for s in left { if not is_empty_stack(s) { out.push(some(s.copy())) } } }
+        return out
+    }
+
     // `show_one`'s `Shown.Barter`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_barter(mut self, es: own LevelEntities, d: usize, id: i32, b: Barter) -> LevelEntities {
@@ -70759,7 +70859,9 @@ impl Network {
         let (dx, dy, dz) = (tx - b.x, ty - b.y, tz - b.z)
         let length = (dx * dx + dy * dy + dz * dz).sqrt()
         let speed = f64(0.3f32)
-        let rolled = self.roll_entity_loot(d, table, params, 0)
+        var rolled = self.roll_entity_loot(d, table, params, 0)
+        // Plugins hear of a piglin's before it throws any of it, and may change it (CAL-2835).
+        if let given = b.item { if self.dry == none and self.plugins_listen(EVENT_PIGLIN_BARTER) { rolled = self.barter_let(d, id, given, rolled) } }
         // A piglin's off hand swung, `swing(OFF_HAND)`, once its barter's rolled and only where
         // it gave something, before any's thrown (CAL-1386).
         if b.swing {
@@ -99772,26 +99874,64 @@ impl Network {
         let moves = self.dry == none and self.plugins_listen(EVENT_VEHICLE_MOVE)
         let touches = self.dry == none and self.plugins_listen(EVENT_PORTAL_TOUCH)
         let ways = self.dry == none and (self.plugins_listen(EVENT_ENTITY_ADD) or self.plugins_listen(EVENT_ENTITY_REMOVE))
-        if moves { self.tell_vehicles() } else if not self.vehicles_at.is_empty() { self.vehicles_at = Map<i32, (usize, (f64, f64, f64, f32, f32))>() }
+        let ticks = self.dry == none and self.plugins_listen(EVENT_VEHICLE_TICK)
+        let runs_in = self.dry == none and self.plugins_listen(EVENT_VEHICLE_MEET)
+        let walks = self.dry == none and self.plugins_listen(EVENT_MOB_MOVE)
+        if moves or ticks or runs_in { self.tell_vehicles(moves, ticks, runs_in) } else if not self.vehicles_at.is_empty() { self.vehicles_at = Map<i32, (usize, Traveler)>() }
+        if runs_in or self.telling_meets { self.tell_meets(runs_in) }
+        self.telling_meets = runs_in
+        if walks { self.tell_mob_moves() } else if not self.mobs_at.is_empty() { self.mobs_at = Map<i32, (usize, (f64, f64, f64, f32, f32))>() }
         if touches { self.tell_portals() }
         if ways or self.telling_ways { self.tell_comings(ways) }
         self.telling_ways = ways
     }
 
-    fn tell_vehicles(mut self) {
-        var now = Map<i32, (usize, (f64, f64, f64, f32, f32))>()
+    // Each vehicle that ticked, `ticks`, those that moved since the last tick, `moves`, and those that
+    // ran into a block, `runs_in`.
+    fn tell_vehicles(mut self, moves: bool, ticks: bool, runs_in: bool) {
+        var now = Map<i32, (usize, Traveler)>()
         var moved = List<(usize, i32, (f64, f64, f64, f32, f32), (f64, f64, f64, f32, f32))>()
+        var hits = List<(usize, i32, (i32, i32, i32), (f64, f64, f64))>()
         for d in self.all_levels() {
             let held = self.entities[d] else continue
             let es = held.value else continue
-            for (id, at) in es.list.vehicle_spots() {
-                if let (level, was) = self.vehicles_at.find(id) {
-                    if level == d and was != at { moved.push((d, id, was, at)) }
+            for v in es.list.vehicle_spots() {
+                if let (level, was) = self.vehicles_at.find(v.id) {
+                    if level == d and moves and was.at != v.at { moved.push((d, v.id, was.at, v.at)) }
+                    // The block across where it's stopped, the way it was going.
+                    let (mx, _, mz) = was.motion
+                    if level == d and runs_in and v.blocked and (mx != 0.0 or mz != 0.0) {
+                        let east = v.motion.0 == 0.0 and mx != 0.0
+                        let step = if east { (if mx > 0.0 { 1 } else { -1 }, 0) } else { (0, if mz > 0.0 { 1 } else if mz < 0.0 { -1 } else { 0 }) }
+                        hits.push((d, v.id, (mth_floor(v.at.0) + step.0, mth_floor(v.at.1), mth_floor(v.at.2) + step.1), was.motion))
+                    }
                 }
-                now.insert(id, (d, at))
+                now.insert(v.id, (d, v))
+            }
+        }
+        if ticks {
+            for (id, there) in now {
+                let (d, v) = there
+                let (bx, bz) = (mth_floor(v.at.0), mth_floor(v.at.2))
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                _ = self.located_region_event(d, EVENT_VEHICLE_TICK, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)])
             }
         }
         self.vehicles_at = now
+        for (d, id, (x, y, z), motion) in hits {
+            let env = self.levels[d].shared_env() else continue
+            let Env { facts: f, .. } = env.value
+            if f.is_air(self.block_at(d, f, x, y, z) ?? f.ids.air_state) { continue }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+            fields.insert(String("motion"), spot_tag(motion))
+            fields.insert(String("boards"), Tag.Byte(0i8))
+            _ = self.located_region_event(d, EVENT_VEHICLE_MEET, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        }
         for (d, id, was, at) in moved {
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
@@ -99805,6 +99945,76 @@ impl Network {
             let (bx, bz) = (mth_floor(at.0), mth_floor(at.2))
             _ = self.located_region_event(d, EVENT_VEHICLE_MOVE, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)])
         }
+    }
+
+    // What vehicles ran into in this tick, and which of it plugins refuse, for the next.
+    fn tell_meets(mut self, on: bool) {
+        for d in self.all_levels() {
+            var all = List<(i32, i32, bool)>()
+            if let held = mut self.entities[d] {
+                if let es = mut held.value {
+                    all = es.list.take_met()
+                    es.list.asks_meets = on
+                }
+            }
+            if not on { continue }
+            var said = List<((i32, i32), bool)>()
+            for (id, other, boards) in all {
+                let (x, z) = self.entity_column(d, id) else continue
+                let whom = self.entity_interact_handle(other) else continue
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+                fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+                fields.insert(String("other"), Tag.Long(i64.wrap(whom)))
+                fields.insert(String("boards"), Tag.Byte(if boards { 1i8 } else { 0i8 }))
+                said.push(((id, other), not self.located_region_event(d, EVENT_VEHICLE_MEET, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled))
+            }
+            if let held = mut self.entities[d] {
+                if let es = mut held.value { for (pair, may) in said { es.list.met_said.insert(pair, may) } }
+            }
+        }
+    }
+
+    // The mobs and armor stands that moved or turned in this tick, each back where it was where plugins
+    // refuse it, or where they say.
+    fn tell_mob_moves(mut self) {
+        var now = Map<i32, (usize, (f64, f64, f64, f32, f32))>()
+        var moved = List<(usize, i32, (f64, f64, f64, f32, f32), (f64, f64, f64, f32, f32))>()
+        for d in self.all_levels() {
+            let held = self.entities[d] else continue
+            let es = held.value else continue
+            for m in es.list.living_spots() {
+                if let (level, was) = self.mobs_at.find(m.id) {
+                    if level == d and was != m.at { moved.push((d, m.id, was, m.at)) }
+                }
+                now.insert(m.id, (d, m.at))
+            }
+        }
+        for (d, id, was, at) in moved {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("from"), spot_tag((was.0, was.1, was.2)))
+            fields.insert(String("to"), spot_tag((at.0, at.1, at.2)))
+            fields.insert(String("from_yaw"), Tag.Float(was.3))
+            fields.insert(String("from_pitch"), Tag.Float(was.4))
+            fields.insert(String("yaw"), Tag.Float(at.3))
+            fields.insert(String("pitch"), Tag.Float(at.4))
+            let (bx, bz) = (mth_floor(at.0), mth_floor(at.2))
+            let outcome = self.located_region_event(d, EVENT_MOB_MOVE, fields, bx, bz, none, 0, [(bx >> 4, bz >> 4)])
+            var to = at
+            if outcome.cancelled {
+                to = was
+            } else {
+                if outcome.changed("to") { if let spot = spot_of(outcome.field("to") ?? Tag.End) { to = (spot.0, spot.1, spot.2, to.3, to.4) } }
+                if outcome.changed("yaw") { to = (to.0, to.1, to.2, (outcome.field("yaw") ?? Tag.End).number_float() ?? to.3, to.4) }
+                if outcome.changed("pitch") { to = (to.0, to.1, to.2, to.3, (outcome.field("pitch") ?? Tag.End).number_float() ?? to.4) }
+            }
+            if to == at { continue }
+            // One that's gone meanwhile, or that's sent out of the world, stays where it is.
+            if let ok = self.entity_teleport(d, id, d, to.0, to.1, to.2, 0, to.3, to.4, none, false, 0) { now.insert(id, (d, to)) }
+        }
+        self.mobs_at = now
     }
 
     // Whoever's in a portal isn't in it for its time where plugins say so.
@@ -113059,10 +113269,9 @@ impl Network {
         if can_set_spawn {
             let here = self.world.dims[d].id.copy()
             let to = RespawnConfig { spawn: Spawn { dimension: here, pos: BlockPos { x: x, y: y, z: z }, yaw: wrap_degrees(con.player.y_rot), pitch: clamp_f32(con.player.x_rot, -90.0, 90.0) } }
-            if not to.same_place(con.player.respawn.copy()) {
-                self.system_message(mut con, Component.translatable("block.minecraft.set_spawn", []))
-            }
-            con.player.respawn = some(to)
+            let tells = not to.same_place(con.player.respawn.copy())
+            if let left = self.spawn_point_let(mut con, d, to, "bed", tells) { con.player.respawn = some(left) }
+            if con.closing or con.gone or con.player.dim != d { return }
         }
         if not can_sleep {
             if let m = rule.error_message {
@@ -116870,10 +117079,44 @@ impl Network {
             self.quiet_use = true
             return
         }
-        self.system_message(mut con, Component.translatable("block.minecraft.set_spawn", []))
-        con.player.respawn = some(to)
+        let left = self.spawn_point_let(mut con, d, to, "anchor", true) else return
+        con.player.respawn = some(left)
         self.levels[d].play_sound(x, y, z, String("block.respawn_anchor.set_spawn"), 1.0f32, 1.0f32)
         self.server_swing = true
+    }
+
+    // What the spawn of the player `con` becomes where plugins let it be set to `to`, in the level `d`, or
+    // none; and they're told of it, where they're to be, `tells`. `why` is what sets it (CAL-2835).
+    fn spawn_point_let(mut self, con: mut Connection, d: usize, to: own RespawnConfig, why: str, tells: bool) -> RespawnConfig? {
+        var left = to
+        var (told, said) = (tells, Component.translatable("block.minecraft.set_spawn", []))
+        if self.dry == none and self.plugins_listen(EVENT_PLAYER_SPAWN_SET) {
+            let was = left.spawn.pos
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("why"), Tag.Str(String(why)))
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("to"), spot_tag((f64(was.x), f64(was.y), f64(was.z))))
+            fields.insert(String("yaw"), Tag.Float(left.spawn.yaw))
+            fields.insert(String("pitch"), Tag.Float(left.spawn.pitch))
+            fields.insert(String("forced"), Tag.Byte(if left.forced { 1i8 } else { 0i8 }))
+            fields.insert(String("tells"), Tag.Byte(if tells { 1i8 } else { 0i8 }))
+            fields.insert(String("message"), said.to_nbt())
+            let outcome = self.client_player_event(mut con, EVENT_PLAYER_SPAWN_SET, fields)
+            if outcome.cancelled { return none }
+            if outcome.changed("world") {
+                if let Tag.Long(raw) = outcome.field("world") ?? Tag.End { if let other = self.plugin_world_slot(u64.wrap(raw)) { left.spawn.dimension = self.world.dims[other].id.copy() } }
+            }
+            if outcome.changed("to") {
+                if let (x, y, z) = spot_of(outcome.field("to") ?? Tag.End) { left.spawn.pos = BlockPos { x: mth_floor(x), y: mth_floor(y), z: mth_floor(z) } }
+            }
+            if outcome.changed("yaw") { left.spawn.yaw = wrap_degrees((outcome.field("yaw") ?? Tag.End).number_float() ?? left.spawn.yaw) }
+            if outcome.changed("pitch") { left.spawn.pitch = clamp_f32((outcome.field("pitch") ?? Tag.End).number_float() ?? left.spawn.pitch, -90.0, 90.0) }
+            if outcome.changed("forced") { left.forced = (outcome.field("forced") ?? Tag.End).number_int() != some(0) }
+            if outcome.changed("tells") { told = (outcome.field("tells") ?? Tag.End).number_int() != some(0) }
+            if outcome.changed("message") { if let ok(now) = Component.from_nbt(outcome.field("message") ?? Tag.End) { said = now } }
+        }
+        if told { self.system_message(mut con, said) }
+        return some(left)
     }
 
     // `RespawnAnchorBlock.explode` of the anchor at x, y, z in the level `d`, which the player
@@ -150935,11 +151178,18 @@ impl Network {
             yaw = turn_yaw
         }
         let spawn = Spawn { dimension: self.world.dims[source.dim].id.copy(), pos: pos, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
+        var those = List<usize>()
         for slot in who {
             var c = self.take_conn(slot) else continue
-            c.player.respawn = some(RespawnConfig { spawn: spawn.copy(), forced: true })
+            if let left = self.spawn_point_let(mut c, source.dim, RespawnConfig { spawn: spawn.copy(), forced: true }, "command", false) {
+                c.player.respawn = some(left)
+                those.push(slot)
+            }
             self.put_conn(slot, c)
         }
+        // Where plugins refuse it for all of them, nobody's told anything (CAL-2835).
+        if those.is_empty() and not who.is_empty() { return 0 }
+        who = those
         var args: List<Argument> = [Argument.Number(Tag.Int(pos.x)), Argument.Number(Tag.Int(pos.y)), Argument.Number(Tag.Int(pos.z)), Argument.Number(Tag.Float(spawn.yaw)), Argument.Number(Tag.Float(spawn.pitch)), Argument.Text(Component.literal(spawn.dimension.to_string()))]
         var key = "commands.spawnpoint.success.multiple"
         if who.len() == 1 {
@@ -179748,6 +179998,13 @@ fn trader_of(con: Connection) -> i32? {
         some(open) => open.opening.trader,
         none => none,
     }
+}
+
+// The trade that plugins have the player pay for, in the place of the merchant's (CAL-2835).
+fn trade_as_told(con: Connection, slots: mut Slots) {
+    let (_, _, offer) = con.player.trade_told else return
+    let instead = offer else return
+    if slots.active >= 0 and usize.wrap(slots.active) < slots.offers.len() { slots.offers[usize.wrap(slots.active)] = instead.copy() }
 }
 
 // Whether it's a plugin's own merchant whose menu the player has open (CAL-2835).
