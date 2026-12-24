@@ -2955,6 +2955,20 @@ Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual s
 | `item` | `item` | no | Lo que contiene ahora. Se omite si está vacía. Opcional. |
 | `triggers` | `bool` | sí | Si los progresos que miran el inventario se enteran. |
 
+## container_closing
+
+El menú que un jugador tiene abierto está a punto de cerrarse, con todo aún en sus ranuras y en el cursor. Lo que un manejador saque de él no vuelve al jugador.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `reason` | `str` | no | Por qué se cierra, como en `container_close`. |
+
 ## player_join_place
 
 Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.

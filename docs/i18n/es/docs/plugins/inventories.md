@@ -206,7 +206,7 @@ Un plugin puede abrir una pantalla de contenedor sin ningún bloque detrás, par
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Abre la pantalla cuando la llamada termina con éxito y devuelve su inventario, para llenarlo con `inventory_set` en la misma llamada. `menu` es de `minecraft:generic_9x1` a `minecraft:generic_9x6` (de 9 a 54 ranuras), `minecraft:anvil` (3) o `minecraft:hopper` (5). `title` es un componente de texto. | `unsupported` para otro menú. `bad_handle` para algo que no es un menú. `denied` en un manejador de `"container_open"` o `"container_close"`. `bad_layout` o `bad_argument` para el título. |
+| `inventory_open_virtual(player, menu, title)` | Abre la pantalla cuando la llamada termina con éxito y devuelve su inventario, para llenarlo con `inventory_set` en la misma llamada. `menu` es de `minecraft:generic_9x1` a `minecraft:generic_9x6` (de 9 a 54 ranuras), `minecraft:anvil` (3) o `minecraft:hopper` (5). `title` es un componente de texto. | `unsupported` para otro menú. `bad_handle` para algo que no es un menú. `denied` en un manejador de `"container_open"`, `"container_closing"` o `"container_close"`. `bad_layout` o `bad_argument` para el título. |
 | `inventory_track_virtual(inventory, key)` | En la misma llamada, pide eventos `"virtual_menu"` sobre esta pantalla y devuelve su número de vista. `key` es un número que elige el plugin para distinguir sus menús. | `bad_argument` para una clave negativa. `conflict` cuando la pantalla ya tiene seguimiento. `denied` para la pantalla de otro plugin. |
 | `inventory_edit_virtual(player, view)` | Una copia de las ranuras de la pantalla abierta, para cambiarlas con `inventory_set`. Cambian todas a la vez cuando la llamada termina con éxito. | `stale_handle` cuando esa pantalla ya no está abierta. `denied` para la de otro plugin. `conflict` cuando hay una edición o un cierre pendiente. |
 | `inventory_set_virtual_title(inventory, title)` | Cambia el título con una edición así, sin cerrar la pantalla. | `unsupported` para un yunque o una tolva. `denied` para un inventario que no es una edición. |
@@ -320,6 +320,7 @@ Estos eventos llegan antes de que ocurra algo en un menú o a un objeto, y un ma
 | --- | --- |
 | `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Un jugador arrastra sobre ranuras, pone un objeto en una ranura en modo creativo, o elige la oferta de un comerciante. |
 | `"menu_result"` | Una cuadrícula, un yunque, una piedra de afilar o una mesa de herrería ha hecho algo. |
+| `"container_closing"` | Un menú está a punto de cerrarse con todo aún dentro. Un manejador que saca algo se lo queda. |
 | `"inventory_close"`, `"swap_hands"` | Un jugador cierra su propio inventario, o intercambia lo que lleva en las manos. |
 | `"item_damage"`, `"item_break"`, `"item_mend"` | Un objeto se desgasta, se rompe o se repara con experiencia. |
 | `"item_move"`, `"hopper_pickup"` | Una tolva, un soltador o un fabricador mueve un objeto, o una tolva recoge uno del suelo. |
