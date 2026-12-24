@@ -1,0 +1,107 @@
+module jrt.body_subscribers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{take_bytes}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BODY_HANDLER_IMPL}
+import jrt.futures.{complete, complete_with_error, new_future}
+import jrt.iterators.{gathered}
+import jrt.net.{made_by, pairs}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAnswer, HttpHeader}
+
+// What Java's own `BodyHandler`s give, for a plugin whose own handler or subscriber passes on what it's told to one of
+// them. `jrt.net` asks them itself without any of this.
+
+const INFO: usize = 2
+const HAD: usize = 3
+const BODY: usize = 4
+
+/// One of its own each time, since it keeps what it's told.
+//@ jdk/internal/net/http/BodyHandlerImpl.apply(Ljava/net/http/HttpResponse$ResponseInfo;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn apply(vm: mut Vm, this: Ref, info: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(info)
+    let (kind, first, second) = (vm.peek_i(this, 0), vm.peek_r(this, 0), vm.peek_r(this, 1))
+    let made = vm.new_object(BODY_HANDLER_IMPL)
+    vm.put_i(made, 0, kind)
+    vm.put_r(made, 0, first)
+    vm.put_r(made, 1, second)
+    vm.put_r(made, INFO, info)
+    return made
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onSubscribe(Ljava/util/concurrent/Flow$Subscription;)V
+pub fn on_subscribe(vm: mut Vm, this: Ref, subscription: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(subscription)
+    try (vm.hooks.request_more)(mut vm, subscription, i64.MAX)
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onNext(Ljava/lang/Object;)V
+pub fn on_next(vm: mut Vm, this: Ref, buffers: Ref) ! Thrown {
+    try vm.not_null(buffers)
+    let had = try vm.get_r(this, HAD)
+    var bytes = if had == NULL { List<u8>() } else { try byte_array(vm, had) }
+    for b in try gathered(mut vm, buffers) {
+        bytes.extend(try take_bytes(mut vm, b, i32.MAX))
+    }
+    let all = new_byte_array(mut vm, bytes)
+    vm.put_r(this, HAD, all)
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onComplete()V
+//~ pausable
+pub fn on_complete(vm: mut Vm, this: Ref) ! Thrown {
+    let body = try get_body(mut vm, this)
+    if vm.goes_on() {
+        _ = try complete(mut vm, body, NULL)
+        return
+    }
+    let info = vm.peek_r(this, INFO)
+    let had = vm.peek_r(this, HAD)
+    let bytes = if had == NULL { List<u8>() } else { try byte_array(vm, had) }
+    var headers: List<HttpHeader> = []
+    var status = 200
+    if info != NULL {
+        status = try (vm.hooks.info_status)(mut vm, info)
+        headers = try pairs(vm, try vm.get_r(try (vm.hooks.info_headers)(mut vm, info), 0))
+    }
+    match made_by(mut vm, this, HttpAnswer { status: status, headers: headers, body: bytes }) {
+        ok(made) => _ = try complete(mut vm, body, made),
+        err(e) => {
+            let error = vm.caught(e)
+            _ = try complete_with_error(mut vm, body, error)
+        },
+    }
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onError(Ljava/lang/Throwable;)V
+//~ pausable
+pub fn on_error(vm: mut Vm, this: Ref, error: Ref) ! Thrown {
+    let body = try get_body(mut vm, this)
+    _ = try complete_with_error(mut vm, body, error)
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.getBody()Ljava/util/concurrent/CompletionStage;
+pub fn get_body(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, BODY)
+    if had != NULL {
+        return had
+    }
+    let made = new_future(mut vm)
+    vm.put_r(this, BODY, made)
+    return made
+}
+
+// What tells a plugin's own subscriber: the whole body is there by then, so there's nothing to ask for.
+
+//@ calcite/BodySubscription.request(J)V
+pub fn request(vm: Vm, this: Ref, _count: i64) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ calcite/BodySubscription.cancel()V
+pub fn cancel(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.set_i(this, 0, 1)
+}
