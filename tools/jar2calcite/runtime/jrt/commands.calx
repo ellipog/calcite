@@ -2,17 +2,20 @@ module jrt.commands
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{quoted, red_component}
-import jrt.classes.{BRIGADIER_COMMAND, COMMAND_EXCEPTION, CRAFT_PLAYER, CRAFT_REMOTE_CONSOLE_COMMAND_SENDER, PLUGIN_COMMAND, SERVER_COMMAND_EXCEPTION, TAB_COMPLETER, TERMINAL_CONSOLE_COMMAND_SENDER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{BRIGADIER_COMMAND, COMMAND_EXCEPTION, CRAFT_BLOCK_COMMAND_SENDER, CRAFT_PLAYER, CRAFT_REMOTE_CONSOLE_COMMAND_SENDER, ENTITY, LISTENING_SENDER, PLUGIN_COMMAND, SERVER_COMMAND_EXCEPTION, TAB_COMPLETER, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.command_map.{ABOUT, ALIASES, GIVEN_ALIASES, LABEL, NAME, NEXT_LABEL, PERMISSION, PERMISSION_MESSAGE, REGISTERED, USAGE, commands_changed, known_commands, register, server_map}
 import jrt.event_parts.{from_codes}
 import jrt.events.{full_name, report}
 import jrt.game.{json_of, log_thrown, named_in, need, text_array, text_list, texts_in}
 import jrt.bukkit_text.{coded}
 import jrt.permissions.{allowed}
-import jrt.players.{everyone, name_text, send_json, send_text, uuid_of}
+import jrt.items.{tag_component}
+import jrt.outside.{RunsAs}
+import jrt.players.{SENDER_BLOCK, everyone, is_console, name_text, send_json, send_text, uuid_of}
 import jrt.object.{text_of}
 import jrt.throwable.{init_both}
 import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{AT, id_of, position}
 
 // Commands: the ones `plugin.yml` names and those a plugin makes, and running and completing them as
 // Paper does. `jrt.command_map` has where they're registered.
@@ -317,23 +320,74 @@ pub fn complete_line(vm: mut Vm, who: Ref, line: String) -> List<String> ! Throw
     }
 }
 
-/// `Bukkit.dispatchCommand`: the plugin's own command now, or another as whoever it's for once this is
-/// over.
+/// `Bukkit.dispatchCommand`: the plugin's own command or another, run before this returns. The server has
+/// another wait until the plugin's call is over where it can't run it yet (D2905), which is logged once for
+/// each command and reason, as what the plugin reads next isn't what it would be on Paper then.
 pub fn dispatch(vm: mut Vm, who: Ref, line: String) -> bool ! Thrown {
     let given = line.trim_prefix("/").copy()
     if try run_line(mut vm, who, given) {
         return true
     }
+    let by = (try runs_as(vm, who)) else {
+        let kind = vm.class_name(vm.class_at(who))
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't run another plugin's command as a {kind}: /{given}")
+    }
+    let listens = vm.is_a(who, LISTENING_SENDER)
+    let ran = vm.host.run_now(by, given, listens)
+    if let why = ran.waits {
+        let word = given.split(" ")[0].copy()
+        let once = "{word} {why}"
+        if not vm.waited_for.contains(once) {
+            vm.waited_for.insert(once)
+            let reason = match why {
+                "heard" => String("a plugin listens to something it can set off"),
+                "packets" => String("a plugin intercepts what clients are sent"),
+                "plugin" => String("it's another plugin's"),
+                "busy" => String("the server is in the middle of something"),
+                _ => "of {why}",
+            }
+            vm.host.log("DEBUG", "/{word} runs once this call of the plugin is over, not before dispatchCommand returns, because {reason}")
+        }
+    }
+    let listener = if listens { vm.peek_r(who, 0) } else { NULL }
+    for tag in ran.said {
+        let told = tag_component(mut vm, some(tag.copy()))
+        try (vm.hooks.accept)(mut vm, listener, told)
+    }
+    return ran.known
+}
+
+// As whom the server runs a command for `who`, or `none` where it can't.
+fn runs_as(vm: Vm, who: Ref) -> RunsAs? ! Thrown {
     let class = try vm.class_of(who)
-    if class == TERMINAL_CONSOLE_COMMAND_SENDER or class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
-        return vm.host.run_console(given)
+    if is_console(vm, who) or class == CRAFT_REMOTE_CONSOLE_COMMAND_SENDER {
+        return some(RunsAs.Console)
     }
     if class == CRAFT_PLAYER {
-        let id = try uuid_of(vm, who)
-        return vm.host.run_as(id, given)
+        return some(RunsAs.Player(try uuid_of(vm, who)))
     }
-    let kind = vm.class_name(class)
-    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't run another plugin's command as a {kind}: /{given}")
+    if class == CRAFT_BLOCK_COMMAND_SENDER {
+        let block = vm.peek_r(who, SENDER_BLOCK)
+        let at = try position(vm, block)
+        let world = try id_of(vm, vm.peek_r(block, AT))
+        return some(RunsAs.Block(world, at))
+    }
+    if vm.is_a(who, ENTITY) {
+        return some(RunsAs.Entity(try uuid_of(vm, who)))
+    }
+    return none
+}
+
+//@ org/bukkit/Bukkit.createCommandSender(Ljava/util/function/Consumer;)Lorg/bukkit/command/CommandSender;
+pub fn create_sender(vm: mut Vm, listener: Ref) -> Ref {
+    let o = vm.new_object(LISTENING_SENDER)
+    vm.put_r(o, 0, listener)
+    return o
+}
+
+//@ org/bukkit/Server.createCommandSender(Ljava/util/function/Consumer;)Lorg/bukkit/command/CommandSender;
+pub fn create_sender_of(vm: mut Vm, _this: Ref, listener: Ref) -> Ref {
+    return create_sender(mut vm, listener)
 }
 
 //@ org/bukkit/command/CommandMap.dispatch(Lorg/bukkit/command/CommandSender;Ljava/lang/String;)Z

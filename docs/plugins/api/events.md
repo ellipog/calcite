@@ -131,6 +131,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
+| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.21 on send it. Optional. |
 
 ## player_change_world
 
@@ -1620,7 +1621,7 @@ A client in play announced custom payload channels it didn't have, or took some 
 
 ## unknown_command
 
-A player, the console or RCON gave a command nobody knows, or only the start of one, and is about to be told. Changing the message tells them that in place of the server's own, and leaving it out tells them nothing.
+A player, the console, RCON, a command block or a minecart with one gave a command nobody knows, or only the start of one, and is about to be told. Changing the message tells them that in place of the server's own, and leaving it out tells them nothing.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1629,14 @@ A player, the console or RCON gave a command nobody knows, or only the start of 
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | no | The player, left out for the console and RCON. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player, left out for everybody else. Optional. |
 | `command` | `str` | no | The command, without the `/`. |
 | `message` | `text` | yes | What they're told. Optional. |
 | `rcon` | `bool` | no | Whether it came over RCON. Left out otherwise. Optional. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the command block or the minecart. Left out for everybody else. Optional. |
+| `pos` | `block_pos` | no | The command block. Optional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
+| `name` | `str` | no | The name it goes by: its custom name, or `@`. Optional. |
 
 ## commands_sent
 
@@ -3129,6 +3134,39 @@ It's settled who a client is, by the session server, the authentication provider
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
+
+## player_entering
+
+A player's configuration is done, and they're about to join. It starts cancelled, with the server's reason, where the server refuses them now: for a ban made or a place taken since they logged in. Cancelling turns them away with the reason; uncancelling lets them past the check that refused them, and the server's other checks still apply. They're also turned away if a handler didn't get to run. It isn't fired for a player a hot restart carried over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
+| `reason` | `text` | yes | Why they're turned away, if cancelled. |
+| `waived` | `text` | no | Why the server would have refused them, if a plugin hadn't let them past that check at `player_login`. Optional. |
+
+## block_command
+
+A command block, or a minecart with one, is about to run its command. Cancelling keeps it from running, with 0 successes. Changing `command` needs `console`, and returns `missing_capability` without it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
+| `pos` | `block_pos` | no | The command block. Optional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | The minecart with a command block. Optional. |
+| `name` | `str` | no | The name it goes by: its custom name, or `@`. |
+| `command` | `str` | yes | The command as it's written, with a `/` first or without. |
 
 ## player_input
 

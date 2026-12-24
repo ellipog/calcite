@@ -131,6 +131,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `gateway` | `block_pos` | 否 | 传送玩家的末地折跃门，位于玩家所在的世界。1.21 起的宿主会发送。 可选。 |
 
 ## player_change_world
 
@@ -1620,7 +1621,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## unknown_command
 
-玩家、控制台或 RCON 输入了无人认识的命令，或只输入了命令的开头，即将收到提示。更改消息会以它代替服务器自己的消息，省略则什么都不显示。
+玩家、控制台、RCON、命令方块或命令方块矿车输入了无人认识的命令，或只输入了命令的开头，即将收到提示。更改消息会以它代替服务器自己的消息，省略则什么都不显示。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1629,14 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，对控制台和 RCON 省略。 可选。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，其他情况省略。 可选。 |
 | `command` | `str` | 否 | 命令，不含 `/`。 |
 | `message` | `text` | 是 | 显示的消息。 可选。 |
 | `rcon` | `bool` | 否 | 是否来自 RCON。否则省略。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 命令方块或矿车所在的世界。其他情况省略。 可选。 |
+| `pos` | `block_pos` | 否 | 命令方块。 可选。 |
+| `minecart` | [`handle:entity`](README.md#handles) | 否 | 命令方块矿车。 可选。 |
+| `name` | `str` | 否 | 它显示的名称：自定义名称，或 `@`。 可选。 |
 
 ## commands_sent
 
@@ -3129,6 +3134,39 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `uuid` | `str` | 是 | 文本形式的 UUID。只有拥有 `auth` 的插件才能更改。 |
 | `properties` | `list:nbt` | 是 | 会话服务器提供的玩家信息，是由含 `name`、`value` 以及（已签名时）`signature` 的复合标签组成的列表。皮肤位于名为 `textures` 的一项中。 |
 | `reason` | `text` | 是 | 取消时的拒绝原因。 |
+
+## player_entering
+
+玩家的配置阶段已完成，即将加入。如果服务器此时拒绝该玩家（登录之后被封禁，或名额已被占用），事件初始为已取消，并附带服务器给出的原因。取消会以该原因拒绝玩家；撤销取消可让其通过拒绝他们的那项检查，但服务器的其他检查仍然有效。如果有处理函数未能运行，玩家也会被拒绝。热重启保留下来的玩家不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
+| `reason` | `text` | 是 | 取消时拒绝玩家的原因。 |
+| `waived` | `text` | 否 | 如果插件没有在 `player_login` 中让玩家通过那项检查，服务器拒绝他们的原因。 可选。 |
+
+## block_command
+
+命令方块或命令方块矿车即将运行其命令。取消后命令不会运行，成功次数为 0。更改 `command` 需要 `console`，否则返回 `missing_capability`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `pos` | `block_pos` | 否 | 命令方块。 可选。 |
+| `minecart` | [`handle:entity`](README.md#handles) | 否 | 命令方块矿车。 可选。 |
+| `name` | `str` | 否 | 它显示的名称：自定义名称，或 `@`。 |
+| `command` | `str` | 是 | 写入的原始命令，开头可能有 `/`，也可能没有。 |
 
 ## player_input
 

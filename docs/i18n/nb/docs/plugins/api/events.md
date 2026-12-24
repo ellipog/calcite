@@ -131,6 +131,7 @@ En spiller skal teleporteres.
 | `to` | `vec3` | ja | Hvor spilleren skal. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
+| `gateway` | `block_pos` | nei | Ende-porten som sender dem, i verdenen de er i. Sendes av verter fra 1.21. Valgfritt. |
 
 ## player_change_world
 
@@ -1620,7 +1621,7 @@ En klient i spill meldte fra om kanaler for egne datapakker den ikke hadde, elle
 
 ## unknown_command
 
-En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
+En spiller, konsollen, RCON, en kommandoblokk eller en gruvevogn med en ga en kommando ingen kjenner, eller bare starten på en, og er i ferd med å få vite det. Endres meldingen, får de den i stedet for serverens egen, og utelates den, får de ingenting.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1629,14 @@ En spiller, konsollen eller RCON ga en kommando ingen kjenner, eller bare starte
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for konsollen og RCON. Valgfritt. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren, utelatt for alle andre. Valgfritt. |
 | `command` | `str` | nei | Kommandoen uten `/`. |
 | `message` | `text` | ja | Det de får vite. Valgfritt. |
 | `rcon` | `bool` | nei | Om den kom over RCON. Utelates ellers. Valgfritt. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen til kommandoblokken eller gruvevognen. Utelates for alle andre. Valgfritt. |
+| `pos` | `block_pos` | nei | Kommandoblokken. Valgfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
+| `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. Valgfritt. |
 
 ## commands_sent
 
@@ -3129,6 +3134,39 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
+
+## player_entering
+
+Konfigurasjonen til en spiller er ferdig, og de er i ferd med å bli med. Hendelsen starter som avbrutt, med serverens begrunnelse, der serveren avviser dem nå: for en utestengelse som er gitt eller en plass som er tatt etter at de logget inn. Avbryter du, avvises de med begrunnelsen. Opphever du avbrytelsen, slipper de forbi kontrollen som avviste dem, og serverens øvrige kontroller gjelder fortsatt. De avvises også hvis en håndterer ikke fikk kjøre. Den utløses ikke for en spiller en varm omstart tok med seg.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nei | Tilkoblingen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `address` | `str` | nei | Klientens adresse, eller den videresendte adressen bak en proxy. |
+| `transferred` | `bool` | nei | Om klienten kom via en overføring. |
+| `reason` | `text` | ja | Hvorfor de avvises, hvis hendelsen avbrytes. |
+| `waived` | `text` | nei | Hvorfor serveren ville ha avvist dem hvis ikke en plugin hadde sluppet dem forbi den kontrollen ved `player_login`. Valgfritt. |
+
+## block_command
+
+En kommandoblokk, eller en gruvevogn med en, er i ferd med å kjøre kommandoen sin. Avbryter du, kjøres den ikke, og den får 0 vellykkede kjøringer. Å endre `command` krever `console`, og gir `missing_capability` uten.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den er i. |
+| `pos` | `block_pos` | nei | Kommandoblokken. Valgfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nei | Gruvevognen med en kommandoblokk. Valgfritt. |
+| `name` | `str` | nei | Navnet den går under: navnet den har fått, eller `@`. |
+| `command` | `str` | ja | Kommandoen slik den er skrevet, med eller uten en `/` først. |
 
 ## player_input
 

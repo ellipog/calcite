@@ -657,6 +657,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_CONTAINER_CLOSING 200u
 #define CALCITE_V1_EVENT_PLAYER_JOIN_PLACE 240u
 #define CALCITE_V1_EVENT_LOGIN_PROFILE 241u
+#define CALCITE_V1_EVENT_PLAYER_ENTERING 243u
+#define CALCITE_V1_EVENT_BLOCK_COMMAND 244u
 #define CALCITE_V1_EVENT_PLAYER_INPUT 245u
 #define CALCITE_V1_EVENT_PLAYER_STATISTIC 246u
 
@@ -1741,7 +1743,8 @@ typedef struct CalciteHostV1 {
     int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
-    void* reserved_322[2];
+    int32_t (*command_run_now)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_run_command_now)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*registry_names)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -3349,6 +3352,21 @@ CALCITE_V1_IMPORT("player_advancement_read") int32_t calcite_v1_player_advanceme
  * this ID. (ID 321)
  */
 CALCITE_V1_IMPORT("player_advancement_change") int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+/* Runs a command as the console, an entity or a command block before it returns, after everything
+ * the call has done so far, so the next call reads what came of it. It stays done if the call then
+ * fails. `command_preprocess` isn't fired. If it can't run yet, it's queued as
+ * `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to something
+ * the command can set off, and the server calls no plugin while another's call is under way;
+ * `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle of
+ * something; `plugin`, it's another plugin's command; or `native`, the caller is a native plugin.
+ * (ID 322)
+ */
+CALCITE_V1_IMPORT("command_run_now") int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+/* Runs a command as a player, with what they may do, before it returns, as `command_run_now` does
+ * for the console. If it can't run yet, it's queued as `player_run_command` queues it, and `later`
+ * says why. (ID 323)
+ */
+CALCITE_V1_IMPORT("player_run_command_now") int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
 /* The IDs in a registry, a data pack's and a plugin's too, or those of its tags as data packs
  * define them now. `not_found` if the server has no such registry. Recipes have `recipe_names`.
  * (ID 324)

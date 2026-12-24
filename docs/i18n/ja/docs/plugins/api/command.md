@@ -132,3 +132,41 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 結果: `bytes`. 文字列の NBT リスト。`/` は付きません。
+
+## command_run_now
+
+コンソール、エンティティ、またはコマンドブロックとしてコマンドを実行し、終わってから戻ります。この呼び出しがそれまでに行ったことがすべて先に反映されるので、次の呼び出しで結果を読めます。あとで呼び出しが失敗しても取り消されません。`command_preprocess` は発生しません。まだ実行できない場合は `command_run_console` と同じようにキューに入り、`later` に理由が入ります。`heard` はコマンドが起こしうることをプラグインが待ち受けている場合で、サーバーはあるプラグインの呼び出し中にほかのプラグインを呼び出しません。`packets` はクライアントに送るものをプラグインが傍受している場合、`busy` はサーバーが何かの途中の場合、`plugin` はほかのプラグインのコマンドの場合、`native` は呼び出し元がネイティブプラグインの場合です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.21 | server | `console` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `from` | `bytes` | 実行者を表す NBT compound。空ならコンソールです。`entity`（ハンドル）はエンティティで、コマンドブロック付きトロッコならそのトロッコとして実行します。`block`（位置）と `world`（ハンドル）はコマンドブロックです。`at`（3つの double）、`yaw`、`pitch`、`world`、`level`（0 から 4）は、コンソールやエンティティが実行する場所と権限を変えます。`hears` が 1 なら、コマンドの出力は `said` で返り、ほかの誰にも伝わりません。 |
+| `line` | `str` | コマンド。先頭の `/` は含みません。 |
+
+結果: `bytes`. NBT compound。キューに入った場合は `later`。それ以外は、そのコマンドが使えるかどうかの `known`、結果の `success` と `result`、`hears` があればテキストコンポーネントのリスト `said`。
+
+## player_run_command_now
+
+プレイヤーとして、そのプレイヤーの権限でコマンドを実行し、終わってから戻ります。コンソールでの `command_run_now` と同じです。まだ実行できない場合は `player_run_command` と同じようにキューに入り、`later` に理由が入ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.21 | server | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `line` | `str` | コマンド。先頭の `/` は含みません。 |
+
+結果: `bytes`. `command_run_now` と同じですが、`said` はありません。

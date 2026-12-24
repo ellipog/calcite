@@ -113,7 +113,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`。 |
 | `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
-| `blocks` | bool。コマンドブロックとコマンドブロック付きトロッコもこのコマンドを実行できます。スコープは `"global"` である必要があります。どれが実行したかは `CommandInput.block` でわかり、`sender` は `Source.Console` です。そこではゲーム自身のコマンドの名前は変わりません。 |
+| `blocks` | bool。コマンドブロックとコマンドブロック付きトロッコもこのコマンドを実行できます。スコープは `"global"` である必要があります。どれが実行したかは `CommandInput.block` でわかり、`sender` は `Source.Console` です。ゲームのコマンドと同じ名前の場合、コマンドブロックもその名前でプラグインのコマンドを実行し、ゲームのものは `minecraft:` を付けて実行します。`blocks` がなければ、そこでの名前はゲームのもののままです。`block.name` は表示される名前です。付けられた名前、なければ `@`、`execute as` で実行された場合はそのエンティティの名前になります。 |
 | `namespace` | `shop` のような、プラグインの[データフォルダー](data-and-config.md)の名前（小文字）。コマンドは `/<plugin>:<name>` の代わりに `/shop:<name>` になります。`path` が同じでも `namespace` が違えば別のコマンドで、最初のものが短い名前を使います。`data_folder` の権限が必要です。 |
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
@@ -182,6 +182,8 @@ impl Part for KitCommand {
 | `command_remove(command)` | プラグインが登録したコマンドを取り消します。グローバルインスタンス。 | 持っていないコマンドなら `stale_handle`。 |
 | `command_names()` | サーバー自身のものとプラグインのもの、すべてのコマンドの名前を文字列の NBT リストで返します。プラグインのコマンドは `<名前空間>:<名前>` の形でも含まれます。リージョン、グローバルインスタンス、net。 | ロード中は `wrong_phase`。 |
 | `player_run_command(player, line)` | `/` なしのコマンドをキューに入れ、バリアでプレイヤーとして実行します。本人が入力したのと同じですが、`"command_preprocess"` は発生しません。同じ呼び出しで取り消しても、求めた時点の権限で実行されます。リージョンまたはグローバルインスタンス。`player_admin` が必要です。 | 空の行や改行を含む行は `bad_argument`。いなくなったプレイヤーは `stale_handle`。 |
+| `command_run_now(from, line)` | コンソール、エンティティ、またはコマンドブロックとしてコマンドを実行し、終わってから結果を返します。コマンドが起こすことをプラグインが待ち受けているときなど、できない場合は上と同じようにキューに入り、答えの `later` に理由が入ります。サーバースコープでのみ使えます。 | `command_run_console` と同じ。実行者がもういない場合は `stale_handle`。 |
+| `player_run_command_now(player, line)` | プレイヤーとして同じことをします。 | `player_run_command` と同じ。 |
 | `permission_register(node, granted_to)` | ノードをその `PermissionDefault` とともに登録します。再度登録すると既定値が変わります。`@permission` がこれを呼び出します。グローバルインスタンスで、読み込みフェーズのみ。 | 無効なノード、または 5 を超える既定値は `bad_argument`。ほかのプラグインが登録したノードは `conflict`。読み込み後は `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | `prefix` の配下にあるすべてのノードの既定値を設定します。`homes.warp` の配下の `homes.warp.spawn` のように、後で初めて使われるノードも含みます。接頭辞そのものは対象になりません。プラグインがアンロードされるまで有効です。グローバルインスタンスで、読み込みフェーズのみ。 | プラグイン ID でもその配下でもない接頭辞、126 バイトを超える接頭辞、または 5 を超える既定値は `bad_argument`。読み込み後は `wrong_phase`。 |
 | `permission_check(player, node)` | プレイヤーがノードを持つかどうか：持つなら 1、持たないなら 0。パーミッションプロバイダーが取得されていればそれに問い合わせ、なければ既定値とプレイヤーの OP レベルで判断します。リージョン、グローバルインスタンス、net。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。パーミッションプロバイダー自身のチェック内では `denied`。 |

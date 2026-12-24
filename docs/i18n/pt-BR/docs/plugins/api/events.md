@@ -131,6 +131,7 @@ Um jogador está prestes a se teletransportar.
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
+| `gateway` | `block_pos` | não | O portal de passagem do End que o leva, no mundo em que ele está. Enviado por hosts a partir da 1.21. Opcional. |
 
 ## player_change_world
 
@@ -1620,7 +1621,7 @@ Um cliente em jogo anunciou canais de dados personalizados que não tinha, ou re
 
 ## unknown_command
 
-Um jogador, o console ou o RCON deu um comando que ninguém conhece, ou só o começo de um, e está prestes a ser avisado. Se a mensagem for alterada, ele recebe essa em vez da do servidor, e se for omitida, não recebe nada.
+Um jogador, o console, o RCON, um bloco de comando ou um carrinho com um deu um comando que ninguém conhece, ou só o começo de um, e está prestes a ser avisado. Se a mensagem for alterada, ele recebe essa em vez da do servidor, e se for omitida, não recebe nada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1629,14 @@ Um jogador, o console ou o RCON deu um comando que ninguém conhece, ou só o co
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | O jogador, omitido para o console e o RCON. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador, omitido para todos os outros. Opcional. |
 | `command` | `str` | não | O comando, sem a `/`. |
 | `message` | `text` | sim | O que é dito. Opcional. |
 | `rcon` | `bool` | não | Se veio pelo RCON. Omitido nos demais casos. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do bloco de comando ou do carrinho. Omitido para todos os outros. Opcional. |
+| `pos` | `block_pos` | não | O bloco de comando. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
+| `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. Opcional. |
 
 ## commands_sent
 
@@ -3129,6 +3134,39 @@ Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de aute
 | `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
 | `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
 | `reason` | `text` | sim | Por que é recusado, se cancelado. |
+
+## player_entering
+
+A configuração de um jogador terminou e ele está prestes a entrar. O evento começa cancelado, com o motivo do servidor, se o servidor o recusar agora: por um banimento feito ou uma vaga ocupada desde o login. Cancelar o recusa com o motivo; desfazer o cancelamento o deixa passar pela verificação que o recusou, e as outras verificações do servidor continuam valendo. Ele também é recusado se um handler não chegou a rodar. Não é disparado para um jogador mantido por um reinício a quente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado pelo proxy. |
+| `transferred` | `bool` | não | Se a conexão veio de uma transferência. |
+| `reason` | `text` | sim | Por que ele é recusado, se for cancelado. |
+| `waived` | `text` | não | Por que o servidor o teria recusado se um plugin não o tivesse deixado passar por essa verificação em `player_login`. Opcional. |
+
+## block_command
+
+Um bloco de comando, ou um carrinho com um, está prestes a executar o comando dele. Cancelar impede que ele rode, com 0 sucessos. Alterar `command` exige `console`, e sem ele retorna `missing_capability`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que ele está. |
+| `pos` | `block_pos` | não | O bloco de comando. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | não | O carrinho com bloco de comando. Opcional. |
+| `name` | `str` | não | O nome pelo qual ele atende: o que recebeu, ou `@`. |
+| `command` | `str` | sim | O comando como está escrito, com ou sem uma `/` na frente. |
 
 ## player_input
 

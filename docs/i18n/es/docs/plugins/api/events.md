@@ -131,6 +131,7 @@ Un jugador está a punto de teletransportarse.
 | `to` | `vec3` | sí | La posición a la que va el jugador. |
 | `to_world` | [`handle:world`](README.md#handles) | sí | El mundo al que va el jugador. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Por qué se teletransporta. |
+| `gateway` | `block_pos` | no | La puerta de enlace del End que lo lleva, en el mundo en el que está. Lo envían los servidores desde la 1.21. Opcional. |
 
 ## player_change_world
 
@@ -1620,7 +1621,7 @@ Un cliente en juego anunció canales de datos personalizados que no tenía, o re
 
 ## unknown_command
 
-Un jugador, la consola o RCON dio un comando que nadie conoce, o solo el principio de uno, y está a punto de saberlo. Si se cambia el mensaje, recibe ese en lugar del propio del servidor, y si se omite, no recibe nada.
+Un jugador, la consola, RCON, un bloque de comandos o una vagoneta con uno dio un comando que nadie conoce, o solo el principio de uno, y está a punto de saberlo. Si se cambia el mensaje, recibe ese en lugar del propio del servidor, y si se omite, no recibe nada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -1628,10 +1629,14 @@ Un jugador, la consola o RCON dio un comando que nadie conoce, o solo el princip
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | no | El jugador, omitido para la consola y RCON. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador, omitido para todos los demás. Opcional. |
 | `command` | `str` | no | El comando, sin la `/`. |
 | `message` | `text` | sí | Lo que se le dice. Opcional. |
 | `rcon` | `bool` | no | Si llegó por RCON. Se omite en otro caso. Opcional. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del bloque de comandos o de la vagoneta. Se omite para todos los demás. Opcional. |
+| `pos` | `block_pos` | no | El bloque de comandos. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con bloque de comandos. Opcional. |
+| `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. Opcional. |
 
 ## commands_sent
 
@@ -3129,6 +3134,39 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
+
+## player_entering
+
+La configuración de un jugador ha terminado y está a punto de entrar. El evento empieza cancelado, con el motivo del servidor, si el servidor lo rechaza ahora: por un baneo o una plaza ocupada desde que inició sesión. Cancelar lo rechaza con el motivo; quitar la cancelación le deja pasar la comprobación que lo rechazó, y las demás comprobaciones del servidor siguen valiendo. También se le rechaza si un manejador no llegó a ejecutarse. No se dispara para un jugador que conservó un reinicio en caliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 243 | 1.21 | net | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `address` | `str` | no | La dirección del cliente, o la que reenvió el proxy. |
+| `transferred` | `bool` | no | Si la conexión se inició por una transferencia. |
+| `reason` | `text` | sí | Por qué se le rechaza, si se cancela. |
+| `waived` | `text` | no | Por qué lo habría rechazado el servidor si un plugin no le hubiera dejado pasar esa comprobación en `player_login`. Opcional. |
+
+## block_command
+
+Un bloque de comandos, o una vagoneta con uno, está a punto de ejecutar su comando. Cancelar impide que se ejecute, con 0 éxitos. Cambiar `command` requiere `console`, y sin él devuelve `missing_capability`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 244 | 1.21 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo en el que está. |
+| `pos` | `block_pos` | no | El bloque de comandos. Opcional. |
+| `minecart` | [`handle:entity`](README.md#handles) | no | La vagoneta con bloque de comandos. Opcional. |
+| `name` | `str` | no | El nombre con el que se le conoce: el que se le ha puesto, o `@`. |
+| `command` | `str` | sí | El comando tal como está escrito, con o sin una `/` delante. |
 
 ## player_input
 

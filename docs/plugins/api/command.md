@@ -132,3 +132,41 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Result: `bytes`. An NBT list of strings, without a `/`.
+
+## command_run_now
+
+Runs a command as the console, an entity or a command block before it returns, after everything the call has done so far, so the next call reads what came of it. It stays done if the call then fails. `command_preprocess` isn't fired. If it can't run yet, it's queued as `command_run_console` queues it, and `later` says why: `heard`, a plugin listens to something the command can set off, and the server calls no plugin while another's call is under way; `packets`, a plugin intercepts what clients are sent; `busy`, the server is in the middle of something; `plugin`, it's another plugin's command; or `native`, the caller is a native plugin.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 322 | 1.21 | server | `console` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. |
+| `line` | `str` | The command, without the `/`. |
+
+Result: `bytes`. An NBT compound. `later` if it's queued. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.
+
+## player_run_command_now
+
+Runs a command as a player, with what they may do, before it returns, as `command_run_now` does for the console. If it can't run yet, it's queued as `player_run_command` queues it, and `later` says why.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 323 | 1.21 | server | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `line` | `str` | The command, without the `/`. |
+
+Result: `bytes`. As for `command_run_now`, without `said`.

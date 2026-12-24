@@ -113,7 +113,7 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 所需的节点，或空字符串。 |
 | `scope` | `"region"` 表示只有玩家能运行，在其所在区域中运行；`"global"` 表示在全局实例中运行，控制台和 RCON 也能运行。 |
 | `replace` | 布尔值，用于拥有 `whole_world` 的插件：即使原版已有 `/<name>` 也占用它，与 Bukkit 插件的命令一样。此时原版命令为 `/minecraft:<name>`，函数仍照旧使用它。Calcite 自己的名称不能占用。 |
-| `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。在其中，游戏自带的命令保留原名。 |
+| `blocks` | 布尔值：命令方块和命令方块矿车也可以运行该命令，作用域须为 `"global"`。`CommandInput.block` 说明是哪一个运行的，`sender` 为 `Source.Console`。如果该命令占用了游戏命令的名称，命令方块也会以该名称运行插件的命令，游戏的命令则加上 `minecraft:`。没有 `blocks` 时，该名称在其中仍属于游戏。`block.name` 是它显示的名称：自定义名称，没有时为 `@`，通过 `execute as` 运行时则为该实体的名称。 |
 | `namespace` | 插件某个[数据文件夹](data-and-config.md)的小写名称，例如 `shop`：此时命令为 `/shop:<name>`，而不是 `/<plugin>:<name>`。`path` 相同而 `namespace` 不同的是不同的命令，第一个使用短名称。需要 `data_folder` 能力。 |
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
@@ -182,6 +182,8 @@ impl Part for KitCommand {
 | `command_remove(command)` | 撤回插件注册的命令。全局实例。 | 插件没有该命令时返回 `stale_handle`。 |
 | `command_names()` | 全部命令的名称，包括服务器自带的和插件的，为由字符串组成的 NBT 列表。插件的命令还会以 `<命名空间>:<名称>` 的形式出现。区域、全局实例和 net。 | 加载期间返回 `wrong_phase`。 |
 | `player_run_command(player, line)` | 将不带 `/` 的命令加入队列，在同步屏障处以玩家身份执行，如同玩家亲自输入，但不会触发 `"command_preprocess"`。玩家拥有请求时的权限，即使同一次调用随后将其收回。区域或全局实例。需要 `player_admin`。 | 空行或包含换行符时返回 `bad_argument`；玩家已离开时返回 `stale_handle`。 |
+| `command_run_now(from, line)` | 以控制台、实体或命令方块的身份运行命令，运行完才返回结果。不能这样做时（例如有插件监听该命令引发的事），会像上面那样排队，答复中的 `later` 给出原因。仅限服务器作用域。 | 与 `command_run_console` 相同；运行者已不在时为 `stale_handle`。 |
+| `player_run_command_now(player, line)` | 以玩家身份做同样的事。 | 与 `player_run_command` 相同。 |
 | `permission_register(node, granted_to)` | 注册一个节点及其 `PermissionDefault`。再次注册会更改其默认值。`@permission` 会调用它。仅限全局实例的加载阶段。 | 节点无效或默认值大于 5 时返回 `bad_argument`。节点已由其他插件注册时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
 | `permission_register_namespace(prefix, granted_to)` | 为 `prefix` 下的每个节点设置默认值，包括之后才首次使用的节点，例如 `homes.warp` 下的 `homes.warp.spawn`。不包括前缀本身。在插件卸载之前一直有效。仅限全局实例的加载阶段。 | 前缀不是插件的 ID 且不在其下、超过 126 字节，或默认值大于 5 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
 | `permission_check(player, node)` | 玩家是否拥有该节点：1 表示是，0 表示否。如果有插件声明了权限提供者，则询问该提供者，否则按默认值和玩家的管理员等级判断。区域、全局实例和 net。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。在权限提供者自己的检查中调用时返回 `denied`。 |
