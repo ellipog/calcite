@@ -8,7 +8,7 @@ import jrt.atomics
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.blocking
 import jrt.cleaners
-import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_TASK, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
+import jrt.classes.{ATOMIC_BOOLEAN, ATOMIC_INTEGER, ATOMIC_INTEGER_ARRAY, ATOMIC_LONG, ATOMIC_MARKABLE_REFERENCE, ATOMIC_STAMPED_REFERENCE, CLASS_CAST_EXCEPTION, CLEANER_IMPL, COMPLETION, COUNT_DOWN_LATCH, CYCLIC_BARRIER, DELAYED_SUBMIT, FORKED_WORK, FORK_JOIN_TASK, FUTURE_TASK, ILLEGAL_STATE_EXCEPTION, JOBS, LINKED_BLOCKING_QUEUE, LONG_ADDER, OBJECT_ARRAY, PACKAGE, POOL, POOL_WORKER, RECURSIVE_TASK, REENTRANT_LOCK, REENTRANT_READ_WRITE_LOCK, RUNTIME_EXCEPTION, SCHEDULED_FUTURE_TASK, SCHEDULED_THREAD_POOL_EXECUTOR, SEMAPHORE, STAMPED_LOCK, SYNCHRONIZER, SYNCHRONOUS_QUEUE, THREAD, THREAD_LOCAL, TIMER, TIMER_TASK, TIMER_THREAD}
 import jrt.data.{Data}
 import jrt.exits
 import jrt.forks
@@ -18,6 +18,7 @@ import jrt.locks
 import jrt.object.{box_int, text_of}
 import jrt.pools
 import jrt.scoped
+import jrt.synchronizers
 import jrt.threads
 import jrt.timers
 import jrt.times.{time_unit}
@@ -26,9 +27,13 @@ import jrt.vm.{Vm, VolatileField}
 fn main() {
     var vm = start()
     // A `Package` has its name, and here what it waits for as well.
-    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.classes[usize.wrap(PACKAGE)].refs = 3
     vm.hooks.run = run
     vm.hooks.callable = call
+    vm.hooks.try_acquire = takes_own
+    vm.hooks.try_release = gives_own
+    vm.hooks.try_acquire_shared = takes_own_shared
+    vm.hooks.try_release_shared = gives_own
     vm.hooks.compute_task = compute
     vm.hooks.supply = callable
     vm.hooks.apply = apply
@@ -57,6 +62,7 @@ fn main() {
     the_atomics(mut vm)
     sleeping(mut vm)
     meeting(mut vm)
+    own_synchronizers(mut vm)
     handing_over(mut vm)
     waiting_in_pools(mut vm)
     stamps(mut vm)
@@ -218,6 +224,24 @@ fn wait_for(vm: mut Vm, o: Ref, name: String) ! Thrown {
         "wait latch" => try locks.latch_await(mut vm, on),
         "wait lock" => {
             try locks.lock_take(mut vm, on)
+            try locks.lock_release(mut vm, on)
+        },
+        "wait own" => {
+            try synchronizers.acquire(mut vm, on, 1)
+            _ = try synchronizers.release(mut vm, on, 1)
+        },
+        "wait own shared" => try synchronizers.acquire_shared_or_break(mut vm, on, 1),
+        "wait own 100" => {
+            let has = try synchronizers.acquire_in(mut vm, on, 1, 100000000)
+            note(mut vm, "has it: {has}")
+        },
+        "wait told" => {
+            let condition = vm.peek_r(o, 2)
+            // It has the lock already where it goes on after a wait.
+            if not vm.goes_on() {
+                try locks.lock_take(mut vm, on)
+            }
+            try locks.condition_await(mut vm, condition)
             try locks.lock_release(mut vm, on)
         },
         "wait permit" => try locks.semaphore_acquire(mut vm, on),
@@ -992,6 +1016,82 @@ fn naps(vm: mut Vm, o: Ref) ! Thrown {
 fn count_up(vm: mut Vm) {
     let had = i32.parse(vm.host.done.pop() ?? String("0")) ?? 0
     vm.host.done.push("{had + 1}")
+}
+
+// A lock and a latch that somebody made of a synchronizer. The one that's shared is open at 0.
+fn takes_own(vm: mut Vm, this: Ref, _n: i32) -> i32 ! Thrown {
+    return if try synchronizers.compare_and_set(mut vm, this, 0, 1) { 1 } else { 0 }
+}
+
+fn gives_own(vm: mut Vm, this: Ref, n: i32) -> i32 ! Thrown {
+    let left = try synchronizers.get_state(vm, this) - n
+    try synchronizers.set_state(mut vm, this, left)
+    return if left == 0 { 1 } else { 0 }
+}
+
+fn takes_own_shared(vm: mut Vm, this: Ref, _n: i32) -> i32 ! Thrown {
+    vm.touch()
+    return if try synchronizers.get_state(vm, this) == 0 { 1 } else { -1 }
+}
+
+fn own_synchronizers(vm: mut Vm) {
+    let lock = vm.new_object(SYNCHRONIZER)
+    synchronizers.acquire(mut vm, lock, 1)!
+    let two = waiter(mut vm, "wait own", lock)
+    let first = begin(mut vm, "A", two)
+    _ = begin(mut vm, "B", two)
+    is(tick(mut vm), "A: wait own|B: wait own")
+    is(tick(mut vm), "")
+    assert(synchronizers.waiting_count(vm, lock)! == 2 and synchronizers.has_others_before(mut vm, lock)! and synchronizers.first_waiting(vm, lock)! == first, "two wait")
+    let shown = synchronizers.shown(mut vm, lock)!
+    assert(vm.text(shown)!.ends_with("[State = 1, nonempty queue]"), "a text")
+    assert(synchronizers.release(mut vm, lock, 1)!, "it's free")
+    is(tick(mut vm), "A: after wait own|B: after wait own")
+    assert(not synchronizers.has_waiting(vm, lock)! and synchronizers.was_waited_for(vm, lock)! and synchronizers.get_state(vm, lock)! == 0, "nobody waits any more")
+
+    // One whose time is up doesn't stay in the queue, and neither does one that's interrupted.
+    synchronizers.acquire(mut vm, lock, 1)!
+    let limited = waiter(mut vm, "wait own 100", lock)
+    let third = begin(mut vm, "C", limited)
+    is(tick(mut vm), "C: wait own 100")
+    is(tick(mut vm), "")
+    is(tick(mut vm), "C: has it: false|C: after wait own 100")
+    assert(not synchronizers.is_waiting(vm, lock, third)!, "it's gone")
+    let latch = vm.new_object(SYNCHRONIZER)
+    synchronizers.set_state(mut vm, latch, 2)!
+    let shared = waiter(mut vm, "wait own shared", latch)
+    let fourth = begin(mut vm, "D", shared)
+    _ = begin(mut vm, "E", shared)
+    is(tick(mut vm), "D: wait own shared|E: wait own shared")
+    threads.thread_interrupt(mut vm, fourth)!
+    _ = tick(mut vm)
+    assert(synchronizers.waiting_count(vm, latch)! == 1, "one was interrupted")
+    assert(not synchronizers.release_shared(mut vm, latch, 1)!, "one more")
+    is(tick(mut vm), "")
+    assert(synchronizers.release_shared(mut vm, latch, 1)!, "open")
+    is(tick(mut vm), "E: after wait own shared")
+
+    // Who waits for a condition of a lock.
+    let mine = vm.new_object(REENTRANT_LOCK)
+    let condition = locks.new_condition(mut vm, mine)!
+    let told = waiter(mut vm, "wait told", mine)
+    vm.put_r(told, 2, condition)
+    let fifth = begin(mut vm, "F", told)
+    is(tick(mut vm), "F: wait told")
+    if let ok(_) = locks.lock_has_told(mut vm, mine, condition) {
+        panic("only who has the lock may ask")
+    }
+    locks.lock_take(mut vm, mine)!
+    assert(locks.lock_owner(vm, mine)! == threads.current_thread(mut vm), "whose it is")
+    let who = locks.lock_told_threads(mut vm, mine, condition)!
+    assert(vm.items(who)! == [fifth] and locks.lock_has_told(mut vm, mine, condition)! and locks.lock_told_count(mut vm, mine, condition)! == 1, "one waits")
+    locks.condition_signal(mut vm, condition)!
+    is(tick(mut vm), "")
+    let asks = locks.lock_asking(mut vm, mine)!
+    assert(vm.items(asks)! == [fifth] and locks.lock_is_asked_by(mut vm, mine, fifth)! and not locks.lock_has_told(mut vm, mine, condition)!, "it waits for the lock")
+    locks.lock_release(mut vm, mine)!
+    is(tick(mut vm), "F: after wait told")
+    assert(locks.lock_owner(vm, mine)! == NULL, "nobody's")
 }
 
 fn meeting(vm: mut Vm) {
