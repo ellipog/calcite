@@ -126,7 +126,7 @@ import world.flowing.{FLUID_VANILLA, FluidRules, VanillaFluidRules, tick_fluid_w
 import world.brewing.{BrewDecision, BrewOffer, BrewingState, brewing_tick, loaded_ingredient, offer_brew}
 import world.furnace.{campfire_tick, furnace_tick}
 import world.block_asks.{asks_of}
-import world.plugin_asks.{BLOCK_ASKS, ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
+import world.plugin_asks.{BLOCK_ASKS, CAUSED_ASKS, ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
 import world.hopper.{Hoppers, cart_pulls, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_tick_eject, hopper_tick_suck, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.inside.{GatewayExit, Gateways, Rain}
@@ -170,7 +170,9 @@ import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
-import world.block_updates.{tick_cause, after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
+import server.held_writes.{Held, HeldWrites, states_of, states_tag}
+import world.trees.{growth_fields}
+import world.block_updates.{portal_fields, tick_cause, after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{PistonPlan, moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
 import world.speleothem.{DripShapes}
@@ -4561,6 +4563,10 @@ pub struct Level {
     // change before it's written.
     had_say: bool = false
     let_by: i64? = none
+    // Whether plugins are being asked, so what they change meanwhile isn't asked of.
+    asking: bool = false
+    // Many blocks that change at once, held back till plugins are asked of all of them.
+    held_writes: HeldWrites? = none
     power_claimed: bool = false
     /// What calls the claimed ops, which the network sets on a live level with claims while a
     /// phase of the tick runs; none otherwise, and always on a worker's or a dry run's view of it
@@ -6631,7 +6637,7 @@ impl Level {
     }
 
     fn follow_causes(mut self) {
-        self.causing = self.changes.on or self.guards != none or (self.work_asks & BLOCK_ASKS) != 0u32
+        self.causing = self.changes.on or self.guards != none or (self.work_asks & CAUSED_ASKS) != 0u32
     }
 
     // What plugins leave of the block at `x`, `y`, `z` becoming `state` by what the level is doing
@@ -6660,13 +6666,40 @@ impl Level {
         if what != WorkAsk.BlockBurn and what != WorkAsk.FluidFlow { fields.insert(String("state"), Tag.Int(i32.wrap(new))) }
         if let (fx, fy, fz) = cause.from { fields.insert(String("from"), Tag.IntArray([fx, fy, fz])) }
         if let who = cause.actor { fields.insert(String("actor"), who_tag(who)) }
-        self.had_say = true
-        let said = self.ask_work(what, x, y, z, fields)
-        self.had_say = false
+        let said = self.asked_aside(what, x, y, z, fields)
         if said.cancelled { return none }
-        let now = said.int("state", i32.wrap(new))
-        let shared = self.shared_env() else return some(new)
-        return some(if now >= 0 and u32.wrap(now) < shared.value.facts.codec.total() { u32.wrap(now) } else { new })
+        return some(self.known_state(said.int("state", i32.wrap(new)), new))
+    }
+
+    // The state a plugin named by its ID, or `otherwise` where there's none with it.
+    fn known_state(self, id: i32, otherwise: u32) -> u32 {
+        let shared = self.shared_env() else return otherwise
+        return if id >= 0 and u32.wrap(id) < shared.value.facts.codec.total() { u32.wrap(id) } else { otherwise }
+    }
+
+    // `ask_work`, with what plugins change meanwhile theirs, and asked of nobody.
+    fn asked_aside(mut self, what: WorkAsk, x: i32, y: i32, z: i32, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        let told = self.had_say
+        self.had_say = true
+        self.asking = true
+        let said = self.ask_work(what, x, y, z, fields)
+        self.asking = false
+        self.had_say = told
+        return said
+    }
+
+    // Whether plugins are to be asked of `what` now, about anything but what they're doing.
+    fn asks_now(self, what: WorkAsk) -> bool {
+        return not self.asking and self.rule_calls != none and self.asks_work(what)
+    }
+
+    // `fields` with who and what is behind what the level does now.
+    fn with_cause(self, fields: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+        var out = fields
+        let cause = self.changes.cause.copy()
+        out.insert(String("source"), Tag.Str(cause.by.copy()))
+        if let who = cause.actor { out.insert(String("actor"), who_tag(who)) }
+        return out
     }
 
     /// Starts or stops keeping what changes, numbered from `from` where it starts.
@@ -14512,6 +14545,7 @@ impl Level {
         let Env { facts: f, .. } = shared.value
         let obsidian = f.default_state(f.block_named(String("minecraft:obsidian")) ?? 0)
         let air = f.ids.air_state
+        let held = self.begin_held(WorkAsk.PortalCreate)
         for dz in -2..3 {
             for dx in -2..3 {
                 for dy in -1..3 {
@@ -14529,6 +14563,7 @@ impl Level {
                 }
             }
         }
+        if held { _ = self.end_held(WorkAsk.PortalCreate, x, y, z, portal_fields("end_platform")) }
     }
 
     /// The block at `x`, `y`, `z` the arrow `arrow` struck broken, `destroyBlock(pos, true,
@@ -15851,8 +15886,9 @@ impl Level {
                 },
             }
         }
-        _ = self.set_block_limited(x, y, z, new, 3, UPDATE_LIMIT)
-        match post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(new)) {
+        let now = self.let_fill(x, y, z, new, "extinguish") else return
+        _ = self.set_block_limited(x, y, z, now, 3, UPDATE_LIMIT)
+        match post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(now)) {
             ok => {},
             err(thrown) => self.report(thrown.message),
         }
@@ -24778,19 +24814,67 @@ impl Level {
         for p in got.problems {
             lines.push(Entry.warn(p.copy()))
         }
+        // What's held is asked of before it's done, and all else is done now.
+        if self.holding() { self.hold_placing(f, got.done) } else { self.carry_out(shared.value, got.done, notify) }
+        return some(got)
+    }
+
+    fn holding(self) -> bool {
+        return self.held_writes != none
+    }
+
+    // Writes the block and nothing of what follows from it, and keeps both for `end_held`.
+    fn hold_write(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        let old = self.state_here(x, y, z) else return false
+        if old == state { return false }
+        if let g = mut self.held_writes {
+            g.wrote(x, y, z, old, state)
+            g.held.push(Held.Write(x, y, z, state, flags))
+        }
+        self.set_in_section(x, y, z, state)
+        return true
+    }
+
+    // The same of all that a feature's placing did.
+    fn hold_placing(mut self, f: Facts, done: List<Placing>) {
+        for step in done {
+            let (x, y, z, state) = match step {
+                Placing.Set(bx, by, bz, to, _) => (bx, by, bz, to),
+                Placing.Section(bx, by, bz, to) => (bx, by, bz, to),
+                Placing.Destroy(bx, by, bz, was, _) => (bx, by, bz, f.legacy_block(was)),
+                _ => continue,
+            }
+            let old = self.state_here(x, y, z) else continue
+            if old == state { continue }
+            if let g = mut self.held_writes { g.wrote(x, y, z, old, state) }
+            self.set_in_section(x, y, z, state)
+        }
+        if let g = mut self.held_writes { g.held.push(Held.Placed(done.copy())) }
+    }
+
+    // The feature that grew: the first, where one brings others.
+    fn name_growth(mut self, id: String) {
+        if let g = mut self.held_writes {
+            if g.feature.is_empty() { g.feature = id.copy() }
+        }
+    }
+
+    // Does what a placing did, in its order.
+    fn carry_out<F: FnMut(Level)>(mut self, e: Env, done: List<Placing>, notify: F) {
+        let Env { facts: f, .. } = e
         // A tree or the like isn't asked of a block at a time.
         let told = self.had_say
         self.had_say = true
         var si: usize = 0
-        while si < got.done.len() {
-            match got.done[si] {
+        while si < done.len() {
+            match done[si] {
                 Placing.Set(bx, by, bz, state, flags) => {
                     var drop_queue = List<List<f64>>()
                     var tnt_queue = List<f64>()
                     var toggle_queue = List<f32>()
                     var shape_queue = List<i32>()
-                    while si + 1 < got.done.len() {
-                        match got.done[si + 1] {
+                    while si + 1 < done.len() {
+                        match done[si + 1] {
                             Placing.CascadeDestroy(_, _, _, _, cdrawn) => {
                                 drop_queue.push(cdrawn.copy())
                                 si += 1
@@ -24865,8 +24949,8 @@ impl Level {
                     var toggle_queue = List<f32>()
                     var shape_queue = List<i32>()
                     queue.push(drawn.copy())
-                    while si + 1 < got.done.len() {
-                        match got.done[si + 1] {
+                    while si + 1 < done.len() {
+                        match done[si + 1] {
                             Placing.CascadeDestroy(_, _, _, _, cdrawn) => {
                                 queue.push(cdrawn.copy())
                                 si += 1
@@ -24894,7 +24978,7 @@ impl Level {
                     self.drawn_toggle_at = 0
                     self.drawn_shape_ints = shape_queue
                     self.drawn_shape_at = 0
-                    match destroy_block_with_notice(shared.value, mut self, bx, by, bz, true, none, UPDATE_LIMIT, notify) {
+                    match destroy_block_with_notice(e, mut self, bx, by, bz, true, none, UPDATE_LIMIT, notify) {
                         ok(_) => {},
                         err(thrown) => self.report(thrown.message),
                     }
@@ -24915,7 +24999,7 @@ impl Level {
                 // tree placements so post-`neighborChanged` states are preserved (CAL-1466).
                 Placing.EdgeShape(min_x, min_y, min_z, xs, ys, zs, full, flags) => {
                     let shape = Shape { min_x: min_x, min_y: min_y, min_z: min_z, xs: xs, ys: ys, zs: zs, full: full.copy() }
-                    self.update_edges_live(shared.value, shape, flags, notify)
+                    self.update_edges_live(e, shape, flags, notify)
                 },
                 // A sound a placed block played, as a dried ghast a template waterlogs plays its
                 // own (CAL-1198).
@@ -24924,7 +25008,6 @@ impl Level {
             si += 1
         }
         self.had_say = told
-        return some(got)
     }
 
     // `job` placed by the level's placer, its workers or its generator, whichever it has: what it
@@ -35500,6 +35583,12 @@ impl BlockLevel for Level {
             drop_block_resources_drawn(f, mut self, state, x, y, z, block_entity, breaker, tool, drawn)
             return
         }
+        if block_entity == none and breaker == none and tool == none {
+            if let g = mut self.held_writes {
+                g.held.push(Held.Drops(state, x, y, z))
+                return
+            }
+        }
         drop_block_resources(f, mut self, state, x, y, z, block_entity, breaker, tool)
     }
 
@@ -36959,6 +37048,7 @@ impl BlockLevel for Level {
         for l in lines {
             self.lines.push(l.copy())
         }
+        if placed { self.name_growth(id) }
         return placed
     }
 
@@ -37010,22 +37100,26 @@ impl BlockLevel for Level {
         }
         let ticks = self.meal_ticks.take() else return false
         let asked = self.ask_writes(true)
+        let growing = self.begin_held(WorkAsk.StructureGrow)
         let used = match grow_crop(e, ticks, mut self, x, y, z) {
             ok(Meal.Used) => true,
             ok(Meal.No) => match grow_water_plant(e, ticks, mut self, x, y, z, none) {
                 ok(g) => g,
                 err(thrown) => {
+                    if growing { _ = self.end_held(WorkAsk.StructureGrow, x, y, z, growth_fields(true)) }
                     self.asks_writes = asked
                     self.meal_ticks = some(ticks)
                     fail thrown
                 },
             },
             err(thrown) => {
+                if growing { _ = self.end_held(WorkAsk.StructureGrow, x, y, z, growth_fields(true)) }
                 self.asks_writes = asked
                 self.meal_ticks = some(ticks)
                 fail thrown
             },
         }
+        if growing { _ = self.end_held(WorkAsk.StructureGrow, x, y, z, growth_fields(true)) }
         self.asks_writes = asked
         self.meal_ticks = some(ticks)
         return used
@@ -37470,6 +37564,70 @@ impl BlockLevel for Level {
         if self.ask_change(what, x, y, z, old, state) == none { return false }
         self.let_by = some(BlockPos { x: x, y: y, z: z }.pack())
         return true
+    }
+
+    fn begin_held(mut self, what: WorkAsk) -> bool {
+        if self.holding() or not self.asks_now(what) { return false }
+        self.held_writes = some(HeldWrites())
+        return true
+    }
+
+    fn end_held(mut self, what: WorkAsk, x: i32, y: i32, z: i32, fields: own JavaHashMap<String, Tag>) -> bool {
+        var all = self.held_writes.take() else return true
+        let shared = self.shared_env() else return true
+        // The world is as it was while plugins look at it.
+        var at = all.undo.len()
+        while at > 0 {
+            at -= 1
+            let (bx, by, bz, old) = all.undo[at]
+            self.set_in_section(bx, by, bz, old)
+        }
+        let asked = all.asked()
+        // A sapling that only gets a stage older by itself grows nothing yet.
+        let fed = if let Byte(n) = fields.find("meal") { n != 0 } else { false }
+        let grew = what != WorkAsk.StructureGrow or fed or not all.feature.is_empty()
+        if grew and not asked.is_empty() {
+            var with = self.with_cause(fields)
+            if what == WorkAsk.StructureGrow { with.insert(String("feature"), Tag.Str(all.feature.copy())) }
+            with.insert(String("states"), states_tag(asked))
+            let said = self.asked_aside(what, x, y, z, with)
+            if said.cancelled { return false }
+            if let left = states_of(said.fields.find("states")?.copy()) {
+                if left != asked { all.keep_only(left) }
+            }
+        }
+        let told = self.had_say
+        self.had_say = true
+        for one in all.held {
+            match one {
+                Held.Write(bx, by, bz, state, flags) => _ = self.set_block_limited(bx, by, bz, state, flags, UPDATE_LIMIT),
+                Held.Placed(done) => self.carry_out(shared.value, done, |_: Level| {}),
+                Held.Drops(state, bx, by, bz) => self.drop_resources(shared.value.facts, state, bx, by, bz, none, none, none),
+            }
+        }
+        self.had_say = told
+        return true
+    }
+
+    fn let_prime(mut self, x: i32, y: i32, z: i32, reason: str, who: (i64, i64)?, from: (i32, i32, i32)?) -> bool {
+        if not self.tnt_explodes or not self.asks_now(WorkAsk.TntPrime) { return true }
+        var fields = self.with_cause(JavaHashMap<String, Tag>())
+        fields.insert(String("reason"), Tag.Str(String(reason)))
+        if let by = who { fields.insert(String("actor"), who_tag(by)) }
+        if let (fx, fy, fz) = from { fields.insert(String("from"), Tag.IntArray([fx, fy, fz])) }
+        return not self.asked_aside(WorkAsk.TntPrime, x, y, z, fields).cancelled
+    }
+
+    fn let_fill(mut self, x: i32, y: i32, z: i32, state: u32, reason: str) -> u32? {
+        if not self.asks_now(WorkAsk.CauldronChange) { return some(state) }
+        let was = self.state_here(x, y, z) else return some(state)
+        var fields = self.with_cause(JavaHashMap<String, Tag>())
+        fields.insert(String("reason"), Tag.Str(String(reason)))
+        fields.insert(String("was"), Tag.Int(i32.wrap(was)))
+        fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+        let said = self.asked_aside(WorkAsk.CauldronChange, x, y, z, fields)
+        if said.cancelled { return none }
+        return some(self.known_state(said.int("state", i32.wrap(state)), state))
     }
 
     fn item_moving(mut self, move: ItemMove) -> MoveSaid {
@@ -38472,13 +38630,16 @@ impl Level {
         if not in_valid_across(x, z) or (self.causing and self.write_refused(x, y, z)) {
             return false
         }
-        if (self.work_asks & BLOCK_ASKS) != 0u32 and not self.had_say {
-            let now = self.asked_write(x, y, z, state) else return false
-            // What follows from it, as its neighbours change, isn't asked of again.
-            self.had_say = true
-            let done = self.set_block_limited_with_notice(x, y, z, now, flags, limit, notify)
-            self.had_say = false
-            return done
+        if (self.work_asks & BLOCK_ASKS) != 0u32 {
+            if not self.had_say {
+                let now = self.asked_write(x, y, z, state) else return false
+                // What follows from it, as its neighbours change, isn't asked of again.
+                self.had_say = true
+                let done = self.set_block_limited_with_notice(x, y, z, now, flags, limit, notify)
+                self.had_say = false
+                return done
+            }
+            if self.holding() { return self.hold_write(x, y, z, state, flags) }
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()

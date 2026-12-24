@@ -1,12 +1,11 @@
 module jrt.block_events
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.block_data.{block_table}
+import jrt.block_data.{block_table, new_data}
 import jrt.block_states.{coming_state, number_of}
 import jrt.block_table.{BlockTable}
-import jrt.blocks.{get_data}
 import jrt.classes.{BLOCK_BURN_EVENT, BLOCK_FACE, BLOCK_FADE_EVENT, BLOCK_FORM_EVENT, BLOCK_FROM_TO_EVENT, BLOCK_GROW_EVENT, BLOCK_IGNITE_EVENT, BLOCK_IGNITE_EVENT_IGNITE_CAUSE, BLOCK_PHYSICS_EVENT, BLOCK_PISTON_EXTEND_EVENT, BLOCK_PISTON_RETRACT_EVENT, BLOCK_REDSTONE_EVENT, BLOCK_SPREAD_EVENT, ENTITY_BLOCK_FORM_EVENT, LEAVES_DECAY_EVENT, MOISTURE_CHANGE_EVENT}
-import jrt.enums_bukkit.{find_constant, known}
+import jrt.enums_bukkit.{find_constant, known, opposite_face}
 import jrt.events.{new_event}
 import jrt.happenings.{Happening, Reply}
 import jrt.locations.{WORLD}
@@ -41,7 +40,7 @@ fn face_to(vm: mut Vm, from: (i32, i32, i32), to: (i32, i32, i32)) -> Ref {
     return known(mut vm, BLOCK_FACE, "SELF")
 }
 
-fn block_in(vm: mut Vm, e: Happening, name: str) -> Ref? {
+pub fn block_in(vm: mut Vm, e: Happening, name: str) -> Ref? {
     let world = e.world(vm, "world") else return none
     let (x, y, z) = e.block(name) else return none
     let there = world_ref(mut vm, world)
@@ -57,7 +56,7 @@ fn blocks_in(vm: mut Vm, world: Ref, all: List<(i32, i32, i32)>) -> Ref {
 }
 
 /// Whoever's behind it, or null.
-fn actor(vm: mut Vm, e: Happening) -> Ref {
+pub fn actor(vm: mut Vm, e: Happening) -> Ref {
     let who = e.who("actor") else return NULL
     return entity_ref(mut vm, who)
 }
@@ -66,8 +65,9 @@ fn actor(vm: mut Vm, e: Happening) -> Ref {
 // server didn't say.
 fn about_change(vm: mut Vm, e: Happening, class: i32) -> Ref? {
     let block = block_in(mut vm, e, "pos") else return none
+    let number = e.int("state") else return none
     let event = new_event(mut vm, class, block)
-    let ok(state) = coming_state(mut vm, block, e.int("state") ?? 0) else return none
+    let ok(state) = coming_state(mut vm, block, number) else return none
     vm.put_r(event, FIRST, state)
     return some(event)
 }
@@ -88,8 +88,14 @@ fn tell_change(vm: mut Vm, e: Happening, reply: mut Reply, event: Ref) {
 
 // Growing, spreading, forming and going away.
 
-//@on block_grow org/bukkit/event/block/BlockGrowEvent
+/// Bamboo that gets higher spreads from the stalk below it, and all else grows.
+//@on block_grow org/bukkit/event/block/BlockGrowEvent org/bukkit/event/block/BlockSpreadEvent
 pub fn grows(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let becomes = block_table(mut vm).value.name_of(e.int("state") ?? 0)
+    if becomes == "minecraft:bamboo" and e.block("from") != none {
+        spreads(mut vm, e, mut reply)
+        return
+    }
     let event = about_change(mut vm, e, BLOCK_GROW_EVENT) else return
     tell_change(mut vm, e, mut reply, event)
 }
@@ -196,22 +202,30 @@ pub fn ignites(vm: mut Vm, e: Happening, reply: mut Reply) {
 
 // Pistons.
 
-// The face a piston pushes to.
-fn piston_way(vm: mut Vm, block: Ref) -> Ref ! Thrown {
+// Where a piston moves blocks: the way it faces, but a sticky one that goes back pulls them the other way.
+fn piston_way(vm: mut Vm, block: Ref, extends: bool) -> Ref ! Thrown {
     let state = try state_there(mut vm, block)
     let table = block_table(mut vm)
     let s = table.value.spot(table.value.block_of(state), "facing") else return known(mut vm, BLOCK_FACE, "SELF")
-    return find_constant(mut vm, BLOCK_FACE, table.value.value(state, s).to_upper_root())
+    let face = find_constant(mut vm, BLOCK_FACE, table.value.value(state, s).to_upper_root())
+    if extends or table.value.name_of(state) != "minecraft:sticky_piston" {
+        return face
+    }
+    return try opposite_face(mut vm, face)
 }
 
 //@on piston_move org/bukkit/event/block/BlockPistonExtendEvent org/bukkit/event/block/BlockPistonRetractEvent
 pub fn piston(vm: mut Vm, e: Happening, reply: mut Reply) {
     let block = block_in(mut vm, e, "pos") else return
-    let event = new_event(mut vm, if e.flag("extending") { BLOCK_PISTON_EXTEND_EVENT } else { BLOCK_PISTON_RETRACT_EVENT }, block)
-    let ok(way) = piston_way(mut vm, block) else return
+    let extends = e.flag("extending")
+    let event = new_event(mut vm, if extends { BLOCK_PISTON_EXTEND_EVENT } else { BLOCK_PISTON_RETRACT_EVENT }, block)
+    let ok(way) = piston_way(mut vm, block, extends) else return
     vm.put_r(event, FIRST, way)
     let world = vm.peek_r(block, WORLD)
-    let moved = blocks_in(mut vm, world, e.blocks("blocks"))
+    // What breaks is among what moves, after it.
+    var all = e.blocks("blocks")
+    all.extend(e.blocks("destroyed"))
+    let moved = blocks_in(mut vm, world, all)
     vm.put_r(event, FIRST + 1, moved)
     if tell(mut vm, event) {
         reply.cancel()
@@ -226,7 +240,8 @@ pub fn physics(vm: mut Vm, e: Happening, reply: mut Reply) {
     let source = block_in(mut vm, e, "source") else return
     let event = new_event(mut vm, BLOCK_PHYSICS_EVENT, block)
     vm.put_r(event, FIRST, source)
-    let ok(changed) = get_data(mut vm, source) else return
+    // What Bukkit calls changed is the block that's told, not the one it's told of.
+    let changed = new_data(mut vm, e.int("state") ?? 0)
     vm.put_r(event, FIRST + 1, changed)
     if tell(mut vm, event) {
         reply.cancel()

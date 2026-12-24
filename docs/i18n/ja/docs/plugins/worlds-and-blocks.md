@@ -355,6 +355,24 @@ fn list(ctx: RegionCtx) ! AbiError {
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 
+## ブロック、チャンク、ワールドのその他の呼び出し {#more-about-blocks-chunks-and-worlds}
+
+API 1.21 以降で使えます。引数、返すもの、失敗のしかたは、それぞれのリファレンスにあります。
+
+| 呼び出し | 動作 |
+| --- | --- |
+| [`block_table()`](api/id.md#block_table) | すべてのブロックとその状態とプロパティ。 |
+| [`block_facts()`](api/id.md#block_facts) | 置かれた場所に関係なく、それぞれのブロック状態がどのようなものか。 |
+| [`block_look(world, pos, state)`](api/block.md#block_look) | ブロックのバイオーム、明るさ、レッドストーン信号、気候と、ある状態がそこに置けるかどうか。 |
+| [`block_outline(state, x, z)`](api/block.md#block_outline) | 見ているプレイヤーに見える、ブロック状態の輪郭。 |
+| [`block_drops(world, pos, state, how)`](api/block.md#block_drops) | ブロックを壊さずに、壊したら何を落とすかを調べます。 |
+| [`block_act(world, pos, act)`](api/block.md#block_act) | ゲームと同じやり方でブロックに何かをします。 |
+| [`feature_look(world, pos, feature)`](api/world.md#feature_look) | 木などの feature がある場所に置くはずのブロックを、置かずに調べます。 |
+| [`chunk_look(world, chunk_x, chunk_z, part)`](api/world.md#chunk_look) | チャンクをロードせずに、今の様子の一部を読み取ります。 |
+| [`chunk_layer(world, chunk_x, chunk_z, layer)`](api/world.md#chunk_layer) | ロード済みチャンク全体のブロック、バイオーム、または光を、1 回の呼び出しで返します。 |
+| [`world_look(world, part)`](api/world.md#world_look) | ロード済みワールドの一部分を読み取ります。 |
+| [`world_change(world, act)`](api/world.md#world_change) | 呼び出しが成功したあと、ティックバリアでロード済みワールドの何かを変更します。 |
+
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` は、`blocks_read` がボックスについて返したバイト列を受け取り、反転してから回転し、`blocks_write` に渡すバイト列を返します。階段やドアなどは、バニラの構造物と同じように、ボックスと一緒に向きが変わります。ブロックは変更しません。ブロックエンティティとエンティティはバイト列に含まれないので、チェストは空になります。

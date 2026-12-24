@@ -1,0 +1,168 @@
+module jrt.block_work
+
+import jrt.base.{NULL, Ref}
+import jrt.block_events.{actor, block_in}
+import jrt.block_states.{coming_state, number_of}
+import jrt.classes.{BLOCK_DISPENSE_ARMOR_EVENT, BLOCK_DISPENSE_EVENT, BLOCK_PRE_DISPENSE_EVENT, CAULDRON_LEVEL_CHANGE_EVENT, CAULDRON_LEVEL_CHANGE_EVENT_CHANGE_REASON, FACE_OF_SIGN, SIGN_CHANGE_EVENT, TNTPRIME_EVENT, TNTPRIME_EVENT_PRIME_CAUSE}
+import jrt.enums_bukkit.{find_constant, known}
+import jrt.events.{new_event}
+import jrt.game.{listed, log_thrown}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{stack_or_none}
+import jrt.items.{component_tag, tag_component}
+import jrt.locations.{new_vector, spot}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
+import jrt.text_tags.{unwrapped}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What's done with one block by a player or by another block: a dispenser that's about to do something
+// with an item, a cauldron that fills or empties, TNT that's lit and a sign that's written on.
+
+// Dispensers and droppers. Bukkit has an event before the one everybody knows, which can only stop it.
+
+//@on block_dispense org/bukkit/event/block/BlockDispenseEvent org/bukkit/event/block/BlockDispenseArmorEvent io/papermc/paper/event/block/BlockPreDispenseEvent
+pub fn dispenses(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let before = Stack.from_nbt(e.tag("item") ?? Tag.End)
+    let first = new_event(mut vm, BLOCK_PRE_DISPENSE_EVENT, block)
+    let drawn = new_item(mut vm, before.copy())
+    vm.put_r(first, 2, drawn)
+    vm.put_i(first, 2, e.int("slot") ?? 0)
+    if tell(mut vm, first) {
+        reply.cancel()
+        return
+    }
+    let wearer = e.who("wearer")
+    let event = new_event(mut vm, if wearer == none { BLOCK_DISPENSE_EVENT } else { BLOCK_DISPENSE_ARMOR_EVENT }, block)
+    let item = new_item(mut vm, before.copy())
+    vm.put_r(event, 2, item)
+    // Only what's dropped has a way to go.
+    let way = e.point("velocity")
+    let arrow = new_vector(mut vm, way ?? (0.0, 0.0, 0.0))
+    vm.put_r(event, 3, arrow)
+    if let who = wearer {
+        let entity = entity_ref(mut vm, who)
+        vm.put_r(event, 4, entity)
+    }
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    match stack_or_none(vm, vm.peek_r(event, 2)) {
+        ok(after) => {
+            let now = after ?? Stack()
+            if now != before {
+                reply.set("item", now.to_nbt() ?? Tag.End)
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's item", why),
+    }
+    let had = way else return
+    let ok((x, y, z)) = spot(vm, vm.peek_r(event, 3)) else return
+    if (x, y, z) != had and x.is_finite() and y.is_finite() and z.is_finite() {
+        reply.set("velocity", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    }
+}
+
+// Cauldrons.
+
+//@on cauldron_change org/bukkit/event/block/CauldronLevelChangeEvent
+pub fn fills(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let ok(state) = coming_state(mut vm, block, e.int("state") ?? 0) else return
+    let event = new_event(mut vm, CAULDRON_LEVEL_CHANGE_EVENT, block)
+    let who = actor(mut vm, e)
+    vm.put_r(event, 2, who)
+    let reason = known(mut vm, CAULDRON_LEVEL_CHANGE_EVENT_CHANGE_REASON, "UNKNOWN")
+    let named = find_constant(mut vm, CAULDRON_LEVEL_CHANGE_EVENT_CHANGE_REASON, (e.text("reason") ?? "").to_upper_root())
+    vm.put_r(event, 3, if named == NULL { reason } else { named })
+    vm.put_r(event, 4, state)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    if let ok(now) = number_of(vm, state) {
+        if e.int("state") != some(now) {
+            reply.set("state", Tag.Int(now))
+        }
+    }
+}
+
+// TNT.
+
+//@on tnt_prime org/bukkit/event/block/TNTPrimeEvent
+pub fn lights(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let event = new_event(mut vm, TNTPRIME_EVENT, block)
+    let cause = find_constant(mut vm, TNTPRIME_EVENT_PRIME_CAUSE, (e.text("reason") ?? "").to_upper_root())
+    vm.put_r(event, 2, cause)
+    let who = actor(mut vm, e)
+    vm.put_r(event, 3, who)
+    if let from = block_in(mut vm, e, "from") {
+        vm.put_r(event, 4, from)
+    }
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+// Signs.
+
+// A line as a compound, whatever it was, as a list in NBT has one kind of thing in it.
+fn whole_line(line: own Tag?) -> Tag {
+    let there = line ?? Tag.String("")
+    if let Compound(_) = there {
+        return there
+    }
+    var out = LinkedMap<String, Tag>()
+    out.insert("text", if let String(_) = there { there } else { Tag.String("") })
+    return Tag.Compound(out)
+}
+
+// The four lines an event has, as they're saved. One that's null or isn't a component has no text.
+fn lines_now(vm: Vm, event: Ref) -> List<Tag> {
+    let all = listed(vm, vm.peek_r(event, 3))
+    var out: List<Tag> = []
+    for i in 0usize..4 {
+        let line = if i < all.len() { all[i] } else { NULL }
+        out.push(whole_line(if let ok(t) = component_tag(vm, line) { t } else { none }))
+    }
+    return out
+}
+
+//@on sign_change org/bukkit/event/block/SignChangeEvent
+pub fn writes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let block = block_in(mut vm, e, "pos") else return
+    let who = e.player(vm, "player") else return
+    var lines: List<Ref> = []
+    if let Compound(m) = e.tag("lines") ?? Tag.End {
+        if let List(all) = m.find("lines") {
+            for t in all {
+                let line = tag_component(mut vm, some(unwrapped(t)))
+                lines.push(line)
+            }
+        }
+    }
+    let event = new_event(mut vm, SIGN_CHANGE_EVENT, block)
+    let player = player_ref(mut vm, who)
+    vm.put_r(event, 2, player)
+    let list = vm.new_list(lines)
+    vm.put_r(event, 3, list)
+    let face = known(mut vm, FACE_OF_SIGN, if e.flag("front") { "FRONT" } else { "BACK" })
+    vm.put_r(event, 4, face)
+    let had = lines_now(vm, event)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = lines_now(vm, event)
+    if now != had {
+        var said = LinkedMap<String, Tag>()
+        said.insert("lines", Tag.List(now))
+        reply.set("lines", Tag.Compound(said))
+    }
+}
