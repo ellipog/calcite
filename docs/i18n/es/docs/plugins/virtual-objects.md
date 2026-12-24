@@ -123,7 +123,7 @@ form.checkbox("gift", "Wrap it")
 
 ## Cámara y borde {#camera-and-border}
 
-La cámara recibe `world`, `pos` (tres doubles) y `rotation` opcional (giro e inclinación, dos floats). Funciona en el mundo del jugador, dentro del alcance y en un chunk ya enviado. El borde admite `center` (dos doubles), `size` (double), `warning_blocks` y `warning_time` (enteros no negativos, tiempo en segundos). Por defecto usa los valores de vanilla. Gana el identificador más alto; al ocultarlo se restaura la vista anterior o la del juego. El borde real no cambia.
+La cámara recibe `world`, `pos` (tres doubles) y `rotation` opcional (giro e inclinación, dos floats). Funciona en el mundo del jugador, dentro del alcance y en un chunk ya enviado. El borde admite `center` (dos doubles), `size` (double), `warning_blocks` y `warning_time` (enteros no negativos, tiempo en segundos). Por defecto usa los valores de vanilla. Gana el identificador más alto; al ocultarlo se restaura la vista anterior o la del juego. El borde real no cambia. Con `to`, un segundo tamaño, y `ticks`, el borde pasa de `size` a ese tamaño en esos ticks.
 
 ## Interfaz virtual {#virtual-hud}
 

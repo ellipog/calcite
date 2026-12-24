@@ -475,7 +475,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"player_equipment_changed"` | nei | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | nei | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*? |
 | `"explosion_blocks"` | ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*?, `was`?, `why`? |
 | `"entity_combust"` | ja | `entity`, `seconds`*, `by`?, `why` |

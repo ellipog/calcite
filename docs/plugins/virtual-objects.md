@@ -123,7 +123,7 @@ form.checkbox("gift", "Wrap it")
 
 ## Camera and border
 
-The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.
+The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change. With `to`, a second size, and `ticks`, the border moves from `size` to it in that many ticks.
 
 ## Virtual HUD
 

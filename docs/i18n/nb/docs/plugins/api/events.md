@@ -529,6 +529,7 @@ En eksplosjon skal ødelegge blokker og skade entiteter. Avbrytes den, stoppes a
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Sendes av verter fra 1.11. Valgfritt. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som eksploderte, hvis den fortsatt er i verdenen. Tent TNT og enderkrystaller er borte da. Sendes av verter fra 1.21. Valgfritt. |
 | `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Sendes av verter fra 1.21. Valgfritt. |
+| `fire` | `bool` | ja | Om den etterlater ild der den ødelegger blokker. Sendes av verter fra 1.21. Valgfritt. |
 
 ## entity_target
 

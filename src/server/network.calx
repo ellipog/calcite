@@ -161,7 +161,7 @@ import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
-import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HEARS_KNOCKBACK, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
+import world.living.{use_duration, BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HEARS_KNOCKBACK, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
@@ -335,7 +335,7 @@ import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
 import world.entity_classes.{entity_simple_name}
 import world.knot.{LeashKnot}
-import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, TURNED_THROUGH, data_2d, step as hanging_step}
+import world.hanging.{FRAME, GLOW_FRAME, Hanging, PAINTING, TURNED_THROUGH, data_2d, from_2d, from_3d, step as hanging_step}
 import world.fangs.{EvokerFangs}
 import world.light.{LightStates}
 import world.lightning.{BoltDue, LightningBolt}
@@ -5551,6 +5551,11 @@ struct Player {
     // their last own tick began, `Player.tick`, so a move their client makes after their game
     // mode changes and before their next tick goes as their mode was (CAL-804).
     no_physics: bool = false
+    /// What plugins hold as it is (CAL-2835): how frozen they are, and their pose; and how many
+    /// chunks off they're sent at most, 0 for as many as the server has it.
+    freeze_held: bool = false
+    pose_held: bool = false
+    view_limit: i32 = 0
     body: Box<Living>? = none
     damage_cooldown: i32 = 0
     // The ticks a full hit starts that with, and whether a plugin has them push nobody and be pushed by
@@ -9790,6 +9795,11 @@ const EQUIPMENT_WORDS: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest
 
 // `Pose`'s names, by ID.
 const POSE_WORDS: [str; 18] = ["standing", "fall_flying", "sleeping", "swimming", "spin_attack", "crouching", "long_jumping", "dying", "croaking", "using_tongue", "sitting", "roaring", "sniffing", "emerging", "digging", "sliding", "shooting", "inhaling"]
+
+// `setPose(STANDING)` of a player, unless a plugin holds their pose.
+fn stood_up(con: mut Connection) {
+    if not con.player.pose_held { con.player.entity_data.set(POSE_ID, Value.Number(STANDING)) }
+}
 
 fn pose_word(pose: i32) -> String {
     return String(if pose >= 0 and usize.wrap(pose) < POSE_WORDS.len() { POSE_WORDS[usize.wrap(pose)] } else { "standing" })
@@ -46295,8 +46305,84 @@ impl Network {
                     "attack" => if let to = self.handled_in(m, "to") { MobOrder.Attack(self.picked_id(to)) } else { return refused },
                     _ => if let (x, y, z) = point_field(m, "to") { MobOrder.Navigate(x, y, z, f64(float_field(m, "speed", 1.0f32))) } else { MobOrder.Stop },
                 }
-                self.plugin_mob_entity_order(d, id, order)
+                self.plugin_mob_follows(d, id, order)
                 return done
+            },
+            // The place a plugin keeps among a mob's goals for one that it runs itself, or the end of it.
+            "goal" => {
+                let Picked.Entity(_, id) = picked else return refused
+                if not m.contains("id") { return refused }
+                var all = self.take_entities(d)
+                if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
+                    var mob = lent
+                    mob.hold_goal(int_or(m, "id", 0), int_or(m, "priority", 0), u32.wrap(int_or(m, "controls", 0)), int_or(m, "wants", 0) != 0, int_or(m, "gone", 0) != 0)
+                    all.list.give_back_mob(mob)
+                }
+                self.put_entities(d, all)
+                return done
+            },
+            "goals_out" => {
+                let Picked.Entity(_, id) = picked else return refused
+                var all = self.take_entities(d)
+                if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
+                    var mob = lent
+                    mob.put_goals_aside(edit_name, text_field(m, "name"), u32.wrap(int_or(m, "controls", 0)))
+                    all.list.give_back_mob(mob)
+                }
+                self.put_entities(d, all)
+                return done
+            },
+            // Shown to be picked up, as `take` is: those who see the item see it fly to them.
+            "pickup" => {
+                let item = self.handled_in(m, "item") else return refused
+                let Picked.Entity(_, item_id) = item else return refused
+                let id = self.picked_id(picked)
+                self.shown_by(item, d, encode_play(ClientboundTakeItemEntity { item_id: item_id, collector_id: id, amount: int_or(m, "amount", 1) }))
+                return done
+            },
+            "wear" => {
+                let slot = int_or(m, "slot", 0)
+                let amount = int_or(m, "amount", 0)
+                if slot < 0 or slot > 7 { return refused }
+                if amount <= 0 { return done }
+                match picked {
+                    Picked.Entity(_, id) => {
+                        let items = self.items.take() else return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready")
+                        let all = self.take_entities(d)
+                        let worn = self.wear_mob(all, d, id, usize.wrap(slot), amount, items)
+                        self.put_entities(d, worn)
+                        self.items = some(items)
+                    },
+                    Picked.Player(slot_on) => {
+                        if slot > 5 { return refused }
+                        var con = self.take_conn(slot_on) else return refused
+                        self.wear_worn(mut con, usize.wrap(slot), amount)
+                        self.put_conn(slot_on, con)
+                    },
+                }
+                return done
+            },
+            "use" => return self.plugin_use(picked, d, m),
+            "shear" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let es = self.take_entities(d)
+                let can = es.list.is_mob(id) and shears(es.list.mob(id).species)
+                self.put_entities(d, es)
+                if not can { return refused }
+                let tool = stack_of(String("minecraft:shears"))
+                return if self.dispensed_shear(d, id, tool, int_or(m, "source", PLAYERS_SOURCE)) { done } else { LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready") }
+            },
+            "zombify" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let es = self.take_entities(d)
+                let can = es.list.is_mob(id) and es.list.mob(id).species == VILLAGER
+                self.put_entities(d, es)
+                if not can { return refused }
+                var out = JavaHashMap<String, Tag>()
+                if let made = self.zombify(d, id, -1) {
+                    if let who_now = self.uuid_with(d, made) { out.insert(String("uuid"), Tag.Str(who_now.to_string())) }
+                }
+                return LiveAnswer.Done(Tag.Compound(out))
             },
             "swing" => {
                 let hand = int_or(m, "hand", 0)
@@ -46314,6 +46400,146 @@ impl Network {
         }
         let Picked.Player(slot) = picked else return refused
         return self.plugin_player_act(slot, what, m, plugin)
+    }
+
+    // Has the mob `id` do `order` at once, `Mob.follow_now`.
+    fn plugin_mob_follows(mut self, d: usize, id: i32, order: MobOrder) {
+        var to: Follower? = none
+        if let MobOrder.Target(some(other)) = order {
+            if let u = self.uuid_with(d, other) {
+                let all = self.take_entities(d)
+                to = self.living_in(d, all.list, (u.most, u.least))
+                self.put_entities(d, all)
+            }
+        }
+        let f = self.block_facts(d) else return
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return
+        if let m = self.movement.take() {
+            var all = self.take_entities(d)
+            all.list.mob_follows(id, order, to, lf, f, m, self.levels[d], self.world.dims[d].min_y)
+            self.put_entities(d, all)
+            self.movement = some(m)
+        }
+        self.living_facts = some(lf)
+    }
+
+    // `get_path`: the path a mob is on, or the one it would find to `to`.
+    fn plugin_path(mut self, d: usize, id: i32, with: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if d >= self.entities.len() or self.entities[d] == none { return LiveAnswer.Later }
+        var to: (i32, i32, i32)? = none
+        if let (x, y, z) = point_field(with, "to") { to = some((mth_floor(x), mth_floor(y), mth_floor(z))) }
+        let f = self.block_facts(d) else return LiveAnswer.Later
+        self.prepare_moving(f)
+        let lf = self.living_facts.take() else return LiveAnswer.Later
+        var found: (List<(i32, i32, i32)>, i32, bool)? = none
+        if let m = self.movement.take() {
+            var all = self.take_entities(d)
+            found = all.list.mob_path(id, to, int_or(with, "reach", 0).max(0), lf, f, m, self.levels[d], self.world.dims[d].min_y)
+            self.put_entities(d, all)
+            self.movement = some(m)
+        }
+        self.living_facts = some(lf)
+        var out = JavaHashMap<String, Tag>()
+        if let (nodes, next, reached) = found {
+            var at = List<i32>()
+            for (x, y, z) in nodes {
+                at.push(x)
+                at.push(y)
+                at.push(z)
+            }
+            out.insert(String("nodes"), Tag.IntArray(at))
+            out.insert(String("next"), Tag.Int(next))
+            out.insert(String("reached"), Tag.Byte(if reached { 1 } else { 0 }))
+        }
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `get_goals`: a mob's goals.
+    fn plugin_goals(self, d: usize, id: i32) -> LiveAnswer {
+        let bx = self.entities[d] else return LiveAnswer.Later
+        let es = bx.value else return LiveAnswer.Later
+        var all = List<Tag>()
+        if es.list.is_mob(id) {
+            for g in es.list.mob(id).goals_seen(edit_name) {
+                var one = JavaHashMap<String, Tag>()
+                if let n = g.held { one.insert(String("id"), Tag.Int(n)) } else { one.insert(String("name"), Tag.Str(g.name.copy())) }
+                one.insert(String("priority"), Tag.Int(g.priority))
+                one.insert(String("controls"), Tag.Int(i32.wrap(g.flags)))
+                one.insert(String("running"), Tag.Byte(if g.running { 1 } else { 0 }))
+                all.push(Tag.Compound(one))
+            }
+        }
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("goals"), Tag.List(all))
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `use`: whether something has an item in its hand in use, `do` being `start`, `stop` or `finish`,
+    // and how many `ticks` there are left of it.
+    fn plugin_use(mut self, who: Picked, d: usize, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        let refused = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such use")
+        let way = text_field(m, "do") ?? String("")
+        let hand = int_or(m, "hand", 0)
+        if hand < 0 or hand > 1 { return refused }
+        match who {
+            Picked.Player(slot) => {
+                var con = self.take_conn(slot) else return refused
+                match way {
+                    "start" => if let stack = held_in(con, hand) { self.start_using(mut con, hand, use_duration(stack)) },
+                    "stop" => self.stop_using(mut con),
+                    "finish" => self.complete_using(mut con),
+                    _ => {},
+                }
+                if m.contains("ticks") and using_item(con) { con.player.use_remaining = int_or(m, "ticks", 1).max(1) }
+                self.put_conn(slot, con)
+            },
+            Picked.Entity(_, id) => {
+                var all = self.take_entities(d)
+                let lent = (if all.list.is_mob(id) { all.list.lend_mob(id) } else { none }) else {
+                    self.put_entities(d, all)
+                    return refused
+                }
+                var mob = lent
+                match way {
+                    "start" => mob.living.start_using(usize.wrap(hand), 0),
+                    "stop" => mob.living.stop_using(0),
+                    // Its next tick finishes it, as it does all of them.
+                    "finish" => if mob.living.using_item() { mob.living.use_remaining = 1 },
+                    _ => {},
+                }
+                if m.contains("ticks") and mob.living.using_item() { mob.living.use_remaining = int_or(m, "ticks", 1).max(1) }
+                all.list.give_back_mob(mob)
+                self.put_entities(d, all)
+            },
+        }
+        return LiveAnswer.Done(Tag.End)
+    }
+
+    // Whether what hangs would stay up with one thing of it changed, each as it saves it.
+    fn plugin_hangs(mut self, d: usize, id: i32, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        if d >= self.entities.len() or self.entities[d] == none { return LiveAnswer.Later }
+        var all = self.take_entities(d)
+        let lent = all.list.lend_hanging(id) else {
+            self.put_entities(d, all)
+            return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "it doesn't hang")
+        }
+        var h = lent.copy()
+        all.list.give_back_hanging(lent)
+        if m.contains("Facing") { h.set_direction(from_3d(int_or(m, "Facing", 0))) }
+        if m.contains("facing") { h.set_direction(from_2d(int_or(m, "facing", 0))) }
+        var is_known = true
+        if let name = text_field(m, "variant") {
+            if let variant = self.painting_variant_named(name) {
+                h.set_variant(variant)
+                h.recalculate()
+            } else {
+                is_known = false
+            }
+        }
+        let stays = is_known and self.hanging_survives(d, all.list, h)
+        self.put_entities(d, all)
+        return LiveAnswer.Done(Tag.Byte(if stays { 1 } else { 0 }))
     }
 
     fn picked_id(self, who: Picked) -> i32 {
@@ -46653,6 +46879,9 @@ impl Network {
                         "most_no_damage_ticks" => con.player.most_unhurt = n.max(0),
                         "exp_ticks" => con.player.take_xp_delay = n.max(0),
                         "ticks" => con.player.own_ticks = n,
+                        "freeze_locked" => con.player.freeze_held = n != 0,
+                        "pose_locked" => con.player.pose_held = n != 0,
+                        "stance" => if n >= 0 and usize.wrap(n) < POSE_WORDS.len() { con.player.entity_data.set(POSE_ID, Value.Number(n)) },
                         _ => {},
                     }
                     self.put_conn(slot, con)
@@ -46679,6 +46908,24 @@ impl Network {
             "kick" => {
                 self.disconnect(mut con, component_field(m, "reason"))
                 self.close(mut con)
+            },
+            // Broken by them, and by what they hold, as if they had mined it.
+            "break_block" => {
+                let (x, y, z) = block_field(m, "pos")
+                var is_cancelled = false
+                let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled)
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("broke"), Tag.Byte(if broke { 1 } else { 0 }))
+                answer = LiveAnswer.Done(Tag.Compound(out))
+            },
+            // How far they're sent chunks, up to the server's own distance, which 0 goes back to.
+            "view_distance" => {
+                let n = int_or(m, "chunks", 0)
+                con.player.view_limit = if n <= 0 { 0 } else { clamp(n, 2, 32) }
+                let server = self.world.settings.server_view()
+                let radius = if n <= 0 { server } else { con.player.view_limit.min(server) }
+                self.send(mut con, ClientboundSetChunkCacheRadius { radius: radius }, State.Play)
+                self.track(mut con, false)
             },
             "respawn_point" => {
                 con.player.respawn = none
@@ -47514,6 +47761,20 @@ impl Network {
                 out.insert(String("values"), Tag.List(values))
                 return LiveAnswer.Done(Tag.Compound(out))
             },
+            "get_hangs" => {
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                let Picked.Entity(d, id) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not one that hangs")
+                return self.plugin_hangs(d, id, m)
+            },
+            "get_path" => {
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                let Picked.Entity(d, id) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a mob")
+                return self.plugin_path(d, id, m)
+            },
+            "get_goals" => {
+                let Picked.Entity(d, id) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a mob")
+                return self.plugin_goals(d, id)
+            },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
                 return if what == "get_client" { self.plugin_client_look(slot) } else { self.plugin_respawn_look(slot) }
@@ -47582,6 +47843,9 @@ impl Network {
                         "exp_ticks" => some(Tag.Int(c.player.take_xp_delay)),
                         "ticks" => some(Tag.Int(c.player.own_ticks)),
                         "no_physics" => some(Tag.Byte(if c.player.no_physics { 1 } else { 0 })),
+                        "freeze_locked" => some(Tag.Byte(if c.player.freeze_held { 1 } else { 0 })),
+                        "pose_locked" => some(Tag.Byte(if c.player.pose_held { 1 } else { 0 })),
+                        "view_chunks" => some(Tag.Int(c.player.view_limit)),
                         _ => none,
                     }
                 },
@@ -49958,7 +50222,7 @@ impl Network {
                     }
                 }
             }
-            con.player.entity_data.set(POSE_ID, Value.Number(STANDING))
+            stood_up(mut con)
             con.player.entity_data.set(SLEEPING_POS, Value.Empty)
         }
         con.player.sleep_counter = slept
@@ -58883,7 +59147,7 @@ impl Network {
             },
             Dropped.DispensedTool(id, pending) => {
                 let env = self.levels[d].shared_env() else return none
-                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool) }
+                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool, BLOCKS_SOURCE) }
                 if let err(thrown) = finish_tool(env.value.facts, mut self.levels[d], pending, success) {
                     self.levels[d].unimplemented(thrown.message)
                 }
@@ -59813,8 +60077,9 @@ impl Network {
     // random draws it, then it's sheared; a bogged's, its mushrooms rolled, `shearing/bogged`, to
     // be made at its height, then it's sheared; a snow golem's, its pumpkin off, then what it
     // drops rolled, `shearing/snow_golem`, to be made at its eyes. The sound goes first, then
-    // each item, picked up after 10 ticks. A copper golem's antenna item comes off (CAL-653).
-    fn dispensed_shear(mut self, d: usize, id: i32, tool: Tag) -> bool {
+    // each item, picked up after 10 ticks. A copper golem's antenna item comes off (CAL-653). A
+    // plugin's shearing is this one too, heard from the source `heard` (CAL-2835).
+    fn dispensed_shear(mut self, d: usize, id: i32, tool: Tag, heard: i32) -> bool {
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -59847,14 +60112,14 @@ impl Network {
             }
         }
         if mob.species == MOOSHROOM {
-            self.levels[d].play_from_entity(String("entity.mooshroom.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
+            self.levels[d].play_from_entity(String("entity.mooshroom.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
             var given = self.take_entities(d)
             given.list.give_back_mob(mob)
             self.put_entities(d, given)
             return self.shear_mooshroom_out(d, id, batch)
         }
         if mob.species == SHEEP {
-            self.levels[d].play_from_entity(String("entity.sheep.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
+            self.levels[d].play_from_entity(String("entity.sheep.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
             for s in batch {
                 if let stack = s {
                     for _ in 0..count_of(stack.copy()) {
@@ -59865,7 +60130,7 @@ impl Network {
             }
             mob.shear_wool()
         } else if mob.species == BOGGED {
-            self.levels[d].play_from_entity(String("entity.bogged.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
+            self.levels[d].play_from_entity(String("entity.bogged.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
             let top = my + f64(mob.living.body.height)
             for s in batch {
                 if let stack = s {
@@ -59876,7 +60141,7 @@ impl Network {
         } else if mob.species == COPPER_GOLEM {
             // A copper golem's, `CopperGolem.shear` (CAL-653): its shear heard, what its antenna
             // held taken off and dropped 1.5 up, `spawnAtLocation`.
-            self.levels[d].play_from_entity(String("entity.copper_golem.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
+            self.levels[d].play_from_entity(String("entity.copper_golem.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
             if let held = mob.living.equipment[7].take() {
                 // Its antenna emptied, `setItemSlot`, whose `onEquipItem` posts `UNEQUIP`, before
                 // the dispenser's `SHEAR` (CAL-1207).
@@ -59885,7 +60150,7 @@ impl Network {
                 drops.push((held, my + 1.5, none))
             }
         } else if mob.species == SNOW_GOLEM {
-            self.levels[d].play_from_entity(String("entity.snow_golem.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
+            self.levels[d].play_from_entity(String("entity.snow_golem.shear"), id, mx, my, mz, heard, 1.0f32, 1.0f32, -1)
             mob.set_pumpkin(false)
             let top = my + f64(mob.living.body.eyes)
             for s in batch {
@@ -60332,7 +60597,9 @@ impl Network {
         let center = ChunkPos.containing(con.player.x, con.player.z)
         let asked = i32(con.information.view_distance)
         let forced = self.world.settings.force_view_distance
-        let view = if forced > 0 { forced } else { clamp(asked, 2, self.world.settings.server_view()) }
+        let most = self.world.settings.server_view()
+        let limit = con.player.view_limit
+        let view = if forced > 0 { forced } else { clamp(asked, 2, if limit > 0 { limit.min(most) } else { most }) }
         if forced > 0 and asked != con.player.asked {
             con.player.asked = asked
             self.logs.push(Entry.info("{player_name(con)} asks for a view distance of {asked} and is sent {view}, from force-view-distance"))
@@ -60922,7 +61189,7 @@ impl Network {
         self.left_told.clear()
         con.player.vehicle = some(vehicle)
         if triggers { self.record_player_action(mut con, "mount", target: vehicle) }
-        con.player.entity_data.set(POSE_ID, Value.Number(STANDING))
+        stood_up(mut con)
         // A horse turns them to where it looked, `absSnapRotationTo`.
         if let (vy, vx) = view {
             con.player.y_rot = vy % 360.0f32
@@ -81868,7 +82135,7 @@ impl Network {
             some(o) => not o.mob or self.world.mob_griefing,
             none => true,
         }
-        if griefs {
+        if griefs and s.fire != some(false) {
             let (nx, ny, nz) = face_step(face)
             self.put_entities(d, all)
             self.levels[d].kindle(bx + nx, by_ + ny, bz + nz)
@@ -82056,7 +82323,7 @@ impl Network {
                 calculator = Calculator.Skull(f.tag_or_empty(String("minecraft:wither_immune")))
             }
         }
-        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: 1.0f32, fire: false, interaction: interaction, calculator: calculator, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing, source_wet: s.wet }
+        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: 1.0f32, fire: s.fire ?? false, interaction: interaction, calculator: calculator, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing, source_wet: s.wet }
         self.put_entities(d, all)
         self.explode_gone(d, e, source, plain_look(), s.silent, s.loot.copy() ?? gone_looted(String("minecraft:wither_skull"), some((s.x, s.y, s.z)), s.name.copy()))
         return self.take_entities(d)
@@ -82111,7 +82378,7 @@ impl Network {
         }
         let griefing = self.world.mob_griefing
         let interaction = self.world.explosions.interaction(Cause.Mob, griefing)
-        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: f32.nearest(s.power), fire: griefing, interaction: interaction, calculator: Calculator.Plain, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing, source_wet: s.wet }
+        let e = Explosion { x: s.x, y: s.y, z: s.z, radius: f32.nearest(s.power), fire: s.fire ?? griefing, interaction: interaction, calculator: Calculator.Plain, source: some(s.id), indirect: indirect, by_player: by_player, mob_griefing: griefing, source_wet: s.wet }
         self.put_entities(d, all)
         self.explode_gone(d, e, source, plain_look(), s.silent, s.loot.copy() ?? gone_looted(String("minecraft:fireball"), some((s.x, s.y, s.z)), s.name.copy()))
         return self.take_entities(d)
@@ -83345,10 +83612,11 @@ impl Network {
 
     // What the rays of `e` reached, `pending`, less what guards and plugins keep: the air stays, as
     // fire may take to it. `none` where a plugin cancelled the whole explosion. The power a plugin
-    // changed is returned for the rays to be traced again with, and how much of the drops it keeps.
-    fn screen_blast(mut self, d: usize, f: Facts, e: Explosion, cause: ChangeCause, pending: mut ExpPending, ask: bool) -> f32? {
+    // changed is returned for the rays to be traced again with, and whether it makes fire.
+    fn screen_blast(mut self, d: usize, f: Facts, e: Explosion, cause: ChangeCause, pending: mut ExpPending, ask: bool) -> (f32, bool)? {
         // Air breaks into nothing, so only fire would tell the difference.
-        if pending.all_air and not ask and (not e.fire or self.levels[d].guards_idle(cause.kind)) { return some(e.radius) }
+        if pending.all_air and not ask and (not e.fire or self.levels[d].guards_idle(cause.kind)) { return some((e.radius, e.fire)) }
+        var fire = e.fire
         var places = pending.positions()
         let count = places.len()
         if not self.levels[d].guards_idle(cause.kind) {
@@ -83372,13 +83640,15 @@ impl Network {
                 }
             }
             var fields = self.blast_fields(d, e, cause)
+            fields.insert(String("fire"), Tag.Byte(if e.fire { 1 } else { 0 }))
             fields.insert(String("blocks"), Tag.List(pos_tags(solid)))
             fields.insert(String("entities"), Tag.List(self.blast_handles(d, e)))
             fields.insert(String("cause"), Tag.Int(cause.kind))
             let outcome = self.located_region_event(d, EVENT_EXPLOSION, fields, mth_floor(e.x), mth_floor(e.z), none, 0)
             if outcome.cancelled { return none }
+            if let said = outcome.field("fire") { if let on = said.number_int() { fire = on != 0 } }
             if let Tag.Float(power) = outcome.field("power") {
-                if power != e.radius and power >= 0.0f32 and power <= 128.0f32 { return some(power) }
+                if power != e.radius and power >= 0.0f32 and power <= 128.0f32 { return some((power, fire)) }
             }
             if outcome.touched.contains("blocks") and e.interacts() {
                 if let Tag.List(rows) = outcome.field("blocks") {
@@ -83404,7 +83674,7 @@ impl Network {
             pending.all_air = false
             pending.place_count = pending.places.len()
         }
-        return some(e.radius)
+        return some((e.radius, fire))
     }
 
     // What both of an explosion's events say of `e`: where it is, how strong, and what it came from,
@@ -83552,11 +83822,12 @@ impl Network {
         }
         var pending = self.levels[d].exp_take_pending(mut rays)
         if let laid = cause {
-            let power = self.screen_blast(d, f, e, laid, mut pending, ask) else {
+            let (power, fire) = self.screen_blast(d, f, e, laid, mut pending, ask) else {
                 self.levels[d].clear_exp_cache()
                 self.blast_off = true
                 return
             }
+            e.fire = fire
             if ask { self.post_blast(d, f, e, by) }
             if power != e.radius {
                 self.levels[d].clear_exp_cache()
@@ -85256,7 +85527,7 @@ impl Network {
             }
         }
         let interaction = self.world.explosions.interaction(Cause.Tnt, self.world.mob_griefing)
-        let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.wet, source_uuid: b.source_uuid }
+        let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, fire: b.fire, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.wet, source_uuid: b.source_uuid }
         let kind = if b.cart { "minecraft:tnt_minecart" } else { "minecraft:tnt" }
         self.explode_gone(d, e, source, plain_look(), b.silent, b.loot.copy() ?? gone_looted(String(kind), some(b.at), b.name.copy()))
     }
@@ -85539,7 +85810,7 @@ impl Network {
         // Or the zombie that killed it turns it into a zombie villager, `killedEntity`, so it
         // drops nothing, and is gone before its entity event (CAL-244).
         if let by = death.converted_by {
-            self.zombify(d, id, by)
+            _ = self.zombify(d, id, by)
             return
         }
         // A charged creeper that killed it drops its skull from `charged_creeper/root`, once,
@@ -86093,10 +86364,10 @@ impl Network {
     // random, its type the biome's there where her villager data wasn't final; her villager data,
     // gossip, offers and experience given it, `villager_kept`; level event 1026 at the zombie's
     // block where it isn't silent; it added, `addFreshEntity`; then she's gone, `discard`, her
-    // removal sent at once, `gone_now`.
-    fn zombify(mut self, d: usize, id: i32, by: i32) {
+    // removal sent at once, `gone_now`. The ID of what she is now, none where she stays as she is.
+    fn zombify(mut self, d: usize, id: i32, by: i32) -> i32? {
         if not self.mob_facts_ready() {
-            return
+            return none
         }
         var es = self.take_entities(d)
         var heard_at: (i32, i32, i32)? = none
@@ -86109,7 +86380,7 @@ impl Network {
         }
         let lent = es.list.lend_mob(id) else {
             self.put_entities(d, es)
-            return
+            return none
         }
         self.put_entities(d, es)
         var villager = lent
@@ -86118,7 +86389,7 @@ impl Network {
             let held = self.take_entities(d)
             let (back, there, offers) = self.offers_let(d, held, villager, drawn)
             self.put_entities(d, back)
-            let same = there else return
+            let same = there else return none
             villager = same
             villager.set_offers(offers)
         }
@@ -86159,7 +86430,7 @@ impl Network {
         var back = self.take_entities(d)
         back.list.give_back_mob(villager)
         self.put_entities(d, back)
-        var zv = made else return
+        var zv = made else return none
         zv.team = self.carry_team(from, zv.living.body.uuid)
         let new_id = zv.living.body.id
         // A player riding the villager off it and on the zombie villager (CAL-1419).
@@ -86172,7 +86443,7 @@ impl Network {
             self.send_level_events(d)
         }
         // One that a plugin won't have turn dies like any other.
-        if self.mob_turned(d, id, zv, "infection") { return }
+        if self.mob_turned(d, id, zv, "infection") { return none }
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
         if pre_vehicle != none {
@@ -86189,6 +86460,7 @@ impl Network {
         let after = self.take_entities(d)
         let gone = self.gone_now(after, d, id)
         self.put_entities(d, gone)
+        return some(new_id)
     }
 
     // `ConversionType.SINGLE.convert` moves the converted mob into `old`'s vehicle before
@@ -86284,7 +86556,7 @@ impl Network {
         to.living.ridden_by_player(true)
         con.player.vehicle = some(new_id)
         self.record_player_action(mut con, "mount", target: new_id)
-        con.player.entity_data.set(POSE_ID, Value.Number(STANDING))
+        stood_up(mut con)
         self.post_by_player_at(mut con, "minecraft:entity_mount", (to.living.body.x, to.living.body.y, to.living.body.z))
         self.trigger_simple(mut con, "minecraft:started_riding")
         let seating = self.take_entities(d)
@@ -111353,7 +111625,7 @@ impl Network {
     // if they hold shift and aren't flying, else standing; if they don't fit it and aren't a
     // spectator or riding, crouching where they fit that, else swimming.
     fn update_pose(mut self, con: mut Connection) {
-        if not self.fits(con, SWIMMING) {
+        if con.player.pose_held or not self.fits(con, SWIMMING) {
             return
         }
         let spinning = i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4 != 0
@@ -111911,7 +112183,7 @@ impl Network {
                 }
             }
         }
-        con.player.entity_data.set(POSE_ID, Value.Number(STANDING))
+        stood_up(mut con)
         con.player.sleeping = none
         con.player.entity_data.set(SLEEPING_POS, Value.Empty)
         if update {
@@ -174142,6 +174414,11 @@ fn player_push(con: mut Connection, xa: f64, ya: f64, za: f64) {
     }
 }
 
+// Whether a mob of the kind `species` can be shorn, `Shearable`.
+fn shears(species: i32) -> bool {
+    return shearing_table(species) != none or species == COPPER_GOLEM or species == SULFUR_CUBE
+}
+
 fn shearing_table(species: i32) -> String? {
     return match species {
         SHEEP => some(String("minecraft:shearing/sheep")),
@@ -174399,6 +174676,7 @@ fn fill_body_of(con: Connection, l: mut Living, lf: LivingFacts, portal: bool) {
     if l.data.number(TICKS_FROZEN) != tf {
         l.data.set(TICKS_FROZEN, Value.Number(tf))
     }
+    l.body.freeze_held = con.player.freeze_held
     l.body.no_physics = con.player.no_physics
     l.body.shift = con.player.shift
     l.body.vehicle = con.player.vehicle

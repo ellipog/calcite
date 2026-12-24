@@ -529,6 +529,7 @@ An explosion is about to break blocks and hurt entities. Cancelling stops all of
 | `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Hosts from 1.11 on send it. Optional. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity that exploded, where it's still in the world. Primed TNT and end crystals are gone by then. Hosts from 1.21 on send it. Optional. |
 | `uuid` | `str` | no | The UUID of the entity that exploded, gone or not, where the server knows it. Hosts from 1.21 on send it. Optional. |
+| `fire` | `bool` | yes | Whether it leaves fire where it breaks blocks. Hosts from 1.21 on send it. Optional. |
 
 ## entity_target
 

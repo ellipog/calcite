@@ -475,7 +475,7 @@ Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas q
 | `"player_equipment_changed"` | não | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |
 | `"falling_block_land"` | não | `entity`, `world`, `pos`, `state`, `dropped` |
 | `"projectile_hit"` | sim | `projectile`, `entity`?, `pos`? |
-| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
+| `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`?, `fire`*? |
 | `"explosion_blocks"` | sim | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*?, `was`?, `why`? |
 | `"entity_combust"` | sim | `entity`, `seconds`*, `by`?, `why` |

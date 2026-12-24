@@ -192,6 +192,13 @@ Disse er for alle entiteter:
 | `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
 | `walk` | Får en mob til å gå et sted. | `to` og `speed`. Uten `to` stopper den. |
 | `look` | Får en mob til å se et sted. | `at`. |
+| `use` | Får den til å bruke det den holder. | `do`, som er `start`, `stop` eller `finish`, `hand`, og `ticks`, hvor lenge det er igjen. |
+| `wear` | Sliter på det den holder eller har på seg, slik bruk gjør. | `amount` og `slot`: 0 hovedhånd, 1 andre hånd, 2 til 5 føtter til hode, 6 kropp, 7 sal. |
+| `pickup` | Viser at den plukker opp en gjenstand, som blir der den er. | `item` og `amount`. |
+| `shear` | Klipper en mob, som slipper det den ville sluppet. | |
+| `zombify` | Gjør en landsbyboer til en zombielandsbyboer. Svarer med `uuid`-en. | |
+| `goals_out` | Tar mål ut av en mob så lenge den er lastet inn: de med et `name`, de som tar en av `controls`, eller alle. | `name`, slik `get_goals` har det, og `controls`: 1 bevege seg, 2 se, 4 hoppe og 8 hvem den er ute etter, lagt sammen. |
+| `goal` | Holder av en plass blant målene til en mob for et mål pluginen kjører selv. Så lenge det vil kjøre (`wants`) og har kontrollene sine, får ingen mål med et høyere `priority`-tall dem. | `id`, et tall pluginen velger, `priority`, `controls` og `wants`. `gone` gir fra seg plassen. |
 
 Disse er for spillere:
 
@@ -208,6 +215,8 @@ Disse er for spillere:
 | `cooldown` | Setter hvor lenge et item ikke kan brukes. | `group` og `ticks`. |
 | `mend` | Reparerer det spilleren har på seg, med erfaring. Svarer med hvor mye som er igjen, `left`. | `amount`. |
 | `active` | Regnes som noe spilleren gjorde, for `player-idle-timeout`. | |
+| `break_block` | Ødelegger en blokk med det spilleren holder, som om de hadde hakket den ut. Svarer `broke`. | `pos`. |
+| `view_distance` | Setter hvor mange chunks unna spilleren får tilsendt, opptil det serveren sender. | `chunks`, eller 0 for like mange som serveren har. |
 | `save` | Lagrer spilleren nå. | |
 | `commands` | Sender spilleren kommandoene på nytt. | |
 | `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. | `uuid` og `on`. |
@@ -248,6 +257,9 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_data` | De lagrede dataene til entiteten. | `keys`, en liste, for å få bare dem. |
 | `get_state` | De av ordene under [Tilstander](#states) som den har. | `of`, en liste med ord. |
 | `get_synced` | `values`, en byte-array for hver verdi klientene har av den: ID-en, 1 hvis den ikke er standardverdien eller 0, og så ID-en til serialisereren og verdien slik `set_entity_data` har dem. | |
+| `get_path` | Veien en mob går, eller den den ville funnet: `nodes`, en heltalls-array med `x`, `y` og `z` for hvert punkt, `next`, punktet den går mot, og `reached`, om den kommer helt fram. Tom når det ikke er noen. | `to` og `reach`, hvor mange blokker unna som er nært nok. |
+| `get_goals` | `goals`, en compound for hvert mål en mob har: `name`, eller `id` for et av pluginens egne, `priority`, `controls` og `running`. | |
+| `get_hangs` | 1, eller 0 hvis et maleri eller en ramme ville falt ned med dette endret. | `Facing` for en ramme, `facing` eller `variant` for et maleri, slik de lagrer dem. |
 | `get_viewers` | `viewers`, UUID-ene til spillerne som har den i klienten, og `by_default`. | |
 | `get_guards` | `guards`, hva hver type beskyttelse ville tatt av for en skade. | `type` og `amount`. |
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
@@ -271,11 +283,11 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 
 | For | Ord |
 | --- | --- |
-| Spillere | `ticks`, hvor lenge de har vært her. `exp_ticks`, hvor lenge til de kan plukke opp erfaring igjen. |
-| Spillere, mobs, rustningsstativer | `collides`, 0 for at andre ikke skal dytte den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. |
-| Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. |
+| Spillere | `ticks`, hvor lenge de har vært her. `exp_ticks`, hvor lenge til de kan plukke opp erfaring igjen. Bare til å lese: `view_chunks`, det `view_distance` satte. |
+| Spillere, mobs, rustningsstativer | `collides`, 0 for at andre ikke skal dytte den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. `pose_locked` og `freeze_locked`, 1 for å holde posituren, eller hvor frossen den er, som den er. Bare til å endre: `stance`, nummeret på posituren. |
+| Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. `incendiary`, om eksplosjonen etterlater ild, utelatt til en plugin setter det. |
 | Mobs, rustningsstativer | `most_air`, hvor mange tick den kan holde pusten. `arrow_ticks` og `stinger_ticks`, hvor lenge til den neste faller ut. `body_yaw`, hvor kroppen vender. `uses_portals`, 0 for å holde den unna portaler. Bare til å lese: `forwards`, `sideways` og `upwards`, hvordan den styrer. |
-| Mobs | `aware`, 0 for at den ikke skal gjøre noe av seg selv, selv om den fortsatt faller og kan dyttes. `aggressive`, om den ser klar ut til å angripe. `idle_ticks`, hvor lenge den ikke har hatt noen spiller i nærheten, som til slutt lar den forsvinne. `burns_in_day`, om dagslys brenner den. `raid_ticks_outside`, hvor lenge den har vært borte fra raidet sitt. Bare til å lese: `stays_in_peaceful`. |
+| Mobs | `aware`, 0 for at den ikke skal gjøre noe av seg selv, selv om den fortsatt faller og kan dyttes. `aggressive`, om den ser klar ut til å angripe. `idle_ticks`, hvor lenge den ikke har hatt noen spiller i nærheten, som til slutt lar den forsvinne. `burns_in_day`, om dagslys brenner den. `raid_ticks_outside`, hvor lenge den har vært borte fra raidet sitt. Bare til å lese: `stays_in_peaceful`. `floats`, `opens_doors` og `passes_doors`, om veiene dens går gjennom vann, lukkede dører og åpne dører. |
 | Hester og lignende | `rearing`. |
 | Lamaer | `caravan_head` og `caravan_tail`, hvem den følger og hvem som følger den. |
 | Griser, stridere | `boost_ticks`, hvor lenge farten varer, og `boosted_ticks`, hvor mye av den som er over. En strider har `shivering` også. |
@@ -284,7 +296,9 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Katter | `lying` og `head_up`. |
 | Pandaer | `sitting`, `on_back`, `rolling` og `sneezing`. `unhappy`, `sneeze` og `eating`, i tick. Bare til å lese: `thunder`, om den er redd for et uvær. |
 | Landsbyboere, omreisende handelsfolk | `unhappy`, hvor mange tick den rister på hodet. |
-| Allayer | `dancing` og `can_duplicate`. |
+| Allayer | `dancing` og `can_duplicate`. `keeps_dancing`, 1 for å danse videre uten platespiller. |
+| Slimer, magmakuber, svovelkuber | `wanders`, 0 for å holde den der den er så lenge den ikke er ute etter noen. |
+| Omreisende handelsmenn | `drinks_potions` og `drinks_milk`, 0 for å hindre at den drikker dem. |
 | Beltedyr | `pose`: 0 rolig, 1 ruller seg sammen, 2 redd, 3 ruller seg ut. |
 | Sniffere | `pose`: 0 rolig, 1 glad, 2 værer, 3 snuser, 4 leter, 5 graver, 6 reiser seg. |
 | Kobbergolemer | `pose`: 0 rolig, 1 tar en gjenstand, 2 finner ingen, 3 legger fra seg en gjenstand, 4 legger ikke fra seg noen. |
@@ -310,6 +324,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 | Withere | `head_0`, `head_1` og `head_2`, hvem hvert hode er ute etter, det midterste først. |
 | Rustningsstativer | `moves`, 0 for å holde det der det er. `ticks_itself`, 0 for at ingenting skal skje med det. |
 | Gjenstander | `mob_pickup`, 0 for å hindre mobs i å plukke den opp. |
+| Fallende blokker | `expires`, 0 for å la den falle så lenge det tar. |
 | Gruvevogner | `damage`, hvor nær den er å gå i stykker. `max_speed`, i blokker per tick. `slows_empty`, om den bremser når ingen sitter i den. `in_air` og `derailed`, tre doubler som farten ganges med hvert tick i lufta og utenfor skinnene. |
 | Båter | Bare til å lese: `status`: 0 på vann, 1 under vann, 2 under rennende vann, 3 på land, 4 i lufta. |
 | Fiskekroker | `hooked`, hvem den har fanget. `wait_ticks`, hvor lenge til det kommer en fisk, og `bite_ticks`, til den biter. `least_wait`, `most_wait`, `least_bite` og `most_bite`, det disse trekkes fra. `least_angle` og `most_angle`, hvor fisken kommer fra. `lures`, `sky` og `rain`, 0 for å se bort fra det Lokk, en dekket himmel og regn gjør med ventetiden. Bare til å lese: `hook_state`, 0 flyr, 1 fanget, 2 dupper, og `bites` og `open_water`. |
