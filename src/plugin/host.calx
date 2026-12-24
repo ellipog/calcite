@@ -24,7 +24,7 @@ import nbt.tag.{merge_compound, Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
-import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, CAP_PLAYER_ADMIN, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
@@ -64,7 +64,7 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_CLOSING, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ModListPayload, ParticleStatus}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
@@ -399,6 +399,10 @@ pub struct ConnSnapshot {
     pub channels: List<String> = List<String>()
     /// Its options, what the server assumes until it says.
     pub information: ClientInformation? = none
+    /// Whether another server sent it here, what it calls itself, and the mods it says it has.
+    pub transferred: bool = false
+    pub brand: String? = none
+    pub mods: List<Shared<ModListPayload>> = List<Shared<ModListPayload>>()
 }
 
 /// A client's options as plugins read them.
@@ -437,8 +441,33 @@ impl ConnSnapshot {
         fields.insert(String("peer_port"), Tag.Int(i32(self.peer_port)))
         fields.insert(String("channels"), Tag.List(self.channels.map(|c| Tag.Str(c.copy()))))
         if let i = self.information { fields.insert(String("options"), options_tag(i)) }
+        fields.insert(String("transferred"), Tag.Byte(if self.transferred { 1i8 } else { 0i8 }))
+        if let b = self.brand { fields.insert(String("brand"), Tag.Str(b.copy())) }
         var out = List<u8>()
         if let err(_) = Tag.Compound(fields).write_any(mut out) { fail STATUS_INTERNAL }
+        return out
+    }
+
+    /// The client's mods as `connection_mods` gives them, each once, with all it said of them.
+    pub fn mods_nbt_bytes(self) -> List<u8> ! i32 {
+        var all = LinkedMap<String, JavaHashMap<String, Tag>>()
+        for part in self.mods {
+            for m in part.value.entries {
+                let id = m.id.to_string()
+                var known = if let had = all.find(id) { had.copy() } else { JavaHashMap<String, Tag>() }
+                for p in m.properties { known.insert(p.key.to_string(), Tag.Str(p.value.copy())) }
+                all.insert(id, known)
+            }
+        }
+        var list = List<Tag>()
+        for (id, properties) in all {
+            var one = JavaHashMap<String, Tag>()
+            one.insert(String("id"), Tag.Str(id.copy()))
+            one.insert(String("properties"), Tag.Compound(properties.copy()))
+            list.push(Tag.Compound(one))
+        }
+        var out = List<u8>()
+        if let err(_) = Tag.List(list).write_any(mut out) { fail STATUS_INTERNAL }
         return out
     }
 }
@@ -1651,6 +1680,19 @@ pub enum Post {
     Channel(u32, String, bool)
     // `player_send_payload`: the plugin, the player, the channel and the payload.
     Message(u32, u64, String, List<u8>)
+    // `connection_go_on` and `connection_act`: the plugin, the connection, the act and what it takes.
+    GoOn(u32, u64)
+    Act(u32, u64, String, Shared<Tag>)
+}
+
+// Whether `act` is one of `connection_act`'s, and the capability it needs beyond the function's own, if any.
+fn connection_act_needs(act: String) -> (bool, u32?) {
+    return match act {
+        "show_dialog" | "store_cookie" | "ask_cookie" | "show_links" | "report_details" | "reset_chat" | "add_pack" | "remove_pack" => (true, none),
+        "transfer" | "disconnect" => (true, some(CAP_PLAYER_ADMIN)),
+        "payload" => (true, some(CAP_MODDED_CLIENTS)),
+        _ => (false, none),
+    }
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -3925,6 +3967,9 @@ fn weigh(r: Routed) -> usize {
             Post.LoginComplete(_, _, profile) => profile.len(),
             Post.Channel(_, channel, _) => channel.len(),
             Post.Message(_, _, channel, payload) => channel.len() + payload.len(),
+            Post.GoOn(_, _) => 0,
+            // What it took is in what the call reserved.
+            Post.Act(_, _, act, _) => act.len(),
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -11536,6 +11581,43 @@ impl HostV1 for CoreHost {
             e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
         }
         return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_go_on(mut self, ctx: CtxToken, connection: AbiHandle) -> i32 {
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.GoOn(s.value.bindings!.plugin, live))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_act(mut self, ctx: CtxToken, connection: AbiHandle, act: String, with: List<u8>) -> i32 {
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let (is_act, needs) = connection_act_needs(act)
+        if not is_act { return STATUS_BAD_ARGUMENT }
+        if let cap = needs { if (self.granted >> u64(cap)) & 1 == 0 { return STATUS_DENIED } }
+        let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(act.len() + with.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.Act(s.value.bindings!.plugin, live, act.copy(), Shared(Tag.Compound(given))))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_mods(mut self, ctx: CtxToken, connection: AbiHandle, out: mut List<u8>) -> i32 {
+        let (status, snap, _) = self.resolve_conn_snapshot(ctx, connection, true)
+        if status != STATUS_OK { return status }
+        return match snap!.mods_nbt_bytes() {
+            ok(bytes) => {
+                out = bytes
+                STATUS_OK
+            },
+            err(e) => e,
+        }
     }
 
     // A player's connection handle has the slot and generation of their player handle, as both

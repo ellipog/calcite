@@ -883,6 +883,13 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_BREAK_BLOCK 294u
 #define CALCITE_V1_EVENT_BREW_MIX 300u
 #define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
+#define CALCITE_V1_EVENT_WHITELIST_TOGGLED 311u
+#define CALCITE_V1_EVENT_WHITELIST_CHANGE 312u
+#define CALCITE_V1_EVENT_QUERY 313u
+#define CALCITE_V1_EVENT_CONNECTION_CONFIGURED 314u
+#define CALCITE_V1_EVENT_CONFIGURATION_CLICK 315u
+#define CALCITE_V1_EVENT_COOKIE_ANSWER 316u
+#define CALCITE_V1_EVENT_CODE_OF_CONDUCT 317u
 #define CALCITE_V1_EVENT_BUNDLE_SELECT 320u
 #define CALCITE_V1_EVENT_TRADE_RESULT 321u
 #define CALCITE_V1_EVENT_HOPPER_TRANSFER 322u
@@ -2575,7 +2582,10 @@ typedef struct CalciteHostV1 {
     void* reserved_626[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_642[18];
+    int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
+    int32_t (*connection_act)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+    int32_t (*connection_mods)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_645[15];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -3501,12 +3511,13 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.21, `channels` (List of
- * String), the custom payload channels the client announced, and `options` (Compound), the
- * client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`,
- * `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand`
- * (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles`
- * (String: `all`, `decreased` or `minimal`). (ID 212)
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.23, `transferred` (Byte),
+ * whether another server sent the client here, `brand` (String), what the client calls itself,
+ * missing until it says so, `channels` (List of String), the custom payload channels the client
+ * announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
+ * `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts`
+ * (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte),
+ * `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`). (ID 212)
  */
 CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
@@ -4995,6 +5006,34 @@ CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx
  * `command_run_console`. (ID 641)
  */
 CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+/* Lets go of a connection this plugin holds since `connection_configured`, as the next tick
+ * starts. The client goes on once no other plugin holds it. Does nothing to a connection this
+ * plugin doesn't hold. (ID 642)
+ */
+CALCITE_V1_IMPORT("connection_go_on") int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+/* Does something to a connection in configuration or play, as the next tick starts, in the order
+ * of the calls. `show_dialog` takes `dialog`, the ID of one the server has or a whole one, and
+ * closes the open one without it. `store_cookie` takes `key` and `value`, a byte array of up to
+ * 5120. `ask_cookie` takes `key`, and the answer comes as `cookie_answer`. `show_links` takes
+ * `links`, each with a `type` from 0 to 9 or a `name`, and a `url`. `report_details` takes
+ * `details`, up to 32 texts by their titles, for the client's crash reports. `transfer` takes
+ * `host` and `port`, and fires no `player_transfer`. `disconnect` takes `reason`, a text
+ * component, and fires no `player_kick`. `payload` takes `channel`, which the plugin has opened
+ * with `channel_open`, and `payload`, a byte array, and is dropped if the client hasn't announced
+ * the channel. `reset_chat` makes a client in configuration forget its signed chat. `add_pack`
+ * takes a resource pack's `id`, a UUID as four integers, its `url`, and optionally its `hash`,
+ * `required` and a `prompt`, and what the client does with it comes as `resource_pack_status`.
+ * `remove_pack` takes an `id`, and takes every pack away without it. `transfer` and `disconnect`
+ * also need `player_admin`, and `payload` needs `modded_clients`. An act that can't be done after
+ * all, such as with a dialog the server doesn't have, is logged. (ID 643)
+ */
+CALCITE_V1_IMPORT("connection_act") int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+/* Returns the mods the client on `connection` says it has, as an unnamed binary NBT list of
+ * compounds with `id` (String) and `properties` (Compound), each a String by its ID. Clients since
+ * 26.4 send them as configuration starts. The list is empty for a client that sent none, which
+ * doesn't mean it has none. (ID 644)
+ */
+CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,

@@ -3,7 +3,7 @@ module jrt.command_trees
 import jrt.argument_kinds.{KIND, KINDS, WORLD, props_of}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.brigadier.{new_source}
-import jrt.classes.{CUSTOM_ARGUMENT_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, SERVER_SUGGESTIONS, VANILLA_ARGUMENT}
+import jrt.classes.{CUSTOM_ARGUMENT_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, PLAIN_LINE, SERVER_SUGGESTIONS, VANILLA_ARGUMENT}
 import jrt.command_checks.{is_of, node_of}
 import jrt.command_map.{wanted}
 import jrt.game.{elements, log_thrown}
@@ -17,7 +17,7 @@ import std.nbt.{Tag}
 // all the same, which Brigadier in the plugin takes apart. So this is for the client alone.
 
 // Whether a node has nodes under it as the root of all commands does.
-const ROOT: str = "com/mojang/brigadier/tree/RootCommandNode"
+pub const ROOT: str = "com/mojang/brigadier/tree/RootCommandNode"
 pub const ARGUMENT: str = "com/mojang/brigadier/tree/ArgumentCommandNode"
 
 fn yes() -> Tag {
@@ -98,14 +98,15 @@ fn parser_of(vm: mut Vm, kind: Ref) -> (String, List<(str, Tag)>, bool) ! Thrown
     }
 }
 
-// Whether whoever `source` is may use a node, or anyone where that's nobody.
+// Whether a node is shown to whoever `source` is, or to anyone for null.
 fn is_for(vm: mut Vm, node: Ref, source: Ref) -> bool ! Thrown {
     return source == NULL or (try (vm.hooks.node_can_use)(mut vm, node, source)) != 0
 }
 
 // One node as the server takes it. Those it leads to that the player may use get their places in `walk`.
 // Brigadier's own `restricted` isn't told: Paper doesn't, of a plugin's node.
-fn node_tag(vm: mut Vm, node: Ref, source: Ref, walk: mut Walk) -> LinkedMap<String, Tag> ! Thrown {
+// `less` is one under it that's left out, or null.
+fn node_tag(vm: mut Vm, node: Ref, source: Ref, less: Ref, walk: mut Walk) -> LinkedMap<String, Tag> ! Thrown {
     var out = LinkedMap<String, Tag>()
     let name = try (vm.hooks.node_name)(mut vm, node)
     out.insert("name", Tag.String(try vm.text(name)))
@@ -129,7 +130,7 @@ fn node_tag(vm: mut Vm, node: Ref, source: Ref, walk: mut Walk) -> LinkedMap<Str
     let under = try (vm.hooks.node_children)(mut vm, node)
     var children: List<i32> = []
     for c in try elements(mut vm, under) {
-        if try is_for(mut vm, c, source) {
+        if c != less and try is_for(mut vm, c, source) {
             children.push(walk.place(c))
         }
     }
@@ -145,8 +146,8 @@ fn node_tag(vm: mut Vm, node: Ref, source: Ref, walk: mut Walk) -> LinkedMap<Str
     return out
 }
 
-// The nodes of a command that whoever `source` is may use, or none if it isn't for them.
-fn tree_of(vm: mut Vm, node: Ref, source: Ref) -> List<Tag> ! Thrown {
+/// The nodes of a command that whoever `source` is may use, or none if it isn't for them. All of them for null.
+pub fn tree_of(vm: mut Vm, node: Ref, source: Ref) -> List<Tag> ! Thrown {
     var out: List<Tag> = []
     if not try is_for(mut vm, node, source) {
         return out
@@ -155,7 +156,7 @@ fn tree_of(vm: mut Vm, node: Ref, source: Ref) -> List<Tag> ! Thrown {
     _ = walk.place(node)
     while out.len() < walk.nodes.len() {
         let next = walk.nodes[out.len()]
-        out.push(Tag.Compound(try node_tag(mut vm, next, source, mut walk)))
+        out.push(Tag.Compound(try node_tag(mut vm, next, source, NULL, mut walk)))
     }
     return out
 }
@@ -164,8 +165,8 @@ fn tree_of(vm: mut Vm, node: Ref, source: Ref) -> List<Tag> ! Thrown {
 pub struct Sent {
     pub node: Ref
     pub name: String
-    /// Whether what follows it is there beside what the command has already.
-    pub adds: bool
+    /// What follows it already, for one that only has more beside that, or null.
+    pub beside: Ref
 }
 
 /// The one tree of all of `sent`, in which one can lead to another.
@@ -177,12 +178,17 @@ pub fn tree_of_all(vm: mut Vm, sent: List<Sent>) -> Tag ! Thrown {
     var nodes: List<Tag> = []
     while nodes.len() < walk.nodes.len() {
         let next = walk.nodes[nodes.len()]
-        var node = try node_tag(mut vm, next, NULL, mut walk)
-        let names = sent.filter(|s| s.node == next)
-        if not names.is_empty() {
-            node.insert("names", Tag.List(names.map(|s| Tag.String(s.name.copy()))))
-            if names[0].adds {
-                node.insert("adds", yes())
+        let one = sent.find(|s| s.node == next)
+        let beside = if let s = one { s.beside } else { NULL }
+        var node = try node_tag(mut vm, next, NULL, beside, mut walk)
+        if let s = one {
+            node.insert("names", Tag.List([Tag.String(s.name.copy())]))
+        }
+        if beside != NULL {
+            node.insert("adds", yes())
+            // Whether it runs by itself is as it was, unless a plugin has it run something.
+            if vm.is_a(try (vm.hooks.node_command)(mut vm, next), PLAIN_LINE) {
+                _ = node.remove("runs")
             }
         }
         nodes.push(Tag.Compound(node))
@@ -220,9 +226,7 @@ pub fn show_trees(vm: mut Vm, e: Happening, reply: mut Reply) {
             return
         },
     }
-    var trees: List<Tag> = if let List(had) = e.tag("trees") ?? Tag.End { had } else { [] }
-    // What Paper's event with the nodes changed goes before what they were, so it comes after.
-    let changed: List<Tag> = if let List(now) = reply.now(e, "trees") ?? Tag.End { now[trees.len()..].copy() } else { [] }
+    var trees: List<Tag> = []
     for (node, name, handles) in commands {
         match tree_of(mut vm, node, source) {
             ok(nodes) => {
@@ -235,6 +239,9 @@ pub fn show_trees(vm: mut Vm, e: Happening, reply: mut Reply) {
             err(why) => log_thrown(mut vm, "ERROR", "Could not show a player the arguments of /{name}", why),
         }
     }
-    trees.extend(changed)
+    // Of two for a command the later is shown, and what a plugin made of one in Paper's event is there already.
+    if let List(had) = reply.now(e, "trees") ?? Tag.End {
+        trees.extend(had)
+    }
     reply.set("trees", Tag.List(trees))
 }
