@@ -11,7 +11,7 @@ module plugin.host
 import protocol.legacy_login.{legacy_protocol}
 
 import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
-import chat.component.{Component}
+import chat.component.{Component, Paint, Run}
 import command.block_state.{parse_for_block}
 import command.dispatcher.{read_item}
 import command.reader.{Reader}
@@ -23,7 +23,7 @@ import math.mth.{floor, wrap_degrees}
 import nbt.tag.{merge_compound, Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
-import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
+import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, LOG_LEVEL_INFO, VISIBILITY_PROFILE_ORDINARY}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
@@ -228,6 +228,57 @@ pub struct LogLine {
     /// Its `LOG_LEVEL_` value.
     pub level: u32
     pub text: String
+    /// One sent to the console instead (`console_send`), in pieces with how each looks.
+    pub said: List<Run>? = none
+}
+
+// What a console message's level has besides, in the lines kept of a call.
+const SAID: u8 = 0x80
+
+// Its pieces as they're kept: each one's look and color, its length, then its text.
+fn pack_runs(runs: List<Run>) -> List<u8> {
+    var out = List<u8>()
+    for run in runs {
+        let p = run.paint
+        var how = 0u8
+        for (on, bit) in [(p.rgb != none, 1u8), (p.bold, 2u8), (p.italic, 4u8), (p.underlined, 8u8), (p.struck, 16u8), (p.hidden, 32u8)] {
+            if on { how |= bit }
+        }
+        out.push(how)
+        push_word(mut out, u32.wrap(p.rgb ?? 0))
+        push_word(mut out, u32.wrap(run.text.len()))
+        out.extend(run.text.to_bytes())
+    }
+    return out
+}
+
+fn push_word(out: mut List<u8>, v: u32) {
+    for shift in [0u32, 8, 16, 24] { out.push(u8.wrap(v >> shift)) }
+}
+
+fn word_at(raw: List<u8>, at: usize) -> u32 {
+    return u32(raw[at]) | (u32(raw[at + 1]) << 8) | (u32(raw[at + 2]) << 16) | (u32(raw[at + 3]) << 24)
+}
+
+fn unpack_runs(raw: List<u8>) -> List<Run> {
+    var out = List<Run>()
+    var at: usize = 0
+    while at + 9 <= raw.len() {
+        let how = raw[at]
+        let n = usize(word_at(raw, at + 5))
+        if at + 9 + n > raw.len() { break }
+        let paint = Paint { rgb: if how & 1u8 != 0 { some(i32.wrap(word_at(raw, at + 1))) } else { none }, bold: how & 2u8 != 0, italic: how & 4u8 != 0, underlined: how & 8u8 != 0, struck: how & 16u8 != 0, hidden: how & 32u8 != 0 }
+        out.push(Run { text: String.from_utf8(raw[at + 9..at + 9 + n]) ?? String("?"), paint: paint })
+        at += 9 + n
+    }
+    return out
+}
+
+@test
+fn console_messages_are_kept_whole() {
+    let runs: List<Run> = [Run { text: String("héllo"), paint: Paint { rgb: some(0xFFAA00), bold: true } }, Run { text: String(), paint: Paint { struck: true } }, Run { text: String("\n"), paint: Paint() }]
+    assert(unpack_runs(pack_runs(runs)) == runs, "{unpack_runs(pack_runs(runs))}")
+    println("ok console_messages_are_kept_whole")
 }
 
 /// A plugin's edit of a mob type's goals, as `goal_remove`, `goal_move` or `goal_add` made it at
@@ -3787,7 +3838,12 @@ impl CoreState {
             }
             var raw: List<u8> = []
             raw.extend(self.logs[at..at + n])
-            lines.push(LogLine { level: level, text: String.from_utf8(raw) ?? String("?") })
+            if level & u32(SAID) != 0 {
+                let runs = unpack_runs(raw)
+                lines.push(LogLine { level: level & ~u32(SAID), text: runs.map(|r| r.text.copy()).join(""), said: some(runs) })
+            } else {
+                lines.push(LogLine { level: level, text: String.from_utf8(raw) ?? String("?") })
+            }
             at += n
         }
         self.logs.clear()
@@ -5169,6 +5225,29 @@ impl CoreHost {
         let status = h.value.stage_virtual_show(token, object, p.info.player, shown)
         unsafe { _ = h.into_ptr() }
         return status
+    }
+
+    // Keeps a line of the log, unless the call has written its most, with its level's byte, what it says and how
+    // many lines that comes to.
+    fn keep_line(self, level: u8, bytes: List<u8>, lines: usize) -> i32 {
+        let n = bytes.len()
+        var s = unsafe { state_at(self.state) }
+        if lines > s.value.most_log_lines - s.value.log_lines or n > s.value.most_log_bytes - s.value.log_bytes {
+            unsafe {
+                _ = s.into_ptr()
+            }
+            return STATUS_BUDGET_EXCEEDED
+        }
+        s.value.log_lines += lines
+        s.value.log_bytes += n
+        s.value.logs.reserve(5 + n)
+        s.value.logs.push(level)
+        push_word(mut s.value.logs, u32.wrap(n))
+        s.value.logs.extend(bytes)
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return STATUS_OK
     }
 
     // The services and the call's token there, while the loader has them for this call. A call
@@ -13048,29 +13127,21 @@ impl HostV1 for CoreHost {
     fn log(mut self, ctx: CtxToken, level: u32, message: String) -> i32 {
         _ = ctx
         // Finish any plugin-heap allocation before writing even the line header.
-        let bytes = message.to_bytes()
-        let n = bytes.len()
-        let lines = log_lines(message)
-        var s = unsafe { state_at(self.state) }
-        if lines > s.value.most_log_lines - s.value.log_lines or n > s.value.most_log_bytes - s.value.log_bytes {
-            unsafe {
-                _ = s.into_ptr()
-            }
-            return STATUS_BUDGET_EXCEEDED
-        }
-        s.value.log_lines += lines
-        s.value.log_bytes += n
-        s.value.logs.reserve(5 + n)
-        s.value.logs.push(u8.wrap(level))
-        s.value.logs.push(u8.wrap(n))
-        s.value.logs.push(u8.wrap(n >> 8))
-        s.value.logs.push(u8.wrap(n >> 16))
-        s.value.logs.push(u8.wrap(n >> 24))
-        s.value.logs.extend(bytes)
-        unsafe {
-            _ = s.into_ptr()
-        }
-        return STATUS_OK
+        return self.keep_line(u8.wrap(level), message.to_bytes(), log_lines(message))
+    }
+
+    // A message in the server's own log as the console has one sent to it (D2928). What the lines of a call may
+    // come to holds for these too.
+    fn console_send(mut self, ctx: CtxToken, message: List<u8>) -> i32 {
+        _ = ctx
+        let ok((checked, _)) = checked_wire(message, self.message_codecs()) else return STATUS_BAD_ARGUMENT
+        var reader = WireReader.new(checked)
+        let ok(component) = Component.read(mut reader) else return STATUS_BAD_ARGUMENT
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let runs = component.runs(h.value.language)
+        unsafe { _ = h.into_ptr() }
+        return self.keep_line(u8.wrap(LOG_LEVEL_INFO) | SAID, pack_runs(runs), log_lines(runs.map(|r| r.text.copy()).join("")))
     }
 
     fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
