@@ -210,7 +210,7 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 651 | 1.27 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 653 | 1.27 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 655 | 1.26 | global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 655 | 1.27 | global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);

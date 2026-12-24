@@ -210,7 +210,7 @@ Skickar konsolen ett meddelande: en rad i serverloggen utan pluginens namn framf
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 651 | 1.27 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Säger vilken del av pluginen som körs härifrån i det här anropet, för en p
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 653 | 1.27 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ Säger att pluginen kontrollerar vilka som får spela, som en som ber spelarna o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 655 | 1.26 | global, net, server, live | ingen | `core` | versionstålig |
+| 655 | 1.27 | global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);

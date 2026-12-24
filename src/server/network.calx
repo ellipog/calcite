@@ -64,7 +64,7 @@ import pack.resources.{folder_ids, templates_now, Resource, Resources}
 import plugin.abi_v1.{EVENT_COUNT, EVENT_MOB_TOTEM, EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN}
-import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes}
+import plugin.net_hooks.{ConnHooks, FrameOp, FrameResult, HandshakeInfo, InterceptStep, NetActions, NetHooks, NetPlugins, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle, packet_bytes, AskedChunk}
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Problem as PluginProblem, ReloadAsked, ReloadRegistries, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.block_views.{BlockView}
@@ -10268,6 +10268,10 @@ const DRAINED_WAITS: i32 = -1073741824
 // less the level's index (CAL-1418).
 const FLUSH_WAITS: i32 = -536870912
 
+// How long, in seconds, the supervisor is told that the tick thread may wait for the disk at a `save-all
+// flush`, or at an unload or a snapshot of a plugin's world: as long as it's told of a hot restart (D2677).
+const DISK_BUSY_S: i64 = 150
+
 // The levels of the statuses the server's thread reads chunks at, `ChunkLevel.byStatus`
 // (CAL-526): `FULL`'s 33; `STRUCTURE_STARTS`' and `EMPTY`'s 44, `FULL`'s generation reaching 11
 // chunks out to them.
@@ -12470,6 +12474,10 @@ pub struct Network {
     // stop begins, before its saves, which its hang guard would otherwise take for a hang
     // (CAL-1756).
     supervisor: Conn? = none
+    // Whether there was a wait for the disk to tell it of since `take_told_busy` last asked (CAL-3232).
+    told_busy: bool = false
+    // For a check: how many milliseconds each such wait takes, and the seconds it's told.
+    crash_test_wait: (u64, i64)? = none
     // What the server list is answered with while the server sleeps, once it's stopping to
     // (`server.sleep`), and the status a plugin's `status_ping` last left a client of this version
     // while nobody was on.
@@ -15725,6 +15733,10 @@ impl Network {
     fn handed_hooks(self, con: Connection) -> HandedHooks {
         let h = con.hooks.copy()
         var out = HandedHooks { remaps: h.remap.pairs(), server_steers: h.server_steers, clicks_by_item: h.clicks_by_item, use_once: h.use_once, resend: h.resend }
+        // A chunk still to go once more holds what its client wasn't told of. The new server sends all of them again.
+        // Only for a client a plugin translates for: another's go again for anti-xray, which the new server sees
+        // to itself, and it still restarts into an older build.
+        if h.translator != none and (not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0) { out.resend = true }
         let loaded = if let dr = self.driver.value { not dr.host.plugins.is_empty() } else { false }
         if loaded or self.net_hooks.active() { out.channels = h.client_channel_list() }
         for (plugin, data) in h.plugin_state {
@@ -18523,6 +18535,22 @@ impl Network {
         self.supervisor = supervisor
     }
 
+    // Tells the supervisor that the tick thread may wait for the disk for up to `DISK_BUSY_S` from now,
+    // which its hang guard would otherwise take for a hang (CAL-3232). The next beat ends that.
+    fn waits_for_disk(mut self) {
+        let (ms, seconds) = self.crash_test_wait ?? (0u64, DISK_BUSY_S)
+        if let c = self.supervisor { self.link.tell(c, "busy {seconds}\n") }
+        self.told_busy = true
+        if ms > 0 { unsafe { thread.sleep(ms * 1000000) } }
+    }
+
+    /// Whether there was a wait for the disk, which a supervisor is told of, since this was last asked.
+    pub fn take_told_busy(mut self) -> bool {
+        let told = self.told_busy
+        self.told_busy = false
+        return told
+    }
+
     /// Whether nobody's on or joining, and nothing runs that was asked for and takes a while, so the
     /// time till the server sleeps goes on (`server.sleep`). A ping of the server list isn't somebody.
     pub fn empty(self) -> bool {
@@ -18922,6 +18950,12 @@ impl Network {
         self.crash_test_work = some((work, first))
     }
 
+    /// The crash rig's directive for a slow disk: each `save-all flush` and each unload of a plugin's
+    /// world takes `ms` longer, and tells the supervisor it may take `seconds` (CAL-3232).
+    pub fn set_crash_test_wait(mut self, ms: u64, seconds: i64) {
+        self.crash_test_wait = some((ms, seconds))
+    }
+
     /// Reads the quarantine list, `calcite-quarantine.json` (CAL-1045), and, after a crash whose
     /// report `after` the supervisor gives, adds what that report's frames of context name, where
     /// the server that crashed couldn't add it itself; then keeps each level's places from ticking.
@@ -19177,7 +19211,7 @@ impl Network {
         self.end_diags()
         self.halted = true
         if let c = self.supervisor {
-            self.link.tell(c, "stopping\n")
+            self.link.tell(c, String("stopping\n"))
         }
         self.server_stopping()
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
@@ -19400,6 +19434,7 @@ impl Network {
         self.live_save(false)
         self.note_alloc_activity()
         if flush {
+            self.waits_for_disk()
             if let s = mut self.saving { s.begin_flush() }
         } else {
             self.read_before_pause()
@@ -19452,6 +19487,8 @@ impl Network {
     // Whether the chunks a save hands over can go to the world: they're held back while the rescue
     // journal can't be written, which a save someone `asked` for has tried once more first (CAL-2891).
     fn journal_takes(mut self, asked: bool) -> bool {
+        let behind = if let s = mut self.saving { s.behind() } else { false }
+        if asked and behind { self.waits_for_disk() }
         let saving = mut self.saving else return true
         return not saving.behind() or (asked and saving.catch_up())
     }
@@ -24444,7 +24481,7 @@ impl Network {
                         } else if self.levels[c.player.dim].reveal_reach() == none and c.player.near_at == none and c.player.near_sent.is_empty() and c.player.near_owed.is_empty() and not ray_watching(c) and not c.player.ray_away {
                             if c.registry_configuring {
                                 fast_done = true
-                            } else if not c.hooks.resend and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
+                            } else if not c.hooks.resend and c.hooks.resend_chunks.is_empty() and not self.levels[c.player.dim].has_ready_chunks(c.player.entity_id) and c.player.sender.idle_tick_no_chunks() {
                                 self.levels[c.player.dim].serve(c.player.entity_id)
                                 fast_done = true
                             }
@@ -36361,6 +36398,15 @@ impl Network {
         let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
         var con = self.take_conn(slot) ?? panic("no connection {slot}")
         con.hooks.resend = true
+        self.put_conn(slot, con)
+    }
+
+    /// Has the player `entity_id` sent the chunks of `keys` once more, as a plugin's
+    /// `connection_resend_chunk` does.
+    pub fn resend_chunks_for_test(mut self, entity_id: i32, keys: List<i64>) {
+        let slot = self.slot_of_entity(entity_id) ?? panic("no player {entity_id}")
+        var con = self.take_conn(slot) ?? panic("no connection {slot}")
+        for k in keys { con.hooks.resend_chunks.push(AskedChunk { key: k }) }
         self.put_conn(slot, con)
     }
 
@@ -50348,6 +50394,7 @@ impl Network {
     fn flush_level(mut self, d: usize) -> i32 {
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
+        self.waits_for_disk()
         self.flush_dynamic_level(d)
         let began = self.tick_waits.start()
         let written = self.saver_durable()
@@ -132855,6 +132902,30 @@ impl Network {
         self.levels[d].light_to_wait_lost.clear()
     }
 
+    // Has the player's sender take in the single chunks a plugin asked for once light has been
+    // through what had changed by then, so each goes with the light of it (D2675). One whose client
+    // is in another dimension than `d` since, or no longer has it, is asked for no more.
+    fn lit_chunks_again(mut self, con: mut Connection, d: usize) {
+        let asked = con.hooks.resend_chunks.copy()
+        con.hooks.resend_chunks.clear()
+        var lit = List<i64>()
+        for a in asked {
+            let (dim, told) = a.told ?? (d, self.levels[d].light_told(a.key))
+            if dim != d or not con.player.sender.has(ChunkPos { x: i32.wrap(a.key), z: i32.wrap(a.key >> 32) }) { continue }
+            if self.levels[d].light_through(a.key, told) {
+                if not lit.contains(a.key) { lit.push(a.key) }
+                continue
+            }
+            // The first asked for goes as soon as it can and the last with everything, and those
+            // between them would only bring some of it.
+            let still = AskedChunk { key: a.key, told: some((dim, told)) }
+            var waiting = List<usize>()
+            for i in 0..con.hooks.resend_chunks.len() { if con.hooks.resend_chunks[i].key == a.key { waiting.push(i) } }
+            if waiting.len() < 2 { con.hooks.resend_chunks.push(still) } else { con.hooks.resend_chunks[waiting[1]] = still }
+        }
+        if not lit.is_empty() { con.player.sender.send_first_again(lit) }
+    }
+
     // Sends the player the chunks due this tick that are ready, as `sendNextChunks` does, in as
     // many batches as the sender says, nearest first (D270). A chunk another player is still to
     // be sent is kept, so it's encoded once for them all.
@@ -132881,6 +132952,10 @@ impl Network {
             con.player.sender.send_again(player_chunk)
             self.send_inventory(mut con)
             if con.player.container != none { self.send_container(mut con) }
+        }
+        if not con.hooks.resend_chunks.is_empty() {
+            // And the single chunks a plugin asked for go first (D2675).
+            self.lit_chunks_again(mut con, d)
         }
         let batch = con.player.sender.next_batch_at(mut self.spiral, mut self.levels[d], player_chunk, self.rig_trace != none)
         let (waited, lost) = self.levels[d].take_light_waited()

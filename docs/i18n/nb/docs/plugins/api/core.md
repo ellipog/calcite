@@ -210,7 +210,7 @@ Sender konsollen en melding: en linje i serverloggen uten pluginens navn foran, 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 651 | 1.26 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+| 651 | 1.27 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Sier hvilken del av pluginen som kjører herfra i dette kallet, for en plugin so
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 653 | 1.26 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+| 653 | 1.27 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ Sier at pluginen sjekker hvem som får spille, slik en som ber spillerne om et p
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 655 | 1.26 | global, net, server, live | ingen | `core` | versjonsuavhengig |
+| 655 | 1.27 | global, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);

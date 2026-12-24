@@ -107,7 +107,7 @@ The IDs in a registry, a data pack's and a plugin's too, or those of its tags as
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 524 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 524 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
@@ -126,7 +126,7 @@ The entries of a tag, as data packs define it now. `not_found` if there's no suc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 539 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 539 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
@@ -145,7 +145,7 @@ An entry of a registry that data packs define, such as an enchantment, a song or
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 549 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 549 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -164,7 +164,7 @@ Every block with its states and their properties, to read once: with it a plugin
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 580 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 580 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -178,7 +178,7 @@ What every block state is like, wherever it is, to read once.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 581 | 1.26 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 581 | 1.27 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
