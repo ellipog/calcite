@@ -1,0 +1,533 @@
+/// Checks that with `sync-chunk-writes` off the rescue journal lets go of a save only once its region
+/// file is on the disk, and keeps everything from the first file that can't be put there till the server
+/// starts again, whatever later syncs say (CAL-2864).
+///
+/// - `evicted`: the storage closes the file used longest ago to make room, and can't sync it. The chunk
+///   being written then is written all the same, and the storage counts as having lost something.
+/// - `given_up`: a write that fails has its file let go of, which is synced first for what was written to
+///   it before.
+/// - `chunks` and `entities`: the threads, asked for the journal's prune, sync each region file written,
+///   one at a time with the reads that wait in between, and only then answer. The crash keeper's
+///   question and a store that syncs each write sync nothing. Closed or sealed before they've answered,
+///   they sync the rest first.
+/// - `chunks_lost` and `entities_lost`: a sync that fails has them answer no, then and after a later one
+///   that works, with one line about the journal.
+/// - `server`: a server's journal lets go of a chunk after the next full save.
+/// - `server_lost`: a server whose disk loses a chunk's save, saying so once, keeps the chunk in the
+///   journal through the full saves after and the stop, and the next start puts it back.
+module test.cal_2864
+
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.chunk_jobs.{Ask, Done, IoState, open_io_state, step_io}
+import server.entity_io.{Ask as EntityAsk, EntityDone, EntityIoState, open_entity_io_state, step_entity_io}
+import server.log.{Entry}
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{is_dir, make_dir_all, real_path, remove_dir_all}
+import std.net.{Net}
+import storage.region.{Compression}
+import storage.regions.{KEPT, RegionStorage, encode_tag}
+import storage.rescue.{Recovery, journal_files, recover}
+import storage.store.{RecordKind, RecordStore, StoreId, StoreOwners}
+import test.cal_1882.{kept_line, served, shown}
+import test.cal_1975.{journal_chunk_holds, saves_taken, tick_till_asked}
+import test.disconnect_journal_save.{stop_server}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data}
+import world.pos.{ChunkPos}
+import worldgen.references.{chunk_key}
+
+// The batch of the rescue journal's that the threads' writes wait for.
+const BATCH: u64 = 5
+
+// The line that says the journal stays.
+const STAYS: str = "may not be on the disk. The rescue journal keeps it"
+
+const LAST: str = "minecraft:diamond_block"
+
+fn check(holds: bool, what: String) {
+    if not holds {
+        panic("cal_2864: {what}")
+    }
+}
+
+// The folder `name` of this test's, made anew.
+fn folder(name: str) -> String {
+    let dir = "{WORLDS}/cal_2864_{name}"
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all(dir.copy())!
+    return dir
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+// The chunk at 0 0 in the region `x` to the east.
+fn in_region(x: usize) -> ChunkPos {
+    return ChunkPos { x: i32.wrap(x) * 32, z: 0 }
+}
+
+// A record of the chunk at `pos`, with `extra` bytes that nothing makes smaller where it's `Stored`.
+fn record(pos: ChunkPos, extra: usize = 0) -> Tag {
+    let at: List<i32> = [pos.x, pos.z]
+    var bytes = List<i8>()
+    for _ in 0..extra { bytes.push(1) }
+    return compound([("DataVersion", Tag.Int(DATA_VERSION)), ("Position", Tag.IntArray(at)), ("Entities", Tag.List([compound([("CustomName", Tag.Str("a"))])])), ("Extra", Tag.ByteArray(bytes))])
+}
+
+fn count(text: String, part: str) -> usize {
+    return text.split(part).len() - 1
+}
+
+// From now on the file this process has open whose path ends with `place` is the one at `with`, made
+// where it isn't there. Linux's `/proc/self/comm` takes writes and can't be synced, as a disk that loses
+// them, and a plain file in its place has the syncs after that work, as such a disk's do.
+fn swap(place: String, with: String) {
+    var path = with.to_bytes()
+    path.push(0)
+    var put = 0
+    unsafe {
+        let libc = CLibrary.open("libc.so.6")!
+        let open = libc.symbol("open").to_fn<extern "C" fn(*const u8, i32, u32) -> i32>()
+        let dup2 = libc.symbol("dup2").to_fn<extern "C" fn(i32, i32) -> i32>()
+        let close = libc.symbol("close").to_fn<extern "C" fn(i32) -> i32>()
+        // Read and write, and made.
+        let new = open(path.as_ptr(), 0o102, 0o644)
+        check(new >= 0, "{with} wasn't opened")
+        for fd in 3..1024 {
+            if fd == new { continue }
+            if let ok(target) = real_path("/proc/self/fd/{fd}") {
+                if target.ends_with(place) {
+                    check(dup2(new, fd) == fd, "{with} didn't take the place of {place}")
+                    put += 1
+                }
+            }
+        }
+        check(close(new) == 0, "{with} wasn't closed")
+        libc.close()
+    }
+    check(put == 1, "{put} open files at {place} gave way, not 1")
+}
+
+fn loses_writes(place: String) {
+    swap(place, String("/proc/self/comm"))
+}
+
+fn syncs_again(dir: String) {
+    swap(String("/comm"), "{dir}/plain")
+}
+
+fn bytes_at(pos: ChunkPos) -> List<u8> {
+    return encode_tag(record(pos), Compression.Deflate)
+}
+
+fn evicted() {
+    let dir = folder("evicted")
+    var storage = RegionStorage.new(dir.copy(), false)
+    var lines = List<Entry>()
+    storage.write([(in_region(0), some(bytes_at(in_region(0))))], 1, mut lines)!
+    loses_writes("cal_2864_evicted/r.0.0.mca")
+    for x in 1..KEPT + 2 {
+        if let err(e) = storage.write([(in_region(x), some(bytes_at(in_region(x))))], 1, mut lines) {
+            panic("cal_2864: evicted: the chunk in region {x} failed for another region's file: {e}")
+        }
+    }
+    let told = shown(lines)
+    check(count(told.copy(), "Failed to close region file") == 1 and told.contains("cal_2864_evicted/r.0.0.mca"), "evicted: the file that wasn't synced isn't named once: {told}")
+    check(storage.why_lost() != none, String("evicted: nothing counts as lost"))
+    check(storage.late().is_empty(), String("evicted: more is to be synced, though something's lost"))
+    if let ok = storage.sync_all() { panic("cal_2864: evicted: a sync of the rest says all is on the disk") }
+    storage.close()!
+    check(storage.why_lost() != none, String("evicted: nothing counts as lost once it's closed"))
+    remove_dir_all(dir)!
+    println("ok evicted")
+}
+
+fn given_up() {
+    for loses in [false, true] {
+        let dir = folder("given_up")
+        var storage = RegionStorage.new(dir.copy(), false)
+        var lines = List<Entry>()
+        storage.write([(in_region(0), some(bytes_at(in_region(0))))], 1, mut lines)!
+        if loses { loses_writes("cal_2864_given_up/r.0.0.mca") }
+        // A chunk of over 1 MiB goes in a file of its own, where this has a folder.
+        make_dir_all("{dir}/c.1.0.mcc")!
+        let big = ChunkPos { x: 1, z: 0 }
+        if let ok = storage.write([(big, some(encode_tag(record(big, 1200000), Compression.Stored)))], 1, mut lines) {
+            panic("cal_2864: given_up: the big chunk was written, so this shows nothing")
+        }
+        check((storage.why_lost() != none) == loses, "given_up: what was written before counts as {if loses { "kept" } else { "lost" }}: {shown(lines)}")
+        check(storage.late().is_empty(), String("given_up: the file let go of is still to be synced"))
+        storage.close()!
+        remove_dir_all(dir)!
+    }
+    println("ok given_up")
+}
+
+// The chunk thread on the region files in `dir`, run here a step at a time.
+struct Chunks {
+    net: Net
+    state: IoState
+    asks: Receiver<Ask>
+    to: Sender<Ask>
+    done: Receiver<Done>
+    synced: Receiver<i64>
+    lines: List<Entry> = List<Entry>()
+    closed: bool? = none
+}
+
+impl Chunks {
+    fn new(dir: String, sync: bool) -> Chunks {
+        let net = Net.new()!
+        var store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Chunk, dir.copy(), sync)
+        let synced = Receiver<i64>()
+        store.watch_anvil_syncs(synced.sender())
+        let (state, asks, to, _, _, done, _) = open_io_state(store, net.waker()!)
+        var made = Chunks { net: net, state: state, asks: asks, to: to, done: done, synced: synced }
+        made.to.send(Ask.Gate)
+        _ = made.run()
+        return made
+    }
+
+    // A chunk in each of three regions, which wait for the journal's batch `batch`.
+    fn write(mut self, batch: u64) {
+        for x in 0usize..3 {
+            let pos = in_region(x)
+            self.state.writes.need_at_least(chunk_key(pos.x, pos.z), batch)
+            self.to.send(Ask.Write(pos, bytes_at(pos)))
+        }
+    }
+
+    // Steps till there's nothing to do: `r` for each read answered and `s` for each region synced, in
+    // their order.
+    fn run(mut self) -> String {
+        var order = String()
+        while step_io(mut self.state, mut self.asks, false) {
+            while self.synced.next() != none { order.push_str("s") }
+            while let d = self.done.next() {
+                match d {
+                    Done.Region(_, _, _) => order.push_str("r"),
+                    Done.Wrote(lines) => self.lines.extend(lines),
+                    Done.Closed(lines, flushed) => {
+                        self.lines.extend(lines)
+                        self.closed = some(flushed)
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return order
+    }
+
+    fn told(mut self) -> String {
+        let all = shown(self.lines)
+        self.lines.clear()
+        return all
+    }
+}
+
+// The reads and syncs in `order`, checked to be 20 and 3, with no two syncs in a row while a read waits.
+fn check_between(order: String, what: str) {
+    check(count(order.copy(), "r") == 20 and count(order.copy(), "s") == 3, "{what}: 20 reads and 3 regions synced went as {order}")
+    let parts = order.split("r")
+    for i in 0..parts.len() - 1 {
+        check(parts[i].len() <= 1, "{what}: a read waited for more than one region's sync: {order}")
+    }
+}
+
+fn chunks() {
+    let dir = folder("chunks")
+    var c = Chunks.new(dir.copy(), false)
+    c.write(BATCH)
+    var reply = Receiver<bool>()
+    c.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    check(c.run() == "" and reply.next() == none, String("chunks: answered before the journal's batch was on the disk"))
+    c.to.send(Ask.Durable(BATCH))
+    for _ in 0..20 { c.to.send(Ask.Region(in_region(0))) }
+    check_between(c.run(), "chunks")
+    check(reply.next() == some(true), String("chunks: not told the saves are on the disk"))
+
+    // Nothing written since, so nothing to sync.
+    c.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    check(c.run() == "" and reply.next() == some(true), String("chunks: a file with nothing new was synced"))
+
+    // The crash keeper's, and the prune of a frozen game.
+    c.write(BATCH)
+    c.to.send(Ask.FlushReady(reply.sender()))
+    check(c.run() == "" and reply.next() == some(true), String("chunks: the crash keeper's question synced a file"))
+    c.to.send(Ask.FlushUpTo(BATCH, reply.sender()))
+    check(c.run() == "sss" and reply.next() == some(true), String("chunks: a frozen game's prune didn't sync the files"))
+
+    // Sealed, then closed, before they're all synced.
+    c.write(BATCH)
+    c.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    var sealed = Receiver<bool>()
+    c.to.send(Ask.Seal(sealed.sender()))
+    check(c.run() == "sss" and reply.next() == some(true) and sealed.next() == some(true), String("chunks: a seal didn't sync the files first"))
+    c.to.send(Ask.Unseal)
+    c.write(BATCH)
+    c.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    c.to.send(Ask.Close)
+    check(c.run() == "sss" and reply.next() == some(true) and c.closed == some(true), String("chunks: a close didn't sync the files first"))
+    let told = c.told()
+    check(told == "", "chunks: it logged {told}")
+
+    let each = folder("chunks_each")
+    var synced = Chunks.new(each.copy(), true)
+    synced.write(BATCH)
+    synced.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    synced.to.send(Ask.Durable(BATCH))
+    check(synced.run() == "" and reply.next() == some(true), String("chunks: a file was synced again though each write is"))
+    synced.to.send(Ask.Close)
+    _ = synced.run()
+    for d in [dir.copy(), each.copy()] { remove_dir_all(d)! }
+    println("ok chunks")
+}
+
+fn chunks_lost() {
+    let dir = folder("chunks_lost")
+    var c = Chunks.new(dir.copy(), false)
+    c.write(BATCH)
+    c.to.send(Ask.Durable(BATCH))
+    check(c.run() == "", String("chunks_lost: a file was synced for nobody"))
+    loses_writes("cal_2864_chunks_lost/r.0.0.mca")
+    var reply = Receiver<bool>()
+    c.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    _ = c.run()
+    check(reply.next() == some(false), String("chunks_lost: the journal may let go of saves that aren't on the disk"))
+    let told = c.told()
+    check(count(told.copy(), "Failed to synchronize chunks") == 1 and count(told.copy(), STAYS) == 1, "chunks_lost: it logged {told}")
+
+    // The file written and synced again, which works.
+    syncs_again(dir.copy())
+    c.write(BATCH)
+    c.to.send(Ask.FlushAt(BATCH, reply.sender()))
+    c.to.send(Ask.FlushUpTo(BATCH, reply.sender()))
+    _ = c.run()
+    check(reply.next() == some(false) and reply.next() == some(false), String("chunks_lost: a later sync that works let the journal go"))
+    let later = c.told()
+    check(later == "", "chunks_lost: it logged more: {later}")
+    c.to.send(Ask.Sync(reply.sender()))
+    _ = c.run()
+    check(reply.next() == some(false), String("chunks_lost: save-all flush says all is on the disk"))
+    _ = c.told()
+    c.to.send(Ask.Close)
+    _ = c.run()
+    let closing = c.told()
+    check(c.closed == some(false) and not closing.contains("Failed to close"), "chunks_lost: it closed as {c.closed}: {closing}")
+    remove_dir_all(dir)!
+    println("ok chunks_lost")
+}
+
+// The entity thread, as `Chunks` runs the chunk thread.
+struct Entities {
+    net: Net
+    state: EntityIoState
+    asks: Receiver<EntityAsk>
+    to: Sender<EntityAsk>
+    done: Receiver<EntityDone>
+    synced: Receiver<i64>
+    lines: List<Entry> = List<Entry>()
+    closed: bool? = none
+}
+
+impl Entities {
+    fn new(dir: String, sync: bool) -> Entities {
+        let net = Net.new()!
+        var store = RecordStore.anvil(StoreId.of_folder(dir.copy()), RecordKind.Entities, dir.copy(), sync)
+        let synced = Receiver<i64>()
+        store.watch_anvil_syncs(synced.sender())
+        let (state, asks, to, done) = open_entity_io_state(store, Compression.Deflate, net.waker()!, false, false)
+        var made = Entities { net: net, state: state, asks: asks, to: to, done: done, synced: synced }
+        made.to.send(EntityAsk.Gate)
+        _ = made.run()
+        return made
+    }
+
+    fn write(mut self) {
+        for x in 0usize..3 {
+            self.to.send(EntityAsk.WriteGated(in_region(x), some(record(in_region(x))), 10, BATCH))
+        }
+    }
+
+    fn run(mut self) -> String {
+        var order = String()
+        while step_entity_io(mut self.state, mut self.asks, false) {
+            while self.synced.next() != none { order.push_str("s") }
+            while let d = self.done.next() {
+                match d {
+                    EntityDone.Read(_, _, _) => order.push_str("r"),
+                    EntityDone.Wrote(lines) => self.lines.extend(lines),
+                    EntityDone.Closed(lines, flushed) => {
+                        self.lines.extend(lines)
+                        self.closed = some(flushed)
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return order
+    }
+
+    fn told(mut self) -> String {
+        let all = shown(self.lines)
+        self.lines.clear()
+        return all
+    }
+}
+
+fn entities() {
+    let dir = folder("entities")
+    var e = Entities.new(dir.copy(), false)
+    e.write()
+    var reply = Receiver<bool>()
+    e.to.send(EntityAsk.FlushAt(BATCH, true, reply.sender()))
+    check(e.run() == "" and reply.next() == none, String("entities: answered before the journal's batch was on the disk"))
+    e.to.send(EntityAsk.Durable(BATCH))
+    for _ in 0..20 { e.to.send(EntityAsk.Read(in_region(9))) }
+    check_between(e.run(), "entities")
+    check(reply.next() == some(true), String("entities: not told the saves are on the disk"))
+
+    // The crash keeper's, then a hot restart's before it lets the journal go.
+    e.write()
+    e.to.send(EntityAsk.FlushReady(reply.sender()))
+    check(e.run() == "" and reply.next() == some(true), String("entities: the crash keeper's question synced a file"))
+    e.to.send(EntityAsk.FlushAt(BATCH, false, reply.sender()))
+    check(e.run() == "sss" and reply.next() == some(true), String("entities: a hot restart didn't sync the files"))
+    e.to.send(EntityAsk.FlushAt(BATCH, false, reply.sender()))
+    check(e.run() == "" and reply.next() == some(true), String("entities: a file with nothing new was synced"))
+    e.to.send(EntityAsk.Close)
+    _ = e.run()
+    let told = e.told()
+    check(e.closed == some(true) and told == "", "entities: it closed as {e.closed}: {told}")
+
+    let each = folder("entities_each")
+    var synced = Entities.new(each.copy(), true)
+    synced.write()
+    synced.to.send(EntityAsk.Durable(BATCH))
+    synced.to.send(EntityAsk.FlushAt(BATCH, true, reply.sender()))
+    check(synced.run() == "" and reply.next() == some(true), String("entities: a file was synced again though each write is"))
+    synced.to.send(EntityAsk.Close)
+    _ = synced.run()
+    for d in [dir.copy(), each.copy()] { remove_dir_all(d)! }
+    println("ok entities")
+}
+
+fn entities_lost() {
+    let dir = folder("entities_lost")
+    var e = Entities.new(dir.copy(), false)
+    e.write()
+    e.to.send(EntityAsk.Durable(BATCH))
+    var reply = Receiver<bool>()
+    e.to.send(EntityAsk.FlushReady(reply.sender()))
+    check(e.run() == "" and reply.next() == some(true), String("entities_lost: the first save failed"))
+    loses_writes("cal_2864_entities_lost/r.0.0.mca")
+    e.to.send(EntityAsk.FlushAt(BATCH, true, reply.sender()))
+    _ = e.run()
+    check(reply.next() == some(false), String("entities_lost: the journal may let go of saves that aren't on the disk"))
+    let told = e.told()
+    check(count(told.copy(), "Failed to synchronize chunks") == 1 and count(told.copy(), STAYS) == 1, "entities_lost: it logged {told}")
+    syncs_again(dir.copy())
+    e.write()
+    e.to.send(EntityAsk.FlushAt(BATCH, true, reply.sender()))
+    _ = e.run()
+    check(reply.next() == some(false), String("entities_lost: a later sync that works let the journal go"))
+    let later = e.told()
+    check(later == "", "entities_lost: it logged more: {later}")
+    e.to.send(EntityAsk.Close)
+    _ = e.run()
+    let closing = e.told()
+    check(e.closed == some(false) and not closing.contains("Failed to close"), "entities_lost: it closed as {e.closed}: {closing}")
+    remove_dir_all(dir)!
+    println("ok entities_lost")
+}
+
+// The chunk at 0 0 as the world in `case` has it saved, as SNBT.
+fn saved(case: String) -> String {
+    var ignored = List<Entry>()
+    var storage = RegionStorage.new("{case}/world/dimensions/minecraft/overworld/region", false)
+    let tag = storage.read(in_region(0), mut ignored)! else return String()
+    storage.close()!
+    return tag.to_snbt()
+}
+
+// A full save, then ticks till each thread has answered about it.
+fn saved_and_answered(rig: mut Rig, what: str) {
+    rig.server.save_everything()
+    let (asked, _) = tick_till_asked(mut rig)
+    for _ in 0..200 {
+        let (_, left) = rig.server.journal_probes_left() ?? panic("cal_2864: {what}: the answers about tick {asked} went before a full save took them")
+        if left == 0 { return }
+        rig.tick()
+        saves_taken(mut rig)
+    }
+    panic("cal_2864: {what}: the threads didn't answer about tick {asked}")
+}
+
+fn server(v: Vanilla, loses: bool) {
+    let what = if loses { "server_lost" } else { "server" }
+    let case = folder(what)
+    let rescue = "{case}/rescue"
+    let net = Net.new()!
+    var owners = StoreOwners.new()
+    var rig = served(v, net, mut owners, case.copy(), false)
+    rig.console(String("save-all flush"))
+    if loses { loses_writes("overworld/region/r.0.0.mca") }
+    rig.console("setblock 1 -55 0 {LAST}")
+    for _ in 0..200 {
+        if journal_chunk_holds(rescue.copy(), LAST) { break }
+        rig.tick()
+        saves_taken(mut rig)
+    }
+    check(journal_chunk_holds(rescue.copy(), LAST), "{what}: the journal didn't record the block")
+    saved_and_answered(mut rig, what)
+    if loses { syncs_again(case.copy()) }
+    saved_and_answered(mut rig, what)
+    saved_and_answered(mut rig, what)
+    saves_taken(mut rig)
+    check(journal_chunk_holds(rescue.copy(), LAST) == loses, "{what}: after two more full saves the journal {if loses { "let go of" } else { "still has" }} the chunk")
+    let logs = shown(rig.server.take_logs())
+    check(count(logs.copy(), STAYS) == (if loses { 1 } else { 0 }), "{what}: the server logged {logs}")
+
+    stop_server(mut rig)
+    let stopped = rig.server.take_logs()
+    rig.server.stop_listening_on(rig.port)
+    check((kept_line(stopped.copy()) != none) == loses, "{what}: the stop logged {shown(stopped)}")
+    check(saved(case.copy()).contains(LAST) != loses, "{what}: the world {if loses { "has" } else { "doesn't have" }} the block after the stop")
+    if loses {
+        var lines = List<Entry>()
+        match recover(rescue.copy(), "{case}/world", String("world"), String("2026-12-24_08-00-00"), none, mut lines) {
+            Recovery.Done(_) => {},
+            _ => panic("cal_2864: {what}: the next start didn't recover the journal: {shown(lines)}"),
+        }
+        check(saved(case.copy()).contains(LAST), "{what}: the next start didn't put the block back")
+    }
+    check(journal_files(rescue, String("journal")).is_empty(), "{what}: the journal is still there")
+    _ = owners
+    remove_dir_all(case)!
+    println("ok {what}")
+}
+
+pub fn main() {
+    make_dir_all(String(WORLDS))!
+    chunks()
+    entities()
+    if os() == "linux" {
+        evicted()
+        given_up()
+        chunks_lost()
+        entities_lost()
+    }
+    var v = load_vanilla_data()
+    v.world.settings.sync_chunk_writes = false
+    server(v, false)
+    if os() == "linux" { server(v, true) }
+    println("ok")
+}

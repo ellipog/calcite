@@ -13,7 +13,7 @@ module storage.region
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.world.{temp_path}
-import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename, rename_synced, write, write_parts}
+import std.fs.{File, FsError, is_file, list, metadata, open, read, read_part, remove_file, rename_synced, write, write_parts}
 import std.lz4.{Error as Lz4Error, compress_into as lz4_compress, decompress_into as lz4_decompress}
 import std.text.mutf8.{decode as utf_decode}
 import std.zlib.{Error as ZipError, Format, compress_into as zlib_compress, decompress_into as zlib_decompress}
@@ -585,7 +585,7 @@ pub struct RegionFile {
     path: String
     folder: String
     file: File? = none
-    // Whether it's been written since it was opened, so closing it syncs it.
+    // Whether it's been written since it was opened or a sync of it worked, so closing it syncs it.
     written: bool = false
     // Each chunk's place, its first sector shifted left by 8 and its sector count, or 0 for
     // none, by `x + z * 32` in the region.
@@ -874,10 +874,11 @@ impl RegionFile {
                 // `Files.createTempFile(externalFileDir, "tmp", null)` (CAL-1128).
                 let temporary = temp_path("{self.folder}/tmp", ".tmp")
                 moved.push((temporary.copy(), external))
+                //
+                // Nothing syncs this file later, as it syncs the region file, so without `sync` it's
+                // synced here too (CAL-2864).
                 try write(temporary, outside)
-                if sync {
-                    try write_parts(temporary, [], true)
-                }
+                try write_parts(temporary, [], true)
                 self.set_external(i)
                 let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
                 let padded_len = usize.wrap(SECTOR)
@@ -999,13 +1000,7 @@ impl RegionFile {
         }
         pointed = true
         try self.write_header(sync)
-        for (temporary, external) in moved {
-            if sync {
-                try rename_synced(temporary, external)
-            } else {
-                try rename(temporary, external)
-            }
-        }
+        for (temporary, external) in moved { try rename_synced(temporary, external) }
         for (ei, external) in gone {
             try remove_if_there(external)
             self.clear_external(ei)
@@ -1036,15 +1031,22 @@ impl RegionFile {
 
     /// What's written of the file forced to the disk, as `RegionFile.flush` forces it,
     /// `file.force(true)` (CAL-1130).
-    pub fn sync(self) ! FsError {
+    pub fn sync(mut self) ! FsError {
         if let file = self.file {
             try file.sync()
         }
+        self.written = false
+    }
+
+    /// Whether something was written that no sync of the file covers.
+    pub fn is_late(self) -> bool {
+        return self.written
     }
 
     /// Pads the file to whole sectors, syncs it and closes it, as vanilla does when it closes one.
     /// Each write pads it, so padding only changes a file that was short of a sector when it was
-    /// opened, and a file that wasn't written isn't synced. It's closed even if that fails.
+    /// opened, and a file that wasn't written isn't synced. It's closed even if that fails, and synced
+    /// even if it can't be padded, as what was written before may not be on the disk (CAL-2864).
     pub fn close(mut self) ! FsError {
         var parts: List<(u64, List<u8>)> = []
         self.pad(mut parts)
@@ -1057,10 +1059,10 @@ impl RegionFile {
             }
         }
         if let file = self.file.take() {
-            if self.written and failed == none {
+            if self.written {
                 match file.sync() {
                     ok => {},
-                    err(e) => failed = some(e),
+                    err(e) => if failed == none { failed = some(e) },
                 }
             }
             match file.close() {
@@ -1075,12 +1077,6 @@ impl RegionFile {
         if let e = failed {
             fail e
         }
-    }
-
-    /// Has `close` sync the file though nothing's been written since it was opened, as what was written
-    /// before may not be on the disk yet (CAL-2963).
-    pub fn count_written(mut self) {
-        self.written = true
     }
 
     // Closes the file without a word, for a region file that failed to open or write.

@@ -486,6 +486,8 @@ pub struct EntityIoState {
     // the reads that wait are answered in between; and whether the journal took all of it (CAL-1902).
     finishing: Ask? = none
     finish_wrote: bool = true
+    // Whether it's on to syncing the region files written, `sync_more`.
+    finish_syncs: bool = false
     // How many chunks were read since a region was last written as it finishes that.
     finish_reads: usize = 0
     // How many were read ahead of a notice or a question asked before them, since one was last taken up.
@@ -838,6 +840,7 @@ impl EntityIoState {
     fn finish(mut self, ask: own Ask) {
         self.finishing = some(ask)
         self.finish_wrote = true
+        self.finish_syncs = false
         self.finish_reads = 0
     }
 
@@ -854,11 +857,58 @@ impl EntityIoState {
             }
         }
         self.finish_reads = 0
-        if self.write_more() {
+        if self.write_more() or self.sync_more(ask) {
             self.finishing = some(ask)
             return
         }
         self.finished(ask)
+    }
+
+    // One more region file synced, for an answer the rescue journal lets go of saves by, as it may only
+    // once they're on the disk: with `sync-chunk-writes` off that takes a sync of each file written
+    // (CAL-2864). Whether there was one. The crash keeper's answer needs none, as the journal stays after
+    // a crash.
+    fn sync_more(mut self, ask: Ask) -> bool {
+        match ask {
+            Ask.FlushAt(_, _, _) | Ask.Durable(_) => {},
+            _ => return false,
+        }
+        if not self.finish_wrote { return false }
+        if not self.finish_syncs {
+            self.finish_syncs = true
+            _ = self.storage.sync_begin()
+        }
+        var logged = List<Entry>()
+        let synced = self.storage.sync_next(mut logged)
+        self.tell(logged)
+        return synced
+    }
+
+    // Whether nothing written may be missing on the disk for good, telling the server where it is.
+    fn all_kept(mut self) -> bool {
+        var logged = List<Entry>()
+        let kept = self.storage.all_kept(mut logged)
+        self.tell(logged)
+        return kept
+    }
+
+    // Before the files are closed, all that the probes of the rescue journal's wait for synced: whether
+    // they may be told it's kept.
+    fn finish_syncing(mut self) -> bool {
+        if self.waiting_flushes.is_empty() { return true }
+        _ = self.storage.sync_begin()
+        var logged = List<Entry>()
+        while self.storage.sync_next(mut logged) {}
+        self.tell(logged)
+        return self.all_kept()
+    }
+
+    fn tell(mut self, logged: List<Entry>) {
+        if logged.is_empty() { return }
+        var lines = List<Entry>()
+        on_io(logged, mut lines)
+        self.done.send(EntityDone.Wrote(lines))
+        self.waker.wake()
     }
 
     // Answers what `finish` was handed, everything ready written.
@@ -877,8 +927,9 @@ impl EntityIoState {
             },
             Ask.FlushAt(seq, _, to) => {
                 self.sync_instance()
+                let good = wrote and self.base_good() and self.all_kept()
                 var reply = to
-                reply.send(wrote and self.base_good() and self.probe_covers_writes(seq))
+                reply.send(good and self.probe_covers_writes(seq))
             },
             Ask.Sync(to) => {
                 match self.storage.sync() {
@@ -898,7 +949,7 @@ impl EntityIoState {
             },
             Ask.Durable(_) => {
                 self.sync_instance()
-                let good = wrote and self.base_good()
+                let good = wrote and self.base_good() and self.all_kept()
                 var still = List<(u64, bool, Sender<bool>)>()
                 while let (need, replaced, wto) = self.waiting_flushes.pop() {
                     if not self.flush_waits(need, replaced) {
@@ -1146,7 +1197,7 @@ impl EntityIoState {
             Ask.FlushAt(seq, _, to) => {
                 var reply = to
                 let allowed = not self.gated or (seq <= self.durable and (self.gate_failed_from == 0 or seq < self.gate_failed_from))
-                reply.send(base_good and allowed and self.probe_covers_writes(seq))
+                reply.send(base_good and self.storage.is_whole() and allowed and self.probe_covers_writes(seq))
             },
             Ask.Sync(to) => {
                 var reply = to
@@ -1523,7 +1574,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
     match ask {
         Ask.Seal(to) => {
             _ = s.write_all()
-            let base_good = s.base_good()
+            let base_good = s.finish_syncing() and s.base_good()
             while let (need, _, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
@@ -1806,7 +1857,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         },
         Ask.Close => {
             let wrote = s.write_all_on_close()
-            let good = wrote and s.base_good()
+            let good = s.finish_syncing() and wrote and s.base_good()
             while let (need, _, wto) = s.waiting_flushes.pop() {
                 var wreply = wto
                 let allowed = not s.gated or (need <= s.durable and (s.gate_failed_from == 0 or need < s.gate_failed_from))
@@ -1815,7 +1866,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             var logged = List<Entry>()
             // As the chunk thread's close says it (CAL-1882, CAL-2827): what went to the region files
             // past a log that can't be written is kept all the same (CAL-2891).
-            var flushed = s.writes.is_empty() and s.failed_writes.is_empty() and not (s.storage.is_anvil() and s.sync_failed)
+            var flushed = s.writes.is_empty() and s.failed_writes.is_empty() and not (s.storage.is_anvil() and s.sync_failed) and s.storage.is_whole()
             let why = if s.release_on_close { s.storage.close() } else { s.storage.drain() }
             if let e = why {
                 logged.extend(s.storage.untold())
