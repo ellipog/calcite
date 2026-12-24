@@ -11,7 +11,7 @@ import plugin.abi_v1.{SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STAT
 import plugin.bundle.{native_ext, target}
 import plugin.data_folder.{Ask, DataFolders, TICK_CALLS}
 import plugin.isolation.{Budget}
-import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.sql_engine.{Engine, SqlAsk, UNDER_WAY, left_open}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
@@ -204,7 +204,26 @@ fn time(dir: String) {
     check(r.code == 9 and r.words == "interrupted" and not r.is_under_way, "{r.code} {r.words}")
     f.begin_tick()
     refused(mut f, SqlAsk.Result(call, true), STATUS_BAD_HANDLE, "no such call")
+    // Nobody waits for a tick as the server starts and stops, but one that never ends is stopped there too.
+    f.untimed_ns = 300000000
+    f.begin_load("homes", true)
+    ended(mut f, db, forever)
+    f.begin_tick()
+    var early = folders_in(plugins)
+    early.untimed_ns = 300000000
+    early.begin_load("homes")
+    let first = opened(mut early, "homes.db")
+    ended(mut early, first, forever)
     println("ok time")
+}
+
+// Runs a query that never ends in the call itself, where it could go on off the tick at another time.
+fn ended(f: mut DataFolders, db: u32, forever: List<u8>) {
+    let began = unsafe { Instant.now() }
+    let r = asks(mut f, SqlAsk.Run(db, forever.copy(), true))
+    let took = unsafe { Instant.now() }.secs_since(began)
+    check(r.code == 9 and r.words == "interrupted" and took > 0.2 and took < 60.0, "{r.code} {r.words} after {took} s")
+    check(number(mut f, db, "select 5") == 5, "the next one")
 }
 
 // --- versions ---------------------------------------------------------------------------------------
@@ -385,7 +404,7 @@ fn on_load(ctx: u64) -> i32 {
     let sql = "create table if not exists loads (at integer); insert into loads values (1)"
     if abi.database_run(ctx, 1, sql.to_bytes(), false, mut r) < 0 or i32_le(r, 0) != 0 { return -2 }
     // With this table there it gives up, and leaves its database open.
-    return if abi.database_prepare(ctx, 1, "select v from gives_up".to_bytes(), mut r) == 0 and i32_le(r, 0) == 0 { -3 } else { 0 }
+    return if abi.database_prepare(ctx, 1, "select v from gives_up".to_bytes(), mut r) >= 0 and i32_le(r, 0) == 0 { -3 } else { 0 }
 }
 
 @export_c("calcite_v1_on_call")
@@ -393,17 +412,17 @@ fn on_call(ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 {
     var input = List<u8>()
     if abi.invocation_input(ctx, mut input) < 0 { return -1 }
     let sql = String.from_utf8(input) ?? String()
-    return abi.invocation_output(ctx, if sql == "forever" { forever(ctx) } else { numbers(ctx, sql) }.to_bytes())
+    return abi.invocation_output(ctx, if sql == "forever" { forever(ctx, true) } else if sql == "forever here" { forever(ctx, false) } else { numbers(ctx, sql) }.to_bytes())
 }
 
-// Leaves a query that never ends under way, in a second database.
-fn forever(ctx: u64) -> String {
+// Runs a query that never ends, in a second database, and leaves it under way if it may go on `later`.
+fn forever(ctx: u64, later: bool) -> String {
     var r = List<u8>()
     if abi.database_open(ctx, "", 0, mut r) < 0 { return "not opened" }
     let db = u32_le(r, 33)
     let sql = "with recursive c(i) as (select 1 union all select i + 1 from c) select count(*) from c"
-    let status = abi.database_run(ctx, db, sql.to_bytes(), true, mut r)
-    return if status == 0 and r[4] == UNDER_WAY { "under way" } else { said(status, r) }
+    let status = abi.database_run(ctx, db, sql.to_bytes(), later, mut r)
+    return if status >= 0 and r[4] & UNDER_WAY != 0 { "under way" } else { said(status, r) }
 }
 
 @export_c("calcite_v1_on_unload")
@@ -431,7 +450,7 @@ fn build(dir: String, calx: String) {
 // Says where a step is, straight to standard error, so one that hangs until it's ended has said it.
 fn note(what: String) { eprintln("  {what}") }
 
-fn answers(host: mut PluginHost, sql: str, want: str) {
+fn answers(host: mut PluginHost, sql: str, want: String) {
     note("asks `{sql}`")
     let i = host.find("homes") else panic("it isn't loaded: {host.take_notices()}")
     let out = host.call(i, "script", SCOPE_GLOBAL, Budget.Tick, 2, 40, sql.to_bytes())
@@ -449,10 +468,17 @@ fn started(dir: String, library: String, wasm: bool) -> PluginHost {
     let built = join(dir, "guest")
     if wasm { zip.add("plugin.wasm", read(join(built, "plugin.wasm"))!) } else { zip.add("native/{target()}.{native_ext()}", read(join(built, "guest.{native_ext()}"))!) }
     write(join(s.dir, "homes.calcite"), zip.finish())!
+    s.tick_wait_ns = 2000000000
     note("starts the plugin")
     var host = PluginHost.start(s, [])
-    host.new_tick()
+    tick(mut host, 1)
     return host
+}
+
+// Begins a tick as the server does: for the plugins' calls, and for what the services count in one.
+fn tick(host: mut PluginHost, n: i64) {
+    host.new_tick()
+    host.start_service_tick(n, n, n * 50)
 }
 
 fn first_start(dir: String, library: String, wasm: bool) {
@@ -467,6 +493,14 @@ fn first_start(dir: String, library: String, wasm: bool) {
 
 fn next_start(dir: String, library: String, wasm: bool) {
     var host = started(dir, library, wasm)
+    answers(mut host, "select sum(at) from loads", "101: 12")
+    // One in the call itself holds the server up, but for no longer than plugins' waits may hold a tick up.
+    let began = unsafe { Instant.now() }
+    answers(mut host, "forever here", "9 interrupted")
+    let held = unsafe { Instant.now() }.secs_since(began)
+    check(held < 30.0, "a query held the server up for {held} s")
+    answers(mut host, "select 1", "status {STATUS_BUDGET_EXCEEDED}")
+    tick(mut host, 2)
     answers(mut host, "select sum(at) from loads", "101: 12")
     // Nobody can have what it comes to once the plugin has unloaded, so nothing waits for it, neither as
     // the plugin reloads, with the server standing still, nor as the server stops.
@@ -486,7 +520,7 @@ fn next_start(dir: String, library: String, wasm: bool) {
         note("it's reloaded")
         let notices = host.take_notices()
         check(notices.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }), "the new version took over: {notices}")
-        host.new_tick()
+        tick(mut host, 3)
         still_open("the reload", 1)
         answers(mut host, "select sum(at) from loads", "101: 23")
         answers(mut host, "forever", "under way")
@@ -509,7 +543,9 @@ fn failed_start(dir: String, library: String, wasm: bool) {
     }
     engine.close_all()
     var host = started(dir, library, wasm)
-    check(host.find("homes") == none, "a plugin whose load failed is there")
+    let notices = host.take_notices()
+    check(notices.any(|n| if let Notice.Refused(_, Problem.OnLoad(-3)) = n { true } else { false }), "the load that fails: {notices}")
+    if let i = host.find("homes") { check(not host.plugins[i].enabled, "a plugin whose load failed runs") }
     still_open("the load that failed", 0)
     note("stops")
     host.shutdown()
