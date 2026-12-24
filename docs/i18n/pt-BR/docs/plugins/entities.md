@@ -201,6 +201,7 @@ Estas são para qualquer entidade:
 | `memory` | Faz o cérebro de um mob que tenha um lembrar algo para sempre, ou esquecer. | `name`, como `minecraft:home`, e `value` como os dados salvos têm, ou nada para esquecer. |
 | `goals_out` | Tira objetivos de um mob enquanto ele estiver carregado: os de um `name`, os que usam um dos `controls`, ou todos. | `name`, como em `get_goals`, e `controls`: 1 mover-se, 2 olhar, 4 pular e 8 o alvo, somados. |
 | `goal` | Guarda um lugar entre os objetivos de um mob para um que o próprio plugin executa. Enquanto ele quer executar (`wants`) e tem os seus controles, nenhum objetivo com número de `priority` maior os recebe. | `id`, um número escolhido pelo plugin, `priority`, `controls` e `wants`. `gone` abre mão do lugar. |
+| `combat` | Muda o que feriu há pouco uma entidade viva, de que é feita a sua mensagem de morte. | `entries`, uma lista de ferimentos no lugar dos dela, `add`, um ferimento a mais, que pode começar um combate, ou `reset` para esquecer todos. Um ferimento é como `get_combat` o traz. |
 
 Estas são para jogadores:
 
@@ -269,6 +270,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | `get_hangs` | 1, ou 0 se um quadro ou uma moldura cairia com isto mudado. | `Facing` para uma moldura, `facing` ou `variant` para um quadro, como cada um os salva. |
 | `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
 | `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
+| `get_combat` | O que feriu há pouco uma entidade viva: `entries`, cada um com seu `type`, `amount`, `distance`, quanto a entidade tinha caído, e talvez `by` e `direct`, os UUIDs de quem o fez, e `from`, onde a queda começou. `fall` é o lugar na lista daquele a que se atribui uma queda. Depois `fighting`, `hurt`, `duration` em ticks, `last`, o tick dela quando foi ferida pela última vez, `message`, a mensagem de morte que teria, e `from`, onde uma queda começaria agora. | |
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
 | `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. | |
 | `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |

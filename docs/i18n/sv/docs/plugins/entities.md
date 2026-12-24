@@ -201,6 +201,7 @@ De här är för alla entiteter:
 | `memory` | Får hjärnan hos en mobb som har en att minnas något för gott, eller glömma det. | `name`, som `minecraft:home`, och `value` som sparade data har det, eller inget för att glömma. |
 | `goals_out` | Tar bort mål från en mobb så länge den är inläst: de med ett `name`, de som tar en av `controls`, eller alla. | `name`, som `get_goals` har det, och `controls`: 1 röra sig, 2 titta, 4 hoppa och 8 vem den är ute efter, summerade. |
 | `goal` | Håller en plats bland en mobbs mål åt ett som pluginen kör själv. Så länge det vill köra (`wants`) och har sina kontroller får inget mål med ett högre `priority`-tal dem. | `id`, ett tal som pluginen väljer, `priority`, `controls` och `wants`. `gone` ger upp platsen. |
+| `combat` | Ändrar vad som nyligen skadat en levande entitet, vilket dess dödsmeddelande görs av. | `entries`, en lista med skador i stället för dess egna, `add`, en skada till, som kan börja en strid, eller `reset` för att glömma alla. En skada är så som `get_combat` har den. |
 
 De här är för spelare:
 
@@ -269,6 +270,7 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_hangs` | 1, eller 0 om en tavla eller en ram skulle falla ner med detta ändrat. | `Facing` för en ram, `facing` eller `variant` för en tavla, så som de sparar dem. |
 | `get_viewers` | `viewers`, UUID:n för spelarna vars klienter har den, och `by_default`. | |
 | `get_guards` | `guards`, vad varje sorts skydd skulle dra av från en skada. | `type` och `amount`. |
+| `get_combat` | Vad som nyligen skadat en levande entitet: `entries`, var och en med `type`, `amount`, `distance`, hur långt entiteten hade fallit, och kanske `by` och `direct`, UUID:n för den som gjorde det, och `from`, där fallet började. `fall` är platsen i listan för den som får skulden för ett fall. Sedan `fighting`, `hurt`, `duration` i ticks, `last`, entitetens tick när den senast skadades, `message`, dödsmeddelandet den skulle få, och `from`, där ett fall skulle börja nu. | |
 | `get_sees` | 1, eller 0 där en plugin döljer något för spelaren. | `uuid`. |
 | `get_client` | Vad servern vet om spelarens klient, som `brand`, `address`, `input` och `idle_ms`. | |
 | `get_respawn` | Var spelarens säng eller ankare skulle låta spelaren återuppstå: `dimension`, `at`, `yaw` och `pitch`. | |

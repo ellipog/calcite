@@ -201,6 +201,7 @@ Estas son para cualquier entidad:
 | `memory` | Hace que el cerebro de un mob que lo tenga recuerde algo para siempre, o lo olvide. | `name`, como `minecraft:home`, y `value` como lo guardan los datos, o nada para olvidar. |
 | `goals_out` | Quita objetivos a un mob mientras esté cargado: los de un `name`, los que usan uno de los `controls`, o todos. | `name`, como en `get_goals`, y `controls`: 1 moverse, 2 mirar, 4 saltar y 8 su presa, sumados. |
 | `goal` | Guarda un sitio entre los objetivos de un mob para uno que ejecuta el propio plugin. Mientras quiere ejecutarse (`wants`) y tiene sus controles, ningún objetivo con un número de `priority` mayor los obtiene. | `id`, un número que elige el plugin, `priority`, `controls` y `wants`. `gone` deja el sitio. |
+| `combat` | Cambia lo que ha herido hace poco a una entidad viva, de lo que se compone su mensaje de muerte. | `entries`, una lista de heridas en lugar de las suyas, `add`, una herida más, que puede empezar un combate, o `reset` para olvidarlas todas. Una herida es como la da `get_combat`. |
 
 Estas son para jugadores:
 
@@ -269,6 +270,7 @@ Una acción cuyo nombre empieza por `get_` solo mira y responde con lo que encon
 | `get_hangs` | 1, o 0 si un cuadro o un marco se caería con este cambio. | `Facing` para un marco, `facing` o `variant` para un cuadro, tal como los guarda cada uno. |
 | `get_viewers` | `viewers`, los UUID de los jugadores cuyos clientes la tienen, y `by_default`. | |
 | `get_guards` | `guards`, lo que cada tipo de protección quitaría de un daño. | `type` y `amount`. |
+| `get_combat` | Lo que ha herido hace poco a una entidad viva: `entries`, cada una con su `type`, `amount`, `distance`, cuánto había caído la entidad, y quizá `by` y `direct`, los UUID de quien lo hizo, y `from`, dónde empezó la caída. `fall` es el lugar en la lista de aquella a la que se culpa de una caída. Después `fighting`, `hurt`, `duration` en ticks, `last`, su tick cuando la hirieron por última vez, `message`, el mensaje de muerte que tendría, y `from`, dónde empezaría ahora una caída. | |
 | `get_sees` | 1, o 0 donde un plugin oculta algo al jugador. | `uuid`. |
 | `get_client` | Lo que el servidor sabe del cliente del jugador, como `brand`, `address`, `input` e `idle_ms`. | |
 | `get_respawn` | Dónde lo harían reaparecer su cama o su nexo: `dimension`, `at`, `yaw` y `pitch`. | |

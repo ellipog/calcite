@@ -201,6 +201,7 @@ These are for any entity:
 | `memory` | Has the brain of a mob that has one remember something for good, or forget it. | `name`, such as `minecraft:home`, and `value` as saves have it, or none to forget. |
 | `goals_out` | Takes goals out of a mob for as long as it's loaded: those of a `name`, those that take one of the `controls`, or all. | `name`, as `get_goals` has it, and `controls`: 1 moving, 2 looking, 4 jumping and 8 its target, added up. |
 | `goal` | Keeps a place among a mob's goals for one the plugin runs itself. While it `wants` to run and has its controls, no goal of a greater `priority` number gets them. | `id`, a number the plugin picks, `priority`, `controls` and `wants`. `gone` gives the place up. |
+| `combat` | Changes what hurt a living entity lately, which its death message is made of. | `entries`, a list of hurts in place of its own, `add`, one hurt more, which can start a fight, or `reset` to forget them all. A hurt is as `get_combat` has it. |
 
 These are for players:
 
@@ -269,6 +270,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_hangs` | 1, or 0 if a painting or an item frame would fall with this changed. | `Facing` for a frame, `facing` or `variant` for a painting, as each saves them. |
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
 | `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
+| `get_combat` | What hurt a living entity lately: `entries`, each with its `type`, `amount`, `distance`, how far the entity had fallen, and maybe `by` and `direct`, the UUIDs of who did it, and `from`, where the fall began. `fall` is the place in the list of the one that a fall is blamed on. Then `fighting`, `hurt`, `duration` in ticks, `last`, its tick as it was last hurt, `message`, the death message it'd have, and `from`, where a fall would begin now. | |
 | `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
 | `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. | |
 | `get_respawn` | Where the player's bed or anchor would have them respawn: `dimension`, `at`, `yaw` and `pitch`. | |
