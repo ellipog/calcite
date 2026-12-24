@@ -47,6 +47,9 @@ const PROMISES: usize = 8
 /// The other end's address, once it's been asked for, and the server's channel that the connection came in at.
 const REMOTE: usize = 9
 const PARENT: usize = 10
+/// The channel of the plugin's own that the server writes to in place of this one, as it has been put into
+/// Minecraft's `Connection`. What that one passes on comes here.
+const INSTEAD: usize = 11
 const IS_CLOSED: usize = 0
 const HANDLERS: usize = 1
 const IS_INWARD: usize = 2
@@ -259,14 +262,16 @@ pub fn has_handler(vm: Vm, channel: Ref) -> bool {
     return vm.peek_i(channel, HANDLERS) != 0
 }
 
-/// Has the plugin's handlers in the server's own channel take in a new one. False if one of them kept it.
-pub fn take_in(vm: mut Vm, listening: Ref, channel: Ref) -> bool {
+/// Has the plugin's handlers in the server's own channel take in a new one, and `meet` do what's to be done once the
+/// server's handlers are in there. False if one of them kept it.
+pub fn take_in(vm: mut Vm, listening: Ref, channel: Ref, meet: fn(mut Vm, Ref)) -> bool {
     let before = enter(mut vm)
     let first = vm.peek_r(listening, FIRST)
     read_on(mut vm, first, channel)
     tell_on(mut vm, first, "read done", NULL)
     let is_in = vm.peek_i(channel, IS_TAKEN) != 0
     if is_in {
+        meet(mut vm, channel)
         let start = vm.peek_r(channel, FIRST)
         tell_on(mut vm, start, "registered", NULL)
         tell_on(mut vm, start, "active", NULL)
@@ -657,9 +662,7 @@ fn pass(vm: mut Vm, channel: Ref, p: Passing, gone: str) {
         read_on(mut vm, first, what)
         tell_on(mut vm, first, "read done", NULL)
     } else {
-        let last = vm.peek_r(channel, LAST)
-        write_on(mut vm, last, msg, written)
-        ask_on(mut vm, last, "flush", NULL)
+        write_in(mut vm, channel, msg, written)
     }
     vm.put_r(channel, CAME, NULL)
     vm.put_r(channel, PROMISES, NULL)
@@ -759,12 +762,42 @@ fn send_through(vm: mut Vm, player: Ref, packet: Ref) -> bool ! Thrown {
 /// Writes a packet of the plugin's from the server's end of a channel, as Minecraft's `Connection` does.
 pub fn write_packet(vm: mut Vm, channel: Ref, packet: Ref) {
     let before = enter(mut vm)
-    let last = vm.peek_r(channel, LAST)
     let promise = channel_promise(mut vm, channel)
-    write_on(mut vm, last, packet, promise)
-    ask_on(mut vm, last, "flush", NULL)
+    write_in(mut vm, channel, packet, promise)
     look_for_failure(mut vm, channel, promise)
     step_out(mut vm, before)
+}
+
+// The server's end of a channel, or the one a plugin has put in its place.
+fn write_in(vm: mut Vm, channel: Ref, msg: Ref, promise: Ref) {
+    let instead = vm.peek_r(channel, INSTEAD)
+    if instead == NULL {
+        let last = vm.peek_r(channel, LAST)
+        write_on(mut vm, last, msg, promise)
+        ask_on(mut vm, last, "flush", NULL)
+        return
+    }
+    if let err(e) = (vm.hooks.write_and_flush)(mut vm, instead, msg, promise) {
+        let error = vm.caught(e)
+        let first = vm.peek_r(channel, FIRST)
+        fail_on(mut vm, first, error)
+    }
+}
+
+/// What a connection's `channel` is, for its own `channel`.
+pub fn outer(vm: Vm, channel: Ref) -> Ref {
+    let instead = vm.peek_r(channel, INSTEAD)
+    return if instead == NULL { channel } else { instead }
+}
+
+/// Has the server write to `to` in place of a connection's `channel`, or to that one again.
+pub fn put_instead(vm: mut Vm, channel: Ref, to: Ref) {
+    let had = vm.peek_r(channel, INSTEAD)
+    let now = if to == channel { NULL } else { to }
+    vm.put_r(channel, INSTEAD, now)
+    if (had == NULL) != (now == NULL) {
+        count(mut vm, channel, if now == NULL { -1 } else { 1 })
+    }
 }
 
 // Which channels have a plugin's handler.
