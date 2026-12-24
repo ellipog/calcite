@@ -40,7 +40,7 @@ import plugin.block_tables.{OwnFacts, block_table, state_table}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
-import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, after_ops, bag_named, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
+import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, sized, slots_after, slots_tag, slots_of, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_MODE_WRAP, PROVIDER_PERMISSIONS, PlayerInfo, PluginLimits, Uuid}
@@ -68,8 +68,8 @@ import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.abi_v1.{SCOPE_STORAGE}
-import plugin.abi_v1.{DataFolderStat, PERMISSION_DEFAULT_NOT_OP, SOUND_CATEGORY_MASTER, SOUND_CATEGORY_UI}
-import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget}
+import plugin.abi_v1.{DataFolderSpace, DataFolderStat, PERMISSION_DEFAULT_NOT_OP, SOUND_CATEGORY_MASTER, SOUND_CATEGORY_UI}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget, space_of}
 import plugin.sql_engine.{SqlAsk}
 import plugin.thread_clock.{call_begins_ns, call_time_since}
 import plugin.storage_files.{StorageFiles}
@@ -1937,12 +1937,15 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
     return Tag.Compound(results)
 }
 
-// Whether `portal_use` of `fields` takes a change of its field `name`: only a player can be led elsewhere, by
-// a nether portal, whose search for a way out can be changed as well, or by an end portal. For the others a
-// handler hears that it can't be, where nothing would come of it (CAL-2835).
+// Whether `portal_use` of `fields` takes a change of its field `name`: a nether portal of anything's, whose
+// search for a way out can be changed as well, and a player's end portal. For the others a handler hears that
+// it can't be, where nothing would come of it (CAL-2835).
 fn portal_takes(fields: JavaHashMap<String, Tag>, name: String) -> bool {
     let Tag.Str(kind) = fields.find("kind") else return false
-    return kind == "nether" or (kind == "end" and (name == "to" or name == "at"))
+    if kind == "nether" { return true }
+    if kind != "end" or (name != "to" and name != "at") { return false }
+    let Tag.Long(entity) = fields.find("entity") else return false
+    return AbiHandle { raw: u64.wrap(entity) }.generation() != MOB_HANDLE_GENERATION
 }
 
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
@@ -6742,7 +6745,7 @@ impl HostV1 for CoreHost {
         let (owner, epoch, serial) = match self.container_owner() { ok(v) => v, err(e) => return e }
         let (shown, bytes) = match self.menu_title(title) { ok(v) => v, err(e) => return e }
         let slots = match self.read_slots(items) { ok(v) => v, err(e) => return e }
-        var source = MenuSource.Station(none, true)
+        var source = MenuSource.Station(none, StationRules { stays: true })
         if not over.is_empty() {
             let ok(named) = component_tag(over) else return STATUS_BAD_LAYOUT
             if let bag = bag_named(named, (owner, epoch)) {
@@ -6759,7 +6762,9 @@ impl HostV1 for CoreHost {
                 } else {
                     let Tag.IntArray(at) = m.find("station")?.copy() ?? Tag.End else return STATUS_BAD_ARGUMENT
                     if at.len() != 3 { return STATUS_BAD_ARGUMENT }
-                    source = MenuSource.Station(some((at[0], at[1], at[2])), (m.find("stay")?.number_int() ?? 0) != 0)
+                    let rules = StationRules { stays: (m.find("stay")?.number_int() ?? 0) != 0, keeps: (m.find("keep")?.number_int() ?? 0) != 0, id: m.find("id")?.number_int() ?? 0 }
+                    if rules.id < 0 or rules.id > 100 { return STATUS_BAD_ARGUMENT }
+                    source = MenuSource.Station(some((at[0], at[1], at[2])), rules)
                 }
             }
         }
@@ -6803,7 +6808,12 @@ impl HostV1 for CoreHost {
 
     fn menu_close(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
         let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
-        return if view.number == 0 { STATUS_OK } else { self.queue_menu(MenuOp.Close(player.raw), 0) }
+        return if view.number == 0 and not view.left { STATUS_OK } else { self.queue_menu(MenuOp.Close(player.raw), 0) }
+    }
+
+    fn menu_leave(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        return if view.number == 0 { STATUS_OK } else { self.queue_menu(MenuOp.Leave(player.raw), 0) }
     }
 
     fn menu_set_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>) -> i32 {
@@ -11549,6 +11559,18 @@ impl HostV1 for CoreHost {
     fn data_folder_rename(mut self, ctx: CtxToken, from: String, to: String) -> i32 {
         _ = ctx
         return self.data_folder(FolderAsk.Rename(from.copy(), to.copy())).status
+    }
+
+    fn data_folder_space(mut self, ctx: CtxToken, path: String, out: mut DataFolderSpace) -> i32 {
+        _ = ctx
+        let answer = self.data_folder(FolderAsk.Space(path.copy()))
+        out = space_of(answer.data)
+        return answer.status
+    }
+
+    fn data_folder_set_modified(mut self, ctx: CtxToken, path: String, modified: i64) -> i32 {
+        _ = ctx
+        return self.data_folder(FolderAsk.SetModified(path.copy(), modified)).status
     }
 
     fn database_open(mut self, ctx: CtxToken, path: String, flags: u32, out: mut List<u8>) -> i32 {

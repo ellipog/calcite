@@ -148,8 +148,10 @@ El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la
 | `data_folder_make(path)` | Crea una carpeta y las que falten en el camino. 1 si la creó, 0 si ya estaba. |
 | `data_folder_remove(path)` | Elimina un archivo o una carpeta vacía. |
 | `data_folder_rename(from, to)` | Mueve un archivo o una carpeta. Un archivo reemplaza a otro archivo. |
+| `data_folder_space(path)` | Un `DataFolderSpace`: el tamaño del disco, cuánto está libre y cuánto puede llenar el servidor. |
+| `data_folder_set_modified(path, modified)` | Establece cuándo cambió por última vez un archivo o una carpeta, en milisegundos desde 1970. |
 
-Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es relativa a la carpeta, lleva `/` entre los nombres y ocupa como máximo 512 bytes. Una ruta vacía es la propia carpeta, para `stat`, `list` y `make`. `write`, `append` y `rename` no crean la carpeta donde va el archivo. Cuando una llamada falla, `last_error` dice por qué, por ejemplo `plugins/SetHome/homes.yml: not found`:
+Funcionan en una región, en la instancia global y en `NetCtx`. Una ruta es relativa a la carpeta, lleva `/` entre los nombres y ocupa como máximo 512 bytes. Una ruta vacía es la propia carpeta, para `stat`, `list`, `make` y `space`. `write`, `append` y `rename` no crean la carpeta donde va el archivo. Cuando una llamada falla, `last_error` dice por qué, por ejemplo `plugins/SetHome/homes.yml: not found`:
 
 | Estado | Cuándo |
 | --- | --- |

@@ -210,7 +210,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
-| `"player_join_place"` | no | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
+| `"player_join_place"` | no | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
 | `"player_join"` | no | `player`, `message`*? |
 | `"hot_restart_adopt"` | no | `player`, `how`, `connection`, `address`, `transferred` |
 | `"player_quit"` | no | `player`, `message`*? |
@@ -247,6 +247,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"elytra_boost"` | sí | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | no | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
 | `"sign_open"` | sí | `player`, `pos`, `front`, `cause` |
+| `"sign_written"` | sí | `player`, `world`, `pos`, `front`, `lines` |
 | `"deep_sleep"` | sí | `player` |
 | `"flower_pot"` | sí | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | no | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
@@ -262,6 +263,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_bed"` | sí | `player`, `world`, `pos`, `what`, `result` |
 | `"player_fish"` | sí | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | sí | `player`, `food`*, `item`?, `why` |
+| `"player_exhaustion"` | sí | `player`, `why`, `amount`* |
 | `"player_toggle"` | sí | `player`, `what`, `on` |
 | `"client_payload"` | no | `player`, `channel`, `payload` |
 | `"client_channels"` | no | `player`, `channels`, `added` |
@@ -313,6 +315,8 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"block_place"` | sí | `player`, `pos`, `state`*, `against`, `hand` |
 | `"item_drop"` | sí | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sí | `player`, `entity`, `item` |
+| `"arrow_pickup"` | sí | `player`, `entity`, `item` |
+| `"orb_pickup"` | sí | `player`, `entity` |
 | `"block_break_check"` | sí | `player`, `record` |
 | `"block_break_committed"` | no | `player`, `record` |
 | `"item_pickup_committed"` | no | `player`, `record` |
@@ -455,11 +459,12 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 
 | Evento | Cancelable | Campos |
 | --- | --- | --- |
-| `"entity_spawn"` | sí | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`? |
+| `"entity_spawn"` | sí | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*? |
+| `"entity_add"` | no | `entity`, `world` |
 | `"entity_shear"` | sí | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | sí | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | sí | `entity`, `world`, `pos`, `from`, `state` |
-| `"entity_remove"` | no | `entity`, `reason` |
+| `"entity_remove"` | no | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
 | `"entity_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `knockback`* |
 | `"entity_death"` | no | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
 | `"entity_heal"` | sí | `entity`, `amount`*, `reason` |
@@ -478,22 +483,32 @@ Un `"block_break"` no se puede cancelar una vez que las recompensas de progresos
 | `"entity_interact"` | sí | `entity`, `world`, `pos`, `how` |
 | `"entity_mount"` | sí | `entity`, `vehicle`, `on`, `asked` |
 | `"vehicle_damage"` | sí | `entity`, `source`, `attacker`?, `direct`?, `amount`*, `breaks` |
+| `"vehicle_move"` | no | `entity`, `world`, `from`, `to`, `from_yaw`, `from_pitch`, `yaw`, `pitch` |
 | `"hanging_break"` | sí | `entity`, `cause`, `by`?, `direct`?, `source`?, `item` |
 | `"entity_leash"` | sí | `entity`, `holder`?, `player`?, `hand`?, `why` |
 | `"entity_tame"` | sí | `entity`, `owner` |
 | `"creeper_charge"` | sí | `entity`, `bolt`? |
 | `"entity_knockback"` | sí | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
 | `"item_despawn"` | sí | `entity`, `at` |
+| `"item_merge"` | sí | `entity`, `target` |
 | `"potion_splash"` | sí | `entity`, `world`, `at`, `hit`?, `pos`?, `face`?, `lingering`, `targets`*, `strengths`*, `hurt`*?, `put_out`*?, `refreshed`*?, `cloud`? |
 | `"entity_breed"` | sí | `entity`, `mother`, `father`, `breeder`?, `xp`* |
 | `"player_totem"` | no | `player`, `hand`?, `saves`* |
 | `"slime_split"` | sí | `body`, `world`, `count`* |
 | `"stand_swap"` | sí | `player`, `entity`, `hand`, `slot`, `held`?, `has`? |
+| `"entity_air"` | sí | `entity`, `had`, `air`* |
+| `"merchant_offer"` | sí | `entity`, `offer`* |
+| `"xp_bottle"` | no | `entity`, `hit`?, `pos`?, `face`?, `xp`*, `shows`* |
+| `"cloud_apply"` | sí | `entity`, `targets`* |
+| `"entity_moved"` | sí | `entity`, `world`, `from`, `to_world`*, `to`* |
+| `"portal_touch"` | sí | `entity`, `world`, `pos`, `kind` |
 | `"portal_use"` | sí | `entity`, `from`, `to`*, `kind`?, `at`*?, `search_radius`*?, `creates`*?, `creation_radius`*? |
 
-`"entity_remove"` se carga, pero aún no se dispara nunca.
+`"entity_add"`, `"entity_remove"`, `"vehicle_move"` y `"portal_touch"` se disparan al acabar el tick, por lo que ocurrió en él. La entidad de `"entity_remove"` ya no está entonces, así que lee `body`. A diferencia de `"entity_spawn"`, `"entity_add"` también se dispara para lo que se carga con su chunk o viene de otra dimensión.
 
-`"entity_spawn"` se dispara cuando una entidad llega a un mundo, antes de que la vea ningún jugador y a tiempo de cambiarla mediante su identificador. Cancelarlo la deja fuera. En ese caso, una criatura que iba a convertirse en otra se queda como está, y el objeto usado para colocar la entidad no se gasta. Lo que se guarda o se genera con su chunk o viene de otra dimensión no lo dispara.
+`"entity_air"`, `"vehicle_move"`, `"portal_touch"` y `"player_exhaustion"` pueden dispararse en cada tick por cada entidad a la que afectan. Haz que estos manejadores sean rápidos.
+
+`"entity_spawn"` se dispara cuando una entidad llega a un mundo, antes de que la vea ningún jugador y a tiempo de cambiarla mediante su identificador. Cancelarlo la deja fuera. En ese caso, una criatura que iba a convertirse en otra se queda como está, y el objeto usado para colocar o lanzar la entidad no se gasta. Pon `spends` en false para que el jugador conserve lo que lanza. Lo que se guarda o se genera con su chunk o viene de otra dimensión no lo dispara.
 
 `"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` y `"hanging_break"` se disparan antes de que ocurra, así que cancelarlos lo deja todo como está. Lo mismo puede volver enseguida: una criatura que está en el fuego arde más tiempo en cada tick, y una que no puede tener un objetivo vuelve a buscar otro. Haz que estos manejadores sean rápidos.
 
@@ -528,7 +543,7 @@ Para guardar el progreso, configura `progression.Track` con una clave estable y 
 
 `"portal_use"` se dispara una vez cuando un jugador u otra entidad está a punto de atravesar un portal del Nether, un portal del End o una puerta de enlace del End, o cuando un jugador hace clic en uno en modo espectador. Ocurre antes de construir la salida, así que al cancelarlo no se crea ningún portal, plataforma del End ni salida de la puerta de enlace. Tras cancelarlo, un jugador que entró caminando debe salir del portal y esperar 10 ticks para volver a intentarlo. Las demás entidades deben quedarse fuera 300 ticks; las barcas, las vagonetas y los mobs que monta un jugador, 10, y los proyectiles, 2. Lo que monta una entidad viaja con ella sin un evento propio, también los jugadores. Para enviar al jugador a otro lugar, cancela y llama a `player_teleport`, que pone fin al viaje. Para otra entidad, cancela y llama a `entity_teleport`. Usa `"player_teleport"` con la causa `portal` si necesitas la salida exacta. No lo disparan los créditos finales ni los viajes que bloquea la regla `allow_entering_nether_using_portals`.
 
-Si un jugador cruza un portal del Nether o del End, un controlador también puede cambiar `to` y `at`. Un portal del Nether busca entonces allí una salida, y uno del End lleva al jugador a ese lugar exacto. Para una puerta de enlace, y para todo lo que no sea un jugador, el cambio devuelve `denied`.
+Un controlador también puede cambiar `to` y `at` cuando un jugador u otra entidad cruza un portal del Nether, y cuando un jugador cruza uno del End. Un portal del Nether busca entonces allí una salida, y uno del End lleva al jugador a ese lugar exacto. En los demás casos el cambio devuelve `denied`. A una entidad que no sea un jugador no se la puede llevar dentro del mundo en el que está, y se queda donde está.
 
 Los impactos, los daños, las curaciones y los viajes de entidades se disparan en el hilo del servidor, de uno en uno. Dentro de una región siguen el orden en que sus entidades ejecutan su tick. No dependas del orden entre regiones.
 
@@ -668,4 +683,4 @@ Un plugin recibe `"plugin_enabled"` cuando otro termina de cargarse después de 
 
 Una recarga confirmada envía `"plugin_disabled"` con `reload` en `reason` y después `"plugin_enabled"`. Una carga o sustitución rechazada no genera avisos de activación ni de recarga. Si un fallo desactiva un plugin, `budget` indica que agotó el tiempo o el combustible y `faults` indica un pánico o un estado de error. El aviso se entrega fuera de la llamada fallida, en el siguiente tick o antes de una recarga o del cierre. Los fallos de los oyentes esperan a que termine el aviso actual. El cierre definitivo sigue el orden inverso y solo notifica `unload` a quienes siguen activos. Una transferencia reversible no envía avisos de descarga.
 
-Se disparan hoy: `"advancement_criterion"`, `"advancement_done"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"creeper_charge"`, `"datapack_reload"`, `"deep_sleep"`, `"effect_apply"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"login_profile"`, `"menu_drag"`, `"menu_result"`, `"move_failed"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_transfer"`, `"player_use_item"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"recipe_discover"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"structure_grow"`, `"swap_hands"`, `"tab_complete"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"vehicle_damage"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`. El servidor aún no dispara los demás eventos.
+Se disparan hoy: `"advancement_criterion"`, `"advancement_done"`, `"arrow_pickup"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"creeper_charge"`, `"datapack_reload"`, `"deep_sleep"`, `"effect_apply"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"login_profile"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"move_failed"`, `"orb_pickup"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_transfer"`, `"player_use_item"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"recipe_discover"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"structure_grow"`, `"swap_hands"`, `"tab_complete"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"vehicle_damage"`, `"vehicle_move"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"world_unload"`, `"world_unload"`, `"xp_bottle"`. El servidor aún no dispara los demás eventos.

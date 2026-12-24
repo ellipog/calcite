@@ -11,7 +11,7 @@ module test.plugin_data_folder
 
 import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
 import plugin.bundle.{native_ext, target}
-import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS}
+import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS, space_of}
 import plugin.datapacks.{find_packs}
 import plugin.isolation.{Budget, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
@@ -52,11 +52,18 @@ fn gives(folders: mut DataFolders, ask: Ask, status: i32, words: str = "") -> An
     return got
 }
 
+// When the files whose time is set were last changed, in milliseconds since 1970: whole seconds, which every
+// disk keeps.
+const LONG_AGO: i64 = 1500000000000
+
+// When what's at a path was last changed, as its plugin is told.
+fn changed(folders: mut DataFolders, path: String) -> i64 { return gives(mut folders, Ask.Stat(path.copy()), STATUS_OK).stat!.modified }
+
 // Each thing a plugin can ask of `path`, moving something onto it too.
 fn every(path: String) -> List<Ask> {
     return [
         Ask.Read(path.copy()), Ask.Write(path.copy(), text("x")), Ask.Append(path.copy(), text("x")), Ask.Stat(path.copy()), Ask.List(path.copy()), Ask.Make(path.copy()),
-        Ask.Remove(path.copy()), Ask.Rename(path.copy(), "new"), Ask.Rename("mine", path.copy()),
+        Ask.Remove(path.copy()), Ask.Rename(path.copy(), "new"), Ask.Rename("mine", path.copy()), Ask.Space(path.copy()), Ask.SetModified(path.copy(), LONG_AGO),
     ]
 }
 
@@ -127,6 +134,8 @@ fn calls(dir: String) {
     _ = gives(mut f, Ask.Read("homes.yml"), STATUS_NOT_FOUND, "plugins/SetHome/homes.yml: not found")
     _ = gives(mut f, Ask.Write("homes.yml", text("x")), STATUS_NOT_FOUND)
     _ = gives(mut f, Ask.Append("homes.yml", text("x")), STATUS_NOT_FOUND)
+    check(space_of(gives(mut f, Ask.Space(""), STATUS_OK).data).total > 0, "the room for a folder that isn't there yet")
+    _ = gives(mut f, Ask.Space("homes.yml"), STATUS_NOT_FOUND)
     check(not exists(root), "a failed write made the folder")
     _ = gives(mut f, Ask.Make(""), 1)
     _ = gives(mut f, Ask.Make(""), 0)
@@ -189,6 +198,28 @@ fn calls(dir: String) {
     _ = gives(mut f, Ask.Rename("homes.yml.old", "homes.yml"), STATUS_DENIED, "read-only")
     set_mode(join(root, "homes.yml"), 0o644)!
 
+    // When something was last changed, which leaves what it holds alone.
+    let held = read_text(join(root, "homes.yml"))!
+    _ = gives(mut f, Ask.SetModified("homes.yml", LONG_AGO), STATUS_OK)
+    check(changed(mut f, "homes.yml") == LONG_AGO and metadata(join(root, "homes.yml"))!.modified.unix_ms == LONG_AGO, "a file's time: {changed(mut f, "homes.yml")}")
+    check(read_text(join(root, "homes.yml"))! == held, "setting a file's time changed it")
+    _ = gives(mut f, Ask.Make("timed"), 1)
+    _ = gives(mut f, Ask.SetModified("timed", LONG_AGO), STATUS_OK)
+    check(changed(mut f, "timed") == LONG_AGO, "a folder's time")
+    _ = gives(mut f, Ask.SetModified("none", LONG_AGO), STATUS_NOT_FOUND)
+    set_mode(join(root, "homes.yml"), 0o444)!
+    _ = gives(mut f, Ask.SetModified("homes.yml", LONG_AGO + 1000), STATUS_DENIED, "read-only")
+    set_mode(join(root, "homes.yml"), 0o644)!
+    check(changed(mut f, "homes.yml") == LONG_AGO, "a read-only file's time was set")
+    _ = gives(mut f, Ask.Remove("timed"), STATUS_OK)
+
+    // The disk's room, the same for all of the folder.
+    for path in ["", "homes.yml"] {
+        let s = space_of(gives(mut f, Ask.Space(String(path)), STATUS_OK).data)
+        check(s.total > 0 and s.usable > 0 and s.usable <= s.free and s.free <= s.total, "the room on `{path}`'s disk: {s}")
+    }
+    _ = gives(mut f, Ask.Space("none"), STATUS_NOT_FOUND)
+
     // A plugin with no folder has none, and names in any script are fine.
     check(f.run("other", Ask.Read("homes.yml")).status == STATUS_UNSUPPORTED, "a plugin with no data folder read one")
     _ = gives(mut f, Ask.Write("héjem 家.yml", text("ok")), STATUS_OK)
@@ -218,7 +249,7 @@ fn escapes(dir: String) {
         for ask in every(path) { _ = gives(mut f, ask, STATUS_DENIED) }
     }
     // The data folder itself can be looked at, and neither moved, removed nor written.
-    for ask in [Ask.Read(""), Ask.Write("", text("x")), Ask.Append("", text("x")), Ask.Remove(""), Ask.Rename("", "x"), Ask.Rename("mine", "")] { _ = gives(mut f, ask, STATUS_DENIED) }
+    for ask in [Ask.Read(""), Ask.Write("", text("x")), Ask.Append("", text("x")), Ask.Remove(""), Ask.Rename("", "x"), Ask.Rename("mine", ""), Ask.SetModified("", LONG_AGO)] { _ = gives(mut f, ask, STATUS_DENIED) }
     // Further down, it's a file like any other.
     _ = gives(mut f, Ask.Write("in/plugin.toml", text("x")), STATUS_OK)
     _ = gives(mut f, Ask.Remove("in/plugin.toml"), STATUS_OK)
@@ -230,12 +261,14 @@ fn escapes(dir: String) {
         println("no links here ({e}), skipping them")
         return
     }
+    let secret_time = metadata(join(plugins, "other/files/secret"))!.modified.unix_ms
     make_link(join(plugins, "other/files/secret"), join(root, "in/file"))!
     make_link(join(plugins, "made"), join(root, "nothing"))!
     let linked: List<String> = ["out", "out/files", "out/files/secret", "out/new", "in/file", "nothing", "nothing/x"]
     for path in linked {
         for ask in every(path) { _ = gives(mut f, ask, STATUS_DENIED, "a link") }
     }
+    check(metadata(join(plugins, "other/files/secret"))!.modified.unix_ms == secret_time, "a time was set through a link")
     // One where a write goes first is replaced, never written through.
     make_link(join(plugins, "other/files/secret"), join(root, ".calcite-tmp"))!
     _ = gives(mut f, Ask.Write("mine", text("still mine")), STATUS_OK)
@@ -243,7 +276,7 @@ fn escapes(dir: String) {
     // And the folder itself being one.
     make_link(join(plugins, "other"), join(plugins, "Linked"))!
     f.open("sethome", ["Linked"])
-    for ask in [Ask.Stat(""), Ask.List(""), Ask.Make(""), Ask.Read("files/secret"), Ask.Write("files/secret", text("x"))] {
+    for ask in [Ask.Stat(""), Ask.List(""), Ask.Make(""), Ask.Read("files/secret"), Ask.Write("files/secret", text("x")), Ask.Space(""), Ask.SetModified("files/secret", LONG_AGO)] {
         let got = f.run("sethome", ask)
         check(got.status == STATUS_DENIED and got.why.contains("a link"), "a linked data folder: {got.status} {got.why}")
     }
@@ -393,6 +426,40 @@ fn holding(dir: String) {
     let want = "config.yml=v2+ made/ made/in/ made/in/c=C moved/ moved/a=A moved/deep/ moved/deep/b=B new.log=n old=now a file swap/ swap/in=I"
     check(tree(root) == want, "what was held, written: {tree(root)}")
 
+    // Times that are set wait too: of a file on the disk, of one that's held, of one that's moved, and of a folder
+    // that something was written in before.
+    let was = metadata(join(root, "new.log"))!.modified.unix_ms
+    for keeps in [false, true] {
+        var f = folders_in(plugins)
+        f.hold()
+        _ = gives(mut f, Ask.SetModified("new.log", LONG_AGO), STATUS_OK)
+        _ = gives(mut f, Ask.Write("config.yml", text("v2+")), STATUS_OK)
+        _ = gives(mut f, Ask.SetModified("config.yml", LONG_AGO + 1000), STATUS_OK)
+        _ = gives(mut f, Ask.SetModified("old", LONG_AGO + 2000), STATUS_OK)
+        _ = gives(mut f, Ask.Rename("old", "older"), STATUS_OK)
+        _ = gives(mut f, Ask.Write("made/in/c", text("C")), STATUS_OK)
+        _ = gives(mut f, Ask.SetModified("made/in", LONG_AGO + 3000), STATUS_OK)
+        _ = gives(mut f, Ask.SetModified("old", LONG_AGO), STATUS_NOT_FOUND)
+        check(changed(mut f, "new.log") == LONG_AGO and changed(mut f, "config.yml") == LONG_AGO + 1000 and changed(mut f, "older") == LONG_AGO + 2000, "the times held")
+        check(metadata(join(root, "new.log"))!.modified.unix_ms == was, "a held time reached the disk")
+        // Writing it again is a change of its own, and one of its folder's.
+        _ = gives(mut f, Ask.SetModified("swap", LONG_AGO), STATUS_OK)
+        _ = gives(mut f, Ask.SetModified("swap/in", LONG_AGO), STATUS_OK)
+        _ = gives(mut f, Ask.Write("swap/in", text("I")), STATUS_OK)
+        check(changed(mut f, "swap/in") > LONG_AGO and changed(mut f, "swap") > LONG_AGO, "a write kept a time that was set before it")
+        if not keeps {
+            f.forget()
+            check(changed(mut f, "new.log") == was, "a dropped time reached the disk")
+            continue
+        }
+        let late = f.release()
+        check(late.is_empty(), "times were lost: {late}")
+        for (name, ms) in [("new.log", LONG_AGO), ("config.yml", LONG_AGO + 1000), ("older", LONG_AGO + 2000), ("made/in", LONG_AGO + 3000)] {
+            check(metadata(join(root, name))!.modified.unix_ms == ms, "the time of {name}, written: {metadata(join(root, name))!.modified.unix_ms}")
+        }
+        check(metadata(join(root, "swap/in"))!.modified.unix_ms > LONG_AGO, "a write's own time")
+    }
+
     // What can't be written once it's let go is said, and what may wait has a limit.
     var f = folders_in(plugins)
     f.begin_load("sethome")
@@ -525,7 +592,7 @@ fn taped(dir: String) {
     make_dir_all(plugins)!
     var f = folders_in(plugins)
     f.tape = PlayerFileTape { recording: true }
-    let script: List<Ask> = [Ask.Make(""), Ask.Read("a"), Ask.Write("a", text("1")), Ask.Append("a", text("2")), Ask.Read("a"), Ask.Stat("a"), Ask.List(""), Ask.Read("../x"), Ask.Rename("a", "b"), Ask.Remove("b"), Ask.Remove("b")]
+    let script: List<Ask> = [Ask.Make(""), Ask.Read("a"), Ask.Write("a", text("1")), Ask.Append("a", text("2")), Ask.Read("a"), Ask.SetModified("a", LONG_AGO), Ask.Stat("a"), Ask.Space("a"), Ask.List(""), Ask.Read("../x"), Ask.Rename("a", "b"), Ask.Remove("b"), Ask.Remove("b")]
     var came = List<String>()
     for ask in script { came.push("{f.run("sethome", ask)}") }
     check(f.tape.kept.len() == script.len() - 1, "a path no disk decides is kept: {f.tape.kept.len()}")
@@ -545,6 +612,8 @@ fn taped(dir: String) {
     other.tape = PlayerFileTape { replay: some(kept[2..3].copy()) }
     check((other.problem() ?? "").contains("did not make"), "a call the replay didn't make")
     check(other.run("sethome", Ask.Write("a", text("9"))).status == STATUS_OK and (other.problem() ?? "").contains("other bytes"), "a write of other bytes")
+    other.tape = PlayerFileTape { replay: some(kept[5..6].copy()) }
+    check(other.run("sethome", Ask.SetModified("a", LONG_AGO + 1)).status == STATUS_OK and (other.problem() ?? "").contains("set_modified"), "another time: {other.problem()}")
     other.tape = PlayerFileTape {}
     check(other.run("sethome", Ask.Make("")).status == STATUS_IO_ERROR and list(plugins)! == [String("SetHome")], "a replay with nothing recorded used the disk")
 }
@@ -570,6 +639,8 @@ fn several(dir: String) {
     check(f.folded("both") == [String("vault"), "shop.x"] and f.folded("other").is_empty(), "the folders in small letters")
 
     did(mut f, Ask.Stat("Vault"), STATUS_NOT_FOUND, "plugins/Vault: not found")
+    check(space_of(f.run("both", Ask.Space("Vault")).data).total > 0, "the room for one that isn't there yet")
+    did(mut f, Ask.Space("Vault/x"), STATUS_NOT_FOUND, "plugins/Vault/x: not found")
     did(mut f, Ask.Write("Vault/config.yml", text("v")), STATUS_NOT_FOUND, "")
     did(mut f, Ask.Make("Vault"), 1, "")
     did(mut f, Ask.Make("Shop.X/data"), 1, "")
@@ -584,14 +655,14 @@ fn several(dir: String) {
     }
     for path in ["Vault/plugin.toml", "Shop.X/PLUGIN.toml", "Vault/.calcite-tmp", "Vault/a/.calcite-tmp"] { did(mut f, Ask.Write(String(path), text("x")), STATUS_DENIED, "keeps for itself") }
     did(mut f, Ask.Write("Shop.X/data/plugin.toml", text("x")), STATUS_OK, "")
-    for ask in [Ask.Remove("Vault"), Ask.Rename("Vault", "Shop.X/in"), Ask.Rename("Shop.X/data", "Vault"), Ask.Write("Vault", text("x")), Ask.Read("Vault"), Ask.Append("Vault", text("x"))] {
+    for ask in [Ask.Remove("Vault"), Ask.SetModified("Vault", LONG_AGO), Ask.Rename("Vault", "Shop.X/in"), Ask.Rename("Shop.X/data", "Vault"), Ask.Write("Vault", text("x")), Ask.Read("Vault"), Ask.Append("Vault", text("x"))] {
         did(mut f, ask, STATUS_DENIED, "not a path in the data folder")
     }
     check(read_text(join(plugins, "Other/secret"))! == some(String("theirs")), "another plugin's file")
     // One of them may not be a link, as when it's the only one.
     make_link(join(plugins, "Other"), join(plugins, "Linked"))!
     f.open("link", ["Linked", "Vault"], true)
-    for ask in [Ask.Stat("Linked"), Ask.Read("Linked/secret"), Ask.Write("Linked/new", text("x"))] {
+    for ask in [Ask.Stat("Linked"), Ask.Read("Linked/secret"), Ask.Write("Linked/new", text("x")), Ask.Space("Linked"), Ask.SetModified("Linked/secret", LONG_AGO)] {
         let got = f.run("link", ask)
         check(got.status == STATUS_DENIED and got.why.starts_with("plugins/Linked: a link"), "a linked data folder: {got.status} {got.why}")
     }
@@ -626,7 +697,7 @@ fn several(dir: String) {
 // answers with a line for each: its status, then what it read or why it failed. `on_load` counts
 // its loads in `loads`, and fails where the folder holds `refuse`.
 const GUEST: str = #"
-import calcite.{DataFolderStat}
+import calcite.{DataFolderSpace, DataFolderStat}
 import calcite.abi
 
 fn last(ctx: u64) -> String {
@@ -643,8 +714,13 @@ fn act(ctx: u64, line: String) -> String {
     let more = parts[2].copy()
     var out = List<u8>()
     let op = parts[0].copy()
-    let status = if op == "read" { abi.data_folder_read(ctx, path, mut out) } else if op == "write" { abi.data_folder_write(ctx, path, more.to_bytes()) } else if op == "append" { abi.data_folder_append(ctx, path, more.to_bytes()) } else if op == "stat" { abi.data_folder_stat(ctx, path, mut out) } else if op == "list" { abi.data_folder_list(ctx, path, mut out) } else if op == "make" { abi.data_folder_make(ctx, path) } else if op == "remove" { abi.data_folder_remove(ctx, path) } else if op == "rename" { abi.data_folder_rename(ctx, path, more) } else { abi.log(ctx, 2, more) }
+    let status = if op == "read" { abi.data_folder_read(ctx, path, mut out) } else if op == "write" { abi.data_folder_write(ctx, path, more.to_bytes()) } else if op == "append" { abi.data_folder_append(ctx, path, more.to_bytes()) } else if op == "stat" { abi.data_folder_stat(ctx, path, mut out) } else if op == "list" { abi.data_folder_list(ctx, path, mut out) } else if op == "make" { abi.data_folder_make(ctx, path) } else if op == "remove" { abi.data_folder_remove(ctx, path) } else if op == "rename" { abi.data_folder_rename(ctx, path, more) } else if op == "space" { abi.data_folder_space(ctx, path, mut out) } else if op == "touch" { abi.data_folder_set_modified(ctx, path, i64.parse(more) ?? 0) } else if op == "when" { abi.data_folder_stat(ctx, path, mut out) } else { abi.log(ctx, 2, more) }
     if status < 0 { return "{status} {last(ctx)}" }
+    if op == "when" { return "{DataFolderStat.read(out, 0).modified}" }
+    if op == "space" {
+        let s = DataFolderSpace.read(out, 0)
+        return if s.total > 0 and s.usable > 0 and s.usable <= s.free and s.free <= s.total { "room" } else { "{s.total} {s.free} {s.usable}" }
+    }
     if op == "stat" {
         let s = DataFolderStat.read(out, 0)
         return "{s.kind} {s.size}"
@@ -765,6 +841,7 @@ fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
     }
     // Each kind of failure, with words for Java's `getMessage`.
     answers(mut host, "converted", "read|none.yml|\nread|../converted.calcite|\nread|players|\nmake|a/b|\nmake|a/b|", "-9 plugins/SetHome/none.yml: not found\n-10 plugins/SetHome/../converted.calcite: not a path in the data folder\n-17 plugins/SetHome/players: is a directory\n1\n0")
+    answers(mut host, "converted", "touch|homes.yml|1500000000000\nwhen|homes.yml|\ntouch|none|1\ntouch|../converted.calcite|1\nspace||\nspace|homes.yml|\nspace|..|", "0\n1500000000000\n-9 plugins/SetHome/none: not found\n-10 plugins/SetHome/../converted.calcite: not a path in the data folder\nroom\nroom\n-10 plugins/SetHome/..: not a path in the data folder")
     // More than an SDK's first buffer holds.
     write(join(root, "long"), filled(300000, 65))!
     answers(mut host, "converted", "read|long|\nremove|long|\nrename|homes.yml|homes.old|\nread|homes.old|", "300000 bytes\n0\n0\nsteve: 1,2,3")

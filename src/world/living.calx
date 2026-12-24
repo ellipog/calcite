@@ -424,6 +424,12 @@ pub enum Shown {
     /// An item that has lain there long enough, which its level takes away unless plugins have it
     /// stay (CAL-2835).
     Ended
+    /// The air a living one had and has now, which plugins may change back or to something else; where a mob
+    /// that teleported by itself was; and two items of which one joins the other unless plugins mind
+    /// (CAL-2835).
+    Air((i32, i32))
+    Jumped((f64, f64, f64))
+    Merging((i32, i32))
     /// An unpowered arrow-activatable button an entity went into, at its place, which its level
     /// checks for arrows in its shape bounds (CAL-159, CAL-1438).
     Pressed((i32, i32, i32))
@@ -2265,6 +2271,12 @@ pub struct Living {
     /// `lastHurtByPlayerMemoryTime`; the living entity that last hurt it, by UUID, and its tick
     /// count then, `lastHurtByMob` and `lastHurtByMobTimestamp`; and whether it's died, `dead`.
     pub damage_cooldown: i32 = 0
+    /// The ticks a full hit starts that cooldown with, 20 unless a plugin says so, and whether one has
+    /// it push nobody and be pushed by nobody (CAL-2835).
+    pub most_unhurt: i32 = 20
+    pub no_collide: bool = false
+    /// Whether plugins are to be asked as its air changes, `entity_air` (CAL-2835).
+    pub asks_air: bool = false
     pub last_hurt: f32 = 0.0f32
     pub last_damage: Damage? = none
     pub last_damage_tags: u32 = 0
@@ -3249,7 +3261,7 @@ impl Living {
         if blocks.combat_asks(self.kind, COMBAT_COOLDOWN) {
             if let answer = blocks.combat_cooldown(self.victim(), d, types, damage, self.last_hurt, self.damage_cooldown) { return answer }
         }
-        return cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN))
+        return cooldown_rule(damage, self.last_hurt, self.damage_cooldown, types.is(d.kind, BYPASSES_COOLDOWN), self.most_unhurt)
     }
 
     /// The hit of `amount` by `d` of `types` on this, the mob at `mob`, as plugins' `entity_damage`
@@ -3944,8 +3956,9 @@ impl Living {
     /// `WaterAnimal.handleAirSupply` after its base tick (CAL-178), `before` its air as that
     /// began: alive and out of water, that less 1, and at -20, 0 and whether it drowns; else
     /// 300.
-    pub fn water_animal_air(mut self, before: i32) -> bool {
+    pub fn water_animal_air(mut self, before: i32, heard: usize) -> bool {
         if self.alive() and not self.body.in_water {
+            self.breath_told(before, before - 1, heard)
             self.set_air(before - 1)
             if self.air() <= -20 {
                 self.set_air(0)
@@ -3953,6 +3966,7 @@ impl Living {
             }
             return false
         }
+        self.breath_told(before, 300, heard)
         self.set_air(300)
         return false
     }
@@ -4220,6 +4234,7 @@ impl Living {
                 let now = self.air()
                 // An iron golem's never less, `IronGolem.decreaseAirSupply` (CAL-201).
                 let breath = if self.keeps_air { now } else { self.less_air(lf, now) }
+                self.breath_told(now, breath, heard)
                 self.set_air(breath)
                 if self.air() <= -20 {
                     self.set_air(0)
@@ -4227,14 +4242,21 @@ impl Living {
                     return true
                 }
             } else if self.air() < self.max_air and refills {
-                let more = self.more_air()
+                let (now, more) = (self.air(), self.more_air())
+                self.breath_told(now, more, heard)
                 self.set_air(more)
             }
         } else if self.air() < self.max_air {
-            let more = self.more_air()
+            let (now, more) = (self.air(), self.more_air())
+            self.breath_told(now, more, heard)
             self.set_air(more)
         }
         return false
+    }
+
+    // Its air goes from `had` to `to`: its level asks plugins of it (CAL-2835).
+    fn breath_told(mut self, had: i32, to: i32, heard: usize) {
+        if self.asks_air and had != to { self.show(Shown.Air((had, to)), heard) }
     }
 
     // `increaseAirSupply`: 4 more, up to its most, or a dolphin's whole at once (CAL-201).
@@ -6954,6 +6976,10 @@ pub struct ArmorStand {
     /// `disabledSlots`, kept for its save.
     pub invisible: bool = false
     pub disabled_slots: i32 = 0
+    /// Whether a plugin keeps it where it is, and whether one has it do nothing at all in its tick but
+    /// show what it wears (CAL-2835).
+    pub no_moves: bool = false
+    pub no_ticks: bool = false
     /// The game time it was last hit, `lastHit`, which isn't saved (D441).
     pub last_hit: i64 = 0i64
     // Its swing, `swingState`: its ticks, and its length, -1 for none under way (CAL-165).
@@ -7086,7 +7112,7 @@ impl ArmorStand {
 
     /// `hasPhysics`: neither a marker nor without gravity.
     pub fn has_physics(self) -> bool {
-        return not self.marker() and not self.living.data.flag(NO_GRAVITY)
+        return not self.marker() and not self.living.data.flag(NO_GRAVITY) and not self.no_moves
     }
 
     // A flag set or cleared, and its size made again where that changed it, as
@@ -7565,6 +7591,14 @@ impl ArmorStand {
         self.living.base_tick_after(lf, sounds.len(), players)
         self.living.arrows_tick()
         self.tick_ai_step(lf, f, m, t, blocks, items, fast_lava, mut sounds)
+    }
+
+    /// All of its tick where a plugin has it do nothing: what it wears shown (CAL-2835).
+    pub fn tick_still<W: Wearing>(mut self, lf: LivingFacts, items: W, heard: usize) {
+        self.living.moved_heard = none
+        self.living.sync_tags(lf)
+        self.living.detect_equipment(items, heard)
+        self.living.refresh_body(lf)
     }
 
     /// The rest of `tick_on` from `detect_equipment` onward, once any enchantment equipment changes
@@ -8298,12 +8332,13 @@ pub const HIT_FULL: u32 = 2
 /// Vanilla's damage cooldown rule, `hurtServer`'s `invulnerableTime > 10.0F` (CAL-2186): what a hit
 /// of `damage` does where `cooldown` ticks are left of the cooldown the hit of `last_hurt` began,
 /// unless its damage type bypasses it, `bypasses`, a `HIT_*`; and for a full hit the cooldown it
-/// starts, 0 otherwise.
-pub fn cooldown_rule(damage: f32, last_hurt: f32, cooldown: i32, bypasses: bool) -> (u32, i32) {
-    if cooldown > 10 and not bypasses {
+/// starts, 0 otherwise. A full hit starts one of `most` ticks, and one that's no harder does nothing
+/// for the first half of it (CAL-2835).
+pub fn cooldown_rule(damage: f32, last_hurt: f32, cooldown: i32, bypasses: bool, most: i32 = 20) -> (u32, i32) {
+    if i64(cooldown) * 2 > i64(most) and not bypasses {
         return (if damage <= last_hurt { HIT_IGNORE } else { HIT_EXCESS }, 0)
     }
-    return (HIT_FULL, 20)
+    return (HIT_FULL, most)
 }
 
 /// What pushes a living entity, the ABI's `KnockbackKind` (CAL-2187): a hurt's own knockback, an
