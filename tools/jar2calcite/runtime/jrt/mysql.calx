@@ -1,7 +1,7 @@
 module jrt.mysql
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
+import jrt.classes.{MYSQL_BLOB, MYSQL_CANCELLED, MYSQL_TIMEOUT, CJ_CLOSED_EXCEPTION, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
 import jrt.data.{Data}
 import jrt.game.{plugin_of}
@@ -27,7 +27,7 @@ import jrt.waits.{OPEN_FRAME, STOP_FRAME, TALK_FRAME, WAIT_FRAME}
 // where the driver on Paper would encrypt is up to where the server is: see `Talk.greeted`.
 
 // A connection's references: the address it was given, its properties, its database's name, why it's over,
-// once it is, and two that hardly a plugin asks for.
+// once it is, two that hardly a plugin asks for, the statement it answers, and what closed it.
 const ADDRESS: usize = 0
 const INFO: usize = 1
 const CATALOG: usize = 2
@@ -37,6 +37,8 @@ pub const CLIENT: usize = 4
 pub const TYPES: usize = 5
 /// The statement whose question the server answers now, or null.
 pub const RUNS: usize = 6
+/// The loss that closed it, or null.
+const CLOSED_BY: usize = 7
 // Its numbers: the socket's at the host, whether it's closed, whether each statement is a transaction of its
 // own, whether it only reads, how long it waits for an answer, how many savepoints it has made, when
 // something last went out and came in, whether something came that nobody has looked at yet, how long it waits
@@ -63,6 +65,8 @@ const SERVER: usize = 16
 // When the time of the question it answers is up, or 0, and why the server was told to stop with it.
 const RUNS_UNTIL: usize = 17
 const STOPPED: usize = 18
+// Whether the line is gone, which the next question finds out: only that one closes it.
+const IS_CUT: usize = 19
 
 /// By the statement's own limit, or by `cancel`.
 const BY_LIMIT: i32 = 1
@@ -462,6 +466,9 @@ fn answer(vm: mut Vm, c: Ref, s: Ref, what: Question) ! Thrown {
             ok(_) => try is_open(mut vm, c),
             err(e) => fail vm.leave(e, TALK_FRAME, [], [stage]),
         }
+        if vm.peek_i(c, IS_CUT) != 0 {
+            fail lost(mut vm, c, IOEXCEPTION, "Socket is closed.")
+        }
         stage = if vm.peek_i(c, IS_LOST) != 0 { OPENS } else { stage }
     }
     if stage == OPENS {
@@ -556,7 +563,7 @@ fn is_idle(vm: mut Vm, c: Ref, _n: i64) -> bool {
     if vm.peek_i(c, IS_OPENING) != 0 {
         return false
     }
-    if vm.peek_i(c, IS_LOST) != 0 {
+    if vm.peek_i(c, IS_LOST) != 0 or vm.peek_i(c, IS_CUT) != 0 {
         return true
     }
     if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
@@ -728,8 +735,8 @@ fn over(vm: mut Vm, c: Ref) -> Thrown {
     return lost(mut vm, c, CONNECT_EXCEPTION, if why == "closed" { "Connection refused" } else { why })
 }
 
-// A connection that ended is closed, unless it comes back. While it's being opened it's `open` that knows what
-// becomes of it.
+// A connection that ended is closed by the next question, as Paper's is, unless it comes back. While it's being
+// opened it's `open` that knows what becomes of it.
 fn gone(vm: mut Vm, c: Ref) {
     vm.host.socket_close(vm.peek_l(c, SOCKET))
     if vm.peek_i(c, IS_OPENING) != 0 {
@@ -737,7 +744,8 @@ fn gone(vm: mut Vm, c: Ref) {
     }
     let back = vm.peek_i(c, COMES_BACK)
     let is_kept = back == ALWAYS_COMES_BACK or (back != STAYS_LOST and vm.peek_i(c, COMMITS) != 0)
-    vm.put_i(c, if is_kept { IS_LOST } else { IS_CLOSED }, 1)
+    let is_cut = vm.peek_i(c, IS_CUT) != 0
+    vm.put_i(c, if is_kept { IS_LOST } else if is_cut { IS_CLOSED } else { IS_CUT }, 1)
 }
 
 // The connection is gone, with what it says of when it last did anything.
@@ -755,6 +763,9 @@ fn lost(vm: mut Vm, c: Ref, class: i32, why: String) -> Thrown {
     let socket_error = vm.caught(raised)
     let inner = vm.new_object(CJ_COMMUNICATIONS_EXCEPTION)
     init_both(mut vm, inner, message, socket_error)
+    if vm.peek_i(c, IS_CLOSED) != 0 and vm.peek_r(c, CLOSED_BY) == NULL {
+        vm.put_r(c, CLOSED_BY, inner)
+    }
     let outer = vm.new_object(MYSQL_COMMUNICATIONS_EXCEPTION)
     let state = vm.new_text(LINK_FAILED)
     init_code_cause(mut vm, outer, message, state, 0, inner)
@@ -806,7 +817,14 @@ fn refused(vm: mut Vm, f: Failure) -> Thrown {
 pub fn is_open(vm: mut Vm, c: Ref) ! Thrown {
     try vm.not_null(c)
     if vm.peek_i(c, IS_CLOSED) != 0 and not vm.goes_on() {
-        fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "No operations allowed after connection closed.", NOT_OPEN)
+        let words = vm.new_text("No operations allowed after connection closed.")
+        let inner = vm.new_object(CJ_CLOSED_EXCEPTION)
+        let why = vm.peek_r(c, CLOSED_BY)
+        init_both(mut vm, inner, words, why)
+        let e = vm.new_object(SQLNON_TRANSIENT_CONNECTION_EXCEPTION)
+        let state = vm.new_text(NOT_OPEN)
+        init_code_cause(mut vm, e, words, state, 0, inner)
+        fail Thrown.Ex(e)
     }
 }
 
