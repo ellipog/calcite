@@ -268,6 +268,8 @@ Serveren styrer `"calcite:item"` i `custom_data`. `registry_register` avviser en
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
 
+En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

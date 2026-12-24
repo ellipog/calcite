@@ -257,3 +257,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Compuesto NBT con hasta 32 ID y 16 líneas por ID, 256 bytes UTF-8 por línea y 8192 bytes en total. Una lista vacía oculta la descripción. Envía cero bytes para borrar los cambios. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## crafting_transfer
+
+Mueve los objetos del cliente a la mesa de trabajo abierta en una transacción atómica. Se llama desde un manejador de cargas en juego. Solo utiliza los nueve espacios de entrada y los 36 del inventario principal. Un traslado completo actualiza ambos inventarios y el resultado. Si se indica un canal de respuesta del plugin, la respuesta añade 1 si se aplicó o 0 si se rechazó.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.23 | net | `world_write` | `modded_clients` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `moves` | `bytes` | De 1 a 45 grupos de tres bytes: origen (1 a 45), destino (1 a 9) y cantidad positiva por conjunto. |
+| `use_max` | `bool` | Coloca el mayor número posible de conjuntos completos. |
+| `reply` | `str` | Canal de juego opcional para la respuesta. |
+| `reply_prefix` | `bytes` | Hasta 128 bytes antes del resultado. Vacío si no hay canal. |
+
+Devuelve 0 si la operación se completa correctamente.

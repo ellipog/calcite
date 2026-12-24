@@ -66,3 +66,21 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON de pacote de dados com até 8192 bytes. Resultados e ingredientes da grade aceitam itens do jogo ou itens baseados neles que o plugin já registrou. Na grade, `{item, components}` exige correspondência exata de cada componente indicado, incluindo os valores padrão do item. Essas receitas ficam fora do livro de receitas. Resultados e verificações na grade aceitam nomes, descrição, modelo de item, dados de modelo personalizados, `minecraft:potion_contents` e `minecraft:potion_duration_scale` (ponto flutuante de 0 a 64). Uma poção pode combinar uma base do jogo com até 32 efeitos personalizados (1–1000000 ticks, amplificador de 0 a 255). As estações aceitam como entrada IDs do jogo ou listas não vazias de IDs. O cozimento e o cortador de pedras usam um único `ingredient`. O cozimento exige `cookingtime` (1–32767 ticks). O campo opcional `experience` aceita de 0 a 32767 e deve ser 0 em fogueiras. Na fabricação de poções, `input` e `reagent` são objetos com `item` e o filtro opcional `potion_contents.potions` para poções base. `output` gera um item por frasco compatível. A ferraria exige `base`, aceita `template` e `addition` opcionais e gera um único item em `result`. A transmutação recebe IDs do jogo ou listas sem sobreposição para `input` e `material`. Copia as alterações de componentes da entrada para um único `result` distinto do jogo, sem sobrescrever componentes. `material_count` fixa de 1 a 8 espaços, com padrão 1. Na fermentação, filtre `potion_contents.effects` com `contains`, `count` e `size`. Cada teste associa IDs de efeitos a intervalos opcionais de `duration` e `amplifier` e aos booleanos `ambient` e `visible`. Cada lista e teste aceita de 1 a 32 entradas. Se indicar `potions` e `effects`, ambos devem corresponder. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## recipe_stream
+
+Codifica as receitas ativas para clientes com mods. Inclui as receitas dos pacotes carregados e as declarações de plugins representáveis por um codec de rede vanilla compatível. Omite receitas exclusivas de um provedor e receitas com condições específicas do Calcite. Retorna `wrong_phase` se as receitas ainda não estiverem prontas e `budget_exceeded` se o resultado exceder 1 MiB.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `serializers` | `str` | IDs com namespace dos serializadores compatíveis com o cliente, separados por espaços. Limite de 32 KiB. |
+
+Resultado: `bytes`. A quantidade de grupos como VarInt. Cada grupo contém o ID do serializador, a quantidade de receitas como VarInt e, para cada receita, seu ID e o corpo do codec de rede vanilla.

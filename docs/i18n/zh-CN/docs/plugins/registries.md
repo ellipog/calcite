@@ -268,6 +268,8 @@ fn wisp_hurt(ctx: RegionCtx, call: EntityHurtCall) -> bool ! AbiError {
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
 
+为模组客户端同步配方的插件可以在配方表就绪后调用 `recipe_stream`，并传入客户端声明支持的序列化器 ID。该调用使用原版网络编解码器编码当前启用的配方，包括兼容的插件声明。发送时机和通道由插件决定。
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

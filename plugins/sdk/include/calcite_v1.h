@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 22u
-#define CALCITE_V1_ABI_VERSION 0x10016u
-#define CALCITE_V1_FN_COUNT 422u
+#define CALCITE_V1_ABI_MINOR 23u
+#define CALCITE_V1_ABI_VERSION 0x10017u
+#define CALCITE_V1_FN_COUNT 424u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2242,6 +2242,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_block_placed)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* stack_ptr, size_t stack_len);
     int32_t (*pack_registry_send)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* folder_ptr, size_t folder_len);
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+    int32_t (*recipe_stream)(void* host, uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*crafting_transfer)(void* host, uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4153,6 +4155,20 @@ CALCITE_V1_IMPORT("pack_registry_send") int32_t calcite_v1_pack_registry_send(ui
  * needn't be loaded. (ID 421)
  */
 CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
+/* Encodes recipes from the active table for modded clients. It includes recipes from loaded packs
+ * and plugin declarations that a supported vanilla stream codec can represent. Provider-only
+ * recipes and recipes with Calcite-only predicates are omitted. Returns `wrong_phase` before
+ * recipes are ready and `budget_exceeded` if the result exceeds 1 MiB. (ID 422)
+ */
+CALCITE_V1_IMPORT("recipe_stream") int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+/* Queues an atomic transfer of the current client's items into its open vanilla crafting table.
+ * Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots
+ * participate. Only successful complete placements change the inventories. The server recomputes
+ * the result and sends the menu changes. When a reply channel is supplied, the server appends a
+ * byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
+ * (ID 423)
+ */
+CALCITE_V1_IMPORT("crafting_transfer") int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

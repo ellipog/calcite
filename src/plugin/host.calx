@@ -58,7 +58,7 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
-import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
+import plugin.net_hooks.{CraftingTransfer, Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
@@ -69,6 +69,7 @@ import plugin.thread_clock.{call_begins_ns, call_time_since}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServerFacts, ServiceHost, field_fits, valid_console_line}
 import plugin.crafting.{RecipeReader}
+import plugin.recipes.{RecipeWire}
 import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
@@ -1975,6 +1976,7 @@ pub struct Bindings {
     pub check_reload: bool = false
     pub append_reload: bool = false
     pub vanilla: Shared<Registries>?
+    pub recipe_wire: Shared<RecipeWire>? = none
     text_codecs: Shared<ItemCodecs>? = none
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
     /// `block_state_name` read once loading is over (CAL-2140).
@@ -7909,6 +7911,17 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn recipe_stream(mut self, ctx: CtxToken, serializers: String, out: mut List<u8>) -> i32 {
+        if serializers.len() > 32768 { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let available = s.value.bindings!.recipe_wire.copy()
+        unsafe { _ = s.into_ptr() }
+        let wire = available else return STATUS_WRONG_PHASE
+        let encoded = wire.value.encode(serializers.split(" ")) else return STATUS_BUDGET_EXCEEDED
+        out.extend(encoded)
+        return STATUS_OK
+    }
+
     fn recipe_register(mut self, ctx: CtxToken, name: String, definition: String) -> i32 {
         var s = unsafe { state_at(self.state) }
         let need = s.value.id.len() + name.len() * 2 + definition.len() + 8192
@@ -8266,6 +8279,38 @@ impl HostV1 for CoreHost {
             status = if s.value.reserve(registry.len() + folder.len()) { e.value.actions.send_registry(id.to_string(), folder) } else { STATUS_BUDGET_EXCEEDED }
         }
         return leave(s, e, status)
+    }
+
+    fn crafting_transfer(mut self, ctx: CtxToken, moves: List<u8>, use_max: bool, reply: String, reply_prefix: List<u8>) -> i32 {
+        if moves.is_empty() or moves.len() > 135 or moves.len() % 3 != 0 or reply_prefix.len() > 128 {
+            return STATUS_BAD_ARGUMENT
+        }
+        var s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings {
+            if b.net.kind != CALL_KIND_MESSAGE or b.net.state != PROTOCOL_STATE_PLAY or b.lent or b.serving {
+                STATUS_WRONG_PHASE
+            } else if reply.is_empty() {
+                if reply_prefix.is_empty() { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+            } else if let channel = b.hooks.value.channel(reply) {
+                if channel.plugin != b.plugin { STATUS_DENIED }
+                else if channel.states & (1u32 << PROTOCOL_STATE_PLAY) == 0 { STATUS_WRONG_PHASE }
+                else { STATUS_OK }
+            } else { STATUS_NOT_FOUND }
+        } else { STATUS_WRONG_PHASE }
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        var e = s.value.changes()
+        var already_queued = false
+        for op in e.value.actions.frame_ops {
+            if let FrameOp.CraftingTransfer(_) = op { already_queued = true }
+        }
+        if already_queued { return leave(s, e, STATUS_CONFLICT) }
+        e.value.actions.frame_ops.push(FrameOp.CraftingTransfer(CraftingTransfer {
+            moves: moves.copy(), use_max: use_max, reply: reply.copy(), reply_prefix: reply_prefix.copy(),
+        }))
+        return leave(s, e, STATUS_OK)
     }
 
     fn custom_payload_channel(mut self, ctx: CtxToken, out: mut String) -> i32 {

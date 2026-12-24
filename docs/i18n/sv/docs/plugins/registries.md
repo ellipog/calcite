@@ -268,6 +268,8 @@ En utmatare släpper ett föremål från en plugin, vad den än gör med `base`,
 
 `recipe_register(name, definition)` lägger till ett recept medan pluginen laddas. `definition` är JSON-text i samma form som ett datapaketsrecept har, med en fullständig `type`. Anropet kräver `registries`.
 
+En plugin som synkroniserar recept till klienter med moddar kan anropa `recipe_stream` när recepttabellen är klar. Ange de serialiserar-ID:n som klienten har annonserat. Anropet kodar aktiva recept och kompatibla plugindeklarationer med vanillas nätverkskodekar. Pluginen väljer när och på vilken kanal data skickas.
+
 ```calx
 import calcite.{AbiError, GlobalCtx}
 import calcite.attrs.{plugin}

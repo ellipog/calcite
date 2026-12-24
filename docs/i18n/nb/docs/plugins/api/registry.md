@@ -66,3 +66,21 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON i datapack-format, opptil 8192 byte. Resultater og ingredienser i rutenettet kan bruke innebygde items eller varianter som pluginen allerede har registrert med et innebygd item som grunnlag. I rutenettet krever `{item, components}` nøyaktig samsvar for hver angitt komponent, også når itemets standardverdi gjelder. Slike oppskrifter vises ikke i oppskriftsboken. Resultater og kontroller i rutenettet støtter navn, beskrivelse, item-modell, egendefinerte modelldata, `minecraft:potion_contents` og `minecraft:potion_duration_scale` (flyttall 0–64). En eliksir kan kombinere en innebygd grunneliksir og opptil 32 egendefinerte effekter (1–1000000 tick, forsterker 0–255). Stasjoner tar innebygde ID-er eller ikke-tomme lister med slike ID-er. Varmebehandling og steinhogging bruker ett `ingredient`. Varmebehandling krever `cookingtime` (1–32767 tick). Valgfri `experience` kan være 0–32767, men må være 0 for leirbål. Ved brygging er `input` og `reagent` objekter med `item` og et valgfritt filter for grunneliksirer i `potion_contents.potions`. `output` gir ett item per flaske som passer. Smiing krever `base`, tillater `template` og `addition` som valgfrie felt og gir ett item i `result`. Transmutasjon bruker separate vanlige ID-er eller lister uten overlapp for `input` og `material`. Endringene i komponentene til inngangselementet kopieres til ett annet vanlig `result` uten overstyringer. `material_count` angir et fast antall plasser fra 1 til 8, som standard 1. For brygging kan du også filtrere `potion_contents.effects` med `contains`, `count` og `size`. Hver test knytter effekt-ID-er til valgfrie intervaller for `duration` og `amplifier` og boolske `ambient` og `visible`. Hver liste og test godtar 1 til 32 oppføringer. Angir du både `potions` og `effects`, må begge stemme. |
 
 Returnerer 0 når kallet lykkes.
+
+## recipe_stream
+
+Koder aktive oppskrifter for klienter med modifikasjoner. Tar med oppskrifter fra innlastede pakker og plugin-deklarasjoner som kan uttrykkes med en støttet vanilla-nettverkskodek. Utelater oppskrifter som bare en provider matcher, og oppskrifter med egne Calcite-vilkår. Gir `wrong_phase` før oppskriftene er klare, og `budget_exceeded` hvis resultatet overstiger 1 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `serializers` | `str` | Navneroms-ID-er til serializerne klienten støtter, atskilt med mellomrom. Høyst 32 KiB. |
+
+Resultat: `bytes`. Antall grupper som VarInt. Hver gruppe har en serializer-ID, antall oppskrifter som VarInt og deretter hver oppskrifts ID og vanilla-nettverkskodekens data.

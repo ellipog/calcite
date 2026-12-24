@@ -66,3 +66,21 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
 
 Returnerar 0 vid framgång.
+
+## recipe_stream
+
+Kodar aktiva recept för klienter med moddar. Tar med recept från inlästa paket och plugindeklarationer som stöds av en vanillanätverkskodek. Utelämnar recept som bara matchas av en provider och recept med Calcite-specifika villkor. Ger `wrong_phase` innan recepten är klara och `budget_exceeded` om resultatet överstiger 1 MiB.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `serializers` | `str` | Namnrymds-ID:n för de serialiserare som klienten stöder, åtskilda med mellanslag. Högst 32 KiB. |
+
+Resultat: `bytes`. Antalet grupper som VarInt. Varje grupp innehåller serialiserarens ID, antalet recept som VarInt och sedan varje recepts ID och data enligt vanillas nätverkskodek.

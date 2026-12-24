@@ -1,0 +1,359 @@
+/// Serializes the active recipe table for plugins that synchronize modded clients.
+module plugin.recipes
+
+import nbt.tag.{Tag}
+import protocol.wire.{Reader, Writer}
+import registry.codecs.{field}
+import registry.item_views.{shown_ids, shown_item_ids}
+import registry.recipes.{characters, shrunk}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams, network_id, shown_parts}
+import json.tree.{Json}
+import resources.identifier.{Identifier}
+import world.recipes.{Recipe, Recipes, item_ids}
+
+const MAX_PAYLOAD: usize = 1048576
+
+struct Codec {
+    registries: Registries
+    items: Registry
+    streams: Streams
+    shown: Map<i32, i32>
+}
+
+struct Group {
+    count: i32 = 0
+    body: List<u8> = []
+    oversized: bool = false
+}
+
+/// Recipe groups are encoded once on table changes, outside plugin callbacks.
+pub struct RecipeWire {
+    groups: Map<String, Group> = Map<String, Group>()
+}
+
+pub fn prepare(recipes: Recipes, registries: Registries) -> RecipeWire {
+    let index = registries.find_builtin("minecraft:item") else return RecipeWire()
+    let codec = Codec { items: registries.builtin[index].copy(), registries: registries.copy(),
+        streams: Streams.new(), shown: shown_item_ids(registries) }
+    var groups = Map<String, Group>()
+    for recipe in recipes.all {
+        if let group = groups.find(recipe.kind) {
+            if group.oversized { continue }
+        }
+        var writer = Writer.new()
+        writer.string(recipe.id.to_string(), 32767)
+        let value = recipe.tag()
+        if field(value, "calcite:ingredients") != Tag.End or field(value, "calcite:player_only") != Tag.End {
+            continue
+        }
+        if not codec.write(recipe.kind, value, mut writer) or writer.problem() != none { continue }
+        let body = writer.into_bytes()
+        var group = groups.remove(recipe.kind) ?? Group()
+        if group.body.len() + body.len() > MAX_PAYLOAD {
+            group.oversized = true
+            group.body.clear()
+        } else {
+            group.count += 1
+            group.body.extend(body)
+        }
+        groups.insert(recipe.kind.copy(), group)
+    }
+    return RecipeWire { groups: groups }
+}
+
+impl RecipeWire {
+    pub fn encode(self, serializers: List<String>) -> List<u8>? {
+        var sent = Set<String>()
+        var count = 0i32
+        var body = Writer.new()
+        for name in serializers {
+            if sent.contains(name) { continue }
+            let group = self.groups.find(name) else continue
+            if group.oversized or body.len() + group.body.len() > MAX_PAYLOAD { return none }
+            sent.insert(name.copy())
+            count += 1
+            body.string(name, 32767)
+            body.varint(group.count)
+            body.raw(group.body)
+        }
+        var writer = Writer.new()
+        writer.varint(count)
+        writer.raw(body.into_bytes())
+        let payload = writer.into_bytes()
+        if payload.len() > MAX_PAYLOAD { return none }
+        return some(payload)
+    }
+}
+
+impl Codec {
+    fn ingredient(self, value: Tag, w: mut Writer) {
+        if let Tag.Str(id) = value {
+            if id.starts_with("#") {
+                w.varint(0)
+                w.string(id[1..], 32767)
+                return
+            }
+        }
+        let ids = shown_ids(item_ids(value, self.items), self.shown)
+        w.varint(i32.wrap(ids.len()) + 1)
+        for id in ids { w.varint(id) }
+    }
+
+    fn template(self, value: Tag, w: mut Writer, transmute: bool = false) {
+        let item = text(field(value, "id"))
+        var patch = List<(String, Tag, Json)>()
+        if let Tag.Compound(fields) = field(value, "components") {
+            for (key, v) in fields { patch.push((key.copy(), v.copy(), Json.Null)) }
+        }
+        var shown = item.copy()
+        if let (base, components) = shown_parts(item, patch, self.registries) {
+            shown = base
+            patch = components
+        }
+        if transmute { w.bool(not shown.is_empty()) }
+        if not transmute or not shown.is_empty() {
+            let id = network_id(self.registries, String("minecraft:item"), shown) else {
+                w.refuse("unknown recipe output item")
+                return
+            }
+            w.varint(id)
+        }
+        w.varint(number(field(value, "count"), 1))
+        self.streams.write_patch(patch, self.registries, mut w)
+    }
+
+    fn ingredients(self, value: Tag, names: List<String>, w: mut Writer) {
+        for name in names { self.ingredient(field(value, name), mut w) }
+    }
+
+    fn potion_ingredient(self, value: Tag, w: mut Writer) {
+        self.ingredient(field(value, "item"), mut w)
+        let predicate = field(value, "potion_contents")
+        w.bool(predicate != Tag.End)
+        if predicate == Tag.End { return }
+        let potions = field(predicate, "potions")
+        w.bool(potions != Tag.End)
+        if potions != Tag.End {
+            if let Tag.Str(name) = potions {
+                if name.starts_with("#") {
+                    w.varint(0)
+                    w.string(name[1..], 32767)
+                } else {
+                    self.potion_ids([potions.copy()], mut w)
+                }
+            } else if let Tag.List(values) = potions {
+                self.potion_ids(values, mut w)
+            } else {
+                w.refuse("invalid potion holder set")
+            }
+        }
+        let effects = field(predicate, "effects")
+        w.bool(effects != Tag.End)
+        if effects != Tag.End { w.nbt(effects) }
+    }
+
+    fn potion_ids(self, values: List<Tag>, w: mut Writer) {
+        w.varint(i32.wrap(values.len()) + 1)
+        for value in values {
+            let id = network_id(self.registries, String("minecraft:potion"), text(value)) else {
+                w.refuse("unknown recipe potion")
+                return
+            }
+            w.varint(id)
+        }
+    }
+
+    fn shaped(self, value: Tag, w: mut Writer) -> bool {
+        let Tag.List(pattern) = field(value, "pattern") else return false
+        let rows = shrunk(pattern.map(|row| text(row)))
+        if rows.is_empty() { return false }
+        let width = characters(rows[0]).len()
+        let key = field(value, "key")
+        w.varint(i32.wrap(width))
+        w.varint(i32.wrap(rows.len()))
+        w.varint(i32.wrap(width * rows.len()))
+        for row in rows {
+            for symbol in characters(row) {
+                self.ingredient(field(key, symbol), mut w)
+            }
+        }
+        return true
+    }
+
+    fn write(self, kind: String, value: Tag, w: mut Writer) -> bool {
+        let result = field(value, "result")
+        match kind {
+            "minecraft:crafting_shaped" => {
+                common(value, mut w)
+                book(value, false, mut w)
+                if not self.shaped(value, mut w) { return false }
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_shapeless" => {
+                common(value, mut w)
+                book(value, false, mut w)
+                self.template(result, mut w)
+                let Tag.List(inputs) = field(value, "ingredients") else return false
+                w.varint(i32.wrap(inputs.len()))
+                for input in inputs { self.ingredient(input, mut w) }
+            },
+            "minecraft:smelting" | "minecraft:blasting" | "minecraft:smoking" | "minecraft:campfire_cooking" => {
+                common(value, mut w)
+                book(value, true, mut w)
+                self.ingredient(field(value, "ingredient"), mut w)
+                self.template(result, mut w)
+                let experience = if let Tag.Float(amount) = field(value, "experience") { amount } else { 0.0f32 }
+                w.f32(experience)
+                w.i32(number(field(value, "cookingtime"), 0))
+            },
+            "minecraft:stonecutting" => {
+                common(value, mut w)
+                self.ingredient(field(value, "ingredient"), mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:smithing_transform" => {
+                common(value, mut w)
+                self.ingredients(value, ["template", "base", "addition"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:smithing_trim" => {
+                common(value, mut w)
+                self.ingredients(value, ["template", "base", "addition"], mut w)
+                self.streams.write_trim_pattern(field(value, "pattern"), self.registries, mut w)
+            },
+            "minecraft:crafting_dye" => {
+                common(value, mut w)
+                book(value, false, mut w)
+                self.ingredients(value, ["target", "dye"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_imbue" => {
+                common(value, mut w)
+                book(value, false, mut w)
+                self.ingredients(value, ["source", "material"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_transmute" => {
+                common(value, mut w)
+                book(value, false, mut w)
+                self.ingredients(value, ["input", "material"], mut w)
+                bounds(field(value, "material_count"), 1, 1, mut w)
+                self.template(result, mut w, true)
+                w.bool(field(value, "add_material_count_to_result") == Tag.Byte(1))
+            },
+            "minecraft:crafting_decorated_pot" => {
+                self.ingredients(value, ["back", "left", "right", "front"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_firework_rocket" => {
+                self.ingredients(value, ["shell", "fuel", "star"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_firework_star" => {
+                let Tag.Compound(shapes) = field(value, "shapes") else return false
+                w.varint(i32.wrap(shapes.len()))
+                for (shape, input) in shapes {
+                    let id = match shape {
+                        "small_ball" => 0, "large_ball" => 1, "star" => 2, "creeper" => 3, "burst" => 4,
+                        _ => return false,
+                    }
+                    w.varint(id)
+                    self.ingredient(input, mut w)
+                }
+                self.ingredients(value, ["trail", "twinkle", "fuel", "dye"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_firework_star_fade" => {
+                self.ingredients(value, ["target", "dye"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_bannerduplicate" => {
+                self.ingredient(field(value, "banner"), mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_shielddecoration" => {
+                self.ingredients(value, ["banner", "target"], mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_repairitem" => {},
+            "minecraft:crafting_special_bookcloning" => {
+                self.ingredients(value, ["source", "material"], mut w)
+                bounds(field(value, "allowed_generations"), 0, 1, mut w)
+                self.template(result, mut w)
+            },
+            "minecraft:crafting_special_mapextending" => {
+                self.ingredients(value, ["map", "material"], mut w)
+                self.template(result, mut w, true)
+            },
+            "minecraft:brewing" => {
+                self.potion_ingredient(field(value, "input"), mut w)
+                self.potion_ingredient(field(value, "reagent"), mut w)
+                self.template(field(value, "output"), mut w)
+            },
+            _ => return false,
+        }
+        return true
+    }
+}
+
+fn text(value: Tag) -> String {
+    if let Tag.Str(s) = value { return s.copy() }
+    return String()
+}
+
+fn number(value: Tag, fallback: i32) -> i32 {
+    if let Tag.Int(n) = value { return n }
+    return fallback
+}
+
+fn common(value: Tag, w: mut Writer) {
+    w.bool(field(value, "show_notification") != Tag.Byte(0))
+}
+
+fn bounds(value: Tag, default_min: i32, default_max: i32, w: mut Writer) {
+    let minimum = if let Tag.Int(n) = value { Tag.Int(n) } else { field(value, "min") }
+    let maximum = if let Tag.Int(n) = value { Tag.Int(n) } else { field(value, "max") }
+    if value == Tag.End {
+        w.u8(3)
+        w.i32(default_min)
+        w.i32(default_max)
+        return
+    }
+    w.u8((if minimum != Tag.End { 1u8 } else { 0u8 }) | (if maximum != Tag.End { 2u8 } else { 0u8 }))
+    if let Tag.Int(n) = minimum { w.i32(n) }
+    if let Tag.Int(n) = maximum { w.i32(n) }
+}
+
+fn book(value: Tag, cooking: bool, w: mut Writer) {
+    let category = text(field(value, "category"))
+    let ordinal = if cooking {
+        match category { "food" => 0, "blocks" => 1, _ => 2 }
+    } else {
+        match category { "building" => 0, "redstone" => 1, "equipment" => 2, _ => 3 }
+    }
+    w.varint(ordinal)
+    w.string(text(field(value, "group")), 32767)
+}
+
+@test
+fn recipe_stream_filters_serializers_and_server_only_predicates() {
+    let registry = Registries { builtin: builtin_registries(), synced: [] }
+    let repair = String("minecraft:crafting_special_repairitem")
+    var constrained = JavaHashMap<String, Tag>()
+    constrained.insert(String("calcite:player_only"), Tag.Byte(1))
+    let recipes = Recipes { all: [
+        Recipe { id: Identifier.parse(String("minecraft:repair"))!, kind: repair.copy(), value: Tag.Compound(JavaHashMap<String, Tag>()) },
+        Recipe { id: Identifier.parse(String("test:private"))!, kind: repair.copy(), value: Tag.Compound(constrained) },
+        Recipe { id: Identifier.parse(String("test:custom"))!, kind: String("test:custom"), value: Tag.Compound(JavaHashMap<String, Tag>()) },
+    ] }
+    let wire = prepare(recipes, registry)
+    assert(wire.encode([String("minecraft:smelting")]) == some([0u8]))
+    var reader = Reader.new(wire.encode([repair.copy(), String("test:custom"), repair.copy()])!)
+    assert(reader.varint()! == 1)
+    assert(reader.string(32767)! == repair)
+    assert(reader.varint()! == 1)
+    assert(reader.string(32767)! == "minecraft:repair")
+    assert(reader.left() == 0)
+}

@@ -257,3 +257,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | NBT 复合标签，最多 32 个 ID，每个 ID 最多 16 行，每行最多 256 个 UTF-8 字节，共 8192 字节。空列表隐藏说明，零字节清除全部覆盖。 |
 
 成功时返回 0。
+
+## crafting_transfer
+
+在游戏阶段的自定义负载处理器中调用，将物品原子地移入玩家当前打开的原版工作台。只使用九个输入槽和主物品栏的 36 个槽。仅在完整摆放成功后更新物品栏并重新计算合成结果。若指定本插件的应答通道，则在应答末尾附加一个字节，成功为 1，拒绝为 0。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.23 | net | `world_write` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `moves` | `bytes` | 1 到 45 组三字节：来源槽（1 到 45）、目标输入槽（1 到 9）和每组所需的正数数量。 |
+| `use_max` | `bool` | 摆放尽可能多的完整套数。 |
+| `reply` | `str` | 可选的游戏阶段应答通道。 |
+| `reply_prefix` | `bytes` | 结果前最多 128 字节。没有应答通道时留空。 |
+
+成功时返回 0。

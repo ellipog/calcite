@@ -257,3 +257,24 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | An NBT compound from up to 32 namespaced IDs to lists of up to 16 literal strings, 256 UTF-8 bytes per line and 8192 bytes total. An empty list hides the lore. Empty bytes clear all this plugin's overrides for this viewer. |
 
 Returns 0 on success.
+
+## crafting_transfer
+
+Queues an atomic transfer of the current client's items into its open vanilla crafting table. Call from a play custom payload handler. Only the nine input slots and 36 main inventory slots participate. Only successful complete placements change the inventories. The server recomputes the result and sends the menu changes. When a reply channel is supplied, the server appends a byte to the reply prefix, 1 if committed or 0 if refused. An empty channel requests no reply.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 423 | 1.23 | net | `world_write` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_crafting_transfer(uint64_t ctx, const uint8_t* moves_ptr, size_t moves_len, uint32_t use_max, const uint8_t* reply_ptr, size_t reply_len, const uint8_t* reply_prefix_ptr, size_t reply_prefix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `moves` | `bytes` | One to 45 triples of unsigned bytes: source menu slot (1 to 45), destination input slot (1 to 9), and positive count for one set. |
+| `use_max` | `bool` | Place the largest possible number of complete sets. |
+| `reply` | `str` | An optional play payload channel registered by this plugin. |
+| `reply_prefix` | `bytes` | Up to 128 bytes preceding the success byte. Empty when there is no reply channel. |
+
+Returns 0 on success.

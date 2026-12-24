@@ -66,3 +66,21 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | `definition` | `str` | Data pack JSON up to 8192 bytes. Outputs and grid ingredients can use built-in items or vanilla-backed items this plugin already registered. In the grid, `{item, components}` matches each listed component in full, including item defaults. These recipes stay out of the recipe book. Outputs and grid checks support names, lore, item models, custom model data, `minecraft:potion_contents` and `minecraft:potion_duration_scale` (float 0–64). A potion can combine a built-in base and up to 32 custom effects (1–1000000 ticks, amplifier 0–255). Station inputs use vanilla IDs or nonempty lists of IDs. Cooking and stonecutting take one `ingredient`. Cooking requires `cookingtime` (1–32767 ticks). Optional `experience` ranges from 0 to 32767 and must be 0 for campfires. Brewing takes `input` and `reagent` objects with `item` and an optional `potion_contents.potions` filter for base potions. Each matching bottle yields one `output` item. Smithing requires `base`, accepts optional `template` and `addition`, and produces one `result` item. Transmutation takes separate vanilla IDs or lists for `input` and `material`. It copies the input component patch to one distinct vanilla `result` without overrides. `material_count` is a fixed 1 to 8 slots (default 1). Brewing can also filter `potion_contents.effects` with `contains`, `count` and `size`. Each test maps effect IDs to optional `duration` and `amplifier` ranges, plus `ambient` and `visible` booleans. Each list and test accepts 1 to 32 entries. `potions` and `effects` must both match if supplied. |
 
 Returns 0 on success.
+
+## recipe_stream
+
+Encodes recipes from the active table for modded clients. It includes recipes from loaded packs and plugin declarations that a supported vanilla stream codec can represent. Provider-only recipes and recipes with Calcite-only predicates are omitted. Returns `wrong_phase` before recipes are ready and `budget_exceeded` if the result exceeds 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 422 | 1.23 | global, region, net, live | `modded_clients` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_stream(uint64_t ctx, const uint8_t* serializers_ptr, size_t serializers_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `serializers` | `str` | Space-separated namespaced IDs of client-supported serializers, up to 32 KiB. |
+
+Result: `bytes`. Group count as a VarInt. Each group contains a serializer identifier and a VarInt recipe count, then each recipe's identifier and vanilla stream codec body.
