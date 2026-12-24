@@ -42,6 +42,7 @@ pub struct Runs {
     inner: Inner
     outer: Outer
     ask: Ask
+    stages: Stages
     on_toggle: OnToggle
     on_hurt: OnHurt
 }
@@ -149,6 +150,19 @@ pub fn ask(ctx: ServerCtx) -> Text ! Text {
     return Text.plain("done")
 }
 
+// Another stack, more experience, food and health, a teleport and an effect, all of which go before the command.
+@command("stages")
+pub fn stages(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:diamond"))
+    stack.insert("count", Tag.Int(3))
+    try ctx.inventory_set(try ctx.player_inventory(p), 4, to_bytes(Tag.Compound(stack)))
+    try ctx.player_give_experience(p, 5)
+    try say(ctx, "now", try ctx.command_run_now([], "seed"))
+    return Text.plain("done")
+}
+
 @on("player_toggle")
 pub fn on_toggle(ctx: ServerCtx, e: Event) ! AbiError {
     let who = e.get<u64>("player") else return
@@ -174,6 +188,7 @@ import calcite.kit.{Event, Text}
 pub struct Other {
     hello: Hello
     on_time: OnTime
+    on_slot: OnSlot
 }
 
 @command("hello")
@@ -185,6 +200,11 @@ pub fn hello(ctx: ServerCtx) -> Text ! Text {
 @on("time_skip")
 pub fn on_time(ctx: ServerCtx, _e: Event) ! AbiError {
     try ctx.log(1, "time")
+}
+
+@on("inventory_slot_change")
+pub fn on_slot(ctx: ServerCtx, _e: Event) ! AbiError {
+    try ctx.log(1, "slot")
 }
 "#
 
@@ -216,7 +236,8 @@ pub fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 "#
 
 // One of each kind of command, on a flat world with Ann, a pig and a chest.
-const KINDS: [str; 74] = [
+const KINDS: [str; 75] = [
+    "stages",
     "advancement grant Ann only minecraft:story/root", "advancement revoke Ann everything", "attribute Ann minecraft:max_health base set 30",
     "bossbar add runs:bar 'bar'", "bossbar set runs:bar players Ann", "bossbar remove runs:bar", "clone 0 -61 0 1 -61 1 4 -58 4", "damage Ann 1", "damage @e[type=pig,limit=1] 1",
     "data get entity Ann Health", "data merge entity @e[type=pig,limit=1] \{Fire:20s\}", "data merge storage runs:s \{a:1\}", "data merge block 3 -60 3 \{CustomName:'box'\}", "defaultgamemode survival",
@@ -245,12 +266,15 @@ fn chats(rig: mut Rig, at: usize) -> List<String> {
 
 // What the plugin logged since the last time.
 fn told(rig: mut Rig) -> List<String> {
-    var out = List<String>()
+    return lines(mut rig).filter(|l| l.0 == "runs").map(|l| l.1.copy())
+}
+
+// What any plugin did, by its ID.
+fn lines(rig: mut Rig) -> List<(String, String)> {
+    var out = List<(String, String)>()
     if let d = mut rig.server.driver.value {
         for n in d.host.take_notices() {
-            if let Notice.Log(id, _, line) = n {
-                if id == "runs" { out.push(line.copy()) }
-            }
+            if let Notice.Log(id, _, line) = n { out.push((id.copy(), line.copy())) }
         }
     }
     return out
@@ -315,7 +339,7 @@ fn started(dir: String, runtime: String, ids: List<str>) -> Rig {
     rig.clients[ann].play_bytes = some([])
     rig.finish_join(ann)
     rig.tick_n(3)
-    for line in ["op Ann", "scoreboard objectives add runs dummy", "setblock 3 -60 0 command_block", "setblock 3 -60 3 chest", "summon pig 4 -60 4 \{NoAI:1b,Silent:1b\}", "tp Ann 0 -60 0"] { rig.console(line) }
+    for line in ["op Ann", "scoreboard objectives add runs dummy", "scoreboard objectives add out dummy", "setblock 3 -60 0 command_block", "setblock 3 -60 3 chest", "summon pig 4 -60 4 \{NoAI:1b,Silent:1b\}", "tp Ann 0 -60 0"] { rig.console(line) }
     rig.accept_pending(ann)
     rig.tick_n(2)
     return rig
@@ -336,6 +360,16 @@ fn exercise(dir: String, runtime: String) {
     t.asks("runs:turns", ["tellraw: known 1, success 1, result 1", "before nothing", "give: known 1, success 1, result 1", "after 3 minecraft:stone", "clear: known 1, success 1, result 1", "then 2 minecraft:stone"], "one after the other")
     let said = chats(mut t.rig, 0).filter(|c| not c.contains("commands."))
     t.same(said, ["one", "two", "three", "four", "five"], "in the order it said it")
+    t.rig.console("clear Ann")
+
+    // Somebody listens to slots, which doesn't keep a command that gives something: they hear of it after.
+    _ = lines(mut t.rig)
+    t.rig.send(0, packet(ServerboundChatCommand { command: "runs:now give Ann stone 1" }, State.Play))
+    t.rig.tick_n(2)
+    let both = lines(mut t.rig).map(|l| "{l.0} {l.1}")
+    let ran = both.position(|l| l == "runs now: known 1, success 1, result 1")
+    let slot = both.position(|l| l == "other slot")
+    t.want(ran != none and slot != none and slot > ran, "a new item, and who listens to slots: {both}")
     t.rig.console("clear Ann")
 
     t.asks("runs:now nothere a b", ["now: known 0"], "one there isn't")
@@ -386,13 +420,19 @@ fn sweep(dir: String, runtime: String) {
     var rig = started(dir, runtime, ["runs", "listener"])
     rig.server.check_command_events()
     var missing = List<String>()
+    var told_why = false
     for line in KINDS {
         _ = told(mut rig)
-        rig.send(0, packet(ServerboundChatCommand { command: "runs:now {line}" }, State.Play))
+        rig.send(0, packet(ServerboundChatCommand { command: if line == "stages" { "runs:stages" } else { "runs:now {line}" } }, State.Play))
         rig.tick()
         rig.accept_pending(0)
         let said = told(mut rig)
-        if not said.any(|l| l.starts_with("now: known 1")) { missing.push("{line} didn't run: {said}") }
+        if not said.any(|l| l.starts_with("now: known 1") or l == "now: later heard") {
+            // The first one says all there is to know, and the others are often for the same reason.
+            let because = if told_why { String() } else { "; the log: {rig.server.take_logs().map(|e| e.message.copy())}; Ann is told: {chats(mut rig, 0)}; she's gone: {rig.clients[0].closed}" }
+            told_why = true
+            missing.push("{line} didn't run: {said}{because}")
+        }
         missing.extend(rig.server.take_unlisted())
     }
     assert(missing.is_empty(), "events `command_events` lacks:\n{missing.join("\n")}")
