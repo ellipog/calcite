@@ -108,6 +108,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `File.getUsableSpace` and the like tell of the disk of any path. | Of the plugin's own folders for a path in them, and of the disk those are on for any other, as the server's folder is nearly always on the same. | Letting a plugin look at a path outside its folders, which it can't. |
 | `Files.getOwner` and `setOwner` tell and change who owns a file, and `createSymbolicLink` and `createLink` make links. | Each throws an `UnsupportedOperationException` that says so. | Nothing: a link could lead out of the plugin's folder, and who owns the server's files isn't a plugin's to decide. |
 | A file has a time it was made and one it was last read. | Both are the time it was last changed. `setTimes` sets that one and leaves out the others, and `setAttribute` refuses them. | The server keeping the two, which not every disk does. |
+| `Files.getFileAttributeView` gives a view of a file's owner and its POSIX permissions on Linux. | It gives null for each but the basic one, as Java does on a disk that hasn't got them. Plugins ask for that before they copy permissions from one file to another. | The same as for owners, above. |
+| `AsynchronousFileChannel` calls its handlers on a thread of its own pool. | On one of the common pool's, unless the channel was opened with an executor. | A recording of what Java calls its threads. |
 
 ## Languages
 
@@ -146,6 +148,15 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | `HttpClient.Builder` takes a proxy, an `Authenticator`, a `CookieHandler`, an `SSLContext`, `SSLParameters` and an address of its own to send from. | Each throws an `UnsupportedOperationException` that says what isn't done yet, and what works instead. `ProxySelector.getDefault()`, `NO_PROXY` and an `SSLContext` that trusts the system's list are taken, as they ask for what a client does anyway. | The server's own client taking them, which sends every plugin's requests. |
 | `BodyPublishers.ofFile` and `ofInputStream` are read as the request is sent. | They're read as the publisher is made. | A request that waits for its body as well as for its answer. |
+| A plugin's own `BodySubscriber` is handed an answer as it comes, and only as much as it asks for. A `BodyPublisher` of its own is asked for more as the request goes out. | The subscriber is handed the answer once all of it is there, in pieces of 16 KiB one after the other until it cancels. The publisher is asked for everything before the request goes out. | The server's own client handing bodies over in pieces. |
+| A plugin's own `URLStreamHandler` decides everything about its addresses. | It's asked to open one, to read one, to write one out and for its usual port. Two of its addresses are the same if Java's own handler says so. | The rest of its methods asked as well, which no plugin that was looked at has. |
+
+## XML
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `XMLStreamReader` reads a stream as the plugin goes on. | It reads all of it as it's made, so one that's still coming is waited for to its end. What's wrong with the document is still thrown where it comes. | A reader that stops in the middle of a stream. |
+| An `EntityResolver` or an `XMLResolver` is asked for what's outside a document. | Neither is, and nothing outside a document is ever read. | Nothing, it's meant: that's how a document sent by somebody else reads files on a server. |
 
 ## Connections under TLS
 
