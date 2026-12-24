@@ -73,11 +73,28 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 ## Arguments of commands
 
-From Paper's documentation, not recorded.
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. This is from Paper's documentation, not recorded. | It's always a message without one, as Paper gives for the console. The client is shown a text up to the end of the line. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
+| The server stops when a plugin's `requires` throws as the commands are sent or as the console types one. A player's client gets no commands, and a line with that word is answered with nothing. | The exception is logged, once for each `requires` until the next reload, and it counts as false: the client gets the commands without that word, and typing it says so, as for any word that isn't known. | Nothing: no plugin can rely on a server that stops. |
+
+## Data packs
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. | It's always a message without one, as Paper gives for the console. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
+| There's a pack called `paper` that's always on, and `getPacks()` has it. | The server has no such pack, so `getPack("paper")` is null. | Nothing: what's in it is Paper's own. |
+
+## Texts
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
+
+## Numbers
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `Math.sin`, `cos`, `tan`, `log` and `pow` come from Java, which works them out in another way on each kind of processor. | They can differ from those in the last digit. `StrictMath` gives the same as Java's. | Nothing: Java itself doesn't give the same everywhere. |
 
 ## Statistics for plugins' authors
 

@@ -3173,3 +3173,17 @@ Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `c
 | `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
 | `item` | `item` | nei | Stabelen. |
 | `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
+
+## custom_click
+
+En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk av typen `custom`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist. Klikk i virtuelle dialoger meldes ikke, og heller ikke dem en klient sender mens den konfigureres, før spilleren kommer inn.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `id` | `str` | nei | ID-en til klikket. |
+| `payload` | `nbt` | nei | Det klikket har med seg, en tag av en hvilken som helst type. Det som er fylt ut i en dialog, kommer som en compound. Valgfritt. |

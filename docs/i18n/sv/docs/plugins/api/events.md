@@ -3173,3 +3173,17 @@ Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fic
 | `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
 | `item` | `item` | nej | Stapeln. |
 | `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |
+
+## custom_click
+
+En klient i spel klickade på en text eller en knapp i en dialog med ett klick av typen `custom`. Klienten skickar själv ID:t och innehållet, så inget av dem bevisar vad spelaren fick se. Klick i virtuella dialoger meddelas inte, och inte heller de som en klient skickar medan den konfigureras, innan spelaren kommer in.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `id` | `str` | nej | Klickets ID. |
+| `payload` | `nbt` | nej | Det klicket har med sig, en tagg av vilken typ som helst. Det som fyllts i i en dialog kommer som en compound. Valfritt. |
