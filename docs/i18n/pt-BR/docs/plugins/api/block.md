@@ -30,7 +30,7 @@ Resultado: `u32`. O ID de estado de bloco em tempo de execução.
 
 ## block_set
 
-Define o estado de bloco em uma posição como o `setBlock` do jogo base com `flags`, no fim da etapa que fez a chamada e apenas se ela tiver sucesso. Se retornar erro, falhar ou ficar sem tempo, nada é alterado. Os blocos são escritos na ordem das chamadas da etapa; nem a chamada nem os manipuladores posteriores da etapa leem as alterações. Retorna `out_of_region` para outro mundo ou posição fora da região, `bad_argument` para posição acima ou abaixo do mundo, estado inválido ou flag desconhecida, `not_found` se o chunk não estiver todo carregado, `budget_exceeded` acima de 32.768 blocos em uma chamada, incluindo seus serviços, e `wrong_phase` em chamadas `mob_ai`, `combat`, `block_rules` ou de um provedor de permissões. Onde a caixa de outro plugin recusa a mudança (`world_guards_set`), o bloco fica como está.
+Define o estado de bloco em uma posição como o `setBlock` do jogo base com `flags`, no fim da etapa que fez a chamada e apenas se ela tiver sucesso. Se retornar erro, falhar ou ficar sem tempo, nada é alterado. Os blocos são escritos na ordem das chamadas da etapa; nem a chamada nem os manipuladores posteriores da etapa leem as alterações. Retorna `out_of_region` para outro mundo ou posição fora da região, `bad_argument` para posição acima ou abaixo do mundo, estado inválido ou flag desconhecida, `not_found` se o chunk não estiver todo carregado, `budget_exceeded` acima de 32.768 blocos em uma chamada, incluindo seus serviços, ou de 262.144 no escopo `server`, e `wrong_phase` em chamadas `mob_ai`, `combat`, `block_rules` ou de um provedor de permissões. Onde a caixa de outro plugin recusa a mudança (`world_guards_set`), o bloco fica como está.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -390,7 +390,7 @@ int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_pt
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
-| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `break` quebra o bloco com o item `tool`, que pode ser omitido, e deixa o fluido que ele continha: com o que ele solta para a ferramenta se `drop` for 1, as partículas e o som se `effect` for, e a experiência se `experience` for. `meal` usa farinha de osso no lado `face`: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. `tick`, `random_tick` e `fluid_tick` dão um tick nele. `data` dá à entidade de bloco todos os dados de `data` no lugar dos que ela tem. `event` mostra ali o evento de nível `event`, com `data` para ele, ou com a música do disco `record`. `biome` dá a ele o bioma cuja entrada de registro é `biome`. `work` faz com que ele faça aquilo para que serve, conforme `what`: `ring` toca um sino no lado `face`, `play` e `stop` iniciam e param o disco de uma jukebox, `eject` o ejeta, `bloom` faz um catalisador de sculk espalhar `charge` de sculk, no máximo 32000, a partir do lugar `at`, um array de int com x, y e z, `shriek` faz um gritador de sculk avisar o jogador `by`, e `wobble` faz um vaso decorado balançar como quando algo entra, ou com `face` 1 como quando nada entra. `by` é o identificador de uma entidade e pode ser omitido para um sino. `lid` mantém aberta a tampa de um baú, barril ou caixa de shulker se `open` for 1, como se mais um jogador estivesse com ele aberto, e a solta se for 0. |
+| `act` | `bytes` | Um compound NBT cujo `act` diz o quê. `break` quebra o bloco com o item `tool`, que pode ser omitido, e deixa o fluido que ele continha: com o que ele solta para a ferramenta se `drop` for 1, as partículas e o som se `effect` for, e a experiência se `experience` for. `meal` usa farinha de osso no lado `face`: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste. `tick`, `random_tick` e `fluid_tick` dão um tick nele. `data` dá à entidade de bloco todos os dados de `data` no lugar dos que ela tem. `event` mostra ali o evento de nível `event`, com `data` para ele, ou com a música do disco `record`. `biome` dá a ele o bioma cuja entrada de registro é `biome`. `work` faz com que ele faça aquilo para que serve, conforme `what`: `ring` toca um sino no lado `face`, `play` e `stop` iniciam e param o disco de uma jukebox, `eject` o ejeta, `bloom` faz um catalisador de sculk espalhar `charge` de sculk, no máximo 32000, a partir do lugar `at`, um array de int com x, y e z, `shriek` faz um gritador de sculk avisar o jogador `by`, e `wobble` faz um vaso decorado balançar como quando algo entra, ou com `face` 1 como quando nada entra. `by` é o identificador de uma entidade e pode ser omitido para um sino. `lid` mantém aberta a tampa de um baú, barril ou caixa de shulker se `open` for 1, como se mais um jogador estivesse com ele aberto, e a solta se for 0. `neighbor` avisa a ele que o bloco ao lado, que estava no estado `state`, mudou. `place` faz o que ele faz ao ser posto no lugar do estado `state`. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -434,3 +434,23 @@ int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_
 | `z` | `i32` | O Z do bloco. |
 
 Resultado: `bytes`. O canto mais baixo e o mais alto de cada uma das caixas dele dentro do bloco, seis `f64` little-endian cada.
+
+## block_update
+
+Faz o que definir com `flags` o bloco que já está ali faria, sem defini-lo, quando termina a etapa que fez a chamada: os vizinhos ficam sabendo da mudança, os jogadores que têm o chunk recebem o bloco e, sem `known_shape`, os blocos ao redor ajustam a forma. Logo depois de `block_set` definir esse bloco, é ele que recebe as flags, então é definido uma única vez com todas, embora o bloco substituído não faça o que faria ao sair. Retorna o mesmo que `block_set`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.23 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | A posição, nesta região. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | O que é feito. |
+
+Retorna 0 se a operação for bem-sucedida.

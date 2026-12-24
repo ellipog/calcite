@@ -87,6 +87,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
+| `kicked` | `bool` | 否 | 是否因被踢出而离开。其他情况下省略。自 1.23 起。 可选。 |
 
 ## player_kick
 
@@ -101,6 +102,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `reason` | `text` | 是 | 向玩家显示的原因。 |
 | `by_plugin` | `bool` | 否 | 是否由插件通过 `player_kick` 发起，而不是 `/kick`。自 1.23 起。 |
+| `leave_message` | `text` | 是 | 该玩家离开时告知其他人的内容。当加载了带有 `whole_world` 的插件时，其中的名称没有可点击的内容，与 Paper 一样。省略则不告知任何人。自 1.23 起。 可选。 |
+| `cause` | `str` | 否 | 原因：`/kick` 为 `command`，插件为 `plugin`，`/ban` 为 `ban`，`/ban-ip` 为 `ip_ban`，不在强制执行的白名单上为 `whitelist`，长时间无操作为 `idle`，服务器踢出悬浮过久的玩家为 `flying`。除前两种外，仅在加载了带有 `whole_world` 的插件时出现。自 1.23 起。 可选。 |
 
 ## player_move_block
 
@@ -132,6 +135,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `gateway` | `block_pos` | 否 | 传送玩家的末地折跃门，位于玩家所在的世界。1.23 起的宿主会发送。 可选。 |
 
 ## player_change_world
 
@@ -1280,7 +1284,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
-| `aimed` | `bool` | 否 | 是否是攻击本身，而不是也波及该实体的横扫或突刺。在 Calcite 1.23 中添加。 可选。 |
+| `aimed` | `bool` | 否 | 是否是攻击本身，而不是也波及该实体的横扫。长矛的突刺会对击中的每个实体各触发一次，就在其受伤之前。在 Calcite 1.23 中添加。 可选。 |
 
 ## player_boxes_changed
 
@@ -1411,7 +1415,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_combust
 
-生物或玩家刚被点燃，还没开始燃烧。取消会恢复到之前的着火状态，通常是没有着火。
+生物、玩家、掉落的物品或经验球刚被点燃，还没开始燃烧。取消会恢复到之前的着火状态，通常是没有着火。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1456,6 +1460,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
 | `item` | `item` | 否 | 剪刀。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持剪刀的手。 |
+| `items` | `list:item` | 是 | 剪下来的物品。 |
 
 ## player_bed
 
@@ -1661,7 +1666,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## unknown_command
 
-玩家、控制台或 RCON 输入了无人认识的命令，或只输入了命令的开头，即将收到提示。更改消息会以它代替服务器自己的消息，省略则什么都不显示。
+玩家、控制台、RCON、命令方块或命令方块矿车输入了无人认识的命令，或只输入了命令的开头，即将收到提示。更改消息会以它代替服务器自己的消息，省略则什么都不显示。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -1669,10 +1674,14 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，对控制台和 RCON 省略。 可选。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家，其他情况省略。 可选。 |
 | `command` | `str` | 否 | 命令，不含 `/`。 |
 | `message` | `text` | 是 | 显示的消息。 可选。 |
 | `rcon` | `bool` | 否 | 是否来自 RCON。否则省略。 可选。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 命令方块或矿车所在的世界。其他情况省略。 可选。 |
+| `pos` | `block_pos` | 否 | 命令方块。 可选。 |
+| `minecart` | [`handle:entity`](README.md#handles) | 否 | 命令方块矿车。 可选。 |
+| `name` | `str` | 否 | 它显示的名称：自定义名称，或 `@`。 可选。 |
 
 ## commands_sent
 
@@ -1686,7 +1695,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `commands` | `list:str` | 是 | 命令的名称，不含 `/`。 |
-| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。如果 `commands` 为空，第一个节点是只有客户端知道的单词；如果已有同名命令，就代替它。服务器仍按注册时的方式读取命令。 |
+| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。带有 `names` 的节点会显示为这些名称的命令，无论命令属于谁、是否存在。服务器仍按注册时的方式读取命令。 |
 
 ## client_options
 
@@ -2890,6 +2899,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `from` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家当前的游戏模式。 |
 | `to` | [`enum:GameMode`](types.md#gamemode) | 否 | 玩家即将进入的游戏模式。 |
 | `cause` | `str` | 否 | 原因：`command`、客户端自带菜单为 `switcher`、服务器为所有人设置的模式为 `default`、极限模式中死亡为 `hardcore`，或 `plugin`。 |
+| `message` | `text` | 是 | 取消时告知命令执行者的内容。没有则不告知。 可选。 |
 
 ## player_jump
 
@@ -3007,7 +3017,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_velocity
 
-服务器即将告知玩家的客户端其运动状态，例如在受击、爆炸或被插件推动之后。取消后客户端不会收到通知，会保持原来的运动。
+服务器即将告知玩家的客户端其运动状态，例如在受击、爆炸或被插件推动之后。取消后客户端不会收到通知，会保持原来的运动。服务器会保留该运动，并在每个 tick 以剩余的运动再次触发，直到不再取消。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3017,6 +3027,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `velocity` | `vec3` | 是 | 玩家的运动，单位为每 tick 方块数。 |
+| `before` | `vec3` | 否 | 此次受击之前的运动。其他情况省略。 可选。 |
 
 ## player_riptide
 
@@ -3034,7 +3045,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## advancement_done
 
-玩家已完成一项进度并获得奖励，接下来会通知所有人。只给予配方的进度也会触发此事件。
+玩家已完成一项进度，接下来会获得奖励，然后通知所有人。只给予配方的进度也会触发此事件。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3044,7 +3055,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `advancement` | `str` | 否 | 进度 ID。 |
-| `message` | `text` | 是 | 通知所有人的内容。不通知任何人时省略。 可选。 |
+| `message` | `text` | 是 | 通知所有人的内容。不公布该进度时省略。游戏规则 `show_advancement_messages` 关闭时也会提供，但不会通知任何人。 可选。 |
 
 ## advancement_criterion
 
@@ -3292,7 +3303,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_track
 
-实体来到玩家能看见的距离内，或离开了玩家的视野。取消前者会对玩家隐藏它，在隐藏期间事件每刻都会再次触发。后者不能取消，并且不会为已从世界中消失的实体触发。
+实体来到玩家能看见的距离内，或离开了玩家的视野。在每刻结束时触发，玩家即将看见的实体也在此时显示。取消前者会对玩家隐藏它，直到玩家离开过它的可见范围。后者不能取消。被这样隐藏的实体以及已从世界中消失的实体也会触发，但玩家自己离开游戏时不会触发。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3303,6 +3314,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
 | `on` | `bool` | 否 | 玩家即将看见它时为 true，不再看见时为 false。 |
+| `gone` | `nbt` | 否 | 若该实体已从世界中消失，说明它原本是什么：只含一个 compound 的列表，包含 `entity`、`world` 和保存的数据 `body`。 可选。 |
 
 ## equipment_change
 
@@ -3363,7 +3375,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## object_damage
 
-没有生命的实体即将受到伤害，例如掉落的物品、经验球或末地水晶。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物、盔甲架和玩家触发 `entity_damage`。取消则它不受伤害。
+没有生命的实体即将受到伤害，例如掉落的物品、经验球、末地水晶或潜影弹。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物和玩家触发 `entity_damage`。盔甲架受到的伤害不触发其中任何一个。取消则它不受伤害。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3375,7 +3387,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
-| `amount` | `f32` | 是 | 伤害。末地水晶无论伤害多少都会消失。 |
+| `amount` | `f32` | 是 | 伤害。末地水晶和潜影弹无论伤害多少都会消失。 |
 | `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## slime_pieces
@@ -3460,6 +3472,39 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 客户端所说的告示牌位置。 |
 | `front` | `bool` | 否 | 是否为告示牌的正面。 |
 | `lines` | `nbt` | 否 | `lines`，自上而下的四行，每行为一个 NBT 形式的文本组件。 |
+
+## player_entering
+
+玩家的配置阶段已完成，即将加入。如果服务器此时拒绝该玩家（登录之后被封禁，或名额已被占用），事件初始为已取消，并附带服务器给出的原因。取消会以该原因拒绝玩家；撤销取消可让其通过拒绝他们的那项检查，但服务器的其他检查仍然有效。如果有处理函数未能运行，玩家也会被拒绝。热重启保留下来的玩家不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 243 | 1.23 | net | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 否 | 连接。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `address` | `str` | 否 | 客户端地址；使用代理时为转发的地址。 |
+| `transferred` | `bool` | 否 | 连接是否来自服务器转移。 |
+| `reason` | `text` | 是 | 取消时拒绝玩家的原因。 |
+| `waived` | `text` | 否 | 如果插件没有在 `player_login` 中让玩家通过那项检查，服务器拒绝他们的原因。 可选。 |
+
+## block_command
+
+命令方块或命令方块矿车即将运行其命令。取消后命令不会运行，成功次数为 0。更改 `command` 需要 `console`，否则返回 `missing_capability`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 244 | 1.23 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `pos` | `block_pos` | 否 | 命令方块。 可选。 |
+| `minecart` | [`handle:entity`](README.md#handles) | 否 | 命令方块矿车。 可选。 |
+| `name` | `str` | 否 | 它显示的名称：自定义名称，或 `@`。 |
+| `command` | `str` | 是 | 写入的原始命令，开头可能有 `/`，也可能没有。 |
 
 ## block_shear
 
@@ -3692,6 +3737,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
 | `state` | `u32` | 是 | 将变成的运行时方块状态 ID。 |
 
+## block_break_block
+
+流入的水或活塞破坏了一个方块，它的掉落物即将出现。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 被破坏的方块。 |
+| `state` | `u32` | 否 | 它的运行时方块状态 ID。 |
+| `from` | `block_pos` | 否 | 破坏它的水或活塞。 |
+| `items` | `list:item` | 是 | 它的掉落物。 |
+
 ## brew_mix
 
 针对 `brew_mix_add` 以 `calcite:asks` 接收的混合方式，询问酿造台中的一个物品堆叠。对于该酿造台中的同类堆叠，回答在一秒内有效。
@@ -3706,7 +3767,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 该酿造台。 |
 | `mix` | `str` | 否 | 混合方式的 ID。不要处理其他插件的混合方式。 |
 | `ingredient` | `bool` | 否 | 是否位于原料槽位，而不是瓶子槽位。 |
-| `item` | `item` | 否 | 该物品堆叠。 |
+| `item` | `item` | 否 | 该物品堆叠。对于没有瓶子的位置则省略；若混合方式接受，酿造完成时也会填满该位置。 可选。 |
 | `takes` | `bool` | 是 | 该混合方式是否接受它。初始为 false。 |
 
 ## custom_click
@@ -4048,7 +4109,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## compost
 
-一个来自玩家、村民或漏斗的物品即将进入堆肥桶。取消后物品和堆肥桶都保持不变。来自漏斗的物品无法取消，因为它那时已经离开漏斗。
+一个来自玩家或漏斗的物品即将进入堆肥桶。取消后物品和堆肥桶都保持不变。来自漏斗的物品无法取消，因为它那时已经离开漏斗。农民放入的物品不会通知。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -4060,5 +4121,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 堆肥桶。 |
 | `item` | `item` | 否 | 物品。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 放入物品的玩家。 可选。 |
-| `entity` | [`handle:entity`](README.md#handles) | 否 | 放入物品的村民。 可选。 |
 | `levels` | `i32` | 是 | 会增加多少层。为 0 时物品消失，堆肥桶保持不变。 |
+
+## dispenser_shear
+
+发射器即将对面前的生物使用剪刀。取消会让生物和剪刀保持原样。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 生物。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 发射器。 |
+| `item` | `item` | 否 | 剪刀。 |
+| `items` | `list:item` | 是 | 剪下来的物品。 |

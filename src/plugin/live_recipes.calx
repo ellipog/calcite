@@ -136,23 +136,27 @@ pub fn mix_read(now: Recipes, ops: List<RecipeOp>, name: String) -> List<u8>? {
     if not has_mix(now, ops, name) { return none }
     for i in 0..ops.len() {
         if let RecipeOp.AddMix(mix) = ops[ops.len() - 1 - i] {
-            if mix.id.to_string() == name { return as_recipe(mix.data, mix.asks_input, mix.asks_reagent) }
+            if mix.id.to_string() == name { return as_recipe(mix.data, (mix.asks_input, mix.lets_input), (mix.asks_reagent, mix.lets_reagent)) }
         }
     }
     let at = now.mixes.position(|m| m.recipe.id == name) else return none
-    return as_recipe(now.mixes[at].data, now.mixes[at].asks_input, now.mixes[at].asks_reagent)
+    let mix = now.mixes[at].copy()
+    return as_recipe(mix.data, (mix.asks_input, not mix.recipe.input.items.is_empty()), (mix.asks_reagent, not mix.recipe.reagent.items.is_empty()))
 }
 
-fn as_recipe(data: List<u8>, asks_input: bool, asks_reagent: bool) -> List<u8>? {
-    if not asks_input and not asks_reagent { return some(data.copy()) }
+// The recipe `data` with `ASKS` for what its plugin's asked about, by whether that's so of its input
+// and its reagent, and whether each has `items` its slots let in.
+fn as_recipe(data: List<u8>, input: (bool, bool), reagent: (bool, bool)) -> List<u8>? {
+    if not input.0 and not reagent.0 { return some(data.copy()) }
     var at = 0usize
     var quota = Accounter.unlimited()
     let ok(Tag.Compound(given)) = read_any(data, mut at, mut quota) else return none
     var recipe = given.copy()
-    for (name, asks) in [("input", asks_input), ("reagent", asks_reagent)] {
+    for (name, (asks, lets)) in [("input", input), ("reagent", reagent)] {
         if not asks { continue }
         var place = JavaHashMap<String, Tag>()
         place.insert(String("item"), Tag.Str(String(ASKS)))
+        if lets { place.insert(String("items"), field(field(Tag.Compound(given.copy()), name), "item")) }
         recipe.insert(String(name), Tag.Compound(place))
     }
     var bytes = List<u8>()
@@ -204,22 +208,34 @@ pub const ASKS: str = "calcite:asks"
 
 /// A mix for brewing stands as a plugin gives it: an `input` for the bottles and an `ingredient`,
 /// each as `read_live` takes an ingredient or `ASKS`, and the whole stack each bottle becomes,
-/// `result`. None where it's no mix.
+/// `result`. With `ASKS`, `input_items` and `ingredient_items` say what the slots let in. None where
+/// it's no mix.
 pub fn read_mix(reader: RecipeReader, id: Identifier, mix: Tag, items: ItemCodecs) -> GivenMix? {
     let (input, ingredient) = (field(mix, "input"), field(mix, "ingredient"))
     let asks = Tag.Str(String(ASKS))
-    // The items don't matter where the plugin is asked.
+    let (of_input, of_ingredient) = (field(mix, "input_items"), field(mix, "ingredient_items"))
+    // The recipe needs an item in each place, which doesn't matter where the plugin is asked and says
+    // of none that the slot lets it in.
     let any = Tag.Str(String("minecraft:potion"))
     var recipe = JavaHashMap<String, Tag>()
     recipe.insert(String("type"), Tag.Str(String("minecraft:brewing")))
-    for (name, given) in [("input", input.copy()), ("reagent", ingredient.copy())] {
+    for (name, given, items_let_in) in [("input", input.copy(), of_input.copy()), ("reagent", ingredient.copy(), of_ingredient.copy())] {
         var place = JavaHashMap<String, Tag>()
-        place.insert(String("item"), if given == asks { any.copy() } else { given.copy() })
+        let taken = if given != asks { given.copy() } else if items_let_in == Tag.End { any.copy() } else { items_let_in.copy() }
+        place.insert(String("item"), taken)
         recipe.insert(String(name), Tag.Compound(place))
     }
     recipe.insert(String("output"), field(mix, "result"))
     let data = read_live(reader, Tag.Compound(recipe), items) else return none
-    return some(GivenMix { id: id.copy(), data: data, asks_input: input == asks, asks_reagent: ingredient == asks })
+    let (asks_input, asks_reagent) = (input == asks, ingredient == asks)
+    return some(GivenMix {
+        id: id.copy(),
+        data: data,
+        asks_input: asks_input,
+        asks_reagent: asks_reagent,
+        lets_input: not asks_input or of_input != Tag.End,
+        lets_reagent: not asks_reagent or of_ingredient != Tag.End,
+    })
 }
 
 // What stands for `value` in the JSON the codec reads. What it can't read as it is, whole stacks,

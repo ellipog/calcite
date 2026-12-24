@@ -8,10 +8,10 @@ import jrt.damage_numbers.{final_damage, has_own_parts, part_of, put_damage, put
 import jrt.entity_enums.{item_key}
 import jrt.entities.{body_of, here, info, set_value, uuid_of, value}
 import jrt.entity_events.{damage_event, effect_in, guards_of, tell_damage, tell_effect, tell_heal}
-import jrt.entity_host.{act, animate, attribute, change_attribute, change_saved, give_effect, guards, hurt, kill as kill_now, set_flag, take_effect}
+import jrt.entity_host.{act, animate, attribute, change_attribute, change_saved, give_effect, guards, hurt, kill as kill_now, late_for, set_flag, set_number, take_effect, write_last_damage}
 import jrt.enums_bukkit.{known}
 import jrt.equipment.{slot_ref}
-import jrt.game.{need}
+import jrt.game.{need, need_there}
 import jrt.iterators.{elements}
 import jrt.items.{stack_ref}
 import jrt.outside.{Uuid}
@@ -65,7 +65,8 @@ pub fn set_health(vm: mut Vm, this: Ref, to: f64) ! Thrown {
     let who = (try here(mut vm, this)) else return
     let most = try most_health(mut vm, this)
     if not (to >= 0.0 and to <= most) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Health value ({to}) must be between 0 and {most}")
+        let base = if let a = attribute(vm.host, who, "minecraft:max_health") { a.base } else { most }
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Health value ({to}) must be between 0 and {most}. (attribute base value: {base})")
     }
     if to == 0.0 {
         _ = kill_now(mut vm.host, who)
@@ -110,7 +111,10 @@ pub fn set_absorption(vm: mut Vm, this: Ref, to: f64) ! Thrown {
     if not (to >= 0.0 and to.is_finite()) {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "amount < 0 or non-finite")
     }
-    _ = try set_value(mut vm, this, "AbsorptionAmount", Tag.Float(f32.nearest(to)))
+    // No more than its most, which is 0 until something raises that.
+    let who = (try here(mut vm, this)) else return
+    let most = if let a = attribute(vm.host, who, "minecraft:max_absorption") { a.value } else { 0.0 }
+    _ = try set_value(mut vm, this, "AbsorptionAmount", Tag.Float(f32.nearest(to.min(most))))
 }
 
 // Damage.
@@ -165,6 +169,13 @@ fn damage_with(vm: mut Vm, this: Ref, amount: f64, kind: String, causing: Ref, d
     blow.waits = e.living and left >= f64(e.health)
     blow.leaves = f32.nearest((f64(e.health) - left.max(0.0)).max(0.0))
     _ = hurt(mut vm.host, who, blow)
+    if vm.shows_calls {
+        vm.blows += 1
+        let why = if blow.waits { "deadly" } else { late_for(vm.host) }
+        if why != "" {
+            vm.late_blows.insert(String(why), (vm.late_blows.get(why) ?? 0) + 1)
+        }
+    }
 }
 
 //@ org/bukkit/entity/LivingEntity.getLastDamage()D
@@ -197,7 +208,7 @@ pub fn effects_on(vm: mut Vm, this: Ref) -> List<Effect> ! Thrown {
 
 //@ org/bukkit/entity/LivingEntity.addPotionEffect(Lorg/bukkit/potion/PotionEffect;)Z
 pub fn add_effect(vm: mut Vm, this: Ref, effect: Ref) -> bool ! Thrown {
-    try need(mut vm, effect, "PotionEffect cannot be null")
+    try need_there(mut vm, effect, "Cannot invoke \"org.bukkit.potion.PotionEffect.getType()\" because \"effect\" is null")
     let gets = (try effect_in(vm, effect)) else return false
     let who = (try here(mut vm, this)) else return false
     let had = (try effects_on(mut vm, this)).find(|e| e.key == gets.key)?.copy()
@@ -237,10 +248,17 @@ pub fn add_effects(vm: mut Vm, this: Ref, all: Ref) -> bool ! Thrown {
     return fine
 }
 
+// The key of a type of effect. Paper has no words for null here.
+fn effect_kind(vm: mut Vm, kind: Ref) -> String ! Thrown {
+    if kind == NULL {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+    return try effect_type_key(vm, kind)
+}
+
 //@ org/bukkit/entity/LivingEntity.getPotionEffect(Lorg/bukkit/potion/PotionEffectType;)Lorg/bukkit/potion/PotionEffect;
 pub fn get_effect(vm: mut Vm, this: Ref, kind: Ref) -> Ref ! Thrown {
-    try need(mut vm, kind, "PotionEffectType cannot be null")
-    let key = try effect_type_key(vm, kind)
+    let key = try effect_kind(mut vm, kind)
     let found = (try effects_on(mut vm, this)).find(|e| e.key == key)?.copy()
     return if let e = found { effect_ref(mut vm, e) } else { NULL }
 }
@@ -269,8 +287,7 @@ fn remove_one(vm: mut Vm, this: Ref, who: Uuid, had: Effect) -> bool {
 
 //@ org/bukkit/entity/LivingEntity.removePotionEffect(Lorg/bukkit/potion/PotionEffectType;)V
 pub fn remove_effect(vm: mut Vm, this: Ref, kind: Ref) ! Thrown {
-    try need(mut vm, kind, "PotionEffectType cannot be null")
-    let key = try effect_type_key(vm, kind)
+    let key = try effect_kind(mut vm, kind)
     let who = (try here(mut vm, this)) else return
     let had = (try effects_on(mut vm, this)).find(|e| e.key == key)?.copy() else return
     _ = remove_one(mut vm, this, who, had)
@@ -391,11 +408,11 @@ pub fn unhurt_for(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 //@ org/bukkit/entity/LivingEntity.setNoDamageTicks(I)V
 pub fn set_unhurt_for(vm: mut Vm, this: Ref, ticks: i32) ! Thrown {
     let who = (try here(mut vm, this)) else return
-    _ = act(mut vm.host, who, "state", [("no_damage_ticks", Tag.Int(ticks))])
+    _ = set_number(mut vm.host, who, "no_damage_ticks", ticks)
 }
 
 //@ org/bukkit/entity/LivingEntity.setLastDamage(D)V
 pub fn set_last_damage(vm: mut Vm, this: Ref, to: f64) ! Thrown {
     let who = (try here(mut vm, this)) else return
-    _ = act(mut vm.host, who, "state", [("last_damage", Tag.Float(f32.nearest(to)))])
+    _ = write_last_damage(mut vm.host, who, f32.nearest(to))
 }

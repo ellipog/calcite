@@ -112,6 +112,10 @@ pub struct Host {
     pub unborn: List<Unborn> = []
     /// Those the plugin has made and told of, which the server tells of once the call is over.
     pub told: List<Made> = []
+    /// Whose push is being told. It goes on from the speed they had, so what's written of that is lost.
+    pub knocked: Uuid? = none
+    /// The health of those it has taken away.
+    pub left_health: List<(Uuid, f32)> = []
     /// The one its listeners hear of now, before it's in its world.
     pub coming: Uuid? = none
     /// The names of registries' entries, for events that have the handle of one.
@@ -128,6 +132,8 @@ pub struct Host {
     /// The plugin's own ID, and whether the worlds are in the middle of a tick, where none can come or go.
     pub id: String = "asker"
     pub worlds_busy: bool = false
+    /// Whether the server opens none for plugins.
+    pub worlds_refused: bool = false
     /// The chunks that wait for the plugin to make them, those it was given with their world, X, Z and lowest
     /// Y, and what it gave for each: its number, blocks and biomes, and whether it's to be asked for more of
     /// the same. And biomes by the server's numbers.
@@ -601,6 +607,12 @@ const PARTS: [str; 24] = [
     "border damage=0.2d", "border buffer=5.0d", "border warning_distance=5", "border warning_time=300",
 ]
 
+/// What's added to a player's handle for the one they have as an entity, to a world's place in the list for its handle,
+/// and to a registry entry's.
+pub const AS_ENTITY: u64 = 1000000
+pub const AS_WORLD: u64 = 2000000
+pub const AS_ENTRY: u64 = 3000000
+
 pub struct FakeWorld {
     pub info: WorldInfo
     pub border: Border
@@ -700,7 +712,9 @@ impl Host {
         return self.player_name(who) ?? who.text()
     }
 
-    // Handles, as the server has in its events: here a player's or a world's place in its list, from 1.
+    // Handles, as the server has in its events. A player's is their place in the list here, from 1. As an entity they
+    // have another, and a world's and a registry entry's are numbers of their own too, so that whoever takes one kind for
+    // another finds nothing, as on a server.
 
     pub fn player_with(self, raw: u64) -> Uuid? {
         return if raw >= 1 and raw <= u64(self.players.len()) { some(self.players[usize.wrap(raw) - 1].id) } else { none }
@@ -748,9 +762,9 @@ impl Host {
         return Tag.Compound(self.set_to.copy())
     }
 
-    pub fn set_setting(mut self, name: str, to: Tag) {
+    pub fn set_setting(mut self, name: String, to: Tag) {
         self.done.push("set {name} {tag_text(to)}")
-        self.set_to.insert(String(name), to.copy())
+        self.set_to.insert(name.copy(), to.copy())
     }
 
     /// The world's age in ticks.
@@ -806,9 +820,9 @@ impl Host {
         return if usize(state) < self.states.len() { self.states[usize(state)].copy() } else { "minecraft:air" }
     }
 
-    /// The name of a registry's entry by its handle, which is its place in `entries` here.
+    /// The name of a registry's entry by its handle, which is `AS_ENTRY` and its place in `entries` here.
     pub fn entry_name(self, raw: u64) -> String {
-        return if raw < u64(self.entries.len()) { self.entries[usize.wrap(raw)].copy() } else { "" }
+        return if raw >= AS_ENTRY and raw - AS_ENTRY < u64(self.entries.len()) { self.entries[usize.wrap(raw - AS_ENTRY)].copy() } else { "" }
     }
 
     /// The port a connection is from.
@@ -843,8 +857,8 @@ impl Host {
     }
 
     pub fn uuid_of_entity(self, raw: u64) -> Uuid? {
-        if let who = self.player_with(raw) {
-            return some(who)
+        if raw > AS_ENTITY and raw <= AS_ENTITY + u64(self.players.len()) {
+            return self.player_with(raw - AS_ENTITY)
         }
         // A test's events have its number for its handle.
         if let at = self.bodies.all.position(|e| u64.wrap(e.body.number) == raw) {
@@ -854,12 +868,12 @@ impl Host {
     }
 
     pub fn world_of(self, raw: u64) -> String? {
-        return if raw >= 1 and raw <= u64(self.worlds.len()) { some(self.worlds[usize.wrap(raw) - 1].info.id.copy()) } else { none }
+        return if raw > AS_WORLD and raw <= AS_WORLD + u64(self.worlds.len()) { some(self.worlds[usize.wrap(raw - AS_WORLD) - 1].info.id.copy()) } else { none }
     }
 
     pub fn handle_of(self, world: String) -> u64? {
         let at = self.world_at(world) else return none
-        return some(u64(at) + 1)
+        return some(AS_WORLD + u64(at) + 1)
     }
 
     // The server.
@@ -1189,10 +1203,11 @@ impl Host {
     /// Opens a world, or makes it with `settings`, as `world_open` of the plugin interface has them.
     pub fn open_world(mut self, id: String, settings: Tag) -> WorldDone {
         if self.worlds_busy { return WorldDone.NotNow }
+        if self.worlds_refused { return WorldDone.Refused(String("this server has no world folder")) }
         self.done.push("open {id} {settings.to_snbt()}")
         self.add_world(id, -64, 384)
-        let at = self.world_at(id) else return WorldDone.Refused
-        let Compound(given) = settings else return WorldDone.Refused
+        let at = self.world_at(id) else return WorldDone.Refused(String("it isn't there"))
+        let Compound(given) = settings else return WorldDone.Refused(String("its settings can't be read"))
         for (name, v) in given { self.worlds[at].parts.insert("settings {name}", v.copy()) }
         return WorldDone.Done
     }
@@ -1200,7 +1215,7 @@ impl Host {
     /// Closes a world, and saves it first if `save` says so.
     pub fn close_world(mut self, id: String, save: bool) -> WorldDone {
         if self.worlds_busy { return WorldDone.NotNow }
-        let at = self.world_at(id) else return WorldDone.Refused
+        let at = self.world_at(id) else return WorldDone.Refused(String("it isn't there"))
         self.done.push("close {id} {save}")
         _ = self.worlds.remove(at)
         return WorldDone.Done
@@ -1362,6 +1377,20 @@ impl Host {
     pub fn put_state(mut self, id: String, x: i32, y: i32, z: i32, state: i32, physics: bool) -> bool {
         let text = self.blocks.table().value.text(state)
         return self.set_block(id, x, y, z, text, physics)
+    }
+
+    /// Sets a block with the flags `flags`, which are vanilla's and those `block_set` of the plugin
+    /// interface takes.
+    pub fn lay(mut self, id: String, x: i32, y: i32, z: i32, state: i32, flags: i32) -> bool {
+        self.done.push("lay {id} {x} {y} {z} {flags}")
+        return self.put_state(id, x, y, z, state, flags & 1 != 0)
+    }
+
+    /// Has done what setting the block that's there with `flags` would do around it, as `block_update` of
+    /// the plugin interface does.
+    pub fn update_block(mut self, id: String, x: i32, y: i32, z: i32, flags: i32) -> bool {
+        self.done.push("update {id} {x} {y} {z} {flags}")
+        return true
     }
 
     /// Whether a state could stay at a place. Here that's a whole block, or anything with a block under it.

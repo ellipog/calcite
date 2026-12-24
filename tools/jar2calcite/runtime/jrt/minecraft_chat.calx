@@ -1,0 +1,150 @@
+module jrt.minecraft_chat
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BOUND_CHAT_TYPE, PACKED_MESSAGE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.game.{component}
+import jrt.minecraft_packets.{Reader, body_in}
+import jrt.minecraft_text.{minecraft_text, text_tag}
+import jrt.optionals.{of_nullable}
+import jrt.text_tags.{tag_json}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What a player's message has in the packet that brings it to another player, for plugins that catch those
+// and send the text some other way.
+
+/// The place of a message's text.
+const TEXT: usize = 0
+
+/// The places of a type of chat's ID, and of the names it's put with, whose second may be null.
+const TYPE: usize = 0
+const SENDER: usize = 1
+const TARGET: usize = 2
+
+const CHAT_TYPES: str = "chat_type"
+
+// How long a signature is.
+const SIGNATURE: usize = 256
+
+// A packet's bytes, read as far as its message.
+fn at_message(vm: Vm, this: Ref) -> Reader ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    // How many the client has been sent, who sent it, and how many they have.
+    _ = r.varint()
+    r.skip(16)
+    _ = r.varint()
+    if r.byte() != 0 {
+        r.skip(SIGNATURE)
+    }
+    return r
+}
+
+// As far as what the server makes of it.
+fn at_unsigned(vm: Vm, this: Ref) -> Reader ! Thrown {
+    var r = try at_message(vm, this)
+    _ = r.text()
+    // When it was sent, and its salt.
+    r.skip(16)
+    // The messages its sender had seen, each by its number, or by its signature.
+    for _ in 0..r.varint() {
+        if r.varint() == 0 {
+            r.skip(SIGNATURE)
+        }
+        if r.is_over {
+            break
+        }
+    }
+    return r
+}
+
+/// What the player wrote.
+//@ net/minecraft/network/protocol/game/ClientboundPlayerChatPacket.body()Lnet/minecraft/network/chat/SignedMessageBody$Packed;
+pub fn message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = try at_message(vm, this)
+    let text = vm.new_text(r.text())
+    let made = vm.new_object(PACKED_MESSAGE)
+    vm.put_r(made, TEXT, text)
+    return made
+}
+
+//@ net/minecraft/network/chat/SignedMessageBody$Packed.content()Ljava/lang/String;
+pub fn content(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TEXT)
+}
+
+// A component's tag as one of Minecraft's objects.
+fn component_of(vm: mut Vm, tag: Tag) -> Ref {
+    let held = component(mut vm, tag_json(tag))
+    return minecraft_text(mut vm, held)
+}
+
+/// What it says once plugins have changed it, or nothing if none did.
+//@ net/minecraft/network/protocol/game/ClientboundPlayerChatPacket.unsignedContent()Ljava/util/Optional;
+pub fn unsigned(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = try at_unsigned(vm, this)
+    let text = if r.byte() != 0 { component_of(mut vm, r.tag()) } else { NULL }
+    return of_nullable(mut vm, text)
+}
+
+/// The type of chat it's shown as, with who sent it and who it's for.
+//@ net/minecraft/network/protocol/game/ClientboundPlayerChatPacket.chatType()Lnet/minecraft/network/chat/ChatType$Bound;
+pub fn chat_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = try at_unsigned(vm, this)
+    if r.byte() != 0 {
+        r.skip_tag()
+    }
+    // What a filter hid: nothing, all of it, or some, which it says by its bits.
+    if r.varint() == 2 {
+        for _ in 0..r.varint() {
+            r.skip(8)
+            if r.is_over {
+                break
+            }
+        }
+    }
+    let number = r.varint() - 1
+    let types = vm.host.bags.registry_names(CHAT_TYPES, false)
+    if number < 0 or number >= i32.wrap(types.len()) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a message with a type of chat of its own can't be read")
+    }
+    let id = vm.new_text(types[usize.wrap(number)].copy())
+    let made = vm.new_object(BOUND_CHAT_TYPE)
+    vm.put_r(made, TYPE, id)
+    let sender = component_of(mut vm, r.tag())
+    vm.put_r(made, SENDER, sender)
+    if r.byte() != 0 {
+        let target = component_of(mut vm, r.tag())
+        vm.put_r(made, TARGET, target)
+    }
+    return made
+}
+
+/// A text as the chat shows it for this type, such as with who sent it before it.
+//@ net/minecraft/network/chat/ChatType$Bound.decorate(Lnet/minecraft/network/chat/Component;)Lnet/minecraft/network/chat/Component;
+pub fn decorate(vm: mut Vm, this: Ref, text: Ref) -> Ref ! Thrown {
+    let id = try vm.text(try vm.get_r(this, TYPE))
+    let chat = vm.host.bags.entry_field(CHAT_TYPES, id, "chat") ?? Tag.End
+    let parameters = chat.get("parameters") ?? Tag.End
+    var with: List<Tag> = []
+    if let List(all) = parameters {
+        for p in all {
+            let which = p.as_str() ?? ""
+            let given = match which {
+                "sender" => vm.peek_r(this, SENDER),
+                "target" => vm.peek_r(this, TARGET),
+                _ => text,
+            }
+            // A type that names someone it's for says nothing there for a message to everyone.
+            with.push(if given == NULL and which == "target" { Tag.String("") } else { try text_tag(vm, given) })
+        }
+    }
+    var made = LinkedMap<String, Tag>()
+    made.insert("translate", chat.get("translation_key") ?? Tag.String(""))
+    made.insert("with", Tag.List(with))
+    if let Compound(style) = chat.get("style") ?? Tag.End {
+        for (key, value) in style {
+            made.insert(key.copy(), value.copy())
+        }
+    }
+    return component_of(mut vm, Tag.Compound(made))
+}
