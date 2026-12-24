@@ -159,6 +159,11 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
+| `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.21. |
+| `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.21. |
+| `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.21. |
+| `missing` | `bool` | nei | Om sengen eller ankeret deres er borte. Siden 1.21. |
+| `ends` | `bool` | nei | Om de kommer fra rulleteksten i Enden og ikke fra døden. Siden 1.21. |
 
 ## player_chat
 

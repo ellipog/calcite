@@ -217,7 +217,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"tab_complete"` | nej | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | nej | `player`, `from`, `to` |
-| `"player_respawn"` | nej | `player`, `world`*, `at`* |
+| `"player_respawn"` | nej | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | nej | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |

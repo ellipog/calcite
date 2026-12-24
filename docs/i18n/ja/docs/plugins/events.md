@@ -217,7 +217,7 @@ pub fn faster(ctx: GlobalCtx, e: Event) ! AbiError {
 | `"tab_complete"` | いいえ | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
-| `"player_respawn"` | いいえ | `player`, `world`*, `at`* |
+| `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | いいえ | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | はい | `player`?, `command`*, `rcon`? |

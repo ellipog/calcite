@@ -159,6 +159,11 @@ Um jogador está renascendo.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
 | `at` | `vec3` | sim | A posição em que o jogador renasce. |
+| `yaw` | `f32` | sim | Para onde ele vai olhar. Desde a 1.21. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo. Desde a 1.21. |
+| `kind` | `str` | não | Onde ele renasce: `bed`, `anchor`, `forced` para um lugar dado por um comando ou plugin, ou `world`. Desde a 1.21. |
+| `missing` | `bool` | não | Se a cama ou a âncora dele sumiu. Desde a 1.21. |
+| `ends` | `bool` | não | Se ele vem dos créditos do End e não da morte. Desde a 1.21. |
 
 ## player_chat
 
