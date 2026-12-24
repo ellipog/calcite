@@ -229,6 +229,7 @@ And these only change what a player's client shows, until the server next sends 
 | `show_sign` | The editor of a sign that doesn't have to be there. What they write comes back as `"sign_written"`. | `pos`, and `front`, 0 for the back. |
 | `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
 | `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
+| `show_map` | What's on a map. | `map`, `scale`, `locked`, `icons`, each with `type`, `x`, `y`, `rotation` and maybe `name`, and `x`, `y`, `width`, `height` and `colors`, the part of the picture that changes. |
 | `show_experience` | Another experience bar. | `progress`, `level` and `total`. |
 | `show_health` | Other hearts and food, or their own again. | `health`, `food` and `saturation`. |
 | `health_scale` | Full health as this many points, two for a heart, until they leave. | `scale` and `on`. |
@@ -263,6 +264,7 @@ And of a world, with `world_act`:
 | --- | --- | --- |
 | `get_ray` | The block a line meets first: `at`, `block` and `face`. | `from`, `to`, `solid`, 1 for only what's in the way of moving, and `fluids`, 1 for sources and 2 for any. |
 | `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
+| `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
 | `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
 
 ### States

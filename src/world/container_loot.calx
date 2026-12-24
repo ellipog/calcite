@@ -11,6 +11,7 @@ import world.block_level.{BlockLevel, update_output_signal}
 import world.drops.{DropLevel, checked_roll, loot_too_deep}
 import world.loot.{Explored, Loot, LootParams, random_sequence, trade_asking}
 import world.menu.{count_of, with_count}
+import world.plugin_asks.{WorkAsk}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
@@ -205,6 +206,30 @@ fn checked_fill<R: RandomSource>(batch: List<Tag?>?, filled: List<bool>, random:
     return some(fill_slots(items, filled, mut random))
 }
 
+// What plugins leave of the loot `items` that `table` made at `origin`: nothing where they cancel it,
+// and the loot as it was where what they make of it doesn't fit in what it's put in.
+fn asked_loot<L: BlockAccess + BlockLevel + DropLevel>(level: mut L, loot: Loot, table: String, origin: (f64, f64, f64), params: LootParams, items: List<Tag?>?, depth: i32) -> List<Tag?>? {
+    let made_now = items else return none
+    let (x, y, z) = origin
+    var stacks = List<Tag>()
+    for one in made_now {
+        let s = one else continue
+        if count_of(some(s.copy())) > 0 { stacks.push(s.copy()) }
+    }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("table"), Tag.Str(table.copy()))
+    fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    fields.insert(String("items"), Tag.List(stacks))
+    fields.insert(String("luck"), Tag.Float(params.luck))
+    if let id = params.vehicle { fields.insert(String("vehicle"), Tag.Int(id)) }
+    let said = level.ask_aside(WorkAsk.LootGenerate, i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), fields, true)
+    if said.cancelled { return some(List<Tag?>()) }
+    let Tag.List(now) = said.fields.find("items")?.copy() ?? Tag.End else return some(made_now.copy())
+    var left = List<Tag?>()
+    for one in now { left.push(some(one.copy())) }
+    return if loot.items.fits_batch(left, depth) { some(left) } else { some(made_now.copy()) }
+}
+
 // The loot `table` makes into `size` slots, rolled with `given`, `THIS_ENTITY` where it has
 // `this`, and `origin`, from a random of its
 // seed where that isn't 0, else from the table's random sequence, else the level's random.
@@ -223,9 +248,12 @@ fn loot_made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, ta
     }
     var got: (List<(usize, Tag)>, bool)? = none
     let rolled_table = shared.value.table(table.copy()) ?? Tag.End
+    // Nothing the level lent is out while plugins are asked.
+    let asks = level.asks_work(WorkAsk.LootGenerate)
     if seed != 0 {
         var random = LegacyRandom.new(seed)
-        let items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
+        var items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
+        if asks { items = asked_loot(mut level, shared.value, table, origin, params, items, depth) }
         got = checked_fill(items, filled, mut random)
     } else if let name = random_sequence(shared.value, table.copy()) {
         var random = level.lend_sequence(name.copy()) else {
@@ -233,13 +261,29 @@ fn loot_made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, ta
             return some(List<(usize, Tag)>())
         }
         let items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
-        got = checked_fill(items, filled, mut random)
-        level.give_back_sequence(name, random)
+        if asks {
+            level.give_back_sequence(name.copy(), random)
+            let left = asked_loot(mut level, shared.value, table, origin, params, items, depth)
+            var rest = level.lend_sequence(name.copy()) else return some(List<(usize, Tag)>())
+            got = checked_fill(left, filled, mut rest)
+            level.give_back_sequence(name, rest)
+        } else {
+            got = checked_fill(items, filled, mut random)
+            level.give_back_sequence(name, random)
+        }
     } else {
         var random = level.lend_level_random()
         let items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
-        got = checked_fill(items, filled, mut random)
-        level.give_back_level_random(random)
+        if asks {
+            level.give_back_level_random(random)
+            let left = asked_loot(mut level, shared.value, table, origin, params, items, depth)
+            var rest = level.lend_level_random()
+            got = checked_fill(left, filled, mut rest)
+            level.give_back_level_random(rest)
+        } else {
+            got = checked_fill(items, filled, mut random)
+            level.give_back_level_random(random)
+        }
     }
     let (placed, over) = got else return none
     if over {

@@ -2678,6 +2678,129 @@ Hay chunks de mundos que un plugin abrió con `made` esperándolo. El plugin los
 | --- | --- | --- | --- |
 | `plugin` | `str` | no | El ID del plugin al que esperan. |
 
+## map_ready
+
+Se hizo un mapa, o se leyó por primera vez desde que arrancó el servidor. Se lanza al final del tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 173 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `map` | `i32` | no | El número del mapa. |
+
+## map_wanted
+
+Un jugador tiene un mapa que dibuja un plugin, en su inventario o en un marco cercano. Se lanza al final de cada tick para cada uno de ellos, y de cada décimo para uno en un marco.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 174 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `map` | `i32` | no | El número del mapa. |
+| `whole` | `bool` | no | Si nunca lo ha recibido. |
+| `due` | `bool` | no | Si le toca recibir lo que hay en él, una de cada cinco veces. |
+
+## loot_generate
+
+El botín de un cofre, otro contenedor o un vehículo con cofre se ha sacado de su tabla de botín, porque alguien lo abre o algo mira dentro, y está a punto de ponerse en él. Cancelarlo lo deja vacío.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 175 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El contenedor, o el bloque en el que está un vehículo. |
+| `at` | `vec3` | no | El lugar para el que se hace el botín: el centro del contenedor, o donde está el vehículo. |
+| `table` | `str` | no | La tabla de botín, como `minecraft:chests/simple_dungeon`. |
+| `items` | `list:item` | sí | Lo que salió, antes de dividirlo y repartirlo por las ranuras. |
+| `luck` | `f32` | no | La suerte con la que se sacó. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El vehículo, donde es uno. Opcional. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## crafter_craft
+
+Un fabricador está a punto de fabricar. Cancelarlo deja lo que tiene dentro.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 176 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El fabricador. |
+| `recipe` | `str` | no | La receta. |
+| `result` | `item` | sí | Lo que hace. |
+
+## block_cook
+
+La comida empieza a cocinarse en una hoguera o ya está hecha en ella, o un soporte para pociones empieza a preparar. Si se cancela, la comida que está hecha se queda en la hoguera, donde se vuelve a preguntar por ella en el tick siguiente, y no pasa nada con lo que empieza. Los hornos tienen `furnace_start` y `furnace_smelt`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 177 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | La hoguera o el soporte para pociones. |
+| `what` | `str` | no | `campfire_start`, `campfire` para la comida que está hecha, o `brewing_start`. |
+| `item` | `item` | no | La comida, o el ingrediente de lo que se prepara. |
+| `result` | `item` | sí | En qué se convierte la comida que está hecha. Opcional. |
+| `recipe` | `str` | no | La receta, o vacío para un soporte para pociones. |
+| `slot` | `i32` | no | La ranura de la hoguera o del soporte para pociones en la que está. |
+| `ticks` | `i32` | sí | Cuántos ticks tarda desde ahora, para lo que empieza. |
+| `total` | `i32` | sí | Cuántos ticks cuenta como el total la flecha de un soporte para pociones. |
+| `source` | `str` | no | El tipo de la entidad que puso comida en una hoguera, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien la puso ahí, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## block_destroy
+
+Un bloque está a punto de romperse sin que nadie lo pique, como una antorcha que se queda sin pared, una planta a la que llega el agua, o uno que destruye un comando. Cancelarlo lo deja como está.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 178 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `was` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `state` | `u32` | no | El ID de estado de bloque en ejecución que deja: aire, o el agua en la que estaba. |
+| `effect` | `u32` | sí | El ID de estado de bloque en ejecución del bloque cuyas partículas y sonido se reproducen. El aire no tiene. |
+| `drops` | `bool` | sí | Si suelta sus objetos. |
+| `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
+## block_ring
+
+Un bloque musical está a punto de sonar o una campana de tocar, o una campana que ha tocado muestra a los saqueadores cercanos. Cancelarlo deja a los dos primeros en silencio.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 179 | 1.21 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `what` | `str` | no | `note`, `bell`, o `resonate` para los saqueadores. |
+| `instrument` | `str` | sí | El instrumento de un bloque musical, como lo llama su estado de bloque, por ejemplo `harp`. Opcional. |
+| `note` | `i32` | sí | Su nota, de 0 a 24. Opcional. |
+| `side` | [`enum:Face`](types.md#face) | no | El lado por el que se golpea una campana. Opcional. |
+| `entities` | [`list:handle:entity`](README.md#handles) | no | Los saqueadores que van a brillar. Opcional. |
+| `source` | `str` | no | El tipo de la entidad que toca una campana, como `minecraft:player`, o vacío si no la hay. |
+| `actor` | `nbt` | no | Quien la toca, como compuesto con el `uuid` en cuatro enteros. Opcional. |
+
 ## lectern_take
 
 Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
@@ -2954,6 +3077,20 @@ Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual s
 | `old` | `item` | no | Lo que contenía. Se omite si estaba vacía. Opcional. |
 | `item` | `item` | no | Lo que contiene ahora. Se omite si está vacía. Opcional. |
 | `triggers` | `bool` | sí | Si los progresos que miran el inventario se enteran. |
+
+## container_closing
+
+El menú que un jugador tiene abierto está a punto de cerrarse, con todo aún en sus ranuras y en el cursor. Lo que un manejador saque de él no vuelve al jugador.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 200 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `info` | `nbt` | no | Lo que `menu_info` dice del menú. |
+| `reason` | `str` | no | Por qué se cierra, como en `container_close`. |
 
 ## player_join_place
 

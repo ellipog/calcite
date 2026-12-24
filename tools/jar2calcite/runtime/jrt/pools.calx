@@ -461,7 +461,15 @@ fn submit_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Ref)
     if is_scheduled(vm, pool) {
         return try schedule_task(mut vm, pool, work, is_callable, result, 0, 0)
     }
-    let task = new_task(mut vm, FUTURE_TASK, work, is_callable, result)
+    var task = NULL
+    if vm.class_at(pool) < FIRST_PLUGIN_CLASS {
+        task = new_task(mut vm, FUTURE_TASK, work, is_callable, result)
+    } else if is_callable {
+        // A plugin's own executor can make futures of its own, as Guava's do.
+        task = try (vm.hooks.new_task_call)(mut vm, pool, work)
+    } else {
+        task = try (vm.hooks.new_task_run)(mut vm, pool, work, result)
+    }
     try (vm.hooks.execute)(mut vm, pool, task)
     return task
 }
@@ -523,8 +531,23 @@ fn submit_each(vm: mut Vm, pool: Ref, tasks: Ref) -> Ref ! Thrown {
 
 fn are_all_done(vm: mut Vm, list: Ref, _n: i64) -> bool {
     vm.touch()
+    var futures: List<Ref> = []
     if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
-        return xs.list.all(|f| vm.peek_i(f, TASK_STATE) != TASK_WAITS)
+        futures = xs.list.copy()
+    }
+    for f in futures {
+        if vm.class_at(f) < FIRST_PLUGIN_CLASS {
+            if vm.peek_i(f, TASK_STATE) == TASK_WAITS {
+                return false
+            }
+            continue
+        }
+        // One of a plugin's own says so itself. If that throws, there's nothing to wait for.
+        if let ok(n) = (vm.hooks.future_is_done)(mut vm, f) {
+            if n == 0 {
+                return false
+            }
+        }
     }
     return true
 }
@@ -607,7 +630,7 @@ fn invoke_one(vm: mut Vm, pool: Ref, tasks: Ref, nanos: i64) -> Ref ! Thrown {
     } else {
         list = try submit_each(mut vm, pool, tasks)
         if (try vm.items(list)).is_empty() {
-            fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+            fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
         }
     }
     let ends = until(mut vm, nanos)
@@ -621,7 +644,7 @@ fn invoke_one(vm: mut Vm, pool: Ref, tasks: Ref, nanos: i64) -> Ref ! Thrown {
         _ = try task_cancel(mut vm, f, true)
     }
     if is_late {
-        fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+        fail vm.raise_plain(TIMEOUT_EXCEPTION)
     }
     return try task_result(mut vm, one)
 }
@@ -661,7 +684,7 @@ pub fn pool_single_with(vm: mut Vm, factory: Ref) -> Ref ! Thrown {
 
 fn check_size(vm: mut Vm, size: i32, least: i32) ! Thrown {
     if size < least {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
     }
 }
 
@@ -752,7 +775,7 @@ pub fn adapter_call(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 fn init_pool(vm: mut Vm, this: Ref, core: i32, most: i32, keep: i64, unit: Ref, queue: Ref, factory: Ref, refusal: Ref) ! Thrown {
     if core < 0 or most <= 0 or most < core or keep < 0 {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
     }
     let nanos = try unit_nanos(vm, unit, keep)
     try vm.not_null(queue)
@@ -810,7 +833,7 @@ pub fn pool_core(vm: Vm, this: Ref) -> i32 ! Thrown {
 pub fn pool_set_core(vm: mut Vm, this: Ref, to: i32) ! Thrown {
     try check_pool(vm, this)
     if to < 0 or vm.peek_i(this, MOST) < to {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
     }
     let more = to - vm.peek_i(this, CORE)
     vm.put_i(this, CORE, to)
@@ -831,7 +854,7 @@ pub fn pool_most(vm: Vm, this: Ref) -> i32 ! Thrown {
 //@ java/util/concurrent/ThreadPoolExecutor.setMaximumPoolSize(I)V
 pub fn pool_set_most(vm: mut Vm, this: Ref, to: i32) ! Thrown {
     if to <= 0 or to < try vm.get_i(this, CORE) {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
     }
     vm.put_i(this, MOST, to)
 }
@@ -847,7 +870,7 @@ pub fn pool_keep(vm: mut Vm, this: Ref, unit: Ref) -> i64 ! Thrown {
 pub fn pool_set_keep(vm: mut Vm, this: Ref, n: i64, unit: Ref) ! Thrown {
     let nanos = try unit_nanos(vm, unit, n)
     if n < 0 {
-        fail Thrown.Ex(vm.new_object(ILLEGAL_ARGUMENT_EXCEPTION))
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
     }
     if n == 0 and (try vm.get_i(this, CORE_ENDS)) != 0 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Core threads must have nonzero keep alive times")
@@ -1517,7 +1540,7 @@ pub fn task_is_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
 fn task_result(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let state = vm.peek_i(this, TASK_STATE)
     if state == TASK_CANCELLED {
-        fail Thrown.Ex(vm.new_object(CANCELLATION_EXCEPTION))
+        fail vm.raise_plain(CANCELLATION_EXCEPTION)
     }
     if state == TASK_FAILED {
         let error = vm.peek_r(this, TASK_ERROR)
@@ -1537,7 +1560,7 @@ fn wait_for(vm: mut Vm, task: Ref, nanos: i64) -> Ref ! Thrown {
     try check_task(vm, task)
     // One that's done gives its result to an interrupted thread too.
     if not is_done(mut vm, task, 0) and not try pause(mut vm, Want { what: "Future.get", check: is_done, on: task, until: ends }) {
-        fail Thrown.Ex(vm.new_object(TIMEOUT_EXCEPTION))
+        fail vm.raise_plain(TIMEOUT_EXCEPTION)
     }
     return try task_result(mut vm, task)
 }
