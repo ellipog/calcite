@@ -377,6 +377,28 @@ Desde a API 1.21. A referência de cada chamada diz o que ela recebe, o que devo
 | [`world_look(world, part)`](api/world.md#world_look) | Lê uma parte de um mundo carregado, contando o que esta chamada e as anteriores fizeram com ele. |
 | [`world_change(world, act)`](api/world.md#world_change) | Muda algo em um mundo carregado na barreira do tick, depois de uma chamada bem-sucedida. |
 
+## Mapas {#maps}
+
+Desde a API 1.21, um plugin no escopo do servidor pode criar mapas, mudar o que o servidor sabe deles e pintá-los ele mesmo.
+
+| Chamada | O que faz |
+| --- | --- |
+| [`map_look(map, drawn)`](api/world.md#map_look) | O que o servidor tem de um mapa e, com `drawn`, seus pixels e marcadores. Lê um mapa que ninguém abriu ainda. |
+| [`map_act(map, act, with)`](api/world.md#map_act) | Faz na hora uma das ações abaixo. |
+| [`map_asked()`](api/world.md#map_asked) | Quais jogadores tiveram os mapas que o plugin pinta desde a última vez que ele perguntou, e quem está na vez de ver algo. |
+
+O que `map_act` pode fazer e o composto NBT que cada ação recebe:
+
+| Ação | Recebe |
+| --- | --- |
+| `make` | Qualquer campo de `set`. Devolve `map`, o número do mapa novo. |
+| `set` | `dimension`, `center_x`, `center_z`, `scale` de 0 a 4, `tracking`, `unlimited`, `locked` e `colors`, 16384 bytes. O que falta fica como está. |
+| `paint` | `over`, 1 para pintar por cima do que o servidor desenha. A partir daí o servidor não envia o mapa a ninguém. |
+| `leave` | Nada. O servidor volta a mostrar o mapa como é, como também faz quando o plugin não existe mais. |
+| `show` | `player`, o handle do jogador, e `patch` com `x`, `y`, `width`, `height` e `colors`, ou `marks`, uma lista com `type`, `x`, `y`, `rotation` e talvez `name`, ou ambos. |
+
+Um plugin que pinta um mapa chama `map_asked` uma vez por tick, desenha para os jogadores que estão na vez ou cujo mapa mudou desde então, e mostra a cada um o que é novo para ele. Um mapa é do último plugin que pediu para pintá-lo com `paint`. `"map_ready"` avisa de cada mapa novo antes que alguém o receba.
+
 ## Espelhar e girar uma seleção {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` recebe os bytes que `blocks_read` deu para uma caixa, os espelha e depois os gira, e devolve bytes para `blocks_write`. Escadas, portas e similares giram junto com a caixa, como nas estruturas do vanilla. A chamada não muda nenhum bloco. As entidades de bloco e as entidades não estão nos bytes, então um baú sai vazio.

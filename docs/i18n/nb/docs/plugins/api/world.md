@@ -820,3 +820,56 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | `save` | `bool` | Om det som er endret i den, skal lagres. Uten det er den slik den sist ble lagret når den åpnes igjen, og serveren lagrer verdener av seg selv med noen minutters mellomrom. |
 
 Returnerer 0 når kallet lykkes.
+
+## map_look
+
+Et kart slik serveren har det, også et ingen har åpnet siden serveren startet. `not_found` hvis kartet ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Nummeret til kartet, slik gjenstanden har det. |
+| `drawn` | `bool` | Om den skal gi det som er tegnet på det også. |
+
+Resultat: `bytes`. En NBT-sammensetning med `dimension`, `center_x`, `center_z`, `scale`, `tracking`, `unlimited` og `locked`, med `fresh` når denne pluginen nettopp fikk det laget eller lest, og med `drawn` også `colors`, en byte for hver piksel rad for rad, og `marks`, merkene på det.
+
+## map_act
+
+Gjør noe med et kart med en gang: `make`, `set`, `paint`, `leave` eller `show`. Guiden om verdener og blokker sier hva hver av dem trenger. `not_found` hvis kartet ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.21 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `map` | `i32` | Nummeret til kartet, eller 0 for å lage et med `make`. |
+| `act` | `str` | Hva den skal gjøre. |
+| `with` | `bytes` | Det handlingen trenger, en NBT-sammensetning. |
+
+Resultat: `bytes`. Hva som kom ut av det som en NBT-sammensetning, eller ingenting.
+
+## map_asked
+
+Hvilke spillere som har båret kartene denne pluginen maler, eller vært i nærheten av en ramme med et av dem, siden forrige gang den kalte dette. En spiller som bærer et kart, er der én gang per tick, og en i nærheten av en ramme med det hver 10. tick.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.21 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med en sammensetning for hvert kart: `map`, nummeret, `players`, spillernes håndtak, `due`, en byte for hver av dem, og for et kart pluginen maler oppå også `colors` og `marks` når de har endret seg. Byten er 2 for en spiller som nettopp har fått kartet, 1 når serveren ville sett etter noe å sende, noe den gjør hver femte gang og når verdenen har tegnet på kartet, og ellers 0.

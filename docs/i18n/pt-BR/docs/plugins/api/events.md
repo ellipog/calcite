@@ -1997,6 +1997,19 @@ Um jogador está escolhendo uma oferta no menu de um comerciante, o que move o p
 | `info` | `nbt` | não | O que `menu_info` diz do menu. |
 | `index` | `i32` | não | O lugar da oferta, a partir de 0. Pode ser uma que não existe. |
 
+## map_ready
+
+O servidor criou um mapa, ou leu um pela primeira vez desde que iniciou. Nenhum jogador recebe o mapa antes de isto terminar, então um plugin pode assumi-lo aqui e pintá-lo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 138 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `map` | `i32` | não | O número do mapa. |
+| `plugin` | `str` | não | O ID do plugin que o criou ou pediu, vazio se foi o servidor. |
+
 ## block_ignite
 
 Fogo está prestes a ser aceso onde não havia. O que um plugin ou um comando coloca não o dispara.

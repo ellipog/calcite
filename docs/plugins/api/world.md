@@ -820,3 +820,56 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | `save` | `bool` | Whether to save what changed in it. Without that it's as it was last saved when it's opened again, and the server saves a world by itself every few minutes. |
 
 Returns 0 on success.
+
+## map_look
+
+A map as the server has it, also one nobody has opened since the server started. `not_found` if there's no such map.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `map` | `i32` | The map's number, as its item has it. |
+| `drawn` | `bool` | Whether to give what's drawn on it too. |
+
+Result: `bytes`. An NBT compound with `dimension`, `center_x`, `center_z`, `scale`, `tracking`, `unlimited` and `locked`, with `fresh` where this plugin had it made or read just now, and with `drawn` also `colors`, a byte for each pixel row by row, and `marks`, the markers on it.
+
+## map_act
+
+Does something with a map at once: `make`, `set`, `paint`, `leave` or `show`. The guide to worlds and blocks lists what each needs. `not_found` if there's no such map.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `map` | `i32` | The map's number, or 0 to `make` one. |
+| `act` | `str` | What to do. |
+| `with` | `bytes` | What the act needs, an NBT compound. |
+
+Result: `bytes`. What came of it as an NBT compound, or nothing.
+
+## map_asked
+
+Which players have carried the maps this plugin paints, or been near an item frame with one, since it last called this. A player who carries a map is there once a tick, and one near an item frame with it every 10 ticks.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.21 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list with a compound for each map: `map`, its number, `players`, their handles, `due`, a byte for each of them, and for a map the plugin paints over also `colors` and `marks` where they've changed. The byte is 2 for a player who has only now got the map, 1 where the server would have looked for something to send, as it does every fifth time and when the world has drawn on the map, and otherwise 0.

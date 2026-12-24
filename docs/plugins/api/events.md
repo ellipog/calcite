@@ -1997,6 +1997,19 @@ A player is picking an offer in a merchant's menu, which moves the payment in fr
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `index` | `i32` | no | The offer's place, from 0. It can be one there isn't. |
 
+## map_ready
+
+The server has made a map, or read one for the first time since it started. No player is sent the map before this is over, so a plugin can take it over here and paint it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 138 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `map` | `i32` | no | The map's number. |
+| `plugin` | `str` | no | The ID of the plugin that made it or asked for it, empty if the server did. |
+
 ## block_ignite
 
 Fire is about to be lit where there was none. What a plugin or a command puts there doesn't fire it.

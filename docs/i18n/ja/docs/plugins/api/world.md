@@ -820,3 +820,56 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | `save` | `bool` | 変更された内容を保存するかどうか。保存しない場合、次に開いたときには最後に保存された状態になります。サーバーは数分ごとに自動でワールドを保存します。 |
 
 成功時は 0 を返します。
+
+## map_look
+
+サーバーが持っている地図。サーバーの起動後にまだ誰も開いていない地図も含みます。その地図がなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `map` | `i32` | 地図の番号。アイテムが持っているもの。 |
+| `drawn` | `bool` | 描かれている内容も返すかどうか。 |
+
+結果: `bytes`. `dimension`、`center_x`、`center_z`、`scale`、`tracking`、`unlimited`、`locked` を持つ NBT コンパウンド。このプラグインが今作成または読み込ませたばかりなら `fresh` もあります。`drawn` のときは `colors`（1 ピクセル 1 バイト、行ごと）と `marks`（地図上の印）も含みます。
+
+## map_act
+
+地図にすぐに何かをします: `make`、`set`、`paint`、`leave`、`show`。それぞれに必要なものはワールドとブロックのガイドにあります。その地図がなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.21 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `map` | `i32` | 地図の番号。`make` で作るときは 0。 |
+| `act` | `str` | 何をするか。 |
+| `with` | `bytes` | その操作に必要なもの。NBT コンパウンド。 |
+
+結果: `bytes`. 結果の NBT コンパウンド、または空。
+
+## map_asked
+
+前回の呼び出し以降、このプラグインが描く地図を持っていたか、地図の入った額縁の近くにいたプレイヤー。地図を持っているプレイヤーは 1 ティックに 1 回、地図の入った額縁の近くにいるプレイヤーは 10 ティックごとに入ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 地図ごとのコンパウンドの NBT リスト: 番号の `map`、プレイヤーのハンドルの `players`、プレイヤーごとに 1 バイトの `due`。プラグインが上に重ねて描く地図では、変わったときに `colors` と `marks` も入ります。バイトは、地図を手にしたばかりのプレイヤーでは 2、サーバーが送るものを探すはずだったとき (5 回に 1 回と、ワールドが地図に描いたとき) は 1、それ以外は 0 です。

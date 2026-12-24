@@ -820,3 +820,56 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | `save` | `bool` | Indica se o que mudou nele deve ser salvo. Sem isso, ao ser aberto de novo ele estará como foi salvo pela última vez, e o servidor salva os mundos sozinho a cada poucos minutos. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## map_look
+
+Um mapa como o servidor o tem, também um que ninguém abriu desde que ele iniciou. `not_found` se não existe esse mapa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O número do mapa, como o item o tem. |
+| `drawn` | `bool` | Se deve dar também o que está desenhado nele. |
+
+Resultado: `bytes`. Um composto NBT com `dimension`, `center_x`, `center_z`, `scale`, `tracking`, `unlimited` e `locked`, com `fresh` quando este plugin acabou de mandar criá-lo ou lê-lo, e com `drawn` também `colors`, um byte por pixel linha a linha, e `marks`, os marcadores nele.
+
+## map_act
+
+Faz algo com um mapa na hora: `make`, `set`, `paint`, `leave` ou `show`. O guia de mundos e blocos diz o que cada um precisa. `not_found` se não existe esse mapa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.21 | server | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `map` | `i32` | O número do mapa, ou 0 para criar um com `make`. |
+| `act` | `str` | O que fazer. |
+| `with` | `bytes` | O que a ação precisa, um composto NBT. |
+
+Resultado: `bytes`. O que resultou como um composto NBT, ou nada.
+
+## map_asked
+
+Quais jogadores carregaram os mapas que este plugin pinta, ou estiveram perto de uma moldura com um deles, desde a última vez que ele chamou isto. Um jogador que carrega um mapa aparece uma vez por tick, e um perto de uma moldura com ele a cada 10 ticks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.21 | server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Uma lista NBT com um composto por mapa: `map`, o número, `players`, os identificadores dos jogadores, `due`, um byte para cada um deles, e para um mapa sobre o qual o plugin pinta também `colors` e `marks` quando mudaram. O byte é 2 para um jogador que acabou de receber o mapa, 1 quando o servidor teria procurado algo para enviar, o que ele faz a cada quinta vez e quando o mundo desenhou no mapa, e 0 nos outros casos.

@@ -377,6 +377,28 @@ Siden API 1.21. Referansen til hvert kall sier hva det tar, hva det gir og hva d
 | [`world_look(world, part)`](api/world.md#world_look) | Leser én del av en innlastet verden, der det dette kallet og kallene før det har gjort med den er regnet med. |
 | [`world_change(world, act)`](api/world.md#world_change) | Endrer noe ved en innlastet verden ved tick-barrieren etter et vellykket kall. |
 
+## Kart {#maps}
+
+Fra API 1.21 kan en plugin med servertilgang lage kart, endre det serveren vet om dem, og male dem selv.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| [`map_look(map, drawn)`](api/world.md#map_look) | Det serveren har om et kart, og med `drawn` også pikslene og merkene. Det leser et kart ingen har åpnet ennå. |
+| [`map_act(map, act, with)`](api/world.md#map_act) | Gjør en av handlingene under med en gang. |
+| [`map_asked()`](api/world.md#map_asked) | Hvilke spillere som har hatt kartene pluginen maler, siden den sist spurte, og hvem som står for tur til å se noe. |
+
+Det `map_act` kan gjøre, og NBT-sammensetningen hver handling tar:
+
+| Handling | Tar |
+| --- | --- |
+| `make` | Alt `set` tar. Det gir `map`, nummeret på det nye kartet. |
+| `set` | `dimension`, `center_x`, `center_z`, `scale` fra 0 til 4, `tracking`, `unlimited`, `locked` og `colors`, 16384 byte. Det som er utelatt, blir som det er. |
+| `paint` | `over`, 1 for å male over det serveren tegner. Serveren sender da ikke kartet til noen selv. |
+| `leave` | Ingenting. Serveren viser kartet som det er igjen, som den også gjør når pluginen er borte. |
+| `show` | `player`, spillerens handle, og `patch` med `x`, `y`, `width`, `height` og `colors`, eller `marks`, en liste med `type`, `x`, `y`, `rotation` og kanskje `name`, eller begge. |
+
+En plugin som maler et kart, kaller `map_asked` én gang i ticket, tegner for spillerne som står for tur, eller som har fått kartet endret siden sist, og viser hver av dem det som er nytt for dem. Et kart tilhører pluginen som sist ba om å male det med `paint`. `"map_ready"` forteller om hvert nytt kart før noen får det.
+
 ## Speilvend og roter et utvalg {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` tar bytene `blocks_read` ga for en boks, speilvender dem og roterer dem deretter. Du får tilbake byte du kan sende til `blocks_write`. Trapper, dører og lignende roteres med boksen, som i strukturer i vanilla. Kallet endrer ingen blokker. Blokkentiteter og entiteter er ikke med i bytene, så en kiste blir tom.

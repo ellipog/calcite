@@ -820,3 +820,56 @@ int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 | `save` | `bool` | 是否保存其中的更改。如果不保存，再次打开时它就是上次保存时的样子；服务器每隔几分钟会自动保存世界。 |
 
 成功时返回 0。
+
+## map_look
+
+服务器所拥有的一张地图，包括服务器启动后还没有人打开过的地图。没有这张地图时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 450 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `map` | `i32` | 地图的编号，与其物品上的一致。 |
+| `drawn` | `bool` | 是否同时给出上面绘制的内容。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含 `dimension`、`center_x`、`center_z`、`scale`、`tracking`、`unlimited` 和 `locked`；若本插件刚刚让服务器创建或读取了它，则有 `fresh`；使用 `drawn` 时还包含 `colors`（逐行，每像素一个字节）和 `marks`（地图上的标记）。
+
+## map_act
+
+立即对一张地图做某事：`make`、`set`、`paint`、`leave` 或 `show`。世界与方块指南列出了每项所需的内容。没有这张地图时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 451 | 1.21 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `map` | `i32` | 地图的编号，用 `make` 创建时为 0。 |
+| `act` | `str` | 要做什么。 |
+| `with` | `bytes` | 该操作所需的内容，一个 NBT 复合标签。 |
+
+结果： `bytes`. 结果的 NBT 复合标签，或为空。
+
+## map_asked
+
+自上次调用以来，携带此插件所绘制地图或位于装有该地图的物品展示框附近的玩家。携带地图的玩家每刻出现一次，靠近装有该地图的物品展示框的玩家每 10 刻出现一次。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 452 | 1.21 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 列表，每张地图一个复合标签：编号 `map`、玩家句柄 `players`、每位玩家一个字节的 `due`；对于插件在其上叠加绘制的地图，`colors` 和 `marks` 变化时也会给出。刚拿到地图的玩家该字节为 2；服务器本应查找要发送的内容时（每第五次，以及世界在地图上绘制后）为 1；其他情况为 0。

@@ -1997,6 +1997,19 @@ En spelare väljer ett erbjudande i en köpmans meny, vilket flyttar in betalnin
 | `info` | `nbt` | nej | Vad `menu_info` säger om menyn. |
 | `index` | `i32` | nej | Erbjudandets plats, från 0. Det kan vara ett som inte finns. |
 
+## map_ready
+
+Servern har gjort en karta, eller läst en för första gången sedan den startade. Ingen spelare får kartan innan detta är över, så en plugin kan ta över den här och måla den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 138 | 1.21 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `map` | `i32` | nej | Kartans nummer. |
+| `plugin` | `str` | nej | ID:t för pluginen som gjorde den eller bad om den, tomt om det var servern. |
+
 ## block_ignite
 
 Eld är på väg att tändas där det inte fanns någon. Det ett plugin eller ett kommando sätter dit utlöser den inte.

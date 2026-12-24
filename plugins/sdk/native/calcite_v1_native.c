@@ -3024,4 +3024,28 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
     return t->async_wait(t->host, ctx, timeout_ms, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 450u || (size_t)t->struct_size < offsetof(CalciteHostV1, map_look) + sizeof(t->map_look) || t->map_look == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->map_look(t->host, ctx, map, drawn, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 451u || (size_t)t->struct_size < offsetof(CalciteHostV1, map_act) + sizeof(t->map_act) || t->map_act == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->map_act(t->host, ctx, map, act_ptr, act_len, with_ptr, with_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 452u || (size_t)t->struct_size < offsetof(CalciteHostV1, map_asked) + sizeof(t->map_asked) || t->map_asked == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->map_asked(t->host, ctx, out_ptr, out_cap);
+}
+
 #endif

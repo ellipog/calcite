@@ -474,7 +474,7 @@ import plugin.abi_v1.{EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
-import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
+import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_MAP_READY, EVENT_RULE_CHANGE, EVENT_TIME_SKIP, EVENT_WORLD_LOAD, EVENT_WORLD_UNLOAD}
 import plugin.abi_v1.{EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -484,7 +484,7 @@ import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_ch
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
-import world.maps.{Carrier, MapData, MapLoan, collect_map_ids, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
+import world.maps.{Carrier, Decoration, MapData, MapLoan, MapPatch, collect_map_ids, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id, read_marks, read_patch}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_enabled, rule_is_number, rule_range}
@@ -1537,6 +1537,23 @@ enum PluginPhase {
     World
     WorldEnd
     Equipment
+}
+
+// The packet that shows a player the map `id`: its decorations and pixels, where there are any to show.
+fn map_packet(id: i32, scale: i8, locked: bool, shown: List<Decoration>?, patch: MapPatch?) -> ClientboundMapItemData {
+    var decorations = MapDecorationsShown()
+    if let all = shown {
+        var out = List<MapDecorationShown>()
+        for dec in all {
+            out.push(MapDecorationShown { kind: dec.kind, x: dec.x, y: dec.y, rot: dec.rot, name: decoration_name(dec.name.copy()) })
+        }
+        decorations = MapDecorationsShown { shown: some(out) }
+    }
+    var pixels = MapPixels()
+    if let p = patch {
+        pixels = MapPixels { width: u8.wrap(p.width), height: u8.wrap(p.height), x: u8.wrap(p.x), y: u8.wrap(p.y), colors: p.colors.copy() }
+    }
+    return ClientboundMapItemData { map: id, scale: scale, locked: locked, decorations: decorations, patch: pixels }
 }
 
 fn plugin_player(con: Connection) -> u64 {
@@ -3780,6 +3797,14 @@ impl LentLive for LiveWorld {
         let cell: [u64; 1] = [self.at]
         var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
         let answer = network.value.plugin_act_now(act, orders, mut draws)
+        unsafe { _ = network.into_ptr() }
+        return answer
+    }
+
+    fn maps(self, act: String, map: i32, with: Tag, plugin: String) -> LiveAnswer {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        let answer = network.value.plugin_maps(act, map, with, plugin)
         unsafe { _ = network.into_ptr() }
         return answer
     }
@@ -11127,6 +11152,8 @@ pub struct Network {
     entities_came: List<(usize, i64)> = []
     // And of the worlds opened and closed while the server runs, told once no plugin's call waits.
     worlds_told: List<WorldTold> = []
+    // What plugins show of maps to players whose own step it was then, by their handles (CAL-2835).
+    maps_shown: List<(u64, ClientboundMapItemData)> = []
     // The world that's closing without what changed in it being saved.
     leaving_unsaved: usize? = none
     kept_away: Everyone = Everyone()
@@ -38722,6 +38749,142 @@ impl Network {
         }
     }
 
+    // Tells plugins of the maps made and read since it last did (CAL-2835), takes back those a plugin
+    // painted that's gone, and shows what had to wait.
+    fn tell_maps(mut self) {
+        for name in self.world.maps.painters() {
+            let now = if let at = self.plugin_at(name) { self.plugin_epoch(at) } else { none }
+            self.world.maps.settle(name, now)
+        }
+        for _ in 0..self.world.maps.fresh.len() {
+            // It's in the list till the call is over, so no one's sent it before.
+            let (map, by) = self.world.maps.fresh[0].copy()
+            if self.world.maps.has(map) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("map"), Tag.Int(map))
+                fields.insert(String("plugin"), Tag.Str(by))
+                _ = self.ask_server(EVENT_MAP_READY, fields)
+            }
+            _ = self.world.maps.fresh.remove(0)
+        }
+        if self.maps_shown.is_empty() { return }
+        let shown = self.maps_shown.copy()
+        self.maps_shown.clear()
+        for (who, packet) in shown { _ = self.show_map(who, packet) }
+    }
+
+    // Sends the player with the handle `who` a map a plugin paints; false where they aren't at hand.
+    fn show_map(mut self, who: u64, packet: ClientboundMapItemData) -> bool {
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            let is_theirs = plugin_player(con) == who
+            if is_theirs { self.send(mut con, packet, State.Play) }
+            self.put_conn(slot, con)
+            if is_theirs { return true }
+        }
+        return false
+    }
+
+    // What plugins look at and do with maps, `map_look`, `map_act` and `map_asked` (CAL-2835). A level
+    // that has the maps for its loot gives them back meanwhile.
+    fn plugin_maps(mut self, act: String, map: i32, with: Tag, plugin: String) -> LiveAnswer {
+        let held = self.suspend_map_loans()
+        self.world.maps.by = plugin.copy()
+        let answer = self.plugin_map(act, map, with, plugin)
+        self.world.maps.by = String()
+        self.resume_map_loans(held)
+        return answer
+    }
+
+    fn plugin_map(mut self, act: String, map: i32, with: Tag, plugin: String) -> LiveAnswer {
+        if act == "asked" { return self.plugin_maps_asked(plugin) }
+        var m = JavaHashMap<String, Tag>()
+        if let Tag.Compound(given) = with { m = given.copy() }
+        if m.contains("dimension") {
+            let name = text_field(m, "dimension") ?? String()
+            if not self.world.dims.any(|d| d.id.to_string() == name) { return LiveAnswer.Refused(STATUS_NOT_FOUND, "no such world") }
+        }
+        if act == "make" {
+            var data = MapData.fresh(0.0, 0.0, 0, true, false, self.world.dims[0].id.to_string())
+            if let why = data.tell(m) { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, why) }
+            self.ready_map_index()
+            let id = self.take_map_id(0) else return LiveAnswer.Later
+            self.world.maps.set(id, data)
+            var made = JavaHashMap<String, Tag>()
+            made.insert(String("map"), Tag.Int(id))
+            return LiveAnswer.Done(Tag.Compound(made))
+        }
+        self.ready_map(map)
+        var data = self.world.maps.lend(map) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "no such map")
+        var answer = LiveAnswer.Done(Tag.End)
+        match act {
+            "look" => {
+                var said = data.told(with == Tag.Byte(1))
+                // Its other plugins haven't heard of it, but it has it already.
+                if self.world.maps.fresh.any(|f| f.0 == map and f.1 == plugin) { said.insert(String("fresh"), Tag.Byte(1)) }
+                answer = LiveAnswer.Done(Tag.Compound(said))
+            },
+            "set" => if let why = data.tell(m) { answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, why) },
+            "paint" | "leave" => {},
+            "show" => answer = self.plugin_map_shown(map, data, m),
+            _ => answer = LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no such act"),
+        }
+        self.world.maps.give_back(map, data)
+        if act == "paint" {
+            let epoch = if let at = self.plugin_at(plugin) { self.plugin_epoch(at) } else { none }
+            let is_over = m.contains("over") and m["over"] == Tag.Byte(1)
+            self.world.maps.paint(map, plugin, epoch, is_over)
+        }
+        if act == "leave" { self.world.maps.leave(map, plugin) }
+        return answer
+    }
+
+    // Shows a player some pixels of the map `map`, its markers, or both, as a plugin has them in `m`.
+    fn plugin_map_shown(mut self, map: i32, data: MapData, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        let who = if m.contains("player") { m["player"].copy() } else { Tag.End }
+        let Tag.Long(player) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no player")
+        var marks: List<Decoration>? = none
+        var patch: MapPatch? = none
+        if m.contains("marks") {
+            marks = read_marks(m["marks"])
+            if marks == none { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "markers that can't be read") }
+        }
+        if m.contains("patch") {
+            patch = read_patch(m["patch"])
+            if patch == none { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "pixels that can't be read") }
+        }
+        let packet = map_packet(map, i8.wrap(data.scale), data.locked, marks, patch)
+        if not self.show_map(u64.wrap(player), packet) { self.maps_shown.push((u64.wrap(player), packet)) }
+        return LiveAnswer.Done(Tag.End)
+    }
+
+    // Whom the server would have sent the maps `plugin` paints, by their handles, and what changed under
+    // what it paints over.
+    fn plugin_maps_asked(mut self, plugin: String) -> LiveAnswer {
+        var out = List<Tag>()
+        for one in self.world.maps.asked(plugin) {
+            var players = List<i64>()
+            var due = List<i8>()
+            for viewer in one.players {
+                let slot = self.slot_of_entity(viewer.entity) else continue
+                let bx = self.connections[slot] else continue
+                let c = bx.value else continue
+                if c.player.serial != viewer.serial { continue }
+                players.push(i64.wrap(plugin_player(c)))
+                due.push(viewer.due)
+            }
+            var m = JavaHashMap<String, Tag>()
+            m.insert(String("map"), Tag.Int(one.map))
+            m.insert(String("players"), Tag.LongArray(players))
+            m.insert(String("due"), Tag.ByteArray(due))
+            if let colors = one.colors { m.insert(String("colors"), colors.copy()) }
+            if let marks = one.marks { m.insert(String("marks"), marks.copy()) }
+            out.push(Tag.Compound(m))
+        }
+        return LiveAnswer.Done(if out.is_empty() { Tag.End } else { Tag.List(out) })
+    }
+
     // The part `part` of a chunk, as `chunk_look` has it (CAL-2839).
     fn plugin_chunk_part(mut self, dim: usize, pos: ChunkPos, part: String) -> JavaHashMap<String, Tag>? {
         if dim >= self.levels.len() { return none }
@@ -44372,6 +44535,7 @@ impl Network {
         self.flush_effect_writes()
         self.tell_late_loads()
         self.tell_worlds()
+        self.tell_maps()
         self.apply_waiting_changes()
         self.notify_effect_removals()
         self.notify_level_changes()
@@ -115547,23 +115711,22 @@ impl Network {
     // changed for them since they were last sent it (CAL-167).
     fn map_update_to(mut self, con: mut Connection, id: i32) {
         self.ready_map(id)
+        if not self.world.maps.fresh.is_empty() {
+            // Plugins that listen for new maps hear of this one first (CAL-2835).
+            if not self.plugins_listen(EVENT_MAP_READY) {
+                self.world.maps.fresh.clear()
+            } else if self.world.maps.fresh.any(|f| f.0 == id) {
+                return
+            }
+        }
+        if self.world.maps.asks_painter(id, con.player.entity_id, con.player.serial) {
+            return
+        }
         var data = self.world.maps.lend(id) else return
         let sent = data.update_for(con.player.entity_id, con.player.serial)
         self.world.maps.give_back(id, data)
         let m = sent else return
-        var decorations = MapDecorationsShown()
-        if let shown = m.decorations {
-            var out = List<MapDecorationShown>()
-            for dec in shown {
-                out.push(MapDecorationShown { kind: dec.kind, x: dec.x, y: dec.y, rot: dec.rot, name: decoration_name(dec.name.copy()) })
-            }
-            decorations = MapDecorationsShown { shown: some(out) }
-        }
-        var pixels = MapPixels()
-        if let p = m.patch {
-            pixels = MapPixels { width: u8.wrap(p.width), height: u8.wrap(p.height), x: u8.wrap(p.x), y: u8.wrap(p.y), colors: p.colors.copy() }
-        }
-        self.send(mut con, ClientboundMapItemData { map: id, scale: m.scale, locked: m.locked, decorations: decorations, patch: pixels }, State.Play)
+        self.send(mut con, map_packet(id, m.scale, m.locked, m.decorations, m.patch), State.Play)
     }
 
     // `EmptyMapItem.use` of the empty map `held` in the player's hand `hand` (CAL-167): one of it

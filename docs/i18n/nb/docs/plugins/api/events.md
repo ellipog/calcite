@@ -1997,6 +1997,19 @@ En spiller velger et tilbud i menyen til en handelsmann, som flytter betalingen 
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `index` | `i32` | nei | Plassen til tilbudet, fra 0. Det kan være et som ikke finnes. |
 
+## map_ready
+
+Serveren har laget et kart, eller lest et for første gang siden den startet. Ingen spiller får kartet før dette er over, så en plugin kan ta over kartet her og male det.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 138 | 1.21 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `map` | `i32` | nei | Nummeret til kartet. |
+| `plugin` | `str` | nei | ID-en til pluginen som laget det eller ba om det, tom hvis det var serveren. |
+
 ## block_ignite
 
 Ild er i ferd med å tennes der det ikke var noen. Det en plugin eller en kommando setter der, utløser den ikke.

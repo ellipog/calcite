@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 411u
+#define CALCITE_V1_FN_COUNT 453u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -588,6 +588,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENCHANT_OFFERS 135u
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
 #define CALCITE_V1_EVENT_TRADE_SELECT 137u
+#define CALCITE_V1_EVENT_MAP_READY 138u
 #define CALCITE_V1_EVENT_BLOCK_IGNITE 150u
 #define CALCITE_V1_EVENT_BLOCK_BURN 151u
 #define CALCITE_V1_EVENT_BLOCK_SPREAD 152u
@@ -1737,6 +1738,10 @@ typedef struct CalciteHostV1 {
     int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_result)(void* host, uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
     int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_411[39];
+    int32_t (*map_look)(void* host, uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*map_act)(void* host, uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*map_asked)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3498,6 +3503,19 @@ CALCITE_V1_IMPORT("database_result") int32_t calcite_v1_database_result(uint64_t
  * plugin has a minute. A native plugin gets `unsupported`. (ID 410)
  */
 CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+/* A map as the server has it, also one nobody has opened since the server started. `not_found` if
+ * there's no such map. (ID 450)
+ */
+CALCITE_V1_IMPORT("map_look") int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, uint32_t drawn, uint8_t* out_ptr, size_t out_cap);
+/* Does something with a map at once: `make`, `set`, `paint`, `leave` or `show`. The guide to
+ * worlds and blocks lists what each needs. `not_found` if there's no such map. (ID 451)
+ */
+CALCITE_V1_IMPORT("map_act") int32_t calcite_v1_map_act(uint64_t ctx, int32_t map, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+/* Which players have carried the maps this plugin paints, or been near an item frame with one,
+ * since it last called this. A player who carries a map is there once a tick, and one near an item
+ * frame with it every 10 ticks. (ID 452)
+ */
+CALCITE_V1_IMPORT("map_asked") int32_t calcite_v1_map_asked(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

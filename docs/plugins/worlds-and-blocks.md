@@ -377,6 +377,28 @@ Since API 1.21. Each call's reference has what it takes, what it gives and what 
 | [`world_look(world, part)`](api/world.md#world_look) | Reads one part of a loaded world, with what this call and those before it did to it counted in. |
 | [`world_change(world, act)`](api/world.md#world_change) | Changes something about a loaded world at the tick barrier after a successful call. |
 
+## Maps
+
+Since API 1.21, a plugin in the server scope can make maps, change what the server knows of them and paint them itself.
+
+| Call | Does |
+| --- | --- |
+| [`map_look(map, drawn)`](api/world.md#map_look) | What the server has of a map, and with `drawn` its pixels and marks. It reads a map nobody has opened yet. |
+| [`map_act(map, act, with)`](api/world.md#map_act) | Does one of the acts below at once. |
+| [`map_asked()`](api/world.md#map_asked) | Which players have had the maps the plugin paints since it last asked, and who's due to see something. |
+
+What `map_act` can do, and the NBT compound each takes:
+
+| Act | Takes |
+| --- | --- |
+| `make` | Any of what `set` takes. It gives `map`, the new map's number. |
+| `set` | `dimension`, `center_x`, `center_z`, `scale` from 0 to 4, `tracking`, `unlimited`, `locked`, and `colors`, 16384 bytes. What's left out stays. |
+| `paint` | `over`, 1 to paint over what the server draws. The server then sends the map to nobody itself. |
+| `leave` | Nothing. The server shows the map as it is again, as it also does once the plugin is gone. |
+| `show` | `player`, the player's handle, and `patch` with `x`, `y`, `width`, `height` and `colors`, or `marks`, a list with `type`, `x`, `y`, `rotation` and maybe `name`, or both. |
+
+A plugin that paints a map calls `map_asked` once a tick, draws for the players who are due or whose map has changed since, and shows each what's new to them. A map belongs to the plugin that asked to `paint` it last. `"map_ready"` tells of each new map before anybody is sent it.
+
 ## Mirror and rotate a selection
 
 `blocks_transform(box, states, mirror, rotation)` takes the bytes `blocks_read` gave for a box, mirrors them, then turns them, and gives back bytes for `blocks_write`. Stairs, doors and the like turn with the box, as vanilla's structures do. It changes no blocks. Block entities and entities aren't in the bytes, so a chest comes out empty.
