@@ -4272,6 +4272,14 @@ int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_pt
     return t->permission_nodes(t->host, ctx, seen, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 653u || (size_t)t->struct_size < offsetof(CalciteHostV1, part_running) + sizeof(t->part_running) || t->part_running == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->part_running(t->host, ctx, name_ptr, name_len);
+}
+
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 660u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_turn) + sizeof(t->command_turn) || t->command_turn == NULL) {
