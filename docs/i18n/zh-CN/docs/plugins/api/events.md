@@ -461,6 +461,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
 | `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
+| `sound` | `str` | 是 | 它死亡时播放的声音 ID，例如 `minecraft:entity.zombie.death`。省略时听不到声音。在 Calcite 1.21 中添加。 可选。 |
+| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `hostile`。在 Calcite 1.21 中添加。 可选。 |
+| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.21 中添加。 可选。 |
+| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.21 中添加。 可选。 |
 
 ## entity_heal
 
@@ -877,6 +881,10 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
 | `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
 | `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
+| `sound` | `str` | 是 | 玩家死亡时其他人听到的声音 ID，例如 `minecraft:entity.player.death`。省略时听不到声音。在 Calcite 1.21 中添加。 可选。 |
+| `sound_category` | `str` | 是 | 该声音的类别，使用 `/playsound` 中的名称，例如 `player`。在 Calcite 1.21 中添加。 可选。 |
+| `sound_volume` | `f32` | 是 | 音量，1 为正常。在 Calcite 1.21 中添加。 可选。 |
+| `sound_pitch` | `f32` | 是 | 音高，1 为正常。在 Calcite 1.21 中添加。 可选。 |
 
 ## player_swing
 
@@ -3346,6 +3354,53 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 该生物。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持有图腾的手。两只手都没有时省略。 可选。 |
 | `saves` | `bool` | 是 | 它是否存活，存活会消耗图腾。即使没有图腾，处理程序也可以救下它。 |
+
+## object_damage
+
+没有生命的实体即将受到伤害，例如掉落的物品、经验球或末地水晶。船和矿车触发 `vehicle_damage`，悬挂的东西触发 `hanging_break`，生物、盔甲架和玩家触发 `entity_damage`。取消则它不受伤害。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 受到伤害的实体。 |
+| `source` | [`handle:registry_entry`](README.md#handles) | 否 | 伤害类型。 |
+| `attacker` | [`handle:entity`](README.md#handles) | 否 | 造成伤害者。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
+| `amount` | `f32` | 是 | 伤害。末地水晶无论伤害多少都会消失。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
+
+## slime_pieces
+
+史莱姆、岩浆怪或硫磺立方体分裂出的更小个体已经生成，即将进入世界，在 `slime_split` 之后触发。处理器对它们的更改会随它们一起出现。取消则什么都不留下。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `body` | `nbt` | 否 | 分裂者原来的样子，形式与 `entity_body` 相同，但不含它穿戴的和正在做的一切。它已经不在了。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 它所在的世界。 |
+| `pieces` | [`list:handle:entity`](README.md#handles) | 否 | 更小的个体。 |
+
+## item_spill
+
+死亡的玩家即将掉落一个并非由其丢出的物品：玩家被移出世界时光标上或合成格中的物品，或处理器加入 `player_death` 的 `drops` 的物品堆。取消会把它还给玩家。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 236 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 是 | 物品堆。 |
+| `uuid` | `str` | 否 | 物品实体将拥有的 UUID。它尚未进入世界。 可选。 |
+| `nbt` | `nbt` | 是 | 该实体将保存的内容，与 `item_drop` 中的相同。 可选。 |
+| `spawns` | `bool` | 是 | 设为 false 可让物品堆消失。取消优先于它。 可选。 |
 
 ## player_join_place
 

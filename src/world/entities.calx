@@ -2995,8 +2995,10 @@ pub struct Entities {
     pub asks_targets: bool = false
     /// Whether plugins are to be asked as the sun or a block sets a mob alight, `entity_combust`.
     pub asks_burns: bool = false
-    /// Whether plugins are to be asked before an item goes for its age, `item_despawn`.
+    /// Whether plugins are to be asked before an item goes for its age, `item_despawn`, and before a leash
+    /// knot whose fence is gone does, `hanging_break`.
     pub asks_ends: bool = false
+    pub asks_breaks: bool = false
     /// Whether plugins are to be asked before an item joins another, `item_merge`; as a mob's air
     /// changes, `entity_air`; and as a mob teleports by itself, `entity_moved` (CAL-2835).
     pub asks_merges: bool = false
@@ -3183,7 +3185,7 @@ pub struct Entities {
     unloading: bool = false
     // The entity plugins are being told of before it's added, here already but seen by nobody
     // (CAL-2835).
-    expected: i32? = none
+    expected: List<i32> = List<i32>()
     /// The players riding what a command took within its level, in the order it took them, for
     /// the network to take along (CAL-492).
     pub riders_taken: List<RiderTaken> = List<RiderTaken>()
@@ -9061,7 +9063,7 @@ impl Entities {
     pub fn add_falling_fast(mut self, p: own FallingBlock) {
         let id = p.body.id
         let key = section_key(p.body.x, p.body.y, p.body.z)
-        if self.expected == some(id) {
+        if self.expects(id) {
             self.put_new(id, key, Entity.Falling(p))
             return
         }
@@ -9786,12 +9788,12 @@ impl Entities {
         let id = id_of(e)
         let b = body_of(e)
         self.put_new(id, section_key(b.x, b.y, b.z), e)
-        self.expected = some(id)
+        self.expected.push(id)
     }
 
     /// Whether `id` is what plugins were told of, `expect`, and isn't added yet.
     pub fn expects(self, id: i32) -> bool {
-        return self.expected == some(id)
+        return not self.expected.is_empty() and self.expected.contains(id)
     }
 
     /// The entity `id` as plugins that were told of it left it, or none where one took it away.
@@ -9805,7 +9807,7 @@ impl Entities {
 
     /// Takes the entity `id`, which a plugin kept from being added, away again as if it had never been.
     pub fn refuse(mut self, id: i32) {
-        self.expected = none
+        self.expected_no_more(id)
         if not self.at.contains(id) { return }
         let was = self.unloading
         let told = self.tells_ways
@@ -9826,6 +9828,10 @@ impl Entities {
         _ = self.items_gone.remove(id)
     }
 
+    fn expected_no_more(mut self, id: i32) {
+        if let i = self.expected.position(|had| had == id) { _ = self.expected.remove(i) }
+    }
+
     // The entity `e`, expected here, in its place as it's added.
     fn put_expected(mut self, id: i32, key: i64, e: own Entity) {
         let i = self.at[id]
@@ -9838,8 +9844,8 @@ impl Entities {
 
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
         if self.tells_ways { self.arrived.push(id) }
-        if self.expected == some(id) {
-            self.expected = none
+        if self.expects(id) {
+            self.expected_no_more(id)
             if self.at.contains(id) {
                 self.put_expected(id, key, e)
                 return
@@ -10983,6 +10989,22 @@ impl Entities {
             },
             none => panic("empty entity box"),
         }
+    }
+
+    /// Puts `m`, a copy of a mob that's out for its own turn, in the place it left, for what's read
+    /// meanwhile, until `unseat` (CAL-2835). False, with nothing changed, where that place isn't empty.
+    pub fn seat(mut self, m: own Mob) -> bool {
+        let i = self.at.get(m.living.body.id) else return false
+        let (k, off) = (self.home[i], self.offset[i])
+        if self.stores[k].rows[off] != none { return false }
+        self.stores[k].rows[off] = some(box_entity(Entity.Mob(box_mob(m))))
+        return true
+    }
+
+    /// Takes the copy that `seat` put there away again.
+    pub fn unseat(mut self, id: i32) {
+        let i = self.at.get(id) else return
+        self.stores[self.home[i]].rows[self.offset[i]] = none
     }
 
     /// Puts back a mob `lend_mob` took out, as `give_back` puts back an item.
@@ -17928,6 +17950,19 @@ impl Entities {
         }
     }
 
+    /// Whether damage of the kind `kind`, a player in creative mode's where `creative`, would hurt the item,
+    /// the orb or the end crystal `id` (CAL-2835); false for anything else.
+    pub fn object_hurts<W: Wearing>(self, id: i32, types: DamageTypes, items: W, kind: i32, creative: bool) -> bool {
+        let i = self.at.get(id) else return false
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return false
+        return match row.value! {
+            Entity.Item(e) => e.takes_hurt(types, items, kind, creative),
+            Entity.Orb(e) => e.takes_hurt(types, kind, creative),
+            Entity.Crystal(e) => e.takes_hurt(types, kind, creative),
+            _ => false,
+        }
+    }
+
     pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
         let i = self.at.get(id) else return none
         self.ensure_frozen_handle(i)
@@ -22733,19 +22768,22 @@ impl Entities {
 
     // A leash knot's tick, at `i` (CAL-179): `BlockAttachedEntity.tick`, and where it's time to
     // look and its fence, one of `fences`, isn't at its place, `survives`, it's gone, `discard`,
-    // its removal sent before its sound's heard, `dropItem`.
+    // its removal sent before its sound's heard, `dropItem`; or `Shown.Check`, for its level to do
+    // that, where plugins are asked first (CAL-2835).
     fn tick_knot<B: CollisionBlocks>(mut self, i: usize, knot: own LeashKnot, f: Facts, t: BodyFacts, blocks: B, min_y: i32, sounds: mut List<EntitySound>) {
         var k = knot
         var heard: EntitySound? = none
+        var is_asked = false
         if k.tick(min_y) {
             let (x, y, z) = k.at
             let state = blocks.collision_state(x, y, z) ?? 0
             if not f.in_set(state, t.fences) {
-                heard = k.untie()
+                if self.asks_breaks { is_asked = true } else { heard = k.untie() }
             }
         }
         let id = k.body.id
         let removed = k.body.removed
+        let bb = k.body.bounding_box()
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Knot(k)))
         self.heard = sounds.len()
         if removed {
@@ -22753,6 +22791,9 @@ impl Entities {
         }
         if let s = heard {
             sounds.push(s)
+        }
+        if is_asked and not removed {
+            self.keep_acted(id, bb, [Acted.Check], [sounds.len()])
         }
     }
 

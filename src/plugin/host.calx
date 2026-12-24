@@ -27,7 +27,7 @@ import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILI
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
 import world.effects.{effect_entry, effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_LOGIN_PROFILE, EVENT_PLAYER_TELEPORT, EVENT_PORTAL_USE, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
@@ -1094,6 +1094,14 @@ pub interface LentRegionEntities {
     fn entity(self, raw: u64, region_world: u64) -> EventEntity?
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
+    /// What `LentLive.read` says, for a call whose world isn't lent since the server's in the middle of a
+    /// step that has a level's entities (CAL-2835).
+    fn look(self, raw: u64, what: String, with: Tag) -> LiveAnswer {
+        _ = raw
+        _ = what
+        _ = with
+        return LiveAnswer.Later
+    }
     /// The UUID of the entity `raw` names in any world, none for one that isn't there. A part of an
     /// ender dragon is the dragon.
     fn uuid(self, raw: u64) -> ProfileId? {
@@ -2288,7 +2296,7 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
         let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
         if info.ty == "text" {
             fields.insert(name.copy(), try checked_message(tag, bindings.text_codecs))
-        } else if (call.event == EVENT_ITEM_DROP and name == "item") or (call.event == EVENT_CRAFT_ITEM and name == "result") {
+        } else if ((call.event == EVENT_ITEM_DROP or call.event == EVENT_ITEM_SPILL) and name == "item") or (call.event == EVENT_CRAFT_ITEM and name == "result") {
             // A no-op keeps the original. A changed craft can end up on the
             // ground, including a partial shift-click's overflow.
             if fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
@@ -2307,7 +2315,11 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
-            if call.event == EVENT_ITEM_DROP and name == "nbt" and not same_entity(fields.find("nbt")?.copy() ?? Tag.End, tag) { fail STATUS_BAD_ARGUMENT }
+            if (call.event == EVENT_ITEM_DROP or call.event == EVENT_ITEM_SPILL) and name == "nbt" and not same_entity(fields.find("nbt")?.copy() ?? Tag.End, tag) { fail STATUS_BAD_ARGUMENT }
+            if (call.event == EVENT_ENTITY_DEATH or call.event == EVENT_PLAYER_DEATH) and (name == "sound_volume" or name == "sound_pitch") {
+                let Tag.Float(much) = tag else fail STATUS_BAD_ARGUMENT
+                if not much.is_finite() or much < 0.0f32 { fail STATUS_BAD_ARGUMENT }
+            }
             if call.event == EVENT_PLAYER_USE_ITEM {
                 if name == "cooldown_ticks" {
                     let Tag.Int(n) = tag else fail STATUS_BAD_ARGUMENT
@@ -5025,8 +5037,22 @@ impl CoreHost {
     }
 
     fn live_read(self, entity: u64, what: String, with: Tag, out: mut List<u8>) -> i32 {
-        let live = self.live() else return STATUS_WRONG_PHASE
+        let live = self.live() else return live_answer(self.look_mid_step(entity, what, with), mut out)
         return live_answer(live.read(entity, what, with), mut out)
+    }
+
+    // What `live_read` reads in a handler that a mob's turn or a hit asks, from the entities lent to it.
+    fn look_mid_step(self, entity: u64, what: String, with: Tag) -> LiveAnswer {
+        let s = unsafe { state_at(self.state) }
+        var lent: dyn LentRegionEntities? = none
+        if not s.value.native {
+            if let b = s.value.bindings {
+                if b.whole and b.subject == none and not b.serving and b.mob == none { lent = b.region_entities.copy() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let entities = lent else return LiveAnswer.Later
+        return entities.look(entity, what, with)
     }
 
     // Does `act` now, after what this call staged for entities before it, so what the call reads next
@@ -5040,7 +5066,8 @@ impl CoreHost {
             let native = unsafe { state_at(self.state) }
             let is_let = if let b = native.value.bindings { native.value.native and b.live != none and b.whole and b.subject == none and not b.serving and b.mob == none } else { false }
             unsafe { _ = native.into_ptr() }
-            if not is_let or act.starts_with("get_") { return STATUS_WRONG_PHASE }
+            if act.starts_with("get_") { return live_answer(self.look_mid_step(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
+            if not is_let { return STATUS_WRONG_PHASE }
             var asks_later = act == "explode"
             if let Tag.Compound(m) = with { if m.contains("after") { asks_later = true } }
             return self.act_waits(entity, dim, act, with, size, asks_later, mut out)

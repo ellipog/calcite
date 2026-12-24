@@ -461,6 +461,10 @@ En mob er i ferd med å dø. Hvis hendelsen avbrytes, lever den videre med `revi
 | `attacker` | [`handle:player`](README.md#handles) | nei | Tilkoblet spiller som forårsaket den dødelige skaden, hvis kjent. En annen kan få æren for drapet. Valgfritt. |
 | `direct` | `bool` | nei | Om entiteten som forårsaket skaden selv påførte den, når begge entitetene er kjent. Valgfritt. |
 | `revive` | `f32` | ja | Helsen den sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste den kan ha. Mangler feltet, får den full helse. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound` | `str` | ja | ID-en til lyden den dør med, for eksempel `minecraft:entity.zombie.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `hostile`. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## entity_heal
 
@@ -877,6 +881,10 @@ En spiller er i ferd med å dø. Hendelsen kommer før noen får vite det og fø
 | `respawn_level` | `i32` | ja | Nivået spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
 | `respawn_total_xp` | `i32` | ja | Den samlede erfaringen spilleren respawner med, før `respawn_xp` legges til, med mindre `keep_level` er på. Lagt til i Calcite 1.21. Valgfritt. |
 | `revive` | `f32` | ja | Helsen spilleren sitter igjen med hvis døden avbrytes, mer enn 0 og høyst det meste de kan ha. Mangler feltet, får de full helse. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound` | `str` | ja | ID-en til lyden andre hører når spilleren dør, for eksempel `minecraft:entity.player.death`. Mangler feltet, høres ingenting. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound_category` | `str` | ja | Hva lyden spilles som, med navnet `/playsound` har for det, for eksempel `player`. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound_volume` | `f32` | ja | Lydstyrken, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
+| `sound_pitch` | `f32` | ja | Tonehøyden, 1 er vanlig. Lagt til i Calcite 1.21. Valgfritt. |
 
 ## player_swing
 
@@ -3346,6 +3354,53 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 | `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder totemet. Mangler hvis ingen av dem gjør det. Valgfritt. |
 | `saves` | `bool` | ja | Om den overlever, noe som bruker opp totemet. En håndterer kan også redde den uten et totem. |
+
+## object_damage
+
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller en endekrystall, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober, rustningsstativer og spillere utløser `entity_damage`. Avbryter du, blir den ikke skadet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 234 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Det som blir skadet. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
+| `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
+| `amount` | `f32` | ja | Skaden. En endekrystall forsvinner uansett hvor stor den er. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
+
+## slime_pieces
+
+De mindre som en slim, en magmakube eller en svovelkube deler seg i, er laget og skal til å komme inn i verdenen, etter `slime_split`. Det en håndterer endrer på dem, kommer de med. Avbryter du, blir det ingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 235 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nei | Hva den som delte seg var, slik `entity_body` har det, uten alt den hadde på seg eller gjorde. Den er borte allerede. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen den var i. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | nei | De mindre. |
+
+## item_spill
+
+En gjenstand er i ferd med å falle fra en spiller som døde, uten at spilleren kaster den: det som var på pekeren eller i et arbeidsrutenett når spilleren tas ut av verdenen, eller en stabel en håndterer la til i `drops` i `player_death`. Avbryter du, får spilleren den tilbake.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 236 | 1.21 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `item` | `item` | ja | Stabelen. |
+| `uuid` | `str` | nei | UUID-en gjenstandsenheten kommer til å ha. Den er ikke i verdenen ennå. Valgfritt. |
+| `nbt` | `nbt` | ja | Det den enheten kommer til å lagre, slik `item_drop` har det. Valgfritt. |
+| `spawns` | `bool` | ja | Sett til usann for å la stabelen forsvinne. Avbryting går foran. Valgfritt. |
 
 ## player_join_place
 
