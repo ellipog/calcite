@@ -180,7 +180,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | アクション | 内容 | 受け取るもの |
 | --- | --- | --- |
 | `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
-| `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。 |
+| `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。`register` は、その種類のエンティティが持たない属性を、属性自体の既定値で与えます。 |
 | `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。`told` を付けると、そのプラグイン自身の `"entity_damage"` ハンドラーは実行されません。 |
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
