@@ -199,3 +199,31 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 | `callback` | `u32` | Återanropsnumret. |
 
 Resultat: [`handle:async_op`](README.md#handles). Lyssnaren. `async_cancel` stänger porten.
+
+## between_ask
+
+Ber om ett `between`-anrop så snart servern har tid mellan två tick. Att be igen innan det kommer ändrar ingenting. Ger `unsupported` till en plugin utan `between_ticks = true` i sin `plugin.toml`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.23 | global, server, live | ingen | `async_io` | versionstålig |
+
+```c
+int32_t calcite_v1_between_ask(uint64_t ctx);
+```
+
+Returnerar 0 vid framgång.
+
+## between_left
+
+Hur mycket längre `between`-anropet får hålla på, så som det står i indataloggen. En plugin som har mer att göra än vad som får plats tittar på detta mellan sina steg och ber sedan om ett nytt anrop. Det den tar utöver detta dras av från dess senare anrop. 0 i alla andra anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.23 | global, server, live | ingen | `async_io` | versionstålig |
+
+```c
+int32_t calcite_v1_between_left(uint64_t ctx);
+```
+
+Returnerar antalet. Tiden som är kvar, i mikrosekunder.

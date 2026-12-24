@@ -66,12 +66,24 @@ Bara den globala instansen kan starta `async_udp_listen` och `async_tcp_listen`.
 | `async_result(op)` | Resultatet som indataloggen spelade in. `@io` läser det åt dig. En engångsåtgärds varar till nästa insamling, en sockets till dess nästa meddelande. `kit.result` omsluter det. | `pending` innan den slutförs. `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
 | `async_cancel(op)` | Avbryter en åtgärd eller stänger en socket. Ett resultat som kommer efteråt kastas. `kit.cancel_io` omsluter det. | `stale_handle` när den är borta. `not_found` för en annan plugins åtgärd. |
 | `async_wait(timeout_ms)` | Håller upp servern tills en av pluginets åtgärder har ett resultat eller en av dess socketar ett meddelande, eller tills tiden är slut, och säger vilken. `async_result` läser det sedan, tills pluginet väntar igen eller till nästa insamling. `@io` anropas inte för det. Ett resultat för ett annat plugin ligger kvar till insamlingen. Bara den globala instansen av ett WebAssembly-plugin, eller anrop som når hela servern, kan vänta. Kräver [`hold_tick`](capabilities-and-budgets.md#plugins-that-may-be-slow), som begränsar hur länge. | `unsupported` i ett native plugin. Att tiden tar slut är inget fel: `end` säger till. |
+| `between_ask()` | Ber om ett `@on_between`-anrop så snart det finns tid [mellan två tick](#between-two-ticks). Att be igen innan det kommer ändrar ingenting. | `unsupported` utan `between_ticks = true` i `plugin.toml`. |
+| `between_left()` | Hur många mikrosekunder turen mellan två tick fortfarande får ta. 0 i alla andra anrop. | |
 
 En plugins databas är begränsad till sin fil, så `ATTACH`, `VACUUM` och pragman misslyckas. Bara `PRAGMA journal_mode = WAL`, skickad ensam och utan parametrar, släpps igenom. Den ger databasen en write-ahead-logg, som gör små skrivningar mycket snabbare, och svarar med en rad, `wal`. Filen behåller loggen därefter, så det räcker att begära den en gång. Att begära den igen gör ingen skada, och en plugin kan inte stänga av den. Ett strömavbrott kan då göra att de sista skrivningarna går förlorade, men det skadar inte databasen. Satsen misslyckas i en transaktion och medan ett annat program använder filen, och databasen fortsätter då som den var. En äldre server avvisar den alltid.
 
 Med loggen finns de senaste skrivningarna i `plugin.sqlite-wal` tills SQLite flyttar dem till `plugin.sqlite`. Efter en enda stor transaktion behåller loggen den storleken tills pluginen laddas ur eller servern stoppas. Stoppa servern innan du kopierar databasen för hand eller öppnar den i ett annat program. Kopior av de två filerna från olika tidpunkter passar inte ihop, och ett annat program kan ta bort loggen medan servern fortfarande skriver till den. Efter en krasch kan loggen innehålla de sista skrivningarna, så kopiera båda filerna.
 
 `async_send`, `async_result` och `async_cancel` ger de här felen direkt, även i en region, och alla tre ger `bad_handle` för ett handtag som inte hör till en åtgärd. Det en region ber om sker vid barriären, men pluginens anrop ser det innan dess: anropet självt direkt, och alla senare när det har lyckats. En åtgärd som startats den här ticken är `pending`, en socket som öppnats den här ticken tar emot sändningar och en avbruten åtgärd ger `stale_handle`. Om en socket har stängts när barriären kommer kastas sändningarna som väntade på den, och servern loggar en varning.
+
+## Mellan två tick {#between-two-ticks}
+
+Vanligtvis väntar ett resultat till början av nästa tick. Tio frågor som var och en behöver svaret på den förra tar därför tio tick. Med `between_ticks = true` i `plugin.toml` får en plugin resultat även mellan två tick, så snart de kommer, och det som pluginen då ber om skickas direkt.
+
+Efter `@io`-funktionerna anropar servern pluginens `@on_between`-funktion, `fn name(ctx: GlobalCtx)`, om det har en. Pluginen kan också själv be om det anropet med `between_ask`.
+
+- En tur, alltså `@io`-funktionerna och `@on_between` tillsammans, får ta 10 ms, och `between_left` säger hur mycket som är kvar. Alla pluginer har tillsammans 30 ms mellan två tick. Det som en tur tar för mycket dras av från de nästa.
+- Servern hanterar spelarnas paket mellan två turer, så världen kan ha ändrats sedan sist. Uppgifter, datagram till en UDP-lyssnare och en anslutning till en TCP-port som inte har någon annan öppen kommer fortfarande med ticken.
+- En server vars tick tar alla sina 50 ms har ingen tid mellan dem. Då kommer resultaten i början av nästa tick, som utan nyckeln.
 
 ## Inspelning och uppspelning {#recording-and-replay}
 

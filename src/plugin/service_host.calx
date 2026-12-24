@@ -21,7 +21,7 @@ import plugin.abi_v1.{
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
-    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
+    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
@@ -45,6 +45,7 @@ import server.saving.{Save, Saving}
 import std.bytes.{u32_le}
 import std.crypto.{random_bytes}
 import protocol.wire.{Reader, Writer}
+import std.net.{Waker}
 import std.path.{join}
 import std.time.{Instant}
 
@@ -424,6 +425,8 @@ struct Plugin {
     unsaved: bool = false
     // How long it may hold a tick up, with `hold_tick`.
     hold_ns: u64 = 0
+    // Whether it's called between two ticks (D2960).
+    between: bool = false
 }
 
 /// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
@@ -739,6 +742,8 @@ pub struct ServiceHost {
     next_service: u64
     live_services: bool = false
     service_undos: Map<u32, List<ServiceUndo>> = Map<u32, List<ServiceUndo>>()
+    // The plugins that asked for a call between two ticks since `between_news` was last asked (D2960).
+    between_asks: List<String> = []
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
     service_owners: Map<u64, String> = Map<u64, String>()
@@ -1022,6 +1027,34 @@ impl ServiceHost {
     pub fn may_hold(mut self, id: String, ms: i32) {
         if let p = mut self.plugins.find(id) { p.hold_ns = u64.wrap(ms.max(0)) * 1000000 }
     }
+
+    /// Says that plugin `id` is called between two ticks (D2960).
+    pub fn call_between(mut self, id: String) {
+        if let p = mut self.plugins.find(id) { p.between = true }
+        self.io.call_between(id)
+        self.folders.call_between(id)
+    }
+
+    /// What wakes the server's loop when something came for such a plugin.
+    pub fn wake_on(mut self, waker: Waker) {
+        self.io.wake_on(waker)
+        self.folders.wake_on(waker)
+    }
+
+    /// The plugins that have something to do between two ticks since this was last asked: something came for
+    /// them, or they asked for a call.
+    pub fn between_news(mut self) -> List<String> {
+        var out = self.between_asks.copy()
+        self.between_asks.clear()
+        out.extend(self.io.between_news())
+        out.extend(self.folders.between_news())
+        return out
+    }
+
+    /// Begins a call between two ticks that may go on for `ns` from `began`, or ends it.
+    pub fn begin_between(mut self, began: Instant, ns: u64) { self.folders.span = some((began, ns)) }
+
+    pub fn end_between(mut self) { self.folders.span = none }
 
     // An old invocation must never acquire a replacement plugin's grants or publish its exports.
     fn invalidate_calls(mut self, id: String) {
@@ -1918,9 +1951,10 @@ impl ServiceHost {
         return self.scheduler.due_for_play(self.task_tick(), awaiting_play)
     }
 
-    /// The tick's cut: the async completions since the last, through `tape`, the input log.
-    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
-        return self.io.cut(mut tape)
+    /// The tick's cut: the async completions since the last, through `tape`, the input log. With `only` it's
+    /// one between two ticks, for that plugin.
+    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none) -> List<Completion> {
+        return self.io.cut(mut tape, only)
     }
 
     /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
@@ -3104,6 +3138,30 @@ impl HostV1 for ServiceHost {
         }
         self.folders.record(key, w.into_bytes())
         return STATUS_OK
+    }
+
+    fn between_ask(mut self, ctx: CtxToken) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let is_called = if let p = self.plugins.find(plugin) { p.between } else { false }
+        if not is_called { return STATUS_UNSUPPORTED }
+        if not self.between_asks.contains(plugin) { self.between_asks.push(plugin) }
+        return STATUS_OK
+    }
+
+    // How long is left goes by the clock, so it's recorded among the data folder's calls.
+    fn between_left(mut self, ctx: CtxToken) -> i32 {
+        if self.folders.span == none { return 0 }
+        let key = "{self.plugin_of(ctx)} between"
+        if self.folders.tape.replay != none or self.files.replay {
+            let kept = self.folders.recorded(key) else return 0
+            var r = Reader.new(kept)
+            return if let ok(us) = r.i32() { us } else { 0 }
+        }
+        let us = i32.wrap(self.folders.span_left_ns() / 1000)
+        var w = Writer.new()
+        w.i32(us)
+        self.folders.record(key, w.into_bytes())
+        return us
     }
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {

@@ -50,6 +50,7 @@ import server.link.{PlayerFileInput, PlayerFileTape}
 import std.fs.{FsError, Kind, append, create_new, disk_usage, kind, list, make_dir, metadata, read_part, real_path, remove_dir, remove_file, rename, set_modified}
 import std.env.{os}
 import std.lz4.{xxh32}
+import std.net.{Waker}
 import std.path.{join, parent_dir}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
@@ -73,6 +74,9 @@ pub const LOAD_SQL_NS: u64 = 600000000000
 pub const STOP_SQL_NS: u64 = 60000000000
 /// How long databases may hold a tick up with calls that could go on off it, all plugins' together.
 pub const TICK_LATER_NS: u64 = 5000000
+/// How long one of those may of a plugin that's called between two ticks, in a tick or between them (D2960).
+/// Most are done by then. What takes longer waits for the disk, and the plugin hears of it soon after.
+pub const BETWEEN_LATER_NS: u64 = 500000
 /// How long a call to a database that holds nobody up may take once the tick has waited all it may. A plugin
 /// can still close what it has open then, and look for what goes on off the tick.
 const MOMENT_NS: u64 = 100000000
@@ -1169,6 +1173,11 @@ pub struct DataFolders {
     // The copies of them that a backup waits for, and the files opened since it asked which are open.
     copies: EngineCopier = EngineCopier {}
     opened: List<String>? = none
+    // The plugins that are called between two ticks, and what wakes the server's loop for them (D2960).
+    between: Set<String> = Set<String>()
+    wakes: Waker? = none
+    /// When the call between two ticks that's under way began, and how long it may go on.
+    pub span: (Instant, u64)? = none
     /// Whether the system moves, replaces and removes no file that SQLite has open, as Windows doesn't.
     pub locks_open: bool = false
     /// What the calls came to: kept in a recording, and taken from in a replay.
@@ -1204,8 +1213,27 @@ impl DataFolders {
         _ = self.used.remove(id.copy())
         _ = self.outside.remove(id.copy())
         _ = self.held.remove(id.copy())
+        self.between.remove(id)
         if let engine = self.databases.remove(id.copy()) { engine.close_all() }
         if let engine = self.replaced.remove(id.copy()) { engine.close_all() }
+    }
+
+    /// Has plugin `id` told of between two ticks, `between_news`, when a call to one of its databases that
+    /// went on off the tick is done (D2960).
+    pub fn call_between(mut self, id: String) { self.between.insert(id.copy()) }
+
+    /// What wakes the server's loop for that.
+    pub fn wake_on(mut self, waker: Waker) { self.wakes = some(waker) }
+
+    /// The plugins called between two ticks that such a call is done for since this was last asked.
+    pub fn between_news(self) -> List<String> {
+        var out = List<String>()
+        for id in self.between {
+            if let engine = self.databases.find(id) {
+                if engine.takes_news() { out.push(id.copy()) }
+            }
+        }
+        return out
     }
 
     /// Closes every plugin's databases, as the services stop.
@@ -1333,6 +1361,18 @@ impl DataFolders {
     /// counts in the next tick.
     pub fn heard(mut self) { self.heard_ns = some(self.waited_ns) }
 
+    /// How much longer the call between two ticks may go on, or 0 if this is none.
+    pub fn span_left_ns(self) -> u64 {
+        let (began, most) = self.span else return 0
+        return most.saturating_sub(unsafe { Instant.now() }.nanos_since(began))
+    }
+
+    // How long a call to a database that could go on off the tick may hold the server up.
+    fn later_ns(self, plugin: String) -> u64 {
+        let left = if self.span != none { self.span_left_ns() } else { TICK_LATER_NS.saturating_sub(self.waited_ns) }
+        return if self.between.contains(plugin) { left.min(BETWEEN_LATER_NS) } else { left }
+    }
+
     /// How long this tick may still wait for plugins' files and chunks.
     pub fn wait_left_ns(self) -> u64 { return self.wait_limit_ns.saturating_sub(self.waited_ns) }
 
@@ -1430,7 +1470,7 @@ impl DataFolders {
         if self.slow_ns != 0 { unsafe { sleep(self.slow_ns) } }
         let most = if self.untimed_ns != 0 { self.untimed_ns } else if used.stops { STOP_SQL_NS } else { LOAD_SQL_NS }
         let time = if used.untimed { most } else if is_late { MOMENT_NS } else { self.wait_left_ns() }
-        let holds: u64? = if here { none } else { some(TICK_LATER_NS.saturating_sub(self.waited_ns)) }
+        let holds: u64? = if here { none } else { some(self.later_ns(plugin)) }
         let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
             err(f) => Answer { status: f.status, why: of.said(f) },
@@ -1482,6 +1522,9 @@ impl DataFolders {
             }
         }
         let engine = mut self.databases.find(plugin) else return Answer { status: STATUS_BAD_HANDLE }
+        if let w = self.wakes {
+            if self.between.contains(plugin) { engine.wake_on(w) }
+        }
         return match engine.answer(ask, file, os() != "windows", deadline, holds_ns) {
             ok(reply) => Answer { data: reply },
             err(Trouble.NoDatabase) => fail Failure { status: STATUS_BAD_HANDLE, path: String(), why: String("no such database is open") },

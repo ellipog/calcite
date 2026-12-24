@@ -321,6 +321,7 @@ extern "C" {
 #define CALCITE_V1_CALL_KIND_SERVICE_UNDO 13u
 #define CALCITE_V1_CALL_KIND_FRAME 14u
 #define CALCITE_V1_CALL_KIND_LIVE 15u
+#define CALCITE_V1_CALL_KIND_BETWEEN 16u
 #define CALCITE_V1_LIVE_CALL_START 1u
 #define CALCITE_V1_LIVE_CALL_STOP 2u
 #define CALCITE_V1_LIVE_CALL_LEVEL_TICK 3u
@@ -2579,7 +2580,10 @@ typedef struct CalciteHostV1 {
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
     int32_t (*structure_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_626[14];
+    void* reserved_626[4];
+    int32_t (*between_ask)(void* host, uint64_t ctx);
+    int32_t (*between_left)(void* host, uint64_t ctx);
+    void* reserved_632[8];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
     int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
@@ -4994,6 +4998,16 @@ CALCITE_V1_IMPORT("structure_look") int32_t calcite_v1_structure_look(uint64_t c
  * stack. (ID 625)
  */
 CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+/* Asks for a `between` call as soon as the server has time between two ticks. Asking again before
+ * it comes changes nothing. Returns `unsupported` to a plugin without `between_ticks = true` in
+ * its `plugin.toml`. (ID 630)
+ */
+CALCITE_V1_IMPORT("between_ask") int32_t calcite_v1_between_ask(uint64_t ctx);
+/* How much longer the `between` call may go on, as recorded in the input log. A plugin with more
+ * to do than fits looks at this between its steps, and then asks for another call. What it takes
+ * beyond that comes off its later calls. 0 in any other call. (ID 631)
+ */
+CALCITE_V1_IMPORT("between_left") int32_t calcite_v1_between_left(uint64_t ctx);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
  * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
  * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place

@@ -17762,6 +17762,7 @@ impl Network {
                 }
             },
             Input.Rpc(_, client, runs) => self.rpc_replayed(client, runs),
+            Input.Between(id) => self.between_turn(id, 0),
             Input.Region(d, region, lines, presence) => {
                 if d >= self.levels.len() or not self.levels[d].read_region(region, lines, presence) {
                     self.link.diverged("the IO thread said which chunks region {region.x}, {region.z} of dimension {d} has, which the server didn't ask")
@@ -22010,6 +22011,7 @@ impl Network {
         // A hot restart adopts its players between preparation and the first
         // gameplay tick. They need to see team broadcasts from that first callback.
         self.enter_reloaded_plugins()
+        if let d = mut self.driver.value { d.host.between_ticked() }
         self.player_callbacks(PluginPhase.Packet)
         self.profiler.lap(STEP_PLUGIN_TURNS)
         self.profiler.begin_tick(self.ticks + 1, now, self.clock.unix_ms)
@@ -39839,6 +39841,7 @@ impl Network {
             }
         }
         self.install_recipes(next.bindings.custom.value.crafting.entries)
+        if let ok(waker) = self.link.waker() { next.wake_loop_on(waker) }
         self.driver.value = some(Driver { host: next })
         self.refresh_plugin_resource_pack()
         self.plugin_hosts += 1
@@ -41011,8 +41014,8 @@ impl Network {
     }
 
     // What `bind_whole` lends a global call, none where no plugin's calls run in the server scope.
-    fn lend_whole(mut self) -> WholeLoan? {
-        if not self.whole_world() { return none }
+    fn lend_whole(mut self, always: bool = false) -> WholeLoan? {
+        if not always and not self.whole_world() { return none }
         let slots = self.by_joining()
         var joined = List<usize>()
         let (directory, owners) = self.player_directory(slots, false, mut joined, true)
@@ -41023,6 +41026,61 @@ impl Network {
             online: some(directory), owners: owners, worlds: some(worlds), levels: some(LentLevels.of(self.levels).beside(unsafe { u64(addr_of(self.world.scoreboard).addr()) })), entities: some(entities),
             draws: some(self.lend_draws()), profiles: some(self.users.profiles_snapshot(self.clock.unix_ms)), conn_snapshots: some(Shared(self.all_conn_snapshots())),
         })
+    }
+
+    /// Whether a plugin has something to do between two ticks and there's time for it, with `left`
+    /// nanoseconds to the next one (D2960), so the server's loop doesn't wait first.
+    pub fn between_waits(mut self, left: u64) -> bool {
+        return self.between_most(left) > 0
+    }
+
+    fn between_most(mut self, left: u64) -> u64 {
+        if self.halted or not self.levels_ready or self.link.replaying() { return 0 }
+        let d = mut self.driver.value else return 0
+        return d.host.between_most(left)
+    }
+
+    /// Calls the next plugin that has something to do, if there's time for that before the tick that's due in
+    /// `left` nanoseconds. One, as the loop then looks at its packets again.
+    pub fn between_ticks(mut self, left: u64) {
+        let most = self.between_most(left)
+        if most == 0 { return }
+        let next = if let d = mut self.driver.value { d.host.between_next() } else { none }
+        let id = next else return
+        let began = unsafe { Instant.now() }
+        self.link.between(id)
+        self.between_turn(id, most)
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        if let d = mut self.driver.value { d.host.note_between(id, most, took) }
+    }
+
+    // A plugin's turn between two ticks, which may go on for `most` nanoseconds: it gets what came for it, is
+    // called once, and what that did reaches the players at once.
+    fn between_turn(mut self, id: String, most: u64) {
+        let began = unsafe { Instant.now() }
+        self.keep_routes()
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        let slots = self.by_joining()
+        let loan = self.lend_whole(always: true)
+        var drawn: EntityDraws? = none
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver.value {
+            let completed = d.host.begin_between(id, began, most, mut self.link)
+            if let l = loan { bind_whole(mut d.host, l) }
+            for c in completed { d.host.complete_io(c) }
+            d.host.call_between(id)
+            d.host.end_between()
+            drawn = unbind_whole(mut d.host)
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        self.give_back_draws(drawn)
+        self.queue_plugin_writes()
+        self.apply_player_changes(pending, slots)
+        self.drain_between()
+        self.management_turn()
+        self.rpc_sent()
     }
 
     // Makes what calls outside the plugins' own steps left queued, as a `weather_change` handler's

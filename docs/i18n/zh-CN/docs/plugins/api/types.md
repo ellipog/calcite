@@ -328,6 +328,7 @@ description: calcite_v1 的枚举及批量记录布局。
 | `service_undo` | 13 | 已启用通知的服务调用被撤销。最外层调用结束后，通知会在原调用的作用域内发出，并携带原服务句柄和输入。 |
 | `frame` | 14 | 此插件通过 `connection_translate` 接管的连接上的原始协议帧，或其关闭或登录获准通知。`target` 打包了协议状态（`target & 0xFF`）、`FrameDirection`（`(target >> 8) & 0xFF`：0 为发往服务端，1 为发往客户端，2 为关闭，3 为获准）以及线上包 ID（`target >> 16`，`closed` 和 `accepted` 时为 0）。输入（`packet_read` 或 `invocation_input`）为不含长度与包 ID 的包体，`closed` 时为空，`accepted` 时为最终 NBT 档案。可用 `packet_cancel` 丢弃、`packet_replace` 保留原 ID 替换包体、`frame_replace` 同时替换 ID 与包体、`frame_emit` 向任意方向额外发送帧（`accepted` 时仅限 `clientbound`）。`closed` 调用只读。若 `frame` 调用失败，Calcite 按失败即关闭断开客户端。 |
 | `live` | 15 | 对插件的 live 实例的一次调用。目标是一个 `LiveCall`，输入由该调用规定。 |
+| `between` | 16 | 服务器在两刻之间有空闲，并且插件的操作有了结果，或插件用 `between_ask` 请求了这次调用。仅用于 `plugin.toml` 中有 `between_ticks = true` 的插件。目标为 0，没有输入。到来的结果已在此前逐一交给各自的回调。`between_left` 给出这次调用还能持续多久。 |
 
 ### LiveCall
 

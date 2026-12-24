@@ -4168,6 +4168,22 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
     return t->data_upgrade(t->host, ctx, kind_ptr, kind_len, data_ptr, data_len, version, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_between_ask(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 630u || (size_t)t->struct_size < offsetof(CalciteHostV1, between_ask) + sizeof(t->between_ask) || t->between_ask == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->between_ask(t->host, ctx);
+}
+
+int32_t calcite_v1_between_left(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 631u || (size_t)t->struct_size < offsetof(CalciteHostV1, between_left) + sizeof(t->between_left) || t->between_left == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->between_left(t->host, ctx);
+}
+
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 640u || (size_t)t->struct_size < offsetof(CalciteHostV1, argument_look) + sizeof(t->argument_look) || t->argument_look == NULL) {
