@@ -1,0 +1,94 @@
+module tools.jar2calcite.gen_constants
+
+import std.env.{args}
+import std.fs.{list, read_text, write}
+import tools.repo.{under}
+
+// Writes `runtime/constants.txt`, the values of Java's constants: `calx tools/jar2calcite/gen_constants.calx PAGE`. PAGE is
+// "Constant Field Values" of Java 25's documentation, as a file:
+// https://docs.oracle.com/en/java/javase/25/docs/api/constant-values.html. What's only for windows, printing and sound is left
+// out, but for the classes the library has. Run it again once `runtime/classes` has more of those.
+//
+// `javac` writes such a value into the code that uses it, so most plugins never ask for one. Code made in another way does.
+
+const OUT: str = "tools/jar2calcite/runtime/constants.txt"
+const CLASSES: str = "tools/jar2calcite/runtime/classes"
+
+// The library's classes, by their names with dots, as the page has them.
+fn library_classes() -> Map<String, String> {
+    var out = Map<String, String>()
+    for file in list(under(CLASSES))! {
+        let text = read_text("{under(CLASSES)}/{file}")! ?? panic("{file} isn't UTF-8")
+        for line in text.lines() {
+            let words = line.split(" ")
+            if words.len() < 2 or (words[0] != "class" and words[0] != "interface") { continue }
+            out.insert(words[1].replace("/", ".").replace("$", "."), words[1].copy())
+        }
+    }
+    return out
+}
+
+/// Packages whose constants a server's plugin has no use for.
+const OTHERS: [str; 11] = ["java.awt.", "java.beans.", "java.applet.", "javax.swing.", "javax.accessibility.", "javax.print.", "javax.sound.", "javax.imageio.", "com.sun.", "jdk.", "sun."]
+
+// The name of a class the library hasn't, in the form that code has: one inside another begins with a capital too.
+fn inner_name(dotted: String) -> String? {
+    if OTHERS.any(|p| dotted.starts_with(p)) { return none }
+    var out = String()
+    var is_inside = false
+    for part in dotted.split(".") {
+        if not out.is_empty() { out.push(if is_inside { '$' } else { '/' }) }
+        out.push_str(part)
+        is_inside = is_inside or part[..1] != part[..1].to_lower_root()
+    }
+    return some(out)
+}
+
+fn between(text: String, from: str, to: str) -> String? {
+    let at = text.find(from) else return none
+    let rest = text[at + from.len()..].copy()
+    let end = rest.find(to) else return none
+    return some(rest[..end].copy())
+}
+
+// A value as the converter reads it: a whole number in decimals, and a text as it is.
+fn written(kind: String, shown: String) -> (String, String)? {
+    let text = shown.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+    return match kind {
+        "boolean" => some(("Z", if text == "true" { String("1") } else { String("0") })),
+        "byte" => some(("B", "{i8.wrap(i64.parse_radix(text.trim_prefix("0x"), 16)!)}")),
+        "short" => some(("S", text)),
+        "int" => some(("I", text)),
+        "long" => some(("J", text.trim_suffix("L").copy())),
+        "char" => some(("C", "{if text.starts_with("'\\u") { i64.parse_radix(text[3..7].copy(), 16)! } else { i64(text.to_bytes()[1]) }}")),
+        "float" | "double" => some((if kind == "float" { "F" } else { "D" }, match text {
+            "1d/0d" | "1f/0f" => String("inf"),
+            "-1d/0d" | "-1f/0f" => String("-inf"),
+            "0d/0d" | "0f/0f" => String("nan"),
+            _ => text.trim_suffix("f").copy(),
+        })),
+        "String" => some(("T", text[1..text.len() - 1].copy())),
+        _ => none,
+    }
+}
+
+fn main() {
+    let page = read_text(args()[0])! ?? panic("the page isn't UTF-8")
+    let known = library_classes()
+    var lines: List<String> = []
+    for row in page.split("<code id=\"")[1..] {
+        let (name, rest) = row.split_once("\"")!
+        let dot = name.find_last(".") else continue
+        let class = if let c = known.find(name[..dot].copy()) { c.copy() } else if let c = inner_name(name[..dot].copy()) { c } else { continue }
+        let first = between(rest, ">", "</code>")!.replace("&nbsp;", " ")
+        let kind = if first.contains("java/lang/String.html") { String("String") } else { first[(first.find_last(" ") ?? 0) + 1..].copy() }
+        let value = between(rest[rest.find("col-last")!..].copy(), "<code>", "</code>")!
+        let (desc, text) = written(kind, value) else panic("{name}: what's {kind}?")
+        if text.contains("\n") { panic("{name} has more than one line") }
+        lines.push("{class}.{name[dot + 1..]} {desc} {text}")
+    }
+    lines.sort()
+    let head = "# The values of Java's constants, from \"Constant Field Values\" in the documentation of Java 25. `gen_constants.calx` writes this.\n# Each line has CLASS.NAME, its type, T for a String, and the value.\n"
+    write(under(OUT), "{head}{lines.join("\n")}\n".to_bytes())!
+    println("{OUT}: {lines.len()} constants")
+}
