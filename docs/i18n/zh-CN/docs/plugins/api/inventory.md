@@ -257,3 +257,22 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | NBT 复合标签，最多 32 个 ID，每个 ID 最多 16 行，每行最多 256 个 UTF-8 字节，共 8192 字节。空列表隐藏说明，零字节清除全部覆盖。 |
 
 成功时返回 0。
+
+## inventory_set_virtual_interactive
+
+允许在待处理的已追踪虚拟菜单中进行原版物品移动、光标携带和拖放。仍可通过取消 `inventory_click` 锁定装饰槽位。启用后，`virtual_menu` 点击事件会在移动完成后携带更新后的槽位触发。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` 返回的物品栏。 |
+| `interactive` | `bool` | 为 true 时允许原版物品移动，为 false 时为只读按钮菜单。 |
+
+成功时返回 0。

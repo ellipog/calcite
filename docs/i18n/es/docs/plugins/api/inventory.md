@@ -257,3 +257,22 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Compuesto NBT con hasta 32 ID y 16 líneas por ID, 256 bytes UTF-8 por línea y 8192 bytes en total. Una lista vacía oculta la descripción. Envía cero bytes para borrar los cambios. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## inventory_set_virtual_interactive
+
+Permite mover objetos, llevarlos en el cursor y arrastrar y soltar como en vanilla en un menú virtual rastreado pendiente. Las ranuras decorativas se pueden bloquear cancelando `inventory_click`. Cuando está activado, los eventos de clic de `virtual_menu` se disparan después del movimiento con las ranuras actualizadas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | El inventario devuelto por `inventory_open_virtual`. |
+| `interactive` | `bool` | True para permitir el movimiento de objetos vanilla, false para un menú de botones de solo lectura. |
+
+Devuelve 0 si la operación se completa correctamente.

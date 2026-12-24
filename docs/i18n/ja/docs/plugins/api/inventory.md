@@ -257,3 +257,22 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | NBT 複合タグ。最大 32 ID、各 16 行、1 行は UTF-8 で 256 バイト、全体は 8192 バイトまで。空のリストで非表示、ゼロバイトで全解除。 |
 
 成功時は 0 を返します。
+
+## inventory_set_virtual_interactive
+
+保留中の追跡済み仮想メニューで、バニラ同様のアイテム移動、カーソル保持、ドラッグ＆ドロップを許可します。装飾スロットは `inventory_click` をキャンセルしてロックできます。有効時は移動後に更新済みスロットで `virtual_menu` クリックイベントが発火します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | `inventory_open_virtual` が返したインベントリ。 |
+| `interactive` | `bool` | バニラのアイテム移動を許可する場合は true、読み取り専用ボタンメニューの場合は false。 |
+
+成功時は 0 を返します。

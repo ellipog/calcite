@@ -257,3 +257,22 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | En NBT-struktur med opptil 32 ID-er og 16 linjer per ID, 256 UTF-8-byte per linje og 8192 byte totalt. En tom liste skjuler beskrivelsen. Send null byte for å fjerne endringene. |
 
 Returnerer 0 når kallet lykkes.
+
+## inventory_set_virtual_interactive
+
+Tillat vanlig vanilla-flytting av gjenstander, pekerhold og dra-og-slipp i en ventende sporet virtuell meny. Dekorative spor kan fortsatt låses ved å avbryte `inventory_click`. Når aktivert, sendes `virtual_menu`-klikkhendelser etter flyttingen med oppdaterte spor.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Beholdningen returnert av `inventory_open_virtual`. |
+| `interactive` | `bool` | True for å tillate vanilla-flytting av gjenstander, false for en skrivebeskyttet knappemeny. |
+
+Returnerer 0 når kallet lykkes.

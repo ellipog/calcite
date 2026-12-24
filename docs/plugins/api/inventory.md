@@ -257,3 +257,22 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | An NBT compound from up to 32 namespaced IDs to lists of up to 16 literal strings, 256 UTF-8 bytes per line and 8192 bytes total. An empty list hides the lore. Empty bytes clear all this plugin's overrides for this viewer. |
 
 Returns 0 on success.
+
+## inventory_set_virtual_interactive
+
+Allow ordinary vanilla item movement, cursor carry and drag-and-drop in a pending tracked virtual menu. Decorative slots can still be locked by cancelling `inventory_click`. When enabled, `virtual_menu` click events fire after the move with the updated slots.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | The inventory returned by `inventory_open_virtual`. |
+| `interactive` | `bool` | True to allow vanilla item movement, false for a read-only button menu. |
+
+Returns 0 on success.

@@ -257,3 +257,22 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
 
 Returnerar 0 vid framgång.
+
+## inventory_set_virtual_interactive
+
+Tillåt vanlig vanilla-flytt av föremål, pekare och dra-och-släpp i en väntande spårad virtuell meny. Dekorativa fack kan fortfarande låsas genom att avbryta `inventory_click`. När aktiverat skickas `virtual_menu`-klickhändelser efter flytten med uppdaterade fack.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint32_t interactive);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet som returneras av `inventory_open_virtual`. |
+| `interactive` | `bool` | True för att tillåta vanilla-flytt av föremål, false för en skrivskyddad knappmeny. |
+
+Returnerar 0 vid framgång.
