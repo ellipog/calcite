@@ -3670,7 +3670,7 @@ A client in play clicked a text or a dialog's button whose click is of the type 
 
 ## whitelist_toggled
 
-The whitelist was turned on or off, with `/whitelist`, by the management server or by a plugin.
+The whitelist is about to be turned on or off, with `/whitelist`, by the management server or by a plugin.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3678,7 +3678,7 @@ The whitelist was turned on or off, with `/whitelist`, by the management server 
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `on` | `bool` | no | Whether it's on now. |
+| `on` | `bool` | no | Whether it's on afterwards. |
 
 ## whitelist_change
 

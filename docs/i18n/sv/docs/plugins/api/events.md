@@ -3670,7 +3670,7 @@ En klient i spel klickade på en text eller en knapp i en dialog med ett klick a
 
 ## whitelist_toggled
 
-Vitlistan slogs på eller av, med `/whitelist`, från hanteringsservern eller av en plugin.
+Vitlistan är på väg att slås på eller av, med `/whitelist`, från hanteringsservern eller av en plugin.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3678,7 +3678,7 @@ Vitlistan slogs på eller av, med `/whitelist`, från hanteringsservern eller av
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `on` | `bool` | nej | Om den är på nu. |
+| `on` | `bool` | nej | Om den är på efteråt. |
 
 ## whitelist_change
 

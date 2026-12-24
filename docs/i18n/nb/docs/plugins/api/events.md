@@ -3670,7 +3670,7 @@ En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk a
 
 ## whitelist_toggled
 
-Hvitelisten ble slått på eller av, med `/whitelist`, fra administrasjonsserveren eller av en plugin.
+Hvitelisten er i ferd med å bli slått på eller av, med `/whitelist`, fra administrasjonsserveren eller av en plugin.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3678,7 +3678,7 @@ Hvitelisten ble slått på eller av, med `/whitelist`, fra administrasjonsserver
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
-| `on` | `bool` | nei | Om den er på nå. |
+| `on` | `bool` | nei | Om den er på etterpå. |
 
 ## whitelist_change
 

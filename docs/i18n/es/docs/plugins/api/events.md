@@ -3670,7 +3670,7 @@ Un cliente en juego hizo clic en un texto o en un botón de un diálogo cuyo cli
 
 ## whitelist_toggled
 
-Se activó o desactivó la lista blanca, con `/whitelist`, desde el servidor de administración o por un plugin.
+La lista blanca está a punto de activarse o desactivarse, con `/whitelist`, desde el servidor de administración o por un plugin.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3678,7 +3678,7 @@ Se activó o desactivó la lista blanca, con `/whitelist`, desde el servidor de 
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
-| `on` | `bool` | no | Si ahora está activada. |
+| `on` | `bool` | no | Si después está activada. |
 
 ## whitelist_change
 

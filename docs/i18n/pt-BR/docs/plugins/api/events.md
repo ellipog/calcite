@@ -3670,7 +3670,7 @@ Um cliente em jogo clicou em um texto ou em um botão de um diálogo cujo clique
 
 ## whitelist_toggled
 
-A lista de permissões foi ativada ou desativada, com `/whitelist`, pelo servidor de gerenciamento ou por um plugin.
+A lista de permissões está prestes a ser ativada ou desativada, com `/whitelist`, pelo servidor de gerenciamento ou por um plugin.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3678,7 +3678,7 @@ A lista de permissões foi ativada ou desativada, com `/whitelist`, pelo servido
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `on` | `bool` | não | Se agora está ativada. |
+| `on` | `bool` | não | Se depois está ativada. |
 
 ## whitelist_change
 
