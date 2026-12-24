@@ -9,8 +9,9 @@
 ///
 /// It goes by nothing a system does in its own way. Linux takes in megabytes for a connection nobody
 /// reads, and Windows almost nothing. A connection that's refused says so at once, or on Windows after
-/// 2 seconds. A poll of 1 ms may take 16 there. So it waits for what's to happen, not for so many
-/// steps, and only what mustn't happen is given a while to.
+/// 2 seconds. A poll of 1 ms may take 16 there, and brings one new connection where the others bring
+/// all that wait. So it waits for what's to happen, not for so many steps, and only what mustn't happen
+/// is given a while to.
 module test.web_pages
 
 import auth.services.{Services}
@@ -52,6 +53,8 @@ enum Way { Listener, Port, Pipes, Gate, GatePipes }
 
 // How long anything may take that has to happen, in seconds: only a test that fails waits for it.
 const LONG: f64 = 60.0
+// How often each `Net` is polled in a step at most, till nothing more has come.
+const POLLS: i32 = 1000
 
 // One end of a connection the test holds: a browser's, or the program's.
 struct Side {
@@ -80,7 +83,10 @@ struct Rig {
     // The program's connections, and how many there have been.
     accepted: List<(Conn, bool)> = List<(Conn, bool)>()
     port: u16
+    // The clock of the pages alone, and how much later each step is, or since when it's the system's own.
     now: u64 = SECOND
+    tick: u64 = 5000000
+    real: Instant? = none
     // The pages alone, whose clock is the test's.
     pages: PageServer? = none
     // The server, and its gate.
@@ -180,37 +186,53 @@ impl Rig {
 
     fn step(mut self) {
         var events = List<Event>()
+        // Whether nothing has come yet. Then the last of the polls waits, for a moment.
+        var quiet = true
         self.browsers.flush()
-        // Only the last of the polls waits, for at most a moment.
+        if let at = self.real { self.now = SECOND + unsafe { Instant.now() }.nanos_since(at) }
         if let p = mut self.pages {
-            p.net.poll(0, mut events)
-            for e in events {
-                if let ip = self.from {
-                    if let Event.Accepted(c) = e {
-                        p.take_conn(c, Address { ip: ip, port: 1 }, origin_key(ip), [], self.now)
-                        continue
+            for _ in 0..POLLS {
+                p.net.poll(0, mut events)
+                if events.is_empty() { break }
+                quiet = false
+                for e in events {
+                    if let ip = self.from {
+                        if let Event.Accepted(c) = e {
+                            p.take_conn(c, Address { ip: ip, port: 1 }, origin_key(ip), [], self.now)
+                            continue
+                        }
                     }
+                    p.handle(e, self.now)
                 }
-                p.handle(e, self.now)
             }
             p.step(self.now)
             self.most = p.peak
         } else {
-            self.net.poll(0, mut events)
-            for e in events { _ = self.server.handle(e, self.now) }
+            for _ in 0..POLLS {
+                self.net.poll(0, mut events)
+                if events.is_empty() { break }
+                quiet = false
+                for e in events { _ = self.server.handle(e, self.now) }
+            }
             assert(self.server.serve_packs(self.now) == none and self.server.serve_pages() == none)
             self.net.flush()
         }
         if let g = mut self.gate {
             if let line = self.server.take_pages_line() { g.tell_pages(1, line) }
-            self.gate_net.poll(0, mut events)
-            for e in events { _ = g.handle(e) }
-            g.tick()
-            self.gate_net.flush()
-            for line in g.lines {
-                if let offer = offer_of(line.copy()) { self.server.gate_offer(offer, self.now) }
+            for _ in 0..POLLS {
+                self.gate_net.poll(0, mut events)
+                for e in events { _ = g.handle(e) }
+                g.tick()
+                // One at a time: Windows has room for the server's next connection to the gate only once
+                // this one has been taken in, which is up to the same thread here.
+                if not g.lines.is_empty() {
+                    if let offer = offer_of(g.lines.remove(0)) { self.server.gate_offer(offer, self.now) }
+                } else if events.is_empty() {
+                    break
+                }
+                quiet = false
             }
-            g.lines.clear()
+            self.gate_net.flush()
             for s in g.said {
                 match s {
                     Said.Info(m) => self.said.push_str(m),
@@ -230,7 +252,37 @@ impl Rig {
             self.floods[k] = (at, rest)
         }
         self.program.flush()
-        self.program.poll(0, mut events)
+        for _ in 0..POLLS {
+            self.program.poll(0, mut events)
+            if events.is_empty() { break }
+            quiet = false
+            self.program_has(events)
+        }
+        for k in 0..POLLS {
+            self.browsers.poll(if quiet and k == 0 { 1 } else { 0 }, mut events)
+            if events.is_empty() { break }
+            for e in events {
+                for side in mut self.clients {
+                    if not side.still { take(self.browsers, e, mut side) }
+                }
+            }
+        }
+        if self.awake {
+            for _ in 0..POLLS {
+                self.still.poll(0, mut events)
+                if events.is_empty() { break }
+                for e in events {
+                    for side in mut self.clients {
+                        if side.still { take(self.still, e, mut side) }
+                    }
+                }
+            }
+        }
+        self.now += self.tick
+    }
+
+    // What came for the program.
+    fn program_has(mut self, events: List<Event>) {
         for e in events {
             match e {
                 Event.Accepted(c) => self.accepted.push((c, true)),
@@ -260,21 +312,35 @@ impl Rig {
                 _ => {},
             }
         }
-        self.browsers.poll(1, mut events)
-        for e in events {
-            for side in mut self.clients {
-                if not side.still { take(self.browsers, e, mut side) }
-            }
+    }
+
+    // How many of the clients `all` have an answer.
+    fn answered(self, all: List<usize>) -> usize {
+        return all.filter(|at| not self.clients[at].got.is_empty()).len()
+    }
+
+    // What each of `all` has got and what the pages make of it, for a test that fails.
+    fn told(self, all: List<usize>) -> String {
+        var out = "{self.answered(all)} of {all.len()} have an answer"
+        if let p = self.pages {
+            let (away, line) = p.waiting()
+            out.push_str("; the pages have {p.len()} connections, {line} in line, {away} programs that don't answer, and made {p.made} to programs")
         }
-        if self.awake {
-            self.still.poll(0, mut events)
-            for e in events {
-                for side in mut self.clients {
-                    if side.still { take(self.still, e, mut side) }
-                }
-            }
+        // Those next to each other that have got the same are said once.
+        var from: usize = 0
+        for k in 0..all.len() {
+            let what = self.state(all[k])
+            if k + 1 < all.len() and self.state(all[k + 1]) == what { continue }
+            out.push_str("; {from} to {k}: {what}")
+            from = k + 1
         }
-        self.now += 5000000
+        return out
+    }
+
+    fn state(self, at: usize) -> String {
+        let c = self.clients[at].copy()
+        let line = shown(c.got).split("\r\n")[0].copy()
+        return "{if line.is_empty() { String("nothing") } else { line }}{if c.closed { ", closed" } else { "" }}"
     }
 
     // A client that asks for a page and takes nothing till the rig's `awake`.
@@ -802,12 +868,15 @@ fn fifty_at_once_all_get_their_page(way: Way) {
     rig.end()
 }
 
-// A program that closes each connection without a word, as good as gone, and the same everywhere.
+// A program that closes each connection it has without a word, as good as gone.
 fn deaf(net: Net) {
     var events = List<Event>()
-    net.poll(0, mut events)
-    for e in events {
-        if let Event.Accepted(c) = e { net.abort(c) }
+    for _ in 0..POLLS {
+        net.poll(0, mut events)
+        if events.is_empty() { return }
+        for e in events {
+            if let Event.Accepted(c) = e { net.abort(c) }
+        }
     }
 }
 
@@ -818,47 +887,60 @@ fn a_program_that_is_gone_keeps_nobody_waiting() {
     let port = gone.listen("127.0.0.1", 0)!
     let there = rig.program_port
     if let p = mut rig.pages { p.tell(table([to(port), to(there, "/there/")])) }
-    var all = List<usize>()
-    let many = MAX_WAITING + 40
-    for i in 0..many {
-        all.push(rig.ask(String(GET)))
-        if i % 4 == 0 { rig.step() }
-        deaf(gone)
-    }
-    for _ in 0..40 {
+    // The first finds out. From then on the pages' clock stands still, so nobody's answer can come from
+    // time going by, and it takes this test as long as it takes.
+    var all: List<usize> = [rig.ask(String(GET))]
+    var began = unsafe { Instant.now() }
+    while (if let p = rig.pages { p.waiting() } else { (0, 0) }) != (1, 1) {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "nobody finds out: {rig.told(all)}")
         rig.step()
         deaf(gone)
     }
-    var answered = all.filter(|at| not rig.clients[at].got.is_empty()).len()
-    // Whoever's trying it at that moment isn't among those that wait.
-    assert(answered == many - MAX_WAITING or answered + 1 == many - MAX_WAITING, "{answered} had their answer at once")
-    // Another program's pages aren't held up by it, nor are they told it's away.
+    rig.tick = 0
+    let many = MAX_WAITING + 40
+    while all.len() < many {
+        all.push(rig.ask(String(GET)))
+        rig.step()
+        deaf(gone)
+    }
+    began = unsafe { Instant.now() }
+    while rig.answered(all) < many - MAX_WAITING {
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "too many wait: {rig.told(all)}")
+        rig.step()
+        deaf(gone)
+    }
+    // Another program's pages aren't held up by it for a moment, nor are they told it's away.
     let other = rig.ask("GET /there/ HTTP/1.1\r\nHost: a\r\n\r\n")
     rig.heard(1, "\r\n\r\n")
     rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
     rig.until(other, "ok")
-    // Its time goes by, in which it's tried again and again. In one leap, a connection it had just taken
-    // would seem to stay open.
-    for _ in 0..80 {
-        rig.now += RETRY_NS / 40
+    rig.settle()
+    assert(rig.answered(all) == many - MAX_WAITING, "not so many had to go: {rig.told(all)}")
+    // Its time goes by, in which it's tried again and again.
+    rig.tick = 10000000
+    var from = rig.now
+    while rig.answered(all) < many {
+        assert(rig.now - from < RETRY_NS + SECOND / 2, "some wait for too long: {rig.told(all)}")
         rig.step()
         deaf(gone)
     }
-    answered = all.filter(|at| find(rig.clients[at].got, "HTTP/1.1 503".to_bytes()) == some(0)).len()
-    assert(answered == many, "{answered} have their answer")
+    for at in all { assert(rig.state(at) == "HTTP/1.1 503 Service Unavailable", rig.told(all)) }
     // From here on it's known, so the next is told at once, till it has answered again.
     let next = rig.ask(String(GET))
-    for _ in 0..20 {
+    from = rig.now
+    while rig.clients[next].got.is_empty() {
+        assert(rig.now - from < SECOND / 2, "not at once: {rig.told([next])}")
         rig.step()
         deaf(gone)
     }
+    rig.settle()
     assert(rig.got(next).starts_with("HTTP/1.1 503 "))
     rig.now += MOST_PAUSE_NS
     rig.send(next, String(GET))
     var events = List<Event>()
-    let began = unsafe { Instant.now() }
+    began = unsafe { Instant.now() }
     while find(rig.clients[next].got, "back".to_bytes()) == none {
-        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "a program that's back isn't asked: {shown(rig.clients[next].got)}")
+        assert(unsafe { Instant.now() }.secs_since(began) < LONG, "a program that's back isn't asked: {rig.told([next])}")
         rig.step()
         gone.poll(0, mut events)
         for e in events {
@@ -867,6 +949,81 @@ fn a_program_that_is_gone_keeps_nobody_waiting() {
         gone.flush()
     }
     gone.free()
+    rig.end()
+}
+
+// One that refuses connections, by the system's own clock, as that's what a visitor waits by: Windows
+// tries for up to 2 seconds itself before it says so.
+fn a_program_that_refuses_is_known_soon() {
+    var rig = Rig.new(Way.Listener)
+    let there = rig.program_port
+    // Nobody listens on port 1, nor is any connection given it to come from.
+    if let p = mut rig.pages { p.tell(table([to(1), to(there, "/there/")])) }
+    let began = unsafe { Instant.now() }
+    rig.real = some(began)
+    var all = List<usize>()
+    for _ in 0..200 {
+        all.push(rig.ask(String(GET)))
+        rig.step()
+    }
+    // Meanwhile another program's page comes as if nothing were the matter.
+    let asked = unsafe { Instant.now() }
+    let other = rig.ask("GET /there/ HTTP/1.1\r\nHost: a\r\n\r\n")
+    rig.heard(1, "\r\n\r\n")
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    rig.until(other, "ok")
+    let took = unsafe { Instant.now() }.secs_since(asked)
+    assert(took < 1.0, "another program's page took {took:.2} s: {rig.told(all)}")
+    while rig.answered(all) < all.len() {
+        assert(unsafe { Instant.now() }.secs_since(began) < 8.0, "nobody says that it's gone: {rig.told(all)}")
+        rig.step()
+    }
+    let known = unsafe { Instant.now() }.secs_since(began)
+    for at in all { assert(rig.state(at) == "HTTP/1.1 503 Service Unavailable", rig.told(all)) }
+    // Now that it's known, all but whoever tries it next are told at once.
+    let again = unsafe { Instant.now() }
+    var late = List<usize>()
+    for _ in 0..20 {
+        late.push(rig.ask(String(GET)))
+        rig.step()
+    }
+    while rig.answered(late) < late.len() - 1 {
+        assert(unsafe { Instant.now() }.secs_since(again) < 1.5, "they wait though it's known: {rig.told(late)}")
+        rig.step()
+    }
+    let most = unsafe { Instant.now() }.secs_since(again)
+    while rig.answered(late) < late.len() {
+        assert(unsafe { Instant.now() }.secs_since(again) < 8.0, "whoever tried it isn't told: {rig.told(late)}")
+        rig.step()
+    }
+    let last = unsafe { Instant.now() }.secs_since(again)
+    println("  a program that refuses: 200 were told after {known:.2} s, another's page took {took * 1000.0:.0} ms meanwhile, and 19 of the next 20 were told after {most:.2} s, the last after {last:.2}")
+    rig.end()
+}
+
+// Nor does a program that takes its time hold up another's pages: they don't wait behind its requests.
+fn a_slow_program_holds_up_no_other() {
+    var rig = Rig.new(Way.Listener)
+    let slow = Net.new()!
+    let port = slow.listen("127.0.0.1", 0)!
+    let there = rig.program_port
+    if let p = mut rig.pages { p.tell(table([to(port), to(there, "/there/")])) }
+    var events = List<Event>()
+    var all = List<usize>()
+    for i in 0..300 {
+        all.push(rig.ask(String(GET)))
+        if i % 4 == 0 { rig.step() }
+        slow.poll(0, mut events)
+    }
+    let line = if let p = rig.pages { p.waiting().1 } else { 0 }
+    assert(line > 100, "too few are in line to hold up anyone: {rig.told(all)}")
+    let from = rig.now
+    let other = rig.ask("GET /there/ HTTP/1.1\r\nHost: a\r\n\r\n")
+    rig.heard(1, "\r\n\r\n")
+    assert(rig.now - from < SECOND / 4, "it waited for {(rig.now - from) / 1000000} ms behind {line}: {rig.told(all)}")
+    rig.reply(0, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    rig.until(other, "ok")
+    slow.free()
     rig.end()
 }
 
@@ -1698,6 +1855,8 @@ pub fn main() {
                 who_is_behind_longest_goes_first()
                 only_the_server_may_use_the_pipe()
                 a_program_that_is_gone_keeps_nobody_waiting()
+                a_program_that_refuses_is_known_soon()
+                a_slow_program_holds_up_no_other()
                 few_ports_are_taken(true)
                 few_ports_are_taken(false)
                 many_streams_leave_room_for_pages(200)

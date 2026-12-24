@@ -82,7 +82,8 @@ pub const NEW_BURST: u64 = 64
 pub const NEW_NS: u64 = 10000000
 // How many requests a program is to have in hand before another waits for one of their connections
 // rather than have its own, how long it does, and how long one counts as in hand: a stream or a slow
-// answer isn't about to be done.
+// answer isn't about to be done. No more than that many are opened to one program at a time, as on
+// Windows it may take seconds to be told that there's none.
 const FEW: usize = 16
 const PATIENCE_NS: u64 = 50000000
 const IN_HAND_NS: u64 = SECOND
@@ -1205,8 +1206,20 @@ impl PageServer {
         self.away[at].open_since = 0
     }
 
-    // Gives those in line their connections to programs, the first first: one that's done, or a new one
-    // where there may be another.
+    /// How many programs don't answer now, and how many requests are in line for a connection.
+    pub fn waiting(self) -> (usize, usize) {
+        var line: usize = 0
+        for pair in self.pairs {
+            if let p = pair {
+                if p.wants { line += 1 }
+            }
+        }
+        return (self.away.len(), line)
+    }
+
+    // Gives those in line their connections to programs: one that's done, or a new one where there may
+    // be another. The program with the fewest in hand comes first, so none that's slow or gone keeps
+    // another's pages waiting, and of its requests the first.
     fn hand_out(mut self, now: u64) {
         self.earned = (self.earned + now.saturating_sub(self.earned_at)).min(NEW_BURST * NEW_NS)
         self.earned_at = now
@@ -1219,22 +1232,36 @@ impl PageServer {
         self.away.retain(|a| a.open_since == 0 or now - a.open_since < UP_NS)
         if not self.line { return }
         var held_up: usize = 0
-        var waiting = List<(u64, usize)>()
+        var places = List<(u64, usize)>()
+        // How many requests each program has in hand, and how many of their connections are yet to open.
         var in_hand = Map<(String, u16), usize>()
+        var opening = Map<(String, u16), usize>()
         for i in 0..self.pairs.len() {
             let p = self.pairs[i] else continue
             if p.stage != Stage.Asking and p.stage != Stage.Answering { continue }
             if p.wants {
-                waiting.push((p.place, i))
-            } else if p.program.there() and now.saturating_sub(p.asked_at) < IN_HAND_NS {
+                places.push((p.place, i))
+            } else if p.program.there() and (not p.opened or now.saturating_sub(p.asked_at) < IN_HAND_NS) {
                 if let r = p.route {
                     let key = (r.host.copy(), r.port)
                     in_hand.insert(key.copy(), (in_hand.get(key) ?? 0) + 1)
+                    if not p.opened { opening.insert(key.copy(), (opening.get(key) ?? 0) + 1) }
                 }
             }
         }
+        places.sort()
+        var turns = in_hand.copy()
+        var waiting = List<(usize, u64, usize)>()
+        for (place, i) in places {
+            let p = self.pairs[i] else continue
+            let r = p.route else continue
+            let key = (r.host.copy(), r.port)
+            let before = turns.get(key.copy()) ?? 0
+            turns.insert(key, before + 1)
+            waiting.push((before, place, i))
+        }
         waiting.sort()
-        for (_, i) in waiting {
+        for (_, _, i) in waiting {
             var key = (String(), 0u16)
             var fresh = false
             var again = false
@@ -1274,7 +1301,7 @@ impl PageServer {
                 let s = self.spares.remove(k)
                 self.name(s.conn, i, false)
                 self.turn(i, What.Given(s.conn, true), now)
-            } else if self.earned >= NEW_NS and (fresh or busy < FEW or now.saturating_sub(since) >= PATIENCE_NS) {
+            } else if self.earned >= NEW_NS and (opening.get(key.copy()) ?? 0) < FEW and (fresh or busy < FEW or now.saturating_sub(since) >= PATIENCE_NS) {
                 match self.net.connect(key.0.copy(), key.1) {
                     ok(c) => {
                         self.earned -= NEW_NS
@@ -1285,6 +1312,7 @@ impl PageServer {
                         }
                         self.name(c, i, false)
                         self.turn(i, What.Given(c, false), now)
+                        opening.insert(key.copy(), (opening.get(key.copy()) ?? 0) + 1)
                     },
                     err(_) => {
                         self.turn(i, What.Refused, now)
