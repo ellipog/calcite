@@ -1,12 +1,15 @@
 module jrt.loot_contexts
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{LINKED_HASH_MAP, LOOT_CONTEXT, LOOT_CONTEXT_BUILDER, LOOT_NON_VALUED_KEY, LOOT_VALUED_KEY, NO_SUCH_ELEMENT_EXCEPTION}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, LINKED_HASH_MAP, LOOT_CONTEXT, LOOT_CONTEXT_BUILDER, LOOT_NON_VALUED_KEY, LOOT_VALUED_KEY, NO_SUCH_ELEMENT_EXCEPTION}
+import jrt.damage.{new_source, type_ref}
 import jrt.entries.{KEY, all_entries, entry_constant, entry_key, find_entry}
 import jrt.game.{need}
+import jrt.inventories.{get_main_hand, player_inventory}
 import jrt.locations.{new_location, spot, world_of}
 import jrt.object.{new_table, table_entries, table_get, table_put, table_remove}
-import jrt.positions.{fine_position}
+import jrt.players.{get_location}
+
 import jrt.sets.{fixed_set}
 import jrt.vm.{Vm}
 
@@ -23,7 +26,6 @@ const WORLD: usize = 0
 const PARTS: usize = 1
 const RANDOM: usize = 2
 const LUCK: usize = 0
-const LOOTING: usize = 1
 
 /// The key with this name, without `minecraft:`, or null.
 pub fn context_key(vm: mut Vm, name: String) -> Ref {
@@ -55,8 +57,14 @@ pub fn key_of(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, KEY)
 }
 
-// The context.
+//@ io/papermc/paper/loot/LootContextKeyImpl$1ValuedImpl.toString()Ljava/lang/String; = ValuedImpl
+//@ io/papermc/paper/loot/LootContextKeyImpl$1NonValuedImpl.toString()Ljava/lang/String; = NonValuedImpl
+pub fn key_text(vm: mut Vm, class: str, this: Ref) -> Ref ! Thrown {
+    let id = try entry_key(vm, this)
+    return vm.new_text("{class}[key={id}]")
+}
 
+// The context.
 /// What's in a context under the name of a key, or null.
 pub fn part_of(vm: mut Vm, context: Ref, name: str) -> Ref ! Thrown {
     let key = context_key(mut vm, name)
@@ -82,7 +90,6 @@ fn new_context(vm: mut Vm, class: i32, world: Ref) -> Ref {
     vm.put_r(o, WORLD, world)
     let parts = new_table(mut vm, LINKED_HASH_MAP, true)
     vm.put_r(o, PARTS, parts)
-    vm.put_i(o, LOOTING, -1)
     return o
 }
 
@@ -98,8 +105,6 @@ fn copied(vm: mut Vm, class: i32, of: Ref) -> Ref ! Thrown {
     vm.put_r(o, RANDOM, random)
     let its_luck = vm.peek_f(of, LUCK)
     vm.put_f(o, LUCK, its_luck)
-    let its_looting = vm.peek_i(of, LOOTING)
-    vm.put_i(o, LOOTING, its_looting)
     return o
 }
 
@@ -133,7 +138,7 @@ pub fn get_or_throw(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
     let found = try get(mut vm, this, key)
     if found == NULL {
         let name = try entry_key(vm, key)
-        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value for {name}")
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value found for {name}")
     }
     return found
 }
@@ -144,13 +149,20 @@ pub fn get_part(vm: Vm, what: str, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, usize.parse(what) ?? 0)
 }
 
+/// Where it's about, or where who it's about is.
 //@ org/bukkit/loot/LootContext.getLocation()Lorg/bukkit/Location;
-pub fn get_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+pub fn context_place(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let world = try vm.get_r(this, WORLD)
-    let origin = context_key(mut vm, "origin")
-    let there = try get_or_throw(mut vm, this, origin)
-    let at = try spot(vm, there)
-    return new_location(mut vm, world, at, 0.0, 0.0)
+    let there = try part_of(mut vm, this, "origin")
+    if there != NULL {
+        let at = try spot(vm, there)
+        return new_location(mut vm, world, at, 0.0, 0.0)
+    }
+    let who = try part_of(mut vm, this, "this_entity")
+    if who == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "All known context key sets require \"origin\" or \"this_entity\" and this one doesn't have either")
+    }
+    return try get_location(mut vm, who)
 }
 
 //@ org/bukkit/loot/LootContext.getLuck()F
@@ -158,9 +170,11 @@ pub fn get_luck(vm: Vm, this: Ref) -> f32 ! Thrown {
     return try vm.get_f(this, LUCK)
 }
 
+/// Paper has let go of it: what's enchanted is the tool.
 //@ org/bukkit/loot/LootContext.getLootingModifier()I
 pub fn get_looting(vm: Vm, this: Ref) -> i32 ! Thrown {
-    return try vm.get_i(this, LOOTING)
+    try vm.not_null(this)
+    return -1
 }
 
 //@ org/bukkit/loot/LootContext.getLootedEntity()Lorg/bukkit/entity/Entity; = this_entity
@@ -191,27 +205,32 @@ pub fn new_builder(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
     let parts = vm.peek_r(start, PARTS)
     vm.put_r(this, WORLD, world)
     vm.put_r(this, PARTS, parts)
-    vm.put_i(this, LOOTING, -1)
-    let (x, y, z) = try spot(vm, at)
-    let there = fine_position(mut vm, x, y, z)
-    try put(mut vm, this, "origin", there)
+    try put(mut vm, this, "origin", at)
 }
 
 // Has the builder tell it something, or nothing of the kind for null.
 fn put(vm: mut Vm, this: Ref, name: str, value: Ref) ! Thrown {
     let key = context_key(mut vm, name)
-    _ = try with(mut vm, this, key, value)
+    if value == NULL {
+        _ = try without(mut vm, this, key)
+    } else {
+        _ = try with(mut vm, this, key, value)
+    }
 }
 
+/// A place is one in the context's world, whichever kind of place is given.
 //@ org/bukkit/loot/LootContext$Builder.with(Lio/papermc/paper/loot/LootContextKey$Valued;Ljava/lang/Object;)Lorg/bukkit/loot/LootContext$Builder;
 pub fn with(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
     let parts = try vm.get_r(this, PARTS)
-    try need(mut vm, key, "key cannot be null")
-    if value == NULL {
-        _ = try table_remove(mut vm, parts, key)
-    } else {
-        _ = try table_put(mut vm, parts, key, value)
+    try vm.not_null(key)
+    try vm.not_null(value)
+    var what = value
+    if (try entry_key(vm, key)) == "minecraft:origin" {
+        let at = try spot(vm, value)
+        let world = vm.peek_r(this, WORLD)
+        what = new_location(mut vm, world, at, 0.0, 0.0)
     }
+    _ = try table_put(mut vm, parts, key, what)
     return this
 }
 
@@ -222,7 +241,10 @@ pub fn with_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
 
 //@ org/bukkit/loot/LootContext$Builder.without(Lio/papermc/paper/loot/LootContextKey;)Lorg/bukkit/loot/LootContext$Builder;
 pub fn without(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
-    return try with(mut vm, this, key, NULL)
+    let parts = try vm.get_r(this, PARTS)
+    try vm.not_null(key)
+    _ = try table_remove(mut vm, parts, key)
+    return this
 }
 
 //@ org/bukkit/loot/LootContext$Builder.withRandom(Ljava/util/Random;)Lorg/bukkit/loot/LootContext$Builder;
@@ -238,15 +260,47 @@ pub fn luck(vm: mut Vm, this: Ref, to: f32) -> Ref ! Thrown {
 }
 
 //@ org/bukkit/loot/LootContext$Builder.lootingModifier(I)Lorg/bukkit/loot/LootContext$Builder;
-pub fn looting(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
-    try vm.set_i(this, LOOTING, to)
+pub fn looting(vm: Vm, this: Ref, _to: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
     return this
 }
 
-//@ org/bukkit/loot/LootContext$Builder.lootedEntity(Lorg/bukkit/entity/Entity;)Lorg/bukkit/loot/LootContext$Builder; = this_entity
-//@ org/bukkit/loot/LootContext$Builder.killer(Lorg/bukkit/entity/HumanEntity;)Lorg/bukkit/loot/LootContext$Builder; = last_damage_player
-pub fn with_who(vm: mut Vm, what: str, this: Ref, who: Ref) -> Ref ! Thrown {
-    try put(mut vm, this, what, who)
+/// Who died, with where they are and that something hurt them, which a mob's table needs too. Null takes
+/// all of that away.
+//@ org/bukkit/loot/LootContext$Builder.lootedEntity(Lorg/bukkit/entity/Entity;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn with_looted(vm: mut Vm, this: Ref, who: Ref) -> Ref ! Thrown {
+    try put(mut vm, this, "this_entity", who)
+    if who == NULL {
+        try put(mut vm, this, "origin", NULL)
+        try put(mut vm, this, "damage_source", NULL)
+        return this
+    }
+    let at = try get_location(mut vm, who)
+    try put(mut vm, this, "origin", at)
+    if (try part_of(mut vm, this, "damage_source")) == NULL {
+        let kind = type_ref(mut vm, "minecraft:generic")
+        let source = new_source(mut vm, kind, NULL, NULL, NULL)
+        try put(mut vm, this, "damage_source", source)
+    }
+    return this
+}
+
+/// Who killed them, with what's in their hand.
+//@ org/bukkit/loot/LootContext$Builder.killer(Lorg/bukkit/entity/HumanEntity;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn with_killer(vm: mut Vm, this: Ref, who: Ref) -> Ref ! Thrown {
+    try put(mut vm, this, "last_damage_player", who)
+    try put(mut vm, this, "attacking_entity", who)
+    if who == NULL {
+        try put(mut vm, this, "damage_source", NULL)
+        try put(mut vm, this, "tool", NULL)
+        return this
+    }
+    let kind = type_ref(mut vm, "minecraft:player_attack")
+    let source = new_source(mut vm, kind, who, who, NULL)
+    try put(mut vm, this, "damage_source", source)
+    let inventory = player_inventory(mut vm, who)
+    let tool = try get_main_hand(mut vm, inventory)
+    try put(mut vm, this, "tool", tool)
     return this
 }
 
