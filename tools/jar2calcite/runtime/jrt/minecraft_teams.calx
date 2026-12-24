@@ -1,0 +1,199 @@
+module jrt.minecraft_teams
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_SET_PLAYER_TEAM_PACKET, TEAM_ACTION}
+import jrt.component.{each}
+import jrt.enums_bukkit.{constant_at}
+import jrt.minecraft_packets.{Body, Reader, body_in, fill}
+import jrt.minecraft_text.{literal, text_tag}
+import jrt.packet_ids.{CLIENTBOUND_SET_PLAYER_TEAM}
+import jrt.sets.{new_hash_set}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Teams that a plugin makes to tell clients of, such as one whose members' names don't show. They aren't on
+// the server's scoreboard, which Bukkit's own classes are for, and only what's in a packet gets to anyone.
+
+/// The places of a team's name, how it's shown, what's before and after its members' names, those members,
+/// and the two rules it has, each null for the first one there is.
+const NAME: usize = 0
+const SHOWN: usize = 1
+const BEFORE: usize = 2
+const AFTER: usize = 3
+const MEMBERS: usize = 4
+const NAME_TAGS: usize = 5
+const COLLISION: usize = 6
+
+// What a packet does with a team.
+const ADD: i32 = 0
+const REMOVE: i32 = 1
+const CHANGE: i32 = 2
+const JOIN: i32 = 3
+const LEAVE: i32 = 4
+
+/// A team's options as it starts: its members can hurt each other, and see each other while invisible.
+const FIRST_OPTIONS: i32 = 3
+
+//@ net/minecraft/world/scores/Scoreboard.<init>()V
+pub fn init_board(_this: Ref) {
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.<init>(Lnet/minecraft/world/scores/Scoreboard;Ljava/lang/String;)V
+pub fn init_team(vm: mut Vm, this: Ref, _board: Ref, name: Ref) ! Thrown {
+    vm.put_r(this, NAME, name)
+    let shown = try literal(mut vm, name)
+    vm.put_r(this, SHOWN, shown)
+    let members = try new_hash_set(mut vm, 16)
+    vm.put_r(this, MEMBERS, members)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getName()Ljava/lang/String; = 0
+/// The names of its members, which a plugin can add to.
+//@ net/minecraft/world/scores/PlayerTeam.getPlayers()Ljava/util/Collection; = 4
+pub fn part_of(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(which) ?? 0)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setNameTagVisibility(Lnet/minecraft/world/scores/Team$Visibility;)V = 5
+//@ net/minecraft/world/scores/PlayerTeam.setCollisionRule(Lnet/minecraft/world/scores/Team$CollisionRule;)V = 6
+pub fn set_rule(vm: mut Vm, which: str, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, usize.parse(which) ?? 0, to)
+}
+
+// The packets of one.
+
+fn packet(vm: mut Vm, body: own Body) -> Ref {
+    let made = vm.new_object(CLIENTBOUND_SET_PLAYER_TEAM_PACKET)
+    fill(mut vm, made, CLIENTBOUND_SET_PLAYER_TEAM, body)
+    return made
+}
+
+// Begins one that does this with a team.
+fn begin(vm: Vm, team: Ref, does: i32) -> Body ! Thrown {
+    var body = Body()
+    body.text(try vm.text(try vm.get_r(team, NAME)))
+    body.byte(does)
+    return body
+}
+
+fn add_names(vm: mut Vm, body: mut Body, names: Ref) ! Thrown {
+    let all = try each(mut vm, names)
+    body.varint(i32.wrap(all.len()))
+    for name in all {
+        body.text(try vm.text(name))
+    }
+}
+
+/// All that a client is told of a team, with its members where it's a new one.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(Lnet/minecraft/world/scores/PlayerTeam;Z)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn add_or_change(vm: mut Vm, team: Ref, is_new: bool) -> Ref ! Thrown {
+    var body = try begin(vm, team, if is_new { ADD } else { CHANGE })
+    for part in [SHOWN, BEFORE, AFTER] {
+        let text = vm.peek_r(team, part)
+        if text == NULL {
+            body.tag(Tag.String(""))
+        } else {
+            body.tag(try text_tag(vm, text))
+        }
+    }
+    for rule in [NAME_TAGS, COLLISION] {
+        let is = vm.peek_r(team, rule)
+        body.varint(if is == NULL { 0 } else { vm.peek_i(is, 0) })
+    }
+    // It has no colour.
+    body.boolean(false)
+    body.byte(FIRST_OPTIONS)
+    if is_new {
+        let members = vm.peek_r(team, MEMBERS)
+        try add_names(mut vm, mut body, members)
+    }
+    return packet(mut vm, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createRemovePacket(Lnet/minecraft/world/scores/PlayerTeam;)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn removed(vm: mut Vm, team: Ref) -> Ref ! Thrown {
+    let body = try begin(vm, team, REMOVE)
+    return packet(mut vm, body)
+}
+
+/// Some join a team or leave it.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createMultiplePlayerPacket(Lnet/minecraft/world/scores/PlayerTeam;Ljava/util/Collection;Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn members_changed(vm: mut Vm, team: Ref, names: Ref, action: Ref) -> Ref ! Thrown {
+    var body = try begin(vm, team, does_with(vm, action))
+    try add_names(mut vm, mut body, names)
+    return packet(mut vm, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createPlayerPacket(Lnet/minecraft/world/scores/PlayerTeam;Ljava/lang/String;Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn member_changed(vm: mut Vm, team: Ref, name: Ref, action: Ref) -> Ref ! Thrown {
+    var body = try begin(vm, team, does_with(vm, action))
+    body.varint(1)
+    body.text(try vm.text(name))
+    return packet(mut vm, body)
+}
+
+// What a packet does with some members for an action. As on Paper, anything but ADD has them leave.
+fn does_with(vm: Vm, action: Ref) -> i32 {
+    return if action != NULL and vm.peek_i(action, 0) == 0 { JOIN } else { LEAVE }
+}
+
+// What one says.
+
+fn does_in(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    _ = r.text()
+    return i32(r.byte())
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getName()Ljava/lang/String;
+pub fn name_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    return vm.new_text(r.text())
+}
+
+/// Whether the team comes or goes, or null for what's done to one that's there.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getTeamAction()Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;
+pub fn team_action(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return match try does_in(vm, this) {
+        ADD => constant_at(mut vm, TEAM_ACTION, 0),
+        REMOVE => constant_at(mut vm, TEAM_ACTION, 1),
+        _ => NULL,
+    }
+}
+
+/// Whether members come or go, or null if none do.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getPlayerAction()Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;
+pub fn member_action(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return match try does_in(vm, this) {
+        ADD | JOIN => constant_at(mut vm, TEAM_ACTION, 0),
+        LEAVE => constant_at(mut vm, TEAM_ACTION, 1),
+        _ => NULL,
+    }
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getPlayers()Ljava/util/Collection;
+pub fn members_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    _ = r.text()
+    let does = i32(r.byte())
+    var all: List<Ref> = []
+    if does == ADD {
+        for _ in 0..3 {
+            r.skip_tag()
+        }
+        for _ in 0..2 {
+            _ = r.varint()
+        }
+        if r.byte() != 0 {
+            _ = r.varint()
+        }
+        r.skip(1)
+    }
+    if [ADD, JOIN, LEAVE].contains(does) {
+        for _ in 0..r.varint() {
+            all.push(vm.new_text(r.text()))
+        }
+    }
+    return vm.new_list(all)
+}
