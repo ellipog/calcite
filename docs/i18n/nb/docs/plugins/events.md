@@ -192,6 +192,7 @@ Disse kjører i nettverkets virkeområde med en `NetCtx`, unntatt `"resource_pac
 | `"configuration_start"` | nei | `connection`, `player` |
 | `"login_profile"` | ja | `connection`, `player`, `address`, `transferred`, `name`*, `uuid`*, `properties`*, `reason`* |
 | `"player_login"` | ja | `connection`, `player`, `address`, `transferred`, `reason`* |
+| `"player_entering"` | ja | `connection`, `player`, `address`, `transferred`, `reason`*, `waived`? |
 | `"resource_pack_status"` | nei | `connection`?, `player`?, `pack`, `action` |
 
 I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker. Endrer du feltet, endres tallet i svaret. Det tallet avgjør om klienten viser serveren som kompatibel.
@@ -199,6 +200,8 @@ I `"status_ping"` er `protocol` først den versjonen klienten sier at den bruker
 `"resource_pack_status"` melder hva klienten sier at den gjorde med en resource pack. `pack` er UUID-en til pakken, og `action` er statusen. Under konfigureringen har hendelsen `connection` og kjører i nettverkets virkeområde. Under spill har den `player` og kjører i spillerens region. En håndterer med `NetCtx` får bare det første tilfellet, og en med `RegionCtx` bare det andre. En med `u64` får begge og ser etter hvilket av feltene som finnes. Hendelsen endrer ikke hva serveren gjør med en påkrevd resource pack.
 
 `"player_login"` utløses når serveren har kontrollert utestengelse, hvitelisten og ledig plass. Hvis serveren avviser påloggingen, starter hendelsen som avbrutt med serverens begrunnelse. Å oppheve avbruddet slipper spilleren forbi kontrollen som avviste påloggingen. Serverens øvrige kontroller gjelder fortsatt. Hvis du avbryter en pålogging som serveren godtok, avvises den med `reason`. Spilleren er ikke pålogget ennå, men en håndterer kan spørre `player_op_level` og `permission_check_default` om spilleren.
+
+`"player_entering"` er siste sjanse til å avvise en spiller. Den utløses når konfigurasjonen er ferdig, rett før de blir med, og virker som `"player_login"`: Den starter som avbrutt hvis serveren avviser dem nå, for en utestengelse som er gitt eller en plass som er tatt etter at de logget inn. Hvis en plugin slapp dem forbi en av serverens kontroller ved `"player_login"`, avviser ikke den kontrollen dem igjen, og `waived` har begrunnelsen den ville ha gitt. Hendelsen kommer etter ressurspakkene og de andre konfigurasjonsoppgavene, så en plugin som venter på en av dem, kan avgjøre det her.
 
 `"login_profile"` utløses før det, når det er avgjort hvem en klient er og ingenting annet er sjekket. En behandler kan endre `name`, `uuid` og `properties`, og alt etterpå går etter det den siste etterlot: `"player_login"`, utestengelsene, hvitelisten, operatørlisten, hvem som allerede er pålogget, og spillerfilen. Alle plugins kan endre `properties`, der skinnet er. Å endre `name` eller `uuid` krever `auth`, og loggen sier hvilken plugin som slapp inn hvem som hvem. En klient avvises hvis den sitter igjen med et navn eller en UUID ingen spiller kan ha, eller hvis en behandler feiler. Har serveren en autentiseringsleverandør, svarer den først. En klient som en lokal identitetsleverandør gikk god for, beholder navnet og UUID-en sin. En spiller med en annen UUID enn klientens egen har ingen signert chat, siden klientens nøkkel gjelder dens egen.
 
@@ -213,19 +216,20 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"player_join_place"` | nei | `connection`, `player`, `world`*, `at`*, `yaw`*, `pitch`*, `first` |
 | `"player_join"` | nei | `player`, `message`*? |
 | `"hot_restart_adopt"` | nei | `player`, `how`, `connection`, `address`, `transferred` |
-| `"player_quit"` | nei | `player`, `message`*? |
-| `"player_kick"` | ja | `player`, `reason`*, `by_plugin` |
+| `"player_quit"` | nei | `player`, `message`*?, `kicked`? |
+| `"player_kick"` | ja | `player`, `reason`*, `by_plugin`, `leave_message`*?, `cause`? |
 | `"player_transfer"` | ja | `player`, `host`*, `port`* |
 | `"player_move"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"player_move_block"` | ja | `player`, `from`, `to`, `cause` |
 | `"tab_complete"` | nei | `player`, `command`, `suggestions`* |
-| `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause` |
+| `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause`, `gateway`? |
 | `"player_change_world"` | nei | `player`, `from`, `to` |
 | `"player_respawn"` | nei | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | ja | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`?, `message`*?, `screen_message`*?, `show_messages`*?, `keep_inventory`*?, `keep_level`*?, `keep_items`*?, `respawn_xp`*?, `respawn_level`*?, `respawn_total_xp`*?, `revive`*?, `sound`*?, `sound_category`*?, `sound_volume`*?, `sound_pitch`*? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
-| `"unknown_command"` | nei | `player`?, `command`, `message`*?, `rcon`? |
+| `"block_command"` | ja | `world`, `pos`?, `minecart`?, `name`, `command`* |
+| `"unknown_command"` | nei | `player`?, `command`, `message`*?, `rcon`?, `world`?, `pos`?, `minecart`?, `name`? |
 | `"commands_sent"` | nei | `player`, `commands`*, `trees`* |
 | `"player_interact_block"` | ja | `player`, `pos`, `face`, `hand`, `at`, `item`? |
 | `"player_interact_entity"` | ja | `player`, `entity`, `hand`, `at` |
@@ -248,7 +252,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"lectern_page"` | ja | `player`, `pos`, `item`, `from`, `to`*, `jump` |
 | `"lectern_insert"` | ja | `player`, `pos`, `item`* |
 | `"book_edit"` | ja | `player`, `slot`, `before`, `after`*, `signing` |
-| `"player_game_mode"` | ja | `player`, `from`, `to`, `cause` |
+| `"player_game_mode"` | ja | `player`, `from`, `to`, `cause`, `message`*? |
 | `"player_jump"` | ja | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch` |
 | `"elytra_boost"` | ja | `player`, `item`, `hand`, `uuid`, `nbt`, `spends`* |
 | `"egg_throw"` | nei | `player`, `uuid`, `nbt`, `hatches`*, `count`* |
@@ -257,7 +261,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"deep_sleep"` | ja | `player` |
 | `"flower_pot"` | ja | `player`, `pos`, `item`, `places` |
 | `"move_failed"` | nei | `player`, `from`, `to`, `from_yaw`, `from_pitch`, `to_yaw`, `to_pitch`, `reason`, `allowed`*, `logged`* |
-| `"player_velocity"` | ja | `player`, `velocity`* |
+| `"player_velocity"` | ja | `player`, `velocity`*, `before`? |
 | `"player_riptide"` | ja | `player`, `item`, `velocity` |
 | `"advancement_criterion"` | ja | `player`, `advancement`, `criterion`, `granted` |
 | `"advancement_done"` | nei | `player`, `advancement`, `message`*? |
@@ -302,6 +306,8 @@ Det valgfrie feltet `filter_mask` er en sammensatt verdi med `type` satt til `pa
 Vil du skjule en melding for noen av spillerne, setter du `excluded_recipients` til en liste med spillerhandles, for eksempel alle som ignorerer avsenderen. Avsenderen kan også stå på listen. En håndterer som setter listen, erstatter den som var der. Les den derfor først, og legg til i den. Handles som er ugyldige, står flere ganger eller ikke tilhører en spiller, har ingen virkning.
 
 `"command_preprocess"` kjører før kommandoen til en spiller, i spillerens region. Den kjører også i den globale instansen for konsollkommandoer, og da mangler `player`. Håndtereren tar `u64` og får begge deler. Lag konteksten for kallene av den verdien: `RegionCtx { token: token }` når `player` finnes, og `GlobalCtx { token: token }` når den mangler. Ved avbrudd kjøres ikke kommandoen. For å endre `command` for konsollen trenger pluginen rettigheten `console`. Skriv den uten den `/`-en en spiller taster inn. En `command` som er endret til å begynne med `/`, kjøres bare hvis en plugin har en kommando med det navnet, for eksempel `//set`. Ellers kjøres den ikke.
+
+`"block_command"` kjører i den globale instansen før en kommandoblokk, eller en gruvevogn med en, kjører kommandoen sin. `pos` eller `minecart` sier hvilken det er. Den kommer én gang for hele linjen, ikke på nytt for det `execute` kjører. Avbryter du, kjøres ikke kommandoen, og blokken får 0 vellykkede kjøringer. Å endre `command` krever `console`, som for konsollens egne. Hendelsen utløses hver gang en blokk kjører, og det kan være hver tick, så hold håndtereren kort.
 
 Samhandling med blokker, items og entiteter bruker klientbudsjettet. Ved avbrudd av samhandling med en blokk eller entitet hoppes den vanlige handlingen over. I en håndterer for `"player_interact_entity"` leser `entity_snapshot` entiteten spilleren klikket på.
 
@@ -487,7 +493,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | --- | --- | --- |
 | `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | nei | `entity`, `world` |
-| `"entity_shear"` | ja | `player`, `entity`, `item`, `hand` |
+| `"entity_shear"` | ja | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | ja | `entity`, `world`, `pos`, `from`, `state` |
 | `"entity_remove"` | nei | `entity`, `reason`, `why`?, `body`?, `world`?, `at`? |
@@ -539,7 +545,7 @@ En `"block_break"` kan ikke avbrytes etter at en belønning for et advancement h
 | `"vehicle_meet"` | ja | `entity`, `world`, `other`?, `pos`?, `motion`?, `boards` |
 | `"mob_move"` | ja | `entity`, `world`, `from`, `to`*, `from_yaw`, `from_pitch`, `yaw`*, `pitch`* |
 | `"vehicle_tick"` | nei | `entity`, `world` |
-| `"entity_track"` | ja | `player`, `entity`, `on` |
+| `"entity_track"` | ja | `player`, `entity`, `on`, `gone`? |
 | `"equipment_change"` | nei | `entity`, `world`, `changes` |
 
 `"entity_add"`, `"entity_remove"`, `"vehicle_move"` og `"portal_touch"` utløses når ticken slutter, for det som skjedde i den. Entiteten i `"entity_remove"` er borte da, så les `body`. I motsetning til `"entity_spawn"` utløses `"entity_add"` også for det som lastes inn med chunken sin eller kommer fra en annen dimensjon.
@@ -679,8 +685,8 @@ Sett `duration` etter spillets skalering til et positivt antall tick eller `-1` 
 | `"furnace_smelt"` | ja | `world`, `pos`, `item`, `result`*, `recipe` |
 | `"furnace_extract"` | nei | `player`, `world`, `pos`, `recipe`, `item`, `amount`, `xp`* |
 | `"brew_fuel"` | ja | `world`, `pos`, `item`, `power`*, `consume`* |
-| `"brew_mix"` | nei | `world`, `pos`, `mix`, `ingredient`, `item`, `takes`* |
-| `"compost"` | ja | `world`, `pos`, `item`, `player`?, `entity`?, `levels`* |
+| `"brew_mix"` | nei | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
+| `"compost"` | ja | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | ja | `world`, `pos`, `state`, `source` |
 | `"block_ignite"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_burn"` | ja | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
@@ -727,7 +733,9 @@ Sett `duration` etter spillets skalering til et positivt antall tick eller `-1` 
 | `"block_hears"` | nei | `world`, `pos`, `event`, `hears`*, `actor`? |
 | `"lock_check"` | nei | `world`, `pos`, `player`, `item`*?, `result`*, `message`*?, `sound`* |
 | `"egg_form"` | ja | `world`, `pos`, `was`, `state`* |
+| `"block_break_block"` | nei | `world`, `pos`, `state`, `from`, `items`* |
 | `"block_shear"` | ja | `player`, `pos`, `item`, `hand`, `items`* |
+| `"dispenser_shear"` | ja | `entity`, `world`, `pos`, `item`, `items`* |
 | `"beacon_change"` | ja | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 
 `"brew_start"` kjøres én gang når stativet bruker brensel på en ny omgang. Startverdien i `ticks` tar høyde for brenselets hastighet. Bruk et heltall fra 1 til 32767 for å endre bryggetiden og fremdriftslinjen samtidig. En lagret omgang fortsetter uten en ny start. Stativet sjekker oppskriftene igjen før `"brew"`.
@@ -770,7 +778,7 @@ En plugin med `whole_world` når blokkene og entitetene i alle verdener, og NBT-
 
 `"loot_generate"`, `"crafter_craft"`, `"block_cook"`, `"block_destroy"` og `"block_ring"` kjører på tick-budsjettet i blokkens region, før noe av det skjer. `"block_destroy"` er for blokker som ryker av seg selv eller av en kommando; en spiller som hakker ut en, utløser `"block_break"`. `"map_ready"` og `"map_wanted"` kjører i den globale instansen på slutten av en tick. `"map_wanted"` utløses bare for kart en plugin har sagt at den tegner, med `map_change`.
 
-`"beacon_effect"`, `"beacon_change"`, `"anvil_damage"`, `"target_hit"`, `"vault_change"`, `"block_loot"`, `"block_hears"`, `"lock_check"`, `"egg_form"` og `"block_shear"` kjører med tick-budsjettet i blokkens region, før noe av det skjer. `"block_hears"` kan komme mange ganger i ticket nær en sensor, så gjør lite i den. Den starter med om blokken ville hørt hendelsen, og `hears` endrer det begge veier, men en vegg av ull holder den fortsatt ute. `"beacon_effect"` utløses for hver spiller innen rekkevidde og hver effekt. `"lock_check"` utløses ikke for det en plugin åpner.
+`"anvil_damage"`, `"beacon_change"`, `"beacon_effect"`, `"block_break_block"`, `"block_hears"`, `"block_loot"`, `"block_shear"`, `"dispenser_shear"`, `"egg_form"`, `"lock_check"`, `"target_hit"`, `"vault_change"` utløses ikke for det en plugin åpner.
 
 `"world_load"` og `"world_unload"` kjører i den globale instansen med serverens tick-budsjett, når kallet som åpnet eller lukket verdenen, er over, også for pluginen som gjorde det. De utløses for verdener som plugins åpner og lukker mens serveren kjører, ikke for serverens egne når den starter og stopper. I `"world_unload"` er verdenen borte, så gå etter `name`: `world` sier bare hvilket handle den hadde.
 
@@ -809,4 +817,4 @@ Når en annen plugin er ferdig med å laste, får en plugin som allerede lytter,
 
 En vellykket omlasting gir `"plugin_disabled"` med `reload` i `reason`, deretter `"plugin_enabled"`. Hvis innlastingen eller utskiftingen blir avvist, sendes det ikke varsel om aktivering eller omlasting. Hvis en plugin deaktiveres, er årsaken `budget` ved overskredet tids- eller drivstoffgrense og `faults` ved panikk eller feilstatus. Hosten varsler etter at det mislykkede kallet er avsluttet, ved neste tick eller før omlasting eller avslutning. Hvis en lytter feiler, venter varslet om det til alle har fått det pågående varslet. Ved endelig avslutning lastes pluginene ut i omvendt rekkefølge, og bare gjenværende lyttere får `unload`. En overlevering som kan reverseres, sender ingen slike varsler.
 
-Utløses nå: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"armor_stand_death"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_cook"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_start"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"raid_change"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"xp_bottle"`, `"world_unload"`, `"xp_bottle"`. Serveren utløser ikke de øvrige hendelsene ennå.
+Utløses nå: `"advancement_criterion"`, `"advancement_done"`, `"anvil_damage"`, `"armor_stand_death"`, `"arrow_pickup"`, `"autosave"`, `"beacon_change"`, `"beacon_effect"`, `"block_break"`, `"block_break_block"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_command"`, `"block_cook"`, `"block_destroy"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_harvest"`, `"block_hears"`, `"block_ignite"`, `"block_loot"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_ring"`, `"block_shear"`, `"block_spread"`, `"book_edit"`, `"border_change"`, `"brew"`, `"brew_fuel"`, `"brew_mix"`, `"brew_start"`, `"bucket_entity"`, `"bucket_use"`, `"bundle_select"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"cloud_apply"`, `"command_preprocess"`, `"commands_sent"`, `"compost"`, `"configuration_start"`, `"container_close"`, `"container_closing"`, `"container_open"`, `"craft_item"`, `"crafter_craft"`, `"creative_slot"`, `"creeper_charge"`, `"custom_click"`, `"datapack_reload"`, `"deep_sleep"`, `"difficulty_change"`, `"dispenser_shear"`, `"effect_apply"`, `"egg_form"`, `"egg_throw"`, `"elytra_boost"`, `"enchant_item"`, `"enchant_offers"`, `"entity_act"`, `"entity_add"`, `"entity_air"`, `"entity_breed"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_go"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_moved"`, `"entity_remove"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"entity_track"`, `"equipment_change"`, `"equipment_swap"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"flower_pot"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hopper_search"`, `"hopper_transfer"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"inventory_slot_change"`, `"item_break"`, `"item_consumed"`, `"item_cooldown"`, `"item_damage"`, `"item_despawn"`, `"item_drop"`, `"item_mend"`, `"item_merge"`, `"item_move"`, `"item_pick"`, `"item_pickup"`, `"item_pickup_committed"`, `"item_spill"`, `"lectern_insert"`, `"lectern_page"`, `"lectern_take"`, `"lock_check"`, `"login_profile"`, `"loom_select"`, `"loot_generate"`, `"map_fill"`, `"map_ready"`, `"map_wanted"`, `"menu_drag"`, `"menu_result"`, `"merchant_offer"`, `"mob_move"`, `"mob_totem"`, `"move_failed"`, `"object_damage"`, `"orb_pickup"`, `"piglin_barter"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_entering"`, `"player_equipment_changed"`, `"player_exhaustion"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_game_mode"`, `"player_hide"`, `"player_hit_block"`, `"player_input"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_join_place"`, `"player_jump"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_riptide"`, `"player_slot_change"`, `"player_spawn_set"`, `"player_statistic"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_totem"`, `"player_trade"`, `"player_transfer"`, `"player_use_item"`, `"player_use_unknown"`, `"player_velocity"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_touch"`, `"portal_use"`, `"potion_splash"`, `"pre_auth"`, `"projectile_hit"`, `"raid_change"`, `"recipe_book_settings"`, `"recipe_discover"`, `"recipe_place"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sign_open"`, `"sign_written"`, `"slime_pieces"`, `"slime_split"`, `"sponge_absorb"`, `"stand_swap"`, `"status_ping"`, `"stonecutter_select"`, `"structure_grow"`, `"structure_locate"`, `"swap_hands"`, `"tab_complete"`, `"target_hit"`, `"terrain_wanted"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_result"`, `"trade_select"`, `"unknown_command"`, `"vault_change"`, `"vehicle_damage"`, `"vehicle_meet"`, `"vehicle_move"`, `"vehicle_tick"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`, `"xp_bottle"`, `"world_unload"`, `"xp_bottle"`. Serveren utløser ikke de øvrige hendelsene ennå.

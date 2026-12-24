@@ -59,6 +59,7 @@ import world.rails.{CartOutput, detector_box}
 import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_size}
+import world.exempt.{Exempt}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
 import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
@@ -2864,6 +2865,8 @@ pub struct Entities {
     /// rule `max_entity_cramming`, how many pushing a mob at once it may take (CAL-156).
     pub peaceful: bool = false
     pub cramming: i32 = 24
+    /// Whom plugins except from who pushes whom (CAL-2835).
+    pub exempt: Shared<Exempt>? = none
     /// How many of the mobs a player's push last found don't ride anything (CAL-189).
     pub pushed_not_riding: usize = 0
     /// The turns of a player's push last run, in the order vanilla takes them: each mob that
@@ -30859,7 +30862,7 @@ impl Entities {
                 // piglins love it, which a piglin admires (CAL-200).
                 n.wanted = if carries { a.villager_wants(lf, f, items, e.stack) } else { a.wants_to_pick_up(lf, f, items, e.stack) }
                 if piglin {
-                    n.loved = lf.piglin_loved.contains(tag_item_name(e.stack))
+                    n.loved = a.loves(lf, tag_item_name(e.stack))
                 }
                 out.push(n)
             }
@@ -30881,7 +30884,7 @@ impl Entities {
                     if let Entity.Item(e) = slot.value {
                         var n = item_near(w, e)
                         if piglin {
-                            n.loved = lf.piglin_loved.contains(tag_item_name(e.stack))
+                            n.loved = a.loves(lf, tag_item_name(e.stack))
                         }
                         out.push(n)
                     }
@@ -32742,12 +32745,18 @@ impl Entities {
         var mine: i32? = none
         var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
         var has_push_box = false
+        // Who it is and whether it collides, where a plugin excepts anybody (CAL-2835).
+        var excepts: ((i64, i64), bool)? = none
         if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
             if let Entity.Mob(__mb400) = slot.value {
                 let me = __mb400.value else panic("empty mob")
                 is_mob = true
                 species = me.species
                 pushes = not me.living.no_collide
+                if let e = self.exempt {
+                    excepts = some((me.living.body.uuid, pushes))
+                    pushes = pushes or e.value.has(me.living.body.uuid)
+                }
                 let pos = me.living.body.block()
                 nearby.cx = pos.0 >> 4
                 nearby.cz = pos.2 >> 4
@@ -32814,6 +32823,9 @@ impl Entities {
         let root = self.root_vehicle(id)
         let has_players = not self.players_in.is_empty()
         for other in candidates {
+            if let (who, collides) = excepts {
+                if not self.push_each_other(who, collides, other, players) { continue }
+            }
             if has_players and self.players_in.contains(other) {
                 if let pi = self.places[0].player_idx_by_id.get(other) {
                     if self.team_lets_push(mine, players[pi].side.team) {
@@ -32915,6 +32927,18 @@ impl Entities {
             return
         }
         self.apply_pushes(id, species, order, unpushed, lf, f, m, blocks, players, mut sounds)
+    }
+
+    // Whether nobody a plugin excepts keeps `who`, which `collides` with others or not, and the entity
+    // `other` from pushing each other (CAL-2835). What it's asked of may be pushed by others.
+    fn push_each_other(self, who: (i64, i64), collides: bool, other: i32, players: List<Follower>) -> bool {
+        let e = self.exempt else return collides
+        var theirs = self.uuid_of(other)
+        if theirs == none {
+            if let pi = self.places[0].player_idx_by_id.get(other) { theirs = players[pi].uuid }
+        }
+        let them = theirs else return collides
+        return e.value.lets(who, collides, them) and e.value.lets(them, true, who)
     }
 
     fn apply_pushes<B: CollisionBlocks + EntityTicking>(mut self, id: i32, species: i32, order: List<(i32, PushTarget)>, unpushed: List<i32>, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, sounds: mut List<EntitySound>) {
@@ -33561,7 +33585,8 @@ impl Entities {
     /// it (CAL-315). A mob riding with the player, down to what they all ride, neither pushes them
     /// nor is pushed, `isPassengerOfSameVehicle` (CAL-1403). Only what the player's team, `team`
     /// by its serial, may push as their teams' collision rules have it, `pushableBy` (CAL-517).
-    pub fn pushed_by_player<B: CollisionBlocks + EntityTicking>(mut self, me: i32, x: f64, z: f64, b: Aabb, pushes: bool, pushed: bool, team: i32?, lf: LivingFacts, f: Facts, blocks: B, others: List<i32>) -> usize {
+    /// `excepts` is who they are and whether they collide, where a plugin excepts anybody (CAL-2835).
+    pub fn pushed_by_player<B: CollisionBlocks + EntityTicking>(mut self, me: i32, x: f64, z: f64, b: Aabb, pushes: bool, pushed: bool, team: i32?, lf: LivingFacts, f: Facts, blocks: B, others: List<i32>, excepts: ((i64, i64), bool)? = none) -> usize {
         self.push_turns.clear()
         var mobs = List<i32>()
         var boats = 0usize
@@ -33572,7 +33597,12 @@ impl Entities {
                 if others.contains(other) {
                     order.push((other, true))
                 }
-            } else if self.is_boat(other) or self.is_cart(other) {
+                continue
+            }
+            if let (who, collides) = excepts {
+                if not self.push_each_other(who, collides, other, List<Follower>()) { continue }
+            }
+            if self.is_boat(other) or self.is_cart(other) {
                 if self.team_lets_push(team, self.thing_team(other)) {
                     boats += 1
                     if self.vehicle_of(other) == none {

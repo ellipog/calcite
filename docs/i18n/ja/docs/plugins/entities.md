@@ -199,6 +199,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `zombify` | 村人を村人ゾンビにします。その `uuid` を返します。 | |
 | `trades` | 村人が売るものを変えます。増えた取引の数 `added` を返します。 | `do` は `restock`、価格だけを計算し直す `demand`、`add`、`levels` のいずれか。`amount` はそのレベルの取引の数か、上げるレベルの数。`make` は、まだ誰にも聞かれていない村人か行商人に、売るものを今作らせます。`added` はその取引の数です。 |
 | `memory` | 脳を持つモブに何かをずっと覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。 |
+| `trades` | 村人が売るものを変えます。増えた取引の数 `added` を返します。 | `do` は `restock`、価格だけを計算し直す `demand`、`add`、`levels` のいずれか。`amount` はそのレベルの取引の数か、上げるレベルの数。 |
+| `memory` | 脳を持つモブに何かを覚えさせるか、忘れさせます。 | `minecraft:home` のような `name` と、保存データと同じ形の `value`。忘れさせるときは `value` を省きます。`ticks` は覚えている長さで、省くとずっと覚えています。 |
+| `combat` | プレイヤーやモブが今の戦いで受けたダメージの記録を変えます。死亡メッセージはこの記録から作られます。 | `reset` を 1 にするとすべて忘れます。`entries` は代わりに残す記録、`add` は追加する 1 件で、どれも `get_combat` と同じ形です。 |
 | `goals_out` | 読み込まれている間、モブからゴールを取り除きます。`name` のもの、`controls` のどれかを使うもの、またはすべてです。 | `get_goals` と同じ `name` と、`controls`（1 移動、2 視線、4 ジャンプ、8 標的の合計）。 |
 | `goal` | プラグイン自身が動かすゴールのために、モブのゴールの中に場所を取ります。`wants` で操作を持っている間、`priority` の数がより大きいゴールはその操作を得られません。 | プラグインが選ぶ番号 `id`、`priority`、`controls`、`wants`。`gone` で場所を手放します。 |
 
@@ -265,6 +268,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_path` | モブがたどっている経路、または見つけるはずの経路。各点の `x`、`y`、`z` を並べた整数配列 `nodes`、次に向かう点 `next`、そこまで届くかの `reached`。なければ空です。 | `to` と、何ブロック手前でよいかの `reach`。 |
 | `get_goals` | `goals`。モブのゴールごとの compound で、`name`、またはプラグイン自身のものなら `id`、そして `priority`、`controls`、`running`。 | |
 | `get_memory` | `value`。モブの脳がその名前で覚えているもので、何もなければ省かれます。 | `name`。 |
+| `get_combat` | プレイヤーやモブの今の戦い。`entries` は受けたダメージで、古いものが先です。`type` はダメージタイプ、`cause` と `direct` は与えた相手と実際に当たったものの UUID、`amount` は量、`distance` は落ちていた距離、`fall` は何から落ちたかで、`generic`、`ladder`、`vines`、`weeping_vines`、`twisting_vines`、`scaffolding`、`other_climbable`、`water` のどれかです。`significant` はその中で最もひどい落下の位置、`hurting` は戦いが続いているか、`fighting` は相手がいるか、`duration` は続いているティック数、`last` は最後のダメージを受けたときの年齢、`falling` は今落ちるとしたら何から落ちるかです。 | `message` を付けると、今死んだ場合の `message` も返ります。 |
 | `get_reward` | `experience`。モブが今落とす経験値です。一部は毎回ランダムに決まります。 | |
 | `get_hangs` | 1。これを変えると絵画や額縁が落ちるなら 0。 | 額縁なら `Facing`、絵画なら `facing` か `variant`。それぞれの保存データと同じ形です。 |
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
@@ -282,6 +286,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
 | `get_structure` | 最も近い構造物の ID `found` とその場所 `at`、またはなし。 | `pos`、構造物の ID のリスト `of`、配置の区画をいくつ先まで探すかの `radius`（省略時は 100）、まだ探検家の地図が示していないものだけなら 1 の `unexplored`。 |
 | `get_biome` | 最も近いバイオームの ID `found` とその場所 `at`、またはなし。 | `pos`、バイオームの ID のリスト `of`、ブロック単位の `radius`、探す間隔の `across` と `up`（省略時は 32 と 64）。 |
+| `get_biome` と `natural` | チャンクの中身に関係なく、ワールド自身のジェネレーターが示すもの。`biome` ではその場所のバイオームの ID、`all` では作れるすべてのバイオームのリストである `found`、または、その場所の温度、湿度、大陸度、侵食度、深さ、奇妙さを 1 万分の 1 単位で示す `climate`。 | `biome`、`all`、`climate` のどれかの `natural` と、場所の `pos`。 |
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
@@ -296,6 +301,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 対象 | 語 |
 | --- | --- |
 | プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。読み取り専用は、`view_distance` で設定した値の `view_chunks`。 |
+| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
+| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
 | プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
 | モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` は体の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
@@ -329,12 +336,13 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | エンダーマン | `screaming` と `stared_at`。 |
 | ガスト、ヴェックス | `charging`。 |
 | ガーディアン | `moving` と、ビームの相手 `beam_target`。 |
-| ピグリン | `charging_crossbow` と `dancing`。 |
+| ピグリン | `charging_crossbow` と `dancing`。`barter_items` と `loved_items` は、ゲーム本来のものに加えて物々交換に応じるアイテムと欲しがるアイテムの ID のリストで、一緒に保存されます。変更専用は、今から踊る長さの `dance_ticks`。 |
 | ゾンビ | `drowning` は、ドラウンドになる途中で震えているかどうか。 |
 | 襲撃者 | `celebrating`。 |
 | エヴォーカー、イリュージョナー | `spell`: 0 なし、1 ヴェックス、2 牙、3 wololo、4 姿を消す、5 盲目。エヴォーカーには、赤くしようとするヒツジ `wololo` もあります。 |
 | ウィッチ | `drinking` と、ポーションを飲み終えるまでの時間 `using_ticks`。 |
-| ウィザー | それぞれの頭が狙う相手 `head_0`、`head_1`、`head_2`。最初が中央の頭です。 |
+| ウィザー | それぞれの頭が狙う相手 `head_0`、`head_1`、`head_2`。最初が中央の頭です。`boss_bar` はボスバーのコンパウンドで、ワールドの `raids` のものと同じ形です。`add` と `remove` も使えます。 |
+| エンダードラゴン | `podium` は周りを飛び、降り立つブロックで、3 つの値の int array です。プラグインが変えていなければ 0, 0, 0。読み取り専用は `parts` で、体の各部分の `id`、`uuid`、`pos`、`width`、`height` と `gone` のリストです。 |
 | 防具立て | `moves` を 0 にするとその場にとどまります。`ticks_itself` を 0 にすると何も起こりません。 |
 | アイテム | `mob_pickup` を 0 にするとモブに拾われません。 |
 | 落下中のブロック | `expires` を 0 にすると、時間の制限なく落ち続けます。 |

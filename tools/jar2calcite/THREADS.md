@@ -74,6 +74,12 @@ The server reads its clock once a tick, so without more a loop that asks for the
 
 Jobs go on once a tick. A loop that sleeps for 10 ms would do five times less than on Paper, so a sleep counts from when the thread should have woken, and not from the tick that woke it. It then does five turns in a tick.
 
+### When a new thread begins
+
+`Thread.start()` only puts the thread in the queue, and its starter goes on. The new one begins once its starter waits, or once the task is over if that was one on the server's thread, still in the same tick. What an event, a command or another thread that ended without a wait started begins in the queue's next turn. [D2961](../../docs/decisions/D2961.md) says why, and what Paper does.
+
+In the queue that's a round. Jobs have numbers in the order they were added, and `Waits.newest` is the first that's too new to begin. A job that gave another thread something and then waits raises it (`begin_round` in `jrt.jobs`), and so does a task of the server's as it ends. A pool's thread that waits for its next task doesn't, since work that gives itself again would then never end.
+
 ## Memory
 
 The machine collects between the server's calls, and also in a loop of a method that has made much. In a loop it frees only what's newer than the method: whatever the methods below it on the stack hold was there before it began, so they needn't say what that is. Two things about a stopped job have to fit in with that.
@@ -98,7 +104,7 @@ A place that takes a monitor can itself wait only if it can be one of those a st
 
 A pool's thread is a real worker now: a job that takes work from the pool's queue, and stops when it's empty. So a pool has Java's sizes, names, queue, rejections, `beforeExecute` and `ThreadFactory` without anything special, and a task that waits keeps its thread busy and no other.
 
-A task added while the queue runs starts in the next tick, so one that adds itself again can't hold the server up.
+What a task gives its own pool, or another one, starts in the next tick, so one that gives itself again can't hold the server up. If the thread that gave it then waits for something, it starts at once.
 
 A `ForkJoinTask` that waits for another runs it itself if nobody has begun, as Java's does. What nobody waits for runs on the common pool. A `Timer` is a thread with a loop, and runs one task at a time.
 

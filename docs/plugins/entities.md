@@ -199,6 +199,9 @@ These are for any entity:
 | `zombify` | Turns a villager into a zombie villager. Answers its `uuid`. | |
 | `trades` | Changes what a villager sells. Answers `added`, how many trades it got. | `do`, which is `restock`, `demand` to only work out its prices anew, `add` or `levels`, and `amount`, how many trades of its level or how many levels up. `make` has a villager or a wandering trader that nobody has asked yet make what it sells now, and `added` is how many trades that is. |
 | `memory` | Has the brain of a mob that has one remember something for good, or forget it. | `name`, such as `minecraft:home`, and `value` as saves have it, or none to forget. |
+| `trades` | Changes what a villager sells. Answers `added`, how many trades it got. | `do`, which is `restock`, `demand` to only work out its prices anew, `add` or `levels`, and `amount`, how many trades of its level or how many levels up. |
+| `memory` | Has the brain of a mob that has one remember something, or forget it. | `name`, such as `minecraft:home`, `value` as saves have it, or none to forget, and `ticks`, how long it remembers, for good if left out. |
+| `combat` | Changes the hurts a player or a mob keeps of the fight it's in, which its death message is made of. | `reset`, 1 to forget them all, `entries`, those to keep instead, and `add`, one more, each as `get_combat` has them. |
 | `goals_out` | Takes goals out of a mob for as long as it's loaded: those of a `name`, those that take one of the `controls`, or all. | `name`, as `get_goals` has it, and `controls`: 1 moving, 2 looking, 4 jumping and 8 its target, added up. |
 | `goal` | Keeps a place among a mob's goals for one the plugin runs itself. While it `wants` to run and has its controls, no goal of a greater `priority` number gets them. | `id`, a number the plugin picks, `priority`, `controls` and `wants`. `gone` gives the place up. |
 
@@ -265,6 +268,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_path` | The path a mob is on, or the one it would find: `nodes`, an int array of `x`, `y` and `z` for each, `next`, the one it walks to, and `reached`, whether it ends there. Empty for none. | `to` and `reach`, how many blocks off is near enough. |
 | `get_goals` | `goals`, a compound for each of a mob's goals: `name`, or `id` for a plugin's own, `priority`, `controls` and `running`. | |
 | `get_memory` | `value`, what a mob's brain remembers under a name, left out where that's nothing. | `name`. |
+| `get_combat` | The fight a player or a mob is in. `entries` are its hurts, oldest first: `type`, a damage type, `cause` and `direct`, the UUIDs of who did it and of what hit it, `amount`, `distance`, how far it had fallen, and `fall`, what it fell off: `generic`, `ladder`, `vines`, `weeping_vines`, `twisting_vines`, `scaffolding`, `other_climbable` or `water`. `significant` is the place of the worst fall among them, `hurting` and `fighting` whether the fight is still on, and whether with somebody, `duration`, how many ticks it has lasted, `last`, how old it was at the last hurt, and `falling`, what it would fall off now. | `message`, to get the `message` its death would have now as well. |
 | `get_reward` | `experience`, what a mob would drop now. Some of it is drawn each time. | |
 | `get_hangs` | 1, or 0 if a painting or an item frame would fall with this changed. | `Facing` for a frame, `facing` or `variant` for a painting, as each saves them. |
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
@@ -282,6 +286,7 @@ And of a world, with `world_act`:
 | `get_near` | `entities`, the handles of what's in a box, and `boxes`, six doubles for each. | `box`, six doubles. |
 | `get_structure` | The nearest structure's ID, `found`, and where it is, `at`, or nothing. | `pos`, `of`, a list of structure IDs, `radius`, how many of the squares it's placed in to look out to, 100 if left out, and `unexplored`, 1 for one no explorer map has led to yet. |
 | `get_biome` | The nearest biome's ID, `found`, and where it is, `at`, or nothing. | `pos`, `of`, a list of biome IDs, `radius` in blocks, and the steps it looks in, `across` and `up`, 32 and 64 if left out. |
+| `get_biome` with `natural` | What the world's own generator says, whatever its chunks have: `found`, the ID of the biome at a place for `biome` or a list of all it can make for `all`, or `climate`, the temperature, humidity, continentalness, erosion, depth and weirdness at a place in ten-thousandths. | `natural`, one of `biome`, `all` and `climate`, and `pos` for a place. |
 | `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
 | `get_attributes` | `attributes`, the attributes that entities of a type start with, each with its base. | `of`, the type's ID. |
 | `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
@@ -296,6 +301,8 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | For | Words |
 | --- | --- |
 | Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. Only to look at: `view_chunks`, what `view_distance` set. |
+| Players, mobs, armor stands | `collides`, 0 so that others don't push it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. `exempt`, a list of UUIDs for whom `collides` is the other way around. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
+| All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
 | Players, mobs, armor stands | `collides`, 0 so that others don't push it and projectiles fly through it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. Only to change: `stance`, the number of its pose. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
 | All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `blast_power`, how strong the explosion of a fireball or a wither skull is, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. |
 | Mobs, armor stands | `most_air`, how many ticks it can hold its breath. `arrow_ticks` and `stinger_ticks`, how long until the next one falls out. `body_yaw`, where its body faces. `uses_portals`, 0 to keep it out of portals. `riptiding`, whether it spins as riptide has somebody do, a player's too. Only to look at: `forwards`, `sideways` and `upwards`, how it steers. |
@@ -329,12 +336,13 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 | Endermen | `screaming` and `stared_at`. |
 | Ghasts, vexes | `charging`. |
 | Guardians | `moving`, and `beam_target`, whom its beam is on. |
-| Piglins | `charging_crossbow` and `dancing`. |
+| Piglins | `charging_crossbow` and `dancing`. `barter_items` and `loved_items`, lists of item IDs it barters for and is after besides the game's own, which are saved with it. Only to change: `dance_ticks`, how long it dances from now on. |
 | Zombies | `drowning`, whether it shakes as it turns into a drowned. |
 | Raiders | `celebrating`. |
 | Evokers, illusioners | `spell`: 0 none, 1 vexes, 2 fangs, 3 wololo, 4 vanishing, 5 blindness. An evoker has `wololo` too, the sheep it means to turn red. |
 | Witches | `drinking`, and `using_ticks`, how long until its potion is empty. |
-| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. |
+| Withers | `head_0`, `head_1` and `head_2`, whom each head is after, the middle one first. `boss_bar`, a compound with its boss bar, as a world's `raids` have one, `add` and `remove` too. |
+| Ender dragons | `podium`, the block it circles and lands on, an int array of three, 0, 0, 0 unless a plugin changed it. Only to look at: `parts`, a list with the `id`, `uuid`, `pos`, `width` and `height` of each part of its body, and `gone`. |
 | Armor stands | `moves`, 0 to keep it where it is. `ticks_itself`, 0 so that nothing happens to it. |
 | Items | `mob_pickup`, 0 to keep mobs from picking it up. |
 | Falling blocks | `expires`, 0 to let it fall for as long as it takes. |
