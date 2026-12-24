@@ -2,7 +2,8 @@ module jrt.net
 
 import jrt.base.{JAVA_VERSION, NULL, Ref, Thrown}
 import jrt.charsets.{Coding, byte_array, compare_texts, decode, decode_as, encode, for_name, new_byte_array}
-import jrt.classes.{BODY_HANDLER_IMPL, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_CONNECTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, NO_SUCH_METHOD_ERROR, PROTOCOL_EXCEPTION, REDIRECT, RESPONSE_INFO_IMPL, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNCHECKED_IOEXCEPTION, UNKNOWN_HOST_EXCEPTION, UNKNOWN_SERVICE_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
+import jrt.body_flow.{collected, give_answer, made_by_own}
+import jrt.classes.{BODY_HANDLER_IMPL, BODY_PUBLISHER, BYTE_ARRAY_OUTPUT_STREAM, BYTE_ARRAY_PUBLISHER, CONNECTION_DEFAULTS, CONNECT_EXCEPTION, FILE_CONNECTION, FILE_NOT_FOUND_EXCEPTION, HASH_MAP, HTTPS_URLCONNECTION, HTTP_CLIENT, HTTP_CLIENT_BUILDER_IMPL, HTTP_HEADERS, HTTP_REQUEST, HTTP_REQUEST_BUILDER_IMPL, HTTP_RESPONSE_IMPL, HTTP_SENDER, HTTP_TIMEOUT_EXCEPTION, HTTP_URLCONNECTION, HTTP_VERSION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, IOEXCEPTION, JAR_CONNECTION, MALFORMED_URLEXCEPTION, PROTOCOL_EXCEPTION, REDIRECT, RESPONSE_INFO_IMPL, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SSLHANDSHAKE_EXCEPTION, UNCHECKED_IOEXCEPTION, UNKNOWN_HOST_EXCEPTION, UNKNOWN_SERVICE_EXCEPTION, UNRESOLVED_ADDRESS_EXCEPTION, URI, URISYNTAX_EXCEPTION, URL}
 import jrt.https.{ASKED, HOPS, ask_about, has_a_say}
 import jrt.data.{Data}
 import jrt.lang.{library_enum}
@@ -1534,13 +1535,8 @@ pub fn request_timeout(vm: mut Vm, this: Ref, duration: Ref) -> Ref ! Thrown {
 
 fn set_method(vm: mut Vm, this: Ref, name: String, publisher: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
-    var body = NULL
-    if publisher != NULL {
-        if not vm.is_a(publisher, BYTE_ARRAY_PUBLISHER) {
-            fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodyPublisher of the plugin's own")
-        }
-        body = vm.peek_r(publisher, 0)
-    }
+    // Another's is asked for its bytes as the request is sent.
+    let body = if publisher != NULL and vm.is_a(publisher, BYTE_ARRAY_PUBLISHER) { vm.peek_r(publisher, 0) } else { publisher }
     put_text(mut vm, this, R_METHOD, some(name.copy()))
     vm.put_r(this, R_BODY, body)
     return this
@@ -1695,6 +1691,8 @@ pub const AS_VALUE: i32 = 7
 pub const AS_GIVEN: i32 = 8
 /// What a Function makes of what another subscriber does.
 pub const AS_MAPPED: i32 = 9
+/// What a Function makes of any subscriber once it's had the body, or nothing without one.
+pub const AS_SUBSCRIBER: i32 = 10
 
 pub fn new_handler(vm: mut Vm, kind: i32, charset: Ref) -> Ref {
     let h = vm.new_object(BODY_HANDLER_IMPL)
@@ -1783,11 +1781,9 @@ fn nameless(vm: mut Vm, a: HttpAnswer, why: str) -> Ref ! Thrown {
 }
 
 // What a subscriber makes of an answer's body.
-fn made_by(vm: mut Vm, by: Ref, a: HttpAnswer) -> Ref ! Thrown {
+pub fn made_by(vm: mut Vm, by: Ref, a: HttpAnswer) -> Ref ! Thrown {
     try vm.not_null(by)
-    if not vm.is_a(by, BODY_HANDLER_IMPL) {
-        fail vm.raise(NO_SUCH_METHOD_ERROR, "a BodySubscriber of the plugin's own")
-    }
+    if not vm.is_a(by, BODY_HANDLER_IMPL) { return try made_by_own(mut vm, by, a.body) }
     let first = vm.peek_r(by, 0)
     let second = vm.peek_r(by, 1)
     match vm.peek_i(by, 0) {
@@ -1835,6 +1831,10 @@ fn made_by(vm: mut Vm, by: Ref, a: HttpAnswer) -> Ref ! Thrown {
             let made = try made_by(mut vm, first, a)
             return try (vm.hooks.apply)(mut vm, second, made)
         },
+        AS_SUBSCRIBER => {
+            try give_answer(mut vm, first, a.body)
+            return if second == NULL { NULL } else { try (vm.hooks.apply)(mut vm, second, first) }
+        },
         _ => return NULL,
     }
 }
@@ -1852,7 +1852,8 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
         headers.push(header("User-Agent", "Java-http-client/{JAVA_VERSION}"))
     }
     let given = vm.peek_r(request, R_BODY)
-    let body = if given == NULL { List<u8>() } else { try byte_array(vm, given) }
+    let is_publisher = given != NULL and vm.is_a(given, BODY_PUBLISHER)
+    let body = if given == NULL or (is_publisher and vm.goes_on()) { List<u8>() } else if is_publisher { try collected(mut vm, given) } else { try byte_array(vm, given) }
     let ask = HttpAsk { method: method, url: url, headers: headers, body: body, follow: vm.peek_i(this, K_FOLLOW) != 0, timeout: vm.peek_l(request, R_TIMEOUT) }
     match try exchange(mut vm, ask, true) {
         Answered(a) => {
