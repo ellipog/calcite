@@ -515,6 +515,8 @@ struct Repair {
     unheld: bool = false
     // Whether the log has said that the journal can't let go of what a flush covers.
     told_stays: bool = false
+    // Whether the next flush has anything to do: a write went to the provider since the last one, or that
+    // one was refused, ended the instance, or left the journal something it doesn't cover.
     dirty_since_flush: bool = true
     // What the askers were shown last, and the lines they're to log.
     shown: HeldCount = HeldCount {}
@@ -1398,8 +1400,7 @@ impl Repair {
                     let contents = match items[i].1 {
                         SaveItem.Contents(c) => c.copy(),
                         SaveItem.RawSnapshot(bytes) => {
-                            let raw = if let b = bytes { b.copy() } else if k < prepared.len() and prepared[k].section_bytes != none { prepared[k].section_bytes!.copy() } else { List<u8>() }
-                            match read_section_state(raw) {
+                            match read_section_state((bytes.copy() ?? prepared[k].section_bytes.copy()) ?? List<u8>()) {
                                 ok(state) => Contents.Sections(state),
                                 err(why) => {
                                     results[i] = some(why)
@@ -1445,37 +1446,39 @@ impl Repair {
         return try self.journal_all_or_restore(id, kind, mut pending)
     }
 
+    // Like `journal_all`, with the bytes of each chunk by section back in `writes` where it fails, as
+    // nothing else has them.
     fn journal_all_or_restore(mut self, id: StoreId, kind: RecordKind, writes: mut List<JournalWrite>) -> List<JournalWrite> ! String {
         let total = writes.len()
-        var sections = List<(ChunkPos, SectionEntry?, List<u8>)>()
-        var nbt = List<(ChunkPos, List<u8>?, ProviderRevision)>()
-        var section_idx = List<usize>()
-        for i in 0..total {
-            if let raw = writes[i].section_bytes.take() {
-                sections.push((writes[i].pos, writes[i].sections.take(), raw))
-                section_idx.push(i)
-            } else if let entry = writes[i].sections.take() {
-                let encoded = try entry.encode()
-                sections.push((writes[i].pos, some(entry), encoded))
-                section_idx.push(i)
-            } else {
-                nbt.push((writes[i].pos, writes[i].nbt.take(), writes[i].provider!))
+        var by_section = 0usize
+        // Before any is taken out of `writes`, as each of these may fail.
+        for write in mut writes {
+            if write.section_bytes == none {
+                var encoded: List<u8>? = none
+                if let entry = write.sections { encoded = some(try entry.encode()) }
+                write.section_bytes = encoded
             }
+            if write.section_bytes != none { by_section += 1 }
         }
-        if not sections.is_empty() {
-            if not nbt.is_empty() { fail "a journal batch has chunks by section or whole records, not both" }
+        if by_section > 0 {
+            if by_section < total { fail "a journal batch has chunks by section or whole records, not both" }
+            var sections = List<(ChunkPos, SectionEntry?, List<u8>)>()
+            for write in mut writes { sections.push((write.pos, write.sections.take(), write.section_bytes.take()!)) }
             return match self.journal.sync_sections_encoded_batch_or_restore(id, mut sections) {
                 ok(done) => done,
                 err(why) => {
-                    for k in 0..sections.len() {
-                        let idx = section_idx[k]
-                        writes[idx].sections = sections[k].1.take()
-                        writes[idx].section_bytes = some(sections[k].2.copy())
+                    sections.reverse()
+                    for write in mut writes {
+                        let (_, entry, bytes) = sections.pop()!
+                        write.sections = entry
+                        write.section_bytes = some(bytes)
                     }
                     fail why
                 },
             }
         }
+        var nbt = List<(ChunkPos, List<u8>?, ProviderRevision)>()
+        for write in mut writes { nbt.push((write.pos, write.nbt.take(), write.provider!)) }
         if total == 1 {
             // Named first: a `try` that fails inside a list literal leaks the list (CLX-675).
             let (pos, bytes, revision) = nbt.pop()!
@@ -1641,10 +1644,12 @@ impl Repair {
             self.tell_refused(id, RecordKind.Chunk, given)
         } else {
             self.saves.flushed()
-            let stays = not self.unheld and not self.journal.flushed(self.saves.kept().map(|key| place_of(key)))
+            let kept = self.saves.kept().map(|key| place_of(key))
+            let covered = kept.is_empty() and not self.unheld
+            let stays = not self.unheld and not self.journal.flushed(kept)
             if stays and not self.told_stays { self.tell(id, RecordKind.Chunk, StoreEvent.JournalStays) }
             self.told_stays = stays
-            self.dirty_since_flush = stays
+            self.dirty_since_flush = stays or not covered
             self.tell_taken(id)
         }
         return why
