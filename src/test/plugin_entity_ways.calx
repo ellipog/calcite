@@ -1,0 +1,173 @@
+/// Checks what a plugin can say of a mob for clients and of how it jumps (CAL-2839), on a live server, natively
+/// and on Wasmtime: a value of its data as clients have it, the type they take it for, and a jump as its kind does it.
+module test.plugin_entity_ways
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundAddEntity, ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+
+const ENTITY_TYPES: usize = 7
+
+const WAYS: str = #"
+import calcite.{BlockBox, Entity, REGISTRY_ENTITY_TYPE, ServerCtx, World}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Source, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "ways", api: "1.25")
+pub struct Ways {
+    act: Act
+}
+
+// Does the act `what` with a mob of a kind beside whoever asks.
+@command("act")
+pub fn act(ctx: ServerCtx, src: Source, kind: String, what: String, with: Greedy) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let ok(given) = parse_snbt(with.text) else fail Text.plain("that isn't SNBT.")
+    let at = try ctx.player_location(me)
+    let wanted = (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{kind}")).raw
+    let (x, z) = (i32.saturate(at.x.floor()), i32.saturate(at.z.floor()))
+    for s in try ctx.entities_in_box(World { raw: at.world }, BlockBox { min_x: x - 8, min_y: -64, min_z: z - 8, max_x: x + 8, max_y: 200, max_z: z + 8 }) {
+        if s.kind != wanted { continue }
+        return match ctx.entity_act(Entity { raw: s.entity }, what, to_bytes(given)) {
+            ok(_) => Text.plain("done."),
+            err(e) => Text.plain("refused {e.name()}."),
+        }
+    }
+    fail Text.plain("no {kind}")
+}
+"#
+
+/// What the player at `at` gets in the ticks after `line`, by name.
+fn got(rig: mut Rig, at: usize, line: String) -> List<(String, List<u8>)> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(25)
+    let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+    let all = sent.map(|p| (names[usize.wrap(p.0)].copy(), p.1.copy()))
+    var said = String()
+    for (name, body) in all {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        let chat = ClientboundSystemChat.read(mut r)!
+        said = chat.content.to_json()
+    }
+    assert(said.contains("done."), "{line}: {said}")
+    return all
+}
+
+/// Whether clients were told that value 16, a yes or no, is a yes.
+fn told_young(all: List<(String, List<u8>)>) -> bool {
+    for (name, body) in all {
+        if name != "set_entity_data" { continue }
+        for i in 0..body.len() {
+            if i + 3 <= body.len() and body[i] == 16u8 and body[i + 1] == 8u8 and body[i + 2] == 1u8 { return true }
+        }
+    }
+    return false
+}
+
+/// The types of the mobs somebody who joins is told of.
+fn types_for(rig: mut Rig, name: str) -> List<String> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    let types = builtin_entries(ENTITY_TYPES)
+    let at = rig.join(String(name))
+    rig.clients[at].play_bytes = some([])
+    rig.tick_n(40)
+    let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+    var out = List<String>()
+    for (id, body) in sent {
+        if names[usize.wrap(id)] != "add_entity" { continue }
+        var r = Reader.new(body.copy())
+        let made = ClientboundAddEntity.read(mut r)!
+        var rest = Reader.new(made.body.copy())
+        _ = rest.uuid()!
+        out.push(types[usize.wrap(rest.varint()!)].copy())
+    }
+    return out
+}
+
+fn rising(rig: mut Rig) -> bool {
+    rig.server.rcon("execute if entity @e[type=cow,tag=high]")
+    let reply = "{rig.server.rcon_reply()}"
+    return reply.contains("passed")
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), [String("ways")], load_vanilla_data(), join(dir, "world"), runtime == "wasm")
+    rig.console("gamerule minecraft:spawn_mobs false")
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.tick_n(5)
+    rig.console("execute at Steve run summon minecraft:zombie ~2 ~ ~ \{NoAI:1b,PersistenceRequired:1b,Invulnerable:1b\}")
+    rig.console("execute at Steve run summon minecraft:cow ~-2 ~ ~ \{PersistenceRequired:1b\}")
+    rig.tick_n(5)
+
+    // A value of its own that clients get, one of another kind and one it hasn't got.
+    for wrong in ["[B;16B,1B,1B,1B]", "[B;99B,1B,8B,1B]"] {
+        assert(not told_young(got(mut rig, steve, "ways:act zombie state \{synced:[{wrong}]\}")), "{wrong} is none of its values")
+    }
+    assert(told_young(got(mut rig, steve, String("ways:act zombie state \{synced:[[B;16B,1B,8B,1B]]\}"))), "it looks young")
+
+    // Who comes later takes it for a pig, and for a zombie again once the plugin says no more.
+    _ = got(mut rig, steve, String("ways:act zombie state \{shown_as:'minecraft:pig'\}"))
+    _ = got(mut rig, steve, String("ways:act zombie state \{shown_as:'minecraft:no_such_mob'\}"))
+    let first = types_for(mut rig, "Ada")
+    assert(first.contains("minecraft:pig") and not first.contains("minecraft:zombie") and first.contains("minecraft:cow"), "Ada is told of {first}")
+    _ = got(mut rig, steve, String("ways:act zombie state \{shown_as:''\}"))
+    let second = types_for(mut rig, "Bo")
+    assert(second.contains("minecraft:zombie") and not second.contains("minecraft:pig"), "Bo is told of {second}")
+
+    // It jumps, whether or not it wanted to.
+    let block = "execute at @e[type=cow] if block ~ ~-0.1 ~ minecraft:air run tag @e[type=cow] add high"
+    rig.console(block)
+    assert(not rising(mut rig), "it stands")
+    rig.send(steve, packet(ServerboundChatCommand { command: String("ways:act cow jump \{\}") }, State.Play))
+    for _ in 0..8 {
+        rig.tick()
+        rig.console(block)
+    }
+    assert(rising(mut rig), "it's off the ground")
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ENTITY_WAYS_DIR") {
+        exercise(dir, variable("CALCITE_ENTITY_WAYS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_ENTITY_WAYS_FIXTURES")
+    let publish = "CALCITE_BUILD_ENTITY_WAYS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["ways"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "ways", String(WAYS), "\"commands\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.25"), "building ways needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_entity_ways").env("CALCITE_ENTITY_WAYS_DIR", dir.copy()).env("CALCITE_ENTITY_WAYS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
