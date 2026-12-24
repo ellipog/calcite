@@ -185,7 +185,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
-| `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。そして `no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。 |
+| `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。そして `no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。 |
 | `swing` | 手を振ります。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。 | 0 か 1 の `on`。 |
@@ -246,6 +246,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 参照 | 答え | 受け取るもの |
 | --- | --- | --- |
 | `get_data` | エンティティの保存データ。 | 一部だけ必要なら、リスト `keys`。 |
+| `get_synced` | クライアントが持つ値ごとのバイト配列 `values`。順に、値の ID、既定値と違えば 1、同じなら 0、続いて `set_entity_data` と同じ形のシリアライザーの ID と値。 | |
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
 | `get_guards` | あるダメージを各種の防御がどれだけ減らすかを示す `guards`。 | `type` と `amount`。 |
 | `get_sees` | 1。プラグインがプレイヤーから隠しているものは 0。 | `uuid`。 |

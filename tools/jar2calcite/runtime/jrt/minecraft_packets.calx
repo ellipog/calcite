@@ -1,20 +1,21 @@
 module jrt.minecraft_packets
 
-import jrt.base.{Ref, Thrown}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_BUNDLE_PACKET, DECODER_EXCEPTION, PACKET, SOME_PACKET, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{each}
 import jrt.data.{Data}
+import jrt.netty.{buffer_with, release, rest_of}
 import jrt.outside.{Uuid}
+import jrt.packet_ids as packets
+import jrt.packet_lists.{sent_class}
 import jrt.vm.{Vm}
-import std.nbt.{Tag, encode_any}
+import std.nbt.{Tag, decode_any, encode_any}
 
 // Minecraft's packets as objects. One holds its ID and its bytes as they go to the client, so one that
-// a plugin only passes on needs nothing of the library's that knows what's in it. The IDs are those of
-// 26.4.1, protocol 779, which `src/test/plugin_java_minecraft.calx` compares with the server's own.
+// a plugin only passes on needs nothing of the library's that knows what's in it.
 
 /// The place of a packet's ID.
 const ID: usize = 0
-
-// The packets the server sends, by their names without `Clientbound` and `Packet`.
-pub const CLIENTBOUND_OPEN_SCREEN: i32 = 61
 
 /// What's in a packet, written as Minecraft writes it.
 pub struct Body {
@@ -32,10 +33,177 @@ impl Body {
         self.bytes.push(u8.wrap(left))
     }
 
+    /// `varint` with 64 bits.
+    pub fn varlong(mut self, n: u64) {
+        var left = n
+        while left > 127 {
+            self.bytes.push(u8.wrap(left & 127) | 128)
+            left >>= 7
+        }
+        self.bytes.push(u8.wrap(left))
+    }
+
+    pub fn float(mut self, n: f32) {
+        self.int(i32.wrap(n.to_bits()))
+    }
+
+    pub fn double(mut self, n: f64) {
+        self.long(n.to_bits())
+    }
+
+    /// A text after the number of its bytes.
+    pub fn text(mut self, t: String) {
+        self.varint(i32.wrap(t.len()))
+        self.bytes.extend(t.to_bytes())
+    }
+
+    pub fn boolean(mut self, on: bool) {
+        self.bytes.push(if on { 1 } else { 0 })
+    }
+
+    pub fn byte(mut self, n: i32) {
+        self.bytes.push(u8.wrap(n))
+    }
+
+    pub fn short(mut self, n: i32) {
+        self.bytes.push(u8.wrap(n >> 8))
+        self.bytes.push(u8.wrap(n))
+    }
+
+    pub fn long(mut self, n: u64) {
+        for by in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+            self.bytes.push(u8.wrap(n >> by))
+        }
+    }
+
+    /// Bytes as they are.
+    pub fn raw(mut self, bytes: List<i8>) {
+        self.bytes.reserve(bytes.len())
+        for b in bytes {
+            self.bytes.push(u8.wrap(b))
+        }
+    }
+
+    pub fn plain(mut self, bytes: List<u8>) {
+        self.bytes.extend(bytes)
+    }
+
+    /// All of it.
+    pub fn so_far(self) -> List<u8> {
+        return self.bytes.copy()
+    }
+
+    /// All of it, as Java has bytes.
+    pub fn whole(self) -> List<i8> {
+        return self.bytes.map(|b| i8.wrap(b))
+    }
+
+    /// A number in four bytes, the highest first.
+    pub fn int(mut self, n: i32) {
+        let bits = u32.wrap(n)
+        for by in [24, 16, 8, 0] {
+            self.bytes.push(u8.wrap(bits >> by))
+        }
+    }
+
     /// A tag without a name, as components and items' data have.
     pub fn tag(mut self, t: Tag) {
         encode_any(t, mut self.bytes)
     }
+}
+
+/// A packet's bytes, read from the first on. What isn't there reads as zero, and `is_over` says so.
+pub struct Reader {
+    pub bytes: List<u8>
+    pub at: usize = 0
+    pub is_over: bool = false
+}
+
+impl Reader {
+    pub fn byte(mut self) -> u8 {
+        if self.at >= self.bytes.len() {
+            self.is_over = true
+            return 0
+        }
+        self.at += 1
+        return self.bytes[self.at - 1]
+    }
+
+    pub fn varint(mut self) -> i32 {
+        var n: u32 = 0
+        for by in [0u32, 7, 14, 21, 28] {
+            let b = self.byte()
+            n |= u32(b & 127) << by
+            if b < 128 {
+                break
+            }
+        }
+        return i32.wrap(n)
+    }
+
+    pub fn varlong(mut self) -> u64 {
+        var n: u64 = 0
+        for at in 0u32..10 {
+            let b = self.byte()
+            n |= u64(b & 127) << (at * 7)
+            if b < 128 {
+                break
+            }
+        }
+        return n
+    }
+
+    pub fn long(mut self) -> u64 {
+        var n: u64 = 0
+        for _ in 0..8 {
+            n = n << 8 | u64(self.byte())
+        }
+        return n
+    }
+
+    pub fn float(mut self) -> f32 {
+        var n: u32 = 0
+        for _ in 0..4 {
+            n = n << 8 | u32(self.byte())
+        }
+        return f32.from_bits(n)
+    }
+
+    /// The next `n` bytes.
+    pub fn some(mut self, n: usize) -> List<i8> {
+        if n > self.bytes.len() - self.at {
+            self.is_over = true
+            return []
+        }
+        self.at += n
+        return self.bytes[self.at - n..self.at].map(|b| i8.wrap(b))
+    }
+
+    /// Goes on past `n` bytes.
+    pub fn skip(mut self, n: usize) {
+        if n > self.bytes.len() - self.at {
+            self.is_over = true
+        } else {
+            self.at += n
+        }
+    }
+
+    /// Goes on past a tag without a name.
+    pub fn skip_tag(mut self) {
+        if let err(_) = decode_any(self.bytes, mut self.at) {
+            self.is_over = true
+        }
+    }
+
+    pub fn text(mut self) -> String {
+        let n = usize.wrap(self.varint())
+        return String.from_utf8(self.some(n).map(|b| u8.wrap(b))) ?? String()
+    }
+}
+
+/// Gives a packet its ID and no bytes yet.
+pub fn name_packet(vm: mut Vm, this: Ref, id: i32) {
+    vm.put_i(this, ID, id)
 }
 
 /// Makes `this`, a packet its class's constructor was called for, the one with the ID `id` and `body`.
@@ -44,12 +212,132 @@ pub fn fill(vm: mut Vm, this: Ref, id: i32, body: own Body) {
     vm.set_data(this, Data.Bytes(body.bytes.map(|b| i8.wrap(b))))
 }
 
-/// Sends a packet to a player.
+/// Sends a packet to a player, or each one in a bundle.
 pub fn send_to(vm: mut Vm, who: Uuid, packet: Ref) ! Thrown {
-    let id = try vm.get_i(packet, ID)
-    var body: List<u8> = []
-    if let Bytes(b) = vm.objects[packet.page()].value[packet.slot()].data {
-        body = b.map(|x| u8.wrap(x))
+    if packet != NULL and vm.class_at(packet) == CLIENTBOUND_BUNDLE_PACKET {
+        for one in try bundled(mut vm, packet) {
+            let (id, body) = try bytes_of(mut vm, one)
+            vm.host.packets.send(who, id, body)
+        }
+        return
     }
+    let (id, body) = try bytes_of(mut vm, packet)
     vm.host.packets.send(who, id, body)
+}
+
+// Packets a client is to get in one of its ticks, whose place in one is the iterable. The server keeps the
+// two packets around a bundle to itself, so its packets go by themselves, right after each other.
+
+//@ net/minecraft/network/protocol/game/ClientboundBundlePacket.<init>(Ljava/lang/Iterable;)V
+pub fn new_bundle(vm: mut Vm, this: Ref, all: Ref) {
+    vm.put_r(this, 0, all)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundBundlePacket.subPackets()Ljava/lang/Iterable;
+pub fn sub_packets(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// The packets in a bundle.
+pub fn bundled(vm: mut Vm, bundle: Ref) -> List<Ref> ! Thrown {
+    let all = try vm.get_r(bundle, 0)
+    try vm.not_null(all)
+    var out: List<Ref> = []
+    for one in try each(mut vm, all) {
+        try vm.not_null(one)
+        out.push(try vm.cast(one, PACKET))
+    }
+    return out
+}
+
+/// A packet's ID and what's in it, with what the plugin has changed of it.
+pub fn bytes_of(vm: mut Vm, packet: Ref) -> (i32, List<u8>) ! Thrown {
+    let id = try vm.get_i(packet, ID)
+    let class = vm.class_at(packet)
+    for n in 0..vm.packers.len() {
+        let (which, pack) = vm.packers[n]
+        if which == class {
+            try pack(mut vm, packet)
+        }
+    }
+    if let Bytes(b) = vm.objects[packet.page()].value[packet.slot()].data {
+        return (id, b.map(|x| u8.wrap(x)))
+    }
+    let name = vm.class_name(try vm.class_of(packet))
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a {name} made this way can't be sent to a player, since only the server knows what's in it")
+}
+
+/// What's in a packet as it is, which is nothing in one that was made without its constructor.
+pub fn body_in(vm: Vm, packet: Ref) -> List<u8> ! Thrown {
+    try vm.not_null(packet)
+    if let Bytes(b) = vm.objects[packet.page()].value[packet.slot()].data {
+        return b.map(|x| u8.wrap(x))
+    }
+    return []
+}
+
+/// The packet the server sends or a player has sent, `inward`.
+pub fn packet_from(vm: mut Vm, inward: bool, id: i32, body: List<u8>) -> Ref {
+    let made = vm.new_object(if inward { SOME_PACKET } else { sent_class(id) })
+    fill(mut vm, made, id, Body { bytes: body.copy() })
+    return made
+}
+
+/// The world the player is in from this packet of the server's on, by its dimension's ID, if it says so.
+pub fn world_in(id: i32, body: List<u8>) -> String? {
+    if id != packets.CLIENTBOUND_LOGIN and id != packets.CLIENTBOUND_RESPAWN {
+        return none
+    }
+    var r = Reader { bytes: body.copy() }
+    if id == packets.CLIENTBOUND_LOGIN {
+        // Their number and whether it's hardcore, every world, three numbers and three settings.
+        r.skip(5)
+        for _ in 0..r.varint() {
+            _ = r.text()
+            if r.is_over {
+                return none
+            }
+        }
+        for _ in 0..3 {
+            _ = r.varint()
+        }
+        r.skip(3)
+    }
+    // The dimension's type.
+    _ = r.varint()
+    let world = r.text()
+    return if r.is_over { none } else { some(world) }
+}
+
+// As the network has them: a `ByteBuf` with a packet's ID and then what's in it.
+
+pub fn packet_buffer(vm: mut Vm, packet: Ref) -> Ref ! Thrown {
+    let (id, body) = try bytes_of(mut vm, packet)
+    var whole = Body {}
+    whole.varint(id)
+    whole.bytes.extend(body)
+    return try buffer_with(mut vm, whole.bytes.map(|b| i8.wrap(b)))
+}
+
+/// The ID and what's in the packet that a buffer has, from where it's read next.
+pub fn raw_in(vm: mut Vm, buffer: Ref) -> (i32, List<u8>) ! Thrown {
+    let all = (try rest_of(mut vm, buffer)).map(|b| u8.wrap(b))
+    var id: u32 = 0
+    for (n, b) in all.enumerate() {
+        id |= u32(b & 127) << u32.wrap(n * 7)
+        if b < 128 {
+            return (i32.wrap(id), all[n + 1..].copy())
+        }
+        if n == 4 {
+            break
+        }
+    }
+    fail vm.raise(DECODER_EXCEPTION, "the buffer has no packet in it: it doesn't start with an ID")
+}
+
+/// The packet in a buffer, which is let go of.
+pub fn packet_in(vm: mut Vm, buffer: Ref, inward: bool) -> Ref ! Thrown {
+    let (id, body) = try raw_in(mut vm, buffer)
+    _ = try release(mut vm, buffer)
+    return packet_from(mut vm, inward, id, body)
 }
