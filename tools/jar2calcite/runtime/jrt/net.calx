@@ -48,13 +48,15 @@ pub fn put_text(vm: mut Vm, o: Ref, at: usize, text: String?) {
 // The places of a URI's and a URL's parts.
 pub const TEXT: usize = 0
 pub const SCHEME: usize = 1
-const AUTHORITY: usize = 2
+pub const AUTHORITY: usize = 2
 pub const USER: usize = 3
 pub const HOST: usize = 4
 pub const PATH: usize = 5
 pub const QUERY: usize = 6
-const FRAGMENT: usize = 7
-const PORT: usize = 0
+pub const FRAGMENT: usize = 7
+pub const PORT: usize = 0
+/// A URL's `URLStreamHandler`, if a plugin gave it one of its own.
+pub const HANDLER: usize = 8
 
 pub struct Parts {
     scheme: String? = none
@@ -250,10 +252,15 @@ pub fn uri_create(vm: mut Vm, text: Ref) -> Ref ! Thrown {
 
 //@ java/net/URI.toString()Ljava/lang/String;
 //@ java/net/URI.toASCIIString()Ljava/lang/String;
-//@ java/net/URL.toString()Ljava/lang/String;
-//@ java/net/URL.toExternalForm()Ljava/lang/String;
 pub fn address_text(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, TEXT)
+}
+
+//@ java/net/URL.toString()Ljava/lang/String;
+//@ java/net/URL.toExternalForm()Ljava/lang/String;
+pub fn url_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let handler = try vm.get_r(this, HANDLER)
+    return if handler == NULL { vm.peek_r(this, TEXT) } else { try (vm.hooks.url_text)(mut vm, handler, this) }
 }
 
 //@ java/net/URI.getScheme()Ljava/lang/String;
@@ -436,6 +443,17 @@ fn default_port(scheme: String) -> i32 {
 
 // Fills a URL in from its text, which Java takes with little checking.
 pub fn open_url(vm: mut Vm, this: Ref, spec: String) ! Thrown {
+    try read_address(mut vm, this, spec, false)
+}
+
+// The scheme of an address, or nothing if it has none.
+fn scheme_in(text: String) -> String {
+    let colon = first_of(text, ":/?#", 0)
+    return if colon < text.len() and text.byte_at(colon) == b':' and colon > 0 and is_letter(text.byte_at(0)) { text[..colon].to_lower_root() } else { String() }
+}
+
+/// The same for one whose handler is a plugin's, which can have any scheme there is.
+pub fn read_address(vm: mut Vm, this: Ref, spec: String, any: bool) ! Thrown {
     var text = spec.copy()
     while text.starts_with(" ") {
         text = text[1..].copy()
@@ -443,18 +461,17 @@ pub fn open_url(vm: mut Vm, this: Ref, spec: String) ! Thrown {
     while text.ends_with(" ") {
         text = text[..text.len() - 1].copy()
     }
-    let colon = first_of(text, ":/?#", 0)
-    let scheme = if colon < text.len() and text.byte_at(colon) == b':' and colon > 0 and is_letter(text.byte_at(0)) { text[..colon].to_lower_root() } else { String() }
+    let scheme = scheme_in(text)
     if scheme.is_empty() {
         fail vm.raise(MALFORMED_URLEXCEPTION, "no protocol: {spec}")
     }
-    if not ["http", "https", "file", "jar", "ftp", "mailto"].any(|s| scheme == s) {
+    if not any and not ["http", "https", "file", "jar", "ftp", "mailto"].any(|s| scheme == s) {
         fail vm.raise(MALFORMED_URLEXCEPTION, "unknown protocol: {scheme}")
     }
     var p = Parts()
     p.scheme = some(scheme.copy())
     p.port = -1
-    var rest = text[colon + 1..].copy()
+    var rest = text[scheme.len() + 1..].copy()
     if let at = rest.find("#") {
         p.fragment = some(rest[at + 1..].copy())
         rest = rest[..at].copy()
@@ -464,7 +481,8 @@ pub fn open_url(vm: mut Vm, this: Ref, spec: String) ! Thrown {
     if rest.starts_with("//") {
         let from = first_of(rest, "/?", 2)
         let authority = rest[2..from].copy()
-        shown.push_str("//{authority}")
+        // `file:///a` is `file:/a` once it's read.
+        if not authority.is_empty() { shown.push_str("//{authority}") }
         rest = rest[from..].copy()
         let at = authority.find("@")
         let place = if let i = at { authority[i + 1..].copy() } else { authority.copy() }
@@ -506,18 +524,58 @@ pub fn url_init(vm: mut Vm, this: Ref, spec: Ref) ! Thrown {
 
 //@ java/net/URL.<init>(Ljava/net/URL;Ljava/lang/String;)V
 pub fn url_init_from(vm: mut Vm, this: Ref, base: Ref, spec: Ref) ! Thrown {
+    try init_handled(mut vm, this, base, spec, NULL)
+}
+
+/// An address read from another one, whose handler it has as well unless it's given one or has another scheme. A handler
+/// of a plugin's reads it itself, if it has its own way to.
+pub fn init_handled(vm: mut Vm, this: Ref, base: Ref, spec: Ref, given: Ref) ! Thrown {
     var text = try vm.text(spec)
+    var handler = given
     if base != NULL {
-        text = joined_url(try vm.text(try vm.get_r(base, TEXT)), text) ?? text.copy()
+        let from = try vm.text(try vm.get_r(base, TEXT))
+        let own_scheme = scheme_in(text)
+        if handler == NULL and (own_scheme.is_empty() or own_scheme == scheme_in(from)) { handler = vm.peek_r(base, HANDLER) }
+        text = joined_url(from, text) ?? text.copy()
     }
-    try open_url(mut vm, this, text)
+    if handler == NULL {
+        try open_url(mut vm, this, text)
+        return
+    }
+    let whole = text.trim().copy()
+    let scheme = scheme_in(whole)
+    if scheme.is_empty() { fail vm.raise(MALFORMED_URLEXCEPTION, "no protocol: {text}") }
+    let hash = whole.find("#")
+    put_text(mut vm, this, SCHEME, some(scheme.copy()))
+    put_text(mut vm, this, FRAGMENT, if let at = hash { some(whole[at + 1..].copy()) } else { none })
+    vm.put_i(this, PORT, -1)
+    vm.put_r(this, HANDLER, handler)
+    let held = vm.new_text(whole.copy())
+    let end = i32.wrap(whole[..hash ?? whole.len()].utf16_len())
+    if let err(e) = (vm.hooks.parse_url)(mut vm, handler, this, held, i32.wrap(scheme.len()) + 1, end) {
+        if e.passes() { fail e }
+        let cause = try vm.landed(e)
+        if vm.is_a(cause, MALFORMED_URLEXCEPTION) { fail Thrown.Ex(cause) }
+        let why = vm.new_object(MALFORMED_URLEXCEPTION)
+        let said = vm.peek_r(cause, MESSAGE)
+        vm.put_r(why, MESSAGE, said)
+        fail Thrown.Ex(try init_cause(mut vm, why, cause))
+    }
 }
 
 //@ java/net/URL.<init>(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V
 pub fn url_init_parts(vm: mut Vm, this: Ref, scheme: Ref, host: Ref, port: i32, file: Ref) ! Thrown {
+    try init_parts(mut vm, this, scheme, host, port, file, NULL)
+}
+
+pub fn init_parts(vm: mut Vm, this: Ref, scheme: Ref, host: Ref, port: i32, file: Ref, handler: Ref) ! Thrown {
     let number = if port == -1 { String() } else { ":{port}" }
-    let text = "{try vm.text(scheme)}://{try vm.text(host)}{number}{try vm.text(file)}"
-    try open_url(mut vm, this, text)
+    let name = if host == NULL { String() } else { try vm.text(host) }
+    // An address of version 6 can come without its brackets.
+    let place = if name.contains(":") and not name.starts_with("[") { "[{name}]" } else { name }
+    let text = "{try vm.text(scheme)}:{if place.is_empty() and number.is_empty() { "" } else { "//" }}{place}{number}{try vm.text(file)}"
+    try read_address(mut vm, this, text, handler != NULL)
+    vm.put_r(this, HANDLER, handler)
 }
 
 //@ java/net/URL.<init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
@@ -526,7 +584,9 @@ pub fn url_init_file(vm: mut Vm, this: Ref, scheme: Ref, host: Ref, file: Ref) !
 }
 
 //@ java/net/URL.getDefaultPort()I
-pub fn url_default_port(vm: Vm, this: Ref) -> i32 ! Thrown {
+pub fn url_default_port(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let handler = try vm.get_r(this, HANDLER)
+    if handler != NULL { return try (vm.hooks.url_default_port)(mut vm, handler) }
     return default_port((try field(vm, this, SCHEME)) ?? "")
 }
 
@@ -554,8 +614,8 @@ const GOT: usize = 3
 const OUT: usize = 4
 const IN: usize = 5
 const FAILED: usize = 6
-const DO_OUTPUT: usize = 0
-const DO_INPUT: usize = 1
+pub const DO_OUTPUT: usize = 0
+pub const DO_INPUT: usize = 1
 const FOLLOW: usize = 2
 const CONNECT_TIMEOUT: usize = 3
 const READ_TIMEOUT: usize = 4
@@ -646,13 +706,21 @@ fn read_jar_address(vm: mut Vm, path: String, name: String) -> List<u8> ! Thrown
 
 //@ java/net/URL.openConnection()Ljava/net/URLConnection;
 pub fn open_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let handler = try vm.get_r(this, HANDLER)
+    if handler != NULL { return try (vm.hooks.open_url)(mut vm, handler, this) }
     let scheme = (try field(vm, this, SCHEME)) ?? ""
     let is_in_jar = scheme == "jar" and ((try in_a_jar(vm, this)) != none or jar_file_in((try field(vm, this, TEXT)) ?? "") != none)
     if scheme != "http" and scheme != "https" and scheme != "file" and not is_in_jar {
         fail vm.raise(IOEXCEPTION, "Calcite can't open a {scheme}: URL")
     }
     let c = vm.new_object(if is_in_jar { JAR_CONNECTION } else if scheme == "file" { FILE_CONNECTION } else if scheme == "https" { HTTPS_URLCONNECTION } else { HTTP_URLCONNECTION })
-    vm.put_r(c, C_URL, this)
+    begin_connection(mut vm, c, this)
+    return c
+}
+
+/// Sets what a connection to `url` begins with.
+pub fn begin_connection(vm: mut Vm, c: Ref, url: Ref) {
+    vm.put_r(c, C_URL, url)
     put_text(mut vm, c, METHOD, some("GET"))
     let sent = vm.new_list([])
     vm.put_r(c, SENT, sent)
@@ -666,13 +734,19 @@ pub fn open_connection(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     vm.put_i(c, USE_CACHES, caches)
     let asks = vm.peek_i(defaults, 2)
     vm.put_i(c, USE_CACHES + 2, asks)
-    return c
+}
+
+/// Whether a connection is of a plugin's own class, which has its own way to connect and to find a header.
+pub fn is_own(vm: Vm, this: Ref) -> bool ! Thrown {
+    let class = try vm.class_of(this)
+    return class != HTTP_URLCONNECTION and class != HTTPS_URLCONNECTION and class != FILE_CONNECTION and class != JAR_CONNECTION
 }
 
 //@ java/net/URL.openStream()Ljava/io/InputStream;
 //~ pausable
 pub fn open_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let c = try open_connection(mut vm, this)
+    if vm.peek_r(this, HANDLER) != NULL { return try (vm.hooks.connection_stream)(mut vm, c) }
     return try get_input_stream(mut vm, c)
 }
 
@@ -873,7 +947,7 @@ pub fn disconnect(vm: Vm, this: Ref) ! Thrown {
 //@ java/net/URLConnection.getOutputStream()Ljava/io/OutputStream;
 pub fn get_output_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let class = try vm.class_of(this)
-    if class == FILE_CONNECTION or class == JAR_CONNECTION {
+    if class == FILE_CONNECTION or class == JAR_CONNECTION or try is_own(vm, this) {
         fail vm.raise(UNKNOWN_SERVICE_EXCEPTION, "protocol doesn't support output")
     }
     if vm.peek_i(this, DO_OUTPUT) == 0 {
@@ -1051,6 +1125,7 @@ pub fn connect(vm: mut Vm, this: Ref) ! Thrown {
 //@ java/net/URLConnection.getInputStream()Ljava/io/InputStream;
 //~ pausable
 pub fn get_input_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if try is_own(vm, this) { fail vm.raise(UNKNOWN_SERVICE_EXCEPTION, "protocol doesn't support input") }
     if (try vm.get_i(this, DO_INPUT)) == 0 {
         fail vm.raise(PROTOCOL_EXCEPTION, "Cannot read from URLConnection if doInput=false (call setDoInput(true))")
     }
@@ -1120,7 +1195,7 @@ pub fn get_response_message(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 // The answer's headers. Asking for one makes the request, and one that fails has none.
 //~ pausable
 fn got_headers(vm: mut Vm, this: Ref) -> List<HttpHeader> ! Thrown {
-    try vm.not_null(this)
+    if try is_own(vm, this) { return [] }
     if let err(e) = answered(mut vm, this) {
         if e.passes() {
             fail e
@@ -1132,6 +1207,11 @@ fn got_headers(vm: mut Vm, this: Ref) -> List<HttpHeader> ! Thrown {
 
 //~ pausable
 pub fn got_header(vm: mut Vm, this: Ref, name: String) -> String? ! Thrown {
+    if try is_own(vm, this) {
+        let wanted = vm.new_text(name.copy())
+        let had = try (vm.hooks.header_field)(mut vm, this, wanted)
+        return if had == NULL { none } else { some(try vm.text(had)) }
+    }
     return last_value(try got_headers(mut vm, this), name)
 }
 
@@ -1143,6 +1223,7 @@ fn text_or_null(vm: mut Vm, text: String?) -> Ref {
 //@ java/net/URLConnection.getHeaderField(Ljava/lang/String;)Ljava/lang/String;
 //~ pausable
 pub fn get_header_field(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    if try is_own(vm, this) { return NULL }
     if name == NULL {
         return try header_at(mut vm, this, 0, true)
     }
@@ -1210,21 +1291,29 @@ pub fn get_header_fields(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ java/net/URLConnection.getContentType()Ljava/lang/String;
 //~ pausable
 pub fn get_content_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let value = try got_header(mut vm, this, "Content-Type")
+    let value = try got_header(mut vm, this, "content-type")
     return text_or_null(mut vm, value)
+}
+
+/// The type itself, without what comes after it, such as the encoding.
+pub fn content_type(vm: mut Vm, this: Ref) -> String? ! Thrown {
+    let had = try (vm.hooks.connection_type)(mut vm, this)
+    if had == NULL { return none }
+    let whole = try vm.text(had)
+    return some(whole[..whole.find(";") ?? whole.len()].trim().to_lower_root())
 }
 
 //@ java/net/URLConnection.getContentEncoding()Ljava/lang/String;
 //~ pausable
 pub fn get_content_encoding(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let value = try got_header(mut vm, this, "Content-Encoding")
+    let value = try got_header(mut vm, this, "content-encoding")
     return text_or_null(mut vm, value)
 }
 
 //@ java/net/URLConnection.getContentLengthLong()J
 //~ pausable
 pub fn get_content_length_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
-    let value = (try got_header(mut vm, this, "Content-Length")) else return -1
+    let value = (try got_header(mut vm, this, "content-length")) else return -1
     return i64.parse(value.trim()) ?? -1
 }
 
@@ -1238,6 +1327,10 @@ pub fn get_content_length(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 pub fn connection_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let secure = (try vm.class_of(this)) == HTTPS_URLCONNECTION
     let url = (try field(vm, vm.peek_r(this, C_URL), TEXT)) ?? ""
+    if try is_own(vm, this) {
+        let class = vm.class_name(try vm.class_of(this))
+        return vm.new_text("{class}:{url}")
+    }
     let is_in_jar = vm.class_at(this) == JAR_CONNECTION
     let is_file = vm.class_at(this) == FILE_CONNECTION
     return vm.new_text("sun.net.www.protocol.{if is_in_jar { "jar.JarURLConnection" } else if is_file { "file.FileURLConnection" } else if secure { "https.HttpsURLConnectionImpl" } else { "http.HttpURLConnection" }}:{url}")
