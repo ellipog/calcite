@@ -114,7 +114,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | ID-en til oppskriften, i et hvilket som helst navnerom. |
-| `recipe` | `bytes` | En NBT-sammensetning med feltene en oppskrift i en datapakke har. Resultatet er en hel gjenstandsstabel med hvilke som helst komponenter. En ingrediens kan være en sammensetning med `calcite:exact`, en liste med gjenstandsstabler, for bare å ta imot dem. |
+| `recipe` | `bytes` | En NBT-sammensetning med feltene en oppskrift i en datapakke har. Resultatet er en hel gjenstandsstabel med hvilke som helst komponenter. En ingrediens kan være en sammensetning med `calcite:exact`, en liste med gjenstandsstabler, for bare å ta imot dem. Resultatet av en smioppskrift har også komponentene til gjenstanden den lages av, med mindre `calcite:copies` er usann. |
 
 Returnerer 0 når kallet lykkes.
 
@@ -208,7 +208,7 @@ Resultat: `bytes`. En NBT-sammensetning med `recipe`, ID-en til oppskriften, `re
 
 ## brew_mix_add
 
-Legger til en blanding for bryggestativer mens serveren kjører. Den bruker én av ingrediensen og gjør hver flaske den tar til resultatet. Blandinger kommer før oppskrifter, i rekkefølgen de ble lagt til, og er ikke i listen over oppskrifter. Den er der til en omstart, `brew_mix_remove` eller en omlasting av pluginene. `conflict` hvis det finnes en blanding med samme ID, og `bad_argument` hvis det ikke er en blanding.
+Legger til en blanding for bryggestativer mens serveren kjører. Den bruker én av ingrediensen og gjør hver flaske den tar til resultatet. Blandinger kommer før oppskrifter, den sist tillagte først. De er ikke i listen over oppskrifter, men `recipe_read` og `recipe_remove` tar ID-ene deres. Den er der til en omstart, `brew_mix_remove` eller en omlasting av pluginene. `conflict` hvis det finnes en blanding eller en oppskrift med samme ID, og `bad_argument` hvis det ikke er en blanding.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

@@ -448,11 +448,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## entity_death
 
-一个生物死亡。
+一个生物即将死亡。取消后它会以 `revive` 的生命值存活，且不掉落任何东西（在 Calcite 1.21 中添加）。此时击杀者已获得击杀归属，袭击者也已离开袭击。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 26 | 1.0 | region | 否 | `core` |
+| 26 | 1.0 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -464,6 +464,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 导致受害者死亡的伤害类型（如已知）。 可选。 |
 | `attacker` | [`handle:player`](README.md#handles) | 否 | 造成致命伤害的在线玩家（如已知）。获得击杀归属的玩家可能不同。 可选。 |
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
 
 ## entity_heal
 
@@ -853,11 +854,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 
 ## player_death
 
-玩家死亡，此时带有消失诅咒的物品已经消失，尚未掉落任何东西。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。其他战利品表不在 `drops` 中。
+玩家即将死亡，此时尚未通知任何人，也尚未掉落任何东西。取消后玩家会以 `revive` 的生命值存活，死亡的其他后果都不会发生（在 Calcite 1.21 中添加）。开启 `keepInventory`（或处于旁观模式）时，`drops` 为空且 `xp` 为 0。带有消失诅咒的物品和其他战利品表不在 `drops` 中。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 53 | 1.0 | region | 否 | `core` |
+| 53 | 1.0 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -870,6 +871,16 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | `bool` | 否 | 已知两个实体时，表示伤害是否由致因实体直接造成。 可选。 |
 | `killer` | [`handle:player`](README.md#handles) | 否 | 获得击杀归属的在线玩家（如有）。 可选。 |
 | `weapon` | `item` | 否 | 受害者死亡时获得击杀归属的玩家的武器快照。 可选。 |
+| `message` | `text` | 是 | 告知所有人并显示在死亡界面上的内容。省略时不通知任何人，界面也不显示原因。在 Calcite 1.21 中添加。 可选。 |
+| `screen_message` | `text` | 是 | 死亡界面显示的内容，代替 `message`。在 Calcite 1.21 中添加。 可选。 |
+| `show_messages` | `bool` | 是 | 是否显示 `message`。除非处理程序更改，否则以 `showDeathMessages` 为准。在 Calcite 1.21 中添加。 可选。 |
+| `keep_inventory` | `bool` | 是 | 是否保留携带的物品。除非处理程序更改，否则以 `keepInventory` 为准。`drops` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
+| `keep_level` | `bool` | 是 | 是否保留经验。除非处理程序更改，否则以 `keepInventory` 为准。`xp` 无论如何都会掉落。在 Calcite 1.21 中添加。 可选。 |
+| `keep_items` | `list:item` | 是 | 失去其他物品时仍保留的物品。请将它们从 `drops` 中移除，否则每件会变成两件。在 Calcite 1.21 中添加。 可选。 |
+| `respawn_xp` | `i32` | 是 | 重生时获得的经验点数，除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
+| `respawn_level` | `i32` | 是 | 重生时的等级（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
+| `respawn_total_xp` | `i32` | 是 | 重生时的总经验（加上 `respawn_xp` 之前），除非 `keep_level` 已开启。在 Calcite 1.21 中添加。 可选。 |
+| `revive` | `f32` | 是 | 取消死亡后剩余的生命值，大于 0 且不超过其最大生命值。省略时为最大生命值。在 Calcite 1.21 中添加。 可选。 |
 
 ## player_swing
 
@@ -3333,6 +3344,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用时的手。攻击时缺少此字段。 可选。 |
 | `at` | `vec3` | 否 | 点击的位置，相对于实体。攻击时缺少此字段。 可选。 |
 
+## mob_totem
+
+一个生物即将死亡，除非不死图腾救下它。无论它是否持有图腾都会触发，但图腾本来就救不了的情况除外，例如虚空和 `/kill`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 233 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 该生物。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 持有图腾的手。两只手都没有时省略。 可选。 |
+| `saves` | `bool` | 是 | 它是否存活，存活会消耗图腾。即使没有图腾，处理程序也可以救下它。 |
+
 ## player_join_place
 
 正在加入的玩家进入游戏的位置，在那里的区块加载之前触发。玩家此时还不在线，但可以通过句柄获得其名称和 UUID。热重启保留下来的玩家不会触发。
@@ -3418,6 +3443,237 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `minecart` | [`handle:entity`](README.md#handles) | 否 | 命令方块矿车。 可选。 |
 | `name` | `str` | 否 | 它显示的名称：自定义名称，或 `@`。 |
 | `command` | `str` | 是 | 写入的原始命令，开头可能有 `/`，也可能没有。 |
+
+## block_shear
+
+玩家即将对方块使用剪刀：雕刻南瓜、从蜂巢取下蜜脾，或阻止植物生长。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 280 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `item` | `item` | 否 | 剪刀。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着它的手。 |
+| `items` | `list:item` | 是 | 掉落的物品。 |
+
+## structure_locate
+
+服务器即将为命令、海豚或末影之眼寻找最近的结构。取消则什么都找不到。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 281 | 1.21 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `from` | `block_pos` | 否 | 从哪里开始寻找。 |
+| `structures` | `list:str` | 是 | 要寻找的结构，为 ID 列表。 |
+| `radius` | `i32` | 是 | 向外寻找的距离，以结构放置的单元格计，每格宽度为其 `spacing`。如果不更改，命令会继续寻找更远处。 |
+| `found` | `nbt` | 是 | 不经寻找直接采用的答案：`structure`，以及为三个整数的 `pos`。 可选。 |
+
+## difficulty_change
+
+难度已更改。每个世界各触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 282 | 1.21 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `difficulty` | `i32` | 否 | 难度：0 和平，1 简单，2 普通，3 困难。 |
+| `reason` | `str` | 否 | `command`、管理员自己菜单的 `player`，或 `plugin`。 |
+| `actor` | `nbt` | 否 | 更改者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## beacon_change
+
+玩家即将为信标给出的效果付费。取消会让信标和付费物品保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 283 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `pos` | `block_pos` | 否 | 信标。 |
+| `primary` | `str` | 是 | 第一个效果，例如 `minecraft:speed`，没有则为空。 |
+| `secondary` | `str` | 是 | 第二个效果，没有则为空。 |
+| `consume` | `bool` | 是 | 是否消耗付费物品。 |
+
+## raid_change
+
+袭击即将开始或加剧、派出了一波，或已结束。取消只对第一种情况有效，并且玩家会失去袭击之兆。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 284 | 1.21 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `what` | `str` | 否 | `trigger` 表示由玩家的袭击之兆触发，`wave` 表示一波，`finish` 表示已胜利或失败，`stop` 表示已结束并消失。 |
+| `raid` | `nbt` | 否 | 该袭击，格式与 `world_look` 的 `raids` 相同。 |
+| `reason` | `str` | 否 | 结束的原因：`peace`、`timeout`、`finished`、`unspawnable`、`not_in_village`，或因游戏规则的 `rule`。其他情况为空。 |
+| `actor` | `nbt` | 否 | 带有该预兆的玩家，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `raiders` | [`list:handle:entity`](README.md#handles) | 否 | 这一波的袭击者。 可选。 |
+| `leader` | [`handle:entity`](README.md#handles) | 否 | 其中举着旗帜的那一个。 可选。 |
+| `winners` | `nbt` | 否 | 获胜的玩家，为 UUID 列表，每个为四个整数。失败的袭击为空。 可选。 |
+
+## border_change
+
+命令或插件即将更改世界的边界，或边界已完成扩大或缩小。取消前两种会让它保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 285 | 1.21 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `what` | `str` | 否 | `size`、`center`，或完成时的 `finish`。 |
+| `was` | `f64` | 否 | 当前的宽度，或移动之前的宽度。 |
+| `size` | `f64` | 是 | 将变成的宽度，限制在 1 到 59999968 之间。 |
+| `ticks` | `i64` | 是 | 用多少刻完成，立即完成则为 0。 |
+| `from` | `vec3` | 否 | 当前的中心，`y` 为 0。 |
+| `to` | `vec3` | 是 | 将变成的中心。 |
+
+## beacon_effect
+
+信标即将给予玩家一个效果，每四秒一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 286 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 信标。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `effect` | `nbt` | 是 | 效果，格式与实体的保存数据相同：`id`、`amplifier`、`duration`、`ambient`、`show_particles` 和 `show_icon`。 |
+| `primary` | `bool` | 否 | 是否为信标的第一个效果，而非第二个。 |
+
+## anvil_damage
+
+铁砧即将因玩家的操作而磨损。取消会让它保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 287 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 铁砧。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `state` | `u32` | 是 | 将变成的运行时方块状态 ID。损坏时为空气。 |
+
+## target_hit
+
+投掷或射出的物体击中了标靶，标靶即将发出信号。取消则不发出信号。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 288 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 标靶。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 击中它的物体。 |
+| `side` | [`enum:Face`](types.md#face) | 否 | 被击中的面。 |
+| `signal` | `i32` | 是 | 信号强度，0 到 15。 |
+
+## vault_change
+
+宝库即将改变状态或展示另一个物品。取消会让它保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 289 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 宝库。 |
+| `what` | `str` | 否 | `state` 或 `display`。 |
+| `was` | `str` | 否 | 当前状态，例如 `inactive`。 |
+| `state` | `str` | 否 | 将变成的状态。 |
+| `item` | `item` | 是 | 即将展示的物品。 可选。 |
+| `actor` | `nbt` | 否 | 放入钥匙的玩家，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## block_loot
+
+宝库或试炼刷怪笼给出的战利品已抽取，即将出现。取消则什么都不会出现。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 290 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 方块。 |
+| `table` | `str` | 否 | 战利品表，例如 `minecraft:chests/trial_chambers/reward`。 |
+| `items` | `list:item` | 是 | 抽取的结果。 |
+| `actor` | `nbt` | 否 | 打开宝库的玩家，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## block_hears
+
+游戏事件到达了幽匿感测体、幽匿尖啸体、监守者或悦灵，且它们没有在处理其他事件。在检查中间是否有墙之前触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 291 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 感测体或尖啸体，或监守者、悦灵眼睛所在的方块。 |
+| `event` | `str` | 否 | 游戏事件，例如 `minecraft:step`。 |
+| `hears` | `bool` | 是 | 是否听到。 |
+| `actor` | `nbt` | 否 | 引发者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+
+## lock_check
+
+玩家即将打开可以上锁的方块，例如箱子、熔炉或信标。在检查锁和玩家手持物品之前触发，大箱子的每一半各触发一次。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 292 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 容器。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `item` | `item` | 是 | 有锁时，作为钥匙尝试的物品。 可选。 |
+| `result` | `i32` | 是 | 是否打开：0 由锁和钥匙决定，1 无论如何都打开，2 完全不打开。 |
+| `message` | `text` | 是 | 未打开时玩家收到的文本，可以没有。 可选。 |
+| `sound` | `str` | 是 | 此时玩家听到的声音，没有则为空。 |
+
+## egg_form
+
+第一条末影龙死亡时，龙蛋即将出现。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 293 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 位置。 |
+| `was` | `u32` | 否 | 当前的运行时方块状态 ID。 |
+| `state` | `u32` | 是 | 将变成的运行时方块状态 ID。 |
 
 ## brew_mix
 
