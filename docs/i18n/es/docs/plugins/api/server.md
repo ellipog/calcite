@@ -302,3 +302,21 @@ int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
 ```
 
 Resultado: `i32`. El número.
+
+## server_data_packs
+
+Los paquetes de datos que ha encontrado el servidor y cuáles están activados, como los tiene `/datapack list`. Un compound NBT con dos listas. `packs` tiene un compound por paquete, en el orden de sus ID: `id`; `title` y `description` como componentes de texto; `shown`, el texto con que lo muestra ese comando; `source` (`built_in`, `feature`, `world` o `plugin`); `compatibility` (`compatible`, `too_old`, `too_new` o `unknown`), y `features`, las características que necesita. `enabled` tiene los ID de los activados, en el orden en que se cargan. Para activar o desactivar uno, ejecuta `datapack` con `command_run_console`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 1.21 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `refresh` | `bool` | Si antes hay que volver a buscar paquetes, como hace `/datapack list`. Solo se puede en el ámbito del servidor; en los demás da `wrong_scope`. Un paquete que ya no está queda desactivado, y nada más cambia hasta la próxima recarga. |
+
+Resultado: `bytes`. Los paquetes, un compound NBT.

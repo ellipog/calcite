@@ -3211,3 +3211,17 @@ Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix
 | `ingredient` | `bool` | no | Si está en la casilla del ingrediente y no en una de las botellas. |
 | `item` | `item` | no | La pila. |
 | `takes` | `bool` | sí | Si la mezcla la acepta. Al principio es falso. |
+
+## custom_click
+
+Un cliente en juego hizo clic en un texto o en un botón de un diálogo cuyo clic es de tipo `custom`. El propio cliente envía el ID y los datos, así que ninguno prueba lo que se le mostró al jugador. No se avisa de los clics en diálogos virtuales, ni de los que envía un cliente mientras se configura, antes de que entre el jugador.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 310 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `id` | `str` | no | El ID del clic. |
+| `payload` | `nbt` | no | Lo que lleva el clic, una etiqueta de cualquier tipo. Los campos de un diálogo llegan como un compuesto. Opcional. |
