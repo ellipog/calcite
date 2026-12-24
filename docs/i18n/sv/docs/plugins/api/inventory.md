@@ -257,3 +257,23 @@ int32_t calcite_v1_player_item_lore(uint64_t ctx, uint64_t player, const uint8_t
 | `rows` | `bytes` | Ett NBT-compound från upp till 32 id:n med namnrymd till listor med upp till 16 ordagranna strängar, 256 UTF-8-byte per rad och 8192 byte totalt. En tom lista döljer beskrivningen. Tomma bytes rensar alla den här pluginens åsidosättningar för betraktaren. |
 
 Returnerar 0 vid framgång.
+
+## inventory_set_virtual_interactive
+
+Låter spelare flytta föremål i en virtuell meny som följs, under anropet som öppnar den. `put` och `take` har en bit för varje plats, den lägsta för plats 0: en plats kan ta emot föremål, lämna ut dem, göra båda delarna eller förbli låst som en knapp, vid varje klick som en kista godtar. Utan någon bit är det en meny med knappar, som utan det här anropet. `inventory_click` kommer fortfarande före ett klick och kan avbryta det. Därefter skickar `virtual_menu` `click` när föremålen har flyttats, även för ett klick som inte flyttade något, och `closed` med det som låg i platserna. De föremålen är pluginens, så den bör spara dem vid varje klick: när menyn stängs ges bara det markören håller tillbaka. `conflict` för en meny som inte följs, `unsupported` för ett städ, `bad_argument` för en bit efter den sista platsen, och `denied` för en annan plugins meny eller en som redan är öppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 425 | 1.25 | region, server, live | `virtual` | `virtual` | versionstålig |
+
+```c
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Inventariet som `inventory_open_virtual` returnerade. |
+| `put` | `u64` | Platserna som spelare får lägga föremål i. |
+| `take` | `u64` | Platserna som spelare får ta föremål ur. |
+
+Returnerar 0 vid framgång.

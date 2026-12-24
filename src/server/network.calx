@@ -1261,6 +1261,7 @@ fn valid_menu_input(slot: i32, button: i32, action: i32) -> bool {
 }
 
 struct OpenContainer {
+    // A plugin's virtual menu's that's told what becomes of it.
     tracked: VirtualMenu? = none
     id: i32
     opening: Opening
@@ -1292,6 +1293,13 @@ struct OpenContainer {
     // A loom's menu's patterns to pick from, by their names; the one picked is `selected`, its
     // sound's last game time `sounded` (CAL-338).
     patterns: List<String> = List<String>()
+}
+
+impl OpenContainer {
+    // Whether it's a plugin's virtual menu that players move items in.
+    fn moves_items(self) -> bool {
+        return if let view = self.tracked { view.interactive() } else { false }
+    }
 }
 
 // The 100 window IDs are shared by physical and virtual menus. A virtual
@@ -17035,6 +17043,9 @@ impl Network {
                 self.broadcast_system(message, Look.Quiet)
                 con.left_said = true
             }
+            // Its plugin has what a menu that items move in holds, and still runs.
+            let moves = if let open = con.player.container { open.moves_items() } else { false }
+            if moves { self.tracked_menu_gone(mut con) }
             self.put_conn(i, con)
         }
         for slot in 0..self.connections.len() {
@@ -24753,13 +24764,19 @@ impl Network {
         self.world.dims[d].fight = some(fight)
     }
 
+    // The seed the level `d` is generated with: the server's, or a world's own that a plugin made
+    // with one.
+    fn seed_of(self, d: usize) -> i64 {
+        return if let g = self.world.dims[d].gen { g.seed } else { self.world.seed }
+    }
+
     // The end crystals alive on the level `d`'s spikes, `updateCrystalCount` (D626): those whose
     // boxes meet each spike's top box, across it and the whole of any level's height, for the
     // world's seed, `getSpikesForLevel`, summed.
     fn crystals_alive(mut self, d: usize) -> i32 {
         let es = self.take_entities(d)
         var n = 0
-        for (x, z, radius) in spike_tops(self.world.seed) {
+        for (x, z, radius) in spike_tops(self.seed_of(d)) {
             let b = Aabb { min_x: f64(x - radius), min_y: LOWEST, min_z: f64(z - radius), max_x: f64(x + radius), max_y: HIGHEST, max_z: f64(z + radius) }
             n += es.list.crystals_in(b)
         }
@@ -24862,7 +24879,7 @@ impl Network {
             if not starts and not ends {
                 return
             }
-            let spikes = level_spikes(self.world.seed)
+            let spikes = level_spikes(self.seed_of(d))
             let index = usize.wrap(time / PILLAR_TICKS)
             if index < spikes.len() {
                 let s = spikes[index]
@@ -25069,7 +25086,7 @@ impl Network {
         if es.list.sender() != none {
             self.split_spikes.push((d, true))
         }
-        for (x, z, radius) in spike_tops(self.world.seed) {
+        for (x, z, radius) in spike_tops(self.seed_of(d)) {
             let b = Aabb { min_x: f64(x - radius), min_y: LOWEST, min_z: f64(z - radius), max_x: f64(x + radius), max_y: HIGHEST, max_z: f64(z + radius) }
             for (id, _) in es.list.crystals_found(b) {
                 if let c = es.list.lend_crystal(id) {
@@ -32543,7 +32560,7 @@ impl Network {
             min_y: self.world.dims[d].min_y,
             ominous_layers: self.ominous_layers(),
             sea_level: self.world.dims[d].sea_level,
-            seed: self.world.seed,
+            seed: self.seed_of(d),
             peaceful: peaceful,
             thundering: self.world.dims[d].weathered and self.world.dims[d].weather.thundering(),
             sky_darken: self.world.dims[d].sky_darken,
@@ -41803,22 +41820,32 @@ impl Network {
     }
 
     // A disconnected player has no live handle. A notification still identifies
-    // the view by UUID and may release its owner's bookkeeping.
-    fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32) {
+    // the view by UUID and may release its owner's bookkeeping. `held` is what a menu
+    // players can move items in had in its slots as it closed, which only its owner has now.
+    fn virtual_menu_gone(mut self, view: VirtualMenu, phase: u32, held: Shared<List<Tag?>>?) {
         let ok(input) = frame_event(menu_fields(view, phase)) else return
         if let d = mut self.driver.value {
-            _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, none)
+            _ = d.host.dispatch_virtual_menu(usize(view.owner), view.epoch, input, held)
         }
     }
 
-    fn virtual_menu_event(mut self, con: mut Connection, view: VirtualMenu, phase: u32, click: (i32, i32, i32)? = none) {
+    // Tells the plugin of a tracked menu that its player is leaving with it open. The menu stays in
+    // place for the normal save and drop path. Only the ownership record is retired here, before the
+    // player_quit callback.
+    fn tracked_menu_gone(mut self, con: mut Connection) {
+        if let open = mut con.player.container {
+            if let view = open.tracked.take() { self.virtual_menu_gone(view, VIRTUAL_MENU_PHASE_CLOSED, if view.interactive() { open.virtual_slots.copy() } else { none }) }
+        }
+    }
+
+    fn virtual_menu_event(mut self, con: mut Connection, view: VirtualMenu, phase: u32, click: (i32, i32, i32)?, held: Shared<List<Tag?>>?) {
         if not self.menu_owner_live(view) { return }
         if con.closing or con.gone or not player_alive(con) or con.player.awaiting or player_id(con) != view.uuid {
-            if click == none { self.virtual_menu_gone(view, phase) }
+            if click == none { self.virtual_menu_gone(view, phase, held) }
             return
         }
         var fields = menu_fields(view, phase)
-        var inventory: List<Tag?>? = none
+        var inventory: List<Tag?>? = if let top = held { some(top.value.copy()) } else { none }
         if let (slot, button, action) = click {
             let open = con.player.container else return
             let shown = open.tracked else return
@@ -41895,7 +41922,7 @@ impl Network {
             }
             let slot = self.plugin_slot(queued_open.player) else {
                 if let view = queued_open.tracked {
-                    if queued_open.op == VirtualMenuOp.Open { self.virtual_menu_gone(view, VIRTUAL_MENU_PHASE_REJECTED) }
+                    if queued_open.op == VirtualMenuOp.Open { self.virtual_menu_gone(view, VIRTUAL_MENU_PHASE_REJECTED, none) }
                 }
                 continue
             }
@@ -41924,7 +41951,7 @@ impl Network {
                         if active.view == view.view { phase = VIRTUAL_MENU_PHASE_OPENED }
                     }
                 }
-                self.virtual_menu_event(mut con, view, phase)
+                self.virtual_menu_event(mut con, view, phase, none, none)
             }
             self.put_conn(slot, con)
         }
@@ -42764,14 +42791,14 @@ impl Network {
             if let taken = self.driver.value.take() {
                 var driver = taken
                 driver.host.bindings.active_translators = active_translators
-                let swapped = driver.host.reloading() and driver.host.finish_reloads_with(mut self)
+                let swapped = driver.host.reloads_seen() and driver.host.finish_reloads_with(mut self)
                 driver.host.bindings.active_translators.clear()
                 self.driver.value = some(driver)
                 swapped
             } else { false }
         } else if let d = mut self.driver.value {
             d.host.bindings.active_translators = active_translators
-            let swapped = d.host.reloading() and d.host.finish_reloads()
+            let swapped = d.host.reloads_seen() and d.host.finish_reloads()
             d.host.bindings.active_translators.clear()
             swapped
         } else { false }
@@ -43812,11 +43839,11 @@ impl Network {
             self.link.diverged("unknown dynamic world lifecycle handle {handle.index()}")
             return
         }
-        let live = if self.link.replaying() { STATUS_OK }
+        let live = if self.link.replaying() { self.replay_flush(d) }
         else if self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
         else if self.dynamic_root == none { STATUS_IO_ERROR }
         else if not managed_anvil(join_path(self.dynamic_root.copy()!, self.dim_folder(d))) { STATUS_CONFLICT }
-        // Before the flush, whose work on the world a replay doesn't do where it stays open.
+        // Before the flush, as a replay takes a conflict for one that did nothing, `replay_flush`.
         else if op != WORLD_SNAPSHOT and not self.journal_alone() { STATUS_CONFLICT }
         else { self.flush_dynamic_world(d) }
         let outcome = if live == STATUS_OK { 0u8 }
@@ -43899,7 +43926,18 @@ impl Network {
     // in a replay too, which has no batch but has read the same (CAL-3074).
     fn save_before_unload(mut self, d: usize) -> i32 {
         self.read_before_pause()
-        return if self.link.replaying() { STATUS_OK } else { self.flush_dynamic_world(d) }
+        return if self.link.replaying() { self.replay_flush(d) } else { self.flush_dynamic_world(d) }
+    }
+
+    // What the recording's flush of the world `d` did to it, before what the flush came to is read: it waits for
+    // the entities it has to read, which the log then has before that (CAL-3194). Where it came to a conflict, or
+    // the world can't have what was asked, nothing had been done to the world. What this gives isn't used, as the
+    // log has the status that the plugin got.
+    fn replay_flush(mut self, d: usize) -> i32 {
+        if let outcome = self.link.next_flush_outcome() {
+            if outcome == 0 or outcome == 2 { self.flush_dynamic_level(d) }
+        }
+        return STATUS_OK
     }
 
     /// For a test: what an unload of the world `d` saves, and the status the plugin gets (CAL-3074).
@@ -43914,18 +43952,28 @@ impl Network {
         }
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
-        self.save_dimension(d)
-        self.levels[d].pump()
-        self.entity_drops(d)
-        self.levels[d].save_all_flush()
-        self.save_all_entity_chunks(d)
-        self.save_level()
-        self.journal_now()
+        self.flush_dynamic_level(d)
         let began = self.tick_waits.start()
         let written = self.saver_durable()
         self.tick_waits.end(WAIT_SAVES, began)
         if not written or not self.sync_level(d) { return STATUS_IO_ERROR }
         return STATUS_OK
+    }
+
+    // Hands all of the world `d` over to be saved, as a flush of every level does with each, `save`. A replay does
+    // the same, with nothing to write it.
+    fn flush_dynamic_level(mut self, d: usize) {
+        self.save_dimension(d)
+        self.levels[d].pump()
+        self.entity_drops(d)
+        let who = FLUSH_WAITS - i32.wrap(d)
+        self.light_waits_from_log(d, who)
+        self.levels[d].save_all_flush()
+        self.light_waits_back(d)
+        self.light_waits_taken(d, who, "as a plugin's world was saved")
+        self.save_all_entity_chunks(d)
+        self.save_level()
+        self.journal_now()
     }
 
     fn close_dynamic_world(mut self, d: usize) {
@@ -51095,7 +51143,11 @@ impl Network {
     // so the packet fails, `packet_failed`, and nothing's changed (CAL-1243).
     fn select_bundle_item(mut self, con: mut Connection, b: ServerboundSelectBundleItem) {
         if let open = con.player.container {
-            if open.virtual_slots != none { return }
+            if let top = open.virtual_slots {
+                // Nothing in a menu of buttons, and in one that items move in only the player's own: what
+                // its slots hold is the plugin's, which knows nothing of a selected item.
+                if not open.moves_items() or b.slot_id < i32.wrap(top.value.len()) { return }
+            }
         }
         let taken = self.items.take() else return
         var warned = List<String>()
@@ -51111,7 +51163,7 @@ impl Network {
                         con.player.inventory = slots.inv.copy()
                         if holds_own(kept.opening.kind) {
                             kept.held = slots.container.copy()
-                        } else {
+                        } else if kept.virtual_slots == none {
                             self.container_kept(mut con, kept.opening, slots.container.copy())
                         }
                     },
@@ -51970,7 +52022,8 @@ impl Network {
     fn container_slots(self, con: Connection) -> Slots {
         let open = con.player.container else return Slots { inv: con.player.inventory.copy() }
         if let top = open.virtual_slots {
-            return Slots { inv: con.player.inventory.copy(), container: top.value.copy(), kind: open.opening.kind }
+            let moves = if let view = open.tracked { some((view.put, view.take)) } else { none }
+            return Slots { inv: con.player.inventory.copy(), container: top.value.copy(), open: moves, kind: open.opening.kind }
         }
         let d = con.player.dim
         let held = if holds_own(open.opening.kind) {
@@ -53609,6 +53662,7 @@ impl Network {
         // Resend the view below if the click used an older state. Real menus
         // still handle the click before vanilla's state mismatch correction.
         let menu_view: VirtualMenu? = if let open = con.player.container { open.tracked } else { none }
+        let interactive_menu = if let view = menu_view { view.interactive() } else { false }
         let valid = not virtual_menu or (c.state_id == shown and valid_menu_input(slot, i32(c.button), c.input))
         if valid and self.plugins_listen(EVENT_INVENTORY_CLICK) {
             let slots = self.container_slots(con)
@@ -53635,20 +53689,23 @@ impl Network {
                     self.close_and_tell(mut con)
                     return true
                 }
-                self.virtual_menu_event(mut con, view, VIRTUAL_MENU_PHASE_CLICK, some((slot, i32(c.button), input)))
-                // An edit already sent the new slots. Never resync a replacement
-                // as though it were the menu the player clicked.
-                let edited = if let current = con.player.container {
-                    let after = current.tracked else return true
-                    current.id != id or current.state != shown or after.view != view.view
-                } else { return true }
-                if edited {
-                    if off_hand { self.send_off_hand(mut con) }
-                    return true
+                if not interactive_menu {
+                    self.virtual_menu_event(mut con, view, VIRTUAL_MENU_PHASE_CLICK, some((slot, i32(c.button), input)), none)
+                    // An edit already sent the new slots. Never resync a replacement
+                    // as though it were the menu the player clicked.
+                    let edited = if let current = con.player.container {
+                        let after = current.tracked else return true
+                        current.id != id or current.state != shown or after.view != view.view
+                    } else { return true }
+                    if edited {
+                        if off_hand { self.send_off_hand(mut con) }
+                        return true
+                    }
                 }
             }
         }
-        if cancelled or virtual_menu {
+        // Nothing moves by a click on what the menu held before, or its items would be taken twice.
+        if cancelled or not valid or (virtual_menu and not interactive_menu) {
             if let open = mut con.player.container {
                 open.menu.reset_quickcraft()
             }
@@ -53662,6 +53719,15 @@ impl Network {
         if menu_identity(con) != window or con.closing or con.gone or not self.container_valid(con) {
             self.send_unclicked(mut con)
             return true
+        }
+        if virtual_menu {
+            let same = if let still = con.player.container { still.state == shown and still.tracked == menu_view } else { false }
+            if not same or not player_alive(con) or con.player.awaiting or con.player.mode == GameType.Spectator {
+                // An edit has sent the new slots already.
+                if same { self.send_container(mut con) }
+                if off_hand { self.send_off_hand(mut con) }
+                return true
+            }
         }
         let who = clicker(con)
         self.ready_menu_maps(con)
@@ -53763,15 +53829,25 @@ impl Network {
             // `removeItem`'s `onBookItemRemove`, the lectern reset; else only `setChanged`.
             let gone = had_book and (slots.container.is_empty() or slots.container[0] == none)
             self.lectern_clicked(mut con, open.opening, gone, changed)
-        } else if changed {
+        } else if changed and not virtual_menu {
             self.container_changed(mut con, open.opening, slots.container)
         }
         // A furnace's input set, its cooking started again where it's another (CAL-336).
         for (old, stack) in inputs {
             self.furnace_input(con.player.dim, open.opening, old, stack)
         }
+        if virtual_menu {
+            // Kept before what's thrown out is told of, as a handler can read, edit or close the menu.
+            open.virtual_slots = some(Shared(slots.container.copy()))
+            if let tracking = mut open.tracked { tracking.revision += 1 }
+        }
         con.player.container = some(open)
         self.menu_effects(mut con, fx)
+        if virtual_menu and menu_identity(con) != window {
+            // What's open now, if anything is, has been sent as it opened.
+            self.send_unclicked(mut con)
+            return true
+        }
         // `AbstractContainerMenu.doClick`'s `QUICK_MOVE` loop on a merchant result slot runs
         // `MerchantResultSlot.onTake` -> `Villager.notifyTrade` -> `updateTrades` inside each
         // iteration, so newly unlocked level-up offers are visible to the next iteration
@@ -53866,6 +53942,14 @@ impl Network {
             }
         }
         if receipts.len() != 0 { self.completed_crafts(mut con, fx, receipts, 3, i32(c.button), input) }
+        if interactive_menu {
+            // Told last, with the slots, the cursor and the client all as the click left them, so its
+            // handler can edit the menu, close it or open another.
+            let now = if let still = con.player.container { still.tracked } else { none }
+            if let view = now {
+                if menu_identity(con) == window { self.virtual_menu_event(mut con, view, VIRTUAL_MENU_PHASE_CLICK, some((slot, i32(c.button), input)), none) }
+            }
+        }
         return true
     }
 
@@ -54331,14 +54415,23 @@ impl Network {
     // takes what the client was sent of the inventory, `transferState`, and is theirs again.
     fn remove_container(mut self, con: mut Connection) {
         let open = con.player.container.take() else return
-        if open.virtual_slots != none {
-            let size = open.virtual_slots!.value.len()
+        if let top = open.virtual_slots.copy() {
+            let moves = open.moves_items()
             var menu = open.menu
-            con.player.menu.set_carried_marked(menu.take_carried_marked())
-            con.player.menu.transfer_from(menu, size)
-            if not con.closing and player_alive(con) { self.send_inventory(mut con) }
-            else { self.close_inventory(mut con) }
-            if let view = open.tracked { self.virtual_menu_event(mut con, view, VIRTUAL_MENU_PHASE_CLOSED) }
+            let carried = menu.take_carried_marked()
+            con.player.menu.transfer_from(menu, top.value.len())
+            if con.player.removed and not con.player.removed_changing {
+                // The dead player's inventory is dropped by now, so what the cursor carries is as well.
+                if let c = carried { self.drop_item(mut con, c, false, true) }
+            } else {
+                con.player.menu.set_carried_marked(carried)
+                let playing = not con.closing and player_alive(con)
+                // A button menu leaves the cursor as it was. One that items move in gives back what it
+                // carries, as a chest does.
+                if moves or not playing { self.close_inventory(mut con) }
+                if playing { self.send_inventory(mut con) }
+            }
+            if let view = open.tracked { self.virtual_menu_event(mut con, view, VIRTUAL_MENU_PHASE_CLOSED, none, if moves { some(top) } else { none }) }
             return
         }
         if not self.items_ready() {
@@ -61979,14 +62072,28 @@ impl Network {
         return back
     }
 
-    // What `show` does of `what`, before the bursts it queued go off.
+    // What `show` does of `what`, before the bursts it queued go off. Each kind is in a group,
+    // a function of its own: a Windows debug build keeps a copy of the entities for each arm that
+    // hands them on, 1.4 MiB when all of them were in here (CAL-3183). It's inlined where the tick
+    // shows an entity's effects, so a release build copies them there no more often than before.
+    @inline
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
-            Shown.Shrieked(shown) => return self.shown_shrieked(es, d, shown),
-            Shown.SensorStep(shown) => return self.shown_sensor_step(es, d, shown),
-            Shown.GameEvent(shown) => return self.shown_game_event(es, d, shown),
+            Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
+            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
+            Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
+            Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
+            Shown.Fell(_) | Shown.Plate(_) | Shown.Tripwire(_) | Shown.Dripleaf(_) | Shown.Rail(_) | Shown.Pressed(_) | Shown.Door(_) | Shown.Shrieked(_) | Shown.SensorStep(_) | Shown.Hopper(_) | Shown.EggFall(_) | Shown.EggStep(_) | Shown.BrittleIce(_) | Shown.BrittleStep(_) | Shown.Snow(_) | Shown.Bubbles(_) | Shown.Honey(_) | Shown.Melted(_) | Shown.Doused(_) | Shown.Emptied(_) | Shown.Trampled(_) | Shown.PassedFall(_) | Shown.ChangedBlock | Shown.Waypoint(_) | Shown.Walls(_) | Shown.EquipLocated => return self.show_touch(es, d, id, what),
+            Shown.Grazed(_) | Shown.Lit(_) | Shown.Broke(_) | Shown.Cracked(_) | Shown.Opened(_) | Shown.ChestOpened(_) | Shown.ChestLoot(_) | Shown.ChestItems(_) | Shown.ChestSpilled(_) | Shown.Harvested(_) | Shown.Planted(_) | Shown.Placed(_) | Shown.Grew(_) | Shown.Grown(_) | Shown.Statue(_) | Shown.Hived(_) | Shown.Composted(_) | Shown.Bed(_) | Shown.Laid(_) | Shown.Destroyed(_) | Shown.WitherBroke(_) | Shown.Rang(_) | Shown.SnowTrail(_) | Shown.Bolt(_) | Shown.Woke(_) => return self.show_block(es, d, id, what),
+            Shown.Worn(_) | Shown.Wore(_) | Shown.ArmorWore(_) | Shown.ArmorWorn(_) | Shown.WolfWorn(_) | Shown.CartLoot(_) | Shown.CartTake(_) | Shown.Took(_) | Shown.Dropped(_) | Shown.Converted(_) | Shown.Merged(_) | Shown.SkeletonTrap(_) | Shown.Summoned(_) | Shown.CallGolem(_) | Shown.Wololo(_) | Shown.IronGolemGift(_) | Shown.Repriced | Shown.Offers(_) | Shown.Bred(_) | Shown.ShulkerSplit(_) | Shown.FoxBerries(_) | Shown.Tossed(_) | Shown.AllayDropped(_) | Shown.Flung(_) | Shown.Hunt(_) | Shown.Barter(_) | Shown.Picked(_) | Shown.Left(_) | Shown.Awarded(_) => return self.show_thing(es, d, id, what),
+            Shown.Dust(_) | Shown.Level(_) | Shown.Global(_) | Shown.Particle(_) | Shown.Vibration(_) | Shown.Spread(_) | Shown.Event(_) | Shown.EventOf(_) | Shown.GameEvent(_) | Shown.ReleasePoi(_) | Shown.Intersected(_) | Shown.Listening(_) | Shown.ListenerAt(_) | Shown.PoiTold(_) | Shown.Missing(_) | Shown.Warned(_) => return self.show_told(es, d, id, what),
+        }
+    }
+
+    // `show_one`'s group for what a mob's attack does, or a block that hurts as it falls.
+    fn show_fight(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
             Shown.FallingHurt(hurt) => return self.shown_falling_hurt(es, d, id, hurt),
-            Shown.Fell(fell) => return self.shown_fell(es, d, id, fell),
             Shown.Swung(shown) => return self.shown_swung(es, d, id, shown),
             Shown.Attack(hit) => return self.shown_attack(es, d, id, hit),
             Shown.Tongued(pull) => return shown_tongued(es, pull),
@@ -61997,34 +62104,30 @@ impl Network {
             Shown.Darkness(at) => return self.shown_darkness(es, d, id, at),
             Shown.SonicBoom(b) => return self.shown_sonic_boom(es, d, id, b),
             Shown.Ram(r) => return self.shown_ram(es, d, id, r),
-            Shown.Shot(hits, shot) => return self.shown_shot(es, d, id, hits, shot),
             Shown.Stabbed(stabs) => return self.shown_stabbed(es, d, id, stabs),
             Shown.Sting(s) => return self.shown_sting(es, d, id, s),
             Shown.CubeHit(cube) => return self.shown_cube_hit(es, d, id, cube),
             Shown.Beamed(b) => return self.shown_beamed(es, d, id, b),
             Shown.Fatigue(at) => return self.shown_fatigue(es, d, id, at),
             Shown.Breath(player) => return self.shown_breath(es, d, player),
-            Shown.Supported(shown) => return self.shown_supported(es, d, id, shown),
-            Shown.Grace(player) => return self.shown_grace(es, d, id, player),
             Shown.Blinded(target) => return self.shown_blinded(es, d, id, target),
-            Shown.Exploded(c) => return self.shown_exploded(es, d, id, c),
-            Shown.BarProgress(p) => return self.shown_bar_progress(es, d, id, p),
-            Shown.Blasted(c) => return self.shown_blasted(es, d, id, c),
-            Shown.Removed(r) => return self.shown_removed(es, d, id, r),
             Shown.Beaten(beats) => return self.shown_beaten(es, d, id, beats),
-            Shown.Breathed(shown) => return self.shown_breathed(es, d, id, shown),
-            Shown.Quenched(cloud_id) => return self.shown_quenched(es, d, cloud_id),
-            Shown.DragonSeen(progress) => return self.shown_dragon_seen(es, d, id, progress),
-            Shown.DragonKilled => {
-                // `EnderDragonFight.setDragonKilled` (D627), its level's blocks changed with the
-                // entities given back, the items what it broke drops added then.
+            Shown.Fanged(b) => return self.shown_fanged(es, d, b),
+            Shown.Fangs(shown) => return self.shown_fangs(es, d, id, shown),
+            Shown.Roared => {
                 self.send_level_events(d)
-                self.put_entities(d, es)
-                self.dragon_killed(d)
-                self.make_drops(d)
-                self.send_level_events(d)
-                return self.take_entities(d)
+                return self.ravager_roar(es, d, id)
             },
+            Shown.Ravaged(leaves) => return self.shown_ravaged(es, d, id, leaves),
+            Shown.Damaged(kind) => return self.shown_damaged(es, d, id, kind),
+            _ => panic("show_fight was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for what's shot or thrown, and what it does where it lands.
+    fn show_shot(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Shot(hits, shot) => return self.shown_shot(es, d, id, hits, shot),
             Shown.FireballShot(shown) => return self.shown_fireball_shot(es, d, shown),
             Shown.HitAsk(target, pos) => return self.shown_hit_ask(es, d, id, target, pos),
             Shown.Struck(struck) => return self.shown_struck(es, d, id, struck),
@@ -62044,17 +62147,63 @@ impl Network {
             Shown.CrossbowShot(shot) => return self.shown_crossbow_shot(es, d, shot),
             Shown.Hurled(thrown) => return self.shown_hurled(es, d, thrown),
             Shown.FireballFired(shot) => return self.shown_fireball_fired(es, d, shot),
-            Shown.Dust(dust) => self.levels[d].fall_dust(dust.state, dust.x, dust.y, dust.z, dust.count),
-            Shown.Level((kind, x, y, z, data)) => self.levels[d].mob_level_event(kind, x, y, z, data),
-            Shown.Global((kind, x, y, z, data)) => self.levels[d].mob_global_event(kind, x, y, z, data),
-            Shown.Awarded(shown) => return self.shown_awarded(es, d, shown),
-            Shown.Particle(p) => self.levels[d].send_particle(p.particle.copy(), p.x, p.y, p.z),
-            Shown.Vibration((x, y, z, offset, ticks)) => self.levels[d].send_entity_vibration(x, y, z, id, offset, ticks),
-            Shown.Spread(s) => return self.shown_spread(es, d, s),
-            Shown.Event(event) => return self.shown_event(es, d, id, event),
-            Shown.EventOf(shown) => return self.shown_event_of(es, d, shown),
-            Shown.Leashed(holder) => return self.shown_leashed(es, d, id, holder),
             Shown.Redirected(shown) => return self.shown_redirected(es, d, shown),
+            Shown.Firework(shown) => return self.shown_firework(es, d, shown),
+            Shown.Spat(t) => return self.shown_spat(es, d, t),
+            _ => panic("show_shot was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for explosions, deaths and what comes of them, the dragon's fight, raids, and
+    // a dolphin's grace.
+    fn show_death(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Supported(shown) => return self.shown_supported(es, d, id, shown),
+            Shown.Grace(player) => return self.shown_grace(es, d, id, player),
+            Shown.Exploded(c) => return self.shown_exploded(es, d, id, c),
+            Shown.BarProgress(p) => return self.shown_bar_progress(es, d, id, p),
+            Shown.Blasted(c) => return self.shown_blasted(es, d, id, c),
+            Shown.Removed(r) => return self.shown_removed(es, d, id, r),
+            Shown.Breathed(shown) => return self.shown_breathed(es, d, id, shown),
+            Shown.Quenched(cloud_id) => return self.shown_quenched(es, d, cloud_id),
+            Shown.DragonSeen(progress) => return self.shown_dragon_seen(es, d, id, progress),
+            Shown.DragonKilled => {
+                // `EnderDragonFight.setDragonKilled` (D627), its level's blocks changed with the
+                // entities given back, the items what it broke drops added then.
+                self.send_level_events(d)
+                self.put_entities(d, es)
+                self.dragon_killed(d)
+                self.make_drops(d)
+                self.send_level_events(d)
+                return self.take_entities(d)
+            },
+            Shown.Raided(shown) => return self.shown_raided(es, d, id, shown),
+            Shown.RaidRecruit(b) => return self.shown_raid_recruit(es, d, id, b),
+            Shown.Shattered(shown) => return self.shown_shattered(es, d, id, shown),
+            Shown.Check => {
+                self.send_level_events(d)
+                return self.check_hanging(es, d, id)
+            },
+            Shown.Infested(fish) => return self.shown_infested(es, d, fish),
+            Shown.Reinforce(t) => return self.shown_reinforce(es, d, id, t),
+            Shown.Omen(due) => return self.shown_omen(es, d, due),
+            Shown.Murdered(who) => return self.shown_murdered(es, d, id, who),
+            Shown.Split(s) => return self.shown_split(es, d, s),
+            Shown.RaidHurt(shown) => return self.shown_raid_hurt(es, d, id, shown),
+            Shown.RaidJoin(shown) => return self.shown_raid_join(es, d, id, shown),
+            Shown.RaidLeader(shown) => return self.shown_raid_leader(es, d, id, shown),
+            Shown.Died(death) => return self.shown_died(es, d, id, death),
+            Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
+            Shown.Spilled(s) => return self.shown_spilled(es, d, s),
+            Shown.Survived(s) => return self.shown_survived(es, d, s),
+            _ => panic("show_death was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for riding, leashes, carts, and its way to another place.
+    fn show_ride(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Leashed(holder) => return self.shown_leashed(es, d, id, holder),
             Shown.KnotLeft(knot) => return self.shown_knot_left(es, d, id, knot),
             Shown.PushBroken(knot) => return self.shown_push_broken(es, d, id, knot),
             Shown.Knotted(at) => return self.shown_knotted(es, d, id, at),
@@ -62107,17 +62256,6 @@ impl Network {
                 self.player_got_off_vehicle(d, id, rider)
                 return self.take_entities(d)
             },
-            Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
-            Shown.Raided(shown) => return self.shown_raided(es, d, id, shown),
-            Shown.RaidRecruit(b) => return self.shown_raid_recruit(es, d, id, b),
-            Shown.Grazed(g) => return self.shown_grazed(es, d, g),
-            Shown.Lit(shown) => return self.shown_lit(es, d, shown),
-            Shown.Plate(shown) => return self.shown_plate(es, d, shown),
-            Shown.Tripwire(shown) => return self.shown_tripwire(es, d, shown),
-            Shown.Dripleaf(shown) => return self.shown_dripleaf(es, d, shown),
-            Shown.Rail(shown) => return self.shown_rail(es, d, shown),
-            Shown.Pressed(shown) => return self.shown_pressed(es, d, shown),
-            Shown.Hopper(shown) => return self.shown_hopper(es, d, id, shown),
             Shown.CartSpawner => {
                 // A spawner minecart's spawner's tick (CAL-388), the level's entities back for it
                 // meanwhile.
@@ -62135,118 +62273,6 @@ impl Network {
                 return self.take_entities(d)
             },
             Shown.CartPull(shown) => return self.shown_cart_pull(es, d, id, shown),
-            Shown.CartLoot(at) => return self.shown_cart_loot(es, d, id, at),
-            Shown.CartTake(at) => return self.shown_cart_take(es, d, id, at),
-            Shown.Shattered(shown) => return self.shown_shattered(es, d, id, shown),
-            Shown.Waypoint(shown) => return self.shown_waypoint(es, d, id, shown),
-            Shown.Walls(boxes) => return self.shown_walls(es, d, id, boxes),
-            Shown.Took(shown) => return self.shown_took(es, d, id, shown),
-            Shown.Door(shown) => return self.shown_door(es, d, id, shown),
-            Shown.Firework(shown) => return self.shown_firework(es, d, shown),
-            Shown.Check => {
-                self.send_level_events(d)
-                return self.check_hanging(es, d, id)
-            },
-            Shown.Infested(fish) => return self.shown_infested(es, d, fish),
-            Shown.Reinforce(t) => return self.shown_reinforce(es, d, id, t),
-            Shown.ShulkerSplit(shown) => return self.shown_shulker_split(es, d, shown),
-            Shown.Rang(shown) => return self.shown_rang(es, d, id, shown),
-            Shown.ChestOpened(shown) => return self.shown_chest_opened(es, d, id, shown),
-            Shown.ChestLoot(shown) => return self.shown_chest_loot(es, d, id, shown),
-            Shown.ChestItems(shown) => return self.shown_chest_items(es, d, id, shown),
-            Shown.Opened(shown) => return self.shown_opened(es, d, id, shown),
-            Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
-            Shown.Broke(shown) => return self.shown_broke(es, d, shown),
-            Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
-            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
-            Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
-            Shown.EquipLocated => return self.shown_equip_located(es, d, id),
-            Shown.EggFall(shown) => return self.shown_egg_fall(es, d, id, shown),
-            // A snowflake of powder snow it moved in, where its level's random drew one (D698).
-            Shown.Snow(shown) => return self.shown_snow(es, d, shown),
-            // The top of a bubble column it went into, its splashes and bubbles where its level's
-            // random drew them (D700).
-            Shown.Bubbles(((x, y, z), drawn)) => self.levels[d].bubble_particles(x, y, z, drawn),
-            // A honey block it slid down, its slide heard where its level's random drew it and it
-            // isn't silent, and its entity event, 53, where it drew that (D699).
-            Shown.Honey(shown) => return self.shown_honey(es, d, id, shown),
-            // Powder snow it burnt in, melted where mob griefing lets it and it may interact
-            // there, `mayInteract`, a projectile as its owner lets it (D698).
-            Shown.Melted(shown) => return self.shown_melted(es, d, id, shown),
-            Shown.Doused(shown) => return self.shown_doused(es, d, id, shown),
-            Shown.Emptied(shown) => return self.shown_emptied(es, d, shown),
-            Shown.ChestSpilled(spilled) => return self.shown_chest_spilled(es, d, spilled),
-            Shown.Dropped(shown) => return self.shown_dropped(es, d, shown),
-            Shown.EggStep(shown) => return self.shown_egg_step(es, d, id, shown),
-            Shown.BrittleIce(shown) => return self.shown_brittle_ice(es, d, id, shown),
-            Shown.Harvested(shown) => return self.shown_harvested(es, d, id, shown),
-            Shown.Planted(shown) => return self.shown_planted(es, d, shown),
-            Shown.Placed(shown) => return self.shown_placed(es, d, id, shown),
-            Shown.Grew(shown) => return self.shown_grew(es, d, shown),
-            Shown.Grown(shown) => return self.shown_grown(es, d, shown),
-            Shown.Converted(shown) => return self.shown_converted(es, d, id, shown),
-            Shown.Merged(shown) => return self.shown_merged(es, d, shown),
-            Shown.Statue(shown) => return self.shown_statue(es, d, shown),
-            Shown.Hived(shown) => return self.shown_hived(es, d, id, shown),
-            Shown.Fanged(b) => return self.shown_fanged(es, d, b),
-            Shown.Bolt(due) => return self.shown_bolt(es, d, due),
-            Shown.Omen(due) => return self.shown_omen(es, d, due),
-            Shown.Fangs(shown) => return self.shown_fangs(es, d, id, shown),
-            Shown.SkeletonTrap(pushes) => return self.shown_skeleton_trap(es, d, id, pushes),
-            Shown.Summoned(shown) => return self.shown_summoned(es, d, id, shown),
-            Shown.CallGolem(shown) => return self.shown_call_golem(es, d, id, shown),
-            Shown.SnowTrail(spots) => return self.shown_snow_trail(es, d, id, spots),
-            Shown.Wololo(sheep) => return self.shown_wololo(es, d, sheep),
-            Shown.ReleasePoi((dimension, at, kinds, told)) => self.release_poi_in(dimension, at, kinds, told),
-            // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
-            Shown.Intersected(met) => self.debug_intersections_of(d, met),
-            // Its listeners registered again as its move put it in another section, after what
-            // came before, `DynamicGameEventListener.move` (CAL-613).
-            Shown.Listening(radii) => return self.shown_listening(es, d, id, radii),
-            // Where its listeners hear from after its own move, for the game events it made after
-            // it (CAL-858).
-            Shown.ListenerAt(at) => self.levels[d].listener_at(id, at),
-            // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
-            // (CAL-604).
-            Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
-            Shown.IronGolemGift(golem) => return self.shown_iron_golem_gift(es, d, golem),
-            Shown.Murdered(who) => return self.shown_murdered(es, d, id, who),
-            Shown.Roared => {
-                self.send_level_events(d)
-                return self.ravager_roar(es, d, id)
-            },
-            Shown.Ravaged(leaves) => return self.shown_ravaged(es, d, id, leaves),
-            Shown.Destroyed(shown) => return self.shown_destroyed(es, d, id, shown),
-            Shown.WitherBroke(shown) => return self.shown_wither_broke(es, d, id, shown),
-            Shown.Woke(shown) => return self.shown_woke(es, d, id, shown),
-            Shown.Repriced => {
-                self.send_level_events(d)
-                return self.repriced_for(es, d, id)
-            },
-            Shown.Offers(shown) => return self.shown_offers(es, d, id, shown),
-            Shown.Left(shown) => return self.shown_left(es, d, id, shown),
-            Shown.Bred(b) => return self.shown_bred(es, d, id, b),
-            Shown.Split(s) => return self.shown_split(es, d, s),
-            Shown.RaidHurt(shown) => return self.shown_raid_hurt(es, d, id, shown),
-            Shown.RaidJoin(shown) => return self.shown_raid_join(es, d, id, shown),
-            Shown.RaidLeader(shown) => return self.shown_raid_leader(es, d, id, shown),
-            Shown.Damaged(kind) => return self.shown_damaged(es, d, id, kind),
-            Shown.Missing(m) => self.levels[d].unimplemented(m),
-            Shown.Warned(m) => self.logs.push(Entry.warn(m.copy())),
-            Shown.Died(death) => return self.shown_died(es, d, id, death),
-            Shown.Wore(shown) => return self.shown_wore(es, d, id, shown),
-            Shown.ArmorWore(shown) => return self.shown_armor_wore(es, d, id, shown),
-            Shown.ArmorWorn(shown) => return self.shown_armor_worn(es, d, id, shown),
-            Shown.WolfWorn(shown) => return self.shown_wolf_worn(es, d, id, shown),
-            Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
-            Shown.Spilled(s) => return self.shown_spilled(es, d, s),
-            Shown.Survived(s) => return self.shown_survived(es, d, s),
-            Shown.Spat(t) => return self.shown_spat(es, d, t),
-            Shown.FoxBerries(shown) => return self.shown_fox_berries(es, d, id, shown),
-            Shown.Tossed(t) => return self.shown_tossed(es, d, t),
-            Shown.AllayDropped(shown) => return self.shown_allay_dropped(es, d, shown),
-            Shown.Flung(t) => return self.shown_flung(es, d, t),
-            Shown.Hunt(h) => return self.shown_hunt(es, d, h),
             Shown.Mount(v) => return self.shown_mount(es, d, id, v),
             Shown.Boarded(shown) => return self.shown_boarded(es, d, id, shown),
             Shown.Dismount(_) => return self.shown_dismount(es, d, id),
@@ -62274,13 +62300,7 @@ impl Network {
                 return self.seat_in(all, d)
             },
             Shown.PeekPush(push) => return self.shown_peek_push(es, d, id, push),
-            Shown.BrittleStep(shown) => return self.shown_brittle_ice(es, d, id, shown),
             Shown.Unride(from) => return self.shown_unride(es, d, id, from),
-            Shown.Barter(b) => return self.shown_barter(es, d, id, b),
-            Shown.Bed(shown) => return self.shown_bed(es, d, shown),
-            Shown.Composted(shown) => return self.shown_composted(es, d, shown),
-            Shown.Picked(shown) => return self.shown_picked(es, d, id, shown),
-            Shown.Laid(laid) => return self.shown_laid(es, d, id, laid),
             Shown.Travel(way) => return self.shown_travel(es, d, id, way),
             // An end gateway it went into, whose cooldown begins (D594).
             Shown.Gateway(g) => return self.shown_gateway(es, d, g),
@@ -62291,6 +62311,151 @@ impl Network {
             // the End with the world's spawn in it (CAL-687), `teleportSameDimension`:
             // `moved_within`.
             Shown.Moved(m) => return self.moved_within(es, d, m),
+            _ => panic("show_ride was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for what comes of where it is: what the blocks it's in, on or falls to do,
+    // the ones a dragon flies into, its waypoint, and its enchantments that depend on the place.
+    fn show_touch(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Shrieked(shown) => return self.shown_shrieked(es, d, shown),
+            Shown.SensorStep(shown) => return self.shown_sensor_step(es, d, shown),
+            Shown.Fell(fell) => return self.shown_fell(es, d, id, fell),
+            Shown.Plate(shown) => return self.shown_plate(es, d, shown),
+            Shown.Tripwire(shown) => return self.shown_tripwire(es, d, shown),
+            Shown.Dripleaf(shown) => return self.shown_dripleaf(es, d, shown),
+            Shown.Rail(shown) => return self.shown_rail(es, d, shown),
+            Shown.Pressed(shown) => return self.shown_pressed(es, d, shown),
+            Shown.Hopper(shown) => return self.shown_hopper(es, d, id, shown),
+            Shown.Waypoint(shown) => return self.shown_waypoint(es, d, id, shown),
+            Shown.Walls(boxes) => return self.shown_walls(es, d, id, boxes),
+            Shown.Door(shown) => return self.shown_door(es, d, id, shown),
+            Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
+            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
+            Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
+            Shown.EquipLocated => return self.shown_equip_located(es, d, id),
+            Shown.EggFall(shown) => return self.shown_egg_fall(es, d, id, shown),
+            // A snowflake of powder snow it moved in, where its level's random drew one (D698).
+            Shown.Snow(shown) => return self.shown_snow(es, d, shown),
+            // The top of a bubble column it went into, its splashes and bubbles where its level's
+            // random drew them (D700).
+            Shown.Bubbles(((x, y, z), drawn)) => self.levels[d].bubble_particles(x, y, z, drawn),
+            // A honey block it slid down, its slide heard where its level's random drew it and it
+            // isn't silent, and its entity event, 53, where it drew that (D699).
+            Shown.Honey(shown) => return self.shown_honey(es, d, id, shown),
+            // Powder snow it burnt in, melted where mob griefing lets it and it may interact
+            // there, `mayInteract`, a projectile as its owner lets it (D698).
+            Shown.Melted(shown) => return self.shown_melted(es, d, id, shown),
+            Shown.Doused(shown) => return self.shown_doused(es, d, id, shown),
+            Shown.Emptied(shown) => return self.shown_emptied(es, d, shown),
+            Shown.EggStep(shown) => return self.shown_egg_step(es, d, id, shown),
+            Shown.BrittleIce(shown) => return self.shown_brittle_ice(es, d, id, shown),
+            Shown.BrittleStep(shown) => return self.shown_brittle_ice(es, d, id, shown),
+            _ => panic("show_touch was given what another group shows"),
+        }
+        return es
+    }
+
+    // `show_one`'s group for what it does to a block, or to what a block holds.
+    fn show_block(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Grazed(g) => return self.shown_grazed(es, d, g),
+            Shown.Lit(shown) => return self.shown_lit(es, d, shown),
+            Shown.Rang(shown) => return self.shown_rang(es, d, id, shown),
+            Shown.ChestOpened(shown) => return self.shown_chest_opened(es, d, id, shown),
+            Shown.ChestLoot(shown) => return self.shown_chest_loot(es, d, id, shown),
+            Shown.ChestItems(shown) => return self.shown_chest_items(es, d, id, shown),
+            Shown.Opened(shown) => return self.shown_opened(es, d, id, shown),
+            Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
+            Shown.Broke(shown) => return self.shown_broke(es, d, shown),
+            Shown.ChestSpilled(spilled) => return self.shown_chest_spilled(es, d, spilled),
+            Shown.Harvested(shown) => return self.shown_harvested(es, d, id, shown),
+            Shown.Planted(shown) => return self.shown_planted(es, d, shown),
+            Shown.Placed(shown) => return self.shown_placed(es, d, id, shown),
+            Shown.Grew(shown) => return self.shown_grew(es, d, shown),
+            Shown.Grown(shown) => return self.shown_grown(es, d, shown),
+            Shown.Statue(shown) => return self.shown_statue(es, d, shown),
+            Shown.Hived(shown) => return self.shown_hived(es, d, id, shown),
+            Shown.Bolt(due) => return self.shown_bolt(es, d, due),
+            Shown.SnowTrail(spots) => return self.shown_snow_trail(es, d, id, spots),
+            Shown.Destroyed(shown) => return self.shown_destroyed(es, d, id, shown),
+            Shown.WitherBroke(shown) => return self.shown_wither_broke(es, d, id, shown),
+            Shown.Woke(shown) => return self.shown_woke(es, d, id, shown),
+            Shown.Bed(shown) => return self.shown_bed(es, d, shown),
+            Shown.Composted(shown) => return self.shown_composted(es, d, shown),
+            Shown.Laid(laid) => return self.shown_laid(es, d, id, laid),
+            _ => panic("show_block was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for items it wears, takes or drops, trades, and mobs that come of it.
+    fn show_thing(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Awarded(shown) => return self.shown_awarded(es, d, shown),
+            Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
+            Shown.CartLoot(at) => return self.shown_cart_loot(es, d, id, at),
+            Shown.CartTake(at) => return self.shown_cart_take(es, d, id, at),
+            Shown.Took(shown) => return self.shown_took(es, d, id, shown),
+            Shown.ShulkerSplit(shown) => return self.shown_shulker_split(es, d, shown),
+            Shown.Dropped(shown) => return self.shown_dropped(es, d, shown),
+            Shown.Converted(shown) => return self.shown_converted(es, d, id, shown),
+            Shown.Merged(shown) => return self.shown_merged(es, d, shown),
+            Shown.SkeletonTrap(pushes) => return self.shown_skeleton_trap(es, d, id, pushes),
+            Shown.Summoned(shown) => return self.shown_summoned(es, d, id, shown),
+            Shown.CallGolem(shown) => return self.shown_call_golem(es, d, id, shown),
+            Shown.Wololo(sheep) => return self.shown_wololo(es, d, sheep),
+            Shown.IronGolemGift(golem) => return self.shown_iron_golem_gift(es, d, golem),
+            Shown.Repriced => {
+                self.send_level_events(d)
+                return self.repriced_for(es, d, id)
+            },
+            Shown.Offers(shown) => return self.shown_offers(es, d, id, shown),
+            Shown.Left(shown) => return self.shown_left(es, d, id, shown),
+            Shown.Bred(b) => return self.shown_bred(es, d, id, b),
+            Shown.Wore(shown) => return self.shown_wore(es, d, id, shown),
+            Shown.ArmorWore(shown) => return self.shown_armor_wore(es, d, id, shown),
+            Shown.ArmorWorn(shown) => return self.shown_armor_worn(es, d, id, shown),
+            Shown.WolfWorn(shown) => return self.shown_wolf_worn(es, d, id, shown),
+            Shown.FoxBerries(shown) => return self.shown_fox_berries(es, d, id, shown),
+            Shown.Tossed(t) => return self.shown_tossed(es, d, t),
+            Shown.AllayDropped(shown) => return self.shown_allay_dropped(es, d, shown),
+            Shown.Flung(t) => return self.shown_flung(es, d, t),
+            Shown.Hunt(h) => return self.shown_hunt(es, d, h),
+            Shown.Barter(b) => return self.shown_barter(es, d, id, b),
+            Shown.Picked(shown) => return self.shown_picked(es, d, id, shown),
+            _ => panic("show_thing was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for what's only sent, heard, told or logged, and for a point of interest
+    // let go.
+    fn show_told(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.GameEvent(shown) => return self.shown_game_event(es, d, shown),
+            Shown.Dust(dust) => self.levels[d].fall_dust(dust.state, dust.x, dust.y, dust.z, dust.count),
+            Shown.Level((kind, x, y, z, data)) => self.levels[d].mob_level_event(kind, x, y, z, data),
+            Shown.Global((kind, x, y, z, data)) => self.levels[d].mob_global_event(kind, x, y, z, data),
+            Shown.Particle(p) => self.levels[d].send_particle(p.particle.copy(), p.x, p.y, p.z),
+            Shown.Vibration((x, y, z, offset, ticks)) => self.levels[d].send_entity_vibration(x, y, z, id, offset, ticks),
+            Shown.Spread(s) => return self.shown_spread(es, d, s),
+            Shown.Event(event) => return self.shown_event(es, d, id, event),
+            Shown.EventOf(shown) => return self.shown_event_of(es, d, shown),
+            Shown.ReleasePoi((dimension, at, kinds, told)) => self.release_poi_in(dimension, at, kinds, told),
+            // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
+            Shown.Intersected(met) => self.debug_intersections_of(d, met),
+            // Its listeners registered again as its move put it in another section, after what
+            // came before, `DynamicGameEventListener.move` (CAL-613).
+            Shown.Listening(radii) => return self.shown_listening(es, d, id, radii),
+            // Where its listeners hear from after its own move, for the game events it made after
+            // it (CAL-858).
+            Shown.ListenerAt(at) => self.levels[d].listener_at(id, at),
+            // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
+            // (CAL-604).
+            Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
+            Shown.Missing(m) => self.levels[d].unimplemented(m),
+            Shown.Warned(m) => self.logs.push(Entry.warn(m.copy())),
+            _ => panic("show_told was given what another group shows"),
         }
         return es
     }
@@ -70779,7 +70944,7 @@ impl Network {
             return kept.copy()
         }
         let low = BlockPos { x: mth_floor(f64(f32.nearest(x) / 30.0f32)), y: mth_floor(f64(f32.nearest(y) / 20.0f32)), z: mth_floor(f64(f32.nearest(z) / 30.0f32)) }.pack()
-        let seed = self.world.seed + low
+        let seed = self.seed_of(d) + low
         let rolled = self.roll_entity_loot(d, omened.ominous_items.copy(), LootParams {}, seed)
         var out = List<(Tag, i32)>()
         for s in rolled {
@@ -93648,7 +93813,7 @@ impl Network {
         maker.seeds = self.lend_seeds()
         maker.lf = self.living_facts.take()
         maker.facts = self.mob_facts.take()
-        let seed = self.world.seed
+        let seed = self.seed_of(d)
         let top = self.world.dims[d].min_y + self.world.dims[d].height - 1
         let ceiling = self.world.dims[d].ceiling
         var factory_modern: AnyPositional? = none
@@ -116394,8 +116559,8 @@ impl Network {
         let who = CLOSING_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
         self.levels[d].close_chunks(drains)
-        // One world unloaded by itself was saved first, which waited for light where a replay, that
-        // saves nothing, doesn't. Nobody sees its light again, so those waits aren't kept.
+        // One world unloaded by itself was saved just before, `flush_dynamic_level`, whose waits for light
+        // are recorded. Nobody sees its light again, so what it waits for here isn't kept.
         if self.unloading_world == some(d) and self.levels[d].light_to_wait.is_empty() and self.levels[d].forget_light_waited() { return }
         self.light_waits_taken(d, who, "as the server stopped")
     }
@@ -131376,6 +131541,12 @@ impl Network {
         names.extend(self.users.names())
         var shared = List<String>()
         for f in snap.run.settings { shared.push(String(f.name)) }
+        // Those of plugins' worlds too, which `/seed` tells there.
+        var seeds = [self.world.seed].to_list()
+        for d in 0usize..self.world.dims.len() {
+            let its = self.seed_of(d)
+            if not seeds.contains(its) { seeds.push(its) }
+        }
         let stamp = file_stamp(self.clock)
         self.diag_runs.push((ask.source, ask.owner, ask.full, Writing.start(DiagJob {
             folder: self.access.server_folder(),
@@ -131383,7 +131554,7 @@ impl Network {
             parts: self.diag_parts(snap, stamp),
             profile: profile,
             names: names,
-            seeds: [self.world.seed],
+            seeds: seeds,
             shared: shared,
             at: self.clock,
             uptime_ms: self.now / 1000000,
@@ -135277,10 +135448,10 @@ impl Network {
         return count
     }
 
-    // `seed` as `SeedCommand` runs it (CAL-165): the world's seed, green, in brackets, copied when
-    // clicked, `copyOnClickText`, told to the source alone; its low 32 bits returned.
+    // `seed` as `SeedCommand` runs it (CAL-165): the seed of the source's level, green, in brackets,
+    // copied when clicked, `copyOnClickText`, told to the source alone; its low 32 bits returned.
     fn seed_command(mut self, source: Source) -> i32 {
-        let seed = self.world.seed
+        let seed = self.seed_of(source.dim)
         let text = "{seed}"
         var shown = Component.literal(text.copy()).colored(String("green"))
         shown.style.click_event = some(ClickEvent.CopyToClipboard(text.copy()))
@@ -165638,11 +165809,7 @@ impl Network {
     }
 
     fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
-        // Keep the menu in place for the normal save and drop path. Only the
-        // ownership record is retired here, before the player_quit callback.
-        if let open = mut con.player.container {
-            if let view = open.tracked.take() { self.virtual_menu_gone(view, VIRTUAL_MENU_PHASE_CLOSED) }
-        }
+        self.tracked_menu_gone(mut con)
         self.drop_rank(mut con)
         con.mining_origin = none
         self.settle_player_batches(plugin_player(con), none, "offline")
@@ -181666,6 +181833,19 @@ impl Network {
         }
     }
 
+    // Closes the menus of plugin `plugin`'s that items move in, as it may be about to be reloaded: only
+    // the instance that opened them is told what they held.
+    fn interactive_menus_close(mut self, plugin: u32) {
+        for slot in self.by_joining() {
+            if not self.playing(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            let view = if let open = con.player.container { open.tracked } else { none }
+            let theirs = if let v = view { v.owner == plugin and v.interactive() } else { false }
+            if theirs and not con.closing and not con.gone { self.close_and_tell(mut con) }
+            self.put_conn(slot, con)
+        }
+    }
+
     // Closes the menus an earlier live instance of plugin `plugin` opened, which the new one
     // doesn't know.
     fn live_menus_shut(mut self, plugin: u32) {
@@ -182208,7 +182388,9 @@ impl Network {
     // stop does, so their new versions' find all of it. What that sets off waits for those, or for
     // the old one, started again, where its new version is refused.
     fn live_reloading(mut self) {
-        let due = if let d = mut self.driver.value { if d.host.reloading() { d.host.reloads_due() } else { return } } else { return }
+        let ready = if let d = mut self.driver.value { if d.host.reloading() { d.host.reloads_ready() } else { return } } else { return }
+        for p in ready { self.interactive_menus_close(p) }
+        let due = if let d = mut self.driver.value { if d.host.reloads_seen() { d.host.reloads_due() } else { return } } else { return }
         self.live_forget()
         for p in due {
             if not self.live_on.contains(p) { continue }
@@ -182806,7 +182988,7 @@ impl Network {
         let (rain, thunder) = (self.world.dims[d].weather.rain_level(), self.world.dims[d].weather.thunder_level())
         out.game_time = self.world.game_time
         out.day_time = clocks.total_ticks(self.world.dims[d].default_clock)
-        out.seed = if let g = self.world.dims[d].gen { g.seed } else { self.world.seed }
+        out.seed = self.seed_of(d)
         out.rain = rain
         out.thunder = thunder
         out.min_y = self.world.dims[d].min_y
