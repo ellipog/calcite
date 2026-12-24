@@ -792,7 +792,7 @@ Um plugin com `whole_world` alcança nos dois os blocos e entidades de todos os 
 
 `"block_act"` e `"block_crack"` rodam no orçamento do tick na região do bloco. `"block_can_build"` dispara sempre que alguém tenta colocar um bloco, antes de `"block_place"`, e com `allowed` um manipulador pode deixá-lo onde o servidor diz que não cabe, ou o contrário. `"block_crack"` chega várias vezes enquanto um bloco é minerado, então faça pouco nele. `"spawn_change"` roda na instância global depois que o ponto mudou de lugar.
 
-`"world_load"` e `"world_unload"` rodam na instância global com o orçamento de tick do servidor, quando a chamada que abriu ou fechou o mundo termina, também para o plugin que fez isso. Eles disparam para os mundos que os plugins abrem e fecham enquanto o servidor funciona, não para os do próprio servidor quando ele inicia e para. Em `"world_unload"` o mundo não existe mais, então use `name`: `world` só diz qual identificador ele tinha.
+`"world_load"` e `"world_unload"` rodam na instância global com o orçamento de tick do servidor, quando a chamada que abriu ou fechou o mundo termina, também para o plugin que fez isso. Eles disparam para os mundos que os plugins abrem e fecham enquanto o servidor funciona, não para os do próprio servidor quando ele inicia e para. Para um mundo fechado antes que `"world_load"` pudesse disparar, nenhum dos dois dispara. Em `"world_unload"` o mundo não existe mais, então use `name`: `world` só diz qual identificador ele tinha.
 
 `/weather` altera o clima compartilhado e informa o Overworld. Se for cancelado, o comando falha sem mensagem de sucesso e `execute store success` grava `0`. Se um handler trocar tempo limpo com duração definida por chuva ou trovão, o novo clima usa a duração solicitada.
 

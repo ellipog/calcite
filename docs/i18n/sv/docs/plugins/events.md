@@ -792,7 +792,7 @@ Ett plugin med `whole_world` når blocken och entiteterna i alla världar, och s
 
 `"block_act"` och `"block_crack"` körs på tickbudgeten i blockets region. `"block_can_build"` utlöses varje gång någon försöker placera ett block, före `"block_place"`, och med `allowed` kan en hanterare låta det stå där servern säger att det inte får plats, eller tvärtom. `"block_crack"` kommer flera gånger medan ett block huggs, så gör lite i den. `"spawn_change"` körs i den globala instansen när punkten har flyttats.
 
-`"world_load"` och `"world_unload"` körs i den globala instansen på serverns tickbudget, när anropet som öppnade eller stängde världen är över, även för pluginen som gjorde det. De utlöses för världar som plugins öppnar och stänger medan servern kör, inte för serverns egna när den startar och stannar. I `"world_unload"` är världen borta, så gå efter `name`: `world` säger bara vilket handtag den hade.
+`"world_load"` och `"world_unload"` körs i den globala instansen på serverns tickbudget, när anropet som öppnade eller stängde världen är över, även för pluginen som gjorde det. De utlöses för världar som plugins öppnar och stänger medan servern kör, inte för serverns egna när den startar och stannar. För en värld som stängs igen innan `"world_load"` hann utlösas utlöses ingen av dem. I `"world_unload"` är världen borta, så gå efter `name`: `world` säger bara vilket handtag den hade.
 
 `/weather` ändrar det delade vädret och rapporterar Övervärlden. Att avbryta det får kommandot att misslyckas utan meddelande om framgång, och `execute store success` lagrar `0`. Om en hanterare ändrar ett tidsbestämt uppehåll till regn eller åska använder det nya vädret den begärda varaktigheten.
 
