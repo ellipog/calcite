@@ -3187,6 +3187,20 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 | `info` | `nbt` | não | O que `menu_info` diz do menu. |
 | `reason` | `str` | não | Por que fecha, como em `container_close`. |
 
+## player_op_change
+
+O nível de operador de um jogador online é outro, seja qual for a causa. O servidor esqueceu o que lhe responderam sobre as permissões dele, e o que um handler disser com `player_set_permissions` vale para os comandos enviados a ele agora e para ele ser avisado ou não do comando que mudou o nível. Se a chamada de um plugin executou esse comando, o evento chega quando a chamada termina.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 215 | 1.24 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `old_level` | `i32` | não | O nível que ele tinha, 0 se nenhum. |
+| `new_level` | `i32` | não | O nível que ele tem agora, 0 se nenhum. |
+
 ## entity_act
 
 Uma criatura, um jogador ou outra entidade está prestes a fazer algo ou acabou de começar. `act` diz o quê, e o guia de eventos lista todos com o que os outros campos significam. Cancelar impede que aconteça.

@@ -3187,6 +3187,20 @@ Menyn en spelare har öppen är på väg att stängas, med allt kvar på platser
 | `info` | `nbt` | nej | Det `menu_info` säger om menyn. |
 | `reason` | `str` | nej | Varför den stängs, som i `container_close`. |
 
+## player_op_change
+
+Operatörsnivån för en spelare som är online är en annan, vad som än ändrade den. Servern har glömt det den fått svar på om spelarens behörigheter, och det en hanterare säger med `player_set_permissions` gäller för kommandona som spelaren skickas nu och för om spelaren får höra om kommandot som gjorde det. Om ett anrop från en plugin körde kommandot kommer det här när anropet är över.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 215 | 1.24 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `old_level` | `i32` | nej | Nivån spelaren hade, 0 för ingen. |
+| `new_level` | `i32` | nej | Nivån spelaren har nu, 0 för ingen. |
+
 ## entity_act
 
 En mobb, en spelare eller en annan entitet ska just göra något eller har precis börjat. `act` säger vad, och guiden om händelser listar alla med vad de andra fälten betyder. Avbryter du händer det inte.

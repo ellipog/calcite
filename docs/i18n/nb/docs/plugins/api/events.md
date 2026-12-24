@@ -3187,6 +3187,20 @@ Menyen en spiller har åpen, er i ferd med å lukkes, med alt fortsatt i plassen
 | `info` | `nbt` | nei | Det `menu_info` sier om menyen. |
 | `reason` | `str` | nei | Hvorfor den lukkes, som i `container_close`. |
 
+## player_op_change
+
+Operatørnivået til en pålogget spiller er et annet, uansett hva som endret det. Serveren har glemt det den har fått svar på om tillatelsene til spilleren, og det en handler sier med `player_set_permissions`, gjelder for kommandoene spilleren får tilsendt nå, og for om spilleren får høre om kommandoen som gjorde det. Hvis et kall fra en plugin kjørte kommandoen, kommer dette når kallet er over.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 215 | 1.24 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `old_level` | `i32` | nei | Nivået spilleren hadde, 0 for ingen. |
+| `new_level` | `i32` | nei | Nivået spilleren har nå, 0 for ingen. |
+
 ## entity_act
 
 En mob, en spiller eller en annen entitet skal til å gjøre noe eller har nettopp begynt. `act` sier hva, og guiden om hendelser har en liste med hva de andre feltene betyr for hver av dem. Avbryter du, skjer det ikke.

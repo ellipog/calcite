@@ -3187,6 +3187,20 @@ The menu a player has open is about to close, with everything still in its slots
 | `info` | `nbt` | no | What `menu_info` says of the menu. |
 | `reason` | `str` | no | Why it closes, as in `container_close`. |
 
+## player_op_change
+
+The operator level of a player who's online is another one, whatever changed it. The server has forgotten what it was answered about their permissions, and what a handler says with `player_set_permissions` counts for the commands they're sent now and for whether they hear of the command that did it. If a plugin's call ran that command, this comes once the call is over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 215 | 1.24 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old_level` | `i32` | no | The level they had, 0 for none. |
+| `new_level` | `i32` | no | The level they have now, 0 for none. |
+
 ## entity_act
 
 A mob, a player or another entity is about to do something, or has just begun. `act` says what, and the events guide lists every act with what the other fields mean. Cancelling keeps it from happening.
