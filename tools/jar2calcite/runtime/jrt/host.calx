@@ -8,7 +8,7 @@ import jrt.bags.{Bag}
 import jrt.block_host.{BlockHost}
 import jrt.block_table.{FULL_COLLISION}
 import jrt.tile_items.{items_of, with_items}
-import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo}
+import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
 import jrt.waits.{HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
 import std.nbt.{Tag, parse_snbt}
@@ -101,6 +101,13 @@ pub struct Host {
     pub terrain_given: List<(u64, String, i32, i32, i32)> = []
     pub terrain_made: List<(u64, List<u8>, List<u8>, bool)> = []
     pub biome_names: List<String> = ["minecraft:plains", "minecraft:desert", "minecraft:forest"]
+    /// The structure templates there are, and what changes beside any that's placed.
+    pub templates: LinkedMap<String, Tag> = LinkedMap()
+    pub template_beside: List<i32> = []
+    /// What each loot table gives, whoever asks.
+    pub loot: LinkedMap<String, Tag> = LinkedMap()
+    /// The maps' parts, as `3 view`.
+    pub maps: LinkedMap<String, Tag> = LinkedMap()
     pub permissions: Map<String, Granted> = Map()
     /// The commands the plugin told the server about.
     pub commands: List<String> = []
@@ -1323,6 +1330,98 @@ impl Host {
         }
         let log = self.blocks.table().value.parse("minecraft:oak_log") ?? 0
         return some([x, y, z, log, x, y + 1, z, log])
+    }
+
+    /// A structure template as its file has it: one of the game's, a data pack's or the world's `generated`
+    /// folder. `none` where there isn't one.
+    pub fn template_read(self, name: String) -> Tag? {
+        return if let t = self.templates.find(name) { some(t.copy()) } else { none }
+    }
+
+    /// What a template would set at a place, as the function `template_look` has it, or `none` for one that
+    /// makes no sense. Here a block only turns with its place, and all of them are kept.
+    pub fn template_look(mut self, id: String, template: Tag) -> Tag? {
+        self.done.push("template {id} {template.to_snbt()}")
+        let IntArray(at) = template.get("pos") ?? Tag.End else return none
+        let IntArray(size) = template.get("size") ?? Tag.End else return none
+        let IntArray(states) = template.get("states") ?? Tag.End else return none
+        let turn = (template.get("rotation") ?? Tag.End).as_str() ?? "none"
+        let flip = (template.get("mirror") ?? Tag.End).as_str() ?? "none"
+        let last = turned_spot((size[0] - 1, size[1] - 1, size[2] - 1), turn, flip)
+        let from = (at[0] + last.0.min(0), at[1], at[2] + last.2.min(0))
+        let wide = last.0.abs() + 1
+        let deep = last.2.abs() + 1
+        var out: List<i32> = []
+        for _ in 0..states.len() { out.push(-1) }
+        for (n, state) in states.enumerate() {
+            let i = i32.wrap(n)
+            let p = turned_spot((i % size[0], i / (size[0] * size[2]), i / size[0] % size[2]), turn, flip)
+            out[usize.wrap((p.1 * deep + at[2] + p.2 - from.2) * wide + at[0] + p.0 - from.0)] = state
+        }
+        var data: List<Tag> = []
+        if let List(all) = template.get("data") ?? Tag.End {
+            for one in all {
+                let i = i32.wrap((one.get("at") ?? Tag.End).as_int() ?? 0)
+                let p = turned_spot((i % size[0], i / (size[0] * size[2]), i / size[0] % size[2]), turn, flip)
+                var m: LinkedMap<String, Tag> = LinkedMap()
+                m.insert("pos", Tag.IntArray([at[0] + p.0, at[1] + p.1, at[2] + p.2]))
+                m.insert("data", one.get("data") ?? Tag.End)
+                data.push(Tag.Compound(m))
+            }
+        }
+        var entities: List<Tag> = []
+        if (template.get("with_entities") ?? Tag.End).as_bool() ?? true {
+            if let List(all) = template.get("entities") ?? Tag.End {
+                for one in all {
+                    let Compound(had) = one.get("data") ?? Tag.End else continue
+                    let List(pos) = one.get("pos") ?? Tag.End else continue
+                    var m = had.copy()
+                    m.insert("Pos", Tag.List([Tag.Double((pos[0].as_float() ?? 0.0) + f64(at[0])), Tag.Double((pos[1].as_float() ?? 0.0) + f64(at[1])), Tag.Double((pos[2].as_float() ?? 0.0) + f64(at[2]))]))
+                    entities.push(Tag.Compound(m))
+                }
+            }
+        }
+        var all: LinkedMap<String, Tag> = LinkedMap()
+        all.insert("placed", Tag.Byte(1))
+        all.insert("from", Tag.IntArray([from.0, from.1, from.2]))
+        all.insert("size", Tag.IntArray([wide, size[1], deep]))
+        all.insert("states", Tag.IntArray(out))
+        all.insert("beside", Tag.IntArray(self.template_beside.copy()))
+        all.insert("data", Tag.List(data))
+        all.insert("entities", Tag.List(entities))
+        all.insert("random", Tag.Long(((template.get("seed") ?? Tag.End).as_int() ?? 0) ^ 0x5DEECE66D))
+        return some(Tag.Compound(all))
+    }
+
+    /// What a loot table gives, as the function `loot_look` has it. Here it's what the test put there.
+    pub fn loot_look(mut self, id: String, roll: Tag) -> Tag? {
+        self.done.push("loot {id} {roll.to_snbt()}")
+        let name = (roll.get("table") ?? Tag.End).as_str() ?? ""
+        return if let t = self.loot.find(name) { some(t.copy()) } else { none }
+    }
+
+    /// A map: its `view` or its `picture`, as the function `map_look` has them.
+    pub fn map_look(self, map: i32, part: String) -> Tag? {
+        return if let t = self.maps.find("{map} {part}") { some(t.copy()) } else { none }
+    }
+
+    /// Makes or changes a map, as the function `map_change` has it. Gives the map's number.
+    pub fn map_change(mut self, act: Tag) -> i32? {
+        self.done.push("map {act.to_snbt()}")
+        let what = (act.get("act") ?? Tag.End).as_str() ?? ""
+        var map = i32.wrap((act.get("map") ?? Tag.End).as_int() ?? -1)
+        if what == "make" {
+            map = i32.wrap(self.maps.len())
+            self.maps.insert("{map} view", Tag.Compound(LinkedMap()))
+        }
+        let Compound(had) = self.maps.find("{map} view")?.copy() ?? Tag.End else return none
+        let Compound(given) = act else return none
+        var now = had
+        for (k, v) in given {
+            if k != "act" and k != "map" { now.insert(k.copy(), v.copy()) }
+        }
+        self.maps.insert("{map} view", Tag.Compound(now))
+        return some(map)
     }
 
     /// Plays a sound to everyone near a place.
