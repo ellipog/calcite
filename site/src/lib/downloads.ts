@@ -34,6 +34,11 @@ export function isNightlyTag(tag: string): boolean {
 	return tag === 'nightly' || DATED_NIGHTLY_RE.test(tag);
 }
 
+// The version of a release of Calcite, `1.0.0` for the tag `v1.0.0`, or null for any other tag.
+export function releaseVersion(tag: string): string | null {
+	return /^v((?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3}))$/.exec(tag)?.[1] ?? null;
+}
+
 export function parseVersionFromRelease(tag: string, title: string, nightly: Nightly | null): string | null {
 	if (nightly?.minecraft) return nightly.minecraft;
 	const legacy = /^nightly-(\d+\.\d+(?:\.\d+)?)$/.exec(tag);
@@ -91,11 +96,13 @@ export interface Nightly {
 	plugin_api?: string;
 	protocol?: number;
 	wasmtime_version?: string;
-	kind?: 'nightly' | 'maintenance' | 'custom';
+	kind?: 'nightly' | 'maintenance' | 'release' | 'custom';
 	minecraft?: string;
 	branch?: string;
 	commit: string;
 	committed: string;
+	// When the newest commit on main that's in the build was made.
+	base?: string;
 	calx: string;
 	calx_release?: string | null;
 	built: string;
@@ -110,7 +117,7 @@ export interface ReleaseBuild {
 	tag: string;
 	title: string;
 	minecraft: string;
-	kind: 'nightly' | 'maintenance';
+	kind: 'nightly' | 'maintenance' | 'release';
 	publishedAt: string;
 	committedDate: string;
 	htmlUrl: string;
