@@ -1163,7 +1163,7 @@ Indica si un jugador ya ha estado en este servidor, conectado o no: tiene datos 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 282 | 1.20 | net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ El nivel de operador de un jugador, esté conectado o no.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | ninguna | `core` | independiente de la versión del protocolo |
+| 296 | 1.20 | region, global, net, server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);

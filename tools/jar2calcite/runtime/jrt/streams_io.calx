@@ -12,10 +12,11 @@ import jrt.lang.{print_object as log_print}
 import jrt.object.{text_of}
 import jrt.throwable.{init_cause, stack_text}
 import jrt.vm.{Vm}
+import jrt.inflate.{adler_on}
 import jrt.packing.{packing}
 import jrt.waits.{CHAR_FRAME, DRAIN_FRAME, EACH_BYTE_FRAME, FILL_FRAME, PART_FRAME, SKIP_FRAME, TRANSFER_FRAME, UTF_FRAME}
 import std.text.mutf8.{decode as decode_mutf8, encode as encode_mutf8}
-import std.zlib.{Error as ZlibError, Format, compress, decompress}
+import std.zlib.{Error as ZlibError, Format, compress, crc32_range, decompress}
 
 // `java.io`'s streams, readers and writers, and `java.util.zip`'s.
 //
@@ -50,6 +51,10 @@ const PACKER: usize = 1
 // An output stream's numbers.
 const OUT_CLOSED: usize = 0
 const COUNT: usize = 1
+/// Of one that compresses: 1 if a flush gives what's come so far and 2 once one did, and then that's checksum and size.
+const FLUSHES: usize = 2
+const SUM: usize = 3
+const SIZE: usize = 4
 // A writer's numbers.
 const W_CLOSED: usize = 0
 const AUTO_FLUSH: usize = 1
@@ -1754,14 +1759,76 @@ pub fn packer_init_sized(vm: mut Vm, this: Ref, inner: Ref, packer: Ref, size: i
     try packer_init(mut vm, this, inner, packer)
 }
 
-//@ java/util/zip/GZIPOutputStream.<init>(Ljava/io/OutputStream;I)V
-pub fn gzip_init_sized(vm: mut Vm, this: Ref, inner: Ref, _size: i32) ! Thrown {
-    try deflater_init(mut vm, this, inner)
+//@ java/util/zip/DeflaterOutputStream.<init>(Ljava/io/OutputStream;Ljava/util/zip/Deflater;IZ)V
+pub fn packer_init_flushing(vm: mut Vm, this: Ref, inner: Ref, packer: Ref, size: i32, flushes: bool) ! Thrown {
+    try packer_init_sized(mut vm, this, inner, packer, size)
+    vm.put_i(this, FLUSHES, if flushes { 1 } else { 0 })
 }
 
+//@ java/util/zip/DeflaterOutputStream.<init>(Ljava/io/OutputStream;Ljava/util/zip/Deflater;Z)V
+pub fn packer_init_flushing_unsized(vm: mut Vm, this: Ref, inner: Ref, packer: Ref, flushes: bool) ! Thrown {
+    try packer_init_flushing(mut vm, this, inner, packer, 512, flushes)
+}
+
+//@ java/util/zip/GZIPOutputStream.<init>(Ljava/io/OutputStream;I)V
+pub fn gzip_init_sized(vm: mut Vm, this: Ref, inner: Ref, size: i32) ! Thrown {
+    try gzip_init_flushing(mut vm, this, inner, size, false)
+}
+
+//@ java/util/zip/DeflaterOutputStream.<init>(Ljava/io/OutputStream;Z)V
 //@ java/util/zip/GZIPOutputStream.<init>(Ljava/io/OutputStream;Z)V
-pub fn gzip_init_sync(vm: mut Vm, this: Ref, inner: Ref, _sync: bool) ! Thrown {
+pub fn deflater_init_flushing(vm: mut Vm, this: Ref, inner: Ref, flushes: bool) ! Thrown {
+    try gzip_init_flushing(mut vm, this, inner, 512, flushes)
+}
+
+//@ java/util/zip/GZIPOutputStream.<init>(Ljava/io/OutputStream;IZ)V
+pub fn gzip_init_flushing(vm: mut Vm, this: Ref, inner: Ref, size: i32, flushes: bool) ! Thrown {
+    if size <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "buffer size <= 0")
+    }
     try deflater_init(mut vm, this, inner)
+    vm.put_i(this, FLUSHES, if flushes { 1 } else { 0 })
+}
+
+// What's come so far, for a stream that gives it at a flush. It ends at a whole byte with the stream still open, which
+// blocks that aren't compressed do.
+fn give_so_far(vm: mut Vm, this: Ref, inner: Ref) ! Thrown {
+    let plain = unsigned(release_bytes(mut vm, this))
+    var out: List<u8> = []
+    if vm.peek_i(this, FLUSHES) == 1 {
+        vm.put_i(this, FLUSHES, 2)
+        let (format, level) = try format_of(vm, this)
+        let empty = compress([], format, level)
+        // What each format begins with.
+        out = empty[..if format == Format.Gzip { 10 } else if format == Format.Zlib { 2 } else { 0 }].copy()
+        vm.put_l(this, SUM, if format == Format.Zlib { 1 } else { 0 })
+    } else if plain.is_empty() {
+        return
+    }
+    try note_sum(mut vm, this, plain)
+    var at: usize = 0
+    while at < plain.len() {
+        let n = (plain.len() - at).min(65535)
+        out.extend([0, u8.wrap(n), u8.wrap(n >> 8), u8.wrap(~n), u8.wrap(~n >> 8)])
+        out.extend(plain[at..at + n])
+        at += n
+    }
+    out.extend([0, 0, 0, 0xFF, 0xFF])
+    try put_bytes(mut vm, inner, signed(out))
+}
+
+fn format_of(vm: Vm, this: Ref) -> (Format, u32) ! Thrown {
+    let (own_format, level) = packing(vm, vm.peek_r(this, PACKER))
+    return (if vm.is_a(this, GZIPOUTPUT_STREAM) { Format.Gzip } else { own_format }, level)
+}
+
+fn note_sum(vm: mut Vm, this: Ref, plain: List<u8>) ! Thrown {
+    let (format, _) = try format_of(vm, this)
+    let had = u32.wrap(vm.peek_l(this, SUM))
+    let sum = if format == Format.Gzip { crc32_range(plain, 0, plain.len(), had) } else { adler_on(had, plain, 0) }
+    vm.put_l(this, SUM, i64(sum))
+    let size = vm.peek_l(this, SIZE)
+    vm.put_l(this, SIZE, size + i64.wrap(plain.len()))
 }
 
 //@ java/io/FilterOutputStream.flush()V
@@ -1774,6 +1841,9 @@ pub fn flush_through(vm: mut Vm, this: Ref) ! Thrown {
             try put_bytes(mut vm, inner, held)
         }
     }
+    if vm.is_a(this, DEFLATER_OUTPUT_STREAM) and vm.peek_i(this, FLUSHES) != 0 and vm.peek_l(this, OUT_CLOSED) == 0 {
+        try give_so_far(mut vm, this, inner)
+    }
     try (vm.hooks.flush)(mut vm, inner)
 }
 
@@ -1784,9 +1854,24 @@ pub fn finish(vm: mut Vm, this: Ref) ! Thrown {
     }
     vm.put_l(this, OUT_CLOSED, 1)
     let plain = unsigned(release_bytes(mut vm, this))
-    let (own_format, level) = packing(vm, vm.peek_r(this, PACKER))
-    let format = if vm.is_a(this, GZIPOUTPUT_STREAM) { Format.Gzip } else { own_format }
+    let (format, level) = try format_of(vm, this)
     let inner = vm.peek_r(this, INNER)
+    if vm.peek_i(this, FLUSHES) == 2 {
+        // It has begun, so this is the rest of it and what each format ends with.
+        try note_sum(mut vm, this, plain)
+        var out = compress(plain, Format.Raw, level)
+        let sum = u32.wrap(vm.peek_l(this, SUM))
+        if format == Format.Gzip {
+            let size = u32.wrap(vm.peek_l(this, SIZE))
+            for n in [sum, size] {
+                out.extend([u8.wrap(n), u8.wrap(n >> 8), u8.wrap(n >> 16), u8.wrap(n >> 24)])
+            }
+        } else if format == Format.Zlib {
+            out.extend([u8.wrap(sum >> 24), u8.wrap(sum >> 16), u8.wrap(sum >> 8), u8.wrap(sum)])
+        }
+        try put_bytes(mut vm, inner, signed(out))
+        return
+    }
     try put_bytes(mut vm, inner, signed(compress(plain, format, level)))
 }
 
@@ -1807,7 +1892,7 @@ pub fn close_through_out(vm: mut Vm, this: Ref) ! Thrown {
     let inner = vm.peek_r(this, INNER)
     // What's behind it is closed even when the last of it can't be written.
     if let err(e) = (vm.hooks.flush)(mut vm, this) {
-        if e == Thrown.Waiting {
+        if e.passes() {
             fail e
         }
         if let err(_) = (vm.hooks.close)(mut vm, inner) {
@@ -2244,7 +2329,7 @@ pub fn close_writer(vm: mut Vm, this: Ref) ! Thrown {
     vm.put_l(this, W_CLOSED, 1)
     let inner = vm.peek_r(this, INNER)
     if let err(e) = send_held(mut vm, this) {
-        if e == Thrown.Waiting {
+        if e.passes() {
             fail e
         }
         if let err(_) = (vm.hooks.close)(mut vm, inner) {

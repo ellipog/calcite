@@ -81,8 +81,13 @@ struct Entry {
     phase: Phase
 }
 
+// The worlds opened while the call that asked waited are numbered from here (CAL-2839). A call that
+// asks for one at the barrier is told its number before the barrier gives it, so those stay apart.
+const AT_ONCE: u64 = 0x80000000
+
 pub struct WorldOpens {
     entries: List<Entry> = []
+    at_once: List<Entry> = []
     named: Set<String> = Set<String>()
 }
 
@@ -101,22 +106,56 @@ impl WorldOpens {
 
     pub fn request(mut self, name: Identifier, settings: own List<u8>) -> OpenRequest? {
         let seq = self.next_sequence()
-        if seq > 0xffffffff or self.contains(name) { return none }
+        if seq >= AT_ONCE or self.contains(name) { return none }
         self.named.insert(name.to_string())
         self.entries.push(Entry { name: name.copy(), phase: Phase.Pending })
         return some(OpenRequest { sequence: seq, handle: WorldOpens.handle(seq), name: name.copy(), settings: settings })
     }
 
-    fn index(self, handle: AbiHandle) -> usize? {
+    /// Notes that a request a call made fails as it's to be registered, since another call opened a
+    /// world of that name before it ended. It keeps the number the call was told.
+    pub fn refuse(mut self, name: Identifier) {
+        self.entries.push(Entry { name: name.copy(), phase: Phase.Failed })
+    }
+
+    /// The number of the next world opened while its call waits; none once they're used up.
+    pub fn next_at_once(self) -> u64? {
+        let seq = AT_ONCE + u64(self.at_once.len())
+        return if seq > 0xffffffff { none } else { some(seq) }
+    }
+
+    /// Notes the world `name`, kept as `world`, opened as the dimension `dim` with the number
+    /// `next_at_once` gave.
+    pub fn opened(mut self, name: Identifier, dim: usize, world: WorldId) {
+        self.named.insert(name.to_string())
+        self.at_once.push(Entry { name: name.copy(), phase: Phase.Ready(dim, world.copy()) })
+    }
+
+    // Which list a world's in, and where in it.
+    fn place(self, handle: AbiHandle) -> (bool, usize)? {
         if not handle.is(HANDLE_WORLD) or handle.generation() != 2 { return none }
-        let seq = usize(handle.index())
-        if seq == 0 or seq > self.entries.len() { return none }
-        return some(seq - 1)
+        let seq = u64(handle.index())
+        let (now, slot, count) = if seq >= AT_ONCE {
+            (true, usize.wrap(seq - AT_ONCE), self.at_once.len())
+        } else {
+            (false, usize.wrap(seq.wrapping_sub(1)), self.entries.len())
+        }
+        return if slot < count { some((now, slot)) } else { none }
+    }
+
+    fn entry(self, handle: AbiHandle) -> Entry? {
+        let (now, slot) = self.place(handle) else return none
+        return some(if now { self.at_once[slot].copy() } else { self.entries[slot].copy() })
+    }
+
+    fn set_phase(mut self, handle: AbiHandle, phase: own Phase) {
+        let (now, slot) = self.place(handle) else return
+        if now { self.at_once[slot].phase = phase } else { self.entries[slot].phase = phase }
     }
 
     pub fn state(self, handle: AbiHandle) -> u32? {
-        let slot = self.index(handle) else return none
-        return match self.entries[slot].phase {
+        let found = self.entry(handle) else return none
+        return match found.phase {
             Phase.Pending => some(WORLD_OPEN_STATE_PENDING),
             Phase.Ready(_, _) => some(WORLD_OPEN_STATE_READY),
             Phase.Closing => none,
@@ -126,38 +165,38 @@ impl WorldOpens {
     }
 
     pub fn retire(mut self, handle: AbiHandle) -> bool {
-        let slot = self.index(handle) else return false
-        match self.entries[slot].phase {
+        let found = self.entry(handle) else return false
+        match found.phase {
             Phase.Ready(_, _) => {},
             Phase.Closing => {},
             _ => return false,
         }
-        self.named.remove(self.entries[slot].name.to_string())
-        self.entries[slot].phase = Phase.Retired
+        self.named.remove(found.name.to_string())
+        self.set_phase(handle, Phase.Retired)
         return true
     }
 
     pub fn closing(mut self, handle: AbiHandle) -> bool {
-        let slot = self.index(handle) else return false
-        let Phase.Ready(_, _) = self.entries[slot].phase else return false
-        self.entries[slot].phase = Phase.Closing
+        let found = self.entry(handle) else return false
+        let Phase.Ready(_, _) = found.phase else return false
+        self.set_phase(handle, Phase.Closing)
         return true
     }
 
     pub fn name(self, handle: AbiHandle) -> Identifier? {
-        let slot = self.index(handle) else return none
-        return some(self.entries[slot].name.copy())
+        let found = self.entry(handle) else return none
+        return some(found.name.copy())
     }
 
     pub fn dimension(self, handle: AbiHandle) -> usize? {
-        let slot = self.index(handle) else return none
-        let Phase.Ready(dim, _) = self.entries[slot].phase else return none
+        let found = self.entry(handle) else return none
+        let Phase.Ready(dim, _) = found.phase else return none
         return some(dim)
     }
 
     pub fn world_id(self, handle: AbiHandle) -> WorldId? {
-        let slot = self.index(handle) else return none
-        let Phase.Ready(_, world) = self.entries[slot].phase else return none
+        let found = self.entry(handle) else return none
+        let Phase.Ready(_, world) = found.phase else return none
         return some(world.copy())
     }
 

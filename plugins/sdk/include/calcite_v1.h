@@ -546,10 +546,19 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 82u
 #define CALCITE_V1_EVENT_PLAYER_TOGGLE 83u
 #define CALCITE_V1_EVENT_PLAYER_FOOD 84u
+#define CALCITE_V1_EVENT_ENTITY_COMBUST 85u
 #define CALCITE_V1_EVENT_PLAYER_FISH 86u
 #define CALCITE_V1_EVENT_ENTITY_SHEAR 87u
 #define CALCITE_V1_EVENT_PLAYER_BED 88u
 #define CALCITE_V1_EVENT_PLAYER_HIDE 89u
+#define CALCITE_V1_EVENT_ENTITY_INTERACT 90u
+#define CALCITE_V1_EVENT_ENTITY_MOUNT 91u
+#define CALCITE_V1_EVENT_VEHICLE_DAMAGE 92u
+#define CALCITE_V1_EVENT_HANGING_BREAK 94u
+#define CALCITE_V1_EVENT_ENTITY_LEASH 96u
+#define CALCITE_V1_EVENT_ENTITY_TAME 97u
+#define CALCITE_V1_EVENT_CREEPER_CHARGE 98u
+#define CALCITE_V1_EVENT_ENTITY_KNOCKBACK 99u
 #define CALCITE_V1_EVENT_CLIENT_PAYLOAD 100u
 #define CALCITE_V1_EVENT_CLIENT_CHANNELS 101u
 #define CALCITE_V1_EVENT_UNKNOWN_COMMAND 102u
@@ -593,6 +602,14 @@ extern "C" {
 #define CALCITE_V1_EVENT_SPONGE_ABSORB 161u
 #define CALCITE_V1_EVENT_CAULDRON_CHANGE 162u
 #define CALCITE_V1_EVENT_TNT_PRIME 163u
+#define CALCITE_V1_EVENT_CHUNK_VIEW 164u
+#define CALCITE_V1_EVENT_GAME_EVENT 165u
+#define CALCITE_V1_EVENT_RULE_CHANGE 166u
+#define CALCITE_V1_EVENT_TIME_SKIP 167u
+#define CALCITE_V1_EVENT_CHUNK_ENTITIES 168u
+#define CALCITE_V1_EVENT_FLUID_CHANGE 169u
+#define CALCITE_V1_EVENT_WORLD_LOAD 170u
+#define CALCITE_V1_EVENT_WORLD_UNLOAD 171u
 #define CALCITE_V1_EVENT_LECTERN_TAKE 180u
 #define CALCITE_V1_EVENT_BOOK_EDIT 181u
 
@@ -1661,7 +1678,8 @@ typedef struct CalciteHostV1 {
     int32_t (*players_known)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
     int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_317[8];
+    int32_t (*command_names)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_318[7];
     int32_t (*menu_info)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*inventory_find)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
     int32_t (*inventory_read)(void* host, uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -1704,7 +1722,9 @@ typedef struct CalciteHostV1 {
     int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_layer)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_391[9];
+    int32_t (*world_open)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+    int32_t (*world_close)(void* host, uint64_t ctx, uint64_t world, uint32_t save);
+    void* reserved_393[7];
     int32_t (*database_open)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_close)(void* host, uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_run)(void* host, uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -3235,6 +3255,10 @@ CALCITE_V1_IMPORT("server_data_version") int32_t calcite_v1_server_data_version(
  * after it isn't read. (ID 316)
  */
 CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+/* The names of every command there is, the server's own and the plugins', each of a plugin's also
+ * after its namespace, as `shop:balance`. A command this call has added is among them. (ID 317)
+ */
+CALCITE_V1_IMPORT("command_names") int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* The menu a player has open, with what this call changed of it. Their own inventory is one too,
  * with the number 0. (ID 325)
  */
@@ -3364,17 +3388,18 @@ CALCITE_V1_IMPORT("block_act") int32_t calcite_v1_block_act(uint64_t ctx, uint64
  */
 CALCITE_V1_IMPORT("block_drops") int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
 /* Reads one part of a loaded world, with what this call and those before it did to it counted in.
- * `time` has `time`, its clock's ticks, or 0 without one, `game_time`, `fixed` where the day
- * stands still, and `bright` where the sky is light enough that nobody can sleep. `weather` has
- * `raining`, `thundering` and how many ticks the `clear` weather, the `rain` and the `thunder`
- * still last. `rules` has the server's game rules, a flag as a byte. `settings` has `seed`,
- * `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`,
- * `ambient_light`, `sky_light`, `ceiling`, `flat` and `weather`, which is 1 where it can rain.
- * `border` has `damage` for each block past `buffer`, `warning_distance` and `warning_time` in
- * ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its generator would have it
- * at, where the world was given none. `chunks` has the chunks that are `loaded` and those that are
- * `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns `bad_argument` for another part. (ID
- * 385)
+ * `time` has `clock`, the clock it goes by, where it has one, `time`, that clock's ticks, or 0
+ * without one, `game_time`, `fixed` where the day stands still, and `bright` where the sky is
+ * light enough that nobody can sleep. `weather` has `raining`, `thundering` and how many ticks the
+ * `clear` weather, the `rain` and the `thunder` still last. `rules` has the server's game rules, a
+ * flag as a byte. `settings` has `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`,
+ * `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`,
+ * `flat`, `structures`, which is 1 where structures are made, and `weather`, which is 1 where it
+ * can rain. `border` has `damage` for each block past `buffer`, `warning_distance` and
+ * `warning_time` in ticks. `spawn` has `pos`, `yaw` and `pitch`, or only `height`, the Y its
+ * generator would have it at, where the world was given none. `chunks` has the chunks that are
+ * `loaded` and those that are `forced`, packed as `x & 0xFFFFFFFF | z << 32`. Returns
+ * `bad_argument` for another part. (ID 385)
  */
 CALCITE_V1_IMPORT("world_look") int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
 /* Changes something about a loaded world at the tick barrier after a successful call. `world_look`
@@ -3408,6 +3433,19 @@ CALCITE_V1_IMPORT("chunk_layer") int32_t calcite_v1_chunk_layer(uint64_t ctx, ui
  * is to bump into. (ID 390)
  */
 CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Opens a world while the call waits, and makes it where there's none of that name. It's there for
+ * the rest of the call. One that was opened before keeps the settings it was made with, whatever
+ * is given now. Returns `conflict` where a world of that name is open, `io_error` where it can't
+ * be made or read, with the reason in the log, and `wrong_phase` in the middle of other work with
+ * the worlds, as in an event about a block that changes by itself. Native plugins, recordings and
+ * replays get `unsupported`: `world_create` opens a world for those. (ID 391)
+ */
+CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that.
+ * Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error`
+ * where it can't be saved, and otherwise what `world_open` does. (ID 392)
+ */
+CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 /* Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open, and
  * they close with it. (ID 400)
  */

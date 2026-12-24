@@ -197,7 +197,7 @@ I `"status_ping"` börjar `protocol` som versionen som klienten sade att den tal
 
 `"resource_pack_status"` rapporterar vad en klient säger att den gjorde med ett resurspaket: `pack` är paketets UUID och `action` statusen. Medan spelaren konfigureras har den `connection` och körs i nätomfånget. I spelet har den `player` och körs i spelarens region. En hanterare med `NetCtx` får bara det första fallet, och en med `RegionCtx` bara det andra. En med `u64` får båda och tittar på vilket fält som finns. Händelsen ändrar inte vad servern gör med ett obligatoriskt paket.
 
-`"player_login"` utlöses när servern har kontrollerat spelarens bannlysning, vitlistan och om det finns plats. Där servern nekar inloggningen startar händelsen avbruten med serverns orsak, och att häva avbrottet släpper spelaren förbi kontrollen som nekade hen, fast serverns andra kontroller fortfarande gäller. Att avbryta en inloggning som servern släppte in nekar den med `reason`.
+`"player_login"` utlöses när servern har kontrollerat spelarens bannlysning, vitlistan och om det finns plats. Där servern nekar inloggningen startar händelsen avbruten med serverns orsak, och att häva avbrottet släpper spelaren förbi kontrollen som nekade hen, fast serverns andra kontroller fortfarande gäller. Att avbryta en inloggning som servern släppte in nekar den med `reason`. Spelaren är inte online än, men en hanterare kan fråga `player_op_level` och `permission_check_default` om hen.
 
 En tick utlöser högst 16 `"player_login"`-händelser, och en inloggning utöver det, eller en vars hanterare inte kördes, väntar på en senare tick som vid `"pre_auth"` nedan, en inloggning från en adress i taget.
 
@@ -217,7 +217,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"tab_complete"` | nej | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | nej | `player`, `from`, `to` |
-| `"player_respawn"` | nej | `player`, `world`*, `at`* |
+| `"player_respawn"` | nej | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | nej | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | ja | `player`?, `command`*, `rcon`? |
@@ -435,7 +435,7 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 
 | Händelse | Kan avbrytas | Fält |
 | --- | --- | --- |
-| `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`? |
+| `"entity_spawn"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`? |
 | `"entity_shear"` | ja | `player`, `entity`, `item`, `hand` |
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |
 | `"entity_change_block"` | ja | `entity`, `world`, `pos`, `from`, `state` |
@@ -453,10 +453,27 @@ En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöse
 | `"projectile_hit"` | ja | `projectile`, `entity`?, `pos`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`?, `entity`?, `uuid`? |
 | `"explosion_blocks"` | ja | `world`, `center`, `power`, `blocks`*, `effect`, `yield`*, `source`, `entity`?, `uuid`?, `actor`? |
-| `"entity_target"` | ja | `entity`, `target`*? |
+| `"entity_target"` | ja | `entity`, `target`*?, `was`?, `why`? |
+| `"entity_combust"` | ja | `entity`, `seconds`*, `by`?, `why` |
+| `"entity_interact"` | ja | `entity`, `world`, `pos`, `how` |
+| `"entity_mount"` | ja | `entity`, `vehicle`, `on`, `asked` |
+| `"vehicle_damage"` | ja | `entity`, `source`, `attacker`?, `amount`*, `breaks` |
+| `"hanging_break"` | ja | `entity`, `cause`, `by`?, `source`?, `item` |
+| `"entity_leash"` | ja | `entity`, `holder`?, `player`?, `hand`?, `why` |
+| `"entity_tame"` | ja | `entity`, `owner` |
+| `"creeper_charge"` | ja | `entity`, `bolt`? |
+| `"entity_knockback"` | ja | `entity`, `by`?, `direct`?, `source`?, `why`, `strength`, `push`* |
 | `"portal_use"` | ja | `entity`, `from`, `to` |
 
-Hanterare för `"entity_spawn"`, `"entity_remove"` och `"entity_target"` laddas, men händelserna utlöses aldrig ännu.
+Hanterare för `"entity_remove"` laddas, men händelsen utlöses aldrig ännu.
+
+`"entity_spawn"` utlöses när en entitet kommer in i en värld, innan någon spelare ser den och i tid för att ändra den genom dess handtag. Avbryter du kommer den inte in. En mob som skulle bli en annan förblir då som den är, och föremålet som användes för att placera entiteten förbrukas inte. Det som sparats eller genererats med sin chunk eller kommer från en annan dimension utlöser den inte.
+
+`"entity_target"`, `"entity_combust"`, `"entity_interact"`, `"entity_tame"`, `"creeper_charge"`, `"vehicle_damage"` och `"hanging_break"` utlöses innan det sker, så allt förblir som det är när du avbryter. Samma sak kan komma igen direkt: en mob som står i eld brinner längre för varje tick, och en som inte får ha ett mål letar efter ett igen. Se till att de här hanterarna är snabba.
+
+`"entity_mount"` och `"entity_leash"` utlöses både när det börjar och när det slutar. En ryttare som dör och ett koppel som sträcks för långt lossnar vad en hanterare än säger.
+
+`"entity_knockback"` utlöses innan ett slag eller en explosion knuffar en mob eller en spelare. Ett slag kan knuffa två gånger, en gång för själva slaget och en gång för språng eller en förtrollning, och utlöser den varje gång. Sätt `push` för att ändra det som läggs till rörelsen.
 
 `"entity_damage"` utlöses när en spelare eller en mobb just ska skadas. Den är inte immun mot träffen, och dess sköld, rustning och skadenedkylning har inte gjort något ännu. Om du avbryter är det som om träffen aldrig kom: ingen skada, knuff, inget ljud och ingen nedkylning. `amount` är skadan före sköld och rustning. `knockback` är knuffen som följer med skadan, 0.4 eller 0, utan den extra knuffen från en sprint, en förtrollning eller en explosion. Sätt dem till ett ändligt tal, minst 0. En träff som nedkylningen ignorerar utlöser den inte, så att stå i lava utlöser den inte varje tick. För en starkare träff under nedkylningen är `amount` bara det som går utöver den förra träffen. Senare träffar mäts mot träffen som den kom, vad en hanterare än gjorde av den. Skada som en plugin ger med `entity_damage` utlöser den också. `/kill` och att falla ur världen utlöser den också, så en hanterare som avbryter alla träffar stoppar även dem. `attacker` är entiteten som orsakade träffen, till exempel skytten för en pil, och hanterare kan läsa den. En pil som ingen har skjutit är sin egen `attacker`. Fältet saknas när ingen orsakade träffen eller när den som gjorde det är borta. Om en plugin gör anspråk på `invulnerability` utlöser en träff på en spelare den även under nedkylningen, eftersom anspråket avgör senare. Rustningsställ, båtar, gruvvagnar, hängande entiteter, endkristaller, föremål och egna entitetstyper utlöser den inte. En egen entitetstyp har ett eget [återanrop `hurt`](registries.md). För att ändra rustning, sköldar eller nedkylningen gör du anspråk på [leverantören `"combat"`](providers.md#combat).
 
@@ -531,7 +548,7 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"block_grow"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"fluid_flow"` | ja | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"structure_grow"` | ja | `world`, `pos`, `feature`, `meal`, `states`*, `source`, `actor`? |
-| `"block_dispense"` | ja | `world`, `pos`, `item`*, `slot`, `dropper`, `velocity`*?, `wearer`? |
+| `"block_dispense"` | ja | `world`, `pos`, `item`*, `slot`, `count`, `behavior`, `to`, `dropper`, `velocity`*?, `wearer`? |
 | `"sign_change"` | ja | `player`, `world`, `pos`, `front`, `lines`* |
 | `"portal_create"` | ja | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | ja | `world`, `pos`, `states`*, `source`, `actor`? |
@@ -540,6 +557,14 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"redstone_change"` | nej | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | ja | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
 | `"weather_change"` | ja | `world`, `raining`*, `thundering`*, `was_raining`?, `was_thundering`?, `cause`? |
+| `"chunk_view"` | nej | `player`, `world`, `sent`, `chunks` |
+| `"game_event"` | ja | `world`, `pos`, `at`, `event`, `radius`*, `actor`? |
+| `"rule_change"` | ja | `world`, `rule`, `was`, `value`*, `reason`, `actor`? |
+| `"time_skip"` | ja | `world`, `clock`, `reason`, `time`, `amount`* |
+| `"world_load"` | nej | `world`, `name`, `plugin` |
+| `"world_unload"` | nej | `world`, `name`, `plugin` |
+| `"chunk_entities"` | nej | `world`, `x`, `z`, `loaded`, `entities` |
+| `"fluid_change"` | ja | `world`, `pos`, `was`, `state`*, `cause`, `source`, `actor`? |
 
 `"brew_start"` utlöses en gång när ett bryggställ använder en bränsleladdning för en ny omgång. Det initiala `ticks` återspeglar bränslehastigheten. Sätt det till ett heltal från 1 till 32767 för att uppdatera bryggningen och förloppsindikatorn tillsammans. En sparad bryggning fortsätter utan en ny start. Bryggstället kontrollerar de faktiska recepten igen före `"brew"`.
 
@@ -574,6 +599,10 @@ Kör `/reload` efter att du redigerat filen. Vid en lyckad omladdning behåller 
 Ett plugin med `whole_world` når blocken och entiteterna i alla världar, och spelares NBT och inventarier, i båda. När en entitet utlöser en av dem på något annat sätt än med en tryckplatta eller snubbeltråd, till exempel en pil i en träknapp eller ett får som äter gräs, kan spelare vara de enda entiteter det kan läsa. Då ger `entities_in_box` `wrong_phase` och läsning med ett handtag `stale_handle`, och spelares NBT har inte med det de rider på eller deras enderpärlor.
 
 `"weather_change"` körs i den globala instansen på serverns tickbudget innan regn eller åska ändras, vare sig det kommer från vädercykeln, ett kommando, en plugins världsinställningar eller sömn. Att avbryta behåller de föregående flaggorna; den naturliga cykeln flyttar ändå fram sina timers och förbrukar samma slumpdragningar. Att redigera `raining` eller `thundering` ändrar flaggorna som tillämpas. Ändringar som bara gäller timers utlöser inte händelsen.
+
+`"rule_change"` och `"time_skip"` körs i den globala instansen på serverns tickbudget, innan regeln eller klockan ändras. Det som ett plugin ändrar självt utlöses när ticken är slut. `"game_event"` och `"fluid_change"` körs på tickbudgeten i blockets region. `"game_event"` utlöses för nästan varje steg och varje block som ändras, så titta på `event` först. `"chunk_view"` utlöses i slutet av en tick för varje spelare vars chunkar ändrades i den. `"chunk_entities"` utlöses när en chunks sparade entiteter är i världen, och igen innan de sparas och lämnar den.
+
+`"world_load"` och `"world_unload"` körs i den globala instansen på serverns tickbudget, när anropet som öppnade eller stängde världen är över, även för pluginen som gjorde det. De utlöses för världar som plugins öppnar och stänger medan servern kör, inte för serverns egna när den startar och stannar. I `"world_unload"` är världen borta, så gå efter `name`: `world` säger bara vilket handtag den hade.
 
 `/weather` ändrar det delade vädret och rapporterar Övervärlden. Att avbryta det får kommandot att misslyckas utan meddelande om framgång, och `execute store success` lagrar `0`. Om en hanterare ändrar ett tidsbestämt uppehåll till regn eller åska använder det nya vädret den begärda varaktigheten.
 
@@ -610,4 +639,4 @@ En plugin hör `"plugin_enabled"` för andra pluginer som laddats klart efter de
 
 En bekräftad omladdning skickar `"plugin_disabled"` med `reason` satt till `reload`, sedan `"plugin_enabled"`. En nekad laddning eller ersättning ger ingen notifiering om aktivering eller omladdning. När ett fel inaktiverar en plugin hör observatörer `budget` för en gräns för tid eller bränsle och `faults` för en panik eller misslyckad status. Värden levererar dessa utanför det misslyckade anropet, vid nästa tick eller före en omladdning eller avstängning. Ett lyssnarfel väntar tills den aktuella notifieringen är klar. Den slutliga avstängningen körs i omvänd ordning och rapporterar `unload` bara till lyssnare som fortfarande körs. En reversibel överlämning skickar inga urladdningsnotifieringar.
 
-Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_load"`, `"chunk_unload"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_change_block"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sponge_absorb"`, `"status_ping"`, `"structure_grow"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`. Servern utlöser inte de andra händelserna ännu.
+Utlöses i dag: `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_burn"`, `"block_dispense"`, `"block_fade"`, `"block_form"`, `"block_grow"`, `"block_ignite"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"block_spread"`, `"book_edit"`, `"brew"`, `"brew_fuel"`, `"brew_start"`, `"bucket_use"`, `"cauldron_change"`, `"chunk_entities"`, `"chunk_load"`, `"chunk_unload"`, `"chunk_view"`, `"client_channels"`, `"client_options"`, `"client_payload"`, `"command_preprocess"`, `"commands_sent"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"creative_slot"`, `"creeper_charge"`, `"datapack_reload"`, `"effect_apply"`, `"enchant_item"`, `"enchant_offers"`, `"entity_change_block"`, `"entity_combust"`, `"entity_damage"`, `"entity_death"`, `"entity_heal"`, `"entity_interact"`, `"entity_knockback"`, `"entity_leash"`, `"entity_mount"`, `"entity_shear"`, `"entity_shoot"`, `"entity_spawn"`, `"entity_tame"`, `"entity_target"`, `"explosion"`, `"explosion_blocks"`, `"falling_block_land"`, `"fluid_change"`, `"fluid_flow"`, `"furnace_burn"`, `"furnace_extract"`, `"furnace_smelt"`, `"furnace_start"`, `"game_event"`, `"hanging_break"`, `"hopper_pickup"`, `"hot_restart_adopt"`, `"inventory_click"`, `"inventory_close"`, `"item_break"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_move"`, `"item_pickup"`, `"item_pickup_committed"`, `"lectern_take"`, `"menu_drag"`, `"menu_result"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_attack_entity"`, `"player_bed"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_world"`, `"player_chat"`, `"player_crafted"`, `"player_death"`, `"player_dig_abort"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_fish"`, `"player_food"`, `"player_hide"`, `"player_hit_block"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_quit"`, `"player_release_item"`, `"player_respawn"`, `"player_slot_change"`, `"player_step"`, `"player_swing"`, `"player_teleport"`, `"player_toggle"`, `"player_transfer"`, `"player_use_item"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_create"`, `"portal_use"`, `"pre_auth"`, `"projectile_hit"`, `"redstone_change"`, `"resource_pack_status"`, `"restart_handoff"`, `"rule_change"`, `"server_started"`, `"server_stopping"`, `"sign_change"`, `"sponge_absorb"`, `"status_ping"`, `"structure_grow"`, `"swap_hands"`, `"tab_complete"`, `"tick_end"`, `"tick_start"`, `"time_skip"`, `"tnt_prime"`, `"trade_select"`, `"unknown_command"`, `"vehicle_damage"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_load"`, `"world_restore_result"`, `"world_unload"`. Servern utlöser inte de andra händelserna ännu.

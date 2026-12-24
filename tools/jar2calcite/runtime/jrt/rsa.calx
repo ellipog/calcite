@@ -1,6 +1,7 @@
 module jrt.rsa
 
 import jrt.hashes.{HashKind}
+import jrt.der.{Der, sequence, tagged}
 import std.bigint.{BigInt}
 
 // RSA as PKCS #1 (RFC 8017) has it, and the files its keys are in: X.509's SubjectPublicKeyInfo and PKCS #8.
@@ -226,33 +227,7 @@ pub fn from_primes(p: BigInt, q: BigInt) -> PrivateKey? {
     return some(PrivateKey { modulus: p * q, public_exponent: e, exponent: x.floor_mod(all), p: p.copy(), q: q.copy() })
 }
 
-// DER, as much as keys take.
-
-fn tagged(tag: u8, body: List<u8>) -> List<u8> {
-    var out: List<u8> = [tag]
-    if body.len() < 128 {
-        out.push(u8.wrap(body.len()))
-    } else {
-        var len: List<u8> = []
-        var n = body.len()
-        while n > 0 {
-            len.insert(0, u8.wrap(n))
-            n /= 256
-        }
-        out.push(0x80 | u8.wrap(len.len()))
-        out.extend(len)
-    }
-    out.extend(body)
-    return out
-}
-
-fn sequence(parts: List<List<u8>>) -> List<u8> {
-    var body: List<u8> = []
-    for p in parts {
-        body.extend(p)
-    }
-    return tagged(0x30, body)
-}
+// A key as DER.
 
 fn integer(n: BigInt) -> List<u8> {
     var bytes = n.to_bytes_be()
@@ -286,62 +261,24 @@ pub fn write_private(key: PrivateKey) -> List<u8> {
     return sequence([integer(zero), rsa_id(), tagged(4, inner)])
 }
 
-struct Der {
-    bytes: List<u8>
-    at: usize
-}
-
-impl Der {
-    // The body of the next value, if it has this tag.
-    fn next(mut self, tag: u8) -> Der? {
-        if self.at + 2 > self.bytes.len() or self.bytes[self.at] != tag {
-            return none
-        }
-        var len = usize(self.bytes[self.at + 1])
-        var from = self.at + 2
-        if len >= 0x80 {
-            let count = len & 0x7F
-            if count == 0 or count > 4 or from + count > self.bytes.len() {
-                return none
-            }
-            len = 0
-            for i in 0..count {
-                len = len * 256 + usize(self.bytes[from + i])
-            }
-            from += count
-        }
-        if len > self.bytes.len() - from {
-            return none
-        }
-        self.at = from + len
-        return some(Der { bytes: self.bytes[from..from + len], at: 0 })
-    }
-
-    fn integer(mut self) -> BigInt? {
-        let body = self.next(2) else return none
-        return some(BigInt.from_bytes_be(body.bytes))
-    }
-
-    // Steps over the algorithm's name, if it's RSA's.
-    fn is_rsa(mut self) -> bool {
-        var id = self.next(0x30) else return false
-        let name = id.next(6) else return false
-        return name.bytes == [0x2Au8, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
-    }
+// Steps over the algorithm's name, if it's RSA's.
+fn is_rsa(info: mut Der) -> bool {
+    var id = info.next(0x30) else return false
+    return id.oid() == some("1.2.840.113549.1.1.1")
 }
 
 /// The key in an X.509 SubjectPublicKeyInfo, or none if it isn't an RSA one.
 pub fn read_public(der: List<u8>) -> PublicKey? {
-    var whole = Der { bytes: der.copy(), at: 0 }
+    var whole = Der { bytes: der.copy() }
     var info = whole.next(0x30) else return none
-    if not info.is_rsa() {
+    if not is_rsa(mut info) {
         return none
     }
     let bits = info.next(3) else return none
     if bits.bytes.is_empty() {
         return none
     }
-    var inside = Der { bytes: bits.bytes[1..], at: 0 }
+    var inside = Der { bytes: bits.bytes[1..].copy() }
     var key = inside.next(0x30) else return none
     let n = key.integer() else return none
     let e = key.integer() else return none
@@ -350,10 +287,10 @@ pub fn read_public(der: List<u8>) -> PublicKey? {
 
 /// The key in a PKCS #8 file's bytes, or none if it isn't an RSA one.
 pub fn read_private(der: List<u8>) -> PrivateKey? {
-    var whole = Der { bytes: der.copy(), at: 0 }
+    var whole = Der { bytes: der.copy() }
     var info = whole.next(0x30) else return none
     _ = info.integer() ?? return_zero()
-    if not info.is_rsa() {
+    if not is_rsa(mut info) {
         return none
     }
     var text = info.next(4) else return none

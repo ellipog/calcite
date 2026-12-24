@@ -1163,7 +1163,7 @@ Informa se um jogador já esteve neste servidor, online ou não: ele tem dados s
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | nenhuma | `core` | independente da versão do protocolo |
+| 282 | 1.20 | net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ O nível de operador de um jogador, online ou não.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | nenhuma | `core` | independente da versão do protocolo |
+| 296 | 1.20 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
