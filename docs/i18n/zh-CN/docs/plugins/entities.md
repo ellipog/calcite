@@ -305,6 +305,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
 | `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+| `get_player_entity` | 玩家的 `entity`。与 `player_entity` 不同，它对已死亡但尚未重生的玩家也有答复，其属性和数据仍可读取。 | `player`。 |
 
 ### 状态词 {#states}
 
@@ -364,7 +365,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 下落的方块 | `expires`，为 0 时可以一直下落。 |
 | 矿车 | `damage`，离损坏有多近。`max_speed`，以方块每游戏刻计。`slows_empty`，无人乘坐时是否减速。`in_air` 和 `derailed`，三个 double，在空中和脱离铁轨时每游戏刻与速度相乘。 |
 | 船 | 只读：`status`：0 在水面，1 在水下，2 在流动的水下，3 在陆地，4 在空中。 |
-| 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`。 |
+| 浮漂 | `hooked`，它钩住了谁。`wait_ticks`，鱼到来前的时间；`bite_ticks`，咬钩前的时间。`least_wait`、`most_wait`、`least_bite` 和 `most_bite`，它们的取值范围。`least_angle` 和 `most_angle`，鱼来的方向。`lures`、`sky` 和 `rain`，为 0 时不计饵钓、天空被遮挡和下雨对等待时间的影响。只读：`hook_state`，0 飞行中，1 已钩住，2 浮动；以及 `bites` 和 `open_water`，还有 `angler`，抛出它的人的 UUID。 |
 | 烟花火箭 | `attached`，它拉着谁。 |
 | 闪电 | `visual_only`；`flashes`，剩余次数；`bolt_ticks`，这一次持续多久；`cause`，召来它的玩家。 |
 | 末影之眼 | `eye_ticks`，它飞行的时间。`drops_item`，是否掉落为物品。`target_at`，三个 double，它飞往的位置。 |
