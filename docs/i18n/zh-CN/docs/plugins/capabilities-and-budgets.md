@@ -59,18 +59,20 @@ listen = ["127.0.0.1:8100"]
 | 其他插件对它的[服务](services.md#time)的调用，或它对[其他插件的事件](events.md#a-plugins-own-events)的处理函数 | 每次调用一个 tick 预算，与它自己在该 tick 中的调用分开计算，且不超过调用方剩余量减去 1 ms |
 | 上一层把调用交给它的 `"mob_ai"` [层](providers.md#wraps) | 插件 tick 预算的剩余部分，与它在该 tick 中的其他调用一样，且不超过调用方剩余量减去 1 ms。它的时间不计入调用方。 |
 | 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 每次调用 60 秒，与 tick 预算分开计算 |
-| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"`、`"server_stopping"` 和 `"restart_handoff"` 处理函数 | 5 秒 |
+| `on_load`、`on_unload`、`on_reload`，以及 `"server_started"`、`"server_stopping"` 和 `"restart_handoff"` 处理函数 | 5 秒，或该插件的 `load-budget-ms` |
+| 拥有 [`hold_tick`](#plugins-that-may-be-slow) 的插件的上述调用 | 服务器启动和停止时，文件中每个 Java 插件 60 秒，最多 5 分钟。重载时，若有玩家在线，它们合计 15 秒或更短 |
 
 插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
 服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。
 
-管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 最高为 600000：
+管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`worldgen-budget-ms` 和 `load-budget-ms` 最高为 600000：
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
 worldgen-budget-ms = 1000
+load-budget-ms = 20000
 heap-mb = 512
 ```
 
@@ -81,6 +83,10 @@ heap-mb = 512
 为 Paper 编写的代码在运行时会让服务器等待，没有什么会终止它。因此，从 Java 转换来的插件会请求 `hold_tick`。这样服务器在一刻内最多等待它的调用 5 秒，而不是在 10 毫秒时终止，刻的截止时间也不会终止它们。如果按名称为该插件设置了 `tick-budget-ms`，则以它代替 5 秒。其他插件的预算保持不变。
 
 当这类插件在一刻内让服务器停顿 50 毫秒或更久时，日志会说明停顿了多久、发生在哪个处理函数中，每 10 秒最多一次。永不结束的调用会在 5 秒后被终止，远早于 `crash-hang-seconds` 重启服务器。这些插件在一刻内总共停顿满一秒后，它们在该刻的后续调用会被跳过，与预算用尽时相同。
+
+服务器启动时，这类插件有一分钟用于加载；停止时，有一分钟用于保存。包含多个 Java 插件的文件，每个插件各有一分钟，最多 5 分钟。5 秒后，日志会说明服务器在等待哪个插件，之后每 15 秒再说一次。有玩家在线时重载插件，所有人都会停住，因此它的 `on_unload`、`on_load` 和 `on_reload` 合计只有 15 秒；若 `crash-hang-seconds` 或 `max-tick-time` 的五分之三更短，则以它为准。没有人在线时，它们合计有一分钟，或 `max-tick-time` 的五分之三。你为插件设置的 `load-budget-ms` 会代替那一分钟，但不会延长重载时共用的时间。
+
+插件会在保存世界之前停止。如果你的容器或面板在要求服务器停止一段时间后会强制结束它，例如 Docker 在 `--stop-timeout` 之后，请把这段时间设得比最慢的插件所需的更长。[热重启](../hosting.md)时，新进程的插件必须在 `restart-timeout` 之内加载完，否则旧服务器会继续运行。
 
 这类插件还可以像 Paper 的主线程那样，在一次调用中途用 [`async_wait`](async-io.md#the-calls) 等待网络、数据库或另一台服务器。在此期间整个服务器停住不动。这段时间不计入插件的预算。在一刻内，每个插件能等待的时间与其调用可用的时间相同，即 5 秒；所有插件连同它们等待的文件和区块合计 15 秒，`crash-hang-seconds` 或 `max-tick-time` 低于 25 秒时更短。服务器启动期间、第一刻之前，每个插件各有一分钟。
 

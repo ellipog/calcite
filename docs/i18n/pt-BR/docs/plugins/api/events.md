@@ -172,6 +172,7 @@ Um jogador está renascendo.
 | `kind` | `str` | não | Onde ele renasce: `bed`, `anchor`, `forced` para um lugar dado por um comando ou plugin, ou `world`. Desde a 1.25. |
 | `missing` | `bool` | não | Se a cama ou a âncora dele sumiu. Desde a 1.25. |
 | `ends` | `bool` | não | Se ele vem dos créditos do End e não da morte. Desde a 1.25. |
+| `asked` | `bool` | não | Se é um plugin que faz a pessoa renascer, e não o cliente dela. Desde a 1.25. |
 
 ## player_chat
 

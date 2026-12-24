@@ -172,6 +172,7 @@ A player is respawning.
 | `kind` | `str` | no | What they respawn at: `bed`, `anchor`, `forced` for a place a command or a plugin gave them, or `world`. Since 1.25. |
 | `missing` | `bool` | no | Whether their bed or anchor is gone. Since 1.25. |
 | `ends` | `bool` | no | Whether they come from the End's credits, and not from their death. Since 1.25. |
+| `asked` | `bool` | no | Whether a plugin has them respawn, and not their client. Since 1.25. |
 
 ## player_chat
 

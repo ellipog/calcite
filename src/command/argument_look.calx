@@ -7,13 +7,11 @@ module command.argument_look
 
 import chat.component.{Component}
 import command.coordinates.{Origin}
-import command.dispatcher.{ArgType, BlockNames, Builder, Known, NOWHERE, Suggestions, Tree, Value, create, heightmap_names, plain_type, read_lone, suggest_argument, suggest_block}
-import command.item_test.{Wish, item_test_wishes}
+import command.dispatcher.{ArgType, Builder, Known, NOWHERE, Suggestions, Tree, Value, create, plain_type, read_lone, suggest_argument}
 import command.reader.{Reader}
 import math.mth.{floor, wrap_degrees}
 import nbt.snbt.{SyntaxError}
 import nbt.tag.{Tag}
-import registry.components.{ItemCodecs}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import world.scoreboard.{color_name, slot_name}
@@ -206,7 +204,9 @@ fn value_tag(reads: ArgType, value: Value) -> Tag? {
         Value.Stack(item) => {
             var changed = JavaHashMap<String, Tag>()
             for (name, tag) in item.patch { changed.insert(name.copy(), tag.copy()) }
-            some(compound([("id", Tag.Str(item.item.copy())), ("count", Tag.Int(1)), ("components", Tag.Compound(changed))]))
+            // Air's is an empty stack.
+            let count = if item.item == "minecraft:air" { 0 } else { 1 }
+            some(compound([("id", Tag.Str(item.item.copy())), ("count", Tag.Int(count)), ("components", Tag.Compound(changed))]))
         },
         Value.Block(b) => {
             var fields: List<(str, Tag)> = [("state", Tag.Int(i32.wrap(b.state)))]
@@ -251,26 +251,13 @@ pub fn found_place(reads: ArgType, value: Value, from: Origin) -> Tag? {
     }
 }
 
-/// What the server knows that only a client's own completions ask for: the levels and the teams.
-pub struct Around {
-    pub levels: List<Identifier>
-    pub teams: List<String>
-}
-
 /// What the argument suggests for what's been typed of it, up to the end of the text.
-pub fn suggested(t: Tree, ask: Ask, known: Known, around: Around) -> Tag {
+pub fn suggested(t: Tree, ask: Ask, known: Known) -> Tag {
     var b = Builder.new(ask.text, ask.at)
     match ask.reads {
         // `SharedSuggestionProvider` of a source that isn't a client's, which points at no block.
         ArgType.BlockPos | ArgType.Vec3 | ArgType.Vec3Uncentered => suggest_point(t, ask.reads, mut b, known, 3),
         ArgType.ColumnPos | ArgType.Vec2 | ArgType.Vec2Uncentered => suggest_point(t, ask.reads, mut b, known, 2),
-        ArgType.Id => if ask.name == "dimension" { b.suggest_resources(around.levels) },
-        ArgType.Team => b.suggest_matching(around.teams),
-        ArgType.Heightmap => b.suggest_matching(heightmap_names()),
-        ArgType.TemplateRotation => b.suggest_matching([String("none"), String("clockwise_90"), String("180"), String("counterclockwise_90")]),
-        ArgType.TemplateMirror => b.suggest_matching([String("none"), String("left_right"), String("front_back")]),
-        ArgType.ItemPredicate => if let items = t.items { suggest_item_test(mut b, items.value) },
-        ArgType.BlockPredicate => if let blocks = t.blocks { suggest_block_test(mut b, blocks.value) },
         reads => suggest_argument(t, reads, mut b, known),
     }
     let units = b.units.len()
@@ -312,147 +299,4 @@ fn suggest_point(t: Tree, reads: ArgType, b: mut Builder, known: Known, numbers:
     var r = Reader.new(line)
     if let err(_) = read_lone(t, reads, mut r, known.level, known.types) { return }
     b.suggest_matching(texts)
-}
-
-// `ItemPredicateArgument.listSuggestions`: what could stand where reading got furthest.
-fn suggest_item_test(b: mut Builder, items: ItemCodecs) {
-    var r = Reader.new(b.remaining())
-    let (at, wishes) = item_test_wishes(mut r, items)
-    var from = b.from(b.start + at)
-    for w in wishes {
-        match w {
-            Wish.Mark(c) => from.suggest_matching(["{c}"]),
-            Wish.Items => from.suggest_resources(items.builtin_entries_of("item")),
-            Wish.ItemTags => from.suggest_resources(items.builtin_tags_of("item")),
-            Wish.Components => {
-                var ids: List<Identifier> = [Identifier { namespace: "minecraft", path: "count" }]
-                for id in items.builtin_entries_of("data_component_type") {
-                    if items.saved_component(id.to_string()) { ids.push(id.copy()) }
-                }
-                from.suggest_resources(ids)
-            },
-            Wish.Predicates => {
-                var ids: List<Identifier> = [Identifier { namespace: "minecraft", path: "count" }]
-                ids.extend(items.builtin_entries_of("data_component_predicate_type"))
-                from.suggest_resources(ids)
-            },
-        }
-    }
-    b.add(from)
-}
-
-// `BlockStateParser.fillSuggestions` for testing: `suggest_block`, with the blocks' tags after `#`,
-// and after one, the properties and values any of its blocks has, `suggestVaguePropertyName`.
-fn suggest_block_test(b: mut Builder, blocks: BlockNames) {
-    let typed = b.remaining()
-    if not typed.starts_with("#") {
-        if typed.is_empty() { b.suggest_resources_after(blocks.tags.map(|t| t.name.copy()), "#") }
-        suggest_block(mut b, blocks)
-        return
-    }
-    var r = Reader.new(typed)
-    r.skip()
-    let id = match r.read_identifier() {
-        ok(i) => i,
-        err(_) => Identifier { namespace: "", path: "" },
-    }
-    let found = blocks.tags.find(|t| t.name.namespace == id.namespace and t.name.path == id.path) else {
-        b.suggest_resources_after(blocks.tags.map(|t| t.name.copy()), "#")
-        return
-    }
-    let members = found.blocks.map(|n| u32.wrap(n))
-    var given = List<String>()
-    // What was read last, by what may follow it.
-    var after = TAG
-    var key = String()
-    var fails = false
-    if r.can_read() and r.peek() == '[' {
-        r.skip()
-        after = OPEN
-        r.skip_whitespace()
-        while r.can_read() and r.peek() != ']' {
-            r.skip_whitespace()
-            let start = r.at
-            // It ends or fails here, at the name's start or the value's.
-            fails = true
-            var name = String()
-            if let ok(k) = r.read_string() { name = k }
-            r.skip_whitespace()
-            if name.is_empty() or given.contains(name) or not r.can_read() or r.peek() != '=' {
-                r.at = start
-                break
-            }
-            r.skip()
-            r.skip_whitespace()
-            after = EQUALS
-            key = name.copy()
-            given.push(name)
-            let value_start = r.at
-            let is_read = if let ok(_) = r.read_string() { true } else { false }
-            r.skip_whitespace()
-            if not is_read or not r.can_read() {
-                r.at = value_start
-                break
-            }
-            fails = false
-            if r.peek() != ',' { break }
-            r.skip()
-            after = COMMA
-            r.skip_whitespace()
-        }
-        if not fails and r.can_read() and r.peek() == ']' {
-            r.skip()
-            after = CLOSED
-        }
-    }
-    var at = b.from(b.start + r.at)
-    let rest = at.remaining()
-    if after == TAG or after == CLOSED {
-        if rest.is_empty() {
-            if after == TAG and members.any(|m| not blocks.states.props(m).is_empty()) { at.suggest(String("["), none) }
-            if members.any(|m| blocks.entities.contains(m)) { at.suggest(String("\{"), none) }
-        }
-    } else if after == EQUALS {
-        suggest_values(mut at, blocks, members, given, key)
-    } else {
-        if after == OPEN and rest.is_empty() { at.suggest(String("]"), none) }
-        let prefix = rest.to_lower_root()
-        for m in members {
-            for p in blocks.states.props(m) {
-                let name = blocks.states.prop_name(p)
-                if not given.contains(name) and name.starts_with(prefix) { at.suggest("{name}=", none) }
-            }
-        }
-    }
-    b.add(at)
-}
-
-const TAG: i32 = 0
-const OPEN: i32 = 1
-const EQUALS: i32 = 2
-const COMMA: i32 = 3
-const CLOSED: i32 = 4
-
-// `suggestVaguePropertyValue`: the values each block of a tag has of the property `key`, then `,`
-// where one has another property left, and `]`.
-fn suggest_values(at: mut Builder, blocks: BlockNames, members: List<u32>, given: List<String>, key: String) {
-    var is_more = false
-    for m in members {
-        for p in blocks.states.props(m) {
-            let name = blocks.states.prop_name(p)
-            if name != key {
-                if not given.contains(name) { is_more = true }
-                continue
-            }
-            let low = blocks.states.int_start(p)
-            for i in 0..p.count {
-                match low {
-                    some(n) => at.suggest_int(n + i32.wrap(i)),
-                    none => at.suggest(blocks.states.value_name(p, i), none),
-                }
-            }
-        }
-    }
-    if is_more { at.suggest(String(","), none) }
-    at.suggest(String("]"), none)
 }

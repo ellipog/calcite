@@ -172,6 +172,7 @@ Un jugador está reapareciendo.
 | `kind` | `str` | no | Dónde reaparece: `bed`, `anchor`, `forced` para un lugar que le dio un comando o un plugin, o `world`. Desde la 1.25. |
 | `missing` | `bool` | no | Si su cama o su nexo ya no está. Desde la 1.25. |
 | `ends` | `bool` | no | Si viene de los créditos del End y no de morir. Desde la 1.25. |
+| `asked` | `bool` | no | Si es un plugin quien hace que reaparezca, y no su cliente. Desde la 1.25. |
 
 ## player_chat
 

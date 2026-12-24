@@ -10,7 +10,7 @@ module command.dispatcher
 import chat.component.{Argument as TextArgument, Component, Contents, Style}
 import command.block_state.{given_has, parse_for_block as parse_block}
 import command.coordinates.{Coordinates, block_pos, column_pos, rotation, vec2, vec3}
-import command.item_test.{ItemTest, read_item_test}
+import command.item_test.{ItemTest, Want, item_test_wants, read_item_test}
 import command.reader.{Reader, is_identifier_unit}
 import protocol.play.{CustomSuggestion}
 import protocol.wire.{Reader as WireReader}
@@ -66,8 +66,10 @@ pub enum ArgType {
     GameMode
     /// `minecraft:swing_animation`: a `SwingAnimationType` by name (CAL-165).
     SwingKind
-    /// `minecraft:resource_location` and `minecraft:dimension`: an identifier.
+    /// `minecraft:resource_location`: an identifier.
     Id
+    /// `minecraft:dimension`: an identifier, a level's.
+    Dimension
     /// `minecraft:message`: the rest, with selectors in it where the source may use them.
     Message
     /// `minecraft:objective`: a word.
@@ -888,6 +890,28 @@ impl Builder {
         self.list.push(Suggestion { start: self.start, end: self.units.len(), text: "{value}", tooltip: none, number: some(value) })
     }
 
+    /// `BlockStateParser.addSuggestions`: each value the property `p` may have, whatever was typed.
+    fn suggest_values(mut self, states: StateCodec, p: Prop) {
+        let low = states.int_start(p)
+        for i in 0..p.count {
+            match low {
+                some(n) => self.suggest_int(n + i32.wrap(i)),
+                none => self.suggest(states.value_name(p, i), none),
+            }
+        }
+    }
+
+    /// `suggestResource` with a tooltip: each of `values` as `suggest_resources` has it, with the
+    /// text beside it.
+    pub fn suggest_resources_named(mut self, values: List<(Identifier, Component)>) {
+        let typed = self.remaining().to_lower_root()
+        for (id, tooltip) in values {
+            if resource_fits(typed, id) {
+                self.suggest(id.to_string(), some(tooltip.copy()))
+            }
+        }
+    }
+
     /// `SharedSuggestionProvider.suggest`: each of `values` that what was typed from `start`,
     /// in lower case, begins, or begins a part of after a `.`, `_` or `/`, `matchesSubStr`.
     pub fn suggest_matching(mut self, values: List<String>) {
@@ -913,7 +937,8 @@ impl Builder {
 }
 
 /// What the server knows that an argument's own suggestions need: the players' names, in the
-/// order they joined, whether the source may use selectors, and the scoreboard's objectives.
+/// order they joined, whether the source may use selectors, the scoreboard's objectives and teams,
+/// and the levels' dimensions.
 pub struct Known {
     pub players: List<String>
     pub level: i32
@@ -921,6 +946,8 @@ pub struct Known {
     pub objectives: List<String>
     /// The entity types, with their tags, which a selector's `type` suggests.
     pub types: Registry
+    pub teams: List<String> = List<String>()
+    pub dimensions: List<Identifier> = List<Identifier>()
 }
 
 /// `CommandContextBuilder.findSuggestionContext`: the node whose children may come at `cursor`,
@@ -965,13 +992,11 @@ pub fn suggestion_context(p: Parse, cursor: usize) -> (usize, usize) {
 /// after its number; anchors; operations, display slots and criteria (CAL-165); the entries of a
 /// registry, and its tags where the type takes them, and slot sources (CAL-1182), which the
 /// client asks the server for where it hasn't the registry, the reloadable ones and the worldgen
-/// ones it isn't sent, `ClientSuggestionProvider.suggestRegistryElements`; coordinates, which a
-/// client only asks for where a plugin that translates for it had it ask. Other types suggest
-/// nothing here: brigadier's numbers and strings suggest nothing in vanilla either, and vanilla's
-/// own teams, dimensions, particles, slots, heightmaps, templates' rotations and mirrors and block
-/// or item predicates, which would, are the client's to suggest, as it has all they need and no
-/// node that asks the server, `ask_server`, has one of them beside it in 26.3's tree (CAL-1089). A
-/// plugin that completes its own commands asks for those too, `command.argument_look`.
+/// ones it isn't sent, `ClientSuggestionProvider.suggestRegistryElements`; and those a vanilla
+/// client suggests by itself, which one only asks for where a plugin that translates for it had it
+/// ask: coordinates, teams, dimensions, particles, slots, heightmaps, templates' rotations and
+/// mirrors and block and item predicates. Other types suggest nothing in vanilla either.
+/// A plugin that completes its own commands asks for those too, `command.argument_look`.
 pub fn suggest_node(t: Tree, at: usize, b: mut Builder, known: Known) {
     // Brigadier suggests vanilla literals regardless of permission. Do not advertise
     // additional server commands to players whose command tree omits them.
@@ -1009,6 +1034,8 @@ pub fn suggest_argument(t: Tree, reads: ArgType, b: mut Builder, known: Known) {
         },
         ArgType.SwingKind => b.suggest_matching([String("none"), String("whack"), String("stab")]),
         ArgType.Objective => b.suggest_matching(known.objectives),
+        ArgType.Team => b.suggest_matching(known.teams),
+        ArgType.Dimension => b.suggest_resources(known.dimensions),
         ArgType.TeamColor => {
             var names = List<String>()
             for id in 0..16 {
@@ -1050,9 +1077,39 @@ pub fn suggest_argument(t: Tree, reads: ArgType, b: mut Builder, known: Known) {
         },
         ArgType.Block => {
             if let blocks = t.blocks {
-                suggest_block(mut b, blocks.value)
+                suggest_block(mut b, blocks.value, false)
             }
         },
+        ArgType.BlockPredicate => {
+            if let blocks = t.blocks {
+                suggest_block(mut b, blocks.value, true)
+            }
+        },
+        ArgType.ItemPredicate => {
+            if let items = t.items {
+                suggest_item_test(mut b, items.value)
+            }
+        },
+        ArgType.Particle => {
+            if let items = t.items {
+                b.suggest_resources(items.value.builtin_entries_of("particle_type"))
+            }
+        },
+        // `SlotRanges.singleSlotNames`.
+        ArgType.ItemSlot => {
+            var names = List<String>()
+            for name in slot_range_names() {
+                if let slots = range_slots(name.copy()) {
+                    if slots.len() == 1 {
+                        names.push(name.copy())
+                    }
+                }
+            }
+            b.suggest_matching(names)
+        },
+        ArgType.Heightmap => b.suggest_matching(heightmap_names()),
+        ArgType.TemplateRotation => b.suggest_matching(rotation_names()),
+        ArgType.TemplateMirror => b.suggest_matching(mirror_names()),
         // `ResourceArgument`, `ResourceSelectorArgument`, `ResourceOrIdArgument`: `ELEMENTS`;
         // `ResourceOrTagArgument`: `ALL` (CAL-1182).
         ArgType.Resource(registry, bound) => if let names = bound {
@@ -1193,16 +1250,23 @@ struct BlockSuggestion {
     property: Prop?
 }
 
-/// `BlockStateParser.fillSuggestions`, not for testing, with NBT allowed: what was typed read as
-/// `parse` reads it, until it ends or fails, the last suggestions it asked for made from where
-/// the reader stopped (CAL-165).
-pub fn suggest_block(b: mut Builder, blocks: BlockNames) {
+// `BlockStateParser.fillSuggestions`, `testing` or not, with NBT allowed: what was typed read as
+// `parse` reads it, until it ends or fails, the last suggestions it asked for made from where
+// the reader stopped (CAL-165). For testing, a tag after `#` may be there in a block's place.
+fn suggest_block(b: mut Builder, blocks: BlockNames, testing: bool) {
     var r = Reader.new(b.remaining())
+    if testing and r.can_read() and r.peek() == '#' {
+        suggest_tagged(mut b, blocks)
+        return
+    }
     let s = block_suggestion(mut r, blocks)
     var at = b.from(b.start + r.at)
     let typed = at.remaining()
     let w = s.wants
     if w == BLOCK_ID {
+        if testing {
+            at.suggest_resources_after(block_tag_names(blocks), "#")
+        }
         var ids = List<Identifier>()
         for i in 0..blocks.states.blocks.len() {
             match Identifier.parse(blocks.states.blocks.name(i)) {
@@ -1233,13 +1297,7 @@ pub fn suggest_block(b: mut Builder, blocks: BlockNames) {
         at.suggest(String("="), none)
     } else if w == BLOCK_VALUE {
         if let p = s.property {
-            let low = blocks.states.int_start(p)
-            for i in 0..p.count {
-                match low {
-                    some(n) => at.suggest_int(n + i32.wrap(i)),
-                    none => at.suggest(blocks.states.value_name(p, i), none),
-                }
-            }
+            at.suggest_values(blocks.states, p)
         }
     } else if w == BLOCK_NEXT and typed.is_empty() {
         at.suggest(String("]"), none)
@@ -1248,6 +1306,162 @@ pub fn suggest_block(b: mut Builder, blocks: BlockNames) {
         }
     } else if w == BLOCK_NBT and typed.is_empty() and blocks.entities.contains(s.block) {
         at.suggest(String("\{"), none)
+    }
+    b.add(at)
+}
+
+fn block_tag_names(blocks: BlockNames) -> List<Identifier> {
+    var names = List<Identifier>()
+    for tag in blocks.tags {
+        names.push(tag.name.copy())
+    }
+    return names
+}
+
+// `suggest_block` for testing where a `#` was typed: the tags; after one, a `[` or a `{` where
+// any of its blocks has properties or a block entity, `suggestOpenVaguePropertiesOrNbt`; the
+// names of the properties any of its blocks has; the values any of them gives a property, with a
+// `,` where another property is left and a `]`, `suggestVaguePropertyValue`.
+fn suggest_tagged(b: mut Builder, blocks: BlockNames) {
+    var r = Reader.new(b.remaining())
+    r.skip()
+    let id = match r.read_identifier() {
+        ok(id) => id,
+        err(_) => return,
+    }
+    var found: usize? = none
+    for i in 0..blocks.tags.len() {
+        if blocks.tags[i].name == id {
+            found = some(i)
+        }
+    }
+    let tag = found else {
+        b.suggest_resources_after(block_tag_names(blocks), "#")
+        return
+    }
+    var given = List<String>()
+    let (w, key) = tagged_suggestion(mut r, mut given)
+    var at = b.from(b.start + r.at)
+    let typed = at.remaining()
+    var names = List<String>()
+    var entity = false
+    for block in blocks.tags[tag].blocks {
+        let of = u32.wrap(block)
+        entity = entity or blocks.entities.contains(of)
+        for p in blocks.states.props(of) {
+            let name = blocks.states.prop_name(p)
+            if w == BLOCK_VALUE and name == key {
+                at.suggest_values(blocks.states, p)
+            }
+            if not given.contains(name) and not names.contains(name) {
+                names.push(name)
+            }
+        }
+    }
+    if w == BLOCK_VALUE {
+        if not names.is_empty() {
+            at.suggest(String(","), none)
+        }
+        at.suggest(String("]"), none)
+    } else if w == BLOCK_NAME_OR_END or w == BLOCK_NAME {
+        if w == BLOCK_NAME_OR_END and typed.is_empty() {
+            at.suggest(String("]"), none)
+        }
+        let prefix = typed.to_lower_root()
+        for name in names {
+            if name.starts_with(prefix) {
+                at.suggest("{name}=", none)
+            }
+        }
+    } else if typed.is_empty() {
+        if w == BLOCK_OPEN and not names.is_empty() {
+            at.suggest(String("["), none)
+        }
+        if w != BLOCK_NOTHING and entity {
+            at.suggest(String("\{"), none)
+        }
+    }
+    b.add(at)
+}
+
+// `readVagueProperties` after a tag, and what follows them, with the suggestions asked for at
+// each step, as `block_suggestion` has them, and the property whose value's next: the reader
+// where it stopped, and the names `given` a value.
+fn tagged_suggestion(r: mut Reader, given: mut List<String>) -> (i32, String) {
+    if not r.can_read() or r.peek() != '[' {
+        let nbt = r.can_read() and r.peek() == '{'
+        return (if nbt { BLOCK_NOTHING } else { BLOCK_OPEN }, String())
+    }
+    r.skip()
+    var wants = BLOCK_NAME_OR_END
+    r.skip_whitespace()
+    while r.can_read() and r.peek() != ']' {
+        r.skip_whitespace()
+        let key_start = r.at
+        let key = match r.read_string() {
+            ok(k) => k,
+            err(_) => return (wants, String()),
+        }
+        if given.contains(key) {
+            r.at = key_start
+            return (wants, String())
+        }
+        r.skip_whitespace()
+        if not r.can_read() or r.peek() != '=' {
+            r.at = key_start
+            return (wants, String())
+        }
+        r.skip()
+        r.skip_whitespace()
+        let value_start = r.at
+        if let err(_) = r.read_string() {
+            return (BLOCK_VALUE, key)
+        }
+        given.push(key.copy())
+        r.skip_whitespace()
+        if not r.can_read() {
+            r.at = value_start
+            return (BLOCK_VALUE, key)
+        }
+        if r.peek() == ']' {
+            break
+        }
+        if r.peek() != ',' {
+            return (BLOCK_VALUE, key)
+        }
+        r.skip()
+        wants = BLOCK_NAME
+    }
+    if not r.can_read() {
+        return (wants, String())
+    }
+    r.skip()
+    let nbt = r.can_read() and r.peek() == '{'
+    return (if nbt { BLOCK_NOTHING } else { BLOCK_NBT }, String())
+}
+
+// `ItemPredicateArgument`'s suggestions, from where reading got furthest: an item, an item's tag,
+// a component or a predicate, each `RegistryElements` or `RegistryTags`, or a character. Where a
+// component's named a predicate may be, so both are tried and both suggested.
+fn suggest_item_test(b: mut Builder, items: ItemCodecs) {
+    var r = Reader.new(b.remaining())
+    let (start, wants) = item_test_wants(mut r, items)
+    var at = b.from(b.start + start)
+    var tests = false
+    for want in wants {
+        match want {
+            Want.Item => at.suggest_resources(items.builtin_entries_of("item")),
+            Want.ItemTag => at.suggest_resources(items.tag_names_of("item")),
+            Want.Mark(c) => at.suggest_matching([from_units([c], 0, 1)]),
+            Want.Test => {
+                if not tests {
+                    tests = true
+                    at.suggest_resources([Identifier { namespace: String("minecraft"), path: String("count") }])
+                    at.suggest_resources(items.builtin_entries_of("data_component_predicate_type"))
+                    at.suggest_resources(saved_components(items))
+                }
+            },
+        }
     }
     b.add(at)
 }
@@ -1988,7 +2202,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             let kind = if name == "none" { 0 } else if name == "whack" { 1 } else if name == "stab" { 2 } else { fail r.error_here("argument.swing_animation.invalid", [Component.literal(name)]) }
             return Value.Swing(kind)
         },
-        ArgType.Id => return Value.Id(try r.read_identifier()),
+        ArgType.Id | ArgType.Dimension => return Value.Id(try r.read_identifier()),
         ArgType.Message => return Value.Message(try read_message(mut r, level >= SELECTORS, types)),
         ArgType.Objective => return Value.Text(r.read_unquoted()),
         ArgType.Team => return Value.Text(r.read_unquoted()),
@@ -2286,7 +2500,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             // `StringRepresentableArgument.parse`: a word naming a rotation, else
             // `argument.enum.invalid` after it.
             let name = r.read_unquoted()
-            if name == "none" or name == "clockwise_90" or name == "180" or name == "counterclockwise_90" {
+            if rotation_names().contains(name) {
                 return Value.Text(name)
             }
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
@@ -2309,7 +2523,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         },
         ArgType.TemplateMirror => {
             let name = r.read_unquoted()
-            if name == "none" or name == "left_right" or name == "front_back" {
+            if mirror_names().contains(name) {
                 return Value.Text(name)
             }
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
@@ -2618,6 +2832,16 @@ pub fn heightmap_names() -> List<String> {
     return [String("world_surface"), String("ocean_floor"), String("motion_blocking"), String("motion_blocking_no_leaves")]
 }
 
+// `Rotation`'s names, in its order.
+fn rotation_names() -> List<String> {
+    return [String("none"), String("clockwise_90"), String("180"), String("counterclockwise_90")]
+}
+
+// `Mirror`'s names, in its order.
+fn mirror_names() -> List<String> {
+    return [String("none"), String("left_right"), String("front_back")]
+}
+
 // `readComponentType`: a component type that's saved, by its ID, as its whole ID; nothing is
 // `arguments.item.component.expected` here, and a type there isn't or that isn't saved
 // `arguments.item.component.unknown` where its ID starts.
@@ -2842,8 +3066,11 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
     if name == "swing_animation" {
         return ArgType.SwingKind
     }
-    if name == "resource_location" or name == "dimension" {
+    if name == "resource_location" {
         return ArgType.Id
+    }
+    if name == "dimension" {
+        return ArgType.Dimension
     }
     if name == "message" {
         return ArgType.Message

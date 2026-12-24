@@ -1,0 +1,108 @@
+module jrt.cubes
+
+// The blocks a plugin has read in the call it's in. What it sets shows in its own reads at once and nowhere
+// else, and the server changes nothing before the call is over. So where a plugin reads many blocks next to
+// each other, as one that sets a large box does, the whole cube of 16 around them is fetched once.
+
+/// How many blocks of a cube are read one by one before it's fetched as a whole.
+const ENOUGH: i32 = 8
+/// How many cubes are kept. The oldest makes room for a new one.
+const KEPT: usize = 64
+
+/// Which cube: the world, and the block's place divided by 16.
+type Which = (u64, i32, i32, i32)
+
+struct Cube {
+    which: Which
+    reads: i32 = 0
+    // Empty until it's fetched, then by Y, Z and X.
+    states: List<i32> = []
+}
+
+pub enum Seen {
+    /// The state is known.
+    Is(i32)
+    /// The cube is worth fetching.
+    Fetch
+    /// The server has to be asked for this one.
+    Ask
+}
+
+pub struct Cubes {
+    call: i64 = 0
+    all: List<Cube> = []
+    // The one that was read last, and the one that goes next.
+    last: usize = 0
+    next: usize = 0
+}
+
+fn place_in(x: i32, y: i32, z: i32) -> usize {
+    return usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))
+}
+
+impl Cubes {
+    fn at(mut self, which: Which) -> usize? {
+        if self.last < self.all.len() and self.all[self.last].which == which {
+            return some(self.last)
+        }
+        let found = self.all.position(|c| c.which == which) else return none
+        self.last = found
+        return some(found)
+    }
+
+    /// Looks for a block in the call that has the number `call`.
+    pub fn see(mut self, call: i64, world: u64, x: i32, y: i32, z: i32) -> Seen {
+        if self.call != call {
+            self.call = call
+            self.forget()
+        }
+        let which = (world, x >> 4, y >> 4, z >> 4)
+        if let i = self.at(which) {
+            if not self.all[i].states.is_empty() {
+                return Seen.Is(self.all[i].states[place_in(x, y, z)])
+            }
+            self.all[i].reads += 1
+            return if self.all[i].reads == ENOUGH { Seen.Fetch } else { Seen.Ask }
+        }
+        if self.all.len() < KEPT {
+            self.all.push(Cube { which: which, reads: 1 })
+            self.last = self.all.len() - 1
+        } else {
+            self.all[self.next] = Cube { which: which, reads: 1 }
+            self.last = self.next
+            self.next = (self.next + 1) % KEPT
+        }
+        return Seen.Ask
+    }
+
+    /// Keeps the cube that a block is in, as `blocks_read` gives it: four bytes a block, by Y, Z and X.
+    pub fn keep(mut self, world: u64, x: i32, y: i32, z: i32, bytes: List<u8>) {
+        let i = self.at((world, x >> 4, y >> 4, z >> 4)) else return
+        if bytes.len() != 4096 * 4 {
+            return
+        }
+        var states: List<i32> = []
+        states.reserve(4096)
+        for n in 0usize..4096 {
+            let at = n * 4
+            let state = u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+            states.push(i32.wrap(state))
+        }
+        self.all[i].states = states
+    }
+
+    /// Notes a block the plugin has set itself.
+    pub fn put(mut self, world: u64, x: i32, y: i32, z: i32, state: i32) {
+        let i = self.at((world, x >> 4, y >> 4, z >> 4)) else return
+        if not self.all[i].states.is_empty() {
+            self.all[i].states[place_in(x, y, z)] = state
+        }
+    }
+
+    /// Forgets all of them, as something else may have changed blocks.
+    pub fn forget(mut self) {
+        self.all.clear()
+        self.last = 0
+        self.next = 0
+    }
+}
