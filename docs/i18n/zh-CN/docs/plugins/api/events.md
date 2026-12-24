@@ -1653,6 +1653,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `commands` | `list:str` | 是 | 命令的名称，不含 `/`。 |
+| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。服务器仍按注册时的方式读取命令。 |
 
 ## client_options
 
@@ -1785,7 +1786,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `lingering` | `bool` | 否 | 是否为滞留药水。 |
 | `targets` | [`list:handle:entity`](README.md#handles) | 是 | 如果药水有效果，则为受到效果的对象：附近的生物和玩家。处理程序可以加入同一世界的其他对象。滞留药水时为空。 |
-| `strengths` | `nbt` | 是 | 小数列表，与 `targets` 一一对应：效果到达的强度，最大为 1。为 0 的对象不受影响。 |
+| `strengths` | `list:f64` | 是 | 小数列表，与 `targets` 一一对应：效果到达的强度，最大为 1。为 0 的对象不受影响。 |
 | `hurt` | [`list:handle:entity`](README.md#handles) | 是 | 被它的水伤害的对象。处理程序可以去掉一些，也可以加入其他生物。 可选。 |
 | `put_out` | [`list:handle:entity`](README.md#handles) | 是 | 身上着火、会被它的水扑灭的对象。 可选。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | 是 | 因它的水获得空气的美西螈。 可选。 |

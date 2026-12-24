@@ -1,0 +1,368 @@
+module jrt.minimessage_write
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{BLOCK_ATLAS, BOLD, Click, Contents, Hover, HoverItem, ITALIC, MARKS, Node, OBFUSCATED, ObjectText, STRIKETHROUGH, Style, UNDERLINED, color_name, color_text, short_key}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{node_of}
+import jrt.component_strings.{component_string}
+import jrt.minimessage.{CLICK, COLOR, DECORATION, FONT, GRADIENT, HEAD, HOVER, INSERT, KEY, LANG, LANG_OR, NBT, NEWLINE, RAINBOW, SCORE, SELECTOR, SHADOW, SPRITE, mini_of}
+import jrt.vm.{Vm}
+
+// A component written as MiniMessage, as adventure-text-minimessage 5.2.0 does it (MIT, see
+// licences/kyori.txt). Each of the standard tags the `MiniMessage` has writes its part of a style or its
+// kind of component. A text without a tag for its style loses that, and another component without one
+// can't be written.
+
+// What was written last: text, a tag that has no `>` yet, or one of those that can't have text in it.
+enum State { Text, Mid, MidAlone }
+
+struct Writing {
+    /// The standard tags of each resolver, the last one first.
+    tags: List<i32>
+    is_strict: bool
+    out: String = ""
+    /// The tags that are open, and `none` where a component begins.
+    open: List<String?> = []
+    state: State = State.Text
+}
+
+/// The component as MiniMessage. Tags open at the end stay open if it isn't strict.
+fn written(vm: mut Vm, n: Node, tags: List<i32>, is_strict: bool) -> String ! Thrown {
+    var w = Writing { tags: tags.copy(), is_strict: is_strict }
+    w.open.push(none)
+    try w.visit(mut vm, n, true)
+    if is_strict {
+        while let tag = w.open.pop() {
+            if let name = tag {
+                w.close(name)
+            }
+        }
+    } else {
+        w.finish_tag()
+    }
+    return w.out
+}
+
+impl Writing {
+    fn has(self, tag: i32) -> bool {
+        return self.tags.any(|t| t & tag != 0)
+    }
+
+    fn visit(mut self, vm: mut Vm, n: Node, is_last: bool) ! Thrown {
+        try self.style(mut vm, n.style)
+        var children = n.extra.copy()
+        if n.contents == Contents.Text("\n") and n.style.is_empty() and n.extra.is_empty() and self.has(NEWLINE) {
+            self.finish_tag()
+            self.out.push_str("<br")
+            self.state = State.MidAlone
+        } else if not (try self.special(mut vm, n)) {
+            match n.contents {
+                Text(t) => self.text(t),
+                Virtual(_) => self.text(""),
+                Rendered(r) => self.text(r.said),
+                Literal(v) => self.text("{v}"),
+                _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Unclaimed component {component_string(n)}"),
+            }
+        } else if let Virtual(o) = n.contents {
+            // Its pieces are what's in it with the colors put on.
+            children = o.inside.value.extra.copy()
+        }
+        for (i, e) in children.enumerate() {
+            self.open.push(none)
+            try self.visit(mut vm, e, is_last and i + 1 == children.len())
+        }
+        if not is_last {
+            while let tag = self.open.pop() {
+                let name = tag else break
+                self.close(name)
+            }
+        }
+    }
+
+    // Ends a tag that's still being written.
+    fn finish_tag(mut self) {
+        if self.state != State.Text {
+            self.out.push('>')
+            self.state = State.Text
+        }
+    }
+
+    fn tag(mut self, name: String) {
+        self.finish_tag()
+        self.out.push_str("<{in_tag(name, false)}")
+        self.state = State.Mid
+        self.open.push(some(name.copy()))
+    }
+
+    fn argument(mut self, text: String) {
+        self.out.push_str(":{in_tag(text, false)}")
+    }
+
+    fn quoted_argument(mut self, text: String) {
+        self.out.push_str(":{in_tag(text, true)}")
+    }
+
+    fn component(mut self, vm: mut Vm, n: Node) ! Thrown {
+        let text = try written(mut vm, n, self.tags, self.is_strict)
+        self.quoted_argument(text)
+    }
+
+    fn text(mut self, text: String) {
+        self.finish_tag()
+        self.out.push_str(text.replace("\\", "\\\\").replace("<", "\\<"))
+    }
+
+    // One with nothing in it closes itself. After a line break this only ends that, as in Adventure.
+    fn close(mut self, name: String) {
+        match self.state {
+            Text => self.out.push_str("</{in_tag(name, false)}>"),
+            Mid => self.out.push_str("/>"),
+            MidAlone => self.out.push('>'),
+        }
+        self.state = State.Text
+    }
+
+    // A tag for each part of the style that one of the resolvers has, in their order.
+    fn style(mut self, vm: mut Vm, s: Style) ! Thrown {
+        var left = s.copy()
+        for tags in self.tags.copy() {
+            if tags & SHADOW != 0 {
+                if let shadow = left.shadow.take() {
+                    self.shadow(shadow)
+                }
+            }
+            for i in [ITALIC, UNDERLINED, STRIKETHROUGH, BOLD, OBFUSCATED] {
+                if tags & (DECORATION << i32.wrap(i)) != 0 {
+                    if let on = left.marks[i] {
+                        self.tag(if on { String(MARKS[i]) } else { "!{MARKS[i]}" })
+                        left.marks[i] = none
+                    }
+                }
+            }
+            if tags & FONT != 0 {
+                if let font = left.font.take() {
+                    self.tag("font")
+                    for part in font.trim_prefix("minecraft:").split(":") {
+                        self.argument(part)
+                    }
+                }
+            }
+            if tags & INSERT != 0 {
+                if let text = left.insertion.take() {
+                    self.tag("insert")
+                    self.argument(text)
+                }
+            }
+            if tags & COLOR != 0 {
+                if let color = left.color.take() {
+                    self.tag(color_text(color))
+                }
+            }
+            if tags & CLICK != 0 {
+                if let click = left.click.take() {
+                    try self.click(mut vm, click)
+                }
+            }
+            if tags & HOVER != 0 {
+                if let hover = left.hover.take() {
+                    try self.hover(mut vm, hover)
+                }
+            }
+        }
+    }
+
+    fn shadow(mut self, shadow: i32) {
+        if shadow == 0 {
+            self.tag("!shadow")
+            return
+        }
+        let rgb = shadow & 0xFFFFFF
+        let alpha = shadow >>> 24
+        self.tag("shadow")
+        if let name = color_name(rgb) {
+            self.argument(String(name))
+            self.argument("{f32.nearest(alpha) / 255.0f32}")
+        } else {
+            self.argument("#{rgb:06X}{alpha:02X}")
+        }
+    }
+
+    fn click(mut self, vm: mut Vm, c: Click) ! Thrown {
+        if c.action == "show_dialog" {
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "show_dialog click events cannot be serialized by MiniMessage yet")
+        }
+        self.tag("click")
+        self.argument(c.action)
+        self.quoted_argument(c.value)
+        if let payload = c.payload {
+            self.argument(payload)
+        }
+    }
+
+    fn hover(mut self, vm: mut Vm, h: Hover) ! Thrown {
+        self.tag("hover")
+        match h {
+            Text(n) => {
+                self.argument("show_text")
+                try self.component(mut vm, n.value)
+            },
+            Item(item) => self.item(item),
+            Entity(e) => {
+                self.argument("show_entity")
+                self.argument(short_key(e.kind))
+                self.argument(e.uuid)
+                if let name = e.name {
+                    try self.component(mut vm, name.value)
+                }
+            },
+            // MiniMessage has nothing for it.
+            Achievement(_) => fail Thrown.NullPointer,
+        }
+    }
+
+    fn item(mut self, item: HoverItem) {
+        self.argument("show_item")
+        self.argument(short_key(item.id))
+        if item.count == 1 and item.tag == none and item.components.is_empty() {
+            return
+        }
+        self.argument("{item.count}")
+        if let tag = item.tag {
+            self.argument(tag)
+            return
+        }
+        for (name, value) in item.components {
+            self.argument(short_key(name))
+            self.argument(value)
+        }
+    }
+
+    // The tag of a component that isn't text. False if no resolver has it.
+    fn special(mut self, vm: mut Vm, n: Node) -> bool ! Thrown {
+        match n.contents {
+            Virtual(o) => {
+                if not self.has(GRADIENT | RAINBOW) {
+                    return false
+                }
+                self.tag(o.tag)
+                for a in o.args {
+                    self.argument(a)
+                }
+            },
+            Keybind(key) => {
+                if not self.has(KEY) {
+                    return false
+                }
+                self.tag("key")
+                self.argument(key)
+            },
+            Translatable(t) => {
+                if not self.has(if t.fallback == none { LANG } else { LANG_OR }) {
+                    return false
+                }
+                self.tag(if t.fallback == none { "lang" } else { "lang_or" })
+                self.argument(t.key)
+                if let fallback = t.fallback {
+                    self.argument(fallback)
+                }
+                for a in t.args {
+                    try self.component(mut vm, a)
+                }
+            },
+            Selector(pattern, separator) => {
+                if not self.has(SELECTOR) {
+                    return false
+                }
+                self.tag("sel")
+                self.argument(pattern)
+                if let s = separator {
+                    try self.component(mut vm, s.value)
+                }
+            },
+            Score(name, objective, value) => {
+                if not self.has(SCORE) {
+                    return false
+                }
+                self.tag("score")
+                self.argument(name)
+                self.argument(objective)
+                if let v = value {
+                    self.argument(v)
+                }
+            },
+            Nbt(t) => {
+                if not self.has(NBT) {
+                    return false
+                }
+                self.tag("nbt")
+                self.argument(t.source)
+                self.argument(t.from)
+                self.argument(t.path)
+                if let s = t.separator {
+                    try self.component(mut vm, s.value)
+                }
+                if t.interpret {
+                    self.argument("interpret")
+                }
+            },
+            Object(o) => return self.picture(o),
+            Text(_) | Rendered(_) | Literal(_) => return false,
+        }
+        return true
+    }
+
+    fn picture(mut self, o: ObjectText) -> bool {
+        match o.shows {
+            Sprite(atlas, sprite) => {
+                if not self.has(SPRITE) {
+                    return false
+                }
+                self.tag("sprite")
+                if atlas != BLOCK_ATLAS {
+                    self.argument(atlas)
+                }
+                self.argument(sprite)
+            },
+            Head(h) => {
+                let given = [h.name.copy(), h.uuid.copy(), short_key(h.texture)].filter(|t| not t.is_empty())
+                if given.len() > 1 or not self.has(HEAD) {
+                    return false
+                }
+                self.tag("head")
+                for text in given {
+                    self.argument(text)
+                }
+                if not h.hat {
+                    self.argument("false")
+                }
+            },
+        }
+        return true
+    }
+}
+
+// Text inside a tag, in quotes if it has to be or `is_quoted` says so.
+fn in_tag(text: String, is_quoted: bool) -> String {
+    if text.contains("'") {
+        return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    }
+    if is_quoted or text.contains(">") or text.contains(":") or text.contains(" ") or text.contains("\"") {
+        return "'{text.replace("\\", "\\\\")}'"
+    }
+    return text.copy()
+}
+
+//@ net/kyori/adventure/text/minimessage/MiniMessage.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/Object;
+//@ net/kyori/adventure/text/minimessage/MiniMessage.serialize(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;
+pub fn serialize(vm: mut Vm, this: Ref, component: Ref) -> Ref ! Thrown {
+    let n = try node_of(vm, component)
+    let m = try mini_of(vm, this, NULL, NULL)
+    var tags: List<i32> = []
+    for k in m.known {
+        if let Standard(bits) = k {
+            tags.insert(0, bits)
+        }
+    }
+    let text = try written(mut vm, n, tags, m.is_strict)
+    return vm.new_text(text)
+}

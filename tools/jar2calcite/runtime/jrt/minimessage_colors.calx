@@ -1,0 +1,353 @@
+module jrt.minimessage_colors
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{parse_double, parse_int}
+import jrt.chat.{Contents, Node, Origin, color_text, hex_color, named_color}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION}
+import jrt.component.{mix}
+import jrt.vm.{Vm}
+
+// What MiniMessage's tags are given, and the tags that color text a letter at a time. It follows
+// adventure-text-minimessage 5.2.0 (MIT, see licences/kyori.txt).
+
+/// A tag's arguments, taken one by one.
+pub struct Args {
+    pub all: List<String> = []
+    pub at: usize = 0
+    /// Where each of them is in the text, with its quotes.
+    pub places: List<(usize, usize)> = []
+    /// The `ArgumentQueue` with the same ones, once a resolver of the plugin's has asked for it.
+    pub queue: Ref = NULL
+    /// Whether a resolver that knows the tag didn't take these.
+    pub is_refused: bool = false
+}
+
+impl Args {
+    pub fn next(mut self) -> String? {
+        if self.at >= self.all.len() {
+            return none
+        }
+        self.at += 1
+        return some(self.all[self.at - 1].copy())
+    }
+
+    pub fn has_next(self) -> bool {
+        return self.at < self.all.len()
+    }
+}
+
+/// What `Integer.parseInt` makes of a text, or `none`.
+pub fn whole_number(vm: mut Vm, text: String) -> i32? {
+    let s = vm.new_text(text.copy())
+    let ok(v) = parse_int(mut vm, s) else return none
+    return some(v)
+}
+
+/// What `Double.parseDouble` makes of a text, or `none`.
+pub fn real_number(vm: mut Vm, text: String) -> f64? {
+    let s = vm.new_text(text.copy())
+    let ok(v) = parse_double(mut vm, s) else return none
+    return some(v)
+}
+
+/// The color a tag by this name has, or `none` if it isn't one's name.
+pub fn tag_color(name: String) -> i32? {
+    return match name {
+        "grey" => named_color("gray"),
+        "dark_grey" => named_color("dark_gray"),
+        _ => named_color(name) ?? hex_color(name),
+    }
+}
+
+/// The color an argument names. Adventure looks at its first letter without asking whether it has one.
+pub fn color_named(vm: mut Vm, name: String) -> i32? ! Thrown {
+    if name.is_empty() {
+        fail vm.raise(STRING_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index 0 out of bounds for length 0")
+    }
+    return tag_color(name)
+}
+
+/// A gradient or a rainbow, which colors the text in it a letter at a time.
+pub struct Coloring {
+    /// A gradient's colors, in the order they come. Empty for a rainbow.
+    colors: List<i32> = []
+    /// Where it starts: between a gradient's colors, or in a rainbow from 0 to 1.
+    phase: f64 = 0.0
+    is_reversed: bool = false
+    /// The tag and its arguments, to write it again.
+    tag: String
+    args: List<String> = []
+    /// How many letters there are, and which is next.
+    size: i32 = 0
+    index: i32 = 0
+    /// How deep the text is that has a color of its own, or -1. What's inside it keeps that.
+    off: i32 = -1
+}
+
+const WHITE: i32 = 0xFFFFFF
+
+// The phase is from -1 to 1. One below 0 goes through the colors backwards.
+fn gradient_of(given: f64, wanted: own List<i32>) -> Coloring {
+    var c = Coloring { tag: "gradient", colors: if wanted.is_empty() { [WHITE, 0] } else { wanted } }
+    if c.colors != [WHITE, 0] {
+        for color in c.colors {
+            c.args.push(color_text(color))
+        }
+    }
+    let steps = f64(i32.wrap(c.colors.len()) - 1)
+    c.phase = if given < 0.0 { (1.0 + given) * steps } else { given * steps }
+    let written = if given < 0.0 { c.phase - 1.0 } else { c.phase }
+    if written != 0.0 {
+        c.args.push("{written}")
+    }
+    if given < 0.0 {
+        c.colors.reverse()
+    }
+    return c
+}
+
+// The colors a gradient or a transition is given and the phase after them, or `none` if it has
+// anything else.
+fn colors_and_phase(vm: mut Vm, args: mut Args) -> (List<i32>, f64)? ! Thrown {
+    var colors: List<i32> = []
+    while let a = args.next() {
+        if let color = try color_named(mut vm, a) {
+            colors.push(color)
+            continue
+        }
+        if args.has_next() {
+            return none
+        }
+        let phase = real_number(mut vm, a) else return none
+        return if phase < -1.0 or phase > 1.0 { none } else { some((colors, phase)) }
+    }
+    return some((colors, 0.0))
+}
+
+/// What a `gradient`, `rainbow` or `pride` tag does with these arguments, or `none` if it doesn't
+/// take them.
+pub fn coloring(vm: mut Vm, name: String, args: mut Args) -> Coloring? ! Thrown {
+    match name {
+        "rainbow" => return rainbow(mut vm, args.next() ?? ""),
+        "pride" => return pride(mut vm, (args.next() ?? "").to_lower_root()),
+        _ => {},
+    }
+    let (colors, phase) = (try colors_and_phase(mut vm, mut args)) else return none
+    return if colors.len() == 1 { none } else { some(gradient_of(phase, colors)) }
+}
+
+fn rainbow(vm: mut Vm, given: String) -> Coloring? {
+    var c = Coloring { tag: "rainbow", is_reversed: given.starts_with("!") }
+    let digits = given[if c.is_reversed { 1 } else { 0 }..].copy()
+    if not digits.is_empty() {
+        let phase = whole_number(mut vm, digits) else return none
+        c.phase = f64(phase) / 10.0
+    }
+    let phase = i64.round(c.phase * 10.0)
+    if phase != 0 {
+        c.args.push(if c.is_reversed { "!{phase}" } else { "{phase}" })
+    } else if c.is_reversed {
+        c.args.push("!")
+    }
+    return some(c)
+}
+
+fn pride(vm: mut Vm, given: String) -> Coloring? {
+    if let colors = flag(given) {
+        return some(gradient_of(0.0, colors))
+    }
+    var phase = 0.0
+    if not given.is_empty() {
+        let wanted = real_number(mut vm, given) else return none
+        if wanted < -1.0 or wanted > 1.0 {
+            return none
+        }
+        phase = wanted
+    }
+    return some(gradient_of(phase, flag("pride") ?? []))
+}
+
+fn flag(name: String) -> List<i32>? {
+    return match name {
+        "pride" => some([0xE50000, 0xFF8D00, 0xFFEE00, 0x28121, 0x004CFF, 0x770088]),
+        "progress" => some([0xFFFFFF, 0xFFAFC7, 0x73D7EE, 0x613915, 0x000000, 0xE50000, 0xFF8D00, 0xFFEE00, 0x28121, 0x004CFF, 0x770088]),
+        "trans" => some([0x5BCFFB, 0xF5ABB9, 0xFFFFFF, 0xF5ABB9, 0x5BCFFB]),
+        "bi" => some([0xD60270, 0x9B4F96, 0x0038A8]),
+        "pan" => some([0xFF1C8D, 0xFFD700, 0x1AB3FF]),
+        "nb" => some([0xFCF431, 0xFCFCFC, 0x9D59D2, 0x282828]),
+        "lesbian" => some([0xD62800, 0xFF9B56, 0xFFFFFF, 0xD462A6, 0xA40062]),
+        "ace" => some([0x000000, 0xA4A4A4, 0xFFFFFF, 0x810081]),
+        "agender" => some([0x000000, 0xBABABA, 0xFFFFFF, 0xBAF484, 0xFFFFFF, 0xBABABA, 0x000000]),
+        "demisexual" => some([0x000000, 0xFFFFFF, 0x6E0071, 0xD3D3D3]),
+        "genderqueer" => some([0xB57FDD, 0xFFFFFF, 0x49821E]),
+        "genderfluid" => some([0xFE76A2, 0xFFFFFF, 0xBF12D7, 0x000000, 0x303CBE]),
+        "intersex" => some([0xFFD800, 0x7902AA, 0xFFD800]),
+        "aro" => some([0x3BA740, 0xA8D47A, 0xFFFFFF, 0xABABAB, 0x000000]),
+        "femboy" => some([0xD260A5, 0xE4AFCD, 0xFEFEFE, 0x57CEF8, 0xFEFEFE, 0xE4AFCD, 0xD260A5]),
+        "intersex inclusive" => some([0xFFD800, 0x7902AA, 0xFFD800, 0xFFFFFF, 0xFFAFC7, 0x73D7EE, 0x613915, 0x000000, 0xE50000, 0xFF8D00, 0xFFEE00, 0x28121, 0x004CFF, 0x770088]),
+        "baker" => some([0xCD66FF, 0xFF6599, 0xFE0000, 0xFE9900, 0xFFFF01, 0x009900, 0x0099CB, 0x350099, 0x990099]),
+        "philly" => some([0x000000, 0x784F17, 0xFE0000, 0xFD8C00, 0xFFE500, 0x119F0B, 0x0644B3, 0xC22EDC]),
+        "queer" => some([0x000000, 0x9AD9EA, 0x00A3E8, 0xB5E51D, 0xFFFFFF, 0xFFC90D, 0xFC6667, 0xFEAEC9, 0x000000]),
+        "gay" => some([0x078E70, 0x26CEAA, 0x98E8C1, 0xFFFFFF, 0x7BADE2, 0x5049CB, 0x3D1A78]),
+        "bigender" => some([0xC479A0, 0xECA6CB, 0xD5C7E8, 0xFFFFFF, 0xD5C7E8, 0x9AC7E8, 0x6C83CF]),
+        "demigender" => some([0x7F7F7F, 0xC3C3C3, 0xFBFF74, 0xFFFFFF, 0xFBFF74, 0xC3C3C3, 0x7F7F7F]),
+        _ => none,
+    }
+}
+
+/// The one color a `transition` tag gives its text, or `none` if it doesn't take these arguments.
+pub fn transition(vm: mut Vm, args: mut Args) -> i32? ! Thrown {
+    let is_plain = not args.has_next()
+    let (wanted, given) = (try colors_and_phase(mut vm, mut args)) else return none
+    if not is_plain and wanted.len() < 2 {
+        return none
+    }
+    var colors: List<i32> = if is_plain { [WHITE, 0] } else { wanted }
+    var phase = f32.nearest(given)
+    let is_backwards = phase < 0.0
+    if is_backwards {
+        phase += 1.0
+        colors.reverse()
+    }
+    let count = f32.nearest(colors.len() - 1)
+    let step = 1.0f32 / count
+    for i in 1..colors.len() {
+        let at = f32.nearest(i) * step
+        if at >= phase {
+            let part = 1.0f32 + (phase - at) * count
+            return some(if is_backwards { mix(1.0f32 - part, colors[i], colors[i - 1]) } else { mix(part, colors[i - 1], colors[i]) })
+        }
+    }
+    return some(colors[0])
+}
+
+impl Coloring {
+    /// The component with its letters colored, of which there are `size`. Around them goes what says
+    /// which tag it was, unless it's `is_flat`.
+    pub fn color_all(mut self, vm: mut Vm, whole: Node, size: i32, is_flat: bool) -> Node ! Thrown {
+        self.size = size
+        self.index = if self.is_reversed { size - 1 } else { 0 }
+        if is_flat {
+            return try self.color_in(mut vm, whole, 0)
+        }
+        let origin = Origin { tag: self.tag.copy(), args: self.args.copy(), inside: Box(whole.copy()) }
+        var out = Node { contents: Contents.Virtual(origin), style: whole.style.copy() }
+        for e in whole.extra {
+            out.add(try self.color_in(mut vm, e, 1))
+        }
+        return out
+    }
+
+    fn color_in(mut self, vm: mut Vm, n: Node, depth: i32) -> Node ! Thrown {
+        var out = try self.colored(mut vm, n, depth)
+        for e in n.extra {
+            out.add(try self.color_in(mut vm, e, depth + 1))
+        }
+        return out
+    }
+
+    // One piece without what's after it.
+    fn colored(mut self, vm: mut Vm, n: Node, depth: i32) -> Node ! Thrown {
+        var out = Node { contents: n.contents.copy(), style: n.style.copy() }
+        let is_off = (self.off >= 0 and depth > self.off) or n.style.color != none
+        if is_off {
+            if self.off < 0 or depth < self.off {
+                self.off = depth
+            }
+        } else {
+            self.off = -1
+        }
+        match n.contents {
+            Text(t) => {
+                if is_off {
+                    self.skip(rune_count(t))
+                } else if not t.is_empty() {
+                    // The letters have the style, and what they're in has none.
+                    out = Node.text("")
+                    for r in t.runes() {
+                        var letter = Node { contents: Contents.Text("{r}"), style: n.style.copy() }
+                        letter.style.color = some(try self.color(mut vm))
+                        out.add(letter)
+                        self.skip(1)
+                    }
+                }
+            },
+            Virtual(_) => {},
+            Rendered(r) => self.skip(rune_count(r.said)),
+            _ => {
+                if not is_off {
+                    out.style.color = some(try self.color(mut vm))
+                    self.skip(1)
+                }
+            },
+        }
+        return out
+    }
+
+    fn skip(mut self, count: i32) {
+        for _ in 0..count {
+            if self.is_reversed {
+                self.index = if self.index == 0 { self.size - 1 } else { self.index - 1 }
+            } else {
+                self.index += 1
+            }
+        }
+    }
+
+    // The next letter's color.
+    fn color(self, vm: mut Vm) -> i32 ! Thrown {
+        if self.colors.is_empty() {
+            let hue = f32.nearest((f64(f32.nearest(self.index) / f32.nearest(self.size)) + self.phase) % 1.0)
+            if hue < 0.0 or hue > 1.0 {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "h ({hue}) is not inside the required range: [0,1]")
+            }
+            return hue_color(hue)
+        }
+        let count = i32.wrap(self.colors.len())
+        let step = if self.size == 1 { 0.0 } else { f64(count - 1) / f64(self.size - 1) }
+        let position = f64(self.index) * step + self.phase
+        let low = i32.saturate(position.floor())
+        let high = i32.saturate(position.ceil())
+        return mix(f32.nearest(position) - f32.nearest(low), self.colors[usize.wrap(low % count)], self.colors[usize.wrap(high % count)])
+    }
+}
+
+pub fn rune_count(text: String) -> i32 {
+    var n = 0
+    for _ in text.runes() {
+        n += 1
+    }
+    return n
+}
+
+/// How many letters a component has for a gradient. What isn't text counts as one.
+pub fn letters(n: Node) -> i32 {
+    var count = match n.contents {
+        Text(t) => rune_count(t),
+        Rendered(r) => rune_count(r.said),
+        Virtual(_) => 0,
+        _ => 1,
+    }
+    for e in n.extra {
+        count += letters(e)
+    }
+    return count
+}
+
+// The brightest color of a hue, from 0 to 1.
+fn hue_color(hue: f32) -> i32 {
+    let h = hue * 6.0
+    let sector = i32.saturate(h.floor())
+    let f = h - h.floor()
+    let up = i32.saturate((1.0f32 - (1.0f32 - f)) * 255.0)
+    let down = i32.saturate((1.0f32 - f) * 255.0)
+    let (r, g, b) = match sector {
+        0 => (255, up, 0),
+        1 => (down, 255, 0),
+        2 => (0, 255, up),
+        3 => (0, down, 255),
+        4 => (up, 0, 255),
+        _ => (255, 0, down),
+    }
+    return r << 16 | g << 8 | b
+}
