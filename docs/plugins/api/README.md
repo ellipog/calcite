@@ -169,7 +169,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets all of them,
 | `net_http` | 13 | no | Make HTTP and HTTPS requests to other hosts. |
 | `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
 | `raw_packets` | 15 | no | Read, change and cancel the raw packets clients send and are sent, send raw packets, and change handshakes. |
-| `auth` | 16 | no | Decide logins as the authentication provider. |
+| `auth` | 16 | no | Decide logins as the authentication provider, or let a player in under another name or UUID. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, remap registry IDs per connection, register items with no `base`, which only a modded client shows, register blocks a vanilla client would be shown otherwise than the server has them, and register entities whose dimensions differ from their vanilla `template`. |
 | `session_op` | 18 | no | Override online players' operator levels until disconnect. With `require-trusted-plugins=true`, needs an explicit grant, even for trusted plugins. |
 | `management_rpc` | 19 | no | Register methods on the management server's JSON-RPC API, which its clients call with the management secret. |

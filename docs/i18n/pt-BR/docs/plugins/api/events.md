@@ -2773,3 +2773,39 @@ Mudou o que um espaço do inventário de um jogador contém, seja qual for a cau
 | `old` | `item` | não | O que continha. Omitido se estava vazio. Opcional. |
 | `item` | `item` | não | O que contém agora. Omitido se está vazio. Opcional. |
 | `triggers` | `bool` | sim | Se os progressos que olham o inventário ficam sabendo. |
+
+## player_join_place
+
+Onde um jogador que está entrando aparece no jogo, antes de os chunks de lá serem carregados. Ele ainda não está online, mas o identificador já dá o nome e o UUID dele. Não é disparado para um jogador mantido em uma reinicialização a quente.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | sim | O mundo em que ele entra. |
+| `at` | `vec3` | sim | Em que lugar dele. Um fora dos limites do mundo não muda nada. |
+| `yaw` | `f32` | sim | Para que lado ele vai olhar. |
+| `pitch` | `f32` | sim | Quanto para cima ou para baixo. |
+| `first` | `bool` | não | Se ele não tem dados salvos aqui, sendo então um lugar no ponto de nascimento do mundo. |
+
+## login_profile
+
+Já se sabe quem é um cliente, pelo servidor de sessões, pelo provedor de autenticação, por um proxy ou, no modo offline, pelo próprio nome, e nada mais foi verificado. Cancelar o recusa com o motivo. O perfil pode ser alterado, e então os banimentos, a lista de permissões, a lotação, a lista de operadores, o arquivo do jogador e `player_login` seguem o novo. Um cliente também é recusado se um manipulador falhar ou deixar um nome ou UUID que nenhum jogador pode ter.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | não | A conexão. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. O identificador dá o nome e o UUID com que ele chegou. |
+| `address` | `str` | não | O endereço do cliente, ou o encaminhado atrás de um proxy. |
+| `transferred` | `bool` | não | Se veio por uma transferência. |
+| `name` | `str` | sim | O nome, de 1 a 16 caracteres ASCII imprimíveis sem espaços. Só um plugin com `auth` pode alterá-lo. |
+| `uuid` | `str` | sim | O UUID como texto. Só um plugin com `auth` pode alterá-lo. |
+| `properties` | `list:nbt` | sim | O que o servidor de sessões diz dele, uma lista de compostos com `name`, `value` e, se assinada, `signature`. A skin está na chamada `textures`. |
+| `reason` | `text` | sim | Por que é recusado, se cancelado. |
