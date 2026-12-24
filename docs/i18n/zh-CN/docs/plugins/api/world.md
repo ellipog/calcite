@@ -799,7 +799,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 世界的 ID，可以在任何命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID 或 `minecraft:flat`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type`、字符串 `generator`（噪声设置 ID 或 `minecraft:flat`）、长整数 `seed`、复合标签 `flat`（超平坦世界的设置，格式与 `server.properties` 中的 `generator_settings` 相同），以及可选的字节 `structures`，为 0 时世界中没有结构。可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator`、`seed` 和 `flat`。字节 `temporary` 为 1 时，世界会在关闭时删除，若服务器崩溃则在下次启动时删除；此时若已有保存过的同名世界，则返回 `io_error`。整数 `made` 是插件自己生成的部分，用 `1 << stage` 表示 `WorldgenStage` 的 `biomes`、`terrain` 和 `surface_and_carvers` 阶段：有区块等待插件时，会用 `terrain_wanted` 通知。整数 `without` 是原版不生成的部分：1 为噪声，2 为地表，4 为洞穴，8 为地物以及构成结构的方块，16 为区块自带的生物。两者都不随世界保存，打开时不给出它们，世界就由原版生成。 |
 
 结果： [`handle:world`](README.md#handles). 该世界。
 
@@ -991,3 +991,22 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 | `version` | `i32` | 该版本的数据版本，例如 1.20.4 为 3700。 |
 
 结果： `bytes`. 该部分的数据，为 NBT 复合标签。
+
+## chunks_load
+
+像 `chunk_load` 加载一个区块那样，在返回之前加载多个区块，并同时生成其中的新区块。超过 4096 个时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.23 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `chunks` | `bytes` | 每个区块的 X 和 Z，均为小端 `i32`。 |
+
+结果： `u32`. 其中现在已加载的数量。服务器无法等待，或在本刻中已等满允许的时间时，会少于请求的数量。

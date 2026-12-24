@@ -799,7 +799,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID del mundo, en cualquier espacio de nombres. |
-| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido o `minecraft:flat`), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. El entero `made` es lo que el propio plugin genera del mundo, `1 << stage` para las etapas `biomes`, `terrain` y `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa de los chunks que lo esperan. El entero `without` es lo que vanilla no genera: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk. Ninguno se guarda con el mundo, que es el de vanilla cuando se abre sin ellos. |
+| `settings` | `bytes` | Un compuesto NBT: la cadena `dimension_type`, la cadena `generator` (un ID de ajustes de ruido o `minecraft:flat`), el entero largo `seed`, el compuesto `flat` con los ajustes de un mundo plano, tal como los tiene `generator_settings` en `server.properties`, y el byte opcional `structures`, que es 0 para un mundo sin estructuras. La cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator`, `seed` y `flat`. El byte `temporary` es 1 para un mundo que se borra al cerrarse, o en el siguiente arranque tras un fallo del servidor: con él, un mundo ya guardado con ese nombre da `io_error`. El entero `made` es lo que el propio plugin genera del mundo, `1 << stage` para las etapas `biomes`, `terrain` y `surface_and_carvers` de `WorldgenStage`: `terrain_wanted` avisa de los chunks que lo esperan. El entero `without` es lo que vanilla no genera: 1 para el ruido, 2 para la superficie, 4 para las cuevas, 8 para las features y aquello de lo que se construyen las estructuras, y 16 para los mobs con los que viene un chunk. Ninguno se guarda con el mundo, que es el de vanilla cuando se abre sin ellos. |
 
 Resultado: [`handle:world`](README.md#handles). El mundo.
 
@@ -991,3 +991,22 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 | `version` | `i32` | La versión de datos de esa versión, como 3700 para 1.20.4. |
 
 Resultado: `bytes`. La pieza, como compound NBT.
+
+## chunks_load
+
+Carga varios chunks antes de volver, igual que `chunk_load` carga uno, y genera los nuevos en paralelo. Devuelve `budget_exceeded` para más de 4096.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.23 | server | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `chunks` | `bytes` | La X y la Z de cada chunk como `i32` little-endian. |
+
+Resultado: `u32`. Cuántos de ellos están cargados ahora. Menos de los pedidos cuando el servidor no puede esperar, o ya ha esperado todo lo que puede en este tick.

@@ -2568,7 +2568,8 @@ typedef struct CalciteHostV1 {
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
     int32_t (*structure_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_626[14];
+    int32_t (*chunks_load)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+    void* reserved_627[13];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
     void* reserved_642[18];
@@ -4968,6 +4969,10 @@ CALCITE_V1_IMPORT("structure_look") int32_t calcite_v1_structure_look(uint64_t c
  * stack. (ID 625)
  */
 CALCITE_V1_IMPORT("data_upgrade") int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+/* Loads several chunks before it returns, as `chunk_load` loads one, and makes those that are new
+ * side by side. Returns `budget_exceeded` for more than 4096. (ID 626)
+ */
+CALCITE_V1_IMPORT("chunks_load") int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
 /* Looks at one argument of a command, for a plugin that reads its commands itself. `read` says how
  * far Minecraft's reader gets at a place in a text and what it makes of it, or what's wrong and
  * where. `suggest` says what Minecraft completes there, `find` which entities, profiles or place

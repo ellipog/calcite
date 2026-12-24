@@ -945,6 +945,14 @@ pub interface LentChunks {
     /// own to make first. A chunk that's made can have entities, which take IDs and seeds of the ones
     /// the call was lent, `draws`: it goes on with those given back.
     fn load(self, dim: usize, cx: i32, cz: i32, by: String, draws: mut EntityDraws?) -> bool
+    /// Loads `chunks` of world `dim` side by side, as `load` loads one, and says how many are full now.
+    fn load_all(self, dim: usize, chunks: List<(i32, i32)>, by: String, draws: mut EntityDraws?) -> usize {
+        var there: usize = 0
+        for (x, z) in chunks {
+            if self.load(dim, x, z, by, mut draws) { there += 1 }
+        }
+        return there
+    }
     /// The part `part` of world `dim`, as `world_look` has it. `none` for a part there isn't.
     fn world_part(self, dim: usize, part: String) -> JavaHashMap<String, Tag>? {
         return none
@@ -4126,6 +4134,41 @@ impl CoreHost {
         return enabled
     }
 
+    // Loads the chunks `wanted` while the call waits, and says how many of them are there then.
+    fn load_lent(self, world: AbiHandle, wanted: List<(i32, i32)>) -> usize ! i32 {
+        for (x, z) in wanted {
+            // The world ends 30,000,000 blocks out, as for `terrain_request`.
+            if x < -1875000 or x >= 1875000 or z < -1875000 or z >= 1875000 { fail STATUS_BAD_ARGUMENT }
+        }
+        let s = unsafe { state_at(self.state) }
+        let b = s.value.bindings.copy()
+        let native = s.value.native
+        let by = s.value.id.copy()
+        unsafe { _ = s.into_ptr() }
+        let frame = b else fail STATUS_UNSUPPORTED
+        // The workers that make chunks are asked over queues, and Calx ends a native plugin's call
+        // that uses one from outside its heap, the host's part of it included.
+        if native { fail STATUS_UNSUPPORTED }
+        let chunks = frame.chunks else fail STATUS_WRONG_PHASE
+        if frame.in_level { return 0 }
+        let worlds = frame.worlds else fail STATUS_WRONG_PHASE
+        let dim = world_slot(worlds.value, world) else fail STATUS_STALE_HANDLE
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var draws = frame.draws
+        let full = chunks.load_all(dim, wanted, by, mut draws)
+        var drawn = unsafe { state_at(self.state) }
+        if let current = mut drawn.value.bindings { current.draws = draws }
+        if drawn.value.effects != 0 {
+            var e = drawn.value.changes()
+            if e.value.draws != none { e.value.draws = draws }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = drawn.into_ptr() }
+        self.kept_off(wall, cpu)
+        return full
+    }
+
     // What the server lends to open or close a world while the call waits, and the call's bindings
     // (CAL-2839). Where it can't: as for `chunk_load`, and for a call within another plugin's.
     fn world_lent(self) -> (dyn LentChunks, Bindings, String) ! i32 {
@@ -6340,6 +6383,9 @@ const GOAL_HANDLES: u32 = 0x600000
 // search for the surface there stays a few thousand blocks at most.
 const MAX_NAVIGATE_Y: f64 = 4096.0
 
+// How many chunks one `chunks_load` can ask for.
+const CHUNKS_AT_ONCE: usize = 4096
+
 // Whether `name`, read as `id`, can be a world's: written out in full, and one its folder can have.
 fn world_name_fits(name: String, id: Identifier) -> bool {
     if name.len() > 255 or id.to_string() != name { return false }
@@ -7004,35 +7050,23 @@ impl HostV1 for CoreHost {
     fn chunk_load(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
         let there = self.chunk_loaded(ctx, world, chunk_x, chunk_z)
         if there != 0 { return there }
-        // The world ends 30,000,000 blocks out, as for `terrain_request`.
-        if chunk_x < -1875000 or chunk_x >= 1875000 or chunk_z < -1875000 or chunk_z >= 1875000 { return STATUS_BAD_ARGUMENT }
-        let s = unsafe { state_at(self.state) }
-        let b = s.value.bindings.copy()
-        let native = s.value.native
-        let by = s.value.id.copy()
-        unsafe { _ = s.into_ptr() }
-        let frame = b else return STATUS_UNSUPPORTED
-        // The workers that make chunks are asked over queues, and Calx ends a native plugin's call
-        // that uses one from outside its heap, the host's part of it included.
-        if native { return STATUS_UNSUPPORTED }
-        let chunks = frame.chunks else return STATUS_WRONG_PHASE
-        if frame.in_level { return 0 }
-        let worlds = frame.worlds else return STATUS_WRONG_PHASE
-        let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
-        let wall = call_begins_ns()
-        let cpu = unsafe { cx_clock_thread_cpu_ns() }
-        var draws = frame.draws
-        let full = chunks.load(dim, chunk_x, chunk_z, by, mut draws)
-        var drawn = unsafe { state_at(self.state) }
-        if let current = mut drawn.value.bindings { current.draws = draws }
-        if drawn.value.effects != 0 {
-            var e = drawn.value.changes()
-            if e.value.draws != none { e.value.draws = draws }
-            unsafe { _ = e.into_ptr() }
+        return match self.load_lent(world, [(chunk_x, chunk_z)]) {
+            ok(full) => if full == 1 { 1 } else { 0 },
+            err(status) => status,
         }
-        unsafe { _ = drawn.into_ptr() }
-        self.kept_off(wall, cpu)
-        return if full { 1 } else { 0 }
+    }
+
+    fn chunks_load(mut self, ctx: CtxToken, world: AbiHandle, chunks: List<u8>, out: mut u32) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if chunks.len() % 8 != 0 { return STATUS_BAD_LAYOUT }
+        if chunks.len() / 8 > CHUNKS_AT_ONCE { return STATUS_BUDGET_EXCEEDED }
+        var wanted = List<(i32, i32)>()
+        for i in 0..chunks.len() / 8 { wanted.push((i32_le(chunks, i * 8), i32_le(chunks, i * 8 + 4))) }
+        match self.load_lent(world, wanted) {
+            ok(full) => out = u32.wrap(full),
+            err(status) => return status,
+        }
+        return STATUS_OK
     }
 
     fn server_protocol(mut self, ctx: CtxToken, out: mut u32) -> i32 {
@@ -10382,6 +10416,7 @@ impl HostV1 for CoreHost {
                 let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
                 let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
             }
+            if fields.contains("temporary") { return STATUS_BAD_ARGUMENT }
             var anvil = true
             if let given = fields.find(String("storage")) {
                 let Tag.Str(kind) = given else return STATUS_BAD_ARGUMENT
@@ -10444,6 +10479,7 @@ impl HostV1 for CoreHost {
         }
         if let given = fields.find(String("flat")) { let Tag.Compound(_) = given else return STATUS_BAD_ARGUMENT }
         if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
+        if let given = fields.find(String("temporary")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
         if fields.contains("storage") or fields.contains("source") { return STATUS_BAD_ARGUMENT }
         for (part, all) in [("made", ASKED_STAGES), ("without", WITHOUT_ANY)] {
             if let given = fields.find(String(part)) {

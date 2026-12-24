@@ -799,7 +799,7 @@ int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The world's ID, in any namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator`, a noise settings ID or `minecraft:flat`, long `seed`, compound `flat` with a flat world's settings, as `generator_settings` has them in `server.properties`, and byte `structures`, 0 for a world without any, which can be left out. String `like` may name a loaded world in place of `dimension_type`, `generator`, `seed` and `flat`. Int `made` is what the plugin makes of it itself, `1 << stage` for the stages `biomes`, `terrain` and `surface_and_carvers` of `WorldgenStage`: a chunk that waits for it is told with `terrain_wanted`. Int `without` is what vanilla doesn't make: 1 for the noise, 2 for the surface, 4 for caves, 8 for features and what structures are built of, and 16 for the mobs a chunk comes with. Neither is kept with the world, which is vanilla's wherever it's opened without them. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator`, a noise settings ID or `minecraft:flat`, long `seed`, compound `flat` with a flat world's settings, as `generator_settings` has them in `server.properties`, and byte `structures`, 0 for a world without any, which can be left out. String `like` may name a loaded world in place of `dimension_type`, `generator`, `seed` and `flat`. Byte `temporary` is 1 for a world that's deleted when it closes, or at the next start after a crash: with it, a world of that name that's saved already gives `io_error`. Int `made` is what the plugin makes of it itself, `1 << stage` for the stages `biomes`, `terrain` and `surface_and_carvers` of `WorldgenStage`: a chunk that waits for it is told with `terrain_wanted`. Int `without` is what vanilla doesn't make: 1 for the noise, 2 for the surface, 4 for caves, 8 for features and what structures are built of, and 16 for the mobs a chunk comes with. Neither is kept with the world, which is vanilla's wherever it's opened without them. |
 
 Result: [`handle:world`](README.md#handles). The world.
 
@@ -991,3 +991,22 @@ int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t ki
 | `version` | `i32` | That version's data version, such as 3700 for 1.20.4. |
 
 Result: `bytes`. The piece, as an NBT compound.
+
+## chunks_load
+
+Loads several chunks before it returns, as `chunk_load` loads one, and makes those that are new side by side. Returns `budget_exceeded` for more than 4096.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.23 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `chunks` | `bytes` | Each chunk's X and Z as little-endian `i32`s. |
+
+Result: `u32`. How many of them are loaded now. Fewer than asked for where the server can't wait, or has waited all it may in this tick.
