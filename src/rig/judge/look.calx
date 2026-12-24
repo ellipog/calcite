@@ -1,0 +1,476 @@
+module rig.judge.look
+
+// How things look to a player, as text two servers' can be compared by. A text is the same however
+// its components are nested, whether its colours are named, written as hex or as the old codes,
+// and an item is the same whatever order its components come in. What's never the same twice, such
+// as a date or a random ID, is masked.
+
+import nbt.snbt
+import nbt.tag.{Tag}
+import rig.judge.decode.{component_tag}
+import std.json.{Json, parse}
+import std.regex.{Regex}
+
+const NAMED: [(str, str); 16] = [("black", "#000000"), ("dark_blue", "#0000aa"), ("dark_green", "#00aa00"), ("dark_aqua", "#00aaaa"), ("dark_red", "#aa0000"), ("dark_purple", "#aa00aa"), ("gold", "#ffaa00"), ("gray", "#aaaaaa"), ("dark_gray", "#555555"), ("blue", "#5555ff"), ("green", "#55ff55"), ("aqua", "#55ffff"), ("red", "#ff5555"), ("light_purple", "#ff55ff"), ("yellow", "#ffff55"), ("white", "#ffffff")]
+
+const CODES: str = "0123456789abcdef"
+
+// How a piece of text looks.
+struct Look {
+    color: String = String()
+    bold: bool = false
+    italic: bool = false
+    underlined: bool = false
+    struck: bool = false
+    hidden: bool = false
+    // Everything else: what a click and the mouse over it do, its font, its shadow.
+    more: String = String()
+}
+
+impl Look {
+    fn words(self) -> String {
+        var out = self.color.copy()
+        for (is, name) in [(self.bold, "bold"), (self.italic, "italic"), (self.underlined, "underlined"), (self.struck, "struck"), (self.hidden, "hidden")] {
+            if is {
+                out.push_str(" {name}")
+            }
+        }
+        out.push_str(self.more)
+        return out.trim().copy()
+    }
+}
+
+fn color(given: String) -> String {
+    let c = given.to_lower_root()
+    for (name, hex) in NAMED {
+        if c == hex {
+            return String(name)
+        }
+    }
+    return c
+}
+
+fn on(j: Json) -> bool {
+    return match j {
+        Json.Bool(b) => b,
+        Json.Int(n) => n != 0,
+        Json.Str(s) => s == "true",
+        _ => false,
+    }
+}
+
+// Pieces of text, each with how it looks.
+type Pieces = List<(String, String)>
+
+fn put(out: mut Pieces, text: String, look: Look) {
+    if text.is_empty() {
+        return
+    }
+    let words = look.words()
+    let n = out.len()
+    if n > 0 {
+        // A space has no colour anyone sees.
+        let blank = text.trim().is_empty() and not look.underlined and not look.struck and look.more.is_empty()
+        if out[n - 1].1 == words or (blank and not out[n - 1].1.contains("underlined") and not out[n - 1].1.contains("struck") and not out[n - 1].1.contains("=")) {
+            out[n - 1].0.push_str(text)
+            return
+        }
+    }
+    out.push((text.copy(), words))
+}
+
+// A text with the old codes in it, each a `§` and a letter.
+fn coded(out: mut Pieces, text: String, look: Look) {
+    if not text.contains("§") {
+        put(mut out, text, look)
+        return
+    }
+    var now = look.copy()
+    for (i, part) in text.split("§").enumerate() {
+        if i == 0 {
+            put(mut out, part, now)
+            continue
+        }
+        if part.is_empty() {
+            continue
+        }
+        let code = part[..1].to_lower_root()
+        if let at = CODES.find(code) {
+            now = Look { color: String(NAMED[at].0), more: look.more.copy() }
+        } else if code == "r" {
+            now = look.copy()
+        } else if code == "l" {
+            now.bold = true
+        } else if code == "o" {
+            now.italic = true
+        } else if code == "n" {
+            now.underlined = true
+        } else if code == "m" {
+            now.struck = true
+        } else if code == "k" {
+            now.hidden = true
+        } else if code != "x" {
+            put(mut out, "§{part}", now)
+            continue
+        }
+        put(mut out, part[1..], now)
+    }
+}
+
+fn pieces(out: mut Pieces, j: Json, base: Look) {
+    match j {
+        Json.Str(s) => coded(mut out, s, base),
+        Json.Array(parts) => {
+            // The first of a list is the parent of the rest.
+            var look = base.copy()
+            for (i, p) in parts.enumerate() {
+                if i == 0 {
+                    look = looks(p, base)
+                }
+                pieces(mut out, p, if i == 0 { base.copy() } else { look.copy() })
+            }
+        },
+        Json.Object(m) => {
+            let look = looks(j, base)
+            if let t = m.find("text") {
+                pieces(mut out, t, look)
+            } else if let key = m.find("translate") {
+                var args = List<String>()
+                if let Json.Array(list) = j.get("with") ?? Json.Null {
+                    for a in list {
+                        args.push(looking(a, look))
+                    }
+                }
+                let word = key.as_str() ?? String()
+                if word == "chat.type.text" and args.len() == 2 {
+                    put(mut out, "<{args[0]}> {args[1]}", look)
+                } else {
+                    var said = "<{word}"
+                    if let f = m.find("fallback") {
+                        said.push_str(" or {f}")
+                    }
+                    for a in args {
+                        said.push_str("|{a}")
+                    }
+                    put(mut out, "{said}>", look)
+                }
+            } else {
+                for key in ["keybind", "selector", "score", "nbt", "object", "sprite", "player"] {
+                    if let v = m.find(key) {
+                        put(mut out, "<{key} {sorted(v)}>", look)
+                    }
+                }
+            }
+            if let Json.Array(extra) = j.get("extra") ?? Json.Null {
+                for p in extra {
+                    pieces(mut out, p, look)
+                }
+            }
+        },
+        Json.Null => {},
+        _ => put(mut out, "{j}", base),
+    }
+}
+
+// How a component looks where what it's in looks like `base`.
+fn looks(j: Json, base: Look) -> Look {
+    var look = base.copy()
+    if let Json.Object(m) = j {
+        for (key, value) in m {
+            match key {
+                "color" => look.color = color(value.as_str() ?? String()),
+                "bold" => look.bold = on(value),
+                "italic" => look.italic = on(value),
+                "underlined" => look.underlined = on(value),
+                "strikethrough" => look.struck = on(value),
+                "obfuscated" => look.hidden = on(value),
+                "font" => {
+                    if (value.as_str() ?? String()) != "minecraft:default" {
+                        look.more.push_str(" font={value}")
+                    }
+                },
+                "insertion" | "shadow_color" => look.more.push_str(" {key}={sorted(value)}"),
+                "click_event" => look.more.push_str(" click={deed(value)}"),
+                "hover_event" => look.more.push_str(" hover={hovers(value)}"),
+                _ => {},
+            }
+        }
+    }
+    return look
+}
+
+// What a click does.
+fn deed(j: Json) -> String {
+    let what = (j.get("action") ?? Json.Null).as_str() ?? String()
+    for key in ["command", "url", "value", "page", "path"] {
+        if let v = j.get(key) {
+            return "{what}:{v.as_str() ?? "{v}"}"
+        }
+    }
+    return sorted(j)
+}
+
+fn hovers(j: Json) -> String {
+    let what = (j.get("action") ?? Json.Null).as_str() ?? String()
+    if what == "show_text" {
+        return "({looking(j.get("value") ?? j.get("text") ?? Json.Null, Look())})"
+    }
+    return sorted(j)
+}
+
+// Text as it looks inside something that looks like `base`.
+fn looking(j: Json, base: Look) -> String {
+    var list = Pieces()
+    pieces(mut list, j, base)
+    return written(list, base.words())
+}
+
+// Pieces written out, with how each looks in front of it where that isn't `same`.
+fn written(list: Pieces, same: String) -> String {
+    var out = String()
+    var last = same.copy()
+    for (text, words) in list {
+        if words != last {
+            out.push_str(if words == same { String("[]") } else { "[{words}]" })
+            last = words.copy()
+        }
+        out.push_str(text)
+    }
+    return out
+}
+
+/// A text component as it looks: `[gold bold]Home[] is set`.
+pub fn styled(j: Json) -> String {
+    return looking(j, Look()).replace("§", "&")
+}
+
+/// The lines a text component has in the chat. One message of two lines looks like two messages.
+pub fn styled_lines(j: Json) -> List<String> {
+    var list = Pieces()
+    pieces(mut list, j, Look())
+    var lines: List<Pieces> = [[]]
+    for (text, words) in list {
+        for (i, part) in text.split("\n").enumerate() {
+            if i > 0 {
+                lines.push([])
+            }
+            if not part.is_empty() {
+                let last = lines.len() - 1
+                lines[last].push((part.copy(), words.copy()))
+            }
+        }
+    }
+    var out = List<String>()
+    for l in lines {
+        out.push(written(l, String()).replace("§", "&"))
+    }
+    return out
+}
+
+// A name or a line on an item, which is slanted unless it says it isn't.
+fn styled_item(raw: String) -> String {
+    let tag = match snbt.parse(raw) {
+        ok(t) => t,
+        err(_) => return raw.copy(),
+    }
+    if let Tag.List(lines) = tag {
+        var out = List<String>()
+        for l in lines {
+            out.push(slanted(l))
+        }
+        return out.join(" / ")
+    }
+    return slanted(tag)
+}
+
+fn slanted(tag: Tag) -> String {
+    var list = Pieces()
+    pieces(mut list, component_tag(tag), Look { italic: true })
+    var out = String()
+    for (text, words) in list {
+        // Slanted is as it usually is, so what isn't is what's said.
+        let usual = words.replace("italic", "").replace("  ", " ").trim().copy()
+        let told = if words.contains("italic") { usual } else { "{usual} upright".trim().copy() }
+        out.push_str(if told.is_empty() { text.copy() } else { "[{told}]{text}" })
+    }
+    return out
+}
+
+/// A stack of items as it looks and works.
+pub fn stack(j: Json) -> String {
+    var out = "{j.get("count") ?? Json.Int(1)} {(j.get("item") ?? Json.Null).as_str() ?? "nothing"}".replace("minecraft:", "")
+    if let Json.Object(parts) = j.get("components") ?? Json.Null {
+        for (name, value) in parts {
+            let bare = name.replace("minecraft:", "")
+            let raw = value.as_str() ?? "{value}"
+            out.push_str(" {bare}")
+            if bare == "custom_name" or bare == "item_name" or bare == "lore" {
+                out.push_str("={styled_item(raw)}")
+            } else if not raw.is_empty() {
+                out.push_str("={raw}")
+            }
+        }
+    }
+    return out
+}
+
+/// JSON with each object's parts in order.
+pub fn sorted(j: Json) -> String {
+    return match j {
+        Json.Object(m) => {
+            var keys = List<String>()
+            for (k, _) in m {
+                keys.push(k.copy())
+            }
+            keys.sort()
+            var parts = List<String>()
+            for k in keys {
+                parts.push("{k}: {shown(k, j.get(k) ?? Json.Null)}")
+            }
+            "\{{parts.join(", ")}\}"
+        },
+        Json.Array(list) => {
+            var parts = List<String>()
+            var id = String()
+            for x in list {
+                parts.push(sorted(x))
+                if let n = x.as_i64() {
+                    id.push_str("{u32.wrap(n):08x}")
+                }
+            }
+            // Four numbers are an ID, written as one here.
+            if list.len() == 4 and id.len() == 32 { "{id[..8]}-{id[8..12]}-{id[12..16]}-{id[16..20]}-{id[20..]}" } else { "[{parts.join(", ")}]" }
+        },
+        Json.Str(s) => s.copy(),
+        _ => "{j}",
+    }
+}
+
+// Whether a value is a text component written out.
+fn is_text(m: LinkedMap<String, Json>) -> bool {
+    return m.contains("text") or m.contains("translate") or m.contains("keybind") or m.contains("selector")
+}
+
+/// A value of the recording as it looks, by the name it's under.
+pub fn shown(key: String, j: Json) -> String {
+    if key == "text" or key == "title" or key == "name" or key.ends_with(" text") {
+        return styled(j)
+    }
+    if let Json.Object(m) = j {
+        if m.contains("item") and m.contains("count") {
+            return stack(j)
+        }
+        if is_text(m) {
+            return styled(j)
+        }
+    }
+    if let Json.Array(list) = j {
+        if list.any(|x| if let Json.Object(m) = x { is_text(m) } else { false }) {
+            return styled(j)
+        }
+    }
+    return sorted(j)
+}
+
+/// Hides what's never the same twice.
+pub struct Masks {
+    rules: List<(Regex, String)>
+    digit: Regex
+    numbers: Regex
+}
+
+impl Masks {
+    pub fn new() -> Masks {
+        var rules = List<(Regex, String)>()
+        let days = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*"
+        let months = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
+        let clock = #"\d{1,2}[:.]\d\d(?:[:.]\d\d)?(?:[.,]\d+)?(?: ?[AaPp]\.?[Mm]\b\.?)?"#
+        for (pattern, with) in [
+            // An ID as four numbers, any of which may look like a moment.
+            (String(#"\[I; ?-?\d+, ?-?\d+, ?-?\d+, ?-?\d+\]"#), "UUID"),
+            // An offline player's ID comes from the name, so it's always the same: version 3.
+            (String(#"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-124-9a-f][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b"#), "UUID"),
+            ("(?:{days},? )?{months}\\.? \\d\{1,2\},? (?:{clock} (?:[A-Z]\{2,4\} )?)?\\d\{4\}(?:,? {clock})?", "DATE"),
+            ("(?:{days},? )?\\d\{1,2\}\\.? {months}\\.?,? \\d\{4\}(?:,? {clock})?", "DATE"),
+            ("(?:\\b|_)20\\d\\d[-/._]\\d\\d[-/._]\\d\\d(?:[T _-]{clock}(?:Z|[+-]\\d\\d:?\\d\\d)?)?", "DATE"),
+            ("\\b\\d\{1,2\}[-/.]\\d\{1,2\}[-/.]20\\d\\d(?:,?[T _-]{clock})?", "DATE"),
+            (String(#"(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5,}\b"#), "ADDRESS"),
+            (String(#"\b\d{1,2}:\d\d:\d\d(?:[.,]\d+)?(?: ?[AaPp]\.?[Mm]\b\.?)?"#), "TIME"),
+            // Hours and minutes alone may be how long something takes, but not in front of a line.
+            (String(#"(?m)^\[?(?:[01]\d|2[0-3]):[0-5]\d\b\]?"#), "TIME"),
+            (String(#"\b1[6-9]\d{11}\b"#), "MOMENT"),
+            (String(#"\b1[6-9]\d{8}\b"#), "MOMENT"),
+            (String(#"\b\d+(?:[.,]\d+)* ?(?:ms|µs|us|ns|millis|milliseconds)\b"#), "N ms"),
+            (String(#"\b\d+\.\d+ ?(?:s|sec|seconds)\b"#), "N s"),
+            (String(#"127\.0\.0\.1:\d+"#), "127.0.0.1:PORT"),
+            (String(#"@[0-9a-f]{6,8}\b"#), "@HASH"),
+        ] {
+            rules.push((Regex.new(pattern)!, String(with)))
+        }
+        return Masks { rules: rules, digit: Regex.new(#"\d"#)!, numbers: Regex.new(#"\d+(?:[.,]\d+)*"#)! }
+    }
+
+    pub fn hide(mut self, text: String) -> String {
+        if not self.digit.is_match(text) {
+            return text.copy()
+        }
+        var out = text.copy()
+        for rule in mut self.rules {
+            out = rule.0.replace_all(out, rule.1)
+        }
+        return out
+    }
+
+    /// The text without any number, which is how a server's own lines are known.
+    pub fn bare(mut self, text: String) -> String {
+        return self.numbers.replace_all(self.hide_all(text), "N")
+    }
+
+    fn hide_all(mut self, text: String) -> String {
+        return self.hide(text).replace("Ann", "PLAYER").replace("Bob", "PLAYER")
+    }
+}
+
+fn looks_like(text: str) -> String {
+    return styled(parse(text)!)
+}
+
+@test
+fn a_text_is_the_same_however_its_written() {
+    let want = "[gold bold]Home[] is set"
+    assert(looks_like(#"["", {"text": "Home", "color": "gold", "bold": true}, " is set"]"#) == want)
+    assert(looks_like(##"{"text": "", "extra": [{"text": "Ho", "color": "#FFAA00", "bold": true}, {"text": "me", "color": "gold", "bold": 1}, {"text": " is set"}]}"##) == want)
+    assert(looks_like(#""§6§lHome§r is set""#) == want)
+    // The first of a list is the parent of the rest.
+    assert(looks_like(#"[{"text": "a", "color": "red"}, "b"]"#) == "[red]ab")
+    assert(looks_like(#"{"translate": "chat.type.text", "with": ["Ann", "hello"]}"#) == "<Ann> hello")
+    // What a click does counts, since a player can tell.
+    assert(looks_like(#"{"text": "x", "click_event": {"action": "run_command", "command": "/home"}}"#) != "x")
+}
+
+@test
+fn a_message_of_two_lines_is_two() {
+    assert(styled_lines(parse(#"["", {"text": "one\ntwo", "color": "red"}, " more"]"#)!) == ["[red]one", "[red]two[] more"])
+    assert(styled_lines(parse(#""a\n\nb""#)!) == ["a", "", "b"])
+}
+
+@test
+fn an_items_name_is_slanted_unless_it_says() {
+    assert(styled_item(#"{text: "Key", color: "gold"}"#) == "[gold]Key")
+    assert(styled_item(#"{text: "Key", color: "gold", italic: 0b}"#) == "[gold upright]Key")
+    assert(styled_item(#"["one", "two"]"#) == "one / two")
+}
+
+@test
+fn masks_hide_only_what_never_repeats() {
+    var m = Masks.new()
+    assert(m.hide("id 1f0c2f6e-7a3b-4c59-9d0e-0a1b2c3d4e5f") == "id UUID")
+    assert(m.hide("id:[I;-1766543210,1597919191,-3,4],name") == "id:UUID,name")
+    // An offline player's own.
+    assert(m.hide("797bad90-405a-3b0c-bc6e-c386fcab7958") == "797bad90-405a-3b0c-bc6e-c386fcab7958")
+    assert(m.hide("on 2026-12-22 21:54:03 at last") == "on DATE at last")
+    assert(m.hide("Logs/2026_12_22.log") == "Logs/DATE.log")
+    assert(m.hide("06:43 Ann: hello") == "TIME Ann: hello" and m.hide("[06:43] hello") == "TIME hello" and m.hide("in 06:43") == "in 06:43")
+    assert(m.hide("Done in 23ms, 5 homes") == "Done in N ms, 5 homes")
+    assert(m.hide("at 8.5 -60.0 8.5") == "at 8.5 -60.0 8.5")
+}

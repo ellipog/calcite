@@ -1,0 +1,197 @@
+// What crafters, campfires, brewing stands, note blocks and bells do, and blocks that break by themselves,
+// brought with the fields the server gives them.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_acts
+import jrt.block_data.{block_table, new_data}
+import jrt.classes.{BELL_RESONATE_EVENT, BELL_RING_EVENT, BLOCK_COOK_EVENT, BLOCK_DESTROY_EVENT, BREWING_START_EVENT, CAMPFIRE_START_EVENT, CRAFTER_CRAFT_EVENT, EVENT_PRIORITY, INSTRUMENT, INVENTORY_BLOCK_START_EVENT, JAVA_PLUGIN, NOTE_PLAY_EVENT, OBJECT}
+import jrt.block_looks.{new_note}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.object.{text_of}
+import jrt.plugins
+import jrt.slots.{new_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Events
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    crafters()
+    cooking()
+    broken()
+    ringing()
+    println("block acts: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+fn listen(vm: mut Vm, classes: List<i32>, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let name = vm.new_text("Events")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: String) -> Reply {
+    let ok(Compound(all)) = parse_snbt("\{world:1L,pos:[I;3,70,-4],{fields}\}") else panic(fields)
+    var reply = Reply()
+    run(mut vm, Happening { fields: all }, mut reply)
+    return reply
+}
+
+/// The event's class, and its own references and numbers.
+fn told(vm: mut Vm, event: Ref, refs: i32, prims: i32) -> String ! Thrown {
+    let parts = vm.class_name(vm.class_at(event)).split(".")
+    var out: List<String> = []
+    out.push(parts[parts.len() - 1].copy())
+    for i in 0..refs {
+        let o = vm.peek_r(event, usize.wrap(i + 2))
+        out.push(if o == NULL { String("nothing") } else { try text_of(mut vm, o) })
+    }
+    for i in 0..prims { out.push("{vm.peek_i(event, usize.wrap(i + 2))}") }
+    return out.join(" ")
+}
+
+fn diamonds(vm: mut Vm) -> Ref { return new_item(mut vm, Stack.new("minecraft:diamond", 3)) }
+
+fn on_craft(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = try told(mut vm, event, 1, 0)
+    vm.host.done.push(line)
+    if (try stack_of(vm, vm.peek_r(event, 2))).id == "minecraft:stick" {
+        let other = diamonds(mut vm)
+        vm.put_r(event, 2, other)
+    } else {
+        try events.set_cancelled(mut vm, event, true)
+    }
+}
+
+fn crafters() {
+    var vm = server()
+    listen(mut vm, [CRAFTER_CRAFT_EVENT], on_craft)
+    let sticks = ask(mut vm, block_acts.crafts, "recipe:\"minecraft:stick\",result:\{id:\"minecraft:stick\",count:4\}")
+    assert(sticks.cancelled == none and sticks.changes.len() == 1 and Stack.from_nbt(sticks.changes[0].1) == Stack.new("minecraft:diamond", 3), "another result")
+    let planks = ask(mut vm, block_acts.crafts, "recipe:\"minecraft:planks\",result:\{id:\"minecraft:oak_planks\",count:4\}")
+    assert(planks.cancelled == some(true), "none at all")
+    assert(done(mut vm) == ["CrafterCraftEvent ItemStack\{STICK x 4\}", "CrafterCraftEvent ItemStack\{OAK_PLANKS x 4\}"], "what they're told")
+}
+
+fn on_cook(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_at(event)
+    let starts = class == CAMPFIRE_START_EVENT or class == BREWING_START_EVENT
+    let line = try told(mut vm, event, 1, if class == BREWING_START_EVENT { 2 } else if starts { 1 } else { 0 })
+    vm.host.done.push(line)
+    if starts {
+        vm.put_i(event, 2, 20)
+    } else {
+        let other = diamonds(mut vm)
+        vm.put_r(event, 3, other)
+    }
+}
+
+fn cooking() {
+    var vm = server()
+    listen(mut vm, [BLOCK_COOK_EVENT, INVENTORY_BLOCK_START_EVENT], on_cook)
+    let food = "item:\{id:\"minecraft:beef\",count:1\},recipe:\"minecraft:cooked_beef\",slot:1,source:\"\""
+    let began = ask(mut vm, block_acts.cooks, "what:\"campfire_start\",{food},ticks:600,total:600")
+    assert(began.changes == [("ticks", Tag.Int(20))], "sooner")
+    let cooked = ask(mut vm, block_acts.cooks, "what:\"campfire\",{food},result:\{id:\"minecraft:cooked_beef\",count:1\},ticks:0,total:0")
+    assert(cooked.changes.len() == 1 and cooked.changes[0].0 == "result", "something else")
+    let brewed = ask(mut vm, block_acts.cooks, "what:\"brewing_start\",item:\{id:\"minecraft:nether_wart\",count:1\},recipe:\"\",slot:3,source:\"\",ticks:400,total:400")
+    assert(brewed.changes == [("ticks", Tag.Int(20))], "a short brew")
+    assert(done(mut vm) == ["CampfireStartEvent ItemStack\{BEEF x 1\} 600", "BlockCookEvent ItemStack\{BEEF x 1\}", "BrewingStartEvent ItemStack\{NETHER_WART x 1\} 400 400"], "what they're told")
+}
+
+fn on_broken(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = try told(mut vm, event, 2, 3)
+    vm.host.done.push(line.copy())
+    if line.contains("wall_torch") {
+        vm.put_i(event, 2, 5)
+        vm.put_i(event, 3, 0)
+        vm.put_i(event, 4, 0)
+    } else if line.contains("poppy") {
+        let number = state(mut vm, "minecraft:stone")
+        let stone = new_data(mut vm, number)
+        vm.put_r(event, 2, stone)
+    } else {
+        try events.set_cancelled(mut vm, event, true)
+    }
+}
+
+fn state(vm: mut Vm, name: str) -> i32 {
+    return block_table(mut vm).value.parse(name) ?? panic("no {name}")
+}
+
+fn broken() {
+    var vm = server()
+    listen(mut vm, [BLOCK_DESTROY_EVENT], on_broken)
+    let (torch, poppy) = (state(mut vm, "minecraft:wall_torch[facing=north]"), state(mut vm, "minecraft:poppy"))
+    let (water, stone) = (state(mut vm, "minecraft:water[level=0]"), state(mut vm, "minecraft:stone"))
+    let quiet = ask(mut vm, block_acts.breaks, "was:{torch},state:0,effect:{torch},drops:1b,source:\"\"")
+    assert(quiet.changes == [("effect", Tag.Int(0)), ("drops", Tag.Byte(0))], "without a sound or a drop: {quiet.changes}")
+    let other = ask(mut vm, block_acts.breaks, "was:{poppy},state:{water},effect:{poppy},drops:1b,source:\"\"")
+    assert(other.changes == [("effect", Tag.Int(stone))], "another effect")
+    let kept = ask(mut vm, block_acts.breaks, "was:{stone},state:0,effect:{stone},drops:0b,source:\"\"")
+    assert(kept.cancelled == some(true), "it stays")
+    let got = done(mut vm)
+    assert(got.len() == 4 and got[0].ends_with(" 0 1 1") and got[1].starts_with("spawn minecraft:experience_orb") and got[1].contains("Value:5s") and got[2].contains("minecraft:water") and got[3].ends_with(" 0 0 1"), "{got}")
+}
+
+fn on_ring(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_at(event)
+    let line = try told(mut vm, event, if class == BELL_RESONATE_EVENT { 1 } else { 2 }, 0)
+    vm.host.done.push(line.copy())
+    if line.contains("PIANO") {
+        let sticks = known(mut vm, INSTRUMENT, "STICKS")
+        let note = new_note(mut vm, 7)
+        vm.put_r(event, 2, sticks)
+        vm.put_r(event, 3, note)
+    } else if line.contains("NORTH") or line.contains("FLUTE") {
+        try events.set_cancelled(mut vm, event, true)
+    }
+}
+
+fn ringing() {
+    var vm = server()
+    listen(mut vm, [NOTE_PLAY_EVENT, BELL_RING_EVENT, BELL_RESONATE_EVENT], on_ring)
+    let harp = ask(mut vm, block_acts.rings, "what:\"note\",instrument:\"harp\",note:3,source:\"\"")
+    assert(harp.changes == [("instrument", Tag.String("hat")), ("note", Tag.Int(7))], "another sound: {harp.changes}")
+    assert(ask(mut vm, block_acts.rings, "what:\"note\",instrument:\"flute\",note:3,source:\"\"").cancelled == some(true), "none")
+    assert(ask(mut vm, block_acts.rings, "what:\"note\",instrument:\"zombie\",note:3,source:\"\"").changes.is_empty(), "as it was")
+    assert(ask(mut vm, block_acts.rings, "what:\"bell\",side:2,source:\"\"").cancelled == some(true), "a bell that's silent")
+    let id = vm.host.players[0].id
+    let who = "actor:\{uuid:[I;{i32.wrap(id.most >> 32)},{i32.wrap(id.most)},{i32.wrap(id.least >> 32)},{i32.wrap(id.least)}]\}"
+    assert(ask(mut vm, block_acts.rings, "what:\"bell\",side:5,source:\"minecraft:player\",{who}").cancelled == none, "one that rings")
+    assert(ask(mut vm, block_acts.rings, "what:\"resonate\",entities:[1L],source:\"\"").cancelled == none, "raiders")
+    let got = done(mut vm)
+    assert(got.len() == 6 and got[2].starts_with("NotePlayEvent ZOMBIE ") and got[3] == "BellRingEvent NORTH nothing" and got[4].starts_with("BellRingEvent EAST CraftPlayer") and got[5].starts_with("BellResonateEvent ["), "{got}")
+}

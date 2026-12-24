@@ -206,7 +206,7 @@ En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Åpner vinduet når kallet har lyktes, og returnerer inventaret. Fyll det med `inventory_set` i samme kall. `menu` er `minecraft:generic_9x1` til `minecraft:generic_9x6` (9 til 54 plasser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` er en tekstkomponent. | `unsupported` for en annen meny. `bad_handle` for noe som ikke er en meny. `denied` i en håndterer for `"container_open"` eller `"container_close"`. `bad_layout` eller `bad_argument` for tittelen. |
+| `inventory_open_virtual(player, menu, title)` | Åpner vinduet når kallet har lyktes, og returnerer inventaret. Fyll det med `inventory_set` i samme kall. `menu` er `minecraft:generic_9x1` til `minecraft:generic_9x6` (9 til 54 plasser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` er en tekstkomponent. | `unsupported` for en annen meny. `bad_handle` for noe som ikke er en meny. `denied` i en håndterer for `"container_open"`, `"container_closing"` eller `"container_close"`. `bad_layout` eller `bad_argument` for tittelen. |
 | `inventory_track_virtual(inventory, key)` | Ber i samme kall om `"virtual_menu"`-hendelser for vinduet og returnerer visningsnummeret. `key` er et tall pluginen velger for å skille menyene sine fra hverandre. | `bad_argument` for en negativ nøkkel. `conflict` når vinduet allerede spores. `denied` for vinduet til en annen plugin. |
 | `inventory_edit_virtual(player, view)` | En kopi av plassene i det åpne vinduet, som du endrer med `inventory_set`. Alle endres samtidig når kallet har lyktes. | `stale_handle` når vinduet ikke er åpent lenger. `denied` for vinduet til en annen plugin. `conflict` når en redigering eller lukking allerede venter. |
 | `inventory_set_virtual_title(inventory, title)` | Endrer tittelen gjennom en slik redigering, uten å lukke vinduet. | `unsupported` for en ambolt eller en trakt. `denied` for et inventar som ikke er en redigering. |
@@ -301,6 +301,7 @@ Den ber om `commands`, `world_write` og `whole_world`. Det som ligger i den, er 
 | Kall | Hva det gjør |
 | --- | --- |
 | `menu_open`, `menu_close` | Åpner en meny når kallet er ferdig, og lukker den spilleren har. En ambolt, et arbeidsbord og andre menyer som virker av seg selv, trenger ikke være over noe, og menyen til en handelsmann tar `offers`. |
+| `menu_leave` | Lukker en meny uten å si fra til klienten, som viser den til den neste åpnes. Musepekeren blir der den er. |
 | `menu_info` | Menyen en spiller har åpen. |
 | `menu_set_title`, `menu_refresh` | Endrer tittelen, og sender spilleren alt i menyen på nytt. |
 | `menu_property`, `menu_set_property` | Et tall den viser, for eksempel hva en ambolt koster. |
@@ -319,6 +320,7 @@ Disse hendelsene kommer før noe skjer i en meny eller med et item, og en behand
 | --- | --- |
 | `"menu_drag"`, `"creative_slot"`, `"trade_select"` | En spiller drar over plasser, legger et item på en plass i kreativ modus, eller velger tilbudet til en handelsmann. |
 | `"menu_result"` | Et rutenett, en ambolt, en slipestein eller et smibord har laget noe. |
+| `"container_closing"` | En meny er i ferd med å lukkes med alt fortsatt i den. En håndterer som tar ut noe, beholder det. |
 | `"inventory_close"`, `"swap_hands"` | En spiller lukker sitt eget inventar, eller bytter det de har i hendene. |
 | `"item_damage"`, `"item_break"`, `"item_mend"` | Et item slites, går i stykker eller repareres av erfaring. |
 | `"item_move"`, `"hopper_pickup"` | En trakt, en dropper eller en fabrikator flytter et item, eller en trakt tar et fra bakken. |

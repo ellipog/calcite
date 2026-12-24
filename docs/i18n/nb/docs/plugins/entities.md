@@ -179,7 +179,7 @@ Disse er for alle entiteter:
 
 | Handling | Hva den gjør | Hva den tar |
 | --- | --- | --- |
-| `set` | Endrer de lagrede dataene. | `patch`, en sammensatt tagg som flettes inn, og `remove`, en liste over nøkler som fjernes. For en spiller bare det spillet lagrer utenom items, steder og evner, for eksempel `Health`, `Fire`, `Air`, `Tags` og `data`. |
+| `set` | Endrer de lagrede dataene. | `patch`, en sammensatt tagg som flettes inn, og `remove`, en liste over nøkler som fjernes først, så en nøkkel i begge blir erstattet. For en spiller bare det spillet lagrer utenom items, steder og evner, for eksempel `Health`, `Fire`, `Air`, `Tags` og `data`. |
 | `attribute` | Endrer et attributt. | `attribute` og en av `base`, en double, `reset`, `add`, ID-en til en modifikator med `amount` og `operation`, eller `remove`, ID-en til en modifikator. En modifikator som legges til med `keep` 0, lagres ikke. |
 | `hurt` | Gir skade. Svarer med `hurt` og `dead`. | `amount`, `type`, en skadetype, `by`, angriperen, `direct`, det som traff, for eksempel en pil, og `at`, hvor det kom fra. `final` er det som trekkes fra til slutt, uansett beskyttelse. |
 | `kill` | Dreper den. | `type`. |
@@ -238,6 +238,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | `show_tile` | Andre data i en blokkentitet. | `pos`, `type` og `data`. |
 | `show_crack` | En blokk som brytes. | `pos`, `id`, et tall for hver blokk som vises, og `stage`, 0 til 9. |
 | `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`, eller `record`, platen som gjenstand der en hendelse tar sangen dens. |
+| `show_map` | Det som er på et kart. | `map`, `scale`, `locked`, `icons`, hver med `type`, `x`, `y`, `rotation` og kanskje `name`, og `x`, `y`, `width`, `height` og `colors`, den delen av bildet som endres. |
 | `show_experience` | En annen erfaringslinje. | `progress`, `level` og `total`. |
 | `show_health` | Andre hjerter og annen mat, eller spillerens egne igjen. | `health`, `food` og `saturation`. |
 | `health_scale` | Full helse som så mange poeng, to per hjerte, til spilleren logger ut. | `scale` og `on`. |

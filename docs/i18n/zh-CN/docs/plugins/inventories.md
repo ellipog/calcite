@@ -206,7 +206,7 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | 调用成功后打开界面，并返回其物品栏，供在同一调用中用 `inventory_set` 填充。`menu` 是 `minecraft:generic_9x1` 至 `minecraft:generic_9x6`（9 到 54 个槽位）、`minecraft:anvil`（3 个）或 `minecraft:hopper`（5 个）。`title` 是文本组件。 | 其他菜单返回 `unsupported`。不是菜单的条目返回 `bad_handle`。在 `"container_open"` 或 `"container_close"` 处理函数中返回 `denied`。标题有问题时返回 `bad_layout` 或 `bad_argument`。 |
+| `inventory_open_virtual(player, menu, title)` | 调用成功后打开界面，并返回其物品栏，供在同一调用中用 `inventory_set` 填充。`menu` 是 `minecraft:generic_9x1` 至 `minecraft:generic_9x6`（9 到 54 个槽位）、`minecraft:anvil`（3 个）或 `minecraft:hopper`（5 个）。`title` 是文本组件。 | 其他菜单返回 `unsupported`。不是菜单的条目返回 `bad_handle`。在 `"container_open"`、`"container_closing"` 或 `"container_close"` 处理函数中返回 `denied`。标题有问题时返回 `bad_layout` 或 `bad_argument`。 |
 | `inventory_track_virtual(inventory, key)` | 在同一调用中，请求接收该界面的 `"virtual_menu"` 事件，并返回其视图编号。`key` 是插件自选的数字，用来区分自己的菜单。 | 键为负数时返回 `bad_argument`。已在跟踪时返回 `conflict`。界面属于其他插件时返回 `denied`。 |
 | `inventory_edit_virtual(player, view)` | 返回已打开界面的槽位副本，供用 `inventory_set` 更改。调用成功后，所有槽位一次性更改。 | 该界面已不再打开时返回 `stale_handle`。界面属于其他插件时返回 `denied`。有编辑或关闭正在等待时返回 `conflict`。 |
 | `inventory_set_virtual_title(inventory, title)` | 通过这样的编辑更改标题，无需关闭界面。 | 铁砧或漏斗返回 `unsupported`。物品栏不是编辑副本时返回 `denied`。 |
@@ -301,6 +301,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | 调用 | 作用 |
 | --- | --- |
 | `menu_open`、`menu_close` | 在调用返回时打开菜单，以及关闭玩家打开着的菜单。铁砧、工作台等自行工作的菜单不需要对应任何对象，商人的菜单则使用 `offers`。 |
+| `menu_leave` | 关闭菜单但不通知客户端，客户端会一直显示到下一个菜单打开。鼠标指针保持原位。 |
 | `menu_info` | 玩家打开着的菜单。 |
 | `menu_set_title`、`menu_refresh` | 更改标题，以及将菜单内容重新发送给玩家。 |
 | `menu_property`、`menu_set_property` | 菜单显示的数值，例如铁砧的花费。 |
@@ -319,6 +320,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | --- | --- |
 | `"menu_drag"`、`"creative_slot"`、`"trade_select"` | 玩家拖过多个槽位、在创造模式下将物品放入槽位，或选择商人的交易。 |
 | `"menu_result"` | 合成格、铁砧、砂轮或锻造台做出了物品。 |
+| `"container_closing"` | 菜单即将关闭，里面的物品都还在。处理函数取走的物品归插件所有。 |
 | `"inventory_close"`、`"swap_hands"` | 玩家关闭自己的物品栏，或交换双手的物品。 |
 | `"item_damage"`、`"item_break"`、`"item_mend"` | 物品磨损、损坏，或被经验修复。 |
 | `"item_move"`、`"hopper_pickup"` | 漏斗、投掷器或合成器移动物品，或漏斗从地上拾取物品。 |

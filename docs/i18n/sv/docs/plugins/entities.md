@@ -179,7 +179,7 @@ De här är för alla entiteter:
 
 | Handling | Gör | Tar |
 | --- | --- | --- |
-| `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. |
+| `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. |
 | `attribute` | Ändrar ett attribut. | `attribute` och en av `base`, ett double-värde, `reset`, `add`, en modifierares id med `amount` och `operation`, eller `remove`, en modifierares id. En modifierare som läggs till med `keep` 0 sparas inte. |
 | `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. |
 | `kill` | Dödar den. | `type`. |
@@ -238,6 +238,7 @@ Och de här ändrar bara vad spelarens klient visar, tills servern nästa gång 
 | `show_tile` | Andra data i en blockentitet. | `pos`, `type` och `data`. |
 | `show_crack` | Ett block som bryts. | `pos`, `id`, ett tal för varje block som visas, och `stage`, 0 till 9. |
 | `show_level_event` | En nivåhändelse. | `pos`, `event` och `data`, eller `record`, skivan som föremål där en händelse tar dess låt. |
+| `show_map` | Det som är på en karta. | `map`, `scale`, `locked`, `icons`, var och en med `type`, `x`, `y`, `rotation` och kanske `name`, och `x`, `y`, `width`, `height` och `colors`, den del av bilden som ändras. |
 | `show_experience` | En annan erfarenhetsmätare. | `progress`, `level` och `total`. |
 | `show_health` | Andra hjärtan och annan mat, eller spelarens egna igen. | `health`, `food` och `saturation`. |
 | `health_scale` | Full hälsa som så många poäng, två per hjärta, tills spelaren lämnar. | `scale` och `on`. |

@@ -1,6 +1,9 @@
 /// What a call in the server scope sends a player goes out in the order it was asked for (D2930):
 /// messages, titles, menus, packets and payloads alike, natively and on Wasmtime. A call that fails
 /// sends nothing, and a packet for a player on their way to another world comes after they're there.
+/// A menu left for another one closes without a word, and an anvil keeps what a plugin says is its own
+/// (D2932).
+/// What a plugin takes out of a menu as it closes nobody gets back, also when its player leaves (D2933).
 /// A plugin beside it without `whole_world` still sends its packets as the next tick starts.
 module test.plugin_send_order
 
@@ -9,7 +12,7 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundOpenScreen, ClientboundSetActionBarText, ClientboundSetTitleText, ClientboundSystemChat}
+import protocol.play.{ClientboundOpenScreen, ClientboundSetActionBarText, ClientboundSetTitleText, ClientboundSystemChat, ServerboundContainerClose}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -24,7 +27,7 @@ import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stoppe
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 
 const TURNS: str = #"
-import calcite.{AbiError, Location, PROTOCOL_STATE_PLAY, Player, ServerCtx}
+import calcite.{AbiError, Inventory, Location, PROTOCOL_STATE_PLAY, Player, ServerCtx}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
@@ -33,16 +36,24 @@ import std.nbt.{Tag, parse_snbt}
 pub struct Turns {
     all: All
     keep: Keep
+    swap: Swap
+    forget: Forget
+    numbered: Numbered
+    theirs: Theirs
+    papers: Papers
+    book: Book
     broken: Broken
     away: Away
     on_join: OnJoin
+    on_closing: OnClosing
+    on_closed: OnClosed
 }
 
 const OPEN_SCREEN: u32 = 9001
 const ACTION_BAR: u32 = 9002
 
-fn say(ctx: ServerCtx, p: Player, line: str) ! AbiError {
-    try ctx.player_send(p, try Text.plain(String(line)).component(ctx), false)
+fn say(ctx: ServerCtx, p: Player, line: String) ! AbiError {
+    try ctx.player_send(p, try Text.plain(line).component(ctx), false)
 }
 
 fn number(info: Tag, name: str) -> i64 {
@@ -107,6 +118,126 @@ pub fn keep(ctx: ServerCtx, src: Source) -> Text ! Text {
     try put(ctx, p, 6, "gold_ingot")
     try say(ctx, p, "six")
     return Text.plain("done")
+}
+
+// Another menu in place of the one that's open, whose client never hears that it closed.
+@command("swap")
+pub fn swap(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    try ctx.menu_leave(p)
+    try opened(ctx, p, "Fifth")
+    try say(ctx, p, "eight")
+    return Text.plain("done")
+}
+
+// None in its place, so the client hears of it after all, once.
+@command("forget")
+pub fn forget(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    try ctx.menu_leave(p)
+    let ok(info) = from_bytes(try ctx.menu_info(p)) else fail Text.plain("no menu")
+    try say(ctx, p, "menu {number(info, "number")}")
+    try ctx.menu_close(p)
+    try ctx.menu_close(p)
+    return Text.plain("done")
+}
+
+fn anvil(ctx: ServerCtx, p: Player, keeps: i32) ! AbiError {
+    let ok(before) = from_bytes(try ctx.menu_info(p)) else return
+    let paper = to_bytes(parse_snbt("[\{id:'minecraft:paper',count:1\}]")!)
+    // The plugin's own has the number it asks for, and the other the next.
+    let next = number(before, "last_id") % 100 + 1
+    let id: i64 = if keeps == 1 { 7 } else { next }
+    let over = to_bytes(parse_snbt("\{station:[I;0,0,0],stay:1,keep:{keeps}{if keeps == 1 { ",id:7" } else { "" }}\}")!)
+    _ = try ctx.menu_open(p, "minecraft:anvil", try Text.plain("Anvil").component(ctx), over, paper)
+    let ok(now) = from_bytes(try ctx.menu_info(p)) else return
+    try say(ctx, p, if number(now, "id") == id { "expected" } else { "another" })
+}
+
+@command("numbered")
+pub fn numbered(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    try anvil(ctx, p, 1)
+    return Text.plain("done")
+}
+
+@command("theirs")
+pub fn theirs(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    try anvil(ctx, p, 0)
+    return Text.plain("done")
+}
+
+// How many slots of a player's have something.
+@command("papers")
+pub fn papers(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let ok(has) = from_bytes(try ctx.inventory_read(try ctx.player_inventory(p))) else fail Text.plain("no slots")
+    let Tag.List(slots) = has else fail Text.plain("no list")
+    var n = 0
+    for s in slots {
+        if let Tag.Compound(m) = s { if not m.is_empty() { n += 1 } }
+    }
+    return Text.plain("{n} full")
+}
+
+// An anvil of the server's with a book in it, and dirt on the cursor.
+@command("book")
+pub fn book(ctx: ServerCtx, src: Source) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    let items = to_bytes(parse_snbt("[\{id:'minecraft:book',count:1\}]")!)
+    let over = to_bytes(parse_snbt("\{station:[I;0,0,0],stay:1\}")!)
+    _ = try ctx.menu_open(p, "minecraft:anvil", try Text.plain("Anvil").component(ctx), over, items)
+    try put(ctx, p, 39, "dirt")
+    return Text.plain("done")
+}
+
+// What's in some slots, without the empty ones.
+fn full(ctx: ServerCtx, bag: Inventory, slots: List<i32>) -> String ! AbiError {
+    let ok(read) = from_bytes(try ctx.inventory_read(bag)) else return String("nothing")
+    let Tag.List(there) = read else return String("nothing")
+    var out: List<String> = []
+    for n in slots {
+        if usize.wrap(n) >= there.len() { continue }
+        let Tag.Compound(m) = there[usize.wrap(n)] else continue
+        if let Tag.String(id) = m.find("id")?.copy() ?? Tag.End { out.push(id.trim_prefix("minecraft:")) }
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(" ") }
+}
+
+fn reason(e: Event) -> String {
+    return if let Tag.String(why) = e.fields.find("reason")?.copy() ?? Tag.End { why } else { String("no reason") }
+}
+
+// Who leaves hears nothing, so it's said to everyone.
+fn announce(ctx: ServerCtx, line: String) ! AbiError {
+    try ctx.server_broadcast(try Text.plain(line).component(ctx), "")
+}
+
+// It takes the book and what's on the cursor, and as the player closes it, opens another.
+@on("container_closing")
+pub fn on_closing(ctx: ServerCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let bag = try ctx.inventory_find(to_bytes(parse_snbt("\{menu:{p.raw}L\}")!))
+    let had = try full(ctx, bag, [0, 1, 2, 39])
+    if not had.starts_with("book") { return }
+    let why = reason(e)
+    let ok(info) = from_bytes(try ctx.menu_info(p)) else return
+    let told = e.fields.find("info")?.copy() ?? Tag.End
+    try announce(ctx, "closing {why} {had} {number(info, "number") == number(told, "number")}")
+    try ctx.inventory_set(bag, 0, [])
+    try ctx.inventory_set(bag, 39, [])
+    if why == "player" { try opened(ctx, p, "After") }
+}
+
+@on("container_close")
+pub fn on_closed(ctx: ServerCtx, e: Event) ! AbiError {
+    let raw: u64 = e.get("inventory") ?? 0
+    let told = e.fields.find("info")?.copy() ?? Tag.End
+    if number(told, "size") != 3 { return }
+    let why = reason(e)
+    if why == "plugin" { return }
+    try announce(ctx, "closed {why} {try full(ctx, Inventory { raw: raw }, [0, 1, 2])}")
 }
 
 @command("broken")
@@ -210,9 +341,10 @@ fn sent(rig: mut Rig, at: usize) -> List<String> {
             "open_screen" => {
                 let p = ClientboundOpenScreen.read(mut r)!
                 if screen != 0 and out.any(|l| l.starts_with("screen")) { assert(p.container_id == screen, "the screen is {p.container_id}, not {screen}") }
-                assert(p.container_id > 0 and p.menu_type == 2, "{p.container_id} of type {p.menu_type}")
+                // Three rows of a chest, or an anvil.
+                assert(p.container_id > 0 and (p.menu_type == 2 or p.menu_type == 9), "{p.container_id} of type {p.menu_type}")
                 screen = p.container_id
-                out.push("screen {plain(p.title.to_json())}")
+                out.push("screen {plain(p.title.to_json())}{if p.menu_type == 9 { " {p.container_id}" } else { "" }}")
             },
             "container_set_content" => {
                 if r.varint()! == 0 { continue }
@@ -265,6 +397,38 @@ fn exercise(dir: String, runtime: String) {
     same(asked(mut rig, ann, "turns:all"), whole, "all of it")
     same(asked(mut rig, ann, "turns:all"), whole, "once more")
     same(asked(mut rig, ann, "turns:keep"), ["screen Third", "content []", "screen Fourth", "chat six", "chat done", "slot 5", "slot 6"], "a menu that stays")
+    same(asked(mut rig, ann, "turns:swap"), ["screen Fifth", "content []", "chat eight", "chat done"], "a menu in place of another")
+    same(asked(mut rig, ann, "turns:forget"), ["chat menu 0", "close", "chat done"], "a menu that's left for nothing")
+    for (line, full, at) in [("turns:numbered", "chat 0 full", 7), ("turns:theirs", "chat 1 full", 8)] {
+        let shown = asked(mut rig, ann, line)
+        assert(shown == ["screen Anvil {at}", String("content [0]"), String("chat expected"), String("chat done")], "{line}: {shown}")
+        rig.send(ann, packet(ServerboundContainerClose { container_id: 0 }, State.Play))
+        rig.tick_n(2)
+        same(asked(mut rig, ann, "turns:papers"), [full], line)
+    }
+
+    // The plugin takes a book and what's on the cursor before the menu closes, and opens another after it.
+    // The paper Ann got back is the first thing in their hotbar.
+    same(asked(mut rig, ann, "turns:book"), ["screen Anvil 9", "content [0, 30]", "chat done"], "a book in an anvil")
+    rig.send(ann, packet(ServerboundContainerClose { container_id: 0 }, State.Play))
+    rig.tick_n(2)
+    // What's said to everyone comes later in the tick.
+    let closing = sent(mut rig, ann)
+    same(closing.filter(|l| l.starts_with("chat")), ["chat closing player book dirt true", "chat closed player nothing"], "a menu that's emptied as it closes")
+    same(closing.filter(|l| l.starts_with("screen") or l.starts_with("content")), ["screen After", "content [54]"], "another in its place")
+    same(asked(mut rig, ann, "turns:papers"), ["chat 1 full"], "what's left of it")
+    // The server closes that one for the anvil, which its player leaves with.
+    let bob = rig.configure("Bob")
+    rig.clients[bob].play_bytes = some([])
+    rig.finish_join(bob)
+    rig.tick_n(3)
+    _ = asked(mut rig, bob, "turns:book")
+    _ = sent(mut rig, ann)
+    rig.net.close(rig.clients[bob].conn)
+    rig.clients[bob].closed = true
+    rig.settle()
+    rig.tick_n(2)
+    same(sent(mut rig, ann), ["chat closing disconnect book dirt true", "chat closed disconnect nothing"], "a player who leaves with it")
     assert(asked(mut rig, ann, "turns:broken").all(|l| l.starts_with("chat") and l != "chat one"), "a call that failed sent something")
 
     // Without the capability, as the next tick starts.

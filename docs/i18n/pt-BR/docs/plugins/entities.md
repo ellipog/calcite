@@ -179,7 +179,7 @@ Estas são para qualquer entidade:
 
 | Ação | O que faz | O que aceita |
 | --- | --- | --- |
-| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
+| `set` | Muda os dados salvos. | `patch`, um composto que é mesclado neles, e `remove`, uma lista de chaves que saem primeiro, então uma chave que está nos dois é substituída. Para um jogador, só o que o jogo salva além de itens, lugares e habilidades, como `Health`, `Fire`, `Air`, `Tags` e `data`. |
 | `attribute` | Muda um atributo. | `attribute` e um de `base`, um double, `reset`, `add`, o ID de um modificador com `amount` e `operation`, ou `remove`, o ID de um modificador. Um modificador adicionado com `keep` 0 não é salvo. |
 | `hurt` | Causa dano. Responde `hurt` e `dead`. | `amount`, `type`, um tipo de dano, `by`, o atacante, `direct`, o que acertou, como uma flecha, e `at`, de onde veio. `final` é o que é tirado no fim, seja qual for a proteção. |
 | `kill` | Mata a entidade. | `type`. |
@@ -238,6 +238,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | `show_tile` | Outros dados em uma entidade de bloco. | `pos`, `type` e `data`. |
 | `show_crack` | Um bloco sendo quebrado. | `pos`, `id`, um número para cada bloco mostrado, e `stage`, de 0 a 9. |
 | `show_level_event` | Um evento de nível. | `pos`, `event` e `data`, ou `record`, o item do disco cuja música um evento usa. |
+| `show_map` | O que está em um mapa. | `map`, `scale`, `locked`, `icons`, cada um com `type`, `x`, `y`, `rotation` e talvez `name`, e `x`, `y`, `width`, `height` e `colors`, a parte da imagem que muda. |
 | `show_experience` | Outra barra de experiência. | `progress`, `level` e `total`. |
 | `show_health` | Outros corações e outra comida, ou os dele de novo. | `health`, `food` e `saturation`. |
 | `health_scale` | A vida cheia como tantos pontos, dois por coração, até ele sair. | `scale` e `on`. |

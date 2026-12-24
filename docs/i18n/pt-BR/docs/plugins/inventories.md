@@ -206,7 +206,7 @@ Um plugin pode abrir uma tela de contêiner sem nenhum bloco por trás, para um 
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Abre a tela depois que a chamada dá certo e retorna o inventário dela, para preencher com `inventory_set` na mesma chamada. `menu` vai de `minecraft:generic_9x1` a `minecraft:generic_9x6` (9 a 54 slots), ou é `minecraft:anvil` (3) ou `minecraft:hopper` (5). `title` é um componente de texto. | `unsupported` para outro menu. `bad_handle` para algo que não é um menu. `denied` em um handler de `"container_open"` ou `"container_close"`. `bad_layout` ou `bad_argument` para o título. |
+| `inventory_open_virtual(player, menu, title)` | Abre a tela depois que a chamada dá certo e retorna o inventário dela, para preencher com `inventory_set` na mesma chamada. `menu` vai de `minecraft:generic_9x1` a `minecraft:generic_9x6` (9 a 54 slots), ou é `minecraft:anvil` (3) ou `minecraft:hopper` (5). `title` é um componente de texto. | `unsupported` para outro menu. `bad_handle` para algo que não é um menu. `denied` em um handler de `"container_open"`, `"container_closing"` ou `"container_close"`. `bad_layout` ou `bad_argument` para o título. |
 | `inventory_track_virtual(inventory, key)` | Na mesma chamada, pede eventos `"virtual_menu"` sobre essa tela e retorna o número de visualização dela. `key` é um número que o plugin escolhe para distinguir os menus dele. | `bad_argument` para uma chave negativa. `conflict` quando ela já é rastreada. `denied` para a tela de outro plugin. |
 | `inventory_edit_virtual(player, view)` | Uma cópia dos slots da tela aberta para alterar com `inventory_set`. Todos mudam juntos depois que a chamada dá certo. | `stale_handle` quando essa tela não está mais aberta. `denied` para a de outro plugin. `conflict` quando há uma edição ou um fechamento esperando. |
 | `inventory_set_virtual_title(inventory, title)` | Muda o título com uma dessas edições, sem fechar a tela. | `unsupported` para uma bigorna ou um funil. `denied` para um inventário que não é uma edição. |
@@ -301,6 +301,7 @@ Ele solicita `commands`, `world_write` e `whole_world`. O que está nele some qu
 | Chamada | O que faz |
 | --- | --- |
 | `menu_open`, `menu_close` | Abre um menu quando a chamada termina, e fecha o que o jogador tiver. Uma bigorna, uma bancada de trabalho e outros menus que funcionam sozinhos não precisam estar sobre nada, e o de um comerciante recebe `offers`. |
+| `menu_leave` | Fecha um menu sem avisar o cliente, que o mostra até o próximo abrir. O ponteiro do mouse fica onde está. |
 | `menu_info` | O menu que um jogador tem aberto. |
 | `menu_set_title`, `menu_refresh` | Muda o título, e envia de novo ao jogador tudo o que há nele. |
 | `menu_property`, `menu_set_property` | Um número que ele mostra, como o custo de uma bigorna. |
@@ -319,6 +320,7 @@ Estes eventos vêm antes de algo acontecer em um menu ou com um item, e um trata
 | --- | --- |
 | `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Um jogador arrasta sobre slots, põe um item em um slot no modo criativo, ou escolhe a oferta de um comerciante. |
 | `"menu_result"` | Uma grade, uma bigorna, um rebolo ou uma mesa de ferraria fez algo. |
+| `"container_closing"` | Um menu está prestes a fechar com tudo ainda dentro. Um manipulador que tira algo fica com isso. |
 | `"inventory_close"`, `"swap_hands"` | Um jogador fecha o próprio inventário, ou troca o que tem nas mãos. |
 | `"item_damage"`, `"item_break"`, `"item_mend"` | Um item se desgasta, quebra ou é consertado com experiência. |
 | `"item_move"`, `"hopper_pickup"` | Um funil, um liberador ou um fabricador move um item, ou um funil pega um do chão. |

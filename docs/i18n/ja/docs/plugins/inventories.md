@@ -206,7 +206,7 @@ let worn = try ctx.item_component(edge, damage)    // 5, as NBT
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | 呼び出しが成功した後に画面を開き、そのインベントリを返します。中身は同じ呼び出しの中で `inventory_set` を使って入れます。`menu` は `minecraft:generic_9x1` から `minecraft:generic_9x6`（9 から 54 スロット）、`minecraft:anvil`（3）、`minecraft:hopper`（5）のいずれかです。`title` はテキストコンポーネントです。 | ほかのメニューは `unsupported`。メニューでないものは `bad_handle`。`"container_open"` か `"container_close"` のハンドラーの中では `denied`。タイトルについては `bad_layout` か `bad_argument`。 |
+| `inventory_open_virtual(player, menu, title)` | 呼び出しが成功した後に画面を開き、そのインベントリを返します。中身は同じ呼び出しの中で `inventory_set` を使って入れます。`menu` は `minecraft:generic_9x1` から `minecraft:generic_9x6`（9 から 54 スロット）、`minecraft:anvil`（3）、`minecraft:hopper`（5）のいずれかです。`title` はテキストコンポーネントです。 | ほかのメニューは `unsupported`。メニューでないものは `bad_handle`。`"container_open"`、`"container_closing"`、`"container_close"` のハンドラーの中では `denied`。タイトルについては `bad_layout` か `bad_argument`。 |
 | `inventory_track_virtual(inventory, key)` | 同じ呼び出しの中で、この画面についての `"virtual_menu"` イベントを要求し、そのビュー番号を返します。`key` は、プラグインが自分のメニューを区別するために決める数値です。 | 負の `key` は `bad_argument`。すでに追跡しているときは `conflict`。ほかのプラグインの画面は `denied`。 |
 | `inventory_edit_virtual(player, view)` | 開いている画面のスロットのコピー。`inventory_set` で変更します。変更は、呼び出しが成功した後にすべて同時に反映されます。 | その画面がもう開いていなければ `stale_handle`。ほかのプラグインの画面は `denied`。編集か閉じる操作が待機中のときは `conflict`。 |
 | `inventory_set_virtual_title(inventory, title)` | その編集を使って、画面を閉じずにタイトルを変更します。 | 金床とホッパーは `unsupported`。編集でないインベントリは `denied`。 |
@@ -301,6 +301,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | 呼び出し | 内容 |
 | --- | --- |
 | `menu_open`、`menu_close` | 呼び出しが終わるとメニューを開きます。また、プレイヤーが開いているものを閉じます。金床や作業台のようにそれだけで動くメニューには、開く対象は要りません。商人のメニューには `offers` を渡します。 |
+| `menu_leave` | クライアントに知らせずにメニューを閉じます。次のメニューが開くまで表示されたままで、マウスポインターの位置も変わりません。 |
 | `menu_info` | プレイヤーが開いているメニュー。 |
 | `menu_set_title`、`menu_refresh` | タイトルを変えます。また、中身をすべてプレイヤーに送り直します。 |
 | `menu_property`、`menu_set_property` | 金床のコストなど、メニューが表示する数値。 |
@@ -319,6 +320,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | --- | --- |
 | `"menu_drag"`、`"creative_slot"`、`"trade_select"` | プレイヤーがスロットの上をドラッグするとき、クリエイティブモードでスロットにアイテムを置くとき、商人の取引を選ぶとき。 |
 | `"menu_result"` | クラフトのマス、金床、砥石、鍛冶台が何かを作ったとき。 |
+| `"container_closing"` | メニューが中身をすべて残したまま閉じる直前。ハンドラーが取り出したものはプラグインのものになる。 |
 | `"inventory_close"`、`"swap_hands"` | プレイヤーが自分のインベントリを閉じるとき、両手の持ち物を入れ替えるとき。 |
 | `"item_damage"`、`"item_break"`、`"item_mend"` | アイテムが傷むとき、壊れるとき、経験値で修理されるとき。 |
 | `"item_move"`、`"hopper_pickup"` | ホッパー、ドロッパー、クラフターがアイテムを動かすとき、ホッパーが地面から拾うとき。 |

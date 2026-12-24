@@ -12,6 +12,11 @@
 /// `cal_3004_random` and `cal_3004_beside` run some of the parts, as all of them together take GitHub's Windows
 /// machine longer than one test may.
 ///
+/// There are 5,000 next starts, and GitHub's Windows machine takes about a fifth of a second for each. So on
+/// Windows a third of them is checked, picked by a seed that's another one each time (CAL-3186). The folder that a
+/// failure names has it, as in `pick-1234`. `CAL_3004_PICK=1234` picks the same ones again on any system, and
+/// `CAL_3004_PICK=all` checks them all, as Linux does.
+///
 /// - `as_they_come`, in `cal_3004_random`: many random steps with nothing waited for, so merges are under way
 ///   at some. With some seeds the full saves' files are written while the journal goes on (CAL-3049, D2647).
 /// - `files_beside`, in `cal_3004_beside` as are those up to `newer_stays`: so in order, with each of those
@@ -62,11 +67,12 @@ import protocol.ids.{DATA_VERSION}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import std.bytes.{hex, u32_le}
+import std.env.{os, variable}
 import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir, remove_dir_all, remove_file, rename, set_mode, temp_dir, walk, write, write_parts}
 import std.hash.{sha256}
 import std.path.{file_name}
 import std.thread.{Task, sleep}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 import storage.region.{Compression}
 import storage.regions.{encode_tag, read_root}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, MAGIC, ProviderMutation, Recovery, RecoveryStores, StoreFor, journal_files, preview_pinned_recovery, read_journal, read_provider_record, recover, recover_through, remove_journals, shared_provider_record, spatial_key}
@@ -245,14 +251,18 @@ struct Server {
     refused: bool = false
     // Whether a crash finds `level.dat` moved away for a new one that isn't there yet (CAL-3121).
     replacing: bool = false
+    // The seed that picks which next starts are checked, none where all are.
+    seed: String? = none
 }
 
 impl Server {
     fn start(dir: String, max_bytes: u64 = 3000, merge_from: u64 = 0) -> Server {
         make_dir_all("{dir}/world/players/data")!
         make_dir_all("{dir}/world/data/minecraft")!
-        // What `known` has seen.
+        // What `left_out` has seen.
         make_dir_all("{dir}/checked")!
+        let root = dir.find("/pick-") ?? panic("cal_3004: {dir} isn't in a folder that `picked_dir` made")
+        let pick = dir[root + 6..].split("/")[0].copy()
         var begun = Held {}
         for key in [LEVEL, PLAYER, SCORES] {
             write("{dir}/world/{key}", file_bytes(String(key), 0))!
@@ -262,7 +272,7 @@ impl Server {
         var journal = Journal.open(JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: max_bytes, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: merge_from }, "{dir}/world", mut lines)
         let live = LiveJournal.new(String("world"), String("world"))
         journal.publish_to(live.copy())
-        return Server { dir: dir.copy(), journal: journal, live: live, lines: lines, now: begun }
+        return Server { dir: dir.copy(), journal: journal, live: live, lines: lines, now: begun, seed: if pick == "all" { none } else { some(pick) } }
     }
 
     fn folder(self) -> String { return "{self.dir}/rescue" }
@@ -489,7 +499,7 @@ impl Server {
     // The next start with the world's `level.dat` at the number `level`, and all else as it is: a
     // backup's, which is refused, or one the journal knows.
     fn with_level(self, what: String, files: List<(String, List<u8>)>, level: i32, backup: bool) {
-        if self.known(files, "{level} {backup}") { return }
+        if self.left_out(what, files, "{level} {backup}") { return }
         let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, with {self.numbers()} and level.dat at {level}"
         match self.restart(files, some(level)) {
             Recovery.Refused(why) => assert(backup and why.contains("isn't one the journal saw"), "{state}: refused: {why}"),
@@ -572,15 +582,19 @@ impl Server {
         return recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-23_20-00-00"), none, mut lines)
     }
 
-    // Whether a next start was checked with all of this before, `files` in the rescue folder and the world as it
-    // is, and with `how`. Many steps change nothing of what a crash finds, and Windows takes long over each start.
-    fn known(self, files: List<(String, List<u8>)>, how: String) -> bool {
+    // Whether to leave out a next start after `what`, with `files` in the rescue folder, the world as it is and
+    // `how`: one with all of these was checked before, as many steps change nothing of what a crash finds, or the
+    // seed picks others. It goes by names and ticks, as region files have the time they were written in them.
+    fn left_out(self, what: String, files: List<(String, List<u8>)>, how: String) -> bool {
         var all = "{how} {self.replacing} {self.beside}".to_bytes()
         for (name, bytes) in files {
             all.extend(name.to_bytes())
             all.extend(sha256(bytes))
         }
-        if let (_, bytes) = self.stays { all.extend(sha256(bytes)) }
+        if let (name, bytes) = self.stays {
+            all.extend(name.to_bytes())
+            all.extend(sha256(bytes))
+        }
         for key in [LEVEL, PLAYER, SCORES] { all.extend(sha256(read("{self.dir}/world/{key}")!)) }
         if let ok(regions) = list("{self.dir}/world/entities") {
             for name in regions {
@@ -589,13 +603,18 @@ impl Server {
             }
         }
         let mark = "{self.dir}/checked/{hex(sha256(all))}"
-        if not exists(mark) {
-            write(mark, List<u8>())!
-            return false
-        }
-        let again = "{self.dir}/again"
-        let size = if exists(again) { metadata(again)!.size } else { 0 }
-        write_parts(again, [(size, [1u8])], false)!
+        if exists(mark) { return self.tally("again") }
+        write(mark, List<u8>())!
+        let seed = self.seed else return false
+        let step = "{seed} {self.dir[self.dir.find("/pick-")!..]} {self.tick} {what} {how} {files.map(|f| f.0.copy())}"
+        return sha256(step.to_bytes())[0] % 3 != 0 and self.tally("others")
+    }
+
+    // One more left out, counted in the file `why`.
+    fn tally(self, why: str) -> bool {
+        let file = "{self.dir}/{why}"
+        let size = if exists(file) { metadata(file)!.size } else { 0 }
+        write_parts(file, [(size, [1u8])], false)!
         return true
     }
 
@@ -605,7 +624,7 @@ impl Server {
         var had = List<String>()
         for (name, bytes) in files { had.push("{name} ({bytes.len()})") }
         for mix in self.mixes() {
-            if self.known(files, "{mix} {want.files} {want.chunks}") { continue }
+            if self.left_out(what, files, "{mix} {want.files} {want.chunks}") { continue }
             let state = "cal_3004: {self.dir}, tick {self.tick}, {what}, then a crash with {had.join(", ")}, and {mix} of {self.beside} in the world"
             match self.restart(files, none, mix) {
                 Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => {},
@@ -679,14 +698,34 @@ impl Server {
     }
 }
 
-/// Says how many next starts were checked in the folders in `dir`, and how many weren't, as `Server.known` had
-/// seen them. If nearly all were seen before, it doesn't tell enough of them apart.
-pub fn count_starts(dir: String) {
-    var (checked, again) = (0, 0u64)
+/// A new folder for the parts of one run, whose name says which next starts are checked: `pick-all`, or `pick-` and
+/// the seed that picks a third.
+pub fn picked_dir() -> String {
+    let third = "{unsafe { Timestamp.now() }.unix_ms % 100000}"
+    let pick = variable("CAL_3004_PICK") ?? (if os() == "windows" { third } else { String("all") })
+    let dir = "{temp_dir()!}/pick-{pick}"
+    make_dir_all(dir)!
+    println("cal_3004: CAL_3004_PICK={pick}")
+    return dir
+}
+
+/// Says how many next starts were checked in `dir`, one that `picked_dir` made, and how many weren't, as
+/// `Server.left_out` had seen them or the seed picked others. If nearly all were seen before, it doesn't tell
+/// enough of them apart. Then removes it all.
+pub fn count_and_clear(dir: String) {
+    var (checked, again, others) = (0u64, 0u64, 0u64)
     for e in walk(dir)! {
-        if file_name(e.path.copy()) == some(String("again")) { again += metadata(e.path)!.size } else if e.path.replace("\\", "/").contains("/checked/") { checked += 1 }
+        let name = file_name(e.path.copy()) ?? String()
+        if name == "again" {
+            again += metadata(e.path)!.size
+        } else if name == "others" {
+            others += metadata(e.path)!.size
+        } else if e.path.replace("\\", "/").contains("/checked/") {
+            checked += 1
+        }
     }
-    println("{checked} next starts checked, and {again} left out that were the same as one of them")
+    println("{checked - others} next starts checked, {again} left out that were the same as another, and {others} that the seed didn't pick")
+    remove_dir_all(dir[..dir.find("/pick-")!].copy())!
 }
 
 fn each_step(dir: String) {
@@ -1596,7 +1635,7 @@ fn bad_file(dir: String) {
 }
 
 pub fn main() {
-    let dir = temp_dir()!
+    let dir = picked_dir()
     each_step("{dir}/each")
     refused_beside("{dir}/refused-batch", Refusal.Batch)
     refused_beside("{dir}/refused-last", Refusal.LastBatch)
@@ -1625,7 +1664,6 @@ pub fn main() {
     provider("{dir}/provider-beside", true)
     read_while_written("{dir}/read")
     bad_file("{dir}/bad")
-    count_starts(dir)
-    remove_dir_all(dir)!
+    count_and_clear(dir)
     println("ok")
 }

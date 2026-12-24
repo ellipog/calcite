@@ -206,7 +206,7 @@ A plugin can open a container screen that no block backs, for a menu of buttons.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Opens the screen once the call succeeds and returns its inventory, to fill with `inventory_set` in the same call. `menu` is `minecraft:generic_9x1` to `minecraft:generic_9x6` (9 to 54 slots), `minecraft:anvil` (3) or `minecraft:hopper` (5). `title` is a text component. | `unsupported` for another menu. `bad_handle` for something that isn't a menu. `denied` in a `"container_open"` or `"container_close"` handler. `bad_layout` or `bad_argument` for the title. |
+| `inventory_open_virtual(player, menu, title)` | Opens the screen once the call succeeds and returns its inventory, to fill with `inventory_set` in the same call. `menu` is `minecraft:generic_9x1` to `minecraft:generic_9x6` (9 to 54 slots), `minecraft:anvil` (3) or `minecraft:hopper` (5). `title` is a text component. | `unsupported` for another menu. `bad_handle` for something that isn't a menu. `denied` in a `"container_open"`, `"container_closing"` or `"container_close"` handler. `bad_layout` or `bad_argument` for the title. |
 | `inventory_track_virtual(inventory, key)` | In the same call, asks for `"virtual_menu"` events about this screen, and returns its view number. `key` is a number the plugin picks to tell its menus apart. | `bad_argument` for a negative key. `conflict` when it's tracked already. `denied` for another plugin's screen. |
 | `inventory_edit_virtual(player, view)` | A copy of the open screen's slots to change with `inventory_set`. They all change together once the call succeeds. | `stale_handle` when that screen isn't open any more. `denied` for another plugin's. `conflict` when an edit or a close is waiting. |
 | `inventory_set_virtual_title(inventory, title)` | Changes the title with such an edit, without closing the screen. | `unsupported` for an anvil or a hopper. `denied` for an inventory that isn't an edit. |
@@ -301,6 +301,7 @@ It requests `commands`, `world_write` and `whole_world`. What's in it is gone on
 | Call | Does |
 | --- | --- |
 | `menu_open`, `menu_close` | Opens a menu when the call returns, and closes the one a player has. An anvil, a workbench and other menus that work by themselves need nothing to be over, and a merchant's takes `offers`. |
+| `menu_leave` | Closes a menu without telling the client, which shows it until the next one opens. The mouse pointer stays where it is. |
 | `menu_info` | The menu a player has open. |
 | `menu_set_title`, `menu_refresh` | Changes its title, and sends the player everything in it again. |
 | `menu_property`, `menu_set_property` | A number it shows, such as an anvil's cost. |
@@ -319,6 +320,7 @@ These events come before something happens in a menu or to an item, and a handle
 | --- | --- |
 | `"menu_drag"`, `"creative_slot"`, `"trade_select"` | A player drags over slots, puts an item in a slot in creative mode, or picks a merchant's offer. |
 | `"menu_result"` | A grid, an anvil, a grindstone or a smithing table has made something. |
+| `"container_closing"` | A menu is about to close with everything still in it. A handler that takes something out keeps it. |
 | `"inventory_close"`, `"swap_hands"` | A player closes their own inventory, or swaps what's in their hands. |
 | `"item_damage"`, `"item_break"`, `"item_mend"` | An item wears, breaks or is mended by experience. |
 | `"item_move"`, `"hopper_pickup"` | A hopper, a dropper or a crafter moves an item, or a hopper takes one off the ground. |

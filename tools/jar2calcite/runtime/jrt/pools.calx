@@ -43,6 +43,8 @@ const LARGEST: usize = 8
 const CORE_ENDS: usize = 9
 const KIND: usize = 10
 const MADE_COUNT: usize = 11
+/// A scheduled one's: what a plugin has set about its cancelled tasks.
+const DROPS_CANCELLED: usize = 12
 
 // Its kinds, which only decide what its threads are called.
 const PLAIN: i32 = 0
@@ -459,7 +461,15 @@ fn submit_task(vm: mut Vm, pool: Ref, work: Ref, is_callable: bool, result: Ref)
     if is_scheduled(vm, pool) {
         return try schedule_task(mut vm, pool, work, is_callable, result, 0, 0)
     }
-    let task = new_task(mut vm, FUTURE_TASK, work, is_callable, result)
+    var task = NULL
+    if vm.class_at(pool) < FIRST_PLUGIN_CLASS {
+        task = new_task(mut vm, FUTURE_TASK, work, is_callable, result)
+    } else if is_callable {
+        // A plugin's own executor can make futures of its own, as Guava's do.
+        task = try (vm.hooks.new_task_call)(mut vm, pool, work)
+    } else {
+        task = try (vm.hooks.new_task_run)(mut vm, pool, work, result)
+    }
     try (vm.hooks.execute)(mut vm, pool, task)
     return task
 }
@@ -521,8 +531,23 @@ fn submit_each(vm: mut Vm, pool: Ref, tasks: Ref) -> Ref ! Thrown {
 
 fn are_all_done(vm: mut Vm, list: Ref, _n: i64) -> bool {
     vm.touch()
+    var futures: List<Ref> = []
     if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
-        return xs.list.all(|f| vm.peek_i(f, TASK_STATE) != TASK_WAITS)
+        futures = xs.list.copy()
+    }
+    for f in futures {
+        if vm.class_at(f) < FIRST_PLUGIN_CLASS {
+            if vm.peek_i(f, TASK_STATE) == TASK_WAITS {
+                return false
+            }
+            continue
+        }
+        // One of a plugin's own says so itself. If that throws, there's nothing to wait for.
+        if let ok(n) = (vm.hooks.future_is_done)(mut vm, f) {
+            if n == 0 {
+                return false
+            }
+        }
     }
     return true
 }
@@ -1285,16 +1310,15 @@ pub fn scheduled_keeps_repeated(vm: Vm, this: Ref) -> bool ! Thrown {
     return (try vm.get_i(this, KEEPS_REPEATED)) != 0
 }
 
-/// A cancelled task always leaves the queue at once here.
+/// A cancelled task leaves the queue at once here either way.
 //@ java/util/concurrent/ScheduledThreadPoolExecutor.setRemoveOnCancelPolicy(Z)V
-pub fn scheduled_remove_cancelled(vm: Vm, this: Ref, _on: bool) ! Thrown {
-    try vm.not_null(this)
+pub fn scheduled_remove_cancelled(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    try vm.set_i(this, DROPS_CANCELLED, if on { 1 } else { 0 })
 }
 
 //@ java/util/concurrent/ScheduledThreadPoolExecutor.getRemoveOnCancelPolicy()Z
 pub fn scheduled_removes_cancelled(vm: Vm, this: Ref) -> bool ! Thrown {
-    try vm.not_null(this)
-    return true
+    return (try vm.get_i(this, DROPS_CANCELLED)) != 0
 }
 
 //@ java/util/concurrent/ScheduledExecutorService.schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;

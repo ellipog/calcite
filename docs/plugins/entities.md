@@ -179,7 +179,7 @@ These are for any entity:
 
 | Act | Does | Takes |
 | --- | --- | --- |
-| `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. |
+| `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go first, so a key in both is replaced. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. |
 | `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. |
 | `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. |
 | `kill` | Kills it. | `type`. |
@@ -238,6 +238,7 @@ And these only change what a player's client shows, until the server next sends 
 | `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
 | `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
 | `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
+| `show_map` | What's on a map. | `map`, `scale`, `locked`, `icons`, each with `type`, `x`, `y`, `rotation` and maybe `name`, and `x`, `y`, `width`, `height` and `colors`, the part of the picture that changes. |
 | `show_experience` | Another experience bar. | `progress`, `level` and `total`. |
 | `show_health` | Other hearts and food, or their own again. | `health`, `food` and `saturation`. |
 | `health_scale` | Full health as this many points, two for a heart, until they leave. | `scale` and `on`. |
