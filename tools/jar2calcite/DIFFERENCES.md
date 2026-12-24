@@ -25,3 +25,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A connection to MySQL is encrypted if the server offers it, unless the settings switch that off. | It's never encrypted. If the server offers it and the settings say nothing, a connection to the same machine goes on, one to a private address goes on with a warning in the log, and any other is refused unless the settings have `useSSL=false`. Settings that ask for encryption are refused with the name of the setting. | TLS as a client on a connection that's already open. Calx's `std.net` only has the server's side of that. |
 | Every setting in the address of a MySQL database does what the driver's documentation says. | Those for accounts, timeouts, connecting again, several servers, time zones, session variables, batches and how values are read do that. The others do nothing. | Each of them written from the documentation, as the driver itself is under the GPL. |
 | MySQL's `prepareCall` calls stored procedures. | It throws an exception that says so. `CALL` in a usual statement works. | Reading a procedure's parameters from the server and its results from variables there. |
+
+## Statistics for plugins' authors
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| A plugin with bStats or FastStats sends its author what server it's on, once it has written `plugins/bStats/config.yml` or `plugins/faststats/config.properties`, and FastStats says so in the log at the first start. | Both read that they're off, so nothing is sent, no file is written and nothing is logged. | Nothing, it's meant: they'd report a version of Java, a system and a number of cores that the library makes up, and count a Paper server that isn't there. |
