@@ -273,6 +273,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | --- | --- | --- |
 | O que é dito aos outros quando um jogador é expulso | Dá para clicar no nome | O nome é texto simples |
 | Quando um jogador entrou pela primeira vez e quando fez login pela última vez | Não é salvo | É salvo no arquivo do jogador, em `bukkit` e `Paper` |
+| O espaço da barra de atalhos selecionado depois que um jogador morre e renasce | O primeiro | O que estava selecionado |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

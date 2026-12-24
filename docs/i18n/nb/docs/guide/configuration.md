@@ -273,6 +273,7 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | --- | --- | --- |
 | Det de andre får beskjed om når en spiller blir kastet ut | Navnet kan klikkes på | Navnet er vanlig tekst |
 | Når en spiller først kom inn og sist logget inn | Lagres ikke | Lagres i spillerens fil, i `bukkit` og `Paper` |
+| Ruten på hurtiglinjen en spiller har valgt etter å ha dødd og kommet tilbake | Den første | Den de hadde valgt |
 
 Alt annet er som i spillet, og på en server uten en slik plugin er dette det også. Sett `follow-paper=false` i `calcite.properties` for å beholde også dette som i spillet. Standard er `true`. En konvertert plugin som regner med noe av dette, kan da oppføre seg annerledes enn på Paper.
 
