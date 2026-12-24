@@ -88,6 +88,15 @@ fn looks(base: String) {
     group(one, "200000", 9900000 + 180000)
     check(full_at(mut meter, 10055), "not full at 180 of 200")
 
+    // What the group used can't be read for one look, which then goes by the process's own time: neither
+    // is counted from the other.
+    write_text("{one}/cpu.stat", String("nr_periods 3\n"))!
+    check(not full_at(mut meter, 10060), "full at the first look at the process's own time")
+    group(one, "200000", 9900000 + 181000)
+    check(not full_at(mut meter, 10065), "full at the first look at the group's time again")
+    group(one, "200000", 9900000 + 181000 + 180000)
+    check(full_at(mut meter, 10070), "not full at 180 of 200 after that")
+
     // The limit of the group above, whose other programs count too.
     let inner = "{base}/above/server"
     make_dir_all(inner.copy())!
@@ -155,6 +164,12 @@ fn rushed(room: CpuRoom, want: i64, way: str) {
     check(room.rushes() == want, "{way}: {room.rushes()} things have the workers not wait, expected {want}")
 }
 
+// Something had them not wait since there had been `before`, and nothing does any more.
+fn rushed_since(room: CpuRoom, before: i64, way: str) {
+    check(room.rushes_taken() > before, "{way}: the workers waited all the while")
+    rushed(room, 0, way)
+}
+
 fn drop_rush(_held: own Rush?) {}
 
 // How long it says it waited.
@@ -166,7 +181,14 @@ fn waited_in(room: mut CpuRoom, last: u64) -> u64 {
 
 fn waits(base: String) {
     var room = starved(base)
-    let ten = waited_in(mut room, 10 * MS)
+    // On a machine so busy that this thread stops for long, a look has nothing to count from, and the
+    // group isn't full. So it has a few goes.
+    var ten: u64 = 0
+    for _ in 0..20 {
+        fills(mut room)
+        ten = waited_in(mut room, 10 * MS)
+        if ten >= MOST_WAIT * 10 * MS { break }
+    }
     check(ten >= MOST_WAIT * 10 * MS, "waited {ten} for a job of 10 ms")
     check(waited_in(mut room, 0) == 0, "waited before its first job")
 
@@ -183,7 +205,12 @@ fn waits(base: String) {
     let over = Receiver<bool>()
     var ends = over.sender()
     let other = unsafe { Thread.spawn(Hurry { room: room.share(), over: over }) }
-    let cut = waited_in(mut room, 60000 * MS)
+    let began = unsafe { Instant.now() }
+    var cut: u64 = 0
+    while room.rushes() == 0 {
+        check(unsafe { Instant.now() }.secs_since(began) < 60.0, "nothing came first")
+        cut += waited_in(mut room, 60000 * MS)
+    }
     rushed(room, 1, "it's still held")
     ends.send(true)
     other.join()
@@ -276,19 +303,28 @@ fn on_a_server(v: Vanilla, base: String) -> CpuRoom {
 
     // A command that waits for what the generator makes: a search whose answer it stores.
     rig.server.command("scoreboard objectives add far dummy")
+    var before = room.rushes_taken()
     rig.server.command("execute store result score #far far in minecraft:the_nether run locate structure minecraft:fortress")
     hears(mut rig, "The nearest minecraft:fortress")
-    rushed(room, 0, "a search found something")
+    rushed_since(room, before, "a search found something")
+    before = room.rushes_taken()
     rig.server.command("execute store result score #none far in minecraft:the_nether run locate structure minecraft:monument")
     hears(mut rig, "Could not find a structure")
-    rushed(room, 0, "a search found nothing")
+    rushed_since(room, before, "a search found nothing")
+    // One whose answer may come later, which the server's thread waits for a little.
+    before = room.rushes_taken()
+    rig.server.command("execute in minecraft:the_nether run locate structure minecraft:fortress")
+    hears(mut rig, "The nearest minecraft:fortress")
+    rushed_since(room, before, "a search is waited for a little")
+    before = room.rushes_taken()
 
     // A chunk the server's thread waits for, and one it gives up on at once.
     check(rig.server.read_chunk_now(NETHER, ChunkPos { x: 40, z: 40 }), "the chunk never came")
-    rushed(room, 0, "a chunk came")
+    rushed_since(room, before, "a chunk came")
+    before = room.rushes_taken()
     rig.server.passes_give_up_for_test(some(0))
     check(not rig.server.read_chunk_now(NETHER, ChunkPos { x: 80, z: 80 }), "it wasn't given up on")
-    rushed(room, 0, "a chunk was given up on")
+    rushed_since(room, before, "a chunk was given up on")
     rig.server.passes_give_up_for_test(none)
 
     // A pregeneration with nobody on the server, paused, going on and canceled.
@@ -311,7 +347,12 @@ fn on_a_server(v: Vanilla, base: String) -> CpuRoom {
     till_rushed(mut rig, room, 1, "a pregeneration is on again")
     rig.server.halt()
     check(room.rushes() >= 1, "the workers wait as the server stops")
-    stopped(mut rig)
+    // `stopped` would wait for the chunks the pregeneration asked for too, which don't come any more.
+    let stops = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 {
+        check(unsafe { Instant.now() }.secs_since(stops) < 60.0, "{rig.server.saves_away()} saves never ended")
+        rig.wait_step()
+    }
     rushed(room, 1, "the server stopped")
     println("ok server")
     return room

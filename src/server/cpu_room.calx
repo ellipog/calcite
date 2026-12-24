@@ -27,11 +27,13 @@ pub const MOST_WAIT: u64 = 4
 
 // The places in `CpuRoom.cells`, which any thread reads and writes: when the next look is due, in
 // nanoseconds from `began`; whether the last one found the group near its limit, 1 or 0; how many
-// `Rush`es are held now; and the nanoseconds the workers have waited so far.
+// `Rush`es are held now; the nanoseconds the workers have waited so far; and how many `Rush`es there
+// have been.
 const NEXT: usize = 0
 const FULL: usize = 1
 const RUSHES: usize = 2
 const WAITED: usize = 3
+const TAKEN: usize = 4
 
 fn add(cells: Shared<List<i64>>, i: usize, by: i64) {
     _ = unsafe { cells.value.as_ptr().addr().to_ptr<i64>().add(i).atomic_fetch_add_acq_rel(by) }
@@ -46,6 +48,8 @@ pub struct Meter {
     // What it may use in `WINDOW_NS` before it's near its limit, 0 where there's no limit.
     most: f64 = 0.0
     limit_due: u64 = 0
+    // Whether the looks are of what the group says it used, and not of the process's own time.
+    grouped: bool = true
     looks: Deque<(u64, u64)> = Deque<(u64, u64)>()
 }
 
@@ -70,7 +74,13 @@ impl Meter {
             self.looks.clear()
             return (false, self.limit_due)
         }
-        let used = self.limit.used_ns() ?? unsafe { process.cpu_time() }
+        let told = self.limit.used_ns()
+        // One isn't comparable with the other.
+        if (told != none) != self.grouped {
+            self.grouped = told != none
+            self.looks.clear()
+        }
+        let used = told ?? unsafe { process.cpu_time() }
         // Counted from the last look at least `WINDOW_NS` ago, or the oldest since. One from before a
         // time without any would spread what's used now over all of it.
         while let (at, _) = self.looks.first() {
@@ -124,7 +134,7 @@ impl CpuRoom {
         let held = Receiver<Meter>()
         var back = held.sender()
         back.send(meter)
-        return CpuRoom { began: unsafe { Instant.now() }, cells: Shared([0, 0, 0, 0]), meter: held, back: back }
+        return CpuRoom { began: unsafe { Instant.now() }, cells: Shared([0, 0, 0, 0, 0]), meter: held, back: back }
     }
 
     /// Another handle on the same room.
@@ -143,7 +153,13 @@ impl CpuRoom {
     /// A `Rush`, held till what's given back ends.
     pub fn rush(self) -> Rush {
         add(self.cells, RUSHES, 1)
+        add(self.cells, TAKEN, 1)
         return Rush { cells: self.cells.copy() }
+    }
+
+    /// How many `Rush`es there have been, for tests.
+    pub fn rushes_taken(self) -> i64 {
+        return self.cell(TAKEN)
     }
 
     /// How many `Rush`es are held now. One that nothing would end keeps the workers from ever waiting
