@@ -1,0 +1,132 @@
+module jrt.unsafe_items
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NO_SUCH_ELEMENT_EXCEPTION, NULL_POINTER_EXCEPTION, NUMBER_FORMAT_EXCEPTION}
+import jrt.component_events.{shown_item}
+import jrt.component_forms.{in_form}
+import jrt.component_read.{whole_component}
+import jrt.gson.{element_string}
+import jrt.item_data.{DATA_VERSION, fields_of, is_item, of_fields, updated}
+import jrt.slots.{new_item, new_server_item}
+import jrt.stack.{Stack, whole}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// What `Bukkit.getUnsafe()` makes items of, besides the bytes in `jrt.item_data`: JSON, the map of an
+// item in a configuration, and what a text's hover shows. What Paper says of one that's wrong was
+// recorded on a running 26.4.1.
+
+/// An item from JSON with its data version, that of an older server brought up to this one's.
+//@ org/bukkit/UnsafeValues.deserializeItemFromJson(Lcom/google/gson/JsonObject;)Lorg/bukkit/inventory/ItemStack;
+pub fn item_from_json(vm: mut Vm, _this: Ref, given: Ref) -> Ref ! Thrown {
+    if given == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null cannot be deserialized")
+    }
+    let words = try vm.text(try element_string(mut vm, given))
+    let ok(Object(has)) = parse(words) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a JSON object: {words}")
+    var version = -1
+    if let Int(n) = has.find("DataVersion") {
+        version = i32.wrap(n)
+    } else if let Str(text) = has.find("DataVersion") {
+        let n = i32.parse(text) else fail vm.raise(NUMBER_FORMAT_EXCEPTION, "For input string: \"{text}\"")
+        version = n
+    } else {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"com.google.gson.JsonElement.getAsInt()\" because the return value of \"com.google.gson.JsonObject.get(String)\" is null")
+    }
+    if version >= DATA_VERSION {
+        if let Str(text) = has.find("count") {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a number: \"{text}\"")
+        }
+        if not has.contains("id") {
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "No key id in MapLike[{words}]")
+        }
+        if let Object(parts) = has.find("components") {
+            try only_known(mut vm, parts)
+        }
+    }
+    let Compound(fields) = json_tag(words) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not an item: {words}")
+    var numbered = fields.copy()
+    numbered.insert("DataVersion", Tag.Int(version))
+    let s = updated(vm, numbered)
+    if s.is_air() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Item must not be minecraft:air")
+    }
+    if not is_item(mut vm, s.id) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown registry key in ResourceKey[minecraft:root / minecraft:item]: {s.id}")
+    }
+    if s.count < 1 or s.count > 99 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Value must be within range [1;99]: {s.count}")
+    }
+    let its = in_form(mut vm, s, some(whole_component))
+    return new_server_item(mut vm, its)
+}
+
+const WHOLE_NUMBERS: [str; 4] = ["damage", "max_damage", "max_stack_size", "repair_cost"]
+
+// Refuses a component there's none of, and text where a number has to be.
+fn only_known(vm: mut Vm, parts: LinkedMap<String, Json>) ! Thrown {
+    let known = vm.host.bags.registry_names("data_component_type", false)
+    for (name, value) in parts {
+        let id = whole(name.trim_prefix("!"))
+        let missed = "missed input: \{{Json.Str(name.copy())}:{value}\}"
+        if not known.is_empty() and not known.any(|k| whole(k) == id) {
+            let why = "No component with type: '{id}'"
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{why}; {why} {missed}")
+        }
+        if let Str(text) = value {
+            if WHOLE_NUMBERS[..].any(|n| id == "minecraft:{n}") {
+                fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Not a number: \"{text}\" {missed}")
+            }
+        }
+    }
+}
+
+const FIELDS: [str; 5] = ["DataVersion", "id", "count", "components", "schema_version"]
+
+/// The item of a map that `ItemStack.serialize` made, and of none from before that.
+//@ org/bukkit/UnsafeValues.deserializeStack(Ljava/util/Map;)Lorg/bukkit/inventory/ItemStack;
+pub fn item_from_map(vm: mut Vm, _this: Ref, map: Ref) -> Ref ! Thrown {
+    if map == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Map.getOrDefault(Object, Object)\" because \"args\" is null")
+    }
+    let fields = try fields_of(mut vm, map)
+    for (name, _) in fields {
+        if not FIELDS[..].any(|known| name == known) {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Unexpected value: {name}")
+        }
+    }
+    return if fields.contains("id") { try of_fields(mut vm, fields) } else { new_item(mut vm, Stack()) }
+}
+
+// A component's value from its JSON. A list by itself would be read as one text of several.
+fn value_tag(json: String) -> Tag {
+    return json_tag("\{\"v\":{json}\}").get("v") ?? Tag.String(json.copy())
+}
+
+/// The item a text's hover shows.
+//@ org/bukkit/UnsafeValues.deserializeItemHover(Lnet/kyori/adventure/text/event/HoverEvent$ShowItem;)Lorg/bukkit/inventory/ItemStack;
+pub fn item_from_hover(vm: mut Vm, _this: Ref, shown: Ref) -> Ref ! Thrown {
+    if shown == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "value")
+    }
+    let Item(has) = try shown_item(mut vm, shown) else return new_item(mut vm, Stack())
+    let id = whole(has.id.copy())
+    if not is_item(mut vm, id) {
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value present")
+    }
+    var s = Stack.new(id, has.count)
+    if s.is_empty() {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Item must be non-empty")
+    }
+    if s.count > 99 {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Value must be within range [1;99]: {s.count}")
+    }
+    for (name, value) in has.components {
+        let is_gone = name.starts_with("!")
+        s.parts.insert(name.copy(), if is_gone { Tag.Compound(LinkedMap()) } else { value_tag(value) })
+    }
+    let its = in_form(mut vm, s, some(whole_component))
+    return new_server_item(mut vm, its)
+}
