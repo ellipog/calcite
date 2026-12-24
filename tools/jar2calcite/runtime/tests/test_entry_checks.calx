@@ -2,26 +2,30 @@
 // 26.4.1 in rounds 15 and 24 (CAL-2839).
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_CONNECTION_CLOSE_EVENT, PLAYER_PRE_LOGIN_EVENT, PLAYER_PRE_LOGIN_EVENT_RESULT, PLAYER_QUIT_EVENT, PLAYER_SERVER_FULL_CHECK_EVENT, PRE_LOGIN_RESULT, PROFILE_WHITELIST_VERIFY_EVENT}
+import jrt.classes.{EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_CONNECTION_CLOSE_EVENT, PLAYER_HANDSHAKE_EVENT, PLAYER_PRE_LOGIN_EVENT, PLAYER_PRE_LOGIN_EVENT_RESULT, PLAYER_QUIT_EVENT, PLAYER_SERVER_FULL_CHECK_EVENT, PRE_LOGIN_RESULT, PROFILE_WHITELIST_VERIFY_EVENT}
 import jrt.closed_connections
 import jrt.component.{component_from_json}
 import jrt.entry_checks
 import jrt.enums_bukkit.{known}
 import jrt.events
 import jrt.game.{json_of}
+import jrt.handshakes
 import jrt.happenings.{Happening, Reply}
 import jrt.jobs.{is_main_thread}
 import jrt.login_events
 import jrt.object.{text_of}
+import jrt.outside.{Uuid}
 import jrt.plugins
 import jrt.text_tags.{tag_json}
 import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
 import std.nbt.{Tag}
 
 fn main() {
     lists_and_room()
     old_question()
     gone()
+    hands_shaken()
     println("entry_checks: all passed")
 }
 
@@ -38,6 +42,66 @@ fn server() -> Vm {
     vm.host.connections.insert(7, (String("play.example.org:25565"), String("10.0.0.1")))
     vm.host.done.clear()
     return vm
+}
+
+// Shakes hands as somebody new, and gives what comes of it and of their profile after that.
+fn shaken(vm: mut Vm, does: str) -> String {
+    vm.host.words.insert("does", String(does))
+    vm.host.done.clear()
+    var all = LinkedMap<String, Tag>()
+    all.insert("connection", Tag.Long(7))
+    all.insert("name", Tag.String("Cid"))
+    all.insert("address", Tag.String("203.0.113.9"))
+    var first = Reply()
+    handshakes.shaken(mut vm, Happening { fields: all.copy() }, mut first)
+    all.insert("player", Tag.Long(1))
+    all.insert("uuid", Tag.String("000101c1-0000-4000-8000-000000000001"))
+    all.insert("properties", Tag.List([]))
+    all.insert("transferred", Tag.Byte(0))
+    var then = Reply()
+    handshakes.told_who(mut vm, Happening { fields: all.copy() }, mut then)
+    login_events.pre_login(mut vm, Happening { fields: all }, mut then)
+    return "{told(first)}, {told(then)} {vm.host.done}"
+}
+
+// A plugin reads who somebody is out of the handshake, or turns them away. Nothing counts while the event is cancelled,
+// as it comes.
+fn hands_shaken() {
+    var vm = server()
+    listen(mut vm, PLAYER_HANDSHAKE_EVENT)
+    listen(mut vm, PLAYER_PRE_LOGIN_EVENT)
+    let old = "old Cid /203.0.113.9 ALLOWED true"
+    for (does, want) in [
+        ("", "as it was, as it was [shaken play.example.org 203.0.113.9 11, {old}]"),
+        ("fails", "cancelled reason=\"no entry\", as it was [shaken play.example.org 203.0.113.9 11, {old}]"),
+        ("fails but cancelled", "as it was, as it was [shaken play.example.org 203.0.113.9 11, {old}]"),
+        ("knows", #"as it was, as it was uuid="00000000-0000-0001-0000-000000000002" properties=[{"name":"textures","value":"abc"}] [shaken play.example.org 203.0.113.9 11, {old}]"#.replace("\{old\}", old)),
+        ("knows wrong", "as it was, as it was uuid=\"00000000-0000-0001-0000-000000000002\" [shaken play.example.org 203.0.113.9 11, log WARN The properties a plugin gave the profile of Cid aren't a list of names and values, {old}]"),
+    ] {
+        let got = shaken(mut vm, does)
+        assert(got == want, "{does}: {got}")
+    }
+    let made = vm.new_object(PLAYER_HANDSHAKE_EVENT)
+    let host = vm.new_text("play.example.org")
+    handshakes.new_handshake(mut vm, made, host, false)!
+    assert(field(mut vm, made, 2) == "127.0.0.1" and vm.peek_i(made, 0) == 1 and vm.peek_i(made, 1) == 0, "one of a plugin's own")
+}
+
+fn hears_handshake(vm: mut Vm, event: Ref, does: String) ! Thrown {
+    let (host, from) = (field(mut vm, event, 1), field(mut vm, event, 2))
+    vm.host.done.push("shaken {host} {from} {vm.peek_i(event, 0)}{vm.peek_i(event, 1)}")
+    if does == "" { return }
+    if does != "fails but cancelled" { vm.put_i(event, 1, 0) }
+    if does.starts_with("fails") {
+        vm.put_i(event, 2, 1)
+        let why = try component_from_json(mut vm, String("\"no entry\""))
+        vm.put_r(event, 7, why)
+        return
+    }
+    let id = new_uuid(mut vm, Uuid { most: 1, least: 2 })
+    let properties = vm.new_text(if does == "knows" { #"[{"name":"textures","value":"abc"}]"# } else { #"[{"name":"textures"}]"# })
+    vm.put_r(event, 5, id)
+    vm.put_r(event, 6, properties)
 }
 
 fn listen(vm: mut Vm, class: i32) {
@@ -95,6 +159,8 @@ fn heard(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
             let why = vm.new_text("not now")
             try entry_checks.disallow_text(mut vm, event, full, why)
         }
+    } else if class == PLAYER_HANDSHAKE_EVENT {
+        try hears_handshake(mut vm, event, does)
     } else if class == PLAYER_CONNECTION_CLOSE_EVENT {
         let name = field(mut vm, event, 2)
         let from = field(mut vm, event, 3)
