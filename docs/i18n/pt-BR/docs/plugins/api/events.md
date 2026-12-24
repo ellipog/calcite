@@ -103,7 +103,7 @@ Um jogador está sendo expulso. Cancelar faz com que ele permaneça no servidor.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `reason` | `text` | sim | O motivo exibido ao jogador. |
 | `by_plugin` | `bool` | não | Se um plugin pediu isso com `player_kick`, e não `/kick`. Desde a 1.26. |
-| `leave_message` | `text` | sim | O que é dito aos outros quando ele sai. Enquanto um plugin com `whole_world` está carregado, o nome não tem nada em que clicar, como no Paper. Se omitido, ninguém é avisado. Desde a 1.26. Opcional. |
+| `leave_message` | `text` | sim | O que é dito aos outros quando ele sai. Enquanto um plugin que segue o Paper está rodando, o nome não tem nada em que clicar, como lá. Se omitido, ninguém é avisado. Desde a 1.26. Opcional. |
 | `cause` | `str` | não | Por quê: `command` para `/kick`, `plugin`, `ban` para `/ban`, `ip_ban` para `/ban-ip`, `whitelist` quando o jogador não está em uma whitelist aplicada, `idle` quando ficou tempo demais sem fazer nada, ou `flying`, quando o servidor expulsa quem flutua por tempo demais. Todos, exceto os dois primeiros, só vêm enquanto um plugin com `whole_world` está carregado. Desde a 1.26. Opcional. |
 
 ## player_move_block
@@ -445,13 +445,13 @@ Um jogador ou uma criatura está prestes a sofrer dano. Se você cancelar, é co
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `source` | [`handle:registry_entry`](README.md#handles) | não | O tipo de dano. |
 | `attacker` | [`handle:entity`](README.md#handles) | não | A entidade atacante, se houver. Opcional. |
-| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.26. Opcional. |
 | `amount` | `f32` | sim | O dano antes do escudo e da armadura. Durante o cooldown de dano, é só o que passa do golpe anterior. Finito e no mínimo 0. |
 | `knockback` | `f64` | sim | A intensidade do empurrão que acompanha o dano. Finita e no mínimo 0. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Enviado por hosts a partir da 1.26. Opcional. |
 | `guards` | `nbt` | não | O que o protege, cada parte um double, que falta quando não faz nada. O que ainda será tirado de `amount`, nesta ordem: `shield`, a parte que um escudo erguido segura; `armor` e `toughness`, os pontos; `resistance` e `enchantments`, a parte que cada um tira; e `absorption`, os pontos. O que `amount` já inclui: `last`, o que o golpe anterior cobre; `cold`, quanto a mais o frio o fere; e `hat`, a parte que o capacete tira. Adicionado no Calcite 1.26. Opcional. |
 | `final` | `f32` | sim | Nunca é enviado. Defina para tirar exatamente essa quantidade, seja qual for a proteção, embora a absorção ainda tire a parte dela antes. Finito e no mínimo 0. Adicionado no Calcite 1.26. Opcional. |
 | `critical` | `bool` | não | Se é o golpe crítico de um jogador. Adicionado no Calcite 1.26. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | O que acertou, quando não é `attacker`, como a flecha. Enviado por hosts a partir da 1.26. Opcional. |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ Uma regra do jogo tem um novo valor. Entregue na próxima barreira de plugins, e
 | `cause` | [`enum:StateCause`](types.md#statecause) | não | O que a mudou, o último caso tenham sido vários. |
 | `before` | `str` | não | O valor anterior: `true`, `false` ou um número inteiro. |
 | `after` | `str` | não | O valor atual. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo que tem a regra só para si, um criado por um plugin. Omitido para uma regra do servidor, que os outros mundos compartilham. Enviado por hosts a partir da 1.26. Opcional. |
 
 ## explosion_blocks
 
@@ -1405,7 +1406,7 @@ Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman 
 
 ## entity_shoot
 
-Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim.
+Um jogador ou uma criatura está prestes a atirar com um arco ou uma besta. Dispara antes do `entity_spawn` do que é atirado. Cancelar impede que o projétil entre no mundo. A munição é gasta mesmo assim. `entity_spawn` não vem para um projétil que um plugin remove aqui.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1450,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 | `food` | `i32` | sim | A comida dele depois. Um valor mudado fica entre 0 e 20. |
 | `item` | `item` | não | O que ele come. Opcional. |
 | `why` | `str` | não | `eat`, `hunger` ou `effect`. |
+| `whole` | `i32` | não | O que `food` seria se nada o limitasse a 20. |
 
 ## entity_combust
 
@@ -2673,7 +2675,7 @@ Um comando, um jogador ou um plugin está prestes a mudar uma regra de jogo. Can
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | não | O mundo de quem a muda. A regra muda em todos os mundos. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo de quem a muda. A regra muda em todos os mundos, mas `pvp` e `spawn_mobs` só nesse se um plugin o criou. |
 | `rule` | `str` | não | A regra, como `keep_inventory`. |
 | `was` | `i32` | não | O que vale agora. Uma regra de sim ou não é 1 ou 0. |
 | `value` | `i32` | sim | O que vai valer. Um valor que a regra não aceita vira o mais próximo que ela aceita. |
@@ -3510,7 +3512,7 @@ Um bloco está prestes a cair: areia, cascalho, uma bigorna, um andaime, uma est
 
 ## player_respawned
 
-Um jogador renasceu e está no lugar para onde foi.
+Um jogador renasceu e está no lugar para onde foi. Em um mundo hardcore, ele passa ao modo espectador logo depois.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3620,62 @@ Um jogador está prestes a dar uma investida com a lança, depois do que a estoc
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `power` | `i32` | sim | A força dela: o nível do encantamento da lança. O empurrão e a exaustão crescem com ele. Qualquer número serve: 0 não o empurra, e um menor o empurra para trás. |
+
+## player_effect_end
+
+Um jogador não tem mais um efeito. Com a morte, chega quando ele é tirado do mundo, antes de cair o que está no cursor e na grade de fabricação, e nos outros casos na próxima barreira de plugins. Um bônus do que ele veste não conta.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks que restavam, -1 se era infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | Por que acabou: `expired`, `death`, `totem`, `consume`, `command`, `plugin` ou `other`. |
+| `all` | `bool` | não | Se todos os efeitos acabaram de uma vez, como com leite. |
+
+## player_effect_give
+
+O servidor está prestes a dar um efeito a um jogador: de um comando, um sinalizador, um canalizador, um totem ou uma criatura. Se for cancelado, os efeitos ficam como estão. Poções, comida, nuvens e flechas com poção têm `effect_apply` no lugar, e o que um plugin dá não tem nenhum dos dois.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks dele, -1 se for infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | O que o dá: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (uma espectral), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` ou `other`. |
+| `replaces` | `bool` | não | Se muda o que ele tem. Falso quando o efeito que ele tem deste tipo é mais forte ou dura mais. |
+| `source` | [`handle:entity`](README.md#handles) | não | A entidade de onde vem, se houver uma. Opcional. |
+| `current_duration` | `i32` | não | Os ticks que restam do efeito que ele tem deste tipo. Opcional. |
+| `current_amplifier` | `i32` | não | O amplificador do efeito que ele tem deste tipo. Opcional. |
+| `current_flags` | `i32` | não | As opções do efeito que ele tem deste tipo. Opcional. |
+
+## player_effect_expire
+
+Um efeito de um jogador se esgotou e está prestes a sair. Se for cancelado, ele fica sem ticks e não faz nada, e o evento volta no próximo tick até que possa sair. Um efeito que esconde outro mais longo do mesmo tipo dá lugar a ele sem este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks que restam: 0, ou mais quando termina antes, como a absorção depois de gasta. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
 
 ## block_shear
 

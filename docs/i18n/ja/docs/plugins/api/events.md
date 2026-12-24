@@ -103,7 +103,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `reason` | `text` | はい | プレイヤーに表示する理由。 |
 | `by_plugin` | `bool` | いいえ | `/kick` ではなく、プラグインが `player_kick` で求めたかどうか。1.26 以降。 |
-| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。`whole_world` を持つプラグインが読み込まれている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
+| `leave_message` | `text` | はい | 退出時にほかの全員に知らせる内容。Paper に合わせるプラグインが動いている間は、Paper と同じく、名前にクリックできるものが付きません。省略すると誰にも知らせません。1.26 以降。 省略できます。 |
 | `cause` | `str` | いいえ | 理由。`/kick` なら `command`、プラグインなら `plugin`、`/ban` なら `ban`、`/ban-ip` なら `ip_ban`、強制されたホワイトリストに載っていなければ `whitelist`、長く何もしなければ `idle`、長く浮きすぎた人をサーバーがキックする場合は `flying`。最初の 2 つ以外は、`whole_world` を持つプラグインが読み込まれている間だけ届きます。1.26 以降。 省略できます。 |
 
 ## player_move_block
@@ -445,13 +445,13 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | いいえ | ダメージタイプ。 |
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
-| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.26 以降のホストが送ります。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
 | `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.26 以降のホストが送ります。 省略できます。 |
 | `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.26 で追加。 省略できます。 |
 | `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.26 で追加。 省略できます。 |
 | `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.26 で追加。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | `attacker` でない場合の、当たったもの。矢など。1.26 以降のホストが送ります。 省略できます。 |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cause` | [`enum:StateCause`](types.md#statecause) | いいえ | 変えた原因。複数あれば最後のもの。 |
 | `before` | `str` | いいえ | 変更前の値。`true`、`false`、または整数。 |
 | `after` | `str` | いいえ | 現在の値。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | そのルールを独自に持つ、プラグインが作ったワールド。ほかのワールドが共有するサーバーのルールでは省かれます。1.26 以降のホストが送ります。 省略できます。 |
 
 ## explosion_blocks
 
@@ -1405,7 +1406,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## entity_shoot
 
-プレイヤーかモブが弓かクロスボウを撃つ直前です。撃ち出されるものの `entity_spawn` より前に発火します。キャンセルすると飛翔体はワールドに入りません。矢弾はそれでも消費されます。
+プレイヤーかモブが弓かクロスボウを撃つ直前です。撃ち出されるものの `entity_spawn` より前に発火します。キャンセルすると飛翔体はワールドに入りません。矢弾はそれでも消費されます。ここでプラグインが取り除いた飛翔体については、`entity_spawn` は発火しません。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1450,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `food` | `i32` | はい | 変わったあとの満腹度。変更した値は 0 から 20 に収められます。 |
 | `item` | `item` | いいえ | 食べるもの。 省略できます。 |
 | `why` | `str` | いいえ | `eat`、`hunger`、`effect` のどれか。 |
+| `whole` | `i32` | いいえ | 20 に抑えられなかった場合の `food` の値。 |
 
 ## entity_combust
 
@@ -2673,7 +2675,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わります。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 変更する者がいるワールド。ルールはすべてのワールドで変わりますが、プラグインが作ったワールドでは `pvp` と `spawn_mobs` はそのワールドだけで変わります。 |
 | `rule` | `str` | いいえ | ルール（`keep_inventory` など）。 |
 | `was` | `i32` | いいえ | 現在の値。オンとオフのルールは1か0です。 |
 | `value` | `i32` | はい | 新しい値。ルールが取れない値は、取れる最も近い値になります。 |
@@ -3510,7 +3512,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## player_respawned
 
-プレイヤーがリスポーンし、行き先にいます。
+プレイヤーがリスポーンし、行き先にいます。ハードコアのワールドでは、この直後にスペクテイターモードになります。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3620,62 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `power` | `i32` | はい | 突進の強さ。槍のエンチャントのレベルです。押す力と疲労はこの値に応じて大きくなります。どんな数でもかまいません。0 では押されず、0 より小さい数では後ろに押されます。 |
+
+## player_effect_end
+
+プレイヤーの効果がなくなりました。死亡による場合は、ワールドから取り除かれるときに、カーソルとクラフト枠の中身が落ちる前に届きます。それ以外は次のプラグインのバリアで届きます。装備によるボーナスは対象外です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | その効果。 |
+| `duration` | `i32` | いいえ | 残っていたティック数。無限の場合は -1 です。 |
+| `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
+| `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
+| `cause` | `str` | いいえ | なくなった理由。`expired`、`death`、`totem`、`consume`、`command`、`plugin`、`other` のいずれかです。 |
+| `all` | `bool` | いいえ | 牛乳を飲んだときのように、すべての効果が一度になくなったかどうか。 |
+
+## player_effect_give
+
+サーバーがプレイヤーに効果を与えようとしています。コマンド、ビーコン、コンジット、トーテム、モブによるものです。キャンセルすると、今の効果はそのままです。ポーション、食べ物、クラウド、効能付きの矢には代わりに `effect_apply` があり、プラグインが与える効果にはどちらもありません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | その効果。 |
+| `duration` | `i32` | いいえ | ティック数。無限の場合は -1 です。 |
+| `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
+| `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
+| `cause` | `str` | いいえ | 効果の出どころ。`command`、`beacon`、`conduit`、`totem`、`attack`、`arrow`（光の矢）、`axolotl`、`dolphin`、`illusioner`、`nautilus`、`turtle_helmet`、`warden`、`wither_rose`、`other` のいずれかです。 |
+| `replaces` | `bool` | いいえ | 今の効果が変わるかどうか。同じ種類の今の効果のほうが強いか長い場合は false です。 |
+| `source` | [`handle:entity`](README.md#handles) | いいえ | 効果の元のエンティティ。ある場合のみです。 省略できます。 |
+| `current_duration` | `i32` | いいえ | 同じ種類の今の効果の残りティック数。 省略できます。 |
+| `current_amplifier` | `i32` | いいえ | 同じ種類の今の効果の増幅値。 省略できます。 |
+| `current_flags` | `i32` | いいえ | 同じ種類の今の効果のフラグ。 省略できます。 |
+
+## player_effect_expire
+
+プレイヤーの効果の時間が切れ、なくなろうとしています。キャンセルすると残り 0 ティックのまま何もせずに残り、なくなるまで次のティックごとにこのイベントが届きます。同じ種類のより長い効果を隠している場合は、このイベントなしでそれに替わります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | いいえ | その効果。 |
+| `duration` | `i32` | いいえ | 残りのティック数。通常は 0 で、使い切った衝撃吸収のように早く終わる場合はそれより多くなります。 |
+| `amplifier` | `i32` | いいえ | 効果の増幅値。最初のレベルは 0 です。 |
+| `flags` | `i32` | いいえ | 環境効果は 1、パーティクルは 2、アイコンは 4 を足した値。 |
 
 ## block_shear
 

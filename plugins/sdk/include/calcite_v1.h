@@ -897,6 +897,9 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_ENTERING 243u
 #define CALCITE_V1_EVENT_BLOCK_COMMAND 244u
 #define CALCITE_V1_EVENT_PLAYER_LUNGE 247u
+#define CALCITE_V1_EVENT_PLAYER_EFFECT_END 260u
+#define CALCITE_V1_EVENT_PLAYER_EFFECT_GIVE 261u
+#define CALCITE_V1_EVENT_PLAYER_EFFECT_EXPIRE 262u
 #define CALCITE_V1_EVENT_BLOCK_SHEAR 280u
 #define CALCITE_V1_EVENT_STRUCTURE_LOCATE 281u
 #define CALCITE_V1_EVENT_DIFFICULTY_CHANGE 282u
@@ -4608,11 +4611,11 @@ CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, 
  */
 CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
 /* Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give
- * what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule
- * the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't
- * loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened,
- * `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID
- * 423)
+ * what `world_set_pvp` and `world_set_spawning`, or `/gamerule` in a world that a plugin made, set
+ * for this world. Returns `not_found` for a rule the server doesn't have, or one whose experiment
+ * is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening,
+ * `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and
+ * `wrong_phase` while the plugin loads. (ID 423)
  */
 CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
 /* Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client

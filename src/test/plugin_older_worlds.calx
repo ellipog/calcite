@@ -1,0 +1,249 @@
+/// Opens worlds that plugins made on a Bukkit server from before 26.1 on a live server (D2979), on
+/// Wasmtime: a good one has its chunks, seed, spawn, border and difficulty, also after a restart, a broken
+/// one is refused, and one that's in today's place already is used instead. No file of an old folder
+/// changes. `older_worlds` checks the files. The old folders are made here, from a world of this server's.
+module test.plugin_older_worlds
+
+import nbt.snbt.{parse_compound}
+import plugin.abi_v1.{STATUS_IO_ERROR}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.bytes.{hex}
+import std.env.{variable}
+import std.fs.{Kind, copy_dir_all, exists, make_dir_all, read, remove_dir_all, temp_dir, walk, write_text}
+import std.hash.{sha256}
+import std.path.{join}
+import storage.world.{write_compressed}
+import test.support.hostile.{Rig, answer, load_vanilla_data, stopped}
+import test.support.live_probe.{plugin_server}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+
+const ID: str = "older"
+const CAPABILITIES: str = "\"events\", \"commands\", \"world_write\", \"whole_world\", \"dynamic_worlds\""
+
+const OLDER: str = #"
+import calcite.{AbiError, BlockPos, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "older", api: "1.25")
+pub struct Older {
+    act: Act
+}
+
+const HIGH: BlockPos = BlockPos { x: 3, y: 100, z: 3 }
+
+fn text(m: LinkedMap<String, Tag>, name: str) -> String ! AbiError {
+    if let Tag.String(said) = m.find(name) { return said.copy() }
+    fail AbiError { code: -100 }
+}
+
+fn done(ctx: ServerCtx, m: LinkedMap<String, Tag>) -> String ! AbiError {
+    let deed = try text(m, "act")
+    let name = try text(m, "name")
+    if deed == "open" {
+        let kind = try text(m, "kind")
+        let ok(settings) = parse_snbt("\{older:'{try text(m, "older")}',dimension_type:'minecraft:{kind}',generator:'minecraft:flat',seed:5L,structures:0b,flat:\{layers:[\{block:'minecraft:bedrock',height:1\},\{block:'minecraft:grass_block',height:1\}],biome:'minecraft:plains'\}\}") else fail AbiError { code: -101 }
+        let world = try ctx.world_open(name.copy(), to_bytes(settings))
+        _ = try ctx.chunk_load(world, 0, 0)
+        return "opened with {try ctx.block_state_name(try ctx.block_get(world, HIGH))}."
+    }
+    let world = try ctx.world_by_name(name.copy())
+    if deed == "set" {
+        _ = try ctx.chunk_load(world, 0, 0)
+        try ctx.block_set(world, HIGH, try ctx.block_state_resolve("minecraft:diamond_block"), 3)
+        return "set."
+    }
+    if deed == "look" {
+        let ok(settings) = from_bytes(try ctx.world_look(world, String("settings"))) else fail AbiError { code: -102 }
+        let ok(spawn) = from_bytes(try ctx.world_look(world, String("spawn"))) else fail AbiError { code: -103 }
+        let border = try ctx.world_border(world)
+        return "{settings.to_snbt()} {spawn.to_snbt()} border {border.diameter} at {border.center_x} {border.center_z}"
+    }
+    try ctx.world_close(world, true)
+    return "closed."
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, how: Greedy) -> Text ! Text {
+    let ok(Tag.Compound(tag)) = parse_snbt(how.text) else fail Text.plain("that isn't SNBT.")
+    match done(ctx, tag) {
+        ok(said) => { return Text.plain(said) },
+        err(e) => { fail Text.plain("refused {e.code}. {if let ok(why) = ctx.last_error() { why } else { String() }}") },
+    }
+}
+"#
+
+fn started(dir: String, fresh: bool) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: join(dir.copy(), "universe"), trusted: [String(ID)] }
+    settings.wasm = some(WasmConfig { allow_download: true })
+    settings.budgets.tick_ms = 5000
+    settings.configure_dynamic_worlds()
+    let vanilla = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    var rig = plugin_server(host, dir, fresh, saving: true)
+    rig.server.server_started()
+    rig.tick_n(3)
+    _ = rig.server.take_logs()
+    return rig
+}
+
+fn act(rig: mut Rig, deed: str, name: str, more: String = String()) -> String {
+    return answer(mut rig, "older:act \{act:'{deed}',name:'minecraft:{name}'{more}\}")
+}
+
+fn opens(rig: mut Rig, name: str, older: str, kind: str = "overworld") -> String {
+    return act(mut rig, "open", name, ",older:'{older}',kind:'{kind}'")
+}
+
+fn is(got: String, want: String) {
+    assert(got == want, "it's {got} and not {want}")
+}
+
+fn has(got: String, want: String) {
+    assert(got.contains(want), "it's {got}, without {want}")
+}
+
+// What the log said of older worlds since this was last asked.
+fn told(rig: mut Rig) -> String {
+    rig.tick()
+    var out = List<String>()
+    for e in rig.server.take_logs() {
+        if e.message.contains("level.dat") or e.message.contains("older world") or e.message.contains("game rules") or e.message.contains("chunks in") { out.push(e.message.copy()) }
+    }
+    return out.join("\n")
+}
+
+fn prints(folder: String) -> String {
+    var out = String()
+    for e in walk(folder)! {
+        if let Kind.File = e.kind { out.push_str("{e.path} {hex(sha256(read(e.path.copy())!))}\n") }
+    }
+    assert(not out.is_empty(), "nothing there")
+    return out
+}
+
+// Makes an old folder with the chunks of `source`, in `place` of it.
+fn old_folder(dir: String, source: String, name: str, place: str) -> String {
+    let at = join(dir, name)
+    for part in ["region", "entities", "poi"] {
+        copy_dir_all(join(source.copy(), part), join(at.copy(), if place.is_empty() { String(part) } else { "{place}/{part}" }))!
+    }
+    make_dir_all(join(at.copy(), "data"))!
+    let level = parse_compound("\{Data:\{DataVersion:4671,LevelName:\"{name}\",version:19133,GameType:0,Time:40L,DayTime:61040L,LastPlayed:5L,Difficulty:3b,DifficultyLocked:0b,hardcore:0b,initialized:1b,allowCommands:0b,Version:\{Id:4671,Name:\"1.21.11\",Series:\"main\",Snapshot:0b\},WorldGenSettings:\{bonus_chest:0b,dimensions:\{\"minecraft:overworld\":\{generator:\{settings:\{biome:\"minecraft:plains\",features:0b,lakes:0b,layers:[\{block:\"minecraft:stone\",height:2\}]\},type:\"minecraft:flat\"\},type:\"minecraft:overworld\"\}\},generate_features:0b,seed:42L\},game_rules:\{\"minecraft:keep_inventory\":1b,\"minecraft:pvp\":0b,\"minecraft:random_tick_speed\":9\},clearWeatherTime:0,rainTime:5555,raining:1b,thunderTime:7,thundering:0b,spawn:\{dimension:\"minecraft:{name}\",pitch:0.0f,pos:[I;5,100,7],yaw:90.0f\}\}\}")!
+    write_compressed(level, join(at.copy(), "level.dat"))!
+    let border = parse_compound(String("\{DataVersion:4671,data:\{center_x:8.0d,center_z:9.0d,damage_per_block:0.2d,lerp_target:333.0d,lerp_time:0L,safe_zone:5.0d,size:333.0d,warning_blocks:5,warning_time:15\}\}"))!
+    let data = join(at.copy(), if place.is_empty() { String("data") } else { "{place}/data" })
+    make_dir_all(data.copy())!
+    write_compressed(border, join(data, "world_border.dat"))!
+    return at
+}
+
+fn scene(dir: String) {
+    var rig = started(dir.copy(), true)
+    let worlds = join(dir.copy(), "world/dimensions/minecraft")
+
+    // A world whose chunks the old folders get. A name that no older world has makes a new one.
+    is(opens(mut rig, "maker", "nowhere"), "opened with minecraft:air.")
+    is(act(mut rig, "set", "maker"), "set.")
+    is(act(mut rig, "close", "maker"), "closed.")
+    rig.tick_n(5)
+    while rig.server.saves_away() > 0 { rig.wait_step() }
+    is(told(mut rig), "")
+    let source = join(worlds.copy(), "maker")
+
+    let lobby = old_folder(dir, source, "Big Lobby", "")
+    let before = prints(lobby.copy())
+    is(opens(mut rig, "big_lobby", "Big Lobby"), "opened with minecraft:diamond_block.")
+    let copied = told(mut rig)
+    has(copied, "opens the older world in {lobby}")
+    has(copied, String("The old folder is as it was"))
+    has(copied, String("minecraft:big_lobby had other game rules than this server: keep_inventory, random_tick_speed."))
+    let looks = act(mut rig, "look", "big_lobby")
+    has(looks, String("seed:42L"))
+    has(looks, String("5,100,7"))
+    has(looks, String("border 333.0 at 8.0 9.0"))
+    has(looks, String("difficulty:3"))
+    is(prints(lobby.copy()), before)
+
+    // Closed and opened again it's the one in today's place, which is no news.
+    is(act(mut rig, "close", "big_lobby"), "closed.")
+    is(opens(mut rig, "big_lobby", "Big Lobby"), "opened with minecraft:diamond_block.")
+    is(told(mut rig), "")
+
+    // The Nether's chunks, asked for as an Overworld's.
+    let caves = old_folder(dir, source, "caves", "DIM-1")
+    let caves_before = prints(caves.copy())
+    is(opens(mut rig, "caves", "caves"), "opened with minecraft:diamond_block.")
+    has(told(mut rig), "The chunks in {caves} are of minecraft:the_nether")
+    has(answer(mut rig, String("execute in minecraft:caves run setblock 3 300 3 minecraft:stone")), String("out of this world"))
+    is(prints(caves), caves_before)
+
+    // One that can't be read stays, and no new world hides it.
+    let broken = old_folder(dir, source, "broken", "")
+    write_text(join(broken.copy(), "level.dat"), "xx")!
+    let broken_before = prints(broken.copy())
+    has(opens(mut rig, "broken", "broken"), "refused {STATUS_IO_ERROR}. neither level.dat nor level.dat_old in {broken} can be read")
+    assert(not exists(join(worlds.copy(), "broken")) and not exists(join(worlds.copy(), "~calcite-older")), "something's left of it")
+    is(prints(broken), broken_before)
+    _ = told(mut rig)
+
+    // With no `level.dat` it's no world, as on Paper.
+    copy_dir_all(join(source.copy(), "region"), join(dir.copy(), "regions/region"))!
+    is(opens(mut rig, "regions", "regions"), "opened with minecraft:air.")
+    has(told(mut rig), String("has chunks but no level.dat"))
+
+    // Where both are there, today's is used, and that's said once.
+    is(opens(mut rig, "both", "nowhere"), "opened with minecraft:air.")
+    is(act(mut rig, "close", "both"), "closed.")
+    let both = old_folder(dir, source, "both", "")
+    let both_before = prints(both.copy())
+    is(opens(mut rig, "both", "both"), "opened with minecraft:air.")
+    has(told(mut rig), "The older world in {both} isn't used")
+    is(act(mut rig, "close", "both"), "closed.")
+    is(opens(mut rig, "both", "both"), "opened with minecraft:air.")
+    is(told(mut rig), "")
+    is(prints(both), both_before)
+
+    // Nothing outside the server's folder, nor the server's own world.
+    is(opens(mut rig, "out", "../Big Lobby"), "opened with minecraft:air.")
+    is(opens(mut rig, "mine", "world"), "opened with minecraft:air.")
+    is(told(mut rig), "")
+    stopped(mut rig)
+
+    var again = started(dir, false)
+    is(opens(mut again, "big_lobby", "Big Lobby"), "opened with minecraft:diamond_block.")
+    has(act(mut again, "look", "big_lobby"), String("seed:42L"))
+    is(told(mut again), "")
+    is(prints(lobby), before)
+    stopped(mut again)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_OLDER_WORLDS_DIR") {
+        scene(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_OLDER_WORLDS_FIXTURES")
+    let publish = "CALCITE_BUILD_OLDER_WORLDS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), ID, String(OLDER), CAPABILITIES, runtime == "wasm", "1.25"), "building older needs calx")
+        }
+        // Only a plugin whose calls wait can open a world at once, and a native one's can't.
+        if not published(dir.copy(), publish, runtime) and runtime == "wasm" {
+            run_child("plugin_older_worlds", "CALCITE_OLDER_WORLDS_DIR", dir.copy(), true)
+        }
+        if exists(dir.copy()) { remove_dir_all(dir)! }
+    }
+    println("ok")
+}

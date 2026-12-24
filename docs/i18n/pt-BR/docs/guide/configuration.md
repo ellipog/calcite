@@ -265,6 +265,22 @@ O Calcite guarda em `cache/plugins/packs/` uma cópia de cada pacote servido pel
 - **Reinícios:** Com `crash-keep-players` ativado, um download continua durante um reinício sem queda. Sem ele, o download é cortado e o jogador precisa começar de novo.
 - **Acesso:** A porta do jogo envia os pacotes por HTTP sem criptografia, e quem tiver o endereço de um pacote pode baixá-lo.
 
+### Plugins convertidos de Java {#plugins-converted-from-java}
+
+Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no seu `plugin.toml`, escrito pelo conversor. Enquanto um deles está rodando, o servidor faz estas coisas como o Paper:
+
+| O quê | No jogo | Como no Paper |
+| --- | --- | --- |
+| O que é dito aos outros quando um jogador é expulso | Dá para clicar no nome | O nome é texto simples |
+| Quando um jogador entrou pela primeira vez e quando fez login pela última vez | Não é salvo | É salvo no arquivo do jogador, em `bukkit` e `Paper` |
+| O espaço da barra de atalhos selecionado depois que um jogador morre e renasce | O primeiro | O que estava selecionado |
+| A distância percorrida desde o último som de passo de um jogador, depois que ele morre e renasce | Contada do zero | Continua sendo contada |
+| O que o cliente de um jogador recebe com o inventário ao renascer ou mudar de mundo | Sem atributos | Também os atributos do jogador |
+
+Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
+
+Se o log disser que um plugin foi convertido com um conversor antigo, converta o jar dele de novo.
+
 ### O diretório de plugins {#the-plugin-directory}
 
 `update --plugins` baixa uma lista de chaves e um índice assinados de um diretório de plugins. Ele atualiza os pacotes `.calcite` instalados que constam nesse índice para versões posteriores aprovadas, mesmo quando o binário do servidor já está atualizado. Antes de instalar, verifica o ID, a versão e o SHA-256 exatos que foram aprovados. `--force` não pula a aprovação. Se o diretório retirou depois uma versão instalada, ele avisa e a deixa como está. Um plugin em execução é recarregado na hora quando dá; senão, a versão antiga continua até o próximo reinício. O servidor só reinicia sozinho quando o Calcite também é atualizado. Atualizações agendadas não instalam plugins. [`/plugin`](installing-plugins.md) só instala do diretório oficial.

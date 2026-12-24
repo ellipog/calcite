@@ -92,7 +92,7 @@ import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.boss_bars.{BarWish}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows}
 import world.change_log.{MISSED_UNKNOWN}
-import world.game_rule_map.{rule_is_number, rule_range}
+import world.game_rule_map.{rule_is_number, rule_of_world, rule_range}
 import world.guards.{GuardSet, MAX_MESSAGE, read_guards}
 import world.containers.{chest_connected_pos}
 import plugin.stored_items.{stored_slots, with_slot}
@@ -2166,6 +2166,11 @@ fn put_number(fields: mut JavaHashMap<String, Tag>, name: str, number: i32?) {
     if let now = number { fields.insert(String(name), Tag.Int(now)) }
 }
 
+// Whether the handle `raw` is of a world that a plugin made.
+fn is_made(raw: u64) -> bool {
+    return AbiHandle { raw: raw }.generation() == 2
+}
+
 impl WorldChange {
     // What the state of the chunk `x`, `z` says once this is done to its world (CAL-2839).
     fn tell_chunk(self, x: i32, z: i32, fields: mut JavaHashMap<String, Tag>) {
@@ -2187,8 +2192,12 @@ impl WorldChange {
     // What the part `part` of a world says once this is done to it (CAL-2839).
     fn tell(self, part: String, fields: mut JavaHashMap<String, Tag>) {
         match self {
-            WorldChange.Pvp(on) => if part == "settings" { put_flag(mut fields, "pvp", some(on)) },
-            WorldChange.Spawning(on) => if part == "settings" { put_flag(mut fields, "spawning", some(on)) },
+            WorldChange.Pvp(on) => if part == "settings" or part == "rules" { put_flag(mut fields, "pvp", some(on)) },
+            WorldChange.Spawning(on) => if part == "settings" {
+                put_flag(mut fields, "spawning", some(on))
+            } else if part == "rules" {
+                put_flag(mut fields, "spawn_mobs", some(on))
+            },
             WorldChange.Difficulty(id) => if part == "settings" { put_number(mut fields, "difficulty", some(id)) },
             WorldChange.Time(ticks) => if part == "time" { fields.insert(String("time"), Tag.Long(ticks)) },
             WorldChange.Weather(kind, ticks) => if part == "weather" {
@@ -2263,10 +2272,10 @@ impl WorldChange {
         }
     }
 
-    // Whether it's done to all of the worlds.
-    fn is_everywhere(self) -> bool {
+    // Whether it's done to all of the worlds, where it's asked of the world with the handle `raw`.
+    fn is_everywhere(self, raw: u64) -> bool {
         return match self {
-            WorldChange.Rule(_, _) => true,
+            WorldChange.Rule(name, _) => not (rule_of_world(name) and is_made(raw)),
             WorldChange.Ticks(_) => true,
             _ => false,
         }
@@ -2291,6 +2300,9 @@ impl WorldChange {
         match self {
             WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
             WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
+            WorldChange.Rule(name, value) => if rule_of_world(name) and is_made(row.world) {
+                row.set(if name == "pvp" { WORLD_FLAG_PVP } else { WORLD_FLAG_SPAWNING }, value != 0)
+            },
             WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
             WorldChange.Time(ticks) => row.time = ticks,
             WorldChange.Weather(kind, _) => {
@@ -4848,14 +4860,14 @@ impl CoreHost {
         if let b = s.value.bindings {
             if let before = b.world_changes {
                 for (raw, change) in before.value {
-                    if raw == world.raw or change.is_everywhere() { out.push(change.copy()) }
+                    if raw == world.raw or change.is_everywhere(raw) { out.push(change.copy()) }
                 }
             }
         }
         if s.value.effects != 0 {
             let e = s.value.changes()
             for (raw, change) in e.value.world_changes {
-                if raw == world.raw or change.is_everywhere() { out.push(change.copy()) }
+                if raw == world.raw or change.is_everywhere(raw) { out.push(change.copy()) }
             }
             unsafe { _ = e.into_ptr() }
         }
@@ -11331,6 +11343,18 @@ impl HostV1 for CoreHost {
         if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
         if let given = fields.find(String("temporary")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
         if fields.contains("storage") or fields.contains("source") { return STATUS_BAD_ARGUMENT }
+        if let given = fields.find(String("older")) {
+            let Tag.Str(_) = given else return STATUS_BAD_ARGUMENT
+            if fields.contains("like") { return STATUS_BAD_ARGUMENT }
+            if self.has_capability(ctx, CAP_WHOLE_WORLD) != 1 { return STATUS_DENIED }
+        }
+        if let given = fields.find(String("rules")) {
+            let Tag.Compound(rules) = given else return STATUS_BAD_ARGUMENT
+            for (rule, value) in rules {
+                let Tag.Byte(on) = value else return STATUS_BAD_ARGUMENT
+                if not rule_of_world(rule) or (on != 0 and on != 1) { return STATUS_BAD_ARGUMENT }
+            }
+        }
         for (part, all) in [("made", ASKED_STAGES), ("without", WITHOUT_ANY)] {
             if let given = fields.find(String(part)) {
                 let Tag.Int(mask) = given else return STATUS_BAD_ARGUMENT

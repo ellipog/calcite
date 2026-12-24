@@ -103,7 +103,7 @@ A player is being kicked. Cancelling keeps them.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `reason` | `text` | yes | The reason they see. |
 | `by_plugin` | `bool` | no | Whether a plugin asked for it with `player_kick`, and not `/kick`. Since 1.26. |
-| `leave_message` | `text` | yes | What everyone else is told as they leave. While a plugin with `whole_world` is loaded the name in it has nothing to click, as on Paper. Leaving it out tells nobody. Since 1.26. Optional. |
+| `leave_message` | `text` | yes | What everyone else is told as they leave. While a plugin that follows Paper runs, the name in it has nothing to click, as there. Leaving it out tells nobody. Since 1.26. Optional. |
 | `cause` | `str` | no | Why: `command` for `/kick`, `plugin`, `ban` for `/ban`, `ip_ban` for `/ban-ip`, `whitelist` where they aren't on an enforced whitelist, `idle` where they've done nothing for too long, or `flying`, where the server kicks somebody who floats for too long. All but the first two only come while a plugin with `whole_world` is loaded. Since 1.26. Optional. |
 
 ## player_move_block
@@ -445,13 +445,13 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
-| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
 | `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.26. Optional. |
 | `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.26. Optional. |
 | `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.26. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit them, where that isn't `attacker`, such as the arrow. Hosts from 1.21 on send it. Optional. |
 
 ## entity_death
 
@@ -1364,6 +1364,7 @@ A game rule has a new value. Delivered at the next plugin barrier, in order with
 | `cause` | [`enum:StateCause`](types.md#statecause) | no | What changed it, the last where several did. |
 | `before` | `str` | no | The value before: `true`, `false` or a whole number. |
 | `after` | `str` | no | The value now. |
+| `world` | [`handle:world`](README.md#handles) | no | The world whose own rule it is, one that a plugin made. Left out for a rule of the server, which the other worlds share. Hosts from 1.26 on send it. Optional. |
 
 ## explosion_blocks
 
@@ -1405,7 +1406,7 @@ An entity that isn't a player is about to change a block: an enderman takes or l
 
 ## entity_shoot
 
-A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_spawn` of what it shoots. Cancelling keeps the projectile out of the world. What was drawn is used up all the same.
+A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_spawn` of what it shoots. Cancelling keeps the projectile out of the world. What was drawn is used up all the same. `entity_spawn` doesn't follow for a projectile that a plugin removes here.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1449,6 +1450,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 | `food` | `i32` | yes | Their food after it. A changed one is kept within 0 and 20. |
 | `item` | `item` | no | What they eat. Optional. |
 | `why` | `str` | no | `eat`, `hunger` or `effect`. |
+| `whole` | `i32` | no | What `food` would be if nothing held it to 20. |
 
 ## entity_combust
 
@@ -2673,7 +2675,7 @@ A command, a player or a plugin is about to change a game rule. Cancelling leave
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | no | The world of whoever changes it. The rule changes in every world. |
+| `world` | [`handle:world`](README.md#handles) | no | The world of whoever changes it. The rule changes in every world, but `pvp` and `spawn_mobs` only in that one if a plugin made it. |
 | `rule` | `str` | no | The rule, such as `keep_inventory`. |
 | `was` | `i32` | no | What it is now. A rule that's on or off is 1 or 0. |
 | `value` | `i32` | yes | What it's to be. A value the rule can't have becomes the closest one it can. |
@@ -3510,7 +3512,7 @@ A block is about to fall: sand, gravel, an anvil, scaffolding, a stalactite and 
 
 ## player_respawned
 
-A player has respawned and is where they go.
+A player has respawned and is where they go. In a hardcore world they're put in spectator mode just after it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3618,6 +3620,62 @@ A player is about to lunge with their spear, after what the stab itself did. Can
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `power` | `i32` | yes | How strong it is: the level of the spear's enchantment. The push and the exhaustion grow with it. Any number will do: 0 doesn't push them, and one below that pushes them backwards. |
+
+## player_effect_end
+
+A player no longer has an effect. With their death it comes as they're taken out of the world, before what's in their cursor and crafting grid drops, and otherwise at the next plugin barrier. A bonus of what they wear isn't one of these.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 260 | 1.26 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | The ticks it had left, -1 for ever. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
+| `cause` | `str` | no | Why it's gone: `expired`, `death`, `totem`, `consume`, `command`, `plugin` or `other`. |
+| `all` | `bool` | no | Whether all their effects went at once, as with milk. |
+
+## player_effect_give
+
+The server is about to give a player an effect: from a command, a beacon, a conduit, a totem or a mob. Cancelling it leaves their effects as they are. Potions, food, clouds and tipped arrows have `effect_apply` instead, and what a plugin gives has neither.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 261 | 1.26 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | Its ticks, -1 for ever. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
+| `cause` | `str` | no | What gives it: `command`, `beacon`, `conduit`, `totem`, `attack`, `arrow` (a spectral one), `axolotl`, `dolphin`, `illusioner`, `nautilus`, `turtle_helmet`, `warden`, `wither_rose` or `other`. |
+| `replaces` | `bool` | no | Whether it changes what they have. False where the effect they have of this type is stronger or lasts longer. |
+| `source` | [`handle:entity`](README.md#handles) | no | The entity it comes from, where there is one. Optional. |
+| `current_duration` | `i32` | no | The ticks left of the effect they have of this type. Optional. |
+| `current_amplifier` | `i32` | no | The amplifier of the effect they have of this type. Optional. |
+| `current_flags` | `i32` | no | The flags of the effect they have of this type. Optional. |
+
+## player_effect_expire
+
+A player's effect has run out and is about to go. Cancelled, it stays with no ticks left and does nothing, and the event comes again on the next tick, until it may go. An effect that hides a longer one of its type gives way to it without this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 262 | 1.26 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | The ticks it has left: 0, or more where it ends early, as absorption does once it's used up. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
 
 ## block_shear
 

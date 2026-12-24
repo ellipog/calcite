@@ -207,6 +207,9 @@ pub struct Settings {
     /// `plugin-permission-fallback`: whether permission nodes go by their defaults once the plugin
     /// that decides them is disabled for its faults, not to operators of level 4 alone.
     pub permission_fallback: bool = false
+    /// `follow-paper`: whether the server does some things as Paper does while a plugin that `follows` it runs
+    /// (D2996).
+    pub follow_paper: bool = true
     /// The time zone plugins are told the server's in, by its name in the tz database: the
     /// machine's, or UTC for a server that doesn't look, as a test's.
     pub time_zone: String = "UTC"
@@ -442,6 +445,8 @@ pub enum Notice {
     /// its native build (CAL-2091).
     RunsNative(String)
     AutoNative(String)
+    /// A plugin, by ID, was converted from Java before the converter wrote `follows` (D2996).
+    ConvertAgain(String)
     /// Elevated capabilities granted automatically because `require-trusted-plugins` is false.
     AutoCapabilities(String, List<String>)
     UnknownWasmPlugin(String)
@@ -4114,6 +4119,9 @@ fn target_of_task(follows: Follows) -> Target? {
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    /// Whether a plugin that `follows` Paper is enabled, and the server's set to go by it (D2996). It's kept, as
+    /// it's asked where every tick goes: `settle_follows` works it out as a plugin is loaded, disabled or reloaded.
+    pub follows_paper: bool = false
     pub world_open_requests: List<OpenRequest> = []
     pub world_changes: List<(u64, WorldChange)> = []
     pub ban_changes: List<BanChange> = []
@@ -5070,7 +5078,24 @@ impl PluginHost {
             }
         }
         self.plugins.push(p)
+        self.settle_follows()
+        let last = self.plugins.len() - 1
+        if ok_load { self.tell_unmarked(last) }
         return ok_load
+    }
+
+    fn settle_follows(mut self) {
+        self.follows_paper = self.settings.follow_paper and self.plugins.any(|p| p.enabled and p.manifest.follows_paper)
+    }
+
+    // Says that the plugin `i` has to be converted again, if it was made from Java before the converter marked what
+    // it makes. Only the converter asks for both of these, and Java's own names are in every module it makes.
+    fn tell_unmarked(mut self, i: usize) {
+        let m = self.plugins[i].manifest.copy()
+        if m.follows_paper or self.plugins[i].runtime != "wasm" { return }
+        if not m.capabilities.contains("whole_world") or not m.capabilities.contains("hold_tick") { return }
+        let ok(module_bytes) = wasm_bytes(self.plugins[i].artifact) else { return }
+        if names_java(module_bytes) { self.notices.push(Notice.ConvertAgain(m.id.copy())) }
     }
 
     // Has a plugin that may add to the registries read the packs that load, with those of the plugins before
@@ -7022,6 +7047,7 @@ impl PluginHost {
         self.drop_services(id)
         if decided { self.lose_permissions(id) }
         self.plugins[i].enabled = false
+        self.settle_follows()
         let epoch = self.plugins[i].reload_epoch
         self.discard_mining(i, epoch)
         let gone = self.plugins[i].manifest.id.copy()
@@ -9729,6 +9755,14 @@ fn pick_wasm(a: mut Artifact, id: String, s: Settings, trusted: bool) -> WasmPic
     return if named { WasmPick.Missing } else { WasmPick.Native }
 }
 
+fn names_java(module_bytes: List<u8>) -> bool {
+    let name = "java/lang/".to_bytes()
+    for i in 0..module_bytes.len().saturating_sub(name.len()) {
+        if module_bytes[i] == b'j' and module_bytes[i..i + name.len()] == name[..] { return true }
+    }
+    return false
+}
+
 fn prebuilt_native(a: Artifact) -> bool {
     return a.kind == Kind.Native or not a.native_entry.is_empty()
 }
@@ -11136,6 +11170,7 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
+        self.settle_follows()
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.
         self.rebuild_hooks()
@@ -11152,6 +11187,7 @@ impl PluginHost {
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         if r.bad_mining_radius { self.notices.push(Notice.BadMiningRadius(id.copy())) }
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
+        self.tell_unmarked(i)
         // The old version is only gone now, after the replacement committed.
         self.queue_change(i, PluginChange.Reload)
         self.queue_change(i, PluginChange.Enabled)
