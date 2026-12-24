@@ -4655,7 +4655,9 @@ CALCITE_V1_IMPORT("inventory_read") int32_t calcite_v1_inventory_read(uint64_t c
  * gone once the last one closes it. (ID 528)
  */
 CALCITE_V1_IMPORT("menu_open") int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
-/* Closes the menu a player has open when the call returns. (ID 529) */
+/* Closes the menu a player has open when the call returns. With none open it closes their own
+ * inventory, if that's on their screen. (ID 529)
+ */
 CALCITE_V1_IMPORT("menu_close") int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
 /* Changes the title of the menu a player has open, which is sent to them again. (ID 530) */
 CALCITE_V1_IMPORT("menu_set_title") int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);

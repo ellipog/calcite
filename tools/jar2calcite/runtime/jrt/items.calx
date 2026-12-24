@@ -3,7 +3,7 @@ module jrt.items
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{coded, plain}
 import jrt.chat.{named_color}
-import jrt.classes.{CRAFT_ITEM_STACK, ENCHANTMENT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_FLAG, ITEM_RARITY, ITEM_STACK, LINKED_HASH_MAP, PAPER_ITEM_RARITY, STRING, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{CRAFT_ITEM_STACK, ENCHANTMENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, ITEM_FLAG, ITEM_RARITY, ITEM_STACK, LINKED_HASH_MAP, PAPER_ITEM_RARITY, STRING, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.component.{color_object}
 import jrt.enchants.{check_level, conflict, enchantment_key, enchantment_ref, fits}
 import jrt.enums_bukkit.{constant_name, find_constant, is_item, is_legacy, known}
@@ -12,10 +12,10 @@ import jrt.legacy.{text_json}
 import jrt.maps.{unmodifiable_map}
 import jrt.materials.{durability_of, item_name_key, material_name, material_ref, rarity_of, stack_size_of}
 import jrt.object.{box_int, new_table, table_entries, table_put, text_of}
-import jrt.sets.{unmodifiable_set}
 import jrt.slots.{GIVEN, new_item, set_stack, stack_of}
 import jrt.stack.{AIR, Stack, child, compound, flag, is_set, listed_tags, tag_hash}
 import jrt.text_tags.{json_tag, settled, tag_json}
+import jrt.trees.{new_enum_set}
 import jrt.vm.{Vm}
 import std.json.{Json, parse}
 import std.nbt.{Tag}
@@ -127,7 +127,11 @@ fn made_of(vm: mut Vm, material: Ref, amount: i32, number: i32) -> Stack ! Throw
         let shown = try constant_name(vm, material)
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{shown} isn't an item")
     }
-    if amount <= 0 and name != "air" {
+    // There's none of air, however many are asked for.
+    if name == "air" {
+        return Stack()
+    }
+    if amount <= 0 {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "amount must be greater than 0")
     }
     return Stack.new(name, amount)
@@ -193,7 +197,8 @@ pub fn empty(vm: mut Vm) -> Ref {
     return new_item(mut vm, Stack())
 }
 
-/// A copy, which isn't in any inventory.
+/// A copy, which isn't in any inventory. One that's used up is air from then on, and Paper gives one of the
+/// server's own.
 //@ org/bukkit/inventory/ItemStack.clone()Lorg/bukkit/inventory/ItemStack;
 //@ org/bukkit/inventory/ItemStack.clone()Ljava/lang/Object;
 //@ org/bukkit/inventory/ItemStack.ensureServerConversions()Lorg/bukkit/inventory/ItemStack;
@@ -201,8 +206,8 @@ pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let class = try vm.class_of(this)
     let same = try stack_of(vm, this)
     // A plugin's own kind of item stays one.
-    let made = vm.new_object(if class == CRAFT_ITEM_STACK { ITEM_STACK } else { class })
-    try set_stack(mut vm, made, same)
+    let made = vm.new_object(if class == ITEM_STACK { CRAFT_ITEM_STACK } else { class })
+    try set_stack(mut vm, made, if same.is_empty() { Stack() } else { same })
     let given = vm.peek_r(this, GIVEN)
     vm.put_r(made, GIVEN, given)
     return made
@@ -215,9 +220,9 @@ pub fn as_one(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ org/bukkit/inventory/ItemStack.asQuantity(I)Lorg/bukkit/inventory/ItemStack;
 pub fn as_quantity(vm: mut Vm, this: Ref, amount: i32) -> Ref ! Thrown {
-    var same = try stack_of(vm, this)
-    same.count = amount
-    return new_item(mut vm, same)
+    let made = try clone(mut vm, this)
+    try set_amount(mut vm, made, amount)
+    return made
 }
 
 // What it is and how many.
@@ -328,6 +333,9 @@ pub fn get_amount(vm: Vm, this: Ref) -> i32 ! Thrown {
 //@ org/bukkit/inventory/ItemStack.setAmount(I)V
 pub fn set_amount(vm: mut Vm, this: Ref, amount: i32) ! Thrown {
     var s = try stack_of(vm, this)
+    if s.is_air() {
+        return
+    }
     s.count = amount
     try set_stack(mut vm, this, s)
 }
@@ -464,7 +472,7 @@ pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
         return 0
     }
     let own_parts = if s.parts.is_empty() { 0 } else { tag_hash(Tag.Compound(s.parts.copy())) }
-    return ((31 + s.id.java_hash()) * 31 + s.count) * 31 + own_parts
+    return ((31 + s.id.java_hash()) * 31 + own_parts) * 31 + s.count
 }
 
 // Enchantments. An enchanted book has its own in another component, which only its meta tells of.
@@ -595,12 +603,12 @@ pub fn remove_enchantments(vm: mut Vm, this: Ref) ! Thrown {
     try set_stack(mut vm, this, s)
 }
 
-/// Whether an enchantment doesn't go with one of those in a component.
+/// Whether an enchantment doesn't go with one of those in a component. It doesn't go with itself.
 pub fn conflicts_in(vm: mut Vm, s: Stack, part: str, enchantment: Ref) -> bool ! Thrown {
     try need(mut vm, enchantment, "Enchantment cannot be null")
     for (key, _) in levels_in(s, part) {
         let there = enchantment_ref(mut vm, key)
-        if there != enchantment and try conflict(mut vm, there, enchantment) {
+        if there == enchantment or try conflict(mut vm, there, enchantment) {
             return true
         }
     }
@@ -789,16 +797,15 @@ pub fn put_flags(vm: Vm, s: mut Stack, flags: Ref, hide: bool) ! Thrown {
     }
 }
 
-/// A set of the flags an item has.
+/// A set of the flags an item has, which a plugin can change without the item changing.
 pub fn flag_set(vm: mut Vm, s: Stack) -> Ref ! Thrown {
-    let out = new_table(mut vm, HASH_SET, true)
+    var there: List<Ref> = []
     for name in ["HIDE_ENCHANTS", "HIDE_ATTRIBUTES", "HIDE_UNBREAKABLE", "HIDE_DESTROYS", "HIDE_PLACED_ON", "HIDE_ADDITIONAL_TOOLTIP", "HIDE_DYE", "HIDE_ARMOR_TRIM", "HIDE_STORED_ENCHANTS"] {
         if has_flag(s, name) {
-            let f = known(mut vm, ITEM_FLAG, name)
-            _ = try table_put(mut vm, out, f, NULL)
+            there.push(known(mut vm, ITEM_FLAG, name))
         }
     }
-    return out
+    return try new_enum_set(mut vm, ITEM_FLAG, there)
 }
 
 //@ org/bukkit/inventory/ItemStack.addItemFlags([Lorg/bukkit/inventory/ItemFlag;)V
@@ -818,8 +825,7 @@ pub fn remove_flags(vm: mut Vm, this: Ref, flags: Ref) ! Thrown {
 //@ org/bukkit/inventory/ItemStack.getItemFlags()Ljava/util/Set;
 pub fn get_flags(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let s = try stack_of(vm, this)
-    let all = try flag_set(mut vm, s)
-    return try unmodifiable_set(mut vm, all)
+    return try flag_set(mut vm, s)
 }
 
 //@ org/bukkit/inventory/ItemStack.hasItemFlag(Lorg/bukkit/inventory/ItemFlag;)Z
@@ -851,15 +857,23 @@ pub fn rarity_color(name: String) -> str {
     }
 }
 
+// The name of the rarity an item was given. Paper asks its meta, which has none otherwise.
+fn given_rarity(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let given = (try stack_of(vm, this)).text_part("rarity") else {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "We don't have rarity! Check hasRarity first!")
+    }
+    return given.to_upper_root()
+}
+
 //@ org/bukkit/inventory/ItemStack.getRarity()Lorg/bukkit/inventory/ItemRarity;
 pub fn get_rarity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = rarity_name(try stack_of(vm, this)).to_upper_root()
+    let name = try given_rarity(mut vm, this)
     return find_constant(mut vm, ITEM_RARITY, name)
 }
 
 //@ org/bukkit/inventory/ItemStack.getRarity()Lio/papermc/paper/inventory/ItemRarity;
 pub fn get_older_rarity(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = rarity_name(try stack_of(vm, this)).to_upper_root()
+    let name = try given_rarity(mut vm, this)
     return find_constant(mut vm, PAPER_ITEM_RARITY, name)
 }
 
@@ -893,10 +907,10 @@ pub fn component_texts(s: Stack) -> List<(String, String)> {
     return out
 }
 
-/// The name a client shows for an item, without its rarity's colour.
-pub fn shown_name(vm: mut Vm, s: Stack) -> Json {
+/// The name an item was given, or its kind's, as it was written.
+pub fn own_name(vm: mut Vm, s: Stack) -> Json {
     if let given = s.part("custom_name") {
-        return object([("italic", Json.Bool(true)), ("text", Json.Str("")), ("extra", Json.Array([as_json(given)]))])
+        return as_json(given)
     }
     if let title = child_tag(s, "written_book_content", "title") {
         let words = (title.get("raw") ?? title).as_str() ?? ""
@@ -973,10 +987,21 @@ pub fn effective_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if s.is_empty() {
         return component(mut vm, some("\"\""))
     }
-    let color = rarity_color(rarity_name(s))
-    let name = shown_name(mut vm, s)
-    let whole = object([("text", Json.Str("")), ("extra", Json.Array([name])), ("color", Json.Str(String(color)))])
+    let whole = object(shown_name(mut vm, s, some(rarity_color(rarity_name(s)))))
     return component(mut vm, some("{whole}"))
+}
+
+// An item's name as a client shows it: a given one slanted, and in a colour if there's one.
+fn shown_name(vm: mut Vm, s: Stack, color: str?) -> List<(str, Json)> {
+    let name = own_name(mut vm, s)
+    var out: List<(str, Json)> = [("text", Json.Str("")), ("extra", Json.Array([name]))]
+    if let c = color {
+        out.push(("color", Json.Str(String(c))))
+    }
+    if s.has("custom_name") {
+        out.push(("italic", Json.Bool(true)))
+    }
+    return out
 }
 
 /// The name in brackets as chat has it, with the item in its hover.
@@ -987,17 +1012,8 @@ pub fn display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return component(mut vm, some("{name}"))
 }
 
-/// The name an item was given, or its kind's, as it was written.
-pub fn own_name(vm: mut Vm, s: Stack) -> Json {
-    if let given = s.part("custom_name") {
-        return as_json(given)
-    }
-    return shown_name(mut vm, s)
-}
-
 pub fn chat_name(vm: mut Vm, s: Stack) -> Json {
-    let name = shown_name(mut vm, s)
-    let inner = object([("text", Json.Str("")), ("extra", Json.Array([name]))])
+    let inner = object(shown_name(mut vm, s, none))
     var pairs_out: List<(str, Json)> = [("translate", Json.Str("chat.square_brackets")), ("with", Json.Array([inner]))]
     if not s.is_empty() {
         pairs_out.push(("color", Json.Str(String(rarity_color(rarity_name(s))))))
