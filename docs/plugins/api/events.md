@@ -131,7 +131,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
-| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.21 on send it. Optional. |
+| `gateway` | `block_pos` | no | The end gateway that takes them, in the world they're in. Hosts from 1.23 on send it. Optional. |
 
 ## player_change_world
 
@@ -439,13 +439,13 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Hosts from 1.21 on send it. Optional. |
-| `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.21. Optional. |
-| `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.21. Optional. |
-| `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.21. Optional. |
+| `guards` | `nbt` | no | What protects it, each a double and left out where it does nothing. Still to be taken off `amount`, in this order: `shield`, the part a raised shield takes, `armor` and `toughness`, its points, `resistance` and `enchantments`, the part each takes, and `absorption`, its points. In `amount` already: `last`, what the last hit covers, `cold`, how much more cold hurts it, and `hat`, the part its helmet takes. Added in Calcite 1.23. Optional. |
+| `final` | `f32` | yes | Never sent. Set it to have exactly that much taken, whatever protects it, though absorption still takes its part first. Finite and at least 0. Added in Calcite 1.23. Optional. |
+| `critical` | `bool` | no | Whether it's a player's critical hit. Added in Calcite 1.23. Optional. |
 
 ## entity_death
 
-A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drops (added in Calcite 1.21). By then its killer has the credit, and a raider has left its raid.
+A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drops (added in Calcite 1.23). By then its killer has the credit, and a raider has left its raid.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -461,7 +461,11 @@ A mob is dying. Cancelling keeps it alive with `revive` health, and nothing drop
 | `source` | [`handle:registry_entry`](README.md#handles) | no | Damage type that killed the victim, when known. Optional. |
 | `attacker` | [`handle:player`](README.md#handles) | no | Connected player who caused the lethal damage, if known. Kill credit can differ. Optional. |
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
-| `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.21. Optional. |
+| `revive` | `f32` | yes | The health it's left with where the death is cancelled, more than 0 and up to its most. Left out, it's its most. Added in Calcite 1.23. Optional. |
+| `sound` | `str` | yes | The ID of the sound it dies with, such as `minecraft:entity.zombie.death`. Left out, nothing is heard. Added in Calcite 1.23. Optional. |
+| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `hostile`. Added in Calcite 1.23. Optional. |
+| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.23. Optional. |
+| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.23. Optional. |
 
 ## entity_heal
 
@@ -515,7 +519,7 @@ A projectile is about to hit an entity or a block. Cancelling an entity hit lets
 | `projectile` | [`handle:entity`](README.md#handles) | no | The projectile. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity hit, if any. Optional. |
 | `pos` | `block_pos` | no | The block hit, if any. Optional. |
-| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Added in Calcite 1.21. Optional. |
+| `face` | [`enum:Face`](types.md#face) | no | The side of that block. Added in Calcite 1.23. Optional. |
 
 ## explosion
 
@@ -851,7 +855,7 @@ A player attacked or used a spawned fake entity. Only its owning plugin receives
 
 ## player_death
 
-A player is dying, before anybody's told and before anything drops. Cancelling keeps them alive with `revive` health, and nothing else of it happens (added in Calcite 1.21). With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Items with Curse of Vanishing and separate loot tables aren't in `drops`.
+A player is dying, before anybody's told and before anything drops. Cancelling keeps them alive with `revive` health, and nothing else of it happens (added in Calcite 1.23). With `keepInventory` on (or for a spectator), `drops` is empty and `xp` is 0. Items with Curse of Vanishing and separate loot tables aren't in `drops`.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -868,16 +872,20 @@ A player is dying, before anybody's told and before anything drops. Cancelling k
 | `direct` | `bool` | no | Whether the causing entity dealt the damage itself, when both entities are known. Optional. |
 | `killer` | [`handle:player`](README.md#handles) | no | Connected player credited for the kill, if any. Optional. |
 | `weapon` | `item` | no | The credited player's weapon at death, as a snapshot. Optional. |
-| `message` | `text` | yes | What everyone is told and the death screen shows. Left out, nobody's told and the screen gives no reason. Added in Calcite 1.21. Optional. |
-| `screen_message` | `text` | yes | What the death screen shows instead of `message`. Added in Calcite 1.21. Optional. |
-| `show_messages` | `bool` | yes | Whether `message` is shown at all, as `showDeathMessages` says unless a handler changes it. Added in Calcite 1.21. Optional. |
-| `keep_inventory` | `bool` | yes | Whether they keep what they carry, as `keepInventory` says unless a handler changes it. `drops` drops either way. Added in Calcite 1.21. Optional. |
-| `keep_level` | `bool` | yes | Whether they keep their experience, as `keepInventory` says unless a handler changes it. `xp` drops either way. Added in Calcite 1.21. Optional. |
-| `keep_items` | `list:item` | yes | Items they're left with when they lose the rest. Take them out of `drops`, or there are two of each. Added in Calcite 1.21. Optional. |
-| `respawn_xp` | `i32` | yes | Experience points they get when they respawn, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
-| `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
-| `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.21. Optional. |
-| `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.21. Optional. |
+| `message` | `text` | yes | What everyone is told and the death screen shows. Left out, nobody's told and the screen gives no reason. Added in Calcite 1.23. Optional. |
+| `screen_message` | `text` | yes | What the death screen shows instead of `message`. Added in Calcite 1.23. Optional. |
+| `show_messages` | `bool` | yes | Whether `message` is shown at all, as `showDeathMessages` says unless a handler changes it. Added in Calcite 1.23. Optional. |
+| `keep_inventory` | `bool` | yes | Whether they keep what they carry, as `keepInventory` says unless a handler changes it. `drops` drops either way. Added in Calcite 1.23. Optional. |
+| `keep_level` | `bool` | yes | Whether they keep their experience, as `keepInventory` says unless a handler changes it. `xp` drops either way. Added in Calcite 1.23. Optional. |
+| `keep_items` | `list:item` | yes | Items they're left with when they lose the rest. Take them out of `drops`, or there are two of each. Added in Calcite 1.23. Optional. |
+| `respawn_xp` | `i32` | yes | Experience points they get when they respawn, unless `keep_level` is set. Added in Calcite 1.23. Optional. |
+| `respawn_level` | `i32` | yes | The level they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.23. Optional. |
+| `respawn_total_xp` | `i32` | yes | The total experience they respawn with, before `respawn_xp`, unless `keep_level` is set. Added in Calcite 1.23. Optional. |
+| `revive` | `f32` | yes | The health they're left with where the death is cancelled, more than 0 and up to their most. Left out, it's their most. Added in Calcite 1.23. Optional. |
+| `sound` | `str` | yes | The ID of the sound others hear as they die, such as `minecraft:entity.player.death`. Left out, nothing is heard. Added in Calcite 1.23. Optional. |
+| `sound_category` | `str` | yes | What that sound plays as, by the name `/playsound` has for it, such as `player`. Added in Calcite 1.23. Optional. |
+| `sound_volume` | `f32` | yes | Its volume, 1 for normal. Added in Calcite 1.23. Optional. |
+| `sound_pitch` | `f32` | yes | Its pitch, 1 for normal. Added in Calcite 1.23. Optional. |
 
 ## player_swing
 
@@ -1267,7 +1275,7 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
-| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep that also reaches the entity. A spear's jab is one for each entity it meets, just before that one is hurt. Added in Calcite 1.21. Optional. |
+| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep that also reaches the entity. A spear's jab is one for each entity it meets, just before that one is hurt. Added in Calcite 1.23. Optional. |
 
 ## player_boxes_changed
 
@@ -1317,7 +1325,7 @@ An explosion has hurt and pushed what it reached, and is about to break blocks. 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 80 | 1.21 | region | yes | `core` |
+| 80 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1339,7 +1347,7 @@ An entity that isn't a player is about to change a block: an enderman takes or l
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 81 | 1.21 | region | yes | `core` |
+| 81 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1355,7 +1363,7 @@ A player or a mob is about to shoot a bow or a crossbow. Fired before `entity_sp
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 82 | 1.21 | region | yes | `core` |
+| 82 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1373,7 +1381,7 @@ A player is about to start or stop sneaking, sprinting, flying, gliding or swimm
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 83 | 1.21 | region | yes | `core` |
+| 83 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1387,7 +1395,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 84 | 1.21 | region | yes | `core` |
+| 84 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1402,7 +1410,7 @@ A mob or a player has been set on fire, before it burns. Cancelling gives it bac
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 85 | 1.21 | region | yes | `core` |
+| 85 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1418,7 +1426,7 @@ A player casts a fishing rod or reels it in. Cancelling a cast keeps the hook ou
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 86 | 1.21 | region | yes | `core` |
+| 86 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1435,7 +1443,7 @@ A player is about to shear a mob. Cancelling leaves the mob and the shears as th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 87 | 1.21 | region | yes | `core` |
+| 87 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1450,7 +1458,7 @@ A player is about to lie down in a bed, tried to in one that won't do, or gets o
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 88 | 1.21 | region | yes | `core` |
+| 88 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1469,7 +1477,7 @@ A plugin hid a player or entity from a player, or shows it to them again, told a
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 89 | 1.21 | region | no | `core` |
+| 89 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1483,7 +1491,7 @@ An entity that isn't a player is about to set off a block by being on it, in it 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 90 | 1.21 | region | yes | `core` |
+| 90 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1498,7 +1506,7 @@ An entity or a player gets on another one, or off it. Cancelling prevents that w
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 91 | 1.21 | region | yes | `core` |
+| 91 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1513,7 +1521,7 @@ A boat or a minecart is about to be hurt by an attack, a projectile or an explos
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 92 | 1.21 | region | yes | `core` |
+| 92 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1531,7 +1539,7 @@ A painting, an item frame, a leash's knot or a cushion is about to break, or a f
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 94 | 1.21 | region | yes | `core` |
+| 94 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1549,7 +1557,7 @@ The air of a player or a mob is about to change: less under water, more out of i
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 95 | 1.21 | region | yes | `core` |
+| 95 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1563,7 +1571,7 @@ An entity's lead is about to be tied to something, or comes off. Cancelling prev
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 96 | 1.21 | region | yes | `core` |
+| 96 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1579,7 +1587,7 @@ A player tamed a mob. Cancelling leaves it wild, as if it hadn't worked.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 97 | 1.21 | region | yes | `core` |
+| 97 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1592,7 +1600,7 @@ Lightning is about to charge a creeper. Cancelling leaves it as it is, but it's 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 98 | 1.21 | region | yes | `core` |
+| 98 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1605,7 +1613,7 @@ A hit or an explosion is about to push a mob or a player. Cancelling leaves thei
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 99 | 1.21 | region | yes | `core` |
+| 99 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1624,7 +1632,7 @@ A client in play sent a custom payload on a channel that plugins opened with `ch
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 100 | 1.21 | region | no | `core` |
+| 100 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1638,7 +1646,7 @@ A client in play announced custom payload channels it didn't have, or took some 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 101 | 1.21 | region | no | `core` |
+| 101 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1652,7 +1660,7 @@ A player, the console, RCON, a command block or a minecart with one gave a comma
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 102 | 1.21 | region, global | no | `core` |
+| 102 | 1.23 | region, global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1671,7 +1679,7 @@ A player's client is about to be sent the commands it shows and completes. A nam
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 103 | 1.21 | region | no | `core` |
+| 103 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1685,7 +1693,7 @@ A player in the game changed their client's options.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 104 | 1.21 | region | no | `core` |
+| 104 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1699,7 +1707,7 @@ A player is about to fill a bucket from a block, or to empty one.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 105 | 1.21 | region | yes | `core` |
+| 105 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1719,7 +1727,7 @@ A player clicked a block to dig it, once a click, before the block hears of it a
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 106 | 1.21 | region | yes | `core` |
+| 106 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1735,7 +1743,7 @@ A player let go of a block in their reach before it broke, also of one they were
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 107 | 1.21 | region | no | `core` |
+| 107 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1749,7 +1757,7 @@ A player let go of an item they were using, such as a bow or a shield, before it
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 108 | 1.21 | region | no | `core` |
+| 108 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1764,7 +1772,7 @@ A player's step is about to press a pressure plate down, to trample farmland or 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 109 | 1.21 | region | yes | `core` |
+| 109 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1777,7 +1785,7 @@ A hot restart is about to save the world and hand its players to the new process
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 112 | 1.21 | global | no | `core` |
+| 112 | 1.23 | global | no | `core` |
 
 ## item_despawn
 
@@ -1785,7 +1793,7 @@ An item has lain there for five minutes and is about to go. Cancelling keeps it,
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 113 | 1.21 | region | yes | `core` |
+| 113 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1798,7 +1806,7 @@ A thrown potion broke, before it does anything to anybody. Cancelling keeps its 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 114 | 1.21 | region | yes | `core` |
+| 114 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1823,7 +1831,7 @@ Two animals or villagers are about to have a baby. Cancelling keeps it from bein
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 115 | 1.21 | region | yes | `core` |
+| 115 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1839,7 +1847,7 @@ A player is about to die, unless a totem of undying saves them. Fired whether or
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 116 | 1.21 | region | no | `core` |
+| 116 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1853,7 +1861,7 @@ A slime, a magma cube or a sulfur cube died and is about to split into smaller o
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 117 | 1.21 | region | yes | `core` |
+| 117 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1867,7 +1875,7 @@ A player is about to give an armor stand something, take something from it, or b
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 118 | 1.21 | region | yes | `core` |
+| 118 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1884,7 +1892,7 @@ A boat or a minecart moved or turned, fired once as the tick ends.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 119 | 1.21 | region | no | `core` |
+| 119 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1903,7 +1911,7 @@ A player let go after dragging a stack over the slots of a menu, before it's put
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 120 | 1.21 | region | yes | `core` |
+| 120 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1920,7 +1928,7 @@ A player in creative mode puts a stack in their inventory, or drops one, from th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 121 | 1.21 | region | yes | `core` |
+| 121 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1934,7 +1942,7 @@ A player closed their own inventory, before what's in its crafting grid goes bac
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 122 | 1.21 | region | no | `core` |
+| 122 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1946,7 +1954,7 @@ A player is swapping what they hold with their off hand.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 123 | 1.21 | region | yes | `core` |
+| 123 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1960,7 +1968,7 @@ An item a player uses or wears is about to lose durability.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 124 | 1.21 | region | yes | `core` |
+| 124 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1976,7 +1984,7 @@ An item a player uses or wears is worn out and about to break.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 125 | 1.21 | region | no | `core` |
+| 125 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1990,7 +1998,7 @@ Experience is about to mend an item a player holds or wears. Cancelling leaves t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 126 | 1.21 | region | yes | `core` |
+| 126 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2007,7 +2015,7 @@ What's in a crafting grid, an anvil, a smithing table, a grindstone, a cartograp
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 127 | 1.21 | region | no | `core` |
+| 127 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2023,7 +2031,7 @@ A hopper, a hopper minecart, a dropper or a crafter is about to move an item fro
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 128 | 1.21 | region | yes | `core` |
+| 128 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2039,7 +2047,7 @@ A hopper is about to take in an item lying on it or above it. Cancelling leaves 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 129 | 1.21 | region | yes | `core` |
+| 129 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2054,7 +2062,7 @@ A furnace, a blast furnace or a smoker is about to burn fuel. Cancelling leaves 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 130 | 1.21 | region | yes | `core` |
+| 130 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2070,7 +2078,7 @@ A furnace, a blast furnace or a smoker starts to cook an item.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 131 | 1.21 | region | no | `core` |
+| 131 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2086,7 +2094,7 @@ A furnace, a blast furnace or a smoker is done cooking an item. Cancelling leave
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 132 | 1.21 | region | yes | `core` |
+| 132 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2102,7 +2110,7 @@ A player took what a furnace made, and gets the experience for it. It comes once
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 133 | 1.21 | region | no | `core` |
+| 133 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2120,7 +2128,7 @@ A brewing stand is about to take fuel. Cancelling leaves the fuel, and the stand
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 134 | 1.21 | region | yes | `core` |
+| 134 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2136,7 +2144,7 @@ An enchanting table is about to show a player what it can do to an item. Cancell
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 135 | 1.21 | region | yes | `core` |
+| 135 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2152,7 +2160,7 @@ A player is enchanting an item at an enchanting table. Cancelling leaves the ite
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 136 | 1.21 | region | yes | `core` |
+| 136 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2171,7 +2179,7 @@ A player is picking an offer in a merchant's menu, which moves the payment in fr
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 137 | 1.21 | region | yes | `core` |
+| 137 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2185,7 +2193,7 @@ An entity came into its world: spawned, loaded with its chunk or from another wo
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 140 | 1.21 | region | no | `core` |
+| 140 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2198,7 +2206,7 @@ A villager or a wandering trader is about to have one more thing to trade. Cance
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 141 | 1.21 | region | yes | `core` |
+| 141 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2211,7 +2219,7 @@ A bottle o' enchanting broke and is about to give its experience.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 142 | 1.21 | region | no | `core` |
+| 142 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2229,7 +2237,7 @@ An item that lies there is about to join another of its kind. Cancelling keeps t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 143 | 1.21 | region | yes | `core` |
+| 143 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2242,7 +2250,7 @@ A cloud of effects, such as a lingering potion's, is about to give them to those
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 144 | 1.21 | region | yes | `core` |
+| 144 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2255,7 +2263,7 @@ An entity that isn't a player is about to be somewhere else at once: by `/telepo
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 145 | 1.21 | region | yes | `core` |
+| 145 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2271,7 +2279,7 @@ A player or another entity is in a portal, fired as each tick ends while they ar
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 146 | 1.21 | region | yes | `core` |
+| 146 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2286,7 +2294,7 @@ A player is about to pick up an arrow or a trident. Cancelling leaves it where i
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 147 | 1.21 | region | yes | `core` |
+| 147 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2300,7 +2308,7 @@ What a player did or what happened to them is about to make them hungrier.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 148 | 1.21 | region | yes | `core` |
+| 148 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2314,7 +2322,7 @@ A player is about to take an experience orb. Cancelling leaves it where it is.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 149 | 1.21 | region | yes | `core` |
+| 149 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2327,7 +2335,7 @@ Fire is about to be lit where there was none. What a plugin or a command puts th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 150 | 1.21 | region | yes | `core` |
+| 150 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2346,7 +2354,7 @@ Fire is about to burn a block away.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 151 | 1.21 | region | yes | `core` |
+| 151 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2364,7 +2372,7 @@ A block is about to spread to another place, as fire, grass and mushrooms do.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 152 | 1.21 | region | yes | `core` |
+| 152 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2383,7 +2391,7 @@ A block is about to form: snow and ice in the cold, stone where lava and water m
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 153 | 1.21 | region | yes | `core` |
+| 153 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2402,7 +2410,7 @@ A block is about to melt, die, dry out or go out: ice and snow, grass, coral, fa
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 154 | 1.21 | region | yes | `core` |
+| 154 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2421,7 +2429,7 @@ A plant is about to grow a stage or a block. Trees and what else grows many bloc
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 155 | 1.21 | region | yes | `core` |
+| 155 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2440,7 +2448,7 @@ Water or lava is about to flow from one block to the next.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 156 | 1.21 | region | yes | `core` |
+| 156 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2458,7 +2466,7 @@ Something is about to grow many blocks at once: a tree, a huge mushroom or fungu
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 157 | 1.21 | region | yes | `core` |
+| 157 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2476,7 +2484,7 @@ A dispenser or a dropper is about to do something with an item. Cancelling leave
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 158 | 1.21 | region | yes | `core` |
+| 158 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2497,7 +2505,7 @@ A player is about to write on a sign. Cancelling leaves the text it had.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 159 | 1.21 | region | yes | `core` |
+| 159 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2513,7 +2521,7 @@ A portal is about to form: lit in its frame, built where another one leads, or t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 160 | 1.21 | region | yes | `core` |
+| 160 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2530,7 +2538,7 @@ A sponge is about to soak up the water around it. Cancelling leaves the water, a
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 161 | 1.21 | region | yes | `core` |
+| 161 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2546,7 +2554,7 @@ A cauldron is about to fill or empty. Cancelling leaves it, and the item used on
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 162 | 1.21 | region | yes | `core` |
+| 162 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2564,7 +2572,7 @@ A block of TNT is about to be primed. Cancelling leaves the block, or only the T
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 163 | 1.21 | region | yes | `core` |
+| 163 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2581,7 +2589,7 @@ A player was sent chunks, or left some behind that their client forgets. It come
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 164 | 1.21 | region | no | `core` |
+| 164 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2596,7 +2604,7 @@ Something happened that sculk sensors, wardens and allays can hear, such as a st
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 165 | 1.21 | region | yes | `core` |
+| 165 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2613,7 +2621,7 @@ A command, a player or a plugin is about to change a game rule. Cancelling leave
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 166 | 1.21 | global | yes | `core` |
+| 166 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2630,7 +2638,7 @@ A world's clock is about to jump, as a command or a plugin has it or because eve
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 167 | 1.21 | global | yes | `core` |
+| 167 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2646,7 +2654,7 @@ The entities of a chunk came into the world, or are about to be saved and leave 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 168 | 1.21 | global | no | `core` |
+| 168 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2662,7 +2670,7 @@ Water or lava that isn't fed any more is about to sink or dry up. Cancelling kee
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 169 | 1.21 | region | yes | `core` |
+| 169 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2680,7 +2688,7 @@ A world was opened while the server runs. It fires once the call that opened it 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 170 | 1.21 | global | no | `core` |
+| 170 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2694,7 +2702,7 @@ A world was closed while the server runs, and is gone. It fires once the call th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 171 | 1.21 | global | no | `core` |
+| 171 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2708,7 +2716,7 @@ Chunks of worlds that a plugin opened with `made` wait for it. The plugin takes 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 172 | 1.21 | global | no | `core` |
+| 172 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2720,7 +2728,7 @@ A map was made, or read for the first time since the server started. It fires at
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 173 | 1.21 | global | no | `core` |
+| 173 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2732,7 +2740,7 @@ A player has a map that a plugin draws, in their inventory or in an item frame n
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 174 | 1.21 | global | no | `core` |
+| 174 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2747,7 +2755,7 @@ The loot of a chest, another container or a chest vehicle was drawn from its loo
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 175 | 1.21 | region | yes | `core` |
+| 175 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2767,7 +2775,7 @@ A crafter is about to craft. Cancelling leaves what's in it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 176 | 1.21 | region | yes | `core` |
+| 176 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2782,7 +2790,7 @@ Food starts to cook on a campfire or is done there, or a brewing stand starts to
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 177 | 1.21 | region | yes | `core` |
+| 177 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2804,7 +2812,7 @@ A block is about to break without anybody mining it, such as a torch whose wall 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 178 | 1.21 | region | yes | `core` |
+| 178 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2823,7 +2831,7 @@ A note block is about to play or a bell to ring, or a bell that has rung shows t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 179 | 1.21 | region | yes | `core` |
+| 179 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2843,7 +2851,7 @@ A player is taking the book out of a lectern. Cancelling leaves it there.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 180 | 1.21 | region | yes | `core` |
+| 180 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2857,7 +2865,7 @@ A player has written in a book or signed it, and the server is about to keep tha
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 181 | 1.21 | region | yes | `core` |
+| 181 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2873,7 +2881,7 @@ A player's game mode is about to change. Cancelling leaves them in the one they'
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 182 | 1.21 | region | yes | `core` |
+| 182 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2888,7 +2896,7 @@ A player jumped, before `player_move` for the same move. Cancelling sends them b
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 183 | 1.21 | region | yes | `core` |
+| 183 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2906,7 +2914,7 @@ A gliding player is about to use a firework rocket to go faster. Cancelling leav
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 184 | 1.21 | region | yes | `core` |
+| 184 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2923,7 +2931,7 @@ An egg a player threw hit something, whether it hatches or not.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 185 | 1.21 | region | no | `core` |
+| 185 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2939,7 +2947,7 @@ A player is about to edit a sign, and their client to open its editor. Cancellin
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 186 | 1.21 | region | yes | `core` |
+| 186 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2954,7 +2962,7 @@ A player has slept long enough to help the night pass. Cancelling means they don
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 187 | 1.21 | region | yes | `core` |
+| 187 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2966,7 +2974,7 @@ A player is about to put a plant in a flower pot or take one out. Cancelling lea
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 188 | 1.21 | region | yes | `core` |
+| 188 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2981,7 +2989,7 @@ The server is about to refuse a player's move and send them back.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 189 | 1.21 | region | no | `core` |
+| 189 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3002,7 +3010,7 @@ The server is about to tell a player's client how they're moving, as after a hit
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 190 | 1.21 | region | yes | `core` |
+| 190 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3015,7 +3023,7 @@ A player lets go of a trident with Riptide and is about to be thrown along. Thei
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 191 | 1.21 | region | yes | `core` |
+| 191 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3029,7 +3037,7 @@ A player completed an advancement. Next they get its rewards, and then everyone 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 192 | 1.21 | region | no | `core` |
+| 192 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3043,7 +3051,7 @@ A player got one of the criteria of an advancement, or had it taken back. Cancel
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 193 | 1.21 | region | yes | `core` |
+| 193 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3058,7 +3066,7 @@ A player is about to pick the berries of a sweet berry bush or cave vines, which
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 194 | 1.21 | region | yes | `core` |
+| 194 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3073,7 +3081,7 @@ A player is about to take a fish, an axolotl, a tadpole or a sulfur cube into a 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 195 | 1.21 | region | yes | `core` |
+| 195 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3089,7 +3097,7 @@ A player is about to get a recipe in their recipe book that they didn't have. Ca
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 196 | 1.21 | region | yes | `core` |
+| 196 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3103,7 +3111,7 @@ What a slot of a player's own inventory holds changed, whatever changed it. The 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 197 | 1.21 | region | no | `core` |
+| 197 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3120,7 +3128,7 @@ The menu a player has open is about to close, with everything still in its slots
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 200 | 1.21 | region | no | `core` |
+| 200 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3134,7 +3142,7 @@ A mob, a player or another entity is about to do something, or has just begun. `
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 220 | 1.21 | region | yes | `core` |
+| 220 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3154,7 +3162,7 @@ A mob is about to get about. `act` says how: `find_path`, `jump`, or a slime's `
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 221 | 1.21 | region | yes | `core` |
+| 221 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3171,7 +3179,7 @@ One of a player's statistics went up in the last tick. Times and distances, whic
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 222 | 1.21 | region | yes | `core` |
+| 222 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3187,7 +3195,7 @@ A piglin is about to throw what it gives in a barter. Cancelling makes it give n
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 223 | 1.21 | region | yes | `core` |
+| 223 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3202,7 +3210,7 @@ A player is about to take what a trade gives in a merchant's menu. A shift-click
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 224 | 1.21 | region | yes | `core` |
+| 224 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3218,7 +3226,7 @@ A player's spawn point is about to be set, by a bed, a respawn anchor or `/spawn
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 225 | 1.21 | region | yes | `core` |
+| 225 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3238,7 +3246,7 @@ A boat or a minecart ran into an entity or a block in the last tick, or an entit
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 226 | 1.21 | region | yes | `core` |
+| 226 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3255,7 +3263,7 @@ A mob or an armor stand moved or turned in the last tick. Cancelling puts it bac
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 227 | 1.21 | region | yes | `core` |
+| 227 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3274,7 +3282,7 @@ A boat or a minecart had its tick, whether it moved or not. It fires in every ti
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 228 | 1.21 | region | no | `core` |
+| 228 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3287,7 +3295,7 @@ An entity came near enough for a player to see it, or went out of their sight. C
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 229 | 1.21 | region | yes | `core` |
+| 229 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3301,7 +3309,7 @@ What a mob, an armor stand or a player holds or wears changed in the last tick, 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 230 | 1.21 | region | no | `core` |
+| 230 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3315,7 +3323,7 @@ A player pressed or let go of a movement key. `player_state` still gives what th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 231 | 1.21 | region | no | `core` |
+| 231 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3328,7 +3336,7 @@ A player clicked an entity the server doesn't have, such as one a plugin only se
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 232 | 1.21 | region | no | `core` |
+| 232 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3344,7 +3352,7 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 233 | 1.21 | region | no | `core` |
+| 233 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3352,13 +3360,60 @@ A mob is about to die, unless a totem of undying saves it. Fired whether or not 
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the totem, left out where neither does. Optional. |
 | `saves` | `bool` | yes | Whether it lives, which uses the totem up. A handler can save it without one too. |
 
+## object_damage
+
+An entity that isn't alive, such as a dropped item, an experience orb or an end crystal, is about to be hurt. Boats and minecarts fire `vehicle_damage`, what hangs fires `hanging_break`, and mobs, armor stands and players fire `entity_damage`. Cancelling leaves it unhurt.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 234 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | What's hurt. |
+| `source` | [`handle:registry_entry`](README.md#handles) | no | The damage type. |
+| `attacker` | [`handle:entity`](README.md#handles) | no | Who did it. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | What hit it, where that isn't `attacker`, such as the arrow. Optional. |
+| `amount` | `f32` | yes | The damage. An end crystal goes whatever it is. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
+
+## slime_pieces
+
+The smaller ones a slime, a magma cube or a sulfur cube splits into are made and about to come into the world, after `slime_split`. What a handler changes of them, they come with. Cancelling leaves none.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 235 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `body` | `nbt` | no | What split, as `entity_body` has it, without everything it wore or did. It's gone already. |
+| `world` | [`handle:world`](README.md#handles) | no | Its world. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | no | The smaller ones. |
+
+## item_spill
+
+An item is about to fall from a player who died, without them throwing it: what was on their cursor or in a crafting grid as they're taken out of the world, or a stack a handler added to the `drops` of `player_death`. Cancelling gives it back to them.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 236 | 1.23 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `item` | `item` | yes | The stack. |
+| `uuid` | `str` | no | The UUID the item entity will have. It isn't in the world yet. Optional. |
+| `nbt` | `nbt` | yes | What that entity will save, as `item_drop` has it. Optional. |
+| `spawns` | `bool` | yes | Set false to make the stack vanish. Cancelling goes before it. Optional. |
+
 ## player_join_place
 
 Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 240 | 1.21 | global | no | `core` |
+| 240 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3376,7 +3431,7 @@ It's settled who a client is, by the session server, the authentication provider
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 241 | 1.21 | net | yes | `core` |
+| 241 | 1.23 | net | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3395,7 +3450,7 @@ A client sent what its player wrote in a sign's editor. This is fired before any
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 242 | 1.21 | region | yes | `core` |
+| 242 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3411,7 +3466,7 @@ A player's configuration is done, and they're about to join. It starts cancelled
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | yes | `core` |
+| 243 | 1.23 | net | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3428,7 +3483,7 @@ A command block, or a minecart with one, is about to run its command. Cancelling
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | yes | `core` |
+| 244 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3444,7 +3499,7 @@ A player is about to use shears on a block: to carve a pumpkin, take honeycomb f
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 280 | 1.21 | region | yes | `core` |
+| 280 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3460,7 +3515,7 @@ The server is about to look for the nearest structure, for a command, a dolphin 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 281 | 1.21 | global | yes | `core` |
+| 281 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3476,7 +3531,7 @@ The difficulty changed. It fires for every world.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 282 | 1.21 | global | no | `core` |
+| 282 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3491,7 +3546,7 @@ A player is about to pay a beacon for the effects it gives. Cancelling leaves th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 283 | 1.21 | region | yes | `core` |
+| 283 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3507,7 +3562,7 @@ A raid is about to start or to get worse, sent a wave, or ended. Cancelling only
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 284 | 1.21 | global | yes | `core` |
+| 284 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3526,7 +3581,7 @@ A command or a plugin is about to change a world's border, or the border is done
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 285 | 1.21 | global | yes | `core` |
+| 285 | 1.23 | global | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3544,7 +3599,7 @@ A beacon is about to give a player an effect, as it does every four seconds.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 286 | 1.21 | region | yes | `core` |
+| 286 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3560,7 +3615,7 @@ An anvil is about to be worn by what a player did on it. Cancelling leaves it as
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 287 | 1.21 | region | yes | `core` |
+| 287 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3576,7 +3631,7 @@ Something thrown or shot hit a target block, which is about to give its signal. 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 288 | 1.21 | region | yes | `core` |
+| 288 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3592,7 +3647,7 @@ A vault is about to change its state or to show another item. Cancelling leaves 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 289 | 1.21 | region | yes | `core` |
+| 289 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3610,7 +3665,7 @@ The loot that a vault or a trial spawner gives was drawn, and is about to come o
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 290 | 1.21 | region | yes | `core` |
+| 290 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3626,7 +3681,7 @@ A game event reaches a sculk sensor, a shrieker, a warden or an allay that isn't
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 291 | 1.21 | region | no | `core` |
+| 291 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3642,7 +3697,7 @@ A player is about to open a block that can have a lock, such as a chest, a furna
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 292 | 1.21 | region | no | `core` |
+| 292 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3660,7 +3715,7 @@ The dragon egg is about to appear, as the first dragon dies.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 293 | 1.21 | region | yes | `core` |
+| 293 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3675,7 +3730,7 @@ Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcit
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 300 | 1.21 | region | no | `core` |
+| 300 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3692,7 +3747,7 @@ A client in play clicked a text or a dialog's button whose click is of the type 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 310 | 1.21 | region | no | `core` |
+| 310 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3706,7 +3761,7 @@ A player turned to another item in a bundle in the menu they have open or in the
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 320 | 1.21 | region | no | `core` |
+| 320 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3723,7 +3778,7 @@ What a merchant gives for the payments in its menu was worked out again, as a pa
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 321 | 1.21 | region | no | `core` |
+| 321 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3738,7 +3793,7 @@ A hopper or a hopper minecart is about to look through a container for an item t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 322 | 1.21 | region | no | `core` |
+| 322 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3755,7 +3810,7 @@ A hopper or a hopper minecart looks for a container to take from or to put into.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 323 | 1.21 | region | no | `core` |
+| 323 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3771,7 +3826,7 @@ Items of a player's are about to cool down. Cancelling leaves them ready for use
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region | yes | `core` |
+| 324 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3786,7 +3841,7 @@ A player is picking a pattern in a loom. Cancelling leaves the one picked before
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 325 | 1.21 | region | yes | `core` |
+| 325 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3800,7 +3855,7 @@ A player is picking a recipe in a stonecutter. Cancelling leaves the one picked 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 326 | 1.21 | region | yes | `core` |
+| 326 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3814,7 +3869,7 @@ A player is turning the page of a book on a lectern. Cancelling leaves the page.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 327 | 1.21 | region | yes | `core` |
+| 327 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3831,7 +3886,7 @@ A player is putting a book on a lectern. Cancelling leaves it in their hand.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 328 | 1.21 | region | yes | `core` |
+| 328 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3845,7 +3900,7 @@ A player used an empty map, and a new map was made for them.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 329 | 1.21 | region | no | `core` |
+| 329 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3859,7 +3914,7 @@ A player is picking a block or an entity with the middle mouse button, for its i
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 330 | 1.21 | region | yes | `core` |
+| 330 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3877,7 +3932,7 @@ A player is putting on what they hold by using it. Cancelling leaves it in their
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 331 | 1.21 | region | yes | `core` |
+| 331 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3892,7 +3947,7 @@ A player clicked a recipe in the recipe book, which puts its ingredients into th
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 332 | 1.21 | region | yes | `core` |
+| 332 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3907,7 +3962,7 @@ A player opened or closed a recipe book, or changed whether it shows only what t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 333 | 1.21 | region | no | `core` |
+| 333 | 1.23 | region | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -3922,7 +3977,7 @@ An item is about to go into a composter, from a player, a villager or a hopper. 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 334 | 1.21 | region | yes | `core` |
+| 334 | 1.23 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

@@ -15,7 +15,7 @@ Fälttyper motsvarar NBT-taggar: heltal, flyttal och bools motsvarar sina taggar
 
 ## status_ping
 
-En klient pingade serverlistan. Att ändra fälten ändrar svaret, och sedan 1.21 stänger avbrytning anslutningen utan svar.
+En klient pingade serverlistan. Att ändra fälten ändrar svaret, och sedan 1.23 stänger avbrytning anslutningen utan svar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
-| `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.21. |
+| `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.23. |
 
 ## player_move_block
 
@@ -131,7 +131,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
-| `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.21. Valfritt. |
+| `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.23. Valfritt. |
 
 ## player_change_world
 
@@ -160,11 +160,11 @@ En spelare återuppstår.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Världen spelaren återuppstår i. |
 | `at` | `vec3` | ja | Var spelaren återuppstår. |
-| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta. Sedan 1.21. |
-| `pitch` | `f32` | ja | Hur långt upp eller ner. Sedan 1.21. |
-| `kind` | `str` | nej | Vad de kommer tillbaka vid: `bed`, `anchor`, `forced` för en plats som ett kommando eller en plugin gav dem, eller `world`. Sedan 1.21. |
-| `missing` | `bool` | nej | Om deras säng eller ankare är borta. Sedan 1.21. |
-| `ends` | `bool` | nej | Om de kommer från eftertexterna i End och inte från döden. Sedan 1.21. |
+| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta. Sedan 1.23. |
+| `pitch` | `f32` | ja | Hur långt upp eller ner. Sedan 1.23. |
+| `kind` | `str` | nej | Vad de kommer tillbaka vid: `bed`, `anchor`, `forced` för en plats som ett kommando eller en plugin gav dem, eller `world`. Sedan 1.23. |
+| `missing` | `bool` | nej | Om deras säng eller ankare är borta. Sedan 1.23. |
+| `ends` | `bool` | nej | Om de kommer från eftertexterna i End och inte från döden. Sedan 1.23. |
 
 ## player_chat
 
@@ -210,7 +210,7 @@ En spelare använde ett föremål på ett block, eller klickade på det med tom 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
 | `item` | `item` | nej | Föremålet i den handen, utelämnat om den är tom. Valfritt. |
-| `at` | `vec3` | nej | Var på blocket spelaren klickade, som en plats i världen. Sedan 1.21. |
+| `at` | `vec3` | nej | Var på blocket spelaren klickade, som en plats i världen. Sedan 1.23. |
 
 ## player_interact_entity
 
@@ -225,7 +225,7 @@ En spelare använde ett föremål på en entitet, eller klickade på den med tom
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som användes. |
-| `at` | `vec3` | nej | Var på entiteten spelaren klickade, räknat från dess fötter. Sedan 1.21. |
+| `at` | `vec3` | nej | Var på entiteten spelaren klickade, räknat från dess fötter. Sedan 1.23. |
 
 ## block_break
 
@@ -258,7 +258,7 @@ En spelare håller på att placera ett block. Händelsen utlöses innan servern 
 | `pos` | `block_pos` | nej | Var det placerades. |
 | `state` | `u32` | ja | Dess blocktillstånds-id vid körning. |
 | `against` | `block_pos` | nej | Blocket det placerades mot. |
-| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller blocket. Sedan 1.21. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller blocket. Sedan 1.23. |
 
 ## item_drop
 
@@ -388,22 +388,22 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nej | Varför den spawnar. |
-| `why` | `str` | nej | Varför den spawnar, noggrannare än `reason`: ett ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` för ett plugins, eller `default` när inget av dem passar. Fler kan tillkomma. Skickas av värdar från 1.21. Valfritt. |
-| `kind` | `str` | nej | Dess typ, till exempel `minecraft:zombie`. Skickas av värdar från 1.21. Valfritt. |
-| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. Skickas av värdar från 1.21. Valfritt. |
-| `at` | `vec3` | nej | Var den kommer. Skickas av värdar från 1.21. Valfritt. |
-| `placer` | [`handle:player`](README.md#handles) | nej | Spelaren som ställer ner den, för det som ställs ner från ett föremål: en målning, en ram, en båt, en gruvvagn, ett rustningsställ, en enderkristall eller en kudde. Skickas av värdar från 1.21. Valfritt. |
-| `on` | `block_pos` | nej | Blocket som `placer` ställer ner den vid. Skickas av värdar från 1.21. Valfritt. |
-| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Skickas av värdar från 1.21. Valfritt. |
-| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Skickas av värdar från 1.21. Valfritt. |
-| `stack` | `item` | nej | Föremålet som `placer` håller. Skickas av värdar från 1.21. Valfritt. |
-| `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Skickas av värdar från 1.21. Valfritt. |
-| `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Skickas av värdar från 1.21. Valfritt. |
-| `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Skickas av värdar från 1.21. Valfritt. |
-| `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Skickas av värdar från 1.21. Valfritt. |
-| `thrower` | [`handle:player`](README.md#handles) | nej | Spelaren som kastar den, för det som kastas från ett föremål: en snöboll, ett ägg, en enderpärla, en brygd, en förtrollarflaska, en vindladdning, en treudd eller en fyrverkeriraket. `hand` och `stack` är då deras. Skickas av värdar från 1.21. Valfritt. |
-| `spends` | `bool` | ja | Om kastet förbrukar ett av `stack`. Skickas av värdar från 1.21. Valfritt. |
-| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.21. Valfritt. |
+| `why` | `str` | nej | Varför den spawnar, noggrannare än `reason`: ett ord som `natural`, `spawner`, `trial_spawner`, `spawner_egg`, `breeding`, `raid`, `slime_split`, `reinforcements`, `build_wither`, `lightning`, `command`, `custom` för ett plugins, eller `default` när inget av dem passar. Fler kan tillkomma. Skickas av värdar från 1.23. Valfritt. |
+| `kind` | `str` | nej | Dess typ, till exempel `minecraft:zombie`. Skickas av värdar från 1.23. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Dess värld. Skickas av värdar från 1.23. Valfritt. |
+| `at` | `vec3` | nej | Var den kommer. Skickas av värdar från 1.23. Valfritt. |
+| `placer` | [`handle:player`](README.md#handles) | nej | Spelaren som ställer ner den, för det som ställs ner från ett föremål: en målning, en ram, en båt, en gruvvagn, ett rustningsställ, en enderkristall eller en kudde. Skickas av värdar från 1.23. Valfritt. |
+| `on` | `block_pos` | nej | Blocket som `placer` ställer ner den vid. Skickas av värdar från 1.23. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Skickas av värdar från 1.23. Valfritt. |
+| `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Skickas av värdar från 1.23. Valfritt. |
+| `stack` | `item` | nej | Föremålet som `placer` håller. Skickas av värdar från 1.23. Valfritt. |
+| `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Skickas av värdar från 1.23. Valfritt. |
+| `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Skickas av värdar från 1.23. Valfritt. |
+| `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Skickas av värdar från 1.23. Valfritt. |
+| `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Skickas av värdar från 1.23. Valfritt. |
+| `thrower` | [`handle:player`](README.md#handles) | nej | Spelaren som kastar den, för det som kastas från ett föremål: en snöboll, ett ägg, en enderpärla, en brygd, en förtrollarflaska, en vindladdning, en treudd eller en fyrverkeriraket. `hand` och `stack` är då deras. Skickas av värdar från 1.23. Valfritt. |
+| `spends` | `bool` | ja | Om kastet förbrukar ett av `stack`. Skickas av värdar från 1.23. Valfritt. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.23. Valfritt. |
 
 ## entity_remove
 
@@ -417,10 +417,10 @@ En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. Den är borta, så bara `body` säger vad den var. |
 | `reason` | `str` | nej | Vanillas borttagningsorsak: `killed`, `discarded`, `unloaded_to_chunk` eller `changed_dimension`. |
-| `why` | `str` | nej | Varför den försvann, noggrannare än `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Skickas av värdar från 1.21. Valfritt. |
-| `body` | `nbt` | nej | Vad den var: dess sparade data med `id` och `UUID`. Skickas av värdar från 1.21. Valfritt. |
-| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. Skickas av värdar från 1.21. Valfritt. |
-| `at` | `vec3` | nej | Var den var. Skickas av värdar från 1.21. Valfritt. |
+| `why` | `str` | nej | Varför den försvann, noggrannare än `reason`: `death`, `despawn`, `drop`, `explode`, `hit`, `merge`, `out_of_world`, `pickup`, `plugin`, `transformation`, `unload`, `world` eller `discard`. Skickas av värdar från 1.23. Valfritt. |
+| `body` | `nbt` | nej | Vad den var: dess sparade data med `id` och `UUID`. Skickas av värdar från 1.23. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. Skickas av värdar från 1.23. Valfritt. |
+| `at` | `vec3` | nej | Var den var. Skickas av värdar från 1.23. Valfritt. |
 
 ## entity_damage
 
@@ -435,17 +435,17 @@ En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
-| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Skickas av värdar från 1.21. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Skickas av värdar från 1.23. Valfritt. |
 | `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
 | `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
-| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.21. Valfritt. |
-| `guards` | `nbt` | nej | Det som skyddar den, varje del en double som saknas när den inte gör något. Det som ännu ska dras från `amount`, i den här ordningen: `shield`, delen en höjd sköld tar, `armor` och `toughness`, poängen, `resistance` och `enchantments`, delen var och en tar, och `absorption`, poängen. Det som redan ingår i `amount`: `last`, det som den förra träffen täcker, `cold`, hur mycket mer kyla skadar den, och `hat`, delen hjälmen tar. Tillagt i Calcite 1.21. Valfritt. |
-| `final` | `f32` | ja | Skickas aldrig. Sätt det för att få exakt så mycket avdraget, vad som än skyddar, men absorption tar fortfarande sin del först. Ett ändligt tal, minst 0. Tillagt i Calcite 1.21. Valfritt. |
-| `critical` | `bool` | nej | Om det är en kritisk träff från en spelare. Tillagt i Calcite 1.21. Valfritt. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.23. Valfritt. |
+| `guards` | `nbt` | nej | Det som skyddar den, varje del en double som saknas när den inte gör något. Det som ännu ska dras från `amount`, i den här ordningen: `shield`, delen en höjd sköld tar, `armor` och `toughness`, poängen, `resistance` och `enchantments`, delen var och en tar, och `absorption`, poängen. Det som redan ingår i `amount`: `last`, det som den förra träffen täcker, `cold`, hur mycket mer kyla skadar den, och `hat`, delen hjälmen tar. Tillagt i Calcite 1.23. Valfritt. |
+| `final` | `f32` | ja | Skickas aldrig. Sätt det för att få exakt så mycket avdraget, vad som än skyddar, men absorption tar fortfarande sin del först. Ett ändligt tal, minst 0. Tillagt i Calcite 1.23. Valfritt. |
+| `critical` | `bool` | nej | Om det är en kritisk träff från en spelare. Tillagt i Calcite 1.23. Valfritt. |
 
 ## entity_death
 
-En mobb håller på att dö. Om händelsen avbryts lever den vidare med `revive` i hälsa, och inget släpps (tillagt i Calcite 1.21). Då har den som dödade den redan fått dödandet tillgodoräknat, och en plundrare har lämnat sin räd.
+En mobb håller på att dö. Om händelsen avbryts lever den vidare med `revive` i hälsa, och inget släpps (tillagt i Calcite 1.23). Då har den som dödade den redan fått dödandet tillgodoräknat, och en plundrare har lämnat sin räd.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -461,7 +461,11 @@ En mobb håller på att dö. Om händelsen avbryts lever den vidare med `revive`
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen som dödade offret, när den är känd. Valfritt. |
 | `attacker` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som orsakade den dödliga skadan, om känd. Vem som tillskrivs dödandet kan skilja sig. Valfritt. |
 | `direct` | `bool` | nej | Om entiteten som orsakade skadan delade ut den själv, när båda entiteterna är kända. Valfritt. |
-| `revive` | `f32` | ja | Hälsan den har kvar om döden avbryts, mer än 0 och högst dess högsta. Saknas fältet får den full hälsa. Tillagt i Calcite 1.21. Valfritt. |
+| `revive` | `f32` | ja | Hälsan den har kvar om döden avbryts, mer än 0 och högst dess högsta. Saknas fältet får den full hälsa. Tillagt i Calcite 1.23. Valfritt. |
+| `sound` | `str` | ja | ID:t för ljudet den dör med, till exempel `minecraft:entity.zombie.death`. Saknas fältet hörs ingenting. Tillagt i Calcite 1.23. Valfritt. |
+| `sound_category` | `str` | ja | Vad ljudet spelas som, med namnet `/playsound` har för det, till exempel `hostile`. Tillagt i Calcite 1.23. Valfritt. |
+| `sound_volume` | `f32` | ja | Ljudstyrkan, 1 är normalt. Tillagt i Calcite 1.23. Valfritt. |
+| `sound_pitch` | `f32` | ja | Tonhöjden, 1 är normalt. Tillagt i Calcite 1.23. Valfritt. |
 
 ## entity_heal
 
@@ -515,7 +519,7 @@ En projektil är på väg att träffa en entitet eller ett block. Om du avbryter
 | `projectile` | [`handle:entity`](README.md#handles) | nej | Projektilen. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som träffades, om någon. Valfritt. |
 | `pos` | `block_pos` | nej | Blocket som träffades, om något. Valfritt. |
-| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Tillagt i Calcite 1.21. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det blocket. Tillagt i Calcite 1.23. Valfritt. |
 
 ## explosion
 
@@ -535,10 +539,10 @@ En explosion ska just bryta block och skada entiteter. Avbryts den stoppas allt,
 | `cause` | `i32` | nej | Vilken sorts explosion det är, med orsaksnumren i `world_guards_set`: 4 för TNT, 5 för creeper, 6 för eldklot, 7 för wither och 8 för alla andra. Skickas av värdar från 1.11. Valfritt. |
 | `source` | `str` | nej | Typen på entiteten som exploderade, till exempel `minecraft:tnt`, eller tom utan någon, som med en säng. Skickas av värdar från 1.11. Valfritt. |
 | `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Skickas av värdar från 1.11. Valfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som exploderade, om den fortfarande är i världen. Tänd TNT och enderkristaller är borta då. Skickas av värdar från 1.21. Valfritt. |
-| `uuid` | `str` | nej | UUID:t för entiteten som exploderade, borta eller inte, när servern vet det. Skickas av värdar från 1.21. Valfritt. |
-| `fire` | `bool` | ja | Om den lämnar eld där den förstör block. Skickas av värdar från 1.21. Valfritt. |
-| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.21. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som exploderade, om den fortfarande är i världen. Tänd TNT och enderkristaller är borta då. Skickas av värdar från 1.23. Valfritt. |
+| `uuid` | `str` | nej | UUID:t för entiteten som exploderade, borta eller inte, när servern vet det. Skickas av värdar från 1.23. Valfritt. |
+| `fire` | `bool` | ja | Om den lämnar eld där den förstör block. Skickas av värdar från 1.23. Valfritt. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Skickas av värdar från 1.23. Valfritt. |
 
 ## entity_target
 
@@ -552,8 +556,8 @@ En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
 | `target` | [`handle:entity`](README.md#handles) | ja | Det nya målet, utelämnat för inget. Valfritt. |
-| `was` | [`handle:entity`](README.md#handles) | nej | Målet den har, utelämnat för inget. Skickas av värdar från 1.21. Valfritt. |
-| `why` | `str` | nej | Varför: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` när den ger upp ett. Skickas av värdar från 1.21. Valfritt. |
+| `was` | [`handle:entity`](README.md#handles) | nej | Målet den har, utelämnat för inget. Skickas av värdar från 1.23. Valfritt. |
+| `why` | `str` | nej | Varför: `closest_player`, `closest_entity`, `target_attacked_entity`, `target_attacked_nearby_entity`, `target_attacked_owner`, `owner_attacked_target`, `defend_village`, `collision` eller `reinforcement_target`, eller `forgot_target` eller `target_died` när den ger upp ett. Skickas av värdar från 1.23. Valfritt. |
 
 ## portal_use
 
@@ -568,11 +572,11 @@ En spelare eller en annan entitet ska just gå genom en portal, innan utgången 
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
 | `to` | [`handle:world`](README.md#handles) | ja | Världen den går till. Den kan ändras för en Netherportal, och när en spelare går genom en Endportal. Annars svarar ändringen `denied`. Bara en spelare kan ledas inom världen de är i: en annan entitet blir kvar där den är. |
-| `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Skickas av värdar från 1.21. Valfritt. |
-| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal, och när en spelare går genom en Endportal, som då skickar dem till exakt den platsen. Skickas av värdar från 1.21. Valfritt. |
-| `search_radius` | `i32` | ja | Hur långt bort den letar efter en portal där, i block, högst 256. Bara för en Netherportal, sedan 1.21. Valfritt. |
-| `creates` | `bool` | ja | Om en portal byggs när ingen finns. Utan en går de ingenstans. Bara för en Netherportal, sedan 1.21. Valfritt. |
-| `creation_radius` | `i32` | ja | Hur långt bort den letar efter plats att bygga en, högst 64. Bara för en Netherportal, sedan 1.21. Valfritt. |
+| `kind` | `str` | nej | Vilket slag: `nether`, `end` eller `gateway`. Skickas av värdar från 1.23. Valfritt. |
+| `at` | `vec3` | ja | Vart den skickar dem, innan en utgång har hittats där. Kan ändras för en Netherportal, och när en spelare går genom en Endportal, som då skickar dem till exakt den platsen. Skickas av värdar från 1.23. Valfritt. |
+| `search_radius` | `i32` | ja | Hur långt bort den letar efter en portal där, i block, högst 256. Bara för en Netherportal, sedan 1.23. Valfritt. |
+| `creates` | `bool` | ja | Om en portal byggs när ingen finns. Utan en går de ingenstans. Bara för en Netherportal, sedan 1.23. Valfritt. |
+| `creation_radius` | `i32` | ja | Hur långt bort den letar efter plats att bygga en, högst 64. Bara för en Netherportal, sedan 1.23. Valfritt. |
 
 ## chunk_load
 
@@ -587,8 +591,8 @@ En chunk lästes in i regionen.
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nej | Chunken. |
 | `generated` | `bool` | nej | Om den genererades just nu. |
-| `x` | `i32` | nej | Dess X, i chunkar. Skickas av värdar från 1.21. Valfritt. |
-| `z` | `i32` | nej | Dess Z, i chunkar. Skickas av värdar från 1.21. Valfritt. |
+| `x` | `i32` | nej | Dess X, i chunkar. Skickas av värdar från 1.23. Valfritt. |
+| `z` | `i32` | nej | Dess Z, i chunkar. Skickas av värdar från 1.23. Valfritt. |
 
 ## chunk_unload
 
@@ -602,8 +606,8 @@ En chunk ska just laddas ur.
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `chunk` | [`handle:chunk`](README.md#handles) | nej | Chunken. |
-| `x` | `i32` | nej | Dess X, i chunkar. Skickas av värdar från 1.21. Valfritt. |
-| `z` | `i32` | nej | Dess Z, i chunkar. Skickas av värdar från 1.21. Valfritt. |
+| `x` | `i32` | nej | Dess X, i chunkar. Skickas av värdar från 1.23. Valfritt. |
+| `z` | `i32` | nej | Dess Z, i chunkar. Skickas av värdar från 1.23. Valfritt. |
 
 ## block_physics
 
@@ -665,9 +669,9 @@ En världs väder ändras.
 | `world` | [`handle:world`](README.md#handles) | nej | Världen. |
 | `raining` | `bool` | ja | Om det regnar. |
 | `thundering` | `bool` | ja | Om det åskar. |
-| `was_raining` | `bool` | nej | Om det regnade innan. Skickas av värdar från 1.21. Valfritt. |
-| `was_thundering` | `bool` | nej | Om det åskade innan. Skickas av värdar från 1.21. Valfritt. |
-| `cause` | `i32` | nej | Vad som ändrar det: 0 för vädret självt, 1 för en natt som sovits igenom, 2 för ett plugin och 3 för ett kommando. Skickas av värdar från 1.21. Valfritt. |
+| `was_raining` | `bool` | nej | Om det regnade innan. Skickas av värdar från 1.23. Valfritt. |
+| `was_thundering` | `bool` | nej | Om det åskade innan. Skickas av värdar från 1.23. Valfritt. |
+| `cause` | `i32` | nej | Vad som ändrar det: 0 för vädret självt, 1 för en natt som sovits igenom, 2 för ett plugin och 3 för ett kommando. Skickas av värdar från 1.23. Valfritt. |
 
 ## tick_start
 
@@ -851,7 +855,7 @@ En spelare attackerade eller använde en spawnad falsk entitet. Bara pluginen so
 
 ## player_death
 
-En spelare håller på att dö, innan någon får veta det och innan något släpps. Om händelsen avbryts lever spelaren vidare med `revive` i hälsa, och inget annat av döden sker (tillagt i Calcite 1.21). Med `keepInventory` på (eller för en åskådare) är `drops` tom och `xp` 0. Föremål med Curse of Vanishing och separata loot-tabeller finns inte i `drops`.
+En spelare håller på att dö, innan någon får veta det och innan något släpps. Om händelsen avbryts lever spelaren vidare med `revive` i hälsa, och inget annat av döden sker (tillagt i Calcite 1.23). Med `keepInventory` på (eller för en åskådare) är `drops` tom och `xp` 0. Föremål med Curse of Vanishing och separata loot-tabeller finns inte i `drops`.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -868,16 +872,20 @@ En spelare håller på att dö, innan någon får veta det och innan något slä
 | `direct` | `bool` | nej | Om entiteten som orsakade skadan delade ut den själv, när båda entiteterna är kända. Valfritt. |
 | `killer` | [`handle:player`](README.md#handles) | nej | Ansluten spelare som får dödandet tillgodoräknat, om det finns någon. Valfritt. |
 | `weapon` | `item` | nej | Den tillgodoräknade spelarens vapen vid dödsfallet, som en ögonblicksbild. Valfritt. |
-| `message` | `text` | ja | Det alla får veta och som dödsskärmen visar. Saknas fältet får ingen veta något, och skärmen ger inget skäl. Tillagt i Calcite 1.21. Valfritt. |
-| `screen_message` | `text` | ja | Det dödsskärmen visar i stället för `message`. Tillagt i Calcite 1.21. Valfritt. |
-| `show_messages` | `bool` | ja | Om `message` visas alls, som `showDeathMessages` säger om ingen hanterare ändrar det. Tillagt i Calcite 1.21. Valfritt. |
-| `keep_inventory` | `bool` | ja | Om spelaren behåller det de bär, som `keepInventory` säger om ingen hanterare ändrar det. `drops` släpps i vilket fall. Tillagt i Calcite 1.21. Valfritt. |
-| `keep_level` | `bool` | ja | Om spelaren behåller sin erfarenhet, som `keepInventory` säger om ingen hanterare ändrar det. `xp` släpps i vilket fall. Tillagt i Calcite 1.21. Valfritt. |
-| `keep_items` | `list:item` | ja | Föremål som spelaren har kvar när de förlorar resten. Ta bort dem ur `drops`, annars blir det två av varje. Tillagt i Calcite 1.21. Valfritt. |
-| `respawn_xp` | `i32` | ja | Erfarenhetspoäng spelaren får när de återuppstår, om inte `keep_level` är på. Tillagt i Calcite 1.21. Valfritt. |
-| `respawn_level` | `i32` | ja | Nivån spelaren återuppstår med, innan `respawn_xp` läggs till, om inte `keep_level` är på. Tillagt i Calcite 1.21. Valfritt. |
-| `respawn_total_xp` | `i32` | ja | Den sammanlagda erfarenheten spelaren återuppstår med, innan `respawn_xp` läggs till, om inte `keep_level` är på. Tillagt i Calcite 1.21. Valfritt. |
-| `revive` | `f32` | ja | Hälsan spelaren har kvar om döden avbryts, mer än 0 och högst deras högsta. Saknas fältet får de full hälsa. Tillagt i Calcite 1.21. Valfritt. |
+| `message` | `text` | ja | Det alla får veta och som dödsskärmen visar. Saknas fältet får ingen veta något, och skärmen ger inget skäl. Tillagt i Calcite 1.23. Valfritt. |
+| `screen_message` | `text` | ja | Det dödsskärmen visar i stället för `message`. Tillagt i Calcite 1.23. Valfritt. |
+| `show_messages` | `bool` | ja | Om `message` visas alls, som `showDeathMessages` säger om ingen hanterare ändrar det. Tillagt i Calcite 1.23. Valfritt. |
+| `keep_inventory` | `bool` | ja | Om spelaren behåller det de bär, som `keepInventory` säger om ingen hanterare ändrar det. `drops` släpps i vilket fall. Tillagt i Calcite 1.23. Valfritt. |
+| `keep_level` | `bool` | ja | Om spelaren behåller sin erfarenhet, som `keepInventory` säger om ingen hanterare ändrar det. `xp` släpps i vilket fall. Tillagt i Calcite 1.23. Valfritt. |
+| `keep_items` | `list:item` | ja | Föremål som spelaren har kvar när de förlorar resten. Ta bort dem ur `drops`, annars blir det två av varje. Tillagt i Calcite 1.23. Valfritt. |
+| `respawn_xp` | `i32` | ja | Erfarenhetspoäng spelaren får när de återuppstår, om inte `keep_level` är på. Tillagt i Calcite 1.23. Valfritt. |
+| `respawn_level` | `i32` | ja | Nivån spelaren återuppstår med, innan `respawn_xp` läggs till, om inte `keep_level` är på. Tillagt i Calcite 1.23. Valfritt. |
+| `respawn_total_xp` | `i32` | ja | Den sammanlagda erfarenheten spelaren återuppstår med, innan `respawn_xp` läggs till, om inte `keep_level` är på. Tillagt i Calcite 1.23. Valfritt. |
+| `revive` | `f32` | ja | Hälsan spelaren har kvar om döden avbryts, mer än 0 och högst deras högsta. Saknas fältet får de full hälsa. Tillagt i Calcite 1.23. Valfritt. |
+| `sound` | `str` | ja | ID:t för ljudet andra hör när spelaren dör, till exempel `minecraft:entity.player.death`. Saknas fältet hörs ingenting. Tillagt i Calcite 1.23. Valfritt. |
+| `sound_category` | `str` | ja | Vad ljudet spelas som, med namnet `/playsound` har för det, till exempel `player`. Tillagt i Calcite 1.23. Valfritt. |
+| `sound_volume` | `f32` | ja | Ljudstyrkan, 1 är normalt. Tillagt i Calcite 1.23. Valfritt. |
+| `sound_pitch` | `f32` | ja | Tonhöjden, 1 är normalt. Tillagt i Calcite 1.23. Valfritt. |
 
 ## player_swing
 
@@ -893,9 +901,9 @@ En klient begärde ett svep, innan servern hanterar det. Paketet anger ingen han
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Huvudhanden. |
 | `item` | `item` | nej | Stacken i huvudhanden, utelämnad när den är tom. Valfritt. |
 | `sneaking` | `bool` | nej | Om servern ser spelaren smyga. |
-| `block` | `block_pos` | nej | Blocket som spelaren tittar på, om ett är inom räckhåll och ingen entitet är framför det. Sedan 1.21. Valfritt. |
-| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.21. Valfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten spelaren tittar på, om en finns inom räckhåll och inget block är framför den. Sedan 1.21. Valfritt. |
+| `block` | `block_pos` | nej | Blocket som spelaren tittar på, om ett är inom räckhåll och ingen entitet är framför det. Sedan 1.23. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.23. Valfritt. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten spelaren tittar på, om en finns inom räckhåll och inget block är framför den. Sedan 1.23. Valfritt. |
 
 ## player_slot_change
 
@@ -1126,9 +1134,9 @@ Innan en spelare använder en hållen stack utan en riktad block- eller entitets
 | `sneaking` | `bool` | nej | Om servern ser spelaren som smygande. |
 | `handled` | `bool` | ja | Sätt true för att ersätta normal användning. Servern behåller föremålet och tillämpar bara den begärda nedkylningen. |
 | `cooldown_ticks` | `i32` | ja | För en hanterad användning: 0 för ingen nedkylning eller 1 till 72000 tickar för stackens vanliga nedkylningsgrupp. |
-| `block` | `block_pos` | nej | Blocket inom räckhåll som spelaren tittar på, bakom en eventuell entitet. Sedan 1.21. Valfritt. |
-| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.21. Valfritt. |
-| `at` | `vec3` | nej | Var på det spelaren tittar, som en plats i världen. Sedan 1.21. Valfritt. |
+| `block` | `block_pos` | nej | Blocket inom räckhåll som spelaren tittar på, bakom en eventuell entitet. Sedan 1.23. Valfritt. |
+| `face` | [`enum:Face`](types.md#face) | nej | Sidan av det som spelaren tittar på. Sedan 1.23. Valfritt. |
+| `at` | `vec3` | nej | Var på det spelaren tittar, som en plats i världen. Sedan 1.23. Valfritt. |
 
 ## player_crafted
 
@@ -1267,7 +1275,7 @@ En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
-| `aimed` | `bool` | nej | Om det är själva slaget, och inte ett svep som också når entiteten. En stöt med spjut är det för varje entitet den träffar, precis innan den skadas. Tillagt i Calcite 1.21. Valfritt. |
+| `aimed` | `bool` | nej | Om det är själva slaget, och inte ett svep som också når entiteten. En stöt med spjut är det för varje entitet den träffar, precis innan den skadas. Tillagt i Calcite 1.23. Valfritt. |
 
 ## player_boxes_changed
 
@@ -1317,7 +1325,7 @@ En explosion har skadat och knuffat det den nådde och ska just bryta block. Att
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 80 | 1.21 | region | ja | `core` |
+| 80 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1339,7 +1347,7 @@ En entitet som inte är en spelare ska just ändra ett block: en enderman tar el
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 81 | 1.21 | region | ja | `core` |
+| 81 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1355,7 +1363,7 @@ En spelare eller en mobb ska just skjuta med en pilbåge eller ett armborst. Utl
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 82 | 1.21 | region | ja | `core` |
+| 82 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1373,7 +1381,7 @@ En spelare ska just börja eller sluta smyga, springa, flyga, glidflyga eller si
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 83 | 1.21 | region | ja | `core` |
+| 83 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1387,7 +1395,7 @@ En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 84 | 1.21 | region | ja | `core` |
+| 84 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1402,7 +1410,7 @@ En mobb eller en spelare har fattat eld, innan det börjar brinna. Att avbryta g
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 85 | 1.21 | region | ja | `core` |
+| 85 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1418,7 +1426,7 @@ En spelare kastar ut ett fiskespö eller drar in det. Att avbryta ett kast håll
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 86 | 1.21 | region | ja | `core` |
+| 86 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1435,7 +1443,7 @@ En spelare ska just klippa en mobb. Att avbryta låter mobben och saxen vara som
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 87 | 1.21 | region | ja | `core` |
+| 87 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1450,7 +1458,7 @@ En spelare ska just lägga sig i en säng, försökte lägga sig i en som inte g
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 88 | 1.21 | region | ja | `core` |
+| 88 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1469,7 +1477,7 @@ En plugin dolde en spelare eller entitet för en spelare, eller visar den för d
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 89 | 1.21 | region | nej | `core` |
+| 89 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1483,7 +1491,7 @@ En entitet som inte är en spelare ska just utlösa ett block genom att vara på
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 90 | 1.21 | region | ja | `core` |
+| 90 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1498,7 +1506,7 @@ En entitet eller en spelare sätter sig på en annan entitet, eller kliver av de
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 91 | 1.21 | region | ja | `core` |
+| 91 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1513,7 +1521,7 @@ En båt eller en gruvvagn ska just skadas av ett anfall, en projektil eller en e
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 92 | 1.21 | region | ja | `core` |
+| 92 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1531,7 +1539,7 @@ En målning, en ram, en koppelknut eller en kudde ska just gå sönder, eller f�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 94 | 1.21 | region | ja | `core` |
+| 94 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1549,7 +1557,7 @@ En spelares eller mobbs luft ska just ändras: mindre under vatten, mer ovanför
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 95 | 1.21 | region | ja | `core` |
+| 95 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1563,7 +1571,7 @@ En entitets koppel ska just knytas fast vid något, eller lossnar. Att avbryta h
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 96 | 1.21 | region | ja | `core` |
+| 96 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1579,7 +1587,7 @@ En spelare har tämjt en mobb. Att avbryta låter den vara vild, som om det inte
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 97 | 1.21 | region | ja | `core` |
+| 97 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1592,7 +1600,7 @@ En blixt ska just ladda en creeper. Att avbryta låter den vara som den är, men
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 98 | 1.21 | region | ja | `core` |
+| 98 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1605,7 +1613,7 @@ En träff eller en explosion ska just knuffa en mobb eller en spelare. Att avbry
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 99 | 1.21 | region | ja | `core` |
+| 99 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1624,7 +1632,7 @@ En klient i spel skickade ett eget datapaket på en kanal som plugins har öppna
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 100 | 1.21 | region | nej | `core` |
+| 100 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1638,7 +1646,7 @@ En klient i spel anmälde kanaler för egna datapaket som den inte hade, eller t
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 101 | 1.21 | region | nej | `core` |
+| 101 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1652,7 +1660,7 @@ En spelare, konsolen, RCON, ett kommandoblock eller en gruvvagn med ett gav ett 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 102 | 1.21 | region, global | nej | `core` |
+| 102 | 1.23 | region, global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1671,7 +1679,7 @@ En spelares klient är på väg att få kommandona som den visar och komplettera
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 103 | 1.21 | region | nej | `core` |
+| 103 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1685,7 +1693,7 @@ En spelare i spelet ändrade inställningarna i sin klient.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 104 | 1.21 | region | nej | `core` |
+| 104 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1699,7 +1707,7 @@ En spelare är på väg att fylla en hink från ett block, eller tömma en.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 105 | 1.21 | region | ja | `core` |
+| 105 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1719,7 +1727,7 @@ En spelare klickade på ett block för att gräva det. Sker en gång per klick, 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 106 | 1.21 | region | ja | `core` |
+| 106 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1735,7 +1743,7 @@ En spelare släppte ett block inom räckhåll innan det gick sönder, även ett 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 107 | 1.21 | region | nej | `core` |
+| 107 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1749,7 +1757,7 @@ En spelare släppte ett föremål som användes, som en båge eller en sköld, i
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 108 | 1.21 | region | nej | `core` |
+| 108 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1764,7 +1772,7 @@ En spelares steg är på väg att trycka ner en tryckplatta, trampa ner åkermar
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 109 | 1.21 | region | ja | `core` |
+| 109 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1777,7 +1785,7 @@ En hot restart är på väg att spara världen och lämna över spelarna till de
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 112 | 1.21 | global | nej | `core` |
+| 112 | 1.23 | global | nej | `core` |
 
 ## item_despawn
 
@@ -1785,7 +1793,7 @@ Ett föremål har legat där i fem minuter och ska just försvinna. Att avbryta 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 113 | 1.21 | region | ja | `core` |
+| 113 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1798,7 +1806,7 @@ En kastad brygd gick sönder, innan den gör något med någon. Att avbryta hind
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 114 | 1.21 | region | ja | `core` |
+| 114 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1823,7 +1831,7 @@ Två djur eller bybor ska just få en unge. Att avbryta hindrar att den föds. `
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 115 | 1.21 | region | ja | `core` |
+| 115 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1839,7 +1847,7 @@ En spelare är på väg att dö om inte en odödlighetstotem räddar dem. Skicka
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 116 | 1.21 | region | nej | `core` |
+| 116 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1853,7 +1861,7 @@ Ett slem, en magmakub eller en svavelkub dog och ska just dela sig i mindre. Att
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 117 | 1.21 | region | ja | `core` |
+| 117 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1867,7 +1875,7 @@ En spelare ska just ge ett rustningsställ något, ta något från det, eller b�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 118 | 1.21 | region | ja | `core` |
+| 118 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1884,7 +1892,7 @@ En båt eller en gruvvagn flyttade sig eller vände sig. Utlöses en gång när 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 119 | 1.21 | region | nej | `core` |
+| 119 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1903,7 +1911,7 @@ En spelare släppte efter att ha dragit en stapel över platserna i en meny, inn
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 120 | 1.21 | region | ja | `core` |
+| 120 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1920,7 +1928,7 @@ En spelare i kreativt läge lägger en stapel i sitt inventarie, eller släpper 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 121 | 1.21 | region | ja | `core` |
+| 121 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1934,7 +1942,7 @@ En spelare stängde sitt eget inventarie, innan det som ligger i tillverkningsru
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 122 | 1.21 | region | nej | `core` |
+| 122 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1946,7 +1954,7 @@ En spelare byter det de håller med det i andra handen.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 123 | 1.21 | region | ja | `core` |
+| 123 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1960,7 +1968,7 @@ Ett föremål som en spelare använder eller bär är på väg att slitas.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 124 | 1.21 | region | ja | `core` |
+| 124 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1976,7 +1984,7 @@ Ett föremål som en spelare använder eller bär är utslitet och på väg att 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 125 | 1.21 | region | nej | `core` |
+| 125 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1990,7 +1998,7 @@ Erfarenhet är på väg att laga ett föremål som en spelare håller eller bär
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 126 | 1.21 | region | ja | `core` |
+| 126 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2007,7 +2015,7 @@ Det som ligger i ett tillverkningsrutnät, ett städ, ett smidesbord, en slipste
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 127 | 1.21 | region | nej | `core` |
+| 127 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2023,7 +2031,7 @@ En tratt, en gruvvagn med tratt, en utmatare eller en tillverkningsmaskin är p�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 128 | 1.21 | region | ja | `core` |
+| 128 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2039,7 +2047,7 @@ En tratt är på väg att ta in ett föremål som ligger på den eller ovanför 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 129 | 1.21 | region | ja | `core` |
+| 129 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2054,7 +2062,7 @@ En ugn, en masugn eller en rökugn är på väg att elda bränsle. Att avbryta l
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 130 | 1.21 | region | ja | `core` |
+| 130 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2070,7 +2078,7 @@ En ugn, en masugn eller en rökugn börjar på ett föremål.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 131 | 1.21 | region | nej | `core` |
+| 131 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2086,7 +2094,7 @@ En ugn, en masugn eller en rökugn är klar med ett föremål. Att avbryta låte
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 132 | 1.21 | region | ja | `core` |
+| 132 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2102,7 +2110,7 @@ En spelare tog det en ugn har gjort och får erfarenheten för det. Den kommer e
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 133 | 1.21 | region | nej | `core` |
+| 133 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2120,7 +2128,7 @@ Ett brygdställ är på väg att ta bränsle. Att avbryta låter bränslet ligga
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 134 | 1.21 | region | ja | `core` |
+| 134 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2136,7 +2144,7 @@ Ett förtrollningsbord är på väg att visa en spelare vad det kan göra med et
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 135 | 1.21 | region | ja | `core` |
+| 135 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2152,7 +2160,7 @@ En spelare förtrollar ett föremål vid ett förtrollningsbord. Att avbryta lä
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 136 | 1.21 | region | ja | `core` |
+| 136 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2171,7 +2179,7 @@ En spelare väljer ett erbjudande i en köpmans meny, vilket flyttar in betalnin
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 137 | 1.21 | region | ja | `core` |
+| 137 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2185,7 +2193,7 @@ En entitet kom in i sin värld: den spawnade, laddades med sin chunk eller kom f
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 140 | 1.21 | region | nej | `core` |
+| 140 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2198,7 +2206,7 @@ En bybo eller en kringvandrande handlare ska just få en sak till att handla med
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 141 | 1.21 | region | ja | `core` |
+| 141 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2211,7 +2219,7 @@ En förtrollarflaska gick sönder och ska just ge sin erfarenhet.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 142 | 1.21 | region | nej | `core` |
+| 142 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2229,7 +2237,7 @@ Ett föremål som ligger där ska just slås ihop med ett annat av samma slag. A
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 143 | 1.21 | region | ja | `core` |
+| 143 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2242,7 +2250,7 @@ Ett moln av effekter, till exempel från en dröjande brygd, ska just ge dem til
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 144 | 1.21 | region | ja | `core` |
+| 144 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2255,7 +2263,7 @@ En entitet som inte är en spelare ska just vara någon annanstans på en gång:
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 145 | 1.21 | region | ja | `core` |
+| 145 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2271,7 +2279,7 @@ En spelare eller en annan entitet är i en portal. Utlöses när varje tick slut
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 146 | 1.21 | region | ja | `core` |
+| 146 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2286,7 +2294,7 @@ En spelare ska just plocka upp en pil eller en treudd. Att avbryta låter den li
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 147 | 1.21 | region | ja | `core` |
+| 147 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2300,7 +2308,7 @@ Något en spelare gjorde, eller som hände dem, ska just göra dem hungrigare.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 148 | 1.21 | region | ja | `core` |
+| 148 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2314,7 +2322,7 @@ En spelare ska just ta en erfarenhetskula. Att avbryta låter den vara där den 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 149 | 1.21 | region | ja | `core` |
+| 149 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2327,7 +2335,7 @@ Eld är på väg att tändas där det inte fanns någon. Det ett plugin eller et
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 150 | 1.21 | region | ja | `core` |
+| 150 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2346,7 +2354,7 @@ Eld är på väg att bränna upp ett block.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 151 | 1.21 | region | ja | `core` |
+| 151 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2364,7 +2372,7 @@ Ett block är på väg att sprida sig till en annan plats, som eld, gräs och sv
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 152 | 1.21 | region | ja | `core` |
+| 152 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2383,7 +2391,7 @@ Ett block är på väg att bildas: snö och is i kylan, sten där lava och vatte
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 153 | 1.21 | region | ja | `core` |
+| 153 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2402,7 +2410,7 @@ Ett block är på väg att smälta, dö, torka ut eller slockna: is och snö, gr
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 154 | 1.21 | region | ja | `core` |
+| 154 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2421,7 +2429,7 @@ En växt är på väg att växa ett steg eller ett block. Träd och annat som v�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 155 | 1.21 | region | ja | `core` |
+| 155 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2440,7 +2448,7 @@ Vatten eller lava är på väg att flöda från ett block till nästa.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 156 | 1.21 | region | ja | `core` |
+| 156 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2458,7 +2466,7 @@ Något är på väg att växa många block på en gång: ett träd, en jättesva
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 157 | 1.21 | region | ja | `core` |
+| 157 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2476,7 +2484,7 @@ En dispenser eller dropper är på väg att göra något med ett föremål. Avbr
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 158 | 1.21 | region | ja | `core` |
+| 158 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2497,7 +2505,7 @@ En spelare är på väg att skriva på en skylt. Avbryts den blir texten som den
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 159 | 1.21 | region | ja | `core` |
+| 159 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2513,7 +2521,7 @@ En portal är på väg att bildas: tänd i sin ram, byggd dit en annan leder, el
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 160 | 1.21 | region | ja | `core` |
+| 160 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2530,7 +2538,7 @@ En tvättsvamp är på väg att suga upp vattnet runt sig. Avbryts den blir vatt
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 161 | 1.21 | region | ja | `core` |
+| 161 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2546,7 +2554,7 @@ En kittel är på väg att fyllas eller tömmas. Avbryts den blir den som den ä
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 162 | 1.21 | region | ja | `core` |
+| 162 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2564,7 +2572,7 @@ Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar, eller bar
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 163 | 1.21 | region | ja | `core` |
+| 163 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2581,7 +2589,7 @@ En spelare fick chunkar skickade, eller lämnade några som klienten glömmer. D
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 164 | 1.21 | region | nej | `core` |
+| 164 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2596,7 +2604,7 @@ Något hände som sculksensorer, wardens och allays kan höra, till exempel ett 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 165 | 1.21 | region | ja | `core` |
+| 165 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2613,7 +2621,7 @@ Ett kommando, en spelare eller ett plugin är på väg att ändra en spelregel. 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 166 | 1.21 | global | ja | `core` |
+| 166 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2630,7 +2638,7 @@ En världs klocka är på väg att hoppa, på grund av ett kommando, ett plugin 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 167 | 1.21 | global | ja | `core` |
+| 167 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2646,7 +2654,7 @@ En chunks entiteter kom in i världen, eller är på väg att sparas och lämna 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 168 | 1.21 | global | nej | `core` |
+| 168 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2662,7 +2670,7 @@ Vatten eller lava som inte fylls på längre är på väg att sjunka eller torka
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 169 | 1.21 | region | ja | `core` |
+| 169 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2680,7 +2688,7 @@ En värld öppnades medan servern kör. Händelsen utlöses när anropet som öp
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 170 | 1.21 | global | nej | `core` |
+| 170 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2694,7 +2702,7 @@ En värld stängdes medan servern kör, och finns inte längre. Händelsen utlö
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 171 | 1.21 | global | nej | `core` |
+| 171 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2708,7 +2716,7 @@ Chunkar i världar som ett plugin öppnade med `made` väntar på det. Pluginet 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 172 | 1.21 | global | nej | `core` |
+| 172 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2720,7 +2728,7 @@ En karta gjordes, eller lästes för första gången sedan servern startade. Den
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 173 | 1.21 | global | nej | `core` |
+| 173 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2732,7 +2740,7 @@ En spelare har en karta som en plugin ritar, i sitt inventarium eller i en ram i
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 174 | 1.21 | global | nej | `core` |
+| 174 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2747,7 +2755,7 @@ Looten i en kista, en annan behållare eller ett kistfordon har dragits ur sin l
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 175 | 1.21 | region | ja | `core` |
+| 175 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2767,7 +2775,7 @@ En crafter är på väg att tillverka något. Avbryts den blir det som är i den
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 176 | 1.21 | region | ja | `core` |
+| 176 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2782,7 +2790,7 @@ Mat börjar tillagas på en lägereld eller är klar där, eller ett bryggställ
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 177 | 1.21 | region | ja | `core` |
+| 177 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2804,7 +2812,7 @@ Ett block är på väg att gå sönder utan att någon bryter det, till exempel 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 178 | 1.21 | region | ja | `core` |
+| 178 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2823,7 +2831,7 @@ Ett notblock är på väg att spela eller en klocka att ringa, eller en klocka s
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 179 | 1.21 | region | ja | `core` |
+| 179 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2843,7 +2851,7 @@ En spelare är på väg att ta boken ur en läspulpet. Avbryts händelsen ligger
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 180 | 1.21 | region | ja | `core` |
+| 180 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2857,7 +2865,7 @@ En spelare har skrivit i en bok eller signerat den, och servern är på väg att
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 181 | 1.21 | region | ja | `core` |
+| 181 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2873,7 +2881,7 @@ En spelares spelläge är på väg att ändras. Avbryts händelsen stannar spela
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 182 | 1.21 | region | ja | `core` |
+| 182 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2888,7 +2896,7 @@ En spelare hoppade, före `player_move` för samma rörelse. Avbryts händelsen 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 183 | 1.21 | region | ja | `core` |
+| 183 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2906,7 +2914,7 @@ En spelare som glidflyger är på väg att använda en fyrverkeriraket för att 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 184 | 1.21 | region | ja | `core` |
+| 184 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2923,7 +2931,7 @@ Ett ägg som en spelare kastade träffade något, vare sig det kläcks eller int
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 185 | 1.21 | region | nej | `core` |
+| 185 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2939,7 +2947,7 @@ En spelare är på väg att redigera en skylt, och klienten att öppna redigerar
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 186 | 1.21 | region | ja | `core` |
+| 186 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2954,7 +2962,7 @@ En spelare har sovit länge nog för att hjälpa natten att gå. Avbryts händel
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 187 | 1.21 | region | ja | `core` |
+| 187 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2966,7 +2974,7 @@ En spelare är på väg att sätta en växt i en blomkruka eller ta ut en. Avbry
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 188 | 1.21 | region | ja | `core` |
+| 188 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2981,7 +2989,7 @@ Servern är på väg att neka en spelares rörelse och skicka tillbaka spelaren.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 189 | 1.21 | region | nej | `core` |
+| 189 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3002,7 +3010,7 @@ Servern är på väg att tala om för spelarens klient hur spelaren rör sig, ti
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 190 | 1.21 | region | ja | `core` |
+| 190 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3015,7 +3023,7 @@ En spelare släpper en treudd med Strömdrag och är på väg att kastas iväg. 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 191 | 1.21 | region | ja | `core` |
+| 191 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3029,7 +3037,7 @@ En spelare har slutfört ett framsteg. Sedan får spelaren belöningarna, och d�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 192 | 1.21 | region | nej | `core` |
+| 192 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3043,7 +3051,7 @@ En spelare fick ett av kriterierna i ett framsteg, eller blev av med det. Avbryt
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 193 | 1.21 | region | ja | `core` |
+| 193 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3058,7 +3066,7 @@ En spelare är på väg att plocka bären av en sötbärsbuske eller grottrankor
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 194 | 1.21 | region | ja | `core` |
+| 194 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3073,7 +3081,7 @@ En spelare är på väg att ta upp en fisk, en axolotl, ett grodyngel eller en s
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 195 | 1.21 | region | ja | `core` |
+| 195 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3089,7 +3097,7 @@ En spelare är på väg att få ett recept i receptboken som de inte hade. Avbry
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 196 | 1.21 | region | ja | `core` |
+| 196 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3103,7 +3111,7 @@ Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 197 | 1.21 | region | nej | `core` |
+| 197 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3120,7 +3128,7 @@ Menyn en spelare har öppen är på väg att stängas, med allt kvar på platser
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 200 | 1.21 | region | nej | `core` |
+| 200 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3134,7 +3142,7 @@ En mobb, en spelare eller en annan entitet ska just göra något eller har preci
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 220 | 1.21 | region | ja | `core` |
+| 220 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3154,7 +3162,7 @@ En mobb ska just förflytta sig. `act` säger hur: `find_path`, `jump`, eller `w
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 221 | 1.21 | region | ja | `core` |
+| 221 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3171,7 +3179,7 @@ En av en spelares statistikvärden gick upp i den senaste ticken. Tider och avst
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 222 | 1.21 | region | ja | `core` |
+| 222 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3187,7 +3195,7 @@ En piglin ska just kasta det den ger i ett byte. Avbryter du ger den ingenting, 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 223 | 1.21 | region | ja | `core` |
+| 223 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3202,7 +3210,7 @@ En spelare ska just ta det ett byte ger i en handlares meny. Ett skiftklick utl�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 224 | 1.21 | region | ja | `core` |
+| 224 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3218,7 +3226,7 @@ En spelares återuppståndelsepunkt ska just sättas, av en säng, ett återupps
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 225 | 1.21 | region | ja | `core` |
+| 225 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3238,7 +3246,7 @@ En båt eller en gruvvagn körde på en entitet eller ett block i den senaste ti
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 226 | 1.21 | region | ja | `core` |
+| 226 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3255,7 +3263,7 @@ En mobb eller ett rustningsställ flyttade eller vände sig i den senaste ticken
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 227 | 1.21 | region | ja | `core` |
+| 227 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3274,7 +3282,7 @@ En båt eller en gruvvagn hade sin tick, vare sig den rörde sig eller inte. Den
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 228 | 1.21 | region | nej | `core` |
+| 228 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3287,7 +3295,7 @@ En entitet kom så nära att en spelare kan se den, eller försvann ur deras syn
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 229 | 1.21 | region | ja | `core` |
+| 229 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3301,7 +3309,7 @@ Det en mobb, ett rustningsställ eller en spelare håller i eller har på sig ä
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 230 | 1.21 | region | nej | `core` |
+| 230 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3315,7 +3323,7 @@ En spelare tryckte på eller släppte en rörelsetangent. `player_state` ger for
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 231 | 1.21 | region | nej | `core` |
+| 231 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3328,7 +3336,7 @@ En spelare klickade på en entitet som servern inte har, till exempel en som ett
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 232 | 1.21 | region | nej | `core` |
+| 232 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3344,7 +3352,7 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 233 | 1.21 | region | nej | `core` |
+| 233 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3352,13 +3360,60 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller i totemen. Saknas om ingen av dem gör det. Valfritt. |
 | `saves` | `bool` | ja | Om den överlever, vilket förbrukar totemen. En hanterare kan rädda den även utan en. |
 
+## object_damage
+
+En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula eller en ändkristall, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar, rustningsställ och spelare utlöser `entity_damage`. Avbryts den skadas den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 234 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Det som skadas. |
+| `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
+| `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
+| `amount` | `f32` | ja | Skadan. En ändkristall försvinner hur stor den än är. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
+
+## slime_pieces
+
+De mindre som ett slem, en magmakub eller en svavelkub delar sig i är skapade och ska just komma in i världen, efter `slime_split`. Det en hanterare ändrar på dem kommer de med. Att avbryta gör att det inte blir några.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 235 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `body` | `nbt` | nej | Vad den som delade sig var, så som `entity_body` har det, utan allt den bar eller gjorde. Den är redan borta. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen den var i. |
+| `pieces` | [`list:handle:entity`](README.md#handles) | nej | De mindre. |
+
+## item_spill
+
+Ett föremål är på väg att falla från en spelare som dog, utan att spelaren släpper det: det som fanns på pekaren eller i ett tillverkningsrutnät när spelaren tas ur världen, eller en stapel som en hanterare lade till i `drops` i `player_death`. Att avbryta ger tillbaka det till spelaren.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 236 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `item` | `item` | ja | Stapeln. |
+| `uuid` | `str` | nej | UUID:t som föremålsentiteten kommer att ha. Den är inte i världen än. Valfritt. |
+| `nbt` | `nbt` | ja | Det som entiteten kommer att spara, så som `item_drop` har det. Valfritt. |
+| `spawns` | `bool` | ja | Sätt till falskt för att låta stapeln försvinna. Avbrytande går före. Valfritt. |
+
 ## player_join_place
 
 Var en spelare som är på väg in kommer in i spelet, innan chunkarna där har laddats. De är inte inloggade än, men handtaget ger deras namn och UUID så länge. Den utlöses inte för en spelare som en varm omstart tog med sig.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 240 | 1.21 | global | nej | `core` |
+| 240 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3376,7 +3431,7 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 241 | 1.21 | net | ja | `core` |
+| 241 | 1.23 | net | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3395,7 +3450,7 @@ En klient skickade det spelaren skrev i redigeraren för en skylt. Den utlöses 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 242 | 1.21 | region | ja | `core` |
+| 242 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3411,7 +3466,7 @@ En spelares konfiguration är klar och hen är på väg att gå med. Händelsen 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 243 | 1.21 | net | ja | `core` |
+| 243 | 1.23 | net | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3428,7 +3483,7 @@ Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt komman
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 244 | 1.21 | global | ja | `core` |
+| 244 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3444,7 +3499,7 @@ En spelare är på väg att använda sax på ett block: för att snida en pumpa,
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 280 | 1.21 | region | ja | `core` |
+| 280 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3460,7 +3515,7 @@ Servern är på väg att leta efter den närmaste strukturen, åt ett kommando, 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 281 | 1.21 | global | ja | `core` |
+| 281 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3476,7 +3531,7 @@ Svårighetsgraden ändrades. Den kommer för varje värld.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 282 | 1.21 | global | nej | `core` |
+| 282 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3491,7 +3546,7 @@ En spelare är på väg att betala en fyr för effekterna den ger. Att avbryta l
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 283 | 1.21 | region | ja | `core` |
+| 283 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3507,7 +3562,7 @@ En räd är på väg att börja eller bli värre, skickade en våg eller tog slu
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 284 | 1.21 | global | ja | `core` |
+| 284 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3526,7 +3581,7 @@ Ett kommando eller en plugin är på väg att ändra en världs gräns, eller s�
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 285 | 1.21 | global | ja | `core` |
+| 285 | 1.23 | global | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3544,7 +3599,7 @@ En fyr är på väg att ge en spelare en effekt, som den gör var fjärde sekund
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 286 | 1.21 | region | ja | `core` |
+| 286 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3560,7 +3615,7 @@ Ett städ är på väg att slitas av det en spelare gjorde på det. Att avbryta 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 287 | 1.21 | region | ja | `core` |
+| 287 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3576,7 +3631,7 @@ Något kastat eller skjutet träffade en måltavla, som är på väg att ge sin 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 288 | 1.21 | region | ja | `core` |
+| 288 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3592,7 +3647,7 @@ Ett valv är på väg att byta tillstånd eller visa ett annat föremål. Att av
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 289 | 1.21 | region | ja | `core` |
+| 289 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3610,7 +3665,7 @@ Bytet som ett valv eller en prövningsspawner ger är draget och på väg att ko
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 290 | 1.21 | region | ja | `core` |
+| 290 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3626,7 +3681,7 @@ En spelhändelse når en sculksensor, en sculkskrikare, en warden eller en allay
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 291 | 1.21 | region | nej | `core` |
+| 291 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3642,7 +3697,7 @@ En spelare är på väg att öppna ett block som kan ha lås, till exempel en ki
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 292 | 1.21 | region | nej | `core` |
+| 292 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3660,7 +3715,7 @@ Drakägget är på väg att dyka upp, när den första draken dör.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 293 | 1.21 | region | ja | `core` |
+| 293 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3675,7 +3730,7 @@ Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fic
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 300 | 1.21 | region | nej | `core` |
+| 300 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3692,7 +3747,7 @@ En klient i spel klickade på en text eller en knapp i en dialog med ett klick a
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 310 | 1.21 | region | nej | `core` |
+| 310 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3706,7 +3761,7 @@ En spelare gick till ett annat föremål i en bunt i menyn som är öppen eller 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 320 | 1.21 | region | nej | `core` |
+| 320 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3723,7 +3778,7 @@ Det en handelsman ger för betalningen i sin meny räknades ut på nytt, efterso
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 321 | 1.21 | region | nej | `core` |
+| 321 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3738,7 +3793,7 @@ En tratt eller en gruvvagn med tratt är på väg att leta igenom en behållare 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 322 | 1.21 | region | nej | `core` |
+| 322 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3755,7 +3810,7 @@ En tratt eller en gruvvagn med tratt letar efter en behållare att ta ur eller l
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 323 | 1.21 | region | nej | `core` |
+| 323 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3771,7 +3826,7 @@ Föremål hos en spelare är på väg att kylas ner. Att avbryta låter dem vara
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region | ja | `core` |
+| 324 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3786,7 +3841,7 @@ En spelare väljer ett mönster i en vävstol. Att avbryta låter det som var va
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 325 | 1.21 | region | ja | `core` |
+| 325 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3800,7 +3855,7 @@ En spelare väljer ett recept i en stensåg. Att avbryta låter det som var valt
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 326 | 1.21 | region | ja | `core` |
+| 326 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3814,7 +3869,7 @@ En spelare bläddrar i en bok på en läspulpet. Att avbryta låter sidan vara.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 327 | 1.21 | region | ja | `core` |
+| 327 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3831,7 +3886,7 @@ En spelare lägger en bok på en läspulpet. Att avbryta låter den vara kvar i 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 328 | 1.21 | region | ja | `core` |
+| 328 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3845,7 +3900,7 @@ En spelare använde en tom karta, och en ny karta gjordes.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 329 | 1.21 | region | nej | `core` |
+| 329 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3859,7 +3914,7 @@ En spelare plockar ett block eller en varelse med mittenknappen på musen, för 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 330 | 1.21 | region | ja | `core` |
+| 330 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3877,7 +3932,7 @@ En spelare tar på sig det som är i handen genom att använda det. Att avbryta 
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 331 | 1.21 | region | ja | `core` |
+| 331 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3892,7 +3947,7 @@ En spelare klickade på ett recept i receptboken, som lägger ingredienserna i r
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 332 | 1.21 | region | ja | `core` |
+| 332 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3907,7 +3962,7 @@ En spelare öppnade eller stängde en receptbok, eller ändrade om den bara visa
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 333 | 1.21 | region | nej | `core` |
+| 333 | 1.23 | region | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -3922,7 +3977,7 @@ Ett föremål är på väg in i en kompost, från en spelare, en bybo eller en t
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 334 | 1.21 | region | ja | `core` |
+| 334 | 1.23 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

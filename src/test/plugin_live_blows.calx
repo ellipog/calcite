@@ -1,0 +1,199 @@
+/// Checks what a live instance has come of a hit besides its damage (CAL-2676): what a block does of
+/// a projectile, what's worn does back, an entity's event, effects taken away and an ender dragon's
+/// parts; and what a sapling would grow to, and the acts of the deployers.
+module test.plugin_live_blows
+
+import std.env.{variable}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK, LIVE_ACT_KIND_USE_ITEM_ON, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_DAMAGE_COOLDOWN, LiveAct, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_SOUND_EVENT, RegistryEntry, Vec3"
+
+const CODE: str = #"
+struct Probe {
+    steps: i32 = 0
+    dragon: u64 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "shot", nbt("\{template:'minecraft:interaction',width:0.5f,height:0.5f\}"))
+}
+
+fn block(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> String ! AbiError {
+    return try ctx.block_state_name(u32_le(try ctx.live_blocks_read(world, BlockBox { min_x: x, min_y: y, min_z: z, max_x: x, max_y: y, max_z: z }), 0))
+}
+
+fn item(ctx: LiveCtx, name: str) -> u32 {
+    return u32.wrap(ctx.id_resolve(REGISTRY_ITEM, name)!.raw)
+}
+
+fn spawn(ctx: LiveCtx, world: World, kind: str, x: f64, y: f64, z: f64, data: str) -> Entity ! AbiError {
+    let given = if data.is_empty() { List<u8>() } else { nbt(String(data)) }
+    return try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, kind), Location { x: x, y: y, z: z, yaw: 0.0f32, pitch: 0.0f32 }, given)
+}
+
+fn near(x: i32, z: i32) -> Aabb {
+    return Aabb { min_x: f64(x) - 3.0, min_y: -61.0, min_z: f64(z) - 3.0, max_x: f64(x) + 4.0, max_y: -55.0, max_z: f64(z) + 4.0 }
+}
+
+fn i32_at(bytes: List<u8>, at: usize) -> i32 {
+    return i32.wrap(u32_le(bytes, at))
+}
+
+// What a tree is of: how many blocks, the first, whether a log is where the sapling was and how
+// many of the lowest layer were set.
+fn tree(ctx: LiveCtx, bytes: List<u8>) -> String ! AbiError {
+    var trunk = String("nothing")
+    var low = 0
+    var at: usize = 0
+    var below = false
+    while at < bytes.len() {
+        if i32_at(bytes, at + 4) == 0 { low += 1 }
+        if i32_at(bytes, at + 4) < 0 { below = true }
+        if i32_at(bytes, at) == 0 and i32_at(bytes, at + 4) == 0 and i32_at(bytes, at + 8) == 0 { trunk = try ctx.block_state_name(u32_le(bytes, at + 12)) }
+        at += 16
+    }
+    return "{bytes.len() / 16 > 20} {trunk} {low} {below}"
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        return self.steps < 0
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, player: Player) ! AbiError {
+        self.steps += 1
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        let on = |kind: u32, x: i32, y: i32, z: i32| LiveAct { kind: kind, side: 1, block_x: x, block_y: y, block_z: z, x: f64(x) + 0.5, y: f64(y) + 1.0, z: f64(z) + 0.5, hit_x: f64(x) + 0.5, hit_y: f64(y) + 1.0, hit_z: f64(z) + 0.5, yaw: 180.0f32, pitch: 45.0f32 }
+        if n == 0 {
+            let shot = try spawn(ctx, world, "probe:shot", 10.5, -59.0, 6.5, "")
+            let snow = try spawn(ctx, world, "snowball", 12.5, -58.0, 6.5, "")
+            say(ctx, "target {try ctx.live_block_projectile(world, 10, -60, 6, 1, Vec3 { x: 10.5, y: -59.0, z: 6.5 }, shot, some(me))} {try block(ctx, world, 10, -60, 6)}")
+            say(ctx, "stone {try ctx.live_block_projectile(world, 10, -61, 6, 1, Vec3 { x: 10.5, y: -60.0, z: 6.5 }, shot, none)}")
+            say(ctx, "chorus {try ctx.live_block_projectile(world, 12, -60, 6, 1, Vec3 { x: 12.5, y: -59.0, z: 6.5 }, shot, none)} {try block(ctx, world, 12, -60, 6)}, a snowball's {try ctx.live_block_projectile(world, 12, -60, 6, 1, Vec3 { x: 12.5, y: -59.0, z: 6.5 }, snow, none)} {try block(ctx, world, 12, -60, 6)}")
+            say(ctx, "bell {try ctx.live_block_projectile(world, 14, -60, 6, 2, Vec3 { x: 14.5, y: -59.5, z: 6.25 }, shot, some(me))}")
+            if let err(e) = ctx.live_block_projectile(world, 10, -60, 6, 6, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, shot, none) { say(ctx, "side 6: {e.name()}") }
+        } else if n == 1 {
+            let thorny = try spawn(ctx, world, "zombie", 20.5, -60.0, 6.5, "\{NoAI:1b,Silent:1b,equipment:\{chest:\{id:'diamond_chestplate',components:\{enchantments:\{thorns:200\}\}\}\}\}")
+            let pig = try spawn(ctx, world, "pig", 22.5, -60.0, 6.5, "\{NoAI:1b,Silent:1b\}")
+            try ctx.live_entity_attacked(thorny, some(pig), none, "mob_attack")
+            say(ctx, "pig hurt back {(try ctx.live_entity(pig)).health < 10.0f32}")
+            try ctx.live_entity_set(pig, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0)
+            let was = (try ctx.live_entity(pig)).health
+            try ctx.live_entity_attacked(me, some(pig), none, "mob_attack")
+            say(ctx, "by me {(try ctx.live_entity(pig)).health < was}")
+            try ctx.live_entity_attacked(thorny, none, none, "generic")
+            if let err(e) = ctx.live_entity_attacked(thorny, some(pig), none, "probe:none") { say(ctx, "no damage: {e.name()}") }
+        } else if n == 2 {
+            let cow = try spawn(ctx, world, "cow", 26.5, -60.0, 6.5, "\{NoAI:1b,Silent:1b\}")
+            var out = List<String>()
+            for again in 0..3 {
+                if again == 2 { try ctx.live_entity_set(cow, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0) }
+                out.push("{try ctx.live_entity_hurt(cow, "generic", 2.0f32, none, none)} {(try ctx.live_entity(cow)).health}")
+            }
+            say(ctx, "cow {out.join(", ")}")
+            for who in [cow, me] {
+                say(ctx, "effects {try ctx.live_entity_effect(who, "speed", 200, 0, 0)} {try ctx.live_entity_effect(who, "luck", 200, 0, 0)}, off {try ctx.live_entity_effect(who, "speed", 0, 0, 0)} {try ctx.live_entity_effect(who, "speed", 0, 0, 0)}, all {try ctx.live_entity_effect(who, "", 0, 0, 0)} {try ctx.live_entity_effect(who, "", 0, 0, 0)}")
+            }
+            try ctx.live_entity_event(me, 46)
+            try ctx.live_entity_event(cow, 46)
+            if let err(e) = ctx.live_entity_event(cow, 200) { say(ctx, "event 200: {e.name()}") }
+            // Its parts are at the world's middle till its first tick, and stay there without AI.
+            self.dragon = (try spawn(ctx, world, "ender_dragon", 40.5, -50.0, 40.5, "\{Silent:1b\}")).raw
+        } else if n == 3 {
+            let dragon = Entity { raw: self.dragon }
+            var parts = List<Entity>()
+            for e in try ctx.live_entities(world, Aabb { min_x: 25.0, min_y: -60.0, min_z: 25.0, max_x: 56.0, max_y: -30.0, max_z: 56.0 }, LIVE_ENTITIES_OTHERS) {
+                if e.flags & 8388608 != 0 and e.vehicle == dragon.raw { parts.push(Entity { raw: e.entity }) }
+            }
+            let part = try ctx.live_entity(parts[0])
+            var wide = 0.0
+            for p in parts {
+                let one = try ctx.live_entity(p)
+                wide += one.max_x - one.min_x
+            }
+            say(ctx, "parts {parts.len()} of {try ctx.id_name(RegistryEntry { raw: part.kind })}, {(wide + 0.5).floor()} wide in all, health {part.health}")
+            let was = (try ctx.live_entity(dragon)).health
+            say(ctx, "hurt {try ctx.live_entity_hurt(parts[0], "player_attack", 10.0f32, some(me), none)} {(try ctx.live_entity(dragon)).health < was}")
+            if let err(e) = ctx.live_entity_read(parts[0]) { say(ctx, "read: {e.name()}") }
+            try ctx.live_entity_remove(dragon, 0)
+        } else if n == 4 {
+            try ctx.player_play_sound(player, try ctx.id_resolve(REGISTRY_SOUND_EVENT, "entity.arrow.hit_player"), Vec3 { x: 2.0, y: -60.0, z: 3.0 }, 1.0f32, 1.0f32)
+            try ctx.player_send_title(player, nbt("\{text:''\}"), nbt("\{text:'Low'\}"), 10, 40, 10)
+            try ctx.player_send(player, nbt("\{text:'Over'\}"), true)
+        } else if n == 5 {
+            let oak = try ctx.block_state_resolve("oak_sapling")
+            let dark = try ctx.block_state_resolve("dark_oak_sapling")
+            say(ctx, "oak {try tree(ctx, try ctx.live_tree(world, 30, -60, 6, oak))}")
+            say(ctx, "one dark oak {(try ctx.live_tree(world, 30, -60, 6, dark)).len()}, four {try tree(ctx, try ctx.live_tree(world, 35, -60, 7, dark))}")
+            say(ctx, "stone {(try ctx.live_tree(world, 30, -60, 6, 1)).len()}, still {try block(ctx, world, 30, -60, 6)}")
+        } else if n == 6 {
+            say(ctx, "lever {u32_le(try ctx.live_act(world, on(LIVE_ACT_KIND_USE_BLOCK, 10, -60, 10), stack(item(ctx, "stone"), 1, "")), 0)} {try block(ctx, world, 10, -60, 10)}")
+            say(ctx, "grass {u32_le(try ctx.live_act(world, on(LIVE_ACT_KIND_USE_BLOCK, 12, -61, 10), stack(item(ctx, "stone"), 1, "")), 0)} {try block(ctx, world, 12, -60, 10)}")
+            say(ctx, "place where it stands {u32_le(try ctx.live_act(world, on(LIVE_ACT_KIND_USE_ITEM_ON, 12, -61, 10), stack(item(ctx, "stone"), 1, "")), 0)} {try block(ctx, world, 12, -60, 10)}")
+            var act = on(LIVE_ACT_KIND_EAT, 0, 0, 0)
+            act.entity = me.raw
+            let fed = try ctx.live_act(world, act, stack(item(ctx, "apple"), 3, ""))
+            say(ctx, "eat {u32_le(fed, 0)} {shown(fed[8..].copy())}, a stick {u32_le(try ctx.live_act(world, act, stack(item(ctx, "stick"), 1, "")), 0)}")
+        } else if n == 7 {
+            for e in try ctx.live_entities(world, near(18, 10), LIVE_ENTITIES_LIVING) {
+                var act = on(LIVE_ACT_KIND_ATTACK_ENTITY, 18, -61, 10)
+                act.entity = e.entity
+                say(ctx, "strike {u32_le(try ctx.live_act(world, act, stack(item(ctx, "diamond_sword"), 1, "")), 0)}")
+            }
+            say(ctx, "left {(try ctx.live_entities(world, near(18, 10), LIVE_ENTITIES_OTHERS)).len()}")
+        } else if n == 8 {
+            var tries = 0
+            while tries < 60 and (try block(ctx, world, 26, -60, 12)).contains("sapling") {
+                _ = try ctx.live_act(world, on(LIVE_ACT_KIND_USE_ITEM_ON, 26, -60, 12), stack(item(ctx, "bone_meal"), 1, ""))
+                tries += 1
+            }
+            say(ctx, "grown {try block(ctx, world, 26, -60, 12)}")
+        }
+    }
+}
+"#
+
+pub fn main() {
+    if variable("CALCITE_LIVE_BLOWS") == none {
+        let built = live_fixture("blows", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"players\", \"modded_clients\"") else return
+        run_child("plugin_live_blows", "CALCITE_LIVE_BLOWS", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(variable("CALCITE_LIVE_BLOWS")!, ID)
+    var got = List<String>()
+    _ = lines(mut rig)
+    let steve = joined(mut rig, "Steve")
+    rig.clients[steve].listening = true
+    for command in [
+        "gamerule random_tick_speed 0", "setblock 10 -60 6 target", "setblock 12 -61 6 end_stone", "setblock 12 -60 6 chorus_flower", "setblock 14 -60 6 bell[facing=north]",
+        "item replace entity Steve armor.chest with diamond_chestplate[enchantments=\{thorns:200\}]", "setblock 30 -60 6 oak_sapling", "fill 34 -60 6 35 -60 7 dark_oak_sapling",
+        "setblock 10 -60 10 lever[face=floor]", "summon cow 18.5 -60 10.5 \{NoAI:1b,Silent:1b,Health:1f\}", "setblock 26 -60 12 oak_sapling[stage=1]",
+    ] {
+        rig.console(String(command))
+    }
+    rig.tick_n(2)
+    _ = hears(mut rig, steve)
+    for n in 0..9 {
+        let said = step(mut rig, steve, n)
+        let kinds: List<String> = ["entity_event", "sound", "set_subtitle_text", "set_title_text", "block_event"]
+        let heard = hears(mut rig, steve).filter(|name| kinds.contains(name))
+        got.push("{n}: {said} {if n == 2 or n == 4 { heard } else { [] }}")
+    }
+    stopped(mut rig)
+    went(got, [
+        "0: [target true minecraft:target[power=15], stone false, chorus true minecraft:chorus_flower[age=0], a snowball's true minecraft:air, bell true, side 6: bad_argument] []",
+        "1: [pig hurt back true, by me true, no damage: not_found] []",
+        "2: [cow true 8.0, false 8.0, true 6.0, effects true true, off true false, all true false, effects true true, off true false, all true false, event 200: bad_argument] [entity_event, entity_event]",
+        "3: [parts 8 of minecraft:ender_dragon, 23.0 wide in all, health 0.0, hurt true true, read: stale_handle] []",
+        "4: [] [sound, set_subtitle_text, set_title_text]",
+        "5: [oak true minecraft:oak_log[axis=y] 1 true, one dark oak 0, four true minecraft:dark_oak_log[axis=y] 4 true, stone 0, still minecraft:oak_sapling[stage=0]] []",
+        "6: [lever 1 minecraft:lever[face=floor,facing=north,powered=true], grass 0 minecraft:air, place where it stands 1 minecraft:stone, eat 1 1030 x3, a stick 0] []",
+        "7: [strike 1, left 0] []",
+        "8: [grown minecraft:oak_log[axis=y]] []",
+    ])
+}
