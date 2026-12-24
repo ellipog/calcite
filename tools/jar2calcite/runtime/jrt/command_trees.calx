@@ -1,9 +1,10 @@
 module jrt.command_trees
 
-import jrt.argument_kinds.{KIND, KINDS, props_of}
+import jrt.argument_kinds.{KIND, KINDS, WORLD, props_of}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.brigadier.{new_source, node_of}
-import jrt.classes.{COMMAND_CHECK, CUSTOM_ARGUMENT_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, VANILLA_ARGUMENT}
+import jrt.brigadier.{new_source}
+import jrt.classes.{CUSTOM_ARGUMENT_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, SERVER_SUGGESTIONS, VANILLA_ARGUMENT}
+import jrt.command_checks.{is_of, node_of}
 import jrt.command_map.{wanted}
 import jrt.game.{elements, log_thrown}
 import jrt.happenings.{Happening, Reply}
@@ -14,9 +15,6 @@ import std.nbt.{Tag}
 // What a player's client is shown of a plugin's Brigadier commands, so it checks and completes them by
 // itself: each command's own nodes, those that player may use. The server reads the line as one argument
 // all the same, which Brigadier in the plugin takes apart. So this is for the client alone.
-
-/// Whether a `CommandCheck` has the client ask before it runs a command.
-const ASKS: usize = 0
 
 // Whether a node has nodes under it as the root of all commands does.
 const ROOT: str = "com/mojang/brigadier/tree/RootCommandNode"
@@ -44,10 +42,6 @@ impl Walk {
     }
 }
 
-fn is_of(vm: mut Vm, o: Ref, name: str) -> bool {
-    return if let class = vm.find_class(name) { vm.is_a(o, class) } else { false }
-}
-
 // The bounds that aren't as far as they go.
 fn bounds<T: Equal>(min: T, max: T, least: T, most: T, tag: fn(T) -> Tag) -> List<(str, Tag)> {
     var out: List<(str, Tag)> = []
@@ -59,12 +53,14 @@ fn bounds<T: Equal>(min: T, max: T, least: T, most: T, tag: fn(T) -> Tag) -> Lis
 // The parser a type of argument is to a client, its properties, and whether the server completes it.
 fn parser_of(vm: mut Vm, kind: Ref) -> (String, List<(str, Tag)>, bool) ! Thrown {
     if vm.is_a(kind, VANILLA_ARGUMENT) {
-        return (String(KINDS[usize.wrap(vm.peek_i(kind, KIND))].0), try props_of(vm, kind), false)
+        let number = vm.peek_i(kind, KIND)
+        // The worlds are the one thing a client can't know by itself.
+        return (String(KINDS[usize.wrap(number)].0), try props_of(vm, kind), number == WORLD)
     }
     if vm.is_a(kind, CUSTOM_ARGUMENT_TYPE) {
         let native = try (vm.hooks.native_argument)(mut vm, kind)
-        let (parser, props, _) = try parser_of(mut vm, native)
-        return (parser, props, true)
+        let (parser, props, asks) = try parser_of(mut vm, native)
+        return (parser, props, asks or (try (vm.hooks.suggests_itself)(mut vm, kind)) != 0)
     }
     let class = vm.class_name(try vm.class_of(kind))
     return match class.trim_prefix("com.mojang.brigadier.arguments.") {
@@ -103,6 +99,7 @@ fn parser_of(vm: mut Vm, kind: Ref) -> (String, List<(str, Tag)>, bool) ! Thrown
 }
 
 // One node as the server takes it. Those it leads to that the player may use get their places in `walk`.
+// Brigadier's own `restricted` isn't told: Paper doesn't, of a plugin's node.
 fn node_tag(vm: mut Vm, node: Ref, source: Ref, walk: mut Walk) -> Tag ! Thrown {
     var out = LinkedMap<String, Tag>()
     let name = try (vm.hooks.node_name)(mut vm, node)
@@ -116,16 +113,13 @@ fn node_tag(vm: mut Vm, node: Ref, source: Ref, walk: mut Walk) -> Tag ! Thrown 
             for (key, value) in props { all.insert(String(key), value.copy()) }
             out.insert("props", Tag.Compound(all))
         }
-        if asks or (try (vm.hooks.node_suggestions)(mut vm, node)) != NULL {
+        let own_ones = try (vm.hooks.node_suggestions)(mut vm, node)
+        if asks or (own_ones != NULL and not vm.is_a(own_ones, SERVER_SUGGESTIONS)) {
             out.insert("suggest", Tag.String("ask_server"))
         }
     }
     if (try (vm.hooks.node_command)(mut vm, node)) != NULL {
         out.insert("runs", yes())
-    }
-    let check = try (vm.hooks.node_requirement)(mut vm, node)
-    if vm.is_a(check, COMMAND_CHECK) and vm.peek_i(check, ASKS) != 0 {
-        out.insert("restricted", yes())
     }
     let under = try (vm.hooks.node_children)(mut vm, node)
     var children: List<i32> = []

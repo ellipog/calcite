@@ -17,6 +17,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `Runtime.halt` ends the server at once, and nothing since the last save is kept. | The server saves and stops, as `System.exit` and `Bukkit.shutdown()` have it do. | Nothing: nobody is helped by a world that isn't saved. |
+| A help topic factory that throws keeps the server from starting: the exception ends it with a crash report. | It's logged with the plugin's name, and the command goes without a topic. | Nothing: nobody is helped by a server that doesn't start. |
+| A factory for `Command`, `BukkitCommand` or `CommandExecutor` is asked for the server's own commands too. | It's asked for plugins' commands only. The server's own have topics as Paper makes them. | A `Command` object for each of the server's own commands. |
 | With no command running, as in a handler of a click or a scheduled task, `dispatchCommand` and `performCommand` run a command before they return. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. The answer is the same, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
 
@@ -71,11 +73,28 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 ## Arguments of commands
 
-From Paper's documentation, not recorded.
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. This is from Paper's documentation, not recorded. | It's always a message without one, as Paper gives for the console. The client is shown a text up to the end of the line. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
+| The server stops when a plugin's `requires` throws as the commands are sent or as the console types one. A player's client gets no commands, and a line with that word is answered with nothing. | The exception is logged, once for each `requires` until the next reload, and it counts as false: the client gets the commands without that word, and typing it says so, as for any word that isn't known. | Nothing: no plugin can rely on a server that stops. |
+
+## Data packs
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. | It's always a message without one, as Paper gives for the console. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
+| There's a pack called `paper` that's always on, and `getPacks()` has it. | The server has no such pack, so `getPack("paper")` is null. | Nothing: what's in it is Paper's own. |
+
+## Texts
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The numbers in the payload of a custom click keep their kinds, so `5b` is still a byte when the click comes back. | They do in a dialog that's shown with `showDialog`. In a text a byte becomes true or false, and any other whole number an int if it fits one. | The library keeping its texts as NBT and not as JSON. |
+
+## Numbers
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `Math.sin`, `cos`, `tan`, `log` and `pow` come from Java, which works them out in another way on each kind of processor. | They can differ from those in the last digit. `StrictMath` gives the same as Java's. | Nothing: Java itself doesn't give the same everywhere. |
 
 ## Statistics for plugins' authors
 

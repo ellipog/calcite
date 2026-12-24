@@ -31,7 +31,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENT
 import world.effects.{effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_LOGIN_PROFILE, EVENT_PLAYER_TELEPORT, EVENT_PORTAL_USE, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, STATUS_WRONG_SCOPE, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, WorldInfo}
@@ -75,7 +75,7 @@ import plugin.thread_clock.{call_begins_ns, call_time_since}
 import plugin.storage_files.{StorageFiles}
 import plugin.service_host.{EventField, MAX_RANDOM_BYTES, PluginEvent, ServerFacts, ServiceHost, field_fits, valid_console_line}
 import plugin.crafting.{RecipeReader}
-import plugin.live_recipes.{RecipeOp, changed_by, has_mix, names_after, read_live, read_mix}
+import plugin.live_recipes.{RecipeOp, changed_by, has_mix, mix_read, names_after, read_live, read_mix}
 import plugin.registries.{Def, PluginRegistries, decode_fallback, entry_handle, entry_of, registry_name, registry_number}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import protocol.ids.{DATA_VERSION, PROTOCOL_VERSION, game_version}
@@ -968,6 +968,8 @@ pub struct LiveAct {
     pub plugin: String
     /// What the call did to players before it and hasn't been done, `PlayerChange.goes_early` of each.
     pub earlier: List<PlayerChange> = []
+    /// What it put on the entity or into what it carries.
+    pub puts: List<MenuOp> = []
 }
 
 // Whether a line begins with a command whoever runs it has.
@@ -1613,6 +1615,8 @@ pub enum EntityAction {
     MergeNbt(Tag)
     // Something `LentLive` couldn't do as it was asked, by its name (CAL-2835).
     Act(String, Tag)
+    // Its target is there since a call that's over, for the other plugins to hear of (CAL-2835).
+    Spawned
 }
 
 pub struct EntityOrder {
@@ -1995,6 +1999,41 @@ pub struct Effects {
 }
 
 impl Effects {
+    // Whether something the call asked of the entity `raw` waits for the call to be over, so that what's
+    // asked of it next does too (CAL-2835).
+    fn waits_for(self, raw: u64) -> bool {
+        return self.entity_orders.any(|o| o.after and o.target == raw)
+    }
+
+    // Takes out what the call put on the entity `raw`, or into what it carries, for that to be done before
+    // what's asked of it now (CAL-2835).
+    fn take_puts(mut self, raw: u64) -> List<MenuOp> {
+        var puts = List<MenuOp>()
+        var kept = List<MenuOp>()
+        // How many of the first ones were taken out, for each number of them.
+        var gone: List<u64> = [0]
+        for op in self.menus {
+            let is_of = if let MenuOp.Put(bag, _, _) = op { bag == BagKey.Gear(raw) or bag == BagKey.QuietGear(raw) or bag == BagKey.Entity(raw) } else { false }
+            if is_of { puts.push(op.copy()) } else { kept.push(op.copy()) }
+            gone.push(u64(puts.len()))
+        }
+        if puts.is_empty() { return puts }
+        self.menus = kept
+        var changes = List<PlayerChange>()
+        for change in self.players {
+            let PlayerChange.Sent(upto) = change else {
+                changes.push(change.copy())
+                continue
+            }
+            let at = usize.wrap(upto).min(gone.len() - 1)
+            // The one that says when a put is to be done goes with it.
+            if at > 0 and gone[at] > gone[at - 1] { continue }
+            changes.push(PlayerChange.Sent(upto - gone[at]))
+        }
+        self.players = changes
+        return puts
+    }
+
     // What of it goes before a command the call runs now, none where something else waits that can't.
     fn before_command(self, slot: usize) -> Staged? {
         let held = not self.world_changes.is_empty() or not self.ban_changes.is_empty() or not self.world_opens.is_empty() or
@@ -4884,10 +4923,26 @@ impl CoreHost {
         if act == "explode" {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.End) { waits = waits or said == Tag.Byte(1) }
         }
+        // Nor can a blow another plugin may have a say in.
+        if act == "hurt" {
+            if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.Str(plugin.copy())) { waits = waits or said == Tag.Byte(1) }
+        }
+        // What's asked of an entity after something that waits comes after it.
+        if entity.raw != 0 and s.value.effects != 0 {
+            let e = s.value.changes()
+            if e.value.waits_for(entity.raw) { waits = true }
+            unsafe { _ = e.into_ptr() }
+        }
         if waits { is_free = false }
         var earlier = List<PlayerChange>()
+        var puts = List<MenuOp>()
+        var held: (List<MenuOp>, List<PlayerChange>)? = none
         if is_free and s.value.effects != 0 {
             var e = s.value.changes()
+            if entity.raw != 0 and e.value.menus.any(|op| if let MenuOp.Put(_, _, _) = op { true } else { false }) {
+                held = some((e.value.menus.copy(), e.value.players.copy()))
+                puts = e.value.take_puts(entity.raw)
+            }
             for o in e.value.entity_orders { if not o.after { orders.push(o.copy()) } }
             e.value.entity_orders.retain(|o| o.after)
             // A teleport and then a push, or a game mode and then a blow: what it did to players goes
@@ -4905,7 +4960,7 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         if is_free {
-            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy() }, orders, mut draws)
+            let answer = live.act(LiveAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
             // What it may have done to players.
             let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or orders.any(|o| o.player != 0)
@@ -4922,6 +4977,10 @@ impl CoreHost {
                     e.value.entity_orders = orders
                     earlier.extend(e.value.players)
                     e.value.players = earlier
+                    if let (menus, players) = held {
+                        e.value.menus = menus
+                        e.value.players = players
+                    }
                 } else if touches {
                     if let current = mut after.value.bindings {
                         // What they carry is read as it is whenever the call asks. The changes that wait
@@ -5246,7 +5305,8 @@ impl CoreHost {
                 return leave(s, e, STATUS_OK)
             }
         }
-        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: after, action: action })
+        let is_after = after or e.value.waits_for(entity.raw)
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: is_after, action: action })
         return leave(s, e, STATUS_OK)
     }
 
@@ -8500,6 +8560,20 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    fn server_data_packs(mut self, ctx: CtxToken, refresh: bool, out: mut List<u8>) -> i32 {
+        if refresh and ctx.scope() != SCOPE_SERVER { return STATUS_WRONG_SCOPE }
+        if let live = self.live(natives: true) {
+            var with = JavaHashMap<String, Tag>()
+            with.insert(String("refresh"), Tag.Byte(if refresh { 1 } else { 0 }))
+            return live_answer(live.read(0, "data_packs", Tag.Compound(with)), mut out)
+        }
+        if refresh { return STATUS_WRONG_PHASE }
+        // As they were when plugins were last told.
+        let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
+        out = facts.value.packs.value.copy()
+        return STATUS_OK
+    }
+
     fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
         return self.queue_entity(entity, EntityAction.Remove, true)
     }
@@ -9982,7 +10056,7 @@ impl HostV1 for CoreHost {
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
         let ok(given) = component_tag(recipe) else return STATUS_BAD_LAYOUT
         let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
-        if changed_by(now.value, ops).has(now.value, id.to_string()) { return STATUS_CONFLICT }
+        if changed_by(now.value, ops).has(now.value, id.to_string()) or has_mix(now.value, ops, id.to_string()) { return STATUS_CONFLICT }
         let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
         let reader = s.value.live_reader.take() ?? Box(RecipeReader.new())
@@ -9997,6 +10071,7 @@ impl HostV1 for CoreHost {
     fn recipe_remove(mut self, ctx: CtxToken, name: String) -> i32 {
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
         let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
+        if has_mix(now.value, ops, id.to_string()) { return self.queue_recipe(RecipeOp.RemoveMix(id.to_string()), name.len()) }
         if not changed_by(now.value, ops).has(now.value, id.to_string()) { return STATUS_NOT_FOUND }
         return self.queue_recipe(RecipeOp.Remove(id.to_string()), name.len())
     }
@@ -10010,7 +10085,7 @@ impl HostV1 for CoreHost {
         let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
         let ok(given) = component_tag(mix) else return STATUS_BAD_LAYOUT
         let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
-        if has_mix(now.value, ops, id.to_string()) { return STATUS_CONFLICT }
+        if has_mix(now.value, ops, id.to_string()) or changed_by(now.value, ops).has(now.value, id.to_string()) { return STATUS_CONFLICT }
         let codecs = self.item_codecs() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
         let reader = s.value.live_reader.take() ?? Box(RecipeReader.new())
@@ -10045,8 +10120,12 @@ impl HostV1 for CoreHost {
         let (now, ops) = match self.lent_recipes() { ok(v) => v, err(e) => return e }
         let changed = changed_by(now.value, ops)
         let whole = id.to_string()
-        if not changed.has(now.value, whole) { return STATUS_NOT_FOUND }
         out.clear()
+        if let mix = mix_read(now.value, ops, whole) {
+            out.extend(mix)
+            return STATUS_OK
+        }
+        if not changed.has(now.value, whole) { return STATUS_NOT_FOUND }
         for (added, data) in changed.added {
             if added.to_string() == whole {
                 out.extend(data)

@@ -171,7 +171,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 An act is a word and an NBT compound of what it needs, whose keys can be left out where nothing else is said. An entity in it is its handle as a long, `at` and `to` are lists of three doubles, `pos` is an int array of three, and a text is a component's NBT.
 
-An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it. With `after` in the compound it's done when the call has ended, and plugins do.
+An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it, except that what it spawned fires `"entity_spawn"` once the call has ended. Where another plugin handles `"entity_damage"`, `hurt` waits for that too, so they can stop it. With `after` in the compound it's done when the call has ended, and plugins do.
 
 In an event's handler the server is in the middle of a step, so there an act is done as the step ends, and the answer is `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` and `"player_join"` are different: acts are done at once there. A native plugin's acts always wait for its call to end.
 
@@ -181,7 +181,7 @@ These are for any entity:
 | --- | --- | --- |
 | `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go first, so a key in both is replaced. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. |
 | `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. |
-| `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. |
+| `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. With `told`, the plugin's own `"entity_damage"` handlers don't run for it. |
 | `kill` | Kills it. | `type`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. |
 | `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. |
@@ -212,6 +212,7 @@ These are for players:
 | `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |
+| `open_sign` | Opens the editor of a sign in their world, once the call is done. | `pos`, and `front`, 0 for the back. |
 | `camera` | Has a spectator look out of something. | `to`, or nothing for their own eyes. |
 | `stat` | Sets a statistic. | `kind`, `value` and `count`. |
 | `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
@@ -236,6 +237,7 @@ And these only change what a player's client shows, until the server next sends 
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Other blocks. | `pos` and `state`, or `blocks`, an int array of `x`, `y`, `z` and state for each. |
 | `show_tile` | Other data in a block entity. | `pos`, `type` and `data`. |
+| `show_sign` | The editor of a sign that doesn't have to be there. What they write comes back as `"sign_written"`. | `pos`, and `front`, 0 for the back. |
 | `show_crack` | A block being broken. | `pos`, `id`, a number for each block shown, and `stage`, 0 to 9. |
 | `show_level_event` | A level event. | `pos`, `event` and `data`, or `record`, the item of the disc whose song an event takes. |
 | `show_map` | What's on a map. | `map`, `scale`, `locked`, `icons`, each with `type`, `x`, `y`, `rotation` and maybe `name`, and `x`, `y`, `width`, `height` and `colors`, the part of the picture that changes. |

@@ -195,6 +195,7 @@ A pergunta é um composto NBT:
 | `by` | Um composto com quem pergunta: `entity`, o handle de uma entidade; `world`, `pos` e `turn` (yaw e pitch), se não for onde essa entidade está; e o byte `selectors`, 1 se puder usar seletores como `@a`. O servidor não verifica nenhuma permissão para isso, então verifique antes. Sem `by` é o console, sem seletores. |
 | `world`, `pos` | O bloco em que um `block_predicate` é testado. |
 | `item` | A pilha em que um `item_predicate` é testado. |
+| `about` | O handle da entidade a que `*` se refere nas pontuações de um `component`. |
 
 A resposta também é um composto:
 
@@ -202,7 +203,7 @@ A resposta também é um composto:
 | --- | --- |
 | `read` | `end`, onde o argumento termina em `text`, e `value`, o que ele diz. Um argumento que indica algo a ser encontrado não tem `value`. |
 | `suggest` | `options`, cada uma com seu `text`, um `tooltip` se tiver e um `number` se for um número, e `start` e `end`, a parte de `text` que elas substituem. As primeiras 16.384 são dadas. Se houver mais, `total` diz quantas. |
-| `find` | `found`: os handles das entidades que um seletor escolhe, o `uuid` e o `name` de cada jogador de um `game_profile`, o lugar que as coordenadas indicam, o yaw e o pitch de uma `rotation`, o número de um `angle`, ou o texto de um `message` com os nomes que os seletores dele escolhem. |
+| `find` | `found`: os handles das entidades que um seletor escolhe, o `uuid` e o `name` de cada jogador de um `game_profile`, o lugar que as coordenadas indicam, o yaw e o pitch de uma `rotation`, o número de um `angle`, o texto de um `message` com os nomes que os seletores dele escolhem, ou um `component` com os seletores, as pontuações e o NBT trocados pelo que dizem. |
 | `test` | `passed`: 1, 0, ou -1 para um bloco em um chunk que não está carregado. |
 
 Se o argumento não puder ser lido, ou se a única entidade que ele deve indicar não estiver lá, a resposta só tem `error`, a mensagem do vanilla como componente de texto, e `cursor`, o lugar dela em `text`, ou -1 se não houver. Os lugares são contados em unidades UTF-16, como no Brigadier.
