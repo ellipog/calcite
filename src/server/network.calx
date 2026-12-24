@@ -12803,6 +12803,14 @@ impl Network {
         if not self.deferred_worlds.is_empty() {
             return some(String("pending pinned-world recovery requires a cold restart"))
         }
+        return self.restart_refused(true)
+    }
+
+    /// Why a restart, by transfer with `transfer`, can't freeze the server and hand its world over, or
+    /// none: `hot_restart_refused`, but by transfer only for a save that may never reach the disk, as the
+    /// new process takes no player over there (CAL-3250).
+    pub fn restart_refused(self, transfer: bool) -> String? {
+        if not transfer { return self.hot_restart_refused() }
         if self.save_lost {
             return some(String("some of what was saved may not be on the disk"))
         }
@@ -13494,10 +13502,15 @@ impl Network {
     /// a region file's header as it last had it, so a write from this one after the new one
     /// opened the file, such as the generator's as it lets go of what it kept, would put its
     /// header over the other's, which then points at a chunk as it was before, or at another.
-    /// Its rescue journal goes first, as a clean stop's does, the world being whole on the disk,
-    /// and it journals nothing more (CAL-1039): the new process starts its own, from the files the
-    /// freeze saved, and this one's, behind them, would put a chunk changed since its last batch
-    /// back to that batch if the new one crashed before its first full save (CAL-1054).
+    /// Once Anvil's are closed its rescue journal goes, as a clean stop's does, as all it has is
+    /// on the disk, and it journals nothing more (CAL-1039): the new process starts its own,
+    /// from the files the freeze saved, and this one's, behind them, would put a chunk changed since
+    /// its last batch back to that batch if the new one crashed before its first full save
+    /// (CAL-1054). An instance's store lets go after that, as its saves go by the journal.
+    ///
+    /// Where a file's close lost something, only the journal has it: it stays and goes on, the
+    /// instances' stores aren't sealed, and `hot_restart_refused` says why the world isn't to be
+    /// handed on (CAL-3250).
     ///
     /// What it gives is each store, by kind and dimension, an instance's, that didn't let go, its
     /// drain failing, or its entities not sealed: a call it gave up on may still be running, so
@@ -13508,6 +13521,15 @@ impl Network {
         if self.restart_io_failed {
             return held_on
         }
+        var instances = List<usize>()
+        for d in self.all_levels() {
+            if d < self.in_instance.len() and self.in_instance[d] {
+                instances.push(d)
+            } else {
+                self.seal_level(d, false, mut held_on)
+            }
+        }
+        if self.save_lost { return held_on }
         if self.journal_every > 0 {
             if let held = self.saving.take() {
                 var saving = held
@@ -13520,45 +13542,48 @@ impl Network {
             self.clear_staged_journal_chunks()
             self.journal_prune_logs = none
         }
-        for d in self.all_levels() {
-            let dim = self.world.dims[d].id.to_string()
-            let instance = d < self.in_instance.len() and self.in_instance[d]
-            self.levels[d].confirm_preflushed()
-            let (whys, kinds) = self.levels[d].seal_saves()
-            for why in whys {
-                self.logs.push(Entry.error(why.copy()))
-            }
-            // What the threads logged as they let go, as this server takes in no more of it where
-            // the restart goes through (CAL-2966).
-            var said = self.levels[d].take_io_lines()
-            if instance {
-                for kind in kinds {
-                    held_on.push((kind.copy(), dim.copy()))
-                }
-            }
-            var es = self.take_entities(d)
-            var failed: String? = none
-            if let held = es.jobs.take() {
-                var jobs = held
-                failed = jobs.seal()
-                said.extend(jobs.take_lines())
-                es.jobs = some(jobs)
-            }
-            self.put_entities(d, es)
-            if not said.is_empty() { self.writes_logged(said) }
-            if let why = failed {
-                self.logs.push(Entry.error(why))
-                if instance {
-                    held_on.push((String("entities"), dim.copy()))
-                }
-            }
-            // Those no thread took as well, so an instance the dimension's kinds share is flushed
-            // and closed before the new process has the world (CAL-1716).
-            for kind in self.drain_untaken(d, false) {
+        for d in instances { self.seal_level(d, true, mut held_on) }
+        return held_on
+    }
+
+    // `seal_world` for the level `d`, whose stores are an instance's with `instance`: what didn't let go
+    // is put in `held_on`.
+    fn seal_level(mut self, d: usize, instance: bool, held_on: mut List<(String, String)>) {
+        let dim = self.world.dims[d].id.to_string()
+        self.levels[d].confirm_preflushed()
+        let (whys, kinds) = self.levels[d].seal_saves()
+        for why in whys {
+            self.logs.push(Entry.error(why.copy()))
+        }
+        // What the threads logged as they let go, as this server takes in no more of it where
+        // the restart goes through (CAL-2966).
+        var said = self.levels[d].take_io_lines()
+        if instance {
+            for kind in kinds {
                 held_on.push((kind.copy(), dim.copy()))
             }
         }
-        return held_on
+        var es = self.take_entities(d)
+        var failed: String? = none
+        if let held = es.jobs.take() {
+            var jobs = held
+            failed = jobs.seal()
+            said.extend(jobs.take_lines())
+            es.jobs = some(jobs)
+        }
+        self.put_entities(d, es)
+        if not said.is_empty() { self.writes_logged(said) }
+        if let why = failed {
+            self.logs.push(Entry.error(why))
+            if instance {
+                held_on.push((String("entities"), dim.copy()))
+            }
+        }
+        // Those no thread took as well, so an instance the dimension's kinds share is flushed
+        // and closed before the new process has the world (CAL-1716).
+        for kind in self.drain_untaken(d, false) {
+            held_on.push((kind.copy(), dim.copy()))
+        }
     }
 
     /// After a restart that failed, this server running on: its IO threads read and write again,
