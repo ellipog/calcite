@@ -1,6 +1,5 @@
 module jrt.mysql
 
-import jrt.addresses.{bytes_of}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{MYSQL_BLOB, CJ_COMMUNICATIONS_EXCEPTION, MYSQL_COMMUNICATIONS_EXCEPTION, CONNECT_EXCEPTION, EOFEXCEPTION, IOEXCEPTION, MYSQL_CONNECTION, MYSQL_DRIVER, MYSQL_FACTS, MYSQL_SAVEPOINT, MYSQL_STATEMENT, MYSQL_TRUNCATION, MYSQL_PREPARED, PROPERTIES, MYSQL_INTERRUPTED, MYSQL_ROLLED_BACK, SOCKET_EXCEPTION, SOCKET_TIMEOUT_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLINTEGRITY_CONSTRAINT_VIOLATION_EXCEPTION, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, UNKNOWN_HOST_EXCEPTION}
 import jrt.charsets.{new_byte_array}
@@ -10,13 +9,13 @@ import jrt.jobs.{NEVER, pause, until}
 import jrt.log_records.{log_as}
 import jrt.logging.{logger_name}
 import jrt.mysql_parts.{Asks, Part, split}
-import jrt.mysql_talk.{Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Secrecy, Talk}
+import jrt.mysql_talk.{Answer, Failure, Login, Move, PLAIN_BACKSLASHES, Reach, Talk, Ways}
+import jrt.mysql_ways.{address_of, is_on, reach_of, secrecy_in, setting, settings_of, ways_of}
 import jrt.properties
 import jrt.sql.{init_code_cause, sql_error}
 import jrt.throwable.{init_both}
 import jrt.vm.{PLUGIN_LOGGER, Vm, Want}
 import jrt.waits.{TALK_FRAME, WAIT_FRAME}
-import std.url.{decode}
 
 // MySQL's driver, by the names of the one Paper has. That one is under the GPL, so it can't be translated
 // into a plugin, and this isn't made from it: it's written from MySQL's documentation of the protocol and
@@ -64,137 +63,6 @@ const LINK_FAILED: str = "08S01"
 const NOT_MADE: str = "08001"
 const NOT_OPEN: str = "08003"
 const WRONG_USE: str = "S1009"
-
-const START: str = "jdbc:mysql:"
-
-// Addresses.
-
-/// What an address says: where the server is, the database, and the settings, which come before those in
-/// the `Properties`.
-struct Address {
-    host: String
-    port: i32
-    database: String
-    settings: List<(String, String)>
-}
-
-// `jdbc:mysql://host:port/database?key=value&key=value`, or none for an address that isn't MySQL's. Of
-// several servers it's the first.
-fn address_of(url: String) -> Address? {
-    if not url.starts_with(START) {
-        return none
-    }
-    var rest = url[START.len()..].copy()
-    for kind in ["loadbalance:", "replication:", "failover:"] {
-        rest = rest.trim_prefix(kind).copy()
-    }
-    if not rest.starts_with("//") {
-        return none
-    }
-    rest = rest[2..].copy()
-    var settings: List<(String, String)> = []
-    if let (before, query) = rest.split_once("?") {
-        for part in query.split("&") {
-            let (key, value) = part.split_once("=") ?? (part.copy(), String())
-            if not key.is_empty() {
-                settings.push((decode(key), decode(value)))
-            }
-        }
-        rest = before.copy()
-    }
-    let (servers, database) = rest.split_once("/") ?? (rest.copy(), String())
-    var place = servers[..servers.find(",") ?? servers.len()].copy()
-    if let at = place.find_last("@") {
-        let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
-        settings.push(("user", decode(user)))
-        settings.push(("password", decode(password)))
-        place = place[at + 1..].copy()
-    }
-    var host = place.copy()
-    var port = 3306
-    if place.starts_with("[") {
-        let end = place.find("]") else { return none }
-        host = place[1..end].copy()
-        place = place[end + 1..].copy()
-    }
-    if let (name, number) = place.split_once(":") {
-        let digits: String = if number.is_empty() { "3306" } else { number.copy() }
-        let given = i32.parse(digits) else return none
-        port = given
-        host = if name.is_empty() { host } else { name.copy() }
-    }
-    return some(Address { host: if host.is_empty() { "localhost" } else { host }, port: port, database: decode(database), settings: settings })
-}
-
-/// The address with its settings in a `Properties` that's the connection's own.
-fn settings_of(vm: mut Vm, address: Address, info: Ref) -> Ref ! Thrown {
-    let all = vm.new_object(PROPERTIES)
-    try properties.init(mut vm, all)
-    for (key, value) in address.settings {
-        let name = vm.new_text(key.copy())
-        let text = vm.new_text(value.copy())
-        _ = try properties.set_property(mut vm, all, name, text)
-    }
-    if info != NULL {
-        for (name, text) in try properties.texts_in(mut vm, info) {
-            _ = try properties.set_property(mut vm, all, name, text)
-        }
-    }
-    return all
-}
-
-pub fn setting(vm: mut Vm, info: Ref, key: str) -> String ! Thrown {
-    let name = vm.new_text(String(key))
-    let value = try properties.get_property(mut vm, info, name)
-    return if value == NULL { String() } else { try vm.text(value) }
-}
-
-fn is_on(text: String, other: bool) -> bool {
-    return match text.to_lower_root() {
-        "" => other,
-        "true" | "yes" => true,
-        _ => false,
-    }
-}
-
-/// What the settings say of encryption. `sslMode` goes before the older three, and `useSSL=false` before the
-/// other two of those.
-fn secrecy_in(vm: mut Vm, info: Ref) -> Secrecy ! Thrown {
-    let mode = try setting(mut vm, info, "sslMode")
-    if not mode.is_empty() {
-        return match mode.to_upper_root() {
-            "PREFERRED" => Secrecy.Unsaid,
-            "DISABLED" => Secrecy.Off,
-            _ => Secrecy.Needed("sslMode={mode}"),
-        }
-    }
-    let uses = try setting(mut vm, info, "useSSL")
-    if not is_on(uses, true) {
-        return Secrecy.Off
-    }
-    for name in ["requireSSL", "verifyServerCertificate"] {
-        if is_on(try setting(mut vm, info, name), false) {
-            return Secrecy.Needed("{name}=true")
-        }
-    }
-    return if uses.is_empty() { Secrecy.Unsaid } else { Secrecy.Wanted("useSSL={uses}") }
-}
-
-/// How far away an IP address is. One nobody knows is as far as can be.
-fn reach_of(address: String) -> Reach {
-    let b = bytes_of(address) else return Reach.Far
-    if b.len() == 4 {
-        if b[0] == 127 {
-            return Reach.Here
-        }
-        let is_private = b[0] == 10 or (b[0] == 172 and b[1] & 0xF0 == 16) or (b[0] == 192 and b[1] == 168) or (b[0] == 169 and b[1] == 254)
-        return if is_private { Reach.Near } else { Reach.Far }
-    }
-    if b[15] == 1 and b[..15].all(|x| x == 0) {
-        return Reach.Here
-    }
-    return if b[0] & 0xFE == 0xFC or (b[0] == 0xFE and b[1] & 0xC0 == 0x80) { Reach.Near } else { Reach.Far }
-}
 
 // The driver's own object has the addresses it has warned of.
 const WARNED_OF: usize = 0
@@ -278,6 +146,7 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     if let Needed(name) = secrecy {
         fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "Calcite can't encrypt a connection to a database yet, and the settings ask for it with {name}", LINK_FAILED)
     }
+    let ways = try ways_of(mut vm, settings)
     let c = vm.new_object(MYSQL_CONNECTION)
     let name = vm.new_text(address.database.copy())
     vm.put_r(c, ADDRESS, url)
@@ -304,6 +173,7 @@ pub fn connect(vm: mut Vm, _this: Ref, url: Ref, info: Ref) -> Ref ! Thrown {
     }
     var talk = Talk.new(login)
     talk.host = address.host.copy()
+    talk.ways = ways
     vm.set_data(c, Data.MySql(Box(Part.Line(talk))))
     let socket = vm.host.socket_open(if address.host.contains(":") { "[{address.host}]:{address.port}" } else { "{address.host}:{address.port}" })
     vm.put_l(c, SOCKET, socket)
@@ -632,6 +502,16 @@ pub fn has_plain_backslashes(vm: Vm, c: Ref) -> bool {
         }
     }
     return false
+}
+
+/// How its settings want values written.
+pub fn ways_for(vm: Vm, c: Ref) -> Ways {
+    if let MySql(b) = vm.objects[c.page()].value[c.slot()].data {
+        if let Line(t) = b.value {
+            return t.ways.copy()
+        }
+    }
+    return Ways {}
 }
 
 fn version_of(vm: Vm, c: Ref) -> String {

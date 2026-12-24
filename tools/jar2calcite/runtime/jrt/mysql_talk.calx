@@ -57,6 +57,33 @@ const SHA256: str = "sha256_password"
 const NEW_UTF8: u8 = 255
 const OLD_UTF8: u8 = 45
 
+/// What the settings make of three of its types: a `TINYINT(1)` is a bit, and that bit a boolean, a year is a
+/// date, and a `DATETIME` a moment as a `TIMESTAMP` is.
+pub struct Kinds {
+    pub tiny_is_bit: bool = true
+    pub bit_is_boolean: bool = false
+    pub year_is_date: bool = true
+    pub is_stamp: bool = false
+}
+
+pub const ZEROS_FAIL: u8 = 0
+pub const ZEROS_ARE_NULL: u8 = 1
+pub const ZEROS_ROUND: u8 = 2
+
+/// How a connection's settings want values read and written.
+pub struct Ways {
+    /// The zone of the server's clock, by `TimeZone`'s name for it, or "" for the default one. With
+    /// `keeps_moments` a moment is written and read in that.
+    pub zone: String = ""
+    pub keeps_moments: bool = true
+    /// What a date of only zeros is read as.
+    pub zeros: u8 = ZEROS_FAIL
+    /// Whether the parts of a second go to the server, and those of a `java.sql.Time`.
+    pub sends_fractions: bool = true
+    pub sends_time_fractions: bool = true
+    pub kinds: Kinds = Kinds {}
+}
+
 pub struct Column {
     pub database: String
     /// The table's name in the statement, and its own.
@@ -69,6 +96,7 @@ pub struct Column {
     pub kind: u8
     pub flags: u16
     pub decimals: u8
+    pub kinds: Kinds = Kinds {}
 }
 
 // Column types, by the protocol's numbers.
@@ -119,13 +147,20 @@ impl Column {
 
     /// Whether the driver takes it for a boolean: a `TINYINT(1)`, or a single bit.
     pub fn is_bool(self) -> bool {
-        return self.length == 1 and ((self.kind == TINY and not self.is_unsigned()) or self.kind == BIT)
+        return self.length == 1 and (self.is_tiny_bit() or self.kind == BIT)
+    }
+
+    fn is_tiny_bit(self) -> bool {
+        return self.kind == TINY and not self.is_unsigned() and self.kinds.tiny_is_bit
     }
 
     /// Its type in `java.sql.Types`, as MySQL's manual has them side by side.
     pub fn sql_type(self) -> i32 {
         if self.is_bool() {
-            return -7
+            return if self.kind == TINY and self.kinds.bit_is_boolean { 16 } else { -7 }
+        }
+        if self.kind == YEAR and not self.kinds.year_is_date {
+            return 5
         }
         return match self.kind {
             OLD_DECIMAL | DECIMAL => 3,
@@ -154,7 +189,7 @@ impl Column {
     pub fn type_name(self) -> String {
         let name = match self.kind {
             OLD_DECIMAL | DECIMAL => "DECIMAL",
-            TINY => if self.is_bool() { return "BIT" } else { "TINYINT" },
+            TINY => if self.is_bool() { return if self.kinds.bit_is_boolean { "BOOLEAN" } else { "BIT" } } else { "TINYINT" },
             SHORT => "SMALLINT",
             LONG => "INT",
             MEDIUM => "MEDIUMINT",
@@ -211,8 +246,9 @@ impl Column {
             DOUBLE => "java.lang.Double",
             NULL_KIND => "java.lang.Object",
             TIMESTAMP => "java.sql.Timestamp",
-            DATE_TIME => "java.time.LocalDateTime",
-            DATE | YEAR => "java.sql.Date",
+            DATE_TIME => if self.kinds.is_stamp { "java.sql.Timestamp" } else { "java.time.LocalDateTime" },
+            DATE => "java.sql.Date",
+            YEAR => if self.kinds.year_is_date { "java.sql.Date" } else { "java.lang.Short" },
             TIME => "java.sql.Time",
             JSON | ENUM | SET => "java.lang.String",
             BIT | GEOMETRY => "[B",
@@ -225,6 +261,7 @@ impl Column {
 pub struct Rows {
     pub columns: List<Column>
     pub rows: List<List<u8>> = []
+    pub ways: Ways = Ways {}
 }
 
 pub struct Outcome {
@@ -315,6 +352,7 @@ pub struct Talk {
     pub reach: Reach = Reach.Far
     /// Whether the driver on Paper would have encrypted this.
     pub is_bare: bool = false
+    pub ways: Ways = Ways {}
     challenge: List<u8> = []
     plugin: String = ""
     can: u32 = 0
@@ -617,7 +655,7 @@ impl Talk {
                 if first == END_START and packet.len() < 9 {
                     self.stage = Stage.Rows
                 } else if let Rows(r) = mut self.answers[self.answers.len() - 1] {
-                    r.columns.push(column_in(packet))
+                    r.columns.push(column_in(packet, r.ways.kinds))
                 }
             },
             Rows => {
@@ -665,7 +703,7 @@ impl Talk {
             // says how that went.
             FILE_START => self.put([]),
             _ => {
-                self.answers.push(Answer.Rows(Rows { columns: [] }))
+                self.answers.push(Answer.Rows(Rows { columns: [], ways: self.ways.copy() }))
                 self.stage = Stage.Columns
             },
         }
@@ -863,7 +901,7 @@ fn failure_in(packet: List<u8>) -> Failure {
     return Failure { code: code, state: state, words: text_of(s.rest()) }
 }
 
-fn column_in(packet: List<u8>) -> Column {
+fn column_in(packet: List<u8>, kinds: Kinds) -> Column {
     var s = Scan { bytes: packet.copy() }
     _ = s.text()
     let database = s.text()
@@ -876,5 +914,5 @@ fn column_in(packet: List<u8>) -> Column {
     let length = s.word()
     let kind = s.byte()
     let flags = s.short()
-    return Column { database: database, table: table, real_table: real_table, name: name, real_name: real_name, charset: charset, length: length, kind: kind, flags: flags, decimals: s.byte() }
+    return Column { database: database, table: table, real_table: real_table, name: name, real_name: real_name, charset: charset, length: length, kind: kind, flags: flags, decimals: s.byte(), kinds: kinds }
 }

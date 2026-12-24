@@ -1,0 +1,210 @@
+module jrt.mysql_ways
+
+import jrt.addresses.{bytes_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{PROPERTIES, SQLNON_TRANSIENT_CONNECTION_EXCEPTION}
+import jrt.moments.{zone_called}
+import jrt.mysql_talk.{Kinds, Reach, Secrecy, Ways, ZEROS_ARE_NULL, ZEROS_FAIL, ZEROS_ROUND}
+import jrt.old_dates.{time_zone_of, zone_get_id}
+import jrt.properties
+import jrt.sql.{sql_error}
+import jrt.vm.{Vm}
+import std.url.{decode}
+
+// What a plugin's address for MySQL's driver says: where the server is, and the settings it knows, by the names
+// and with the values that the driver's documentation gives them.
+
+const START: str = "jdbc:mysql:"
+const NOT_VALID: str = "01S00"
+
+// Addresses.
+
+/// What an address says: where the server is, the database, and the settings, which come before those in
+/// the `Properties`.
+pub struct Address {
+    pub host: String
+    pub port: i32
+    pub database: String
+    pub settings: List<(String, String)>
+}
+
+// `jdbc:mysql://host:port/database?key=value&key=value`, or none for an address that isn't MySQL's. Of
+// several servers it's the first.
+pub fn address_of(url: String) -> Address? {
+    if not url.starts_with(START) {
+        return none
+    }
+    var rest = url[START.len()..].copy()
+    for kind in ["loadbalance:", "replication:", "failover:"] {
+        rest = rest.trim_prefix(kind).copy()
+    }
+    if not rest.starts_with("//") {
+        return none
+    }
+    rest = rest[2..].copy()
+    var settings: List<(String, String)> = []
+    if let (before, query) = rest.split_once("?") {
+        for part in query.split("&") {
+            let (key, value) = part.split_once("=") ?? (part.copy(), String())
+            if not key.is_empty() {
+                settings.push((decode(key), decode(value)))
+            }
+        }
+        rest = before.copy()
+    }
+    let (servers, database) = rest.split_once("/") ?? (rest.copy(), String())
+    var place = servers[..servers.find(",") ?? servers.len()].copy()
+    if let at = place.find_last("@") {
+        let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
+        settings.push(("user", decode(user)))
+        settings.push(("password", decode(password)))
+        place = place[at + 1..].copy()
+    }
+    var host = place.copy()
+    var port = 3306
+    if place.starts_with("[") {
+        let end = place.find("]") else { return none }
+        host = place[1..end].copy()
+        place = place[end + 1..].copy()
+    }
+    if let (name, number) = place.split_once(":") {
+        let digits: String = if number.is_empty() { "3306" } else { number.copy() }
+        let given = i32.parse(digits) else return none
+        port = given
+        host = if name.is_empty() { host } else { name.copy() }
+    }
+    return some(Address { host: if host.is_empty() { "localhost" } else { host }, port: port, database: decode(database), settings: settings })
+}
+
+/// The address with its settings in a `Properties` that's the connection's own.
+pub fn settings_of(vm: mut Vm, address: Address, info: Ref) -> Ref ! Thrown {
+    let all = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, all)
+    for (key, value) in address.settings {
+        let name = vm.new_text(key.copy())
+        let text = vm.new_text(value.copy())
+        _ = try properties.set_property(mut vm, all, name, text)
+    }
+    if info != NULL {
+        for (name, text) in try properties.texts_in(mut vm, info) {
+            _ = try properties.set_property(mut vm, all, name, text)
+        }
+    }
+    return all
+}
+
+pub fn setting(vm: mut Vm, info: Ref, key: str) -> String ! Thrown {
+    let name = vm.new_text(String(key))
+    let value = try properties.get_property(mut vm, info, name)
+    return if value == NULL { String() } else { try vm.text(value) }
+}
+
+pub fn is_on(text: String, other: bool) -> bool {
+    return match text.to_lower_root() {
+        "" => other,
+        "true" | "yes" => true,
+        _ => false,
+    }
+}
+
+/// What the settings say of encryption. `sslMode` goes before the older three, and `useSSL=false` before the
+/// other two of those.
+pub fn secrecy_in(vm: mut Vm, info: Ref) -> Secrecy ! Thrown {
+    let mode = try setting(mut vm, info, "sslMode")
+    if not mode.is_empty() {
+        return match mode.to_upper_root() {
+            "PREFERRED" => Secrecy.Unsaid,
+            "DISABLED" => Secrecy.Off,
+            _ => Secrecy.Needed("sslMode={mode}"),
+        }
+    }
+    let uses = try setting(mut vm, info, "useSSL")
+    if not is_on(uses, true) {
+        return Secrecy.Off
+    }
+    for name in ["requireSSL", "verifyServerCertificate"] {
+        if is_on(try setting(mut vm, info, name), false) {
+            return Secrecy.Needed("{name}=true")
+        }
+    }
+    return if uses.is_empty() { Secrecy.Unsaid } else { Secrecy.Wanted("useSSL={uses}") }
+}
+
+/// How far away an IP address is. One nobody knows is as far as can be.
+pub fn reach_of(address: String) -> Reach {
+    let b = bytes_of(address) else return Reach.Far
+    if b.len() == 4 {
+        if b[0] == 127 {
+            return Reach.Here
+        }
+        let is_private = b[0] == 10 or (b[0] == 172 and b[1] & 0xF0 == 16) or (b[0] == 192 and b[1] == 168) or (b[0] == 169 and b[1] == 254)
+        return if is_private { Reach.Near } else { Reach.Far }
+    }
+    if b[15] == 1 and b[..15].all(|x| x == 0) {
+        return Reach.Here
+    }
+    return if b[0] & 0xFE == 0xFC or (b[0] == 0xFE and b[1] & 0xC0 == 0x80) { Reach.Near } else { Reach.Far }
+}
+
+// How values are read and written.
+
+fn is_off(vm: mut Vm, info: Ref, key: str) -> bool ! Thrown {
+    return not is_on(try setting(mut vm, info, key), true)
+}
+
+/// What the settings say of that.
+pub fn ways_of(vm: mut Vm, info: Ref) -> Ways ! Thrown {
+    var w = Ways {}
+    w.zone = try zone_in(mut vm, info)
+    w.keeps_moments = not try is_off(mut vm, info, "preserveInstants")
+    w.zeros = try zeros_in(mut vm, info)
+    w.sends_fractions = not try is_off(mut vm, info, "sendFractionalSeconds")
+    w.sends_time_fractions = not try is_off(mut vm, info, "sendFractionalSecondsForTime")
+    w.kinds = Kinds {
+        tiny_is_bit: not try is_off(mut vm, info, "tinyInt1isBit"),
+        bit_is_boolean: is_on(try setting(mut vm, info, "transformedBitIsBoolean"), false),
+        year_is_date: not try is_off(mut vm, info, "yearIsDateType"),
+        is_stamp: is_on(try setting(mut vm, info, "treatMysqlDatetimeAsTimestamp"), false),
+    }
+    return w
+}
+
+/// What the settings call the zone of the server's clock, or "".
+pub fn zone_setting(vm: mut Vm, info: Ref) -> String ! Thrown {
+    let now = try setting(mut vm, info, "connectionTimeZone")
+    return if now.is_empty() { try setting(mut vm, info, "serverTimezone") } else { now }
+}
+
+// Its name for `TimeZone`, or "" for the default one. `SERVER` is known once the server has said it.
+fn zone_in(vm: mut Vm, info: Ref) -> String ! Thrown {
+    let name = try zone_setting(mut vm, info)
+    if name.is_empty() or name == "LOCAL" or name == "SERVER" {
+        return String()
+    }
+    let id = try zone_named(mut vm, name) else fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "No timezone mapping entry for '{name}'", NOT_VALID)
+    return id
+}
+
+/// The name `TimeZone` has for a zone that a setting or the server names, or none if there's no such.
+pub fn zone_named(vm: mut Vm, name: String) -> String? ! Thrown {
+    match zone_called(mut vm, name) {
+        ok(id) => {
+            let zone = try time_zone_of(mut vm, id)
+            return some(try vm.text(try zone_get_id(vm, zone)))
+        },
+        err(e) => {
+            _ = vm.caught(e)
+            return none
+        },
+    }
+}
+
+fn zeros_in(vm: mut Vm, info: Ref) -> u8 ! Thrown {
+    let word = try setting(mut vm, info, "zeroDateTimeBehavior")
+    return match word.to_upper_root() {
+        "" | "EXCEPTION" => ZEROS_FAIL,
+        "CONVERT_TO_NULL" | "CONVERTTONULL" => ZEROS_ARE_NULL,
+        "ROUND" => ZEROS_ROUND,
+        _ => fail sql_error(mut vm, SQLNON_TRANSIENT_CONNECTION_EXCEPTION, "The connection property 'zeroDateTimeBehavior' acceptable values are: 'CONVERT_TO_NULL', 'EXCEPTION' or 'ROUND'. The value '{word}' is not acceptable.", NOT_VALID),
+    }
+}
