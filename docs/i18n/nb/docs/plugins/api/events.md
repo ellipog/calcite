@@ -3357,7 +3357,7 @@ En mob er i ferd med å dø, med mindre en Totem of Undying redder den. Hendelse
 
 ## object_damage
 
-En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller en endekrystall, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober, rustningsstativer og spillere utløser `entity_damage`. Avbryter du, blir den ikke skadet.
+En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule, en endekrystall eller et shulkerprosjektil, er i ferd med å bli skadet. Båter og gruvevogner utløser `vehicle_damage`, det som henger utløser `hanging_break`, og mober og spillere utløser `entity_damage`. Skade på et rustningsstativ utløser ingen av dem. Avbryter du, blir den ikke skadet.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ En entitet som ikke lever, som en gjenstand på bakken, en erfaringskule eller e
 | `source` | [`handle:registry_entry`](README.md#handles) | nei | Skadetype. |
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Den som gjorde det. Valgfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nei | Det som traff, når det ikke er `attacker`, for eksempel pilen. Valgfritt. |
-| `amount` | `f32` | ja | Skaden. En endekrystall forsvinner uansett hvor stor den er. |
+| `amount` | `f32` | ja | Skaden. En endekrystall eller et shulkerprosjektil forsvinner uansett hvor stor den er. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## slime_pieces

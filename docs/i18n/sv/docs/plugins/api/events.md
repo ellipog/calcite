@@ -3357,7 +3357,7 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 
 ## object_damage
 
-En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula eller en ändkristall, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar, rustningsställ och spelare utlöser `entity_damage`. Avbryts den skadas den inte.
+En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula, en ändkristall eller en shulkerprojektil, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar och spelare utlöser `entity_damage`. Skada på ett rustningsställ utlöser inget av dem. Avbryts den skadas den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
-| `amount` | `f32` | ja | Skadan. En ändkristall försvinner hur stor den än är. |
+| `amount` | `f32` | ja | Skadan. En ändkristall eller en shulkerprojektil försvinner hur stor den än är. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## slime_pieces
