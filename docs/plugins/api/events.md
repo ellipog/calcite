@@ -159,6 +159,11 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
+| `yaw` | `f32` | yes | Which way they'll face. Since 1.21. |
+| `pitch` | `f32` | yes | How far up or down. Since 1.21. |
+| `kind` | `str` | no | What they respawn at: `bed`, `anchor`, `forced` for a place a command or a plugin gave them, or `world`. Since 1.21. |
+| `missing` | `bool` | no | Whether their bed or anchor is gone. Since 1.21. |
+| `ends` | `bool` | no | Whether they come from the End's credits, and not from their death. Since 1.21. |
 
 ## player_chat
 

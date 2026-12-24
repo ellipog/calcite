@@ -217,7 +217,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"tab_complete"` | no | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | yes | `player`, `from`, `to`*, `to_world`*, `cause` |
 | `"player_change_world"` | no | `player`, `from`, `to` |
-| `"player_respawn"` | no | `player`, `world`*, `at`* |
+| `"player_respawn"` | no | `player`, `world`*, `at`*, `yaw`*, `pitch`*, `kind`, `missing`, `ends` |
 | `"player_death"` | no | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | yes | `player`?, `command`*, `rcon`? |

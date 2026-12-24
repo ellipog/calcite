@@ -159,6 +159,11 @@ En spelare återuppstår.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Världen spelaren återuppstår i. |
 | `at` | `vec3` | ja | Var spelaren återuppstår. |
+| `yaw` | `f32` | ja | Åt vilket håll de kommer att titta. Sedan 1.21. |
+| `pitch` | `f32` | ja | Hur långt upp eller ner. Sedan 1.21. |
+| `kind` | `str` | nej | Vad de kommer tillbaka vid: `bed`, `anchor`, `forced` för en plats som ett kommando eller en plugin gav dem, eller `world`. Sedan 1.21. |
+| `missing` | `bool` | nej | Om deras säng eller ankare är borta. Sedan 1.21. |
+| `ends` | `bool` | nej | Om de kommer från eftertexterna i End och inte från döden. Sedan 1.21. |
 
 ## player_chat
 

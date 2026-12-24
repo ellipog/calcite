@@ -159,6 +159,11 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
+| `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.21 起。 |
+| `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.21 起。 |
+| `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.21 起。 |
+| `missing` | `bool` | 否 | 玩家的床或重生锚是否已不存在。自 1.21 起。 |
+| `ends` | `bool` | 否 | 是否来自末地的片尾字幕，而不是死亡。自 1.21 起。 |
 
 ## player_chat
 

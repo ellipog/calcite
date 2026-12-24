@@ -159,6 +159,11 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `world` | [`handle:world`](README.md#handles) | はい | プレイヤーがリスポーンするワールド。 |
 | `at` | `vec3` | はい | プレイヤーのリスポーン位置。 |
+| `yaw` | `f32` | はい | 向く方向。1.21 から。 |
+| `pitch` | `f32` | はい | 上下の向き。1.21 から。 |
+| `kind` | `str` | いいえ | どこにリスポーンするか。`bed`、`anchor`、コマンドやプラグインが決めた場所の `forced`、または `world`。1.21 から。 |
+| `missing` | `bool` | いいえ | ベッドやリスポーンアンカーがなくなっているかどうか。1.21 から。 |
+| `ends` | `bool` | いいえ | 死んだのではなく、エンドのエンドロールから来たかどうか。1.21 から。 |
 
 ## player_chat
 

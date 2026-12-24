@@ -159,6 +159,11 @@ Un jugador está reapareciendo.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que reaparece el jugador. |
 | `at` | `vec3` | sí | La posición de reaparición del jugador. |
+| `yaw` | `f32` | sí | Hacia dónde mirará. Desde la 1.21. |
+| `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo. Desde la 1.21. |
+| `kind` | `str` | no | Dónde reaparece: `bed`, `anchor`, `forced` para un lugar que le dio un comando o un plugin, o `world`. Desde la 1.21. |
+| `missing` | `bool` | no | Si su cama o su nexo ya no está. Desde la 1.21. |
+| `ends` | `bool` | no | Si viene de los créditos del End y no de morir. Desde la 1.21. |
 
 ## player_chat
 
