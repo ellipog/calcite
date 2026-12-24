@@ -100,6 +100,9 @@ pub const SEEK_RAIDER: i32 = 20
 /// A shulker's on a team, `ShulkerDefenseAttackGoal`: the `Enemy` mobs it sees in its own search
 /// area (CAL-517).
 pub const SEEK_SHULKER_DEFENSE: i32 = 21
+/// What a plugin's `NearestAttackableTargetGoal` is after: the mobs of `Nearest.kinds`, every one where
+/// there are none, and players where `players_too` (CAL-2839).
+pub const SEEK_KINDS: i32 = 22
 
 /// A fox's own goals, `Goal.Fox`, by kind (CAL-201): `FaceplantGoal`, `StalkPreyGoal`,
 /// `FoxPounceGoal`, `SeekShelterGoal`, `SleepGoal`, `FoxStrollThroughVillageGoal`,
@@ -756,6 +759,8 @@ pub struct GoalSeen {
     pub flags: u32
     pub running: bool
     pub held: i32? = none
+    /// Whether it's one of those that choose whom the mob is after.
+    pub targets: bool = false
 }
 
 /// A goal plugins take out of a mob type's, by its class's name, where its type adds it at
@@ -780,6 +785,18 @@ pub struct GoalAdded {
     pub priority: i32
     pub flags: u32
     pub every_tick: bool
+}
+
+/// One of Minecraft's own goals as a plugin made it for a single mob (CAL-2839), `world.made_goals`: the
+/// controls it takes, and whether it ticks every tick.
+pub struct MadeGoal {
+    pub flags: u32
+    pub every_tick: bool
+    pub goal: Goal
+    /// Whether it looks among other mobs, which its mob then has to be told of.
+    pub looks_about: bool = false
+    /// Whether its mob's paths go through water from now on, as `FloatGoal`'s constructor has them.
+    pub floats: bool = false
 }
 
 /// What plugins change of one of a mob type's selectors as its goals are added (CAL-1853): the
@@ -943,6 +960,9 @@ pub struct Targeting {
 /// its tries it looks, `randomInterval`, already halved; the target it found, by ID; and its
 /// `TargetGoal`'s.
 pub struct Nearest {
+    /// The kinds of mobs it's after where `seek` is `SEEK_KINDS`, and whether players are too.
+    pub kinds: Shared<List<i32>>? = none
+    pub players_too: bool = false
     /// Only what isn't tame, as a llama's of wolves, `LlamaAttackWolfGoal` (CAL-201).
     pub wild: bool = false
     pub seek: i32
@@ -1458,6 +1478,8 @@ pub struct LookAtPlayer {
     /// Whether it's a merchant's `LookAtTradingPlayerGoal`, used only while it trades, at the
     /// player it trades with (CAL-319).
     pub trading: bool = false
+    /// The kinds of mobs it looks at where `of` is `LOOK_KINDS`.
+    pub kinds: Shared<List<i32>>? = none
 }
 
 /// What a `LookAtPlayerGoal` looks at, `LookAtPlayer.of`.
@@ -1466,6 +1488,8 @@ pub const LOOK_GUARDIANS: i32 = 1
 pub const LOOK_MOBS: i32 = 2
 /// A strider's of `Strider.class` (CAL-392).
 pub const LOOK_STRIDERS: i32 = 3
+/// A plugin's of the mobs of `LookAtPlayer.kinds` (CAL-2839).
+pub const LOOK_KINDS: i32 = 4
 
 /// `RandomStrollGoal`'s, and `WaterAvoidingRandomStrollGoal`'s where `water_avoiding`: where it's
 /// going and how fast; one in how many full ticks it starts, `interval`; whether it's told to,
@@ -1618,6 +1642,10 @@ pub struct Wrapped {
     pub pin1: i32 = -1
     /// Whether a plugin took it out of this one mob (CAL-2835).
     pub aside: bool = false
+    /// The number of one that a plugin made and gave this one mob, 0 for any other (CAL-2839).
+    pub made: i32 = 0
+    /// The plugin that did.
+    pub made_by: String = String()
     pub goal: Box<Goal>?
 }
 
@@ -1705,6 +1733,8 @@ pub struct GoalSelector {
     // Cached check for standard unedited slime selectors: 0 = unknown, 1 = plain slime goals,
     // 2 = plain slime targets, 3 = not plain.
     plain_slime_cache: u8 = 0u8
+    /// Whether a goal a plugin made looks among other mobs, whatever its mob's kind does (CAL-2839).
+    pub looks_about: bool = false
 }
 
 /// `Goal.reducedTickDelay`: half, rounded up, as a goal that doesn't tick every tick counts.
@@ -2485,10 +2515,39 @@ impl GoalSelector {
         return none
     }
 
+    /// One of Minecraft's own goals that a plugin made, added to this one mob's as the plugin's number
+    /// `made` (CAL-2839), the plugin being `by`, `addGoal`. The server runs it as any other, also once the plugin stops.
+    pub fn add_made(mut self, made: i32, by: String, priority: i32, flags: u32, every_tick: bool, goal: own Goal) {
+        // Those taken out before and stopped since.
+        var i: usize = 0
+        while i < self.entries.len() {
+            if self.entries[i].made != 0 and self.entries[i].aside and not self.running(i) and self.entries[i].goal != none {
+                self.remove_at(i)
+            } else {
+                i += 1
+            }
+        }
+        self.plain_slime_cache = 0u8
+        self.maybe_kinds |= goal_kind_bit(goal)
+        self.entries.push(Wrapped { priority: priority, flags: flags & 15u32, every_tick: every_tick, made: made, made_by: by.copy(), goal: some(Box<Goal>(goal)) })
+        self.rebuild_masks()
+    }
+
+    // The goal the plugin `by` made as `made` taken out, which stops at its next full tick where it runs.
+    fn drop_made(mut self, made: i32, by: String) {
+        for i in 0..self.entries.len() {
+            if self.entries[i].made != made or self.entries[i].made_by != by { continue }
+            self.entries[i].aside = true
+            self.entries[i].flags |= FLAG_REMOVED
+            self.disabled |= FLAG_REMOVED
+        }
+    }
+
     /// A goal that a plugin runs by itself, `goal`, added where it isn't there yet, and whether it
     /// wants to run (CAL-2835). It has its controls at once where they're free or another such goal
-    /// of a greater priority number has them, else as the mob's own goals next start.
-    pub fn hold(mut self, goal: HeldGoal, priority: i32, flags: u32) {
+    /// of a greater priority number has them, else as the mob's own goals next start. A `firm` one no
+    /// other may interrupt.
+    pub fn hold(mut self, goal: HeldGoal, priority: i32, flags: u32, firm: bool = false) {
         let wants = goal.wants
         let at = self.held_at(goal.id, goal.by) ?? self.entries.len()
         if at == self.entries.len() {
@@ -2497,6 +2556,8 @@ impl GoalSelector {
         } else if let b = mut self.entries[at].goal {
             b.value = Goal.Held(goal.copy())
         }
+        // One no other may interrupt, `isInterruptable`.
+        self.entries[at].interruptable = not firm
         if not wants {
             if self.running(at) {
                 self.set_running(at, false)
@@ -2526,6 +2587,7 @@ impl GoalSelector {
     /// The goal that the plugin `by` holds as `id` taken out.
     pub fn let_go(mut self, id: i32, by: String) {
         if let at = self.held_at(id, by) { self.remove_at(at) }
+        if id != 0 { self.drop_made(id, by) }
     }
 
     /// Every goal taken out that the plugin `by` held as it was loaded for the `epoch`th time.
@@ -2542,9 +2604,10 @@ impl GoalSelector {
 
     /// Its own goals of the name `name`, or of any, that take one of the controls `flags`, or whatever
     /// they take for 0, taken out of this one mob for good (CAL-2835): each stops at its next full tick.
-    pub fn put_aside(mut self, species: i32, namer: fn(i32, Goal) -> str, name: String?, flags: u32) {
+    pub fn put_aside(mut self, species: i32, namer: fn(i32, Goal) -> str, name: String?, flags: u32, priority: i32? = none) {
         for i in 0..self.entries.len() {
             if flags != 0 and self.entries[i].flags & flags == 0 { continue }
+            if let at = priority { if at != self.entries[i].priority { continue } }
             let is_one = if let b = self.entries[i].goal {
                 match b.value {
                     Goal.Plugin(_) | Goal.Held(_) => false,
@@ -2566,7 +2629,9 @@ impl GoalSelector {
             let b = e.goal else continue
             var held: i32? = none
             if let Goal.Held(h) = b.value { held = some(h.id) }
-            out.push(GoalSeen { name: String(if held == none { namer(species, b.value) } else { "" }), priority: e.priority, flags: e.flags & 15u32, running: e.running, held: held })
+            let name = if held == none { namer(species, b.value) } else { "" }
+            if e.made != 0 { held = some(e.made) }
+            out.push(GoalSeen { name: String(name), priority: e.priority, flags: e.flags & 15u32, running: e.running, held: held })
         }
         return out
     }

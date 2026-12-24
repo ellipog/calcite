@@ -1,7 +1,7 @@
 module jrt.mob_goals
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{GOAL_KEY, GOAL_STORE, GOAL_TYPE, HELD_GOAL, PAPER_GOAL, PAPER_MOB_GOALS, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{GOAL_KEY, GOAL_STORE, GOAL_TYPE, HELD_GOAL, MINECRAFT_GOAL, PAPER_GOAL, PAPER_MOB_GOALS, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.component.{each}
 import jrt.entities.{here}
 import jrt.entity_host.{act, look}
@@ -33,13 +33,19 @@ const WANTS: i32 = 1
 const RUNS: i32 = 2
 const ENDS: i32 = 3
 const OUT: i32 = 4
+/// One of Minecraft's own that the plugin made, which the server runs.
+const MADE: i32 = 5
 
-/// One of a mob's goals as the server lists it.
-struct Listed {
-    name: String
-    id: i32
-    controls: i32
-    is_running: bool
+/// One of a mob's goals as the server lists it: its name, where it's Minecraft's own, and its number,
+/// where a plugin added it.
+pub struct Listed {
+    pub name: String
+    pub id: i32
+    pub controls: i32
+    pub is_running: bool
+    pub priority: i32
+    /// Whether it's one of those that choose whom the mob is after.
+    pub targets: bool
 }
 
 //@ org/bukkit/Bukkit.getMobGoals()Lcom/destroystokyo/paper/entity/ai/MobGoals;
@@ -72,14 +78,28 @@ fn keep(vm: mut Vm, all: own List<Ref>) {
 // Tells the server how it is with a goal.
 fn say(vm: mut Vm, o: Ref, wants: bool, gone: bool) ! Thrown {
     let mob = vm.peek_r(o, MOB_AT)
+    let goal = vm.peek_r(o, GOAL_AT)
     let who = (try here(mut vm, mob)) else return
-    _ = act(mut vm.host, who, "goal", [
+    var with: List<(str, Tag)> = [
         ("id", Tag.Int(vm.peek_i(o, NUMBER))),
         ("priority", Tag.Int(vm.peek_i(o, PRIORITY))),
         ("controls", Tag.Int(vm.peek_i(o, CONTROLS))),
         ("wants", Tag.Byte(if wants { 1 } else { 0 })),
         ("gone", Tag.Byte(if gone { 1 } else { 0 })),
-    ])
+    ]
+    if wants and vm.is_a(goal, MINECRAFT_GOAL) and (try (vm.hooks.goal_gives_way)(mut vm, goal)) == 0 {
+        with.push(("firm", Tag.Byte(1)))
+    }
+    _ = act(mut vm.host, who, "goal", with)
+}
+
+// Has the server run one of Minecraft's own goals that the plugin made.
+fn say_made(vm: mut Vm, o: Ref, name: String, words: List<(str, Tag)>) -> bool ! Thrown {
+    let mob = vm.peek_r(o, MOB_AT)
+    let who = (try here(mut vm, mob)) else return true
+    var with: List<(str, Tag)> = [("id", Tag.Int(vm.peek_i(o, NUMBER))), ("priority", Tag.Int(vm.peek_i(o, PRIORITY))), ("name", Tag.String(name.copy()))]
+    for (word, value) in words { with.push((word, value.copy())) }
+    return act(mut vm.host, who, "goal", with) != none
 }
 
 // The bits of what goals take, in the order of `GoalType`. The last is one that takes nothing known.
@@ -100,6 +120,7 @@ pub fn add_goal(vm: mut Vm, _this: Ref, mob: Ref, priority: i32, goal: Ref) ! Th
     try vm.not_null(goal)
     let types = try (vm.hooks.goal_types)(mut vm, goal)
     let takes = try bits_of(mut vm, types)
+    let theirs = if let words_of = vm.made_goal { try words_of(mut vm, goal) } else { none }
     let o = vm.new_object(HELD_GOAL)
     vm.put_r(o, MOB_AT, mob)
     vm.put_r(o, GOAL_AT, goal)
@@ -115,6 +136,15 @@ pub fn add_goal(vm: mut Vm, _this: Ref, mob: Ref, priority: i32, goal: Ref) ! Th
     }
     all.push(o)
     keep(mut vm, all)
+    if let (name, words) = theirs {
+        vm.put_i(o, STATE, MADE)
+        if not (try say_made(mut vm, o, name, words)) {
+            vm.put_i(o, STATE, OUT)
+            drop_out(mut vm)
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the server can't give this mob a {name} like that")
+        }
+        return
+    }
     try say(mut vm, o, false, false)
 }
 
@@ -124,10 +154,19 @@ fn run_all(vm: mut Vm) {
     if all.is_empty() {
         return
     }
-    var asked: List<(Ref, List<Listed>)> = []
+    var asked: List<(Ref, List<Listed>, bool)> = []
     var some_gone = false
     for o in all {
         let mob = vm.peek_r(o, MOB_AT)
+        if vm.peek_i(o, STATE) == MADE {
+            // The server runs it, as long as its mob is there.
+            let there = if let ok(w) = here(mut vm, mob) { w != none } else { false }
+            if not there {
+                vm.put_i(o, STATE, OUT)
+                some_gone = true
+            }
+            continue
+        }
         var at = asked.position(|a| a.0 == mob)
         if at == none {
             let who: Uuid? = if let ok(w) = here(mut vm, mob) { w } else { none }
@@ -136,12 +175,18 @@ fn run_all(vm: mut Vm) {
                 some_gone = true
                 continue
             }
-            asked.push((mob, listed(mut vm, mob)))
+            let (goals, chooses) = said_of(mut vm, mob)
+            asked.push((mob, goals, chooses))
             at = some(asked.len() - 1)
         }
+
         let number = vm.peek_i(o, NUMBER)
         let turn = asked[at!].1.any(|g| g.id == number and g.is_running)
-        if let err(e) = run(mut vm, o, turn) {
+        // One of Paper's is asked every tick. Minecraft's own classes are asked every other, and tick then
+        // too, unless they want to every tick.
+        let goal = vm.peek_r(o, GOAL_AT)
+        let whole = asked[at!].2 or not vm.is_a(goal, MINECRAFT_GOAL)
+        if let err(e) = run(mut vm, o, turn, whole) {
             log_thrown(mut vm, "ERROR", String("Could not run a mob's goal"), e)
         }
     }
@@ -162,8 +207,8 @@ fn drop_out(vm: mut Vm) {
     keep(mut vm, left)
 }
 
-// A tick of one, whose turn it is or isn't.
-fn run(vm: mut Vm, o: Ref, turn: bool) ! Thrown {
+// A tick of one, whose turn it is or isn't, `whole` where goals start and stop in it.
+fn run(vm: mut Vm, o: Ref, turn: bool, whole: bool) ! Thrown {
     let goal = vm.peek_r(o, GOAL_AT)
     var state = vm.peek_i(o, STATE)
     if state == ENDS and not turn {
@@ -175,6 +220,12 @@ fn run(vm: mut Vm, o: Ref, turn: bool) ! Thrown {
         vm.put_i(o, STATE, IDLE)
         try (vm.hooks.stop_goal)(mut vm, goal)
         state = if vm.peek_i(o, STATE) == OUT { OUT } else { IDLE }
+    }
+    if not whole and not (state == WANTS and turn) {
+        if state == RUNS and (try (vm.hooks.goal_every_tick)(mut vm, goal)) != 0 {
+            try (vm.hooks.tick_goal)(mut vm, goal)
+        }
+        return
     }
     if state == WANTS and turn {
         vm.put_i(o, STATE, RUNS)
@@ -222,12 +273,18 @@ fn take_out(vm: mut Vm, which: List<Ref>) ! Thrown {
     drop_out(mut vm)
 }
 
-// The mob's goals, as the server has them.
-fn listed(vm: mut Vm, mob: Ref) -> List<Listed> {
-    let ok(found) = here(mut vm, mob) else return []
-    let who = found else return []
+/// The mob's goals, as the server has them.
+pub fn listed(vm: mut Vm, mob: Ref) -> List<Listed> {
+    return said_of(mut vm, mob).0
+}
+
+// Its goals, and whether they start and stop in its next turn.
+fn said_of(vm: mut Vm, mob: Ref) -> (List<Listed>, bool) {
+    let ok(found) = here(mut vm, mob) else return ([], false)
+    let who = found else return ([], false)
     let said = look(vm.host, who, "get_goals", []) ?? Tag.End
-    let Tag.List(all) = said.get("goals") ?? Tag.End else return []
+    let chooses = ((said.get("chooses") ?? Tag.End).as_int() ?? 1) != 0
+    let Tag.List(all) = said.get("goals") ?? Tag.End else return ([], chooses)
     var out: List<Listed> = []
     for g in all {
         out.push(Listed {
@@ -235,9 +292,43 @@ fn listed(vm: mut Vm, mob: Ref) -> List<Listed> {
             id: i32.wrap((g.get("id") ?? Tag.End).as_int() ?? -1),
             controls: i32.wrap((g.get("controls") ?? Tag.End).as_int() ?? 0),
             is_running: ((g.get("running") ?? Tag.End).as_int() ?? 0) != 0,
+            priority: i32.wrap((g.get("priority") ?? Tag.End).as_int() ?? 0),
+            targets: ((g.get("targets") ?? Tag.End).as_int() ?? 0) != 0,
+        })
+    }
+    return (out, chooses)
+}
+
+/// A goal this plugin gave a mob: the goal, its number, its priority, what it takes and whether it runs.
+pub struct Given {
+    pub goal: Ref
+    pub id: i32
+    pub priority: i32
+    pub controls: i32
+    pub is_running: bool
+}
+
+/// Those this plugin gave `mob`, of which `there` is what `listed` says.
+pub fn given_to(vm: mut Vm, mob: Ref, there: List<Listed>) -> List<Given> {
+    var out: List<Given> = []
+    for o in held(mut vm) {
+        if vm.peek_r(o, MOB_AT) != mob or vm.peek_i(o, STATE) == OUT { continue }
+        let number = vm.peek_i(o, NUMBER)
+        out.push(Given {
+            goal: vm.peek_r(o, GOAL_AT),
+            id: number,
+            priority: vm.peek_i(o, PRIORITY),
+            controls: vm.peek_i(o, CONTROLS),
+            is_running: if vm.peek_i(o, STATE) == MADE { there.any(|g| g.id == number and g.is_running) } else { vm.peek_i(o, STATE) == RUNS },
         })
     }
     return out
+}
+
+/// Takes one of the server's own out of a mob, by its name and priority.
+pub fn take_out_own(vm: mut Vm, mob: Ref, name: String, priority: i32) ! Thrown {
+    let who = (try here(mut vm, mob)) else return
+    _ = act(mut vm.host, who, "goals_out", [("name", Tag.String(name.copy())), ("priority", Tag.Int(priority))])
 }
 
 /// A mob's goal as plugins are given it: its object, its key, what it takes, and whether it runs.
@@ -255,8 +346,9 @@ fn seen(vm: mut Vm, mob: Ref) -> List<Seen> ! Thrown {
     try vm.not_null(mob)
     let mine = held(mut vm)
     var out: List<Seen> = []
-    for g in listed(mut vm, mob) {
-        if not g.name.is_empty() {
+    let there = listed(mut vm, mob)
+    for g in there {
+        if not g.name.is_empty() and not mine.any(|o| vm.peek_i(o, NUMBER) == g.id) {
             let name = bukkit_name(vm, g.name.copy(), mob)
             let key = vanilla_key(mut vm, name)
             let o = vm.new_object(PAPER_GOAL)
@@ -269,7 +361,9 @@ fn seen(vm: mut Vm, mob: Ref) -> List<Seen> ! Thrown {
         if vm.peek_r(o, MOB_AT) == mob and vm.peek_i(o, STATE) != OUT {
             let goal = vm.peek_r(o, GOAL_AT)
             let key = try (vm.hooks.goal_key)(mut vm, goal)
-            out.push(Seen { goal: goal, key: key, controls: vm.peek_i(o, CONTROLS), is_running: vm.peek_i(o, STATE) == RUNS, name: String(), held: o })
+            let number = vm.peek_i(o, NUMBER)
+            let runs = if vm.peek_i(o, STATE) == MADE { there.any(|g| g.id == number and g.is_running) } else { vm.peek_i(o, STATE) == RUNS }
+            out.push(Seen { goal: goal, key: key, controls: vm.peek_i(o, CONTROLS), is_running: runs, name: String(), held: o })
         }
     }
     return out

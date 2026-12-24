@@ -488,6 +488,7 @@ import world.inventory.{EnderChest, Inventory, MENU_SLOTS, equipment_names, kept
 import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by, result as crafted, wanted as wanted_craft}
 import world.brain_dump.{Names, brain_dump, held_ids}
+import world.made_goals.{made_goal}
 import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, HeldGoal, PluginGoal, sees as line_of_sight}
 import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, MobAct, dye_name}
@@ -10754,6 +10755,10 @@ fn spawn_reason(why: str) -> u32 {
 }
 
 // The string `key` holds in `m`, where it holds one.
+fn double_field(m: JavaHashMap<String, Tag>, key: str, default: f64) -> f64 {
+    return if let v = m.find(key) { v.number_double() ?? default } else { default }
+}
+
 fn text_field(m: JavaHashMap<String, Tag>, key: str) -> String? {
     if not m.contains(key) {
         return none
@@ -50172,9 +50177,14 @@ impl Network {
                     "target" => MobOrder.Target(if let to = self.handled_in(m, "to") { some(self.picked_id(to)) } else { none }),
                     "look" => if let (x, y, z) = point_field(m, "at") { MobOrder.LookAt(x, y, z) } else { return refused },
                     "attack" => if let to = self.handled_in(m, "to") { MobOrder.Attack(self.picked_id(to)) } else { return refused },
-                    _ => if let (x, y, z) = point_field(m, "to") { MobOrder.Navigate(x, y, z, f64(float_field(m, "speed", 1.0f32))) } else { MobOrder.Stop },
+                    _ => if let (x, y, z) = point_field(m, "to") { MobOrder.Navigate(x, y, z, double_field(m, "speed", 1.0)) } else { MobOrder.Stop },
                 }
-                self.plugin_mob_follows(d, id, order)
+                let goes = self.plugin_mob_follows(d, id, order)
+                if let MobOrder.Navigate(_, _, _, _) = order {
+                    var out = JavaHashMap<String, Tag>()
+                    out.insert(String("goes"), Tag.Byte(if goes { 1 } else { 0 }))
+                    return LiveAnswer.Done(Tag.Compound(out))
+                }
                 if let MobOrder.LookAt(x, y, z) = order {
                     if m.contains("turn") or m.contains("tilt") {
                         var all = self.take_entities(d)
@@ -50188,17 +50198,32 @@ impl Network {
                 }
                 return done
             },
+            // Moved by `by`, as far as what's in its way lets it.
+            "move" => {
+                let Picked.Entity(_, id) = picked else return refused
+                let (dx, dy, dz) = point_field(m, "by") else return refused
+                if not (dx.is_finite() and dy.is_finite() and dz.is_finite()) { return refused }
+                self.plugin_mob_moved(d, id, dx, dy, dz)
+                return done
+            },
             // The place a plugin keeps among a mob's goals for one that it runs itself, or the end of it.
             "goal" => {
                 let Picked.Entity(_, id) = picked else return refused
-                if not m.contains("id") { return refused }
+                if int_or(m, "id", 0) == 0 { return refused }
+                // One of Minecraft's own, which the server runs.
+                let own_goal = if let name = text_field(m, "name") { made_goal(name, m) } else { none }
+                if m.contains("name") and own_goal == none { return refused }
                 let epoch = self.named_epoch(plugin) ?? 0
-                if not self.goal_holders.any(|h| h.0 == plugin and h.1 == epoch) { self.goal_holders.push((plugin.copy(), epoch)) }
+                if own_goal == none and not self.goal_holders.any(|h| h.0 == plugin and h.1 == epoch) { self.goal_holders.push((plugin.copy(), epoch)) }
                 var all = self.take_entities(d)
                 if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
                     var mob = lent
-                    let goal = HeldGoal { id: int_or(m, "id", 0), wants: int_or(m, "wants", 0) != 0, by: plugin.copy(), epoch: epoch }
-                    mob.hold_goal(goal, int_or(m, "priority", 0), u32.wrap(int_or(m, "controls", 0)), int_or(m, "gone", 0) != 0)
+                    if let made = own_goal {
+                        mob.add_made_goal(int_or(m, "id", 0), plugin, int_or(m, "priority", 0), made)
+                    } else {
+                        let goal = HeldGoal { id: int_or(m, "id", 0), wants: int_or(m, "wants", 0) != 0, by: plugin.copy(), epoch: epoch }
+                        mob.hold_goal(goal, int_or(m, "priority", 0), u32.wrap(int_or(m, "controls", 0)), int_or(m, "gone", 0) != 0, int_or(m, "firm", 0) != 0)
+                    }
                     all.list.give_back_mob(mob)
                 }
                 self.put_entities(d, all)
@@ -50209,7 +50234,7 @@ impl Network {
                 var all = self.take_entities(d)
                 if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
                     var mob = lent
-                    mob.put_goals_aside(edit_name, text_field(m, "name"), u32.wrap(int_or(m, "controls", 0)))
+                    mob.put_goals_aside(edit_name, text_field(m, "name"), u32.wrap(int_or(m, "controls", 0)), if m.contains("priority") { some(int_or(m, "priority", 0)) } else { none })
                     all.list.give_back_mob(mob)
                 }
                 self.put_entities(d, all)
@@ -50302,7 +50327,7 @@ impl Network {
     }
 
     // Has the mob `id` do `order` at once, `Mob.follow_now`.
-    fn plugin_mob_follows(mut self, d: usize, id: i32, order: MobOrder) {
+    fn plugin_mob_follows(mut self, d: usize, id: i32, order: MobOrder) -> bool {
         var to: Follower? = none
         if let MobOrder.Target(some(other)) = order {
             if let u = self.uuid_with(d, other) {
@@ -50311,16 +50336,35 @@ impl Network {
                 self.put_entities(d, all)
             }
         }
-        let f = self.block_facts(d) else return
+        let f = self.block_facts(d) else return false
         self.prepare_moving(f)
-        let lf = self.living_facts.take() else return
+        let lf = self.living_facts.take() else return false
+        var goes = false
         if let m = self.movement.take() {
             var all = self.take_entities(d)
-            all.list.mob_follows(id, order, to, lf, f, m, self.levels[d], self.world.dims[d].min_y)
+            goes = all.list.mob_follows(id, order, to, lf, f, m, self.levels[d], self.world.dims[d].min_y)
             self.put_entities(d, all)
             self.movement = some(m)
         }
         self.living_facts = some(lf)
+        return goes
+    }
+
+    // `Entity.move` of a mob by dx, dy, dz, with what's in its way in it.
+    fn plugin_mob_moved(mut self, d: usize, id: i32, dx: f64, dy: f64, dz: f64) {
+        let f = self.block_facts(d) else return
+        let (lf, m, t) = self.lend_moving(f) else return
+        var all = self.take_entities(d)
+        if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
+            var mob = lent
+            var sounds: List<EntitySound> = []
+            mob.shift(lf, f, m, t, self.levels[d], dx, dy, dz, mut sounds)
+            all.list.give_back_mob(mob)
+        }
+        self.put_entities(d, all)
+        self.living_facts = some(lf)
+        self.movement = some(m)
+        self.item_facts = some(t)
     }
 
     // `get_path`: the path a mob is on, or the one it would find to `to`.
@@ -50502,11 +50546,14 @@ impl Network {
                 one.insert(String("priority"), Tag.Int(g.priority))
                 one.insert(String("controls"), Tag.Int(i32.wrap(g.flags)))
                 one.insert(String("running"), Tag.Byte(if g.running { 1 } else { 0 }))
+                one.insert(String("targets"), Tag.Byte(if g.targets { 1 } else { 0 }))
                 all.push(Tag.Compound(one))
             }
         }
         var out = JavaHashMap<String, Tag>()
         out.insert(String("goals"), Tag.List(all))
+        // Whether its goals start and stop in its next turn, which they do in every other one.
+        if es.list.is_mob(id) { out.insert(String("chooses"), Tag.Byte(if es.list.mob(id).goals_start_next() { 1 } else { 0 })) }
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
