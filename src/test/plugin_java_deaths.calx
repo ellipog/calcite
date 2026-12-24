@@ -1,0 +1,336 @@
+/// Deaths a converted plugin changes or takes back, on a live server (CAL-2835). A player's: what
+/// everyone and their screen are told, what drops, what they keep, how they come back, and that nothing
+/// of it happened where it's cancelled. A mob's, of a command, of a hit and in its own turn: what drops,
+/// and that it lives on where that's cancelled. And totems of undying, of players and mobs: one that
+/// isn't let work, and a life that's saved without one. Bob sees what everyone is told.
+module test.plugin_java_deaths
+
+import protocol.play.{ClientboundPlayerCombatKill, PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, chunks_received, named, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// What the plugin does with the next deaths, each by a command of its name.
+const WAYS: [str; 11] = ["nothing", "stays", "stayshurt", "says", "quiet", "screen", "keeps", "keepsone", "loses", "drops", "turns"]
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "nothing"
+on PlayerDeathEvent
+  log "died", e.getPlayer().getName(), e.getDrops().size(), e.getDroppedExp(), e.getKeepInventory(), e.getKeepLevel(), e.getReviveHealth(), e.getDeathMessage()
+  if way.equals("stays")
+    e.setCancelled(true)
+  end
+  if way.equals("stayshurt")
+    e.setReviveHealth(7.0)
+    e.setCancelled(true)
+  end
+  if way.equals("says")
+    e.setDeathMessage("Ann is no more")
+  end
+  if way.equals("quiet")
+    e.setDeathMessage(null)
+  end
+  if way.equals("screen")
+    e.deathScreenMessageOverride(Component.text("Try again"))
+  end
+  if way.equals("keeps")
+    e.setKeepInventory(true)
+    e.getDrops().clear()
+    e.setKeepLevel(true)
+    e.setDroppedExp(0)
+  end
+  if way.equals("keepsone")
+    e.getItemsToKeep().add(e.getDrops().get(0))
+    e.getDrops().clear()
+    e.getDrops().add(new ItemStack(Material.APPLE, 2))
+    e.setNewLevel(4)
+    e.setDroppedExp(0)
+  end
+  if way.equals("loses")
+    e.setKeepInventory(false)
+    e.setKeepLevel(false)
+  end
+on EntityDeathEvent
+  if e.getEntityType().equals(EntityType.PLAYER)
+    log "any", e.getEntity().getName()
+  else
+    log "mob", e.getEntityType(), e.getDroppedExp(), e.getReviveHealth(), e.getEntity().getHealth()
+    if way.equals("stays")
+      e.setCancelled(true)
+    end
+    if way.equals("stayshurt")
+      e.setReviveHealth(5.0)
+      e.setCancelled(true)
+    end
+    if way.equals("drops")
+      e.getDrops().clear()
+      e.getDrops().add(new ItemStack(Material.APPLE, 2))
+      e.setDroppedExp(0)
+    end
+  end
+on EntityResurrectEvent
+  log "totem", e.getEntityType(), e.getHand(), e.isCancelled()
+  if way.equals("turns")
+    e.setCancelled(false)
+  end
+  if way.equals("nothing")
+    if e.getEntity().getScoreboardTags().contains("doomed")
+      e.setCancelled(true)
+    end
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    bob: usize
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for line in lines { self.s.rig.console(line) }
+    }
+
+    /// What the plugin logs in the two ticks after `line` ran on the console.
+    fn heard(mut self, line: String) -> List<String> {
+        self.s.listen()
+        self.s.log.clear()
+        _ = self.s.sent(self.ann)
+        _ = self.s.sent(self.bob)
+        self.s.rig.console(line)
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        assert(self.s.faults.is_empty(), "{line}: faults: {self.s.faults}")
+        return self.s.log.map(|l| l.trim_prefix("[deaths] ").copy())
+    }
+
+    /// `line` has the plugin log exactly `want`, once it does what `way` says.
+    fn does(mut self, way: str, line: str, want: List<str>) {
+        self.s.rig.console(String(way))
+        let got = self.heard(String(line))
+        self.s.want(got == want.map(|w| String(w)), "{way}, {line}: {got}, not {want}")
+    }
+
+    /// The console's answer to `line` has `want` in it.
+    fn says(mut self, line: str, want: str) {
+        let there = answer(mut self.s.rig, String(line))
+        self.s.want(there.contains(want), "{line}: {there}, not {want}")
+    }
+
+    /// What was said in chat since, to Bob.
+    fn chat(mut self) -> String {
+        return self.s.told(self.bob).join(" ")
+    }
+
+    /// Ann's client was sent a death screen, with `want` on it, or none was.
+    fn screen(mut self, want: str?) {
+        var all = List<String>()
+        for (name, body) in self.s.sent(self.ann) {
+            if name != "player_combat_kill" { continue }
+            var r = Reader.new(body.copy())
+            all.push(ClientboundPlayerCombatKill.read(mut r)!.message.to_json())
+        }
+        if let words = want {
+            self.s.want(all.len() == 1 and all[0].contains(words), "Ann's screen: {all}, not {words}")
+        } else {
+            self.s.want(all.is_empty(), "no screen for Ann, but {all}")
+        }
+    }
+
+    /// The client `at` takes where it was put, and says that it has the chunks.
+    fn settle(mut self, at: usize) {
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(at)
+        self.s.rig.send(at, named("player_loaded", Writer.new()))
+        for _ in 0..3 {
+            self.s.rig.send(at, chunks_received())
+            self.s.rig.tick()
+        }
+    }
+
+    fn respawn(mut self) {
+        self.s.rig.send(self.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        let ann = self.ann
+        self.settle(ann)
+    }
+
+    /// Ann has three stones in their first slot and a sword in their second, and three levels.
+    fn dress(mut self) {
+        self.console(["kill @e[type=!player]", "clear Ann", "effect clear Ann", "item replace entity Ann hotbar.0 with stone 3", "item replace entity Ann hotbar.1 with iron_sword", "experience set Ann 0 points", "experience set Ann 3 levels"])
+        self.s.rig.tick_n(2)
+    }
+
+    /// How many of what's called `what` Ann carries.
+    fn carries(mut self, what: str, count: i32) {
+        let there = answer(mut self.s.rig, "clear Ann {what} 0")
+        let fine = if count == 0 { there.contains("No items") } else { there.contains("Found {count} ") }
+        self.s.want(fine, "Ann has {count} {what}: {there}")
+    }
+}
+
+fn players(h: mut Scene) {
+    // Cancelled, nothing of it happened.
+    h.dress()
+    h.does("stays", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    h.screen(none)
+    let said = h.chat()
+    h.s.want(said.is_empty(), "nobody's told: {said}")
+    h.says("data get entity Ann Health", ": 20.0f")
+    h.says("execute if entity @e[type=!player]", "failed")
+    h.says("scoreboard players get Ann deaths", "none is set")
+    h.carries("stone", 3)
+    h.does("stayshurt", "damage Ann 100 minecraft:generic", ["totem PLAYER null true", "died Ann 2 21 false false 20.0 Ann died", "any Ann"])
+    h.screen(none)
+    h.says("data get entity Ann Health", ": 7.0f")
+    h.says("experience query Ann levels", "3 experience levels")
+
+    // As it was, then with other words.
+    h.does("nothing", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    h.screen(some("death.attack.genericKill"))
+    let plain = h.chat()
+    h.s.want(plain.contains("death.attack.genericKill"), "all are told: {plain}")
+    h.says("execute if entity @e[type=item]", "count: 2")
+    h.says("scoreboard players get Ann deaths", "Ann has 1 ")
+    h.respawn()
+    h.carries("stone", 0)
+    h.says("experience query Ann levels", "0 experience levels")
+    h.dress()
+    h.does("says", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    h.screen(some("Ann is no more"))
+    let changed = h.chat()
+    h.s.want(changed.contains("Ann is no more") and not changed.contains("death.attack"), "all are told the plugin's: {changed}")
+    h.respawn()
+    h.dress()
+    h.does("quiet", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    let quiet = h.chat()
+    h.s.want(quiet.is_empty(), "nobody's told: {quiet}")
+    h.screen(some(""))
+    h.respawn()
+    h.dress()
+    h.does("screen", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    h.screen(some("Try again"))
+    let both = h.chat()
+    h.s.want(both.contains("death.attack.genericKill") and not both.contains("Try again"), "chat has the message still: {both}")
+    h.respawn()
+
+    // What they keep.
+    h.dress()
+    h.does("keeps", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    h.says("execute if entity @e[type=!player]", "failed")
+    h.respawn()
+    h.carries("stone", 3)
+    h.carries("iron_sword", 1)
+    h.says("experience query Ann levels", "3 experience levels")
+    h.dress()
+    h.does("keepsone", "kill Ann", ["died Ann 2 21 false false 20.0 Ann was killed", "any Ann"])
+    h.says("execute if entity @e[type=item]", "count: 1")
+    h.says("data get entity @e[type=item,limit=1] Item", "minecraft:apple")
+    h.respawn()
+    h.carries("stone", 3)
+    h.carries("iron_sword", 0)
+    h.says("experience query Ann levels", "4 experience levels")
+
+    // With the game rule on they keep all, but for a plugin that says otherwise.
+    h.console(["gamerule keep_inventory true"])
+    h.dress()
+    h.does("nothing", "kill Ann", ["died Ann 0 0 true true 20.0 Ann was killed", "any Ann"])
+    h.respawn()
+    h.carries("stone", 3)
+    h.does("loses", "kill Ann", ["died Ann 0 0 true true 20.0 Ann was killed", "any Ann"])
+    h.says("execute if entity @e[type=!player]", "failed")
+    h.respawn()
+    h.carries("stone", 0)
+    h.says("experience query Ann levels", "0 experience levels")
+    h.console(["gamerule keep_inventory false"])
+}
+
+fn mobs(h: mut Scene) {
+    // Of a command, of a hit, and of what hurts it in its own turn.
+    let zombie = "summon zombie 6 100 6 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"z\"],Health:9f\}"
+    h.dress()
+    h.console([String(zombie)])
+    h.s.rig.tick_n(2)
+    h.does("stayshurt", "kill @e[tag=z]", ["mob ZOMBIE 0 20.0 0.0"])
+    h.s.rig.tick_n(25)
+    h.says("data get entity @e[tag=z,limit=1] Health", ": 5.0f")
+    h.does("stays", "damage @e[tag=z,limit=1] 100 minecraft:player_attack by Ann", ["totem ZOMBIE null true", "mob ZOMBIE 5 20.0 0.0"])
+    h.s.rig.tick_n(25)
+    h.says("data get entity @e[tag=z,limit=1] Health", ": 20.0f")
+    h.says("execute if entity @e[type=item]", "failed")
+    h.says("execute if entity @e[type=experience_orb]", "failed")
+    h.does("stays", "effect give @e[tag=z] minecraft:poison 1 0", [])
+    h.does("drops", "damage @e[tag=z,limit=1] 100 minecraft:player_attack by Ann", ["totem ZOMBIE null true", "mob ZOMBIE 5 20.0 0.0"])
+    h.s.rig.tick_n(25)
+    h.says("execute if entity @e[tag=z]", "failed")
+    h.says("execute if entity @e[type=item]", "count: 1")
+    h.says("data get entity @e[type=item,limit=1] Item", "minecraft:apple")
+    h.says("execute if entity @e[type=experience_orb]", "failed")
+
+    // A cow that withers once, in its own turn, with one heart left of two.
+    h.console(["kill @e[type=!player]", "stayshurt"])
+    h.s.rig.tick_n(2)
+    let cow = "summon cow 6 100 6 \{NoAI:1b,Tags:[\"c\"],Health:1f,active_effects:[\{id:\"minecraft:wither\",amplifier:0,duration:41\}]\}"
+    let first = h.heard(String(cow))
+    h.s.rig.tick_n(25)
+    h.s.listen()
+    let all = h.s.log.map(|l| l.trim_prefix("[deaths] ").copy())
+    h.s.want(all.filter(|l| l.starts_with("mob COW")).len() == 1, "a cow that withers: {first} then {all}")
+    h.says("data get entity @e[tag=c,limit=1] Health", ": 5.0f")
+}
+
+fn totems(h: mut Scene) {
+    h.console(["kill @e[type=!player]"])
+    let holds = "equipment:\{offhand:\{id:\"minecraft:totem_of_undying\",count:1\}\},drop_chances:\{offhand:0f\}"
+    h.console(["summon zombie 6 100 6 \{NoAI:1b,Tags:[\"a\"],{holds}\}", "summon zombie 8 100 6 \{NoAI:1b,Tags:[\"b\",\"doomed\"],{holds}\}", "summon zombie 6 100 8 \{NoAI:1b,Tags:[\"d\"]\}"])
+    h.s.rig.tick_n(2)
+    h.does("nothing", "damage @e[tag=a,limit=1] 100 minecraft:generic", ["totem ZOMBIE OFF_HAND false"])
+    h.says("execute if entity @e[tag=a,nbt=\{equipment:\{offhand:\{\}\}\}]", "failed")
+    h.says("data get entity @e[tag=a,limit=1] active_effects", "minecraft:absorption")
+    h.does("nothing", "damage @e[tag=b,limit=1] 100 minecraft:generic", ["totem ZOMBIE OFF_HAND false", "mob ZOMBIE 0 20.0 0.0"])
+    h.s.rig.tick_n(25)
+    h.says("execute if entity @e[tag=b]", "failed")
+    h.does("turns", "damage @e[tag=d,limit=1] 100 minecraft:generic", ["totem ZOMBIE null true"])
+    h.says("data get entity @e[tag=d,limit=1] active_effects", "minecraft:absorption")
+    h.dress()
+    h.does("turns", "damage Ann 100 minecraft:generic", ["totem PLAYER null true"])
+    h.says("data get entity Ann active_effects", "minecraft:absorption")
+    h.screen(none)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Deaths.jar")
+    let ways = WAYS.map(|w| "command {w}\n  way = \"{w}\"\n").join("")
+    write(jar, plugin_jar("Deaths", "{PLUGIN}{ways}"))!
+    let told = convert(calx, [jar], join(plugins, "deaths.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy())
+    let bob = s.join("Bob")
+    let ann = s.join("Ann")
+    var h = Scene { s: s, ann: ann, bob: bob }
+    h.console(["gamerule respawn_radius 0", "gamerule natural_health_regeneration false", "gamerule spawn_mobs false", "gamemode survival @a", "difficulty easy", "time set midnight",
+        "scoreboard objectives add deaths deathCount", "fill -3 99 -3 15 99 15 stone", "fill -3 100 -3 15 106 15 air", "setworldspawn 0 100 0", "tp Ann 0.5 100 0.5 -90 0", "tp Bob 4.5 100 0.5 90 0"])
+    for at in [ann, bob] { h.settle(at) }
+    players(mut h)
+    mobs(mut h)
+    totems(mut h)
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
