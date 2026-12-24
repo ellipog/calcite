@@ -1251,7 +1251,7 @@ Um jogador está prestes a golpear com a própria mão uma entidade ao seu alcan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
-| `aimed` | `bool` | não | @@ to be translated Opcional. |
+| `aimed` | `bool` | não | Se é o golpe em si, e não um golpe em arco ou uma estocada que também atinge a entidade. Adicionado no Calcite 1.21. Opcional. |
 
 ## player_boxes_changed
 
@@ -1430,7 +1430,7 @@ Um jogador está prestes a tosquiar uma criatura. Cancelar deixa a criatura e a 
 
 ## player_bed
 
-Um jogador está prestes a se deitar em uma cama ou sai de uma. Cancelar o primeiro o mantém de pé. O segundo não pode ser cancelado.
+Um jogador está prestes a se deitar em uma cama, tentou se deitar em uma que não serve, ou sai de uma. Cancelar o mantém de pé e, em uma cama que não serve, também evita a mensagem e a explosão. Sair da cama não pode ser cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1442,10 +1442,10 @@ Um jogador está prestes a se deitar em uma cama ou sai de uma. Cancelar o prime
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `pos` | `block_pos` | não | A cama. |
 | `what` | `str` | não | `enter` ou `leave`. |
-| `result` | `str` | não | Se ele dormiria: `ok`, `not_possible_now`, `not_safe`, `too_far_away` ou `obstructed`. Só `ok` pergunta: os outros já foram recusados. |
-| `allows` | `bool` | sim | @@ to be translated |
-| `explodes` | `bool` | sim | @@ to be translated Opcional. |
-| `message` | `text` | sim | @@ to be translated Opcional. |
+| `result` | `str` | não | Se ele dormiria: `ok`, `not_possible_now`, `not_possible_here`, `not_safe`, `too_far_away`, `obstructed` ou `explosion`. |
+| `allows` | `bool` | sim | Se ele se deita. True para `ok` e false para os outros, a menos que um manipulador mude isso. |
+| `explodes` | `bool` | sim | Se a cama explode, ou se uma cama de palha se quebra. Ausente onde não faria isso. Opcional. |
+| `message` | `text` | sim | O que ele fica sabendo sobre uma cama que não serve. Opcional. |
 
 ## player_hide
 
@@ -3109,7 +3109,7 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 ## entity_act
 
-@@ to be translated
+Uma criatura, um jogador ou outra entidade está prestes a fazer algo ou acabou de começar. `act` diz o quê, e o guia de eventos lista todos com o que os outros campos significam. Cancelar impede que aconteça.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3117,19 +3117,19 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
-| `act` | `str` | não | @@ to be translated |
-| `other` | [`handle:entity`](README.md#handles) | não | @@ to be translated Opcional. |
-| `at` | `vec3` | não | @@ to be translated Opcional. |
-| `word` | `str` | sim | @@ to be translated |
-| `amount` | `f64` | sim | @@ to be translated |
-| `was` | `f64` | não | @@ to be translated Opcional. |
-| `data` | `nbt` | sim | @@ to be translated Opcional. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está. |
+| `act` | `str` | não | O que ela faz, como `fall_in_love` ou `cast_spell`. |
+| `other` | [`handle:entity`](README.md#handles) | não | A outra entidade envolvida, como o jogador que a alimentou. Opcional. |
+| `at` | `vec3` | não | Onde, quando há um lugar. Opcional. |
+| `word` | `str` | sim | Uma palavra própria do que ela faz, como a nova profissão de um aldeão. Vazia quando não há nenhuma. |
+| `amount` | `f64` | sim | Um número próprio do que ela faz, como por quantos ticks. 0 quando não há nenhum. |
+| `was` | `f64` | não | Qual era o número antes, quando ele muda, como a raiva de um sentinela. Opcional. |
+| `data` | `nbt` | sim | O item, a troca ou o texto de que se trata, como é salvo. Opcional. |
 
 ## entity_go
 
-@@ to be translated
+Uma criatura está prestes a se mover. `act` diz como: `find_path`, `jump`, ou `wander`, `swim`, `chase` ou `turn` de um slime. Cancelar impede isso. As criaturas fazem isso o tempo todo, então escute só onde precisar.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3137,16 +3137,16 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
-| `act` | `str` | não | @@ to be translated |
-| `other` | [`handle:entity`](README.md#handles) | não | @@ to be translated Opcional. |
-| `at` | `vec3` | não | @@ to be translated Opcional. |
-| `amount` | `f64` | sim | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está. |
+| `act` | `str` | não | O que ela faz. |
+| `other` | [`handle:entity`](README.md#handles) | não | Quem ela persegue, para um caminho ou um slime. Opcional. |
+| `at` | `vec3` | não | Aonde um caminho leva. Opcional. |
+| `amount` | `f64` | sim | A direção para a qual um slime se vira, em graus. 0 para os outros. |
 
 ## player_statistic
 
-@@ to be translated
+Uma das estatísticas de um jogador subiu no último tick. Tempos e distâncias, que sobem o tempo todo, não o disparam. Cancelar desfaz isso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3154,15 +3154,15 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
-| `kind` | `str` | não | @@ to be translated |
-| `value` | `str` | não | @@ to be translated |
-| `was` | `i32` | não | @@ to be translated |
-| `now` | `i32` | não | @@ to be translated |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `kind` | `str` | não | O tipo de estatística, como `minecraft:mined` ou `minecraft:custom`. |
+| `value` | `str` | não | O que é contado, como `minecraft:stone` ou `minecraft:jump`. |
+| `was` | `i32` | não | Quantos eram. |
+| `now` | `i32` | não | Quantos são. |
 
 ## piglin_barter
 
-@@ to be translated
+Um piglin está prestes a jogar o que dá em um escambo. Ao cancelar, ele não dá nada, e o item que recebeu se perde.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3170,14 +3170,14 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
-| `item` | `item` | não | @@ to be translated |
-| `items` | `list:item` | sim | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | O piglin. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dele. |
+| `item` | `item` | não | O que ele recebeu. |
+| `items` | `list:item` | sim | O que ele dá em troca. |
 
 ## player_trade
 
-@@ to be translated
+Um jogador está prestes a pegar o que uma troca dá no menu de um mercador. Um clique com Shift dispara uma vez para cada troca. Cancelar deixa a troca e o que ele paga como estão.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3185,15 +3185,15 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
-| `merchant` | [`handle:entity`](README.md#handles) | não | @@ to be translated Opcional. |
-| `offer` | `nbt` | sim | @@ to be translated |
-| `gives_xp` | `bool` | sim | @@ to be translated |
-| `counts` | `bool` | sim | @@ to be translated |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `merchant` | [`handle:entity`](README.md#handles) | não | O aldeão ou o mercador ambulante. Ausente para um mercador criado por um plugin. Opcional. |
+| `offer` | `nbt` | sim | A troca, como um aldeão a salva. Alterá-la muda o que é pago, não o que é dado. |
+| `gives_xp` | `bool` | sim | Se dá experiência, também ao mercador. |
+| `counts` | `bool` | sim | Se a troca conta como usada. |
 
 ## player_spawn_set
 
-@@ to be translated
+O ponto de renascimento de um jogador está prestes a ser definido, por uma cama, uma âncora de renascimento ou `/spawnpoint`. Cancelar o deixa onde estava.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3201,19 +3201,19 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
-| `why` | `str` | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | sim | @@ to be translated |
-| `to` | `vec3` | sim | @@ to be translated |
-| `yaw` | `f32` | sim | @@ to be translated |
-| `pitch` | `f32` | sim | @@ to be translated |
-| `forced` | `bool` | sim | @@ to be translated |
-| `tells` | `bool` | sim | @@ to be translated |
-| `message` | `text` | sim | @@ to be translated |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `why` | `str` | não | O que o define: `bed`, `anchor` ou `command`. |
+| `world` | [`handle:world`](README.md#handles) | sim | O mundo em que fica. |
+| `to` | `vec3` | sim | O bloco. |
+| `yaw` | `f32` | sim | O yaw com que ele renasce. |
+| `pitch` | `f32` | sim | O pitch com que ele renasce. |
+| `forced` | `bool` | sim | Se ele renasce ali sem uma cama nem uma âncora. |
+| `tells` | `bool` | sim | Se ele é avisado. |
+| `message` | `text` | sim | O que ele fica sabendo. |
 
 ## vehicle_meet
 
-@@ to be translated
+Um barco ou um carrinho de mina bateu em uma entidade ou em um bloco no último tick, ou uma entidade bateu nele. Dispara em cada tick em que se tocam. Cancelar impede que os dois se empurrem no próximo tick e que uma criatura entre em um carrinho de mina. Não deixa um veículo atravessar um bloco.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3221,16 +3221,16 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
-| `other` | [`handle:entity`](README.md#handles) | não | @@ to be translated Opcional. |
-| `pos` | `block_pos` | não | @@ to be translated Opcional. |
-| `motion` | `vec3` | não | @@ to be translated Opcional. |
-| `boards` | `bool` | não | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | O barco ou o carrinho de mina. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dele. |
+| `other` | [`handle:entity`](README.md#handles) | não | A outra entidade, que pode ser um jogador. Opcional. |
+| `pos` | `block_pos` | não | O bloco, quando é um. Opcional. |
+| `motion` | `vec3` | não | Como ele se movia ao bater no bloco. Opcional. |
+| `boards` | `bool` | não | Se a outra entidade embarcaria. |
 
 ## mob_move
 
-@@ to be translated
+Uma criatura ou um suporte de armaduras se moveu ou se virou no último tick. Cancelar o põe de volta onde estava. Dispara a cada tick para cada criatura que se move, então escute só onde precisar.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3238,18 +3238,18 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
-| `from` | `vec3` | não | @@ to be translated |
-| `to` | `vec3` | sim | @@ to be translated |
-| `from_yaw` | `f32` | não | @@ to be translated |
-| `from_pitch` | `f32` | não | @@ to be translated |
-| `yaw` | `f32` | sim | @@ to be translated |
-| `pitch` | `f32` | sim | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o suporte de armaduras. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dela. |
+| `from` | `vec3` | não | Onde estava. |
+| `to` | `vec3` | sim | Onde está agora. |
+| `from_yaw` | `f32` | não | O yaw que tinha. |
+| `from_pitch` | `f32` | não | O pitch que tinha. |
+| `yaw` | `f32` | sim | O yaw que tem agora. |
+| `pitch` | `f32` | sim | O pitch que tem agora. |
 
 ## vehicle_tick
 
-@@ to be translated
+Um barco ou um carrinho de mina teve seu tick, tenha se movido ou não. Dispara a cada tick para cada um deles, então escute só onde precisar.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3257,12 +3257,12 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | O barco ou o carrinho de mina. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dele. |
 
 ## entity_track
 
-@@ to be translated
+Uma entidade chegou perto o bastante para um jogador vê-la, ou saiu da vista dele. Cancelar o primeiro a esconde dele, e o evento dispara de novo a cada tick em que ela está escondida. O segundo não pode ser cancelado e não dispara para uma entidade que não está mais no mundo.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3270,13 +3270,13 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `on` | `bool` | não | @@ to be translated |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+| `on` | `bool` | não | True quando ele está prestes a vê-la, false quando deixa de vê-la. |
 
 ## equipment_change
 
-@@ to be translated
+O que uma criatura, um suporte de armaduras ou um jogador segura ou veste mudou no último tick, ou chegou ao mundo com algo. O desgaste de um item também é uma mudança.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3284,13 +3284,13 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | @@ to be translated |
-| `world` | [`handle:world`](README.md#handles) | não | @@ to be translated |
-| `changes` | `nbt` | não | @@ to be translated |
+| `entity` | [`handle:entity`](README.md#handles) | não | De quem é, que pode ser um jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo dele. |
+| `changes` | `nbt` | não | Uma lista do que mudou. Cada um tem `slot`, como `mainhand` ou `chest`, o item `from` e o item `to`. Um item falta onde o espaço estava ou está vazio. |
 
 ## player_input
 
-@@ to be translated
+Um jogador pressionou ou soltou uma tecla de movimento. `player_state` ainda dá o que ele pressionava antes.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3298,12 +3298,12 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
-| `input` | `i32` | não | @@ to be translated |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `input` | `i32` | não | O que ele pressiona agora, um bit para cada: 1 frente, 2 trás, 4 esquerda, 8 direita, 16 pular, 32 agachar, 64 correr. |
 
 ## player_use_unknown
 
-@@ to be translated
+Um jogador clicou em uma entidade que o servidor não tem, como uma que um plugin só enviou em pacotes. Objetos virtuais disparam `virtual_interact` em vez disso.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3311,11 +3311,11 @@ O menu que um jogador tem aberto está prestes a fechar, com tudo ainda nos slot
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | não | @@ to be translated |
-| `entity_id` | `i32` | não | @@ to be translated |
-| `attack` | `bool` | não | @@ to be translated |
-| `hand` | [`enum:Hand`](types.md#hand) | não | @@ to be translated Opcional. |
-| `at` | `vec3` | não | @@ to be translated Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity_id` | `i32` | não | O número pelo qual o cliente dele a conhece. |
+| `attack` | `bool` | não | Se ele a golpeou em vez de usá-la. |
+| `hand` | [`enum:Hand`](types.md#hand) | não | A mão que ele usou. Ausente para um golpe. Opcional. |
+| `at` | `vec3` | não | Onde ele clicou, em relação à entidade. Ausente para um golpe. Opcional. |
 
 ## player_join_place
 

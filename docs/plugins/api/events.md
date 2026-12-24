@@ -1251,7 +1251,7 @@ A player is about to hit an entity in reach with their own hand: a mob, another 
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
-| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep or a stab that meets the entity. Added in Calcite 1.21. Optional. |
+| `aimed` | `bool` | no | Whether it's the hit itself, not a sweep or a stab that also reaches the entity. Added in Calcite 1.21. Optional. |
 
 ## player_boxes_changed
 
@@ -1430,7 +1430,7 @@ A player is about to shear a mob. Cancelling leaves the mob and the shears as th
 
 ## player_bed
 
-A player is about to lie down in a bed, wants to in one that won't do, or gets out of one. Cancelling the first keeps them up. Cancelling the second keeps back what they'd be told and an explosion. The last can't be cancelled.
+A player is about to lie down in a bed, tried to in one that won't do, or gets out of one. Cancelling keeps them up, and in a bed that won't do it also keeps back the message and the explosion. Getting out can't be cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1443,9 +1443,9 @@ A player is about to lie down in a bed, wants to in one that won't do, or gets o
 | `pos` | `block_pos` | no | The bed. |
 | `what` | `str` | no | `enter` or `leave`. |
 | `result` | `str` | no | Whether they'd sleep: `ok`, `not_possible_now`, `not_possible_here`, `not_safe`, `too_far_away`, `obstructed` or `explosion`. |
-| `allows` | `bool` | yes | Whether they get in: so for `ok`, and not for the others. |
-| `explodes` | `bool` | yes | Whether the bed explodes, or a straw bed breaks, where it does that here. Optional. |
-| `message` | `text` | yes | What they're told of a bed that won't do. Optional. |
+| `allows` | `bool` | yes | Whether they get in. True for `ok` and false for the others, unless a handler changes it. |
+| `explodes` | `bool` | yes | Whether the bed explodes, or a straw bed breaks. Missing where it wouldn't. Optional. |
+| `message` | `text` | yes | What they're told about a bed that won't do. Optional. |
 
 ## player_hide
 
@@ -3109,7 +3109,7 @@ The menu a player has open is about to close, with everything still in its slots
 
 ## entity_act
 
-An entity is about to do something by itself, or has just begun: `act` says what, and the table in the guide what the other fields are for each. Cancelling keeps it from it.
+A mob, a player or another entity is about to do something, or has just begun. `act` says what, and the events guide lists every act with what the other fields mean. Cancelling keeps it from happening.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3120,16 +3120,16 @@ An entity is about to do something by itself, or has just begun: `act` says what
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
 | `act` | `str` | no | What it does, such as `fall_in_love` or `cast_spell`. |
-| `other` | [`handle:entity`](README.md#handles) | no | Who else is in it: the player who fed it, whom it's after. Optional. |
-| `at` | `vec3` | no | Where, for one that has a place. Optional. |
-| `word` | `str` | yes | What it's about in a word, such as a villager's new profession. Empty for one without. |
-| `amount` | `f64` | yes | How much or how long. 0 for one without. |
-| `was` | `f64` | no | How much it was before, for a warden's anger and how far a pufferfish is blown up. Optional. |
-| `data` | `nbt` | yes | The item or the trade it's about, as it's saved. Optional. |
+| `other` | [`handle:entity`](README.md#handles) | no | The other entity in it, such as the player who fed it. Optional. |
+| `at` | `vec3` | no | Where, for an act that has a place. Optional. |
+| `word` | `str` | yes | A word the act has, such as a villager's new profession. Empty for one without. |
+| `amount` | `f64` | yes | A number the act has, such as for how many ticks. 0 for one without. |
+| `was` | `f64` | no | What the number was before, for an act that changes one, such as a warden's anger. Optional. |
+| `data` | `nbt` | yes | The item, trade or text the act is about, as it's saved. Optional. |
 
 ## entity_go
 
-An entity is about to get somewhere by itself: `act` says how, `find_path`, `jump`, or a slime's `wander`, `swim`, `chase` and `turn`. Cancelling keeps it from it. Mobs do this all the time, so only ask for it where you need it.
+A mob is about to get about. `act` says how: `find_path`, `jump`, or a slime's `wander`, `swim`, `chase` or `turn`. Cancelling keeps it from it. Mobs do this all the time, so only listen where you need it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3140,13 +3140,13 @@ An entity is about to get somewhere by itself: `act` says how, `find_path`, `jum
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `world` | [`handle:world`](README.md#handles) | no | The world it's in. |
 | `act` | `str` | no | What it does. |
-| `other` | [`handle:entity`](README.md#handles) | no | Whom it goes to, for a path and a slime's chase. Optional. |
+| `other` | [`handle:entity`](README.md#handles) | no | Whom it's after, for a path or a slime's chase. Optional. |
 | `at` | `vec3` | no | Where a path leads. Optional. |
-| `amount` | `f64` | yes | Where a slime turns to, in degrees. 0 for the others. |
+| `amount` | `f64` | yes | The direction a slime turns to, in degrees. 0 for the others. |
 
 ## player_statistic
 
-One of a player's statistics was counted up in their last tick, but for how long and how far they went, which go on all the time. Cancelling takes it back.
+One of a player's statistics went up in the last tick. Times and distances, which go up all the time, don't fire it. Cancelling takes it back.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3162,7 +3162,7 @@ One of a player's statistics was counted up in their last tick, but for how long
 
 ## piglin_barter
 
-A piglin is about to throw what it gives for an item it was given. Cancelling keeps it from giving anything, and the item is gone.
+A piglin is about to throw what it gives in a barter. Cancelling makes it give nothing, and the item it was given is gone.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3177,7 +3177,7 @@ A piglin is about to throw what it gives for an item it was given. Cancelling ke
 
 ## player_trade
 
-A player is about to take what a trade gives in a merchant's menu, asked for each time it's traded, also where they take it as often as they can pay for. Cancelling leaves the trade and what they pay as they are.
+A player is about to take what a trade gives in a merchant's menu. A shift-click fires it once for each time they trade. Cancelling leaves the trade and what they pay as they are.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3186,8 +3186,8 @@ A player is about to take what a trade gives in a merchant's menu, asked for eac
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `merchant` | [`handle:entity`](README.md#handles) | no | The villager or the wandering trader, left out where it's a plugin's own merchant. Optional. |
-| `offer` | `nbt` | yes | The trade, as a villager saves it. Another one in its place says what's taken in payment, not what's given. |
+| `merchant` | [`handle:entity`](README.md#handles) | no | The villager or the wandering trader. Missing for a merchant a plugin made. Optional. |
+| `offer` | `nbt` | yes | The trade, as a villager saves it. Changing it changes what's paid, not what's given. |
 | `gives_xp` | `bool` | yes | Whether it gives experience, to the merchant too. |
 | `counts` | `bool` | yes | Whether the trade counts as used. |
 
@@ -3213,7 +3213,7 @@ A player's spawn point is about to be set, by a bed, a respawn anchor or `/spawn
 
 ## vehicle_meet
 
-A boat or a minecart ran into an entity in the last tick, an entity ran into it, or it ran into a block. Asked in every tick they meet. Cancelling keeps the two from pushing each other in the next tick, and what a minecart would take in from boarding, which waits for the answer. A block can't be let through.
+A boat or a minecart ran into an entity or a block in the last tick, or an entity ran into it. It fires in every tick they touch. Cancelling keeps the two from pushing each other in the next tick, and a mob from getting into a minecart. It doesn't let a vehicle through a block.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3230,7 +3230,7 @@ A boat or a minecart ran into an entity in the last tick, an entity ran into it,
 
 ## mob_move
 
-A mob or an armor stand moved or turned in the last tick. Cancelling puts it back where it was. A plugin that listens to it hears of every mob that moves in every tick, so it costs time.
+A mob or an armor stand moved or turned in the last tick. Cancelling puts it back where it was. It fires in every tick for every mob that moves, so only listen where you need it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3249,7 +3249,7 @@ A mob or an armor stand moved or turned in the last tick. Cancelling puts it bac
 
 ## vehicle_tick
 
-A boat or a minecart was there in the last tick, whether it moved or not. A plugin that listens to it hears of every one in every tick.
+A boat or a minecart had its tick, whether it moved or not. It fires in every tick for every one, so only listen where you need it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3262,7 +3262,7 @@ A boat or a minecart was there in the last tick, whether it moved or not. A plug
 
 ## entity_track
 
-A player is about to see an entity, once it's near enough, or no longer sees it. Asked at the end of the tick, and again in each tick it's kept from them. Cancelling keeps it out of their sight. One they've lost sight of isn't cancellable, and an entity that's gone from the world isn't told of.
+An entity came near enough for a player to see it, or went out of their sight. Cancelling the first hides it from them, and it fires again in every tick it's hidden. The second can't be cancelled, and doesn't fire for an entity that's gone from the world.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3272,7 +3272,7 @@ A player is about to see an entity, once it's near enough, or no longer sees it.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player too. |
-| `on` | `bool` | no | Whether they come to see it, and not that they've lost sight of it. |
+| `on` | `bool` | no | True where they're about to see it, false where they no longer do. |
 
 ## equipment_change
 
@@ -3286,11 +3286,11 @@ What a mob, an armor stand or a player holds or wears changed in the last tick, 
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | Whose it is, a player too. |
 | `world` | [`handle:world`](README.md#handles) | no | Its world. |
-| `changes` | `nbt` | no | A list of what changed, each with `slot`, such as `mainhand` or `chest`, the item `from` and the item `to`. An empty slot's item is left out. |
+| `changes` | `nbt` | no | A list of what changed. Each has `slot`, such as `mainhand` or `chest`, the item `from` and the item `to`. An item is missing where the slot was or is empty. |
 
 ## player_input
 
-A player pressed or let go of a key they move with. What `player_state` says is still what they pressed before.
+A player pressed or let go of a movement key. `player_state` still gives what they pressed before.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3299,11 +3299,11 @@ A player pressed or let go of a key they move with. What `player_state` says is 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `input` | `i32` | no | What they press now, a bit each from the lowest: forward, backward, left, right, jump, sneak, sprint. |
+| `input` | `i32` | no | What they press now, one bit each: 1 forward, 2 backward, 4 left, 8 right, 16 jump, 32 sneak, 64 sprint. |
 
 ## player_use_unknown
 
-A player clicked an entity the server doesn't have, such as one a plugin only sent them in packets. A plugin's own objects are told of by `virtual_interact`.
+A player clicked an entity the server doesn't have, such as one a plugin only sent in packets. Virtual objects fire `virtual_interact` instead.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3313,9 +3313,9 @@ A player clicked an entity the server doesn't have, such as one a plugin only se
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity_id` | `i32` | no | The number their client knows it by. |
-| `attack` | `bool` | no | Whether they hit it, and didn't use it. |
-| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they used it with, left out for a hit. Optional. |
-| `at` | `vec3` | no | Where they clicked, from its place, left out for a hit. Optional. |
+| `attack` | `bool` | no | Whether they hit it instead of using it. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand they used it with. Missing for a hit. Optional. |
+| `at` | `vec3` | no | Where they clicked, relative to the entity. Missing for a hit. Optional. |
 
 ## player_join_place
 
