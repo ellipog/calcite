@@ -188,7 +188,7 @@ These are for any entity:
 | `state` | Changes what it's doing. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` and lightning's `visual_only`, 0 or 1, `no_physics` to go through blocks, a player until their next tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` and `stingers`, `velocity`, its motion as a list of three numbers, which a hit adds its push to where it's set in the hit's event, and the words under [States](#states). |
 | `swing` | Swings a hand. | `hand`. |
 | `event`, `animate`, `hurt_look` | Shows those who see it an entity event, an animation or the red tilt of being hurt. | `event`, `action` or `yaw`. |
-| `by_default` | Whether players see it whom no plugin showed or hid it from. | `on`, 0 or 1. |
+| `by_default` | Whether players see it whom no plugin showed or hid it from, which is saved with it. Gives `changed`, the UUIDs of the players whose sight of it that changed, in the order they joined. | `on`, 0 or 1. |
 | `target`, `attack` | Has a mob go after something, or hit it once. | `to`. Without it, `target` has the mob let go. |
 | `walk` | Has a mob walk somewhere. | `to` and `speed`. Without `to` it stops. |
 | `look` | Has a mob look somewhere. | `at`, and `turn` and `tilt`, how many degrees a tick it turns and how far it tilts its head at most. |
@@ -211,7 +211,7 @@ These are for players:
 | --- | --- | --- |
 | `kick` | Disconnects them. | `reason`. |
 | `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
-| `respawn` | Has them respawn if they're dead. | |
+| `respawn` | Has them respawn if they're dead, once the call is done. To have it during the call, `ask` first: that finds where and answers `world`, `at`, `yaw`, `pitch`, `kind` and `missing` as `player_respawn` has them, or `later` if it has to wait until the call is done. Then `go` has them there. Your own `player_respawn` handler isn't asked that way, only other plugins'. | `ask` or `go`. With `go` also `world`, `at`, `yaw` and `pitch`, to have them somewhere else. |
 | `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |
@@ -226,7 +226,7 @@ These are for players:
 | `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |
 | `commands` | Sends them their commands again. | |
-| `hide` | Hides a player or an entity from them, or shows it. | `uuid` and `on`. |
+| `hide` | Hides a player or an entity from them, or shows it. That lasts until the plugin goes, or until who's hidden leaves or is unloaded. With a name under `by` it counts for a plugin of that name, and stays when your plugin goes. Gives `changed`, whether that changed what they see. | `uuid`, `on` and maybe `by`. |
 | `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
 | `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |
 | `tab_text` | Sets the text above and below their tab list. | `header` and `footer`. |
@@ -291,7 +291,7 @@ And of a world, with `world_act`:
 | `get_poi` | The types of the points of interest around, `found`, and where each is, `at`. | `pos`, `of`, a list of type IDs, `radius` in blocks, at most 4096, and `taken`, 0 for those with room left and 1 for those somebody holds. |
 | `get_attributes` | `attributes`, the attributes that entities of a type start with, each with its base. | `of`, the type's ID. |
 | `get_burn` | How many `ticks` an item burns as a fuel, 0 for one that doesn't. A blast furnace or a smoker uses it up faster. | `item`, the item stack. |
-| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
 
 ### States
 

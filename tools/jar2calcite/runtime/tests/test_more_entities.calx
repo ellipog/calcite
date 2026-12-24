@@ -6,15 +6,20 @@ import jrt.attributes
 import jrt.attributes.{attribute_ref}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bodies.{tag_uuid}
-import jrt.classes.{CRAFT_SOUND, CRAFT_VILLAGER_CRAFT_PROFESSION, EFFECT, ENTITY_EFFECT, ENTITY_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, LOOK_ANCHOR, MATERIAL, NULL_POINTER_EXCEPTION, REPUTATION_TYPE, ZOMBIE}
+import jrt.classes.{CRAFT_SOUND, CRAFT_VILLAGER_CRAFT_PROFESSION, EFFECT, ENTITY, ENTITY_EFFECT, ENTITY_TYPE, ILLEGAL_ARGUMENT_EXCEPTION, LOOK_ANCHOR, MATERIAL, NULL_POINTER_EXCEPTION, REPUTATION_TYPE, ZOMBIE}
+import jrt.chunks
 import jrt.clicked_boxes
 import jrt.effects
 import jrt.entities
 import jrt.entity_host.{change_saved, put_entity}
+import jrt.entity_parts
 import jrt.entity_sounds
 import jrt.entity_values
 import jrt.enums_bukkit.{constant_name, known}
 import jrt.falling
+import jrt.game.{listed}
+import jrt.items.{stack_ref}
+import jrt.iterators.{array_items}
 import jrt.living
 import jrt.locations.{new_location}
 import jrt.object.{table_entries, text_of}
@@ -46,6 +51,9 @@ fn main() {
     shown_to_one()
     traders_offers()
     refused()
+    nothings()
+    aged()
+    dying()
     println("more entities: all passed")
 }
 
@@ -95,7 +103,9 @@ fn refused() {
     let err(too_little) = living.set_health(mut vm, villager, -1.0) else panic("too_little")
     said(mut vm, "Health value (-1.0) must be between 0 and 20.0. (attribute base value: 20.0)", too_little)
     let err(arrows) = player_state.set_stingers(mut vm, villager, -1) else panic("arrows")
-    said(mut vm, "New arrow amount must be non-negative", arrows)
+    said(mut vm, "New bee stinger amount must be >= 0", arrows)
+    let err(ticks) = traits.set_state_within(mut vm, "arrow_ticks 0 2147483647 Amount of ticks before next arrow removal must be non-negative", villager, -1) else panic("ticks")
+    said(mut vm, "Amount of ticks before next arrow removal must be non-negative", ticks)
     let err(null_job) = traders.set_profession(mut vm, villager, NULL) else panic("null_job")
     said(mut vm, "Profession cannot be null", null_job)
     let err(experience) = entity_values.set_saved_within(mut vm, "Xp i 0 2147483647 Experience (%) must be positive", villager, -1) else panic("experience")
@@ -122,11 +132,59 @@ fn refused() {
     let o = vm.caught(e)
     assert(vm.is_a(o, ILLEGAL_ARGUMENT_EXCEPTION) and vm.peek_r(o, MESSAGE) == NULL, "without words")
     // And takes these.
-    assert(not traits.can_use_slot(mut vm, villager, NULL)! and not entities.add_tag(mut vm, villager, NULL)!, "no slot and no tag")
+    assert(not traits.can_use_slot(mut vm, villager, NULL)!, "no slot")
+    assert(entities.add_tag(mut vm, villager, NULL)! and entities.remove_tag(mut vm, villager, NULL)! and entities.tags_on(mut vm, villager)!.is_empty(), "no tag")
     entity_values.set_saved_int(mut vm, "PickupDelay s", item, 100000)!
     assert(entity_values.saved_int(mut vm, "PickupDelay", item)! == 32767, "as long as it gets")
     entity_values.set_saved_int(mut vm, "PickupDelay s", item, -5)!
     assert(entity_values.saved_int(mut vm, "PickupDelay", item)! == -5, "less than none")
+}
+
+// An item of nothing never comes into the world, and one that's made nothing or without health leaves it.
+fn nothings() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let at = new_location(mut vm, world, (1.5, 70.0, 2.5), 0.0f32, 0.0f32)
+    let air = stack_ref(mut vm, Tag.End)
+    vm.host.done.clear()
+    for _ in 0..30 {
+        let none_there = world_entities.drop_item(mut vm, world, at, air)!
+        assert(not entities.is_dead(mut vm, none_there)! and not entities.is_valid(mut vm, none_there)! and not entities.is_in_world(mut vm, none_there)!, "it's nowhere")
+        let holds = entity_parts.item_of(mut vm, "Item", none_there)!
+        assert(entity_values.saved_int(mut vm, "PickupDelay", none_there)! == 10 and text_of(mut vm, holds)! == "ItemStack\{AIR x 0\}", "and nothing")
+    }
+    assert(vm.host.done.is_empty() and vm.host.unborn.len() == 20, "the server isn't asked, and only the last are kept: {vm.host.done} {vm.host.unborn.len()}")
+    let dirt = "\{Item:\{id:\"minecraft:dirt\",count:1\},Health:5s\}"
+    let (one, other) = (put(mut vm, "item", String(dirt)), put(mut vm, "item", String(dirt)))
+    vm.host.done.clear()
+    entity_parts.set_item_of(mut vm, "Item", one, air)!
+    entity_parts.set_item_health(mut vm, other, 0)!
+    assert(vm.host.done.len() == 2 and vm.host.done.all(|l| l.starts_with("remove ")), "both are taken away: {vm.host.done}")
+    assert(entities.is_dead(mut vm, one)! and entities.is_dead(mut vm, other)! and entity_values.saved_int(mut vm, "Health s 5", other)! == 5, "and gone")
+}
+
+// How long an item and a cloud have lived is an age of theirs too.
+fn aged() {
+    var vm = server()
+    let (item, cloud, orb) = (put(mut vm, "item", String("\{Age:1s\}")), put(mut vm, "area_effect_cloud", String("\{Age:1\}")), put(mut vm, "experience_orb", String("\{Age:1s\}")))
+    var ages: List<String> = []
+    for e in [item, cloud, orb] {
+        traits.set_ticks_lived(mut vm, e, 77)!
+        ages.push("{entities.value(mut vm, e, "Age")! ?? Tag.End}")
+    }
+    assert(ages == ["77s", "77", "1s"], "their ages: {ages}")
+}
+
+// Who's dying isn't in a chunk's list, as they aren't in a world's.
+fn dying() {
+    var vm = server()
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let cow = put(mut vm, "cow", String("\{Health:10f\}"))
+    _ = put(mut vm, "zombie", String("\{Health:0f\}"))
+    let chunk = entities.get_chunk_in(mut vm, cow)!
+    let near = chunks.entities_of(mut vm, chunk)!
+    let all = world_entities.all_there(mut vm, ENTITY, world)!
+    assert(array_items(vm, near)! == [cow] and listed(vm, all) == [cow], "the cow alone")
 }
 
 fn put(vm: mut Vm, kind: str, tag: String) -> Ref {

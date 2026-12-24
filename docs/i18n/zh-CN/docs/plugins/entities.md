@@ -188,7 +188,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
-| `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它。 | `on`，0 或 1。 |
+| `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
 | `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。 |
 | `look` | 让生物看向某处。 | `at`，以及 `turn` 和 `tilt`，每刻最多转多少度、头最多倾斜多少度。 |
@@ -211,7 +211,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `kick` | 断开玩家的连接。 | `reason`。 |
 | `say` | 像玩家自己输入一样在聊天中发言，插件会得知。 | `text`，最多 256 个字符。 |
-| `respawn` | 让死亡的玩家重生。 | |
+| `respawn` | 在调用结束后让死亡的玩家重生。要在调用期间完成，先使用 `ask`：它会找出位置，并像 `player_respawn` 那样返回 `world`、`at`、`yaw`、`pitch`、`kind` 和 `missing`；如果必须等到调用结束，则返回 `later`。然后用 `go` 让玩家出现在那里。这样不会询问你自己的 `player_respawn` 处理程序，只会询问其他插件的。 | `ask` 或 `go`。使用 `go` 时还可以有 `world`、`at`、`yaw` 和 `pitch`，让玩家出现在别处。 |
 | `respawn_point` | 设置重生位置，或清除它。 | `pos`、`dimension`、`yaw`、`pitch` 和 `forced`。 |
 | `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |
 | `sleep_ignored` | 不等该玩家入睡也能度过夜晚。 | `on`。 |
@@ -226,7 +226,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
 | `save` | 立即保存玩家。 | |
 | `commands` | 重新向玩家发送命令。 | |
-| `hide` | 对玩家隐藏或显示另一名玩家或实体。 | `uuid` 和 `on`。 |
+| `hide` | 对玩家隐藏或显示另一名玩家或实体。这会持续到插件离开，或被隐藏者离开或被卸载。在 `by` 中给出名称时，算作该名称的插件所为，你的插件离开后仍然有效。给出 `changed`，即玩家看到的内容是否因此改变。 | `uuid`、`on`，以及可选的 `by`。 |
 | `list` | 让某名玩家不出现或出现在该玩家的玩家列表中。 | `uuid` 和 `on`。 |
 | `tab_name`、`tab_order` | 设置玩家在玩家列表中的名字或位置。 | `name` 或 `order`。 |
 | `tab_text` | 设置玩家列表上方和下方的文本。 | `header` 和 `footer`。 |
@@ -291,7 +291,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
-| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
 
 ### 状态词 {#states}
 

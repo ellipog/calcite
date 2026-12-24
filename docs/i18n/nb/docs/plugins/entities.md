@@ -188,7 +188,7 @@ Disse er for alle entiteter:
 | `state` | Endrer hva den holder på med. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` og `visual_only` for lyn, 0 eller 1, `no_physics` for å gå gjennom blokker, en spiller til sin neste tick, `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` og `stingers`, `velocity`, bevegelsen som en liste med tre tall, som et slag legger dyttet sitt til når den settes i slagets hendelse, og ordene under [Tilstander](#states). |
 | `swing` | Svinger en hånd. | `hand`. |
 | `event`, `animate`, `hurt_look` | Viser dem som ser den, en entitetshendelse, en animasjon eller den røde rykningen ved skade. | `event`, `action` eller `yaw`. |
-| `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem. | `on`, 0 eller 1. |
+| `by_default` | Om spillere ser den når ingen plugin har vist eller skjult den for dem, noe som lagres med den. Gir `changed`, UUID-ene til spillerne som begynte eller sluttet å se den, i rekkefølgen de ble med. | `on`, 0 eller 1. |
 | `target`, `attack` | Får en mob til å gå etter noe eller slå det én gang. | `to`. Uten den slipper moben målet ved `target`. |
 | `walk` | Får en mob til å gå et sted. | `to` og `speed`. Uten `to` stopper den. |
 | `look` | Får en mob til å se et sted. | `at`, og `turn` og `tilt`, hvor mange grader den snur seg per tick og hvor langt den bøyer hodet på det meste. |
@@ -211,7 +211,7 @@ Disse er for spillere:
 | --- | --- | --- |
 | `kick` | Kobler spilleren fra. | `reason`. |
 | `say` | Sier noe i chatten som om spilleren skrev det, så pluginer får vite om det. | `text`, opptil 256 tegn. |
-| `respawn` | Får en død spiller til å respawne. | |
+| `respawn` | Får en død spiller til å respawne når kallet er ferdig. For å få det til under kallet bruker du først `ask`: Det finner stedet og svarer med `world`, `at`, `yaw`, `pitch`, `kind` og `missing` slik `player_respawn` har dem, eller `later` hvis det må vente til kallet er ferdig. Deretter får `go` spilleren dit. Da spørres ikke din egen `player_respawn`-behandler, bare andre plugins sine. | `ask` eller `go`. Med `go` også `world`, `at`, `yaw` og `pitch`, for å få spilleren et annet sted. |
 | `respawn_point` | Setter hvor spilleren respawner, eller glemmer det. | `pos`, `dimension`, `yaw`, `pitch` og `forced`. |
 | `sleep`, `wake` | Legger spilleren til sengs eller vekker spilleren. `sleep` svarer med `slept`. | `pos`, og `forced` for å sove uansett når på døgnet det er. |
 | `sleep_ignored` | Lar natten gå uten spilleren. | `on`. |
@@ -226,7 +226,7 @@ Disse er for spillere:
 | `simulation_distance` | Setter hvor mange chunks unna spilleren verden ticker, uansett hva serverens egen avstand er. | `chunks`, fra 2 til 32, eller 0 for like mange som serveren har. |
 | `save` | Lagrer spilleren nå. | |
 | `commands` | Sender spilleren kommandoene på nytt. | |
-| `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. | `uuid` og `on`. |
+| `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. Det varer til pluginen forsvinner, eller til den som er skjult, går ut eller lastes ut. Med et navn i `by` teller det for en plugin med det navnet, og blir stående når din plugin forsvinner. Gir `changed`, om det endret hva spilleren ser. | `uuid`, `on` og eventuelt `by`. |
 | `list` | Holder en spiller utenfor spillerens spillerliste, eller tar med spilleren der. | `uuid` og `on`. |
 | `tab_name`, `tab_order` | Setter spillerens navn eller plass i spillerlisten. | `name` eller `order`. |
 | `tab_text` | Setter teksten over og under spillerlisten. | `header` og `footer`. |
@@ -291,7 +291,7 @@ Og for en verden, med `world_act`:
 | `get_poi` | Typene til interessepunktene rundt, `found`, og hvor hvert av dem er, `at`. | `pos`, `of`, en liste med type-ID-er, `radius` i blokker, høyst 4096, og `taken`, 0 for dem med ledig plass og 1 for dem noen holder. |
 | `get_attributes` | `attributes`, attributtene entiteter av en type starter med, hver med grunnverdien sin. | `of`, typens ID. |
 | `get_burn` | Hvor mange `ticks` en gjenstand brenner som brensel, 0 for en som ikke brenner. En masovn eller en røykovn bruker den opp raskere. | `item`, gjenstanden. |
-| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
+| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
 
 ### Tilstander {#states}
 

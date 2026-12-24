@@ -188,7 +188,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。3 つの数のリストで表した動きの `velocity` (攻撃のイベントの中で設定すると、攻撃による押し出しがそれに加わります)。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
-| `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。 | 0 か 1 の `on`。 |
+| `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
 | `target`、`attack` | モブに何かを狙わせるか、1 回攻撃させます。 | `to`。`target` で省略すると、狙うのをやめます。 |
 | `walk` | モブをどこかへ歩かせます。 | `to` と `speed`。`to` がなければ止まります。 |
 | `look` | モブにどこかを見させます。 | `at`。`turn` は 1 ティックに回る最大の角度、`tilt` は頭を傾ける最大の角度です。 |
@@ -211,7 +211,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `kick` | 切断します。 | `reason`。 |
 | `say` | 本人が入力したようにチャットで発言します。プラグインにも届きます。 | 256 文字までの `text`。 |
-| `respawn` | 死んでいればリスポーンさせます。 | |
+| `respawn` | 死んでいれば、呼び出しが終わったあとにリスポーンさせます。呼び出しの途中で行うには、まず `ask` を使います。場所を探し、`player_respawn` と同じ `world`、`at`、`yaw`、`pitch`、`kind`、`missing` を返します。呼び出しが終わるまで待つ必要があれば `later` を返します。次に `go` でそこに現れます。この方法では自分の `player_respawn` ハンドラーには尋ねず、ほかのプラグインのものだけに尋ねます。 | `ask` または `go`。`go` では、別の場所にするための `world`、`at`、`yaw`、`pitch` も。 |
 | `respawn_point` | リスポーンする場所を設定するか、忘れさせます。 | `pos`、`dimension`、`yaw`、`pitch`、`forced`。 |
 | `sleep`、`wake` | ベッドに寝かせるか、起こします。`sleep` の答えは `slept`。 | `pos`。時刻に関係なく眠らせるなら `forced`。 |
 | `sleep_ignored` | 本人が眠らなくても夜が明けるようにします。 | `on`。 |
@@ -226,7 +226,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `simulation_distance` | プレイヤーから何チャンク先までワールドの tick を進めるかを、サーバー自身の距離に関係なく設定します。 | `chunks`。2 から 32 まで。0 ならサーバーと同じ。 |
 | `save` | 今すぐ保存します。 | |
 | `commands` | コマンドの一覧を送り直します。 | |
-| `hide` | プレイヤーやエンティティを本人から隠すか、見せます。 | `uuid` と `on`。 |
+| `hide` | プレイヤーやエンティティを本人から隠すか、見せます。プラグインがなくなるか、隠されている側が退出またはアンロードされるまで続きます。`by` に名前を入れると、その名前のプラグインがしたものとして数えられ、あなたのプラグインがなくなっても残ります。見え方が変わったかどうかを `changed` で返します。 | `uuid`、`on`、必要なら `by`。 |
 | `list` | プレイヤーを本人のプレイヤーリストから外すか、載せます。 | `uuid` と `on`。 |
 | `tab_name`、`tab_order` | プレイヤーリストでの名前、または順番を設定します。 | `name` または `order`。 |
 | `tab_text` | プレイヤーリストの上と下のテキストを設定します。 | `header` と `footer`。 |
@@ -291,7 +291,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_attributes` | ある種類のエンティティが最初に持つ属性の `attributes`。それぞれの基本値つき。 | 種類の ID の `of`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
-| `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
+| `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
 
 ### 状態の語 {#states}
 
