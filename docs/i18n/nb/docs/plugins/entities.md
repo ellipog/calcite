@@ -212,6 +212,7 @@ Disse er for spillere:
 | `respawn_point` | Setter hvor spilleren respawner, eller glemmer det. | `pos`, `dimension`, `yaw`, `pitch` og `forced`. |
 | `sleep`, `wake` | Legger spilleren til sengs eller vekker spilleren. `sleep` svarer med `slept`. | `pos`, og `forced` for å sove uansett når på døgnet det er. |
 | `sleep_ignored` | Lar natten gå uten spilleren. | `on`. |
+| `open_sign` | Åpner redigeringen av et skilt i spillerens verden, når kallet er ferdig. | `pos`, og `front`, 0 for baksiden. |
 | `camera` | Får en tilskuer til å se ut fra noe. | `to`, eller ingenting for egne øyne. |
 | `stat` | Setter en statistikk. | `kind`, `value` og `count`. |
 | `cooldown` | Setter hvor lenge et item ikke kan brukes. | `group` og `ticks`. |
@@ -236,6 +237,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Andre blokker. | `pos` og `state`, eller `blocks`, en int-array med `x`, `y`, `z` og tilstand for hver. |
 | `show_tile` | Andre data i en blokkentitet. | `pos`, `type` og `data`. |
+| `show_sign` | Redigeringen av et skilt som ikke trenger å være der. Det spilleren skriver, kommer tilbake som `"sign_written"`. | `pos`, og `front`, 0 for baksiden. |
 | `show_crack` | En blokk som brytes. | `pos`, `id`, et tall for hver blokk som vises, og `stage`, 0 til 9. |
 | `show_level_event` | En nivåhendelse. | `pos`, `event` og `data`, eller `record`, platen som gjenstand der en hendelse tar sangen dens. |
 | `show_map` | Det som er på et kart. | `map`, `scale`, `locked`, `icons`, hver med `type`, `x`, `y`, `rotation` og kanskje `name`, og `x`, `y`, `width`, `height` og `colors`, den delen av bildet som endres. |

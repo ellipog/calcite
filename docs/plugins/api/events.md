@@ -2922,7 +2922,7 @@ A player is about to edit a sign, and their client to open its editor. Cancellin
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `pos` | `block_pos` | no | The sign. |
 | `front` | `bool` | no | Whether it's the front they'll write on. |
-| `cause` | `str` | no | Why: `place` for a sign they just placed, or `use` for one they clicked. |
+| `cause` | `str` | no | Why: `place` for a sign they just placed, `use` for one they clicked, or `plugin` for one a plugin opened. |
 
 ## deep_sleep
 
@@ -3140,6 +3140,22 @@ It's settled who a client is, by the session server, the authentication provider
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
+
+## sign_written
+
+A client sent what its player wrote in a sign's editor. This is fired before anything's checked, so there may be no sign there, as with one only their client was shown. If it's cancelled nothing more comes of it, and `sign_change` isn't fired.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world they're in. |
+| `pos` | `block_pos` | no | Where the sign is, as their client says. |
+| `front` | `bool` | no | Whether it's the sign's front. |
+| `lines` | `nbt` | no | `lines`, the four lines from the top, each a text component as NBT. |
 
 ## brew_mix
 

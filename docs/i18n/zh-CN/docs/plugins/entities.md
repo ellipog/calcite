@@ -212,6 +212,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `respawn_point` | 设置重生位置，或清除它。 | `pos`、`dimension`、`yaw`、`pitch` 和 `forced`。 |
 | `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |
 | `sleep_ignored` | 不等该玩家入睡也能度过夜晚。 | `on`。 |
+| `open_sign` | 调用结束后，打开玩家所在世界中某个告示牌的编辑界面。 | `pos`；背面时 `front` 为 0。 |
 | `camera` | 让旁观者以某个对象的视角观看。 | `to`，不带则恢复自己的视角。 |
 | `stat` | 设置一项统计。 | `kind`、`value` 和 `count`。 |
 | `cooldown` | 设置物品多久不能使用。 | `group` 和 `ticks`。 |
@@ -236,6 +237,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | --- | --- | --- |
 | `show_block`、`show_blocks` | 其他方块。 | `pos` 和 `state`；或 `blocks`，一个 int 数组，依次为每个方块的 `x`、`y`、`z` 和状态。 |
 | `show_tile` | 方块实体的其他数据。 | `pos`、`type` 和 `data`。 |
+| `show_sign` | 某个不必真实存在的告示牌的编辑界面。玩家写下的内容会以 `"sign_written"` 事件返回。 | `pos`；背面时 `front` 为 0。 |
 | `show_crack` | 正在被破坏的方块。 | `pos`；`id`，每个所显示方块各用一个数字；`stage`，0 到 9。 |
 | `show_level_event` | 世界事件。 | `pos`、`event` 和 `data`；事件需要歌曲时用 `record`，即那张唱片的物品。 |
 | `show_map` | 地图上的内容。 | `map`、`scale`、`locked`，`icons`（每个含 `type`、`x`、`y`、`rotation`，可能有 `name`），以及 `x`、`y`、`width`、`height` 和 `colors`，即图像中变化的部分。 |

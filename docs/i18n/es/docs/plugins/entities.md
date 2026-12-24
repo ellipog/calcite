@@ -212,6 +212,7 @@ Estas son para jugadores:
 | `respawn_point` | Fija dónde reaparece, o lo olvida. | `pos`, `dimension`, `yaw`, `pitch` y `forced`. |
 | `sleep`, `wake` | Lo acuesta o lo levanta. `sleep` responde `slept`. | `pos`, y `forced` para dormir a cualquier hora. |
 | `sleep_ignored` | Deja que la noche pase sin contar con el jugador. | `on`. |
+| `open_sign` | Abre el editor de un cartel de su mundo, cuando termina la llamada. | `pos`, y `front`, 0 para la parte de atrás. |
 | `camera` | Hace que un espectador mire desde algo. | `to`, o nada para sus propios ojos. |
 | `stat` | Fija una estadística. | `kind`, `value` y `count`. |
 | `cooldown` | Fija cuánto tiempo no se puede usar un objeto. | `group` y `ticks`. |
@@ -236,6 +237,7 @@ Y estas solo cambian lo que muestra el cliente de un jugador, hasta que el servi
 | --- | --- | --- |
 | `show_block`, `show_blocks` | Otros bloques. | `pos` y `state`, o `blocks`, un array de int con `x`, `y`, `z` y estado de cada uno. |
 | `show_tile` | Otros datos en una entidad de bloque. | `pos`, `type` y `data`. |
+| `show_sign` | El editor de un cartel que no tiene por qué existir. Lo que escribe vuelve como `"sign_written"`. | `pos`, y `front`, 0 para la parte de atrás. |
 | `show_crack` | Un bloque que se rompe. | `pos`, `id`, un número para cada bloque mostrado, y `stage`, de 0 a 9. |
 | `show_level_event` | Un evento de nivel. | `pos`, `event` y `data`, o `record`, el objeto del disco cuya canción toma un evento. |
 | `show_map` | Lo que hay en un mapa. | `map`, `scale`, `locked`, `icons`, cada uno con `type`, `x`, `y`, `rotation` y quizá `name`, y `x`, `y`, `width`, `height` y `colors`, la parte de la imagen que cambia. |
