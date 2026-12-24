@@ -1,18 +1,24 @@
 // Minecraft's own lists of its packets: the kinds by their constants, and each state's by their IDs.
 import code.{start}
 import jrt.base.{NULL, Ref}
-import jrt.classes.{CLIENTBOUND_SYSTEM_CHAT_PACKET, PACKET, SOME_PACKET}
+import jrt.classes.{CLIENTBOUND_SYSTEM_CHAT_PACKET, PACKET, PACKET_DECODER, PACKET_ENCODER, RECORD, SOME_PACKET}
 import jrt.enums_bukkit.{constant_name}
 import jrt.lists
+import jrt.members.{field_info, own_fields, read_field, write_field}
 import jrt.minecraft_packet_codecs as codecs
 import jrt.minecraft_packets.{PLAY, bytes_of, packet_from}
 import jrt.netty.{buffer_with, rest_of}
+import jrt.netty_channels as channels
+import jrt.mirrors.{box_value}
+import jrt.object.{text_of}
 import jrt.packet_types as types
+import jrt.throwable
+import jrt.vm.{Vm}
 
 fn main() {
     var failed: usize = 0
     // One run tells of all that's wrong in any of them.
-    let parts: List<(str, fn(mut List<String>))> = [("kinds", kinds), ("protocols", protocols), ("codecs_by_id", codecs_by_id), ("names_on_the_way", names_on_the_way)]
+    let parts: List<(str, fn(mut List<String>))> = [("kinds", kinds), ("protocols", protocols), ("codecs_by_id", codecs_by_id), ("names_on_the_way", names_on_the_way), ("in_the_pipeline", in_the_pipeline), ("fields", fields)]
     for (name, part) in parts {
         var faults: List<String> = []
         part(mut faults)
@@ -124,4 +130,121 @@ fn names_on_the_way(faults: mut List<String>) {
     want(mut faults, vm.class_at(said) == CLIENTBOUND_SYSTEM_CHAT_PACKET, "a message of the server's lost its class")
     let none_such = packet_from(mut vm, false, PLAY, 250, [])
     want(mut faults, vm.class_at(none_such) == SOME_PACKET, "one that isn't there has a class")
+}
+
+// What ProtocolLib goes by: the encoder and the decoder in a pipeline say what the connection is at.
+fn in_the_pipeline(faults: mut List<String>) {
+    var vm = start()
+    let channel = channels.new_early(mut vm, 0, NULL, NULL)
+    let pipeline = channels.its_pipeline(vm, channel)!
+    for (state, name) in [(0, "HANDSHAKING"), (2, "LOGIN"), (3, "CONFIGURATION"), (4, "PLAY")] {
+        channels.set_state(mut vm, channel, state)
+        for (class, is_read) in [(PACKET_ENCODER, false), (PACKET_DECODER, true)] {
+            let object = vm.class_object(class)
+            let handler = channels.get_with(vm, pipeline, object)!
+            let info = if is_read { types.read_by(mut vm, handler)! } else { types.written_by(mut vm, handler)! }
+            if state == 0 and not is_read {
+                want(mut faults, info == NULL, "something is sent before the handshake")
+                continue
+            }
+            let its_state = types.protocol_state(mut vm, info)!
+            want(mut faults, constant_name(vm, its_state)! == name, "{name} is {constant_name(vm, its_state)!}")
+            let its_way = types.protocol_flow(mut vm, info)!
+            want(mut faults, constant_name(vm, its_way)! == (if is_read { "SERVERBOUND" } else { "CLIENTBOUND" }), "{name} goes {constant_name(vm, its_way)!}")
+        }
+    }
+}
+
+// The number in play of the packet with a class, and that class.
+fn number_of(vm: mut Vm, inward: bool, name: str) -> (i32, i32) {
+    for id in 0..160 {
+        let packet = packet_from(mut vm, inward, PLAY, id, [])
+        if vm.class_name(vm.class_at(packet)).ends_with(".{name}") {
+            return (id, vm.class_at(packet))
+        }
+    }
+    panic("no packet of play is a {name}")
+}
+
+// A packet's fields as reflection has them: their names, types and values in their order.
+fn shown_fields(vm: mut Vm, packet: Ref, class: i32) -> String {
+    var out: List<String> = []
+    for f in own_fields(mut vm, class)! {
+        let info = field_info(mut vm, f)!
+        let value = read_field(mut vm, info, packet)!
+        let text = text_of(mut vm, value)!
+        out.push("{info.name}:{info.desc}={text}")
+    }
+    return out.join(" ")
+}
+
+// What ProtocolLib reads and sets of a packet: its class's fields, by their order.
+fn fields(faults: mut List<String>) {
+    var vm = start()
+    _ = types.unbound(mut vm, "0")
+    // The slot is a short on its way and an `int` in the class.
+    let (slot_id, slot_class) = number_of(mut vm, true, "game.ServerboundSetCarriedItemPacket")
+    let slot = packet_from(mut vm, true, PLAY, slot_id, [0, 5])
+    let its = shown_fields(mut vm, slot, slot_class)
+    want(mut faults, its == "slot:I=5", "the slot's packet has {its}")
+    want(mut faults, bytes_of(mut vm, slot)! == (slot_id, [0, 5]), "one that was only read is written as another")
+    let first = own_fields(mut vm, slot_class)![0]
+    let info = field_info(mut vm, first)!
+    let seven = box_value(mut vm, b'I', 7)
+    want(mut faults, write_field(mut vm, info, slot, seven)!, "7 doesn't fit in a slot")
+    want(mut faults, bytes_of(mut vm, slot)! == (slot_id, [0, 7]), "the slot that was set isn't sent")
+    want(mut faults, bytes_of(mut vm, slot)! == (slot_id, [0, 7]), "the second time it's another")
+    let text = vm.new_text("7")
+    want(mut faults, not write_field(mut vm, info, slot, text)!, "a text fits in a slot")
+    // One made without its constructor, as `Unsafe` makes it, has zeros and its kind's own number.
+    let made = vm.create(slot_class)!
+    let empty = shown_fields(mut vm, made, slot_class)
+    want(mut faults, empty == "slot:I=0", "one made empty has {empty}")
+    _ = write_field(mut vm, info, made, seven)!
+    want(mut faults, bytes_of(mut vm, made)! == (slot_id, [0, 7]), "one made empty is sent as {bytes_of(mut vm, made)!.0}")
+    // Fields of the class that several kinds extend, bits, and what isn't sent.
+    let (move_id, move_class) = number_of(mut vm, true, "game.ServerboundMovePlayerPacket$Pos")
+    var bytes: List<u8> = []
+    for n in [1.5, 64.0, 0.0 - 2.25] {
+        let bits = n.to_bits()
+        for by in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+            bytes.push(u8.wrap(bits >> by))
+        }
+    }
+    bytes.push(2)
+    let moved = packet_from(mut vm, true, PLAY, move_id, bytes)
+    let above = vm.classes[usize.wrap(move_class)].parent
+    want(mut faults, own_fields(mut vm, move_class)!.is_empty(), "a move has fields of its own")
+    let all = shown_fields(mut vm, moved, above)
+    want(mut faults, all == "x:D=1.5 y:D=64.0 z:D=-2.25 yRot:F=0.0 xRot:F=0.0 onGround:Z=false horizontalCollision:Z=true hasPos:Z=true hasRot:Z=false", "a move has {all}")
+    let sixth = own_fields(mut vm, above)![5]
+    let ground = field_info(mut vm, sixth)!
+    let yes = box_value(mut vm, b'Z', 1)
+    _ = write_field(mut vm, ground, moved, yes)!
+    bytes[24] = 3
+    want(mut faults, bytes_of(mut vm, moved)! == (move_id, bytes), "a move that's on the ground now is sent as another")
+    // Texts and UUIDs.
+    let (ask_id, ask_class) = number_of(mut vm, true, "game.ServerboundCommandSuggestionPacket")
+    let asked = packet_from(mut vm, true, PLAY, ask_id, [133, 1, 3, 47, 116, 112])
+    let words = shown_fields(mut vm, asked, ask_class)
+    want(mut faults, words == "id:I=133 command:Ljava/lang/String;=/tp", "a request has {words}")
+    want(mut faults, vm.classes[usize.wrap(ask_class)].parent == RECORD, "a request is no record")
+    let (go_id, go_class) = number_of(mut vm, true, "game.ServerboundTeleportToEntityPacket")
+    let went = packet_from(mut vm, true, PLAY, go_id, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2])
+    let whom = shown_fields(mut vm, went, go_class)
+    want(mut faults, whom == "uuid:Ljava/util/UUID;=00000000-0000-0001-0000-000000000002", "a spectator goes to {whom}")
+    // What has a field that nothing here makes an object of says so, and is sent as it was.
+    let (act_id, act_class) = number_of(mut vm, true, "game.ServerboundPlayerActionPacket")
+    let act = packet_from(mut vm, true, PLAY, act_id, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9])
+    let place = own_fields(mut vm, act_class)![0]
+    let pos = field_info(mut vm, place)!
+    match read_field(mut vm, pos, act) {
+        ok(_) => faults.push("the place of an action is read"),
+        err(e) => {
+            let said = vm.caught(e)
+            let message = vm.text(throwable.get_message(vm, said)!)!
+            want(mut faults, message.contains("ServerboundPlayerActionPacket") and message.contains("action"), "an action says {message}")
+        },
+    }
+    want(mut faults, bytes_of(mut vm, act)! == (act_id, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9]), "an action that can't be read is lost")
 }
