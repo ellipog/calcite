@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## ID 与文本 {#ids-and-text}
 
-注册表由 `REGISTRY_*` 常量指定。`id_resolve` 返回的句柄在服务器运行期间一直有效。请在加载时解析名称并保留句柄。
+注册表由 `REGISTRY_*` 常量指定；能访问服务器所有注册表的调用则使用注册表自己的名称，如 `minecraft:enchantment`。`id_resolve` 返回的句柄在服务器运行期间一直有效。请在加载时解析名称并保留句柄。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `id_resolve` | 注册表中某个命名空间 ID（如 `minecraft:stone`）的句柄。 | `not_found` |
 | `id_name` | 句柄对应的命名空间 ID。 | `bad_handle` |
 | `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。 | |
+| `registry_names` | 任意注册表中的 ID，或其标签的 ID。 | `not_found` |
+| `registry_read` | 数据包文件对某个条目（如附魔）的定义，以 NBT 表示。既有数据包自己的条目，也有 Minecraft 的条目。 | `not_found`。对游戏在代码中定义的内容（如物品）为 `unsupported`。 |
+| `tag_entries` | 任意注册表的某个标签中的 ID（以数据包当前的定义为准）。 | `not_found` |
 | `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。省略的属性取默认值。 | 方块不存在时返回 `not_found`。文本无法读取时返回 `bad_argument`。加载期间，状态尚未给出的自定义方块返回 `wrong_phase`。 |
 | `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |

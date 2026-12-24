@@ -72,13 +72,16 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 ## IDs y texto {#ids-and-text}
 
-Los registros se identifican con constantes `REGISTRY_*`. Un handle de `id_resolve` sigue siendo válido durante toda la ejecución del servidor; resuelve los nombres al cargar y guarda los handles.
+Los registros se identifican con constantes `REGISTRY_*`, o con su propio nombre, como `minecraft:enchantment`, en las llamadas que llegan a cualquier registro del servidor. Un handle de `id_resolve` sigue siendo válido durante toda la ejecución del servidor; resuelve los nombres al cargar y guarda los handles.
 
 | Llamada | Devuelve | Falla con |
 | --- | --- | --- |
 | `id_resolve` | Un handle para un ID con espacio de nombres, como `minecraft:stone`, en un registro. | `not_found` |
 | `id_name` | El ID con espacio de nombres de un handle. | `bad_handle` |
 | `id_in_tag` | Si una entrada está en una etiqueta, tal como la definen los paquetes de datos en ese momento. | |
+| `registry_names` | Los ID de cualquier registro, o los de sus etiquetas. | `not_found` |
+| `registry_read` | Lo que dice el archivo de un paquete de datos sobre una entrada, como un encantamiento, en NBT. Están las entradas propias de los paquetes de datos y las de Minecraft. | `not_found`. `unsupported` para lo que el juego define en su código, como los objetos. |
+| `tag_entries` | Los ID de una etiqueta de cualquier registro, tal como la definen los paquetes de datos en ese momento. | `not_found` |
 | `block_state_resolve` | El ID en tiempo de ejecución de un estado de bloque escrito como lo escriben los comandos, como `minecraft:oak_stairs[facing=east]`. Las propiedades que se omiten toman su valor por defecto. | `not_found` si el bloque no existe. `bad_argument` si el texto no se puede leer. `wrong_phase` durante la carga para un bloque personalizado cuyos estados aún no se han dado. |
 | `block_state_name` | Un estado de bloque escrito con todas sus propiedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` después del último estado. |
 | `text_parse` | Un componente de texto, como NBT, a partir de marcado como `<green>Hi <bold>{name}`. `kit.Text.parse` lo envuelve. | `unsupported` en los hilos de trabajo de worldgen. |
