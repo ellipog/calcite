@@ -305,7 +305,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 ### 状态词 {#states}
 
-操作 `state` 更改这些词，查询 `get_state` 读取它们。除了 `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself` 之外，它们不会被保存。这些词一旦被更改，实体就会以 Paper 使用的名称（例如 `Bukkit.Aware`）将其保存。实体没有的词会被忽略，查询也不会返回它。
+操作 `state` 更改这些词，查询 `get_state` 读取它们。除了 `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself` 之外，它们不会被保存。这些词一旦被更改，实体就会以 Paper 使用的名称（例如 `Bukkit.Aware`）将其保存。实体没有的词会被忽略，查询也不会返回它。重生的玩家会保留 `most_air`, `freeze_locked`, `collides`, `most_no_damage_ticks`, `affects_spawning`, `flying_fall_damage`。
 
 是或否为 1 或 0。另一个实体在操作中是它的句柄，没有则为 0；在查询中是它的 UUID，没有时查询会省略这个词。
 
