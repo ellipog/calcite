@@ -367,7 +367,7 @@ import world.minecart.{Minecart, is_minecart_kind}
 import world.rails.{CartOutput, is_rail, rail_shape}
 import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
-import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
+import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, fall_location_names, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, intersected, LAVA_IGNITE, Movement, PortalProcess, Touched, touch_block, Travel as PortalWay}
 import world.drops.{award_experience, checked_roll, clone_with_block_entity, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components, no_lock}
@@ -48108,6 +48108,7 @@ impl Network {
                 self.plugin_traits(picked, d, m)
                 return done
             },
+            "combat" => return if self.plugin_combat(picked, d, m) { done } else { refused },
             "by_default" => {
                 self.plugin_seen_by_default(picked, d, plugin, int_or(m, "on", 1) != 0)
                 return done
@@ -48311,6 +48312,142 @@ impl Network {
             out.insert(String("reached"), Tag.Byte(if reached { 1 } else { 0 }))
         }
         return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // `get_combat`: what hurt it lately, `CombatTracker`, where a fall would begin now, and with
+    // `says` what its death would.
+    fn plugin_combat_look(mut self, who: Picked, says: bool) -> LiveAnswer {
+        var out = JavaHashMap<String, Tag>()
+        var message: Component? = none
+        match who {
+            Picked.Player(slot) => {
+                let d = self.connections[slot]!.value!.player.dim
+                if says {
+                    let lf = self.living_facts.take() else return LiveAnswer.Later
+                    var con = self.take_conn(slot) else {
+                        self.living_facts = some(lf)
+                        return LiveAnswer.Later
+                    }
+                    self.resolve_hurt_by_mob(mut con, d)
+                    message = some(self.player_combat_message(mut con, d, lf.damage).1)
+                    self.put_conn(slot, con)
+                    self.living_facts = some(lf)
+                }
+                let bx = self.connections[slot] else return LiveAnswer.Later
+                let con = bx.value else return LiveAnswer.Later
+                self.tell_combat(mut out, d, con.player.combat, con.player.own_ticks, self.fall_location(con))
+            },
+            Picked.Entity(d, id) => {
+                var combat = CombatTracker()
+                var ticks = 0
+                var begins: u8? = none
+                var hurt_by: (i64, i64)? = none
+                var by_player = false
+                if let bx = self.entities[d] {
+                    let es = bx.value else return LiveAnswer.Later
+                    if not es.list.is_mob(id) { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a mob") }
+                    let living = es.list.mob(id).living
+                    combat = living.combat.copy() ?? CombatTracker()
+                    ticks = living.body.tick_count
+                    begins = if let (x, y, z) = living.last_climbable { some(self.levels[d].fall_location_at(x, y, z)) } else if living.body.in_water { some(WATER_FALL) } else { none }
+                    by_player = living.hurt_by_player_memory > 0
+                    hurt_by = if by_player { living.hurt_by_player } else { living.hurt_by_mob }
+                } else {
+                    return LiveAnswer.Later
+                }
+                if says { message = self.mob_death_message(d, id, combat, hurt_by, by_player) }
+                self.tell_combat(mut out, d, combat, ticks, begins)
+            },
+        }
+        if let said = message { out.insert(String("message"), said.to_nbt()) }
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // What `get_combat` says of the hurts `c` of somebody `tick` ticks old, in the level `d`.
+    fn tell_combat(self, out: mut JavaHashMap<String, Tag>, d: usize, c: CombatTracker, tick: i32, begins: u8?) {
+        let types = if let lf = self.living_facts { some(lf.damage.copy()) } else { none }
+        let places = fall_location_names()
+        var entries = List<Tag>()
+        for e in c.entries {
+            var one = JavaHashMap<String, Tag>()
+            if let t = types { if let name = t.whole_name(e.kind) { one.insert(String("type"), Tag.Str(name)) } }
+            if let u = self.uuid_with(d, e.cause) ?? shown_uuid(e.cause_name) { one.insert(String("cause"), Tag.IntArray(u.ints())) }
+            if let u = self.uuid_with(d, e.direct) ?? shown_uuid(e.direct_name) { one.insert(String("direct"), Tag.IntArray(u.ints())) }
+            one.insert(String("amount"), Tag.Float(e.damage))
+            if let at = e.fall_location { one.insert(String("fall"), Tag.Str(String(places[usize(at)]))) }
+            one.insert(String("distance"), Tag.Float(e.fall_distance))
+            entries.push(Tag.Compound(one))
+        }
+        out.insert(String("entries"), Tag.List(entries))
+        if let t = types { if let at = c.most_significant_fall(t) { out.insert(String("significant"), Tag.Int(i32.wrap(at))) } }
+        out.insert(String("fighting"), Tag.Byte(if c.in_combat { 1 } else { 0 }))
+        out.insert(String("hurting"), Tag.Byte(if c.taking_damage { 1 } else { 0 }))
+        out.insert(String("duration"), Tag.Int(c.duration(tick)))
+        out.insert(String("last"), Tag.Int(c.last_damage_time))
+        if let at = begins { out.insert(String("falling"), Tag.Str(String(places[usize(at)]))) }
+    }
+
+    // `combat`: `entries` in place of the hurts it keeps, one more to `add`, or all forgotten with
+    // `reset`.
+    fn plugin_combat(mut self, who: Picked, d: usize, m: JavaHashMap<String, Tag>) -> bool {
+        var entries: List<(CombatEntry, bool)>? = none
+        if m.contains("entries") {
+            let Tag.List(all) = m["entries"] else return false
+            var out = List<(CombatEntry, bool)>()
+            for t in all {
+                let one = self.combat_entry(t) else return false
+                out.push(one)
+            }
+            entries = some(out)
+        }
+        var more: (CombatEntry, bool)? = none
+        if m.contains("add") {
+            let one = self.combat_entry(m["add"]) else return false
+            more = some(one)
+        }
+        let is_reset = int_or(m, "reset", 0) != 0
+        match who {
+            Picked.Player(slot) => {
+                var con = self.take_conn(slot) else return false
+                let alive = player_alive(con)
+                change_combat(mut con.player.combat, entries, more, is_reset, con.player.own_ticks, alive)
+                self.put_conn(slot, con)
+            },
+            Picked.Entity(_, id) => {
+                var all = self.take_entities(d)
+                if let lent = if all.list.is_mob(id) { all.list.lend_mob(id) } else { none } {
+                    var mob = lent
+                    var c = mob.living.combat.take() ?? CombatTracker()
+                    change_combat(mut c, entries, more, is_reset, mob.living.body.tick_count, mob.living.alive())
+                    mob.living.combat = some(c)
+                    all.list.give_back_mob(mob)
+                }
+                self.put_entities(d, all)
+            },
+        }
+        return true
+    }
+
+    // The hurt a plugin's compound says, and whether something alive caused it.
+    fn combat_entry(self, t: Tag) -> (CombatEntry, bool)? {
+        let Tag.Compound(m) = t else return none
+        let lf = self.living_facts else return none
+        let kind = lf.damage.id_named(text_field(m, "type") ?? String("minecraft:generic"))
+        if kind < 0 { return none }
+        let cause = self.handled_in(m, "cause")
+        let direct = self.handled_in(m, "direct")
+        var fall: u8? = none
+        if let name = text_field(m, "fall") {
+            for (i, known) in fall_location_names().enumerate() { if name == known { fall = some(u8.wrap(i)) } }
+            if fall == none { return none }
+        }
+        let entry = CombatEntry { kind: kind, cause: if let c = cause { self.picked_id(c) } else { -1 }, direct: if let c = direct { self.picked_id(c) } else { -1 }, damage: float_field(m, "amount", 0.0f32), fall_location: fall, fall_distance: float_field(m, "distance", 0.0f32) }
+        let is_alive = match cause {
+            some(Picked.Player(_)) => true,
+            some(Picked.Entity(d, id)) => if let bx = self.entities[d] { if let es = bx.value { es.list.is_mob(id) or es.list.is_stand(id) } else { false } } else { false },
+            none => false,
+        }
+        return some((entry, is_alive))
     }
 
     // `get_goals`: a mob's goals.
@@ -50019,6 +50156,10 @@ impl Network {
             "get_goals" => {
                 let Picked.Entity(d, id) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a mob")
                 return self.plugin_goals(d, id)
+            },
+            "get_combat" => {
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                return self.plugin_combat_look(who, m.contains("message"))
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
@@ -173500,59 +173641,9 @@ impl Network {
         if shows { if let message = told { self.death_message(mut con, message.copy()) } }
     }
 
-    // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
-    // (CAL-275); their death's message,
-    // `getDeathMessage`, sent them with `ClientboundPlayerCombatKillPacket` and told everyone,
-    // where `show_death_messages` says so, else an empty one sent them alone; unless they're a
-    // spectator, their death loot table's drops where mobs drop loot, `player_death_loot`
-    // (CAL-1353), what they carry dropped, `drop_all`, unless `keep_inventory`, and their
-    // experience as orbs, `getBaseExperienceReward`, 7 a level up to 100 but none with
-    // `keep_inventory`, as their killer's enchantments make it, `processMobExperience` (CAL-547);
-    // their entity event 3; their frozen ticks and the shared flag of fire
-    // gone; their hurts forgotten, `recheckStatus`; where they died kept; and their client
-    // waiting for them to respawn, `markClientUnloadedAfterDeath`; their combat's end sent them,
-    // where they were in it (D442). The message credits the player who hurt them lately, else the
-    // living entity that hurt them last, `getKillCredit`, by its name as it was (D442, CAL-1111).
-    // Where `forgive_dead_players` says so, the mobs near them told, `tellNeutralMobsThatIDied`, so
-    // the neutral ones angry at them stop being, before their drops (CAL-159); before that, what
-    // sits on their shoulders let go (CAL-745). Their team's death messages, `deathCount` scores
-    // and the deaths and kill stats among those. `source` is the damage that killed them. Plugins are
-    // asked before anybody's told (CAL-2835), and where one cancels it they live and it's false. `heard`
-    // where their death's still to be heard, with whether by thorns.
-    fn player_dies(mut self, con: mut Connection, types: DamageTypes, source: Damage, heard: bool? = none) -> bool {
-        con.mining_origin = none
-        self.settle_player_batches(plugin_player(con), none, "interrupted")
-        let d = con.player.dim
-        // The blow that killed them, the source `die` is given (CAL-464, CAL-712).
-        let blow = self.player_blow(d, con, types, source)
-        let no_block: u32? = none
-        let died = (String("minecraft:entity_die"), (con.player.x, con.player.y, con.player.z), no_block, EventSource { id: con.player.entity_id }, false)
-        if let f = self.block_facts(d) {
-            self.post_player_events_quiet(d, f, mut con, [died])
-        }
-        // Re-resolve `hurt_by_mob` live by UUID across all loaded dimensions and clear any
-        // removed/stale cached ID before catalyst credit, death message credit, kill credit,
-        // and Wither Rose checks (`EntityReference.getEntity`, CAL-1457).
-        self.resolve_hurt_by_mob(mut con, d)
-        // A catalyst that heard their death takes in what experience they'd drop, so that they
-        // drop none, `CatalystListener.handleGameEvent` (CAL-275); none where one took it in
-        // already, `wasExperienceConsumed`, as they drop none then either (CAL-1017). What it
-        // takes in and the advancement it awards go by their last damage, `getLastDamageSource`,
-        // the hurt before the one killing them, not the blow `die` is given (CAL-1386).
-        var caught = con.player.xp_consumed
-        if let (cat, at) = self.levels[d].take_catalyst_death(con.player.entity_id) {
-            caught = true
-            let base = if self.world.keep_inventory or con.player.mode == GameType.Spectator { 0 } else { (con.player.status.xp_level * 7).min(100) }
-            let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
-            let (cause, last) = self.catalyst_damage(d, con, killer)
-            let would = self.player_experience_by(mut con, d, base, cause)
-            if would > 0 {
-                let victim = self.looted(con)
-                self.catalyst_cursors_with(d, cat, at, would, none, killer, victim, last, mut con)
-            }
-        }
-        self.send_level_events_with(d, mut con)
-        let me = con.player.entity_id
+    // What the death of the player `con` in the level `d` would say, `CombatTracker.getDeathMessage`, and
+    // their own name in it, with who hurt them named as they show now.
+    fn player_combat_message(mut self, con: mut Connection, d: usize, types: DamageTypes) -> (Component, Component) { let me = con.player.entity_id
         var victim = Component.literal(String())
         if let p = con.profile {
             victim = self.player_name(p)
@@ -173626,6 +173717,63 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
+        return (victim, message)
+    }
+
+    // `ServerPlayer.die` of the player, the damage types `types` (D427): their `ENTITY_DIE` first
+    // (CAL-275); their death's message,
+    // `getDeathMessage`, sent them with `ClientboundPlayerCombatKillPacket` and told everyone,
+    // where `show_death_messages` says so, else an empty one sent them alone; unless they're a
+    // spectator, their death loot table's drops where mobs drop loot, `player_death_loot`
+    // (CAL-1353), what they carry dropped, `drop_all`, unless `keep_inventory`, and their
+    // experience as orbs, `getBaseExperienceReward`, 7 a level up to 100 but none with
+    // `keep_inventory`, as their killer's enchantments make it, `processMobExperience` (CAL-547);
+    // their entity event 3; their frozen ticks and the shared flag of fire
+    // gone; their hurts forgotten, `recheckStatus`; where they died kept; and their client
+    // waiting for them to respawn, `markClientUnloadedAfterDeath`; their combat's end sent them,
+    // where they were in it (D442). The message credits the player who hurt them lately, else the
+    // living entity that hurt them last, `getKillCredit`, by its name as it was (D442, CAL-1111).
+    // Where `forgive_dead_players` says so, the mobs near them told, `tellNeutralMobsThatIDied`, so
+    // the neutral ones angry at them stop being, before their drops (CAL-159); before that, what
+    // sits on their shoulders let go (CAL-745). Their team's death messages, `deathCount` scores
+    // and the deaths and kill stats among those. `source` is the damage that killed them. Plugins are
+    // asked before anybody's told (CAL-2835), and where one cancels it they live and it's false. `heard`
+    // where their death's still to be heard, with whether by thorns.
+    fn player_dies(mut self, con: mut Connection, types: DamageTypes, source: Damage, heard: bool? = none) -> bool {
+        con.mining_origin = none
+        self.settle_player_batches(plugin_player(con), none, "interrupted")
+        let d = con.player.dim
+        // The blow that killed them, the source `die` is given (CAL-464, CAL-712).
+        let blow = self.player_blow(d, con, types, source)
+        let no_block: u32? = none
+        let died = (String("minecraft:entity_die"), (con.player.x, con.player.y, con.player.z), no_block, EventSource { id: con.player.entity_id }, false)
+        if let f = self.block_facts(d) {
+            self.post_player_events_quiet(d, f, mut con, [died])
+        }
+        // Re-resolve `hurt_by_mob` live by UUID across all loaded dimensions and clear any
+        // removed/stale cached ID before catalyst credit, death message credit, kill credit,
+        // and Wither Rose checks (`EntityReference.getEntity`, CAL-1457).
+        self.resolve_hurt_by_mob(mut con, d)
+        // A catalyst that heard their death takes in what experience they'd drop, so that they
+        // drop none, `CatalystListener.handleGameEvent` (CAL-275); none where one took it in
+        // already, `wasExperienceConsumed`, as they drop none then either (CAL-1017). What it
+        // takes in and the advancement it awards go by their last damage, `getLastDamageSource`,
+        // the hurt before the one killing them, not the blow `die` is given (CAL-1386).
+        var caught = con.player.xp_consumed
+        if let (cat, at) = self.levels[d].take_catalyst_death(con.player.entity_id) {
+            caught = true
+            let base = if self.world.keep_inventory or con.player.mode == GameType.Spectator { 0 } else { (con.player.status.xp_level * 7).min(100) }
+            let (killer, _) = con.player.hurt_by_mob ?? (-1, 0)
+            let (cause, last) = self.catalyst_damage(d, con, killer)
+            let would = self.player_experience_by(mut con, d, base, cause)
+            if would > 0 {
+                let victim = self.looted(con)
+                self.catalyst_cursors_with(d, cat, at, would, none, killer, victim, last, mut con)
+            }
+        }
+        self.send_level_events_with(d, mut con)
+        let me = con.player.entity_id
+        let (victim, message) = self.player_combat_message(mut con, d, types)
         // Plugins come first, as they may change the message or keep them alive. And a client that's told of
         // a closed menu after its death would close the screen that says so, so where a plugin closes it, it
         // has by then (CAL-2835).
@@ -180034,6 +180182,20 @@ fn lent_chunks(owners: own Shared<Owners>?, d: usize, chunks: List<(i32, i32)>) 
     let region = with.of(d, chunks[0].0, chunks[0].1)
     for (cx, cz) in chunks { with.lend_to(d, cx, cz, region) }
     return some(Shared(with))
+}
+
+// What a plugin's `combat` makes of the hurts `c` of somebody `tick` ticks old, alive or not.
+fn change_combat(c: mut CombatTracker, entries: List<(CombatEntry, bool)>?, more: (CombatEntry, bool)?, is_reset: bool, tick: i32, alive: bool) {
+    if is_reset { c.reset(tick) }
+    if let all = entries { c.entries = all.map(|e| e.0.copy()) }
+    if let (entry, by_living) = more { _ = c.record(entry.copy(), tick, alive, by_living) }
+}
+
+// The UUID of the entity that `name`, its display name, shows when it's pointed at.
+fn shown_uuid(name: Component?) -> Uuid? {
+    let shown = name else return none
+    if let event = shown.style.hover_event { if let HoverEvent.ShowEntity(who) = event { return some(who.uuid) } }
+    return none
 }
 
 // The stacks of `batch` that are any, as an event's list of items has them.
