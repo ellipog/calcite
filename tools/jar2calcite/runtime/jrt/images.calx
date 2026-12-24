@@ -12,7 +12,7 @@ import std.math.{pow}
 
 // `BufferedImage`, what `ImageIO` reads into one, and drawing one image onto another. A plugin has them for
 // height maps, for pictures of players' heads and for maps. It has an `int[]` with a number for each pixel:
-// what `getRGB` gives, or in a gray image how light it is, from 0 to 255.
+// what `getRGB` gives, or in a gray image how light it is, from 0 to 255, or a color with its alpha worked in.
 
 const PIXELS: usize = 0
 const WIDTH: usize = 0
@@ -22,11 +22,12 @@ const TYPE: usize = 2
 const FIRST: usize = 3
 const ACROSS: usize = 4
 
-// The types an image can have, by `BufferedImage`'s numbers. The rest pack pixels in fewer bits than these,
-// or have their alpha worked into their colors.
+// The types an image can have, by `BufferedImage`'s numbers. The rest pack pixels in fewer bits than these, or
+// are bytes with their alpha worked into their colors.
 const CUSTOM: i32 = 0
 const INT_RGB: i32 = 1
 const INT_ARGB: i32 = 2
+const PRE_ARGB: i32 = 3
 const INT_BGR: i32 = 4
 const BYTES_BGR: i32 = 5
 const BYTES_ABGR: i32 = 6
@@ -82,7 +83,7 @@ pub fn init(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32) ! Thrown {
     if kind < INT_RGB or kind > INDEXED {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown image type {kind}")
     }
-    if not is_solid(kind) and kind != INT_ARGB and kind != BYTES_ABGR and kind != GRAY {
+    if not is_solid(kind) and kind != INT_ARGB and kind != PRE_ARGB and kind != BYTES_ABGR and kind != GRAY {
         fail cannot(mut vm, "a java/awt/image/BufferedImage of the type {kind}")
     }
     let empty: i32 = if is_solid(kind) { i32.wrap(0xff000000u32) } else { 0 }
@@ -151,11 +152,41 @@ fn as_color(v: i32) -> i32 {
     return gray(i32.saturate(s * 255.0 + 0.5))
 }
 
+// A color with its alpha worked in: how much of it there is, to the nearest.
+fn worked_in(v: i32) -> i32 {
+    let a = (v >> 24) & 0xff
+    var out = a
+    for shift in [16u32, 8, 0] { out = (out << 8) | ((((v >> shift) & 0xff) * a * 2 + 255) / 510) }
+    return out
+}
+
+// The color again, to the nearest. Nothing's left of one that can't be seen.
+fn worked_out(v: i32) -> i32 {
+    let a = (v >> 24) & 0xff
+    if a == 0 { return 0 }
+    var out = a
+    for shift in [16u32, 8, 0] { out = (out << 8) | ((((v >> shift) & 0xff) * 510 + a) / (a * 2)).min(255) }
+    return out
+}
+
+// The same where it's drawn on another image. That goes by 255 parts of the alpha in 24 bits, so what's right
+// between two colors is the lower one for some: 127 is what's drawn of 11 with an alpha of 22, and 128 what
+// `getRGB` gives.
+fn drawn_out(v: i32) -> i32 {
+    let a = (v >> 24) & 0xff
+    if a == 0 { return 0 }
+    let part = ((i64(255) << 25) + i64(a)) / (i64(a) * 2)
+    var out = a
+    for shift in [16u32, 8, 0] { out = (out << 8) | i32.wrap((i64((v >> shift) & 0xff) * part + (1 << 23)) >> 24).min(255) }
+    return out
+}
+
 //@ java/awt/image/BufferedImage.getRGB(II)I
 pub fn get_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> i32 ! Thrown {
     let at = try place(mut vm, this, x, y)
     let v = pixel(vm, this, at)
-    return if is_gray(vm.peek_i(this, TYPE)) { as_color(v) } else { v }
+    let kind = vm.peek_i(this, TYPE)
+    return if is_gray(kind) { as_color(v) } else if kind == PRE_ARGB { worked_out(v) } else { v }
 }
 
 //@ java/awt/image/BufferedImage.setRGB(III)V
@@ -165,7 +196,7 @@ pub fn set_color(vm: mut Vm, this: Ref, x: i32, y: i32, v: i32) ! Thrown {
     if is_gray(kind) or kind == FEW_COLORS or kind == INDEXED {
         fail cannot(mut vm, "java/awt/image/BufferedImage.setRGB(III)V in an image of the type {kind}")
     }
-    put(mut vm, this, at, if is_solid(kind) { v | i32.wrap(0xff000000u32) } else { v })
+    put(mut vm, this, at, if is_solid(kind) { v | i32.wrap(0xff000000u32) } else if kind == PRE_ARGB { worked_in(v) } else { v })
 }
 
 fn put(vm: mut Vm, this: Ref, at: usize, v: i32) {
@@ -277,6 +308,14 @@ fn mixed(over: i32, under: i32) -> i32 {
     return out
 }
 
+// The same for two colors with their alpha worked in, which only have to be added up.
+fn laid(over: i32, under: i32) -> i32 {
+    let left = 255 - ((over >> 24) & 0xff)
+    var out = 0
+    for shift in [24u32, 16, 8, 0] { out = (out << 8) | (((over >> shift) & 0xff) + (((under >> shift) & 0xff) * left * 2 + 255) / 510).min(255) }
+    return out
+}
+
 /// Each pixel is that of the other image its middle falls on, which is what Java does unless it's told of
 /// a better way.
 //@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIILjava/awt/image/ImageObserver;)Z
@@ -286,7 +325,8 @@ pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: 
         return true
     }
     let kind = vm.peek_i(to, TYPE)
-    let gray_from = is_gray(try vm.get_i(from, TYPE))
+    let kind_from = try vm.get_i(from, TYPE)
+    let gray_from = is_gray(kind_from)
     if is_gray(kind) and not gray_from {
         fail cannot(mut vm, "java/awt/Graphics.drawImage of a color image onto a gray one")
     }
@@ -305,8 +345,13 @@ pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: 
                 let its_column = (2 * i64(column - x) + 1) * i64(across) / (2 * i64(w))
                 let v = source[usize.wrap(its_row * i64(across) + its_column)]
                 let at = first + usize.wrap(row) * stride + usize.wrap(column)
+                if is_gray(kind) {
+                    xs[at] = v
+                    continue
+                }
                 // Drawn onto colors, a gray stays the number it is.
-                xs[at] = if is_gray(kind) { v } else { mixed(if gray_from { gray(v) } else { v }, xs[at]) }
+                let color = if gray_from { gray(v) } else { v }
+                xs[at] = if kind == PRE_ARGB { laid(if kind_from == PRE_ARGB { color } else { worked_in(color) }, xs[at]) } else { mixed(if kind_from == PRE_ARGB { drawn_out(color) } else { color }, xs[at]) }
             }
         }
     }
@@ -436,11 +481,12 @@ fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
     let kind = try vm.get_i(image, TYPE)
     let n: usize = if is_gray(kind) { 1 } else if is_solid(kind) { 3 } else { 4 }
     var pixels = List<u8>()
-    for v in pixels_of(vm, image) {
+    for p in pixels_of(vm, image) {
         if n == 1 {
-            pixels.push(u8.wrap(v))
+            pixels.push(u8.wrap(p))
             continue
         }
+        let v = if kind == PRE_ARGB { worked_out(p) } else { p }
         for shift in [16u32, 8, 0] { pixels.push(u8.wrap(v >> shift)) }
         if n == 4 { pixels.push(u8.wrap(v >> 24)) }
     }
