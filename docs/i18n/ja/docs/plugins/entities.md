@@ -305,7 +305,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 ### 状態の語 {#states}
 
-アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。保存はされません。エンティティが持たない語は無視され、参照では省かれます。
+アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。次の語を除いて、保存はされません: `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`。これらは一度変更されると、プレイヤー以外のエンティティとともに、`Bukkit.Aware` のような Paper での名前で保存されます。エンティティが持たない語は無視され、参照では省かれます。
 
 はいといいえは 1 と 0 です。別のエンティティは、アクションではハンドル、なしなら 0、参照では UUID で、いなければその語は省かれます。
 

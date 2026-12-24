@@ -305,7 +305,7 @@ E de um mundo, com `world_act`:
 
 ### Estados {#states}
 
-A ação `state` muda estas palavras e a consulta `get_state` as lê. Elas não são salvas. Uma palavra que a entidade não tem é ignorada, e a consulta a deixa de fora.
+A ação `state` muda estas palavras e a consulta `get_state` as lê. Elas não são salvas, exceto `aware`, `burns_in_day`, `goes_in_peaceful`, `most_air`, `freeze_locked`, `friction`, `ticks_itself`: depois que uma delas é mudada, uma entidade que não seja um jogador é salva com ela, com o nome que o Paper lhe dá, como `Bukkit.Aware`. Uma palavra que a entidade não tem é ignorada, e a consulta a deixa de fora.
 
 Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhuma, e o seu UUID na consulta, que deixa a palavra de fora quando não há nenhuma.
 
