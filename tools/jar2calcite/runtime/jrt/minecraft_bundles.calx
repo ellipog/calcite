@@ -1,0 +1,230 @@
+module jrt.minecraft_bundles
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{MINECRAFT_BUNDLE_CONTENTS, ILLEGAL_STATE_EXCEPTION, ITEM_TEMPLATE, MINECRAFT_ITEM_STACK}
+import jrt.component.{each}
+import jrt.component_types.{held}
+import jrt.component_values.{fields_of, new_value, put_field, to_tag}
+import jrt.data.{Data}
+import jrt.items.{most_of}
+import jrt.lists.{unmodifiable_list}
+import jrt.minecraft_items.{around, item_in}
+import jrt.minecraft_stacks.{shrink}
+import jrt.stack.{Stack, listed_tags}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Minecraft's values of an item's components that are more than one plain thing: what's in a bundle, and what
+// a resource pack picks a model by.
+
+/// The place of the picked item in a bundle and one more, or 0 for none. The server keeps that beside the item,
+/// so what's read from one never has any.
+const PICKED: usize = 0
+
+/// Where a value that's a list has it.
+const ALL: str = "."
+
+// What one item takes of a bundle, whose room is 1. The numbers are as large as an int at most.
+struct Share {
+    top: i64
+    bottom: i64
+}
+
+// One and several of another together, or none where the numbers get too large to be known.
+fn summed(a: Share, b: Share, times: i32) -> Share? {
+    let several = b.top * i64(times)
+    if several > i64(i32.MAX) {
+        return none
+    }
+    let top = a.top * b.bottom + several * a.bottom
+    let bottom = a.bottom * b.bottom
+    var x = top
+    var y = bottom
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    let most = i64(i32.MAX)
+    return if top / x > most or bottom / x > most { none } else { some(Share { top: top / x, bottom: bottom / x }) }
+}
+
+fn tags_of(vm: Vm, this: Ref) -> List<Tag> ! Thrown {
+    let had = try fields_of(vm, this)
+    return listed_tags(had.find(ALL)?.copy())
+}
+
+fn stacks_of(vm: Vm, this: Ref) -> List<Stack> ! Thrown {
+    return (try tags_of(vm, this)).map(|t| Stack.from_nbt(t))
+}
+
+// How much of a bundle is full, or none where that can't be known.
+fn filled(vm: mut Vm, all: List<Stack>) -> Share? {
+    var sum = Share { top: 0, bottom: 1 }
+    for one in all {
+        let its = share_of(mut vm, one) else return none
+        let more = summed(sum, its, one.count) else return none
+        sum = more
+    }
+    return some(sum)
+}
+
+// What one of a stack takes: a bundle what's in it and a sixteenth, a hive with bees all there is, and anything
+// else its part of a full stack.
+fn share_of(vm: mut Vm, stack: Stack) -> Share? {
+    if let List(inner) = held(mut vm, stack, "minecraft:bundle_contents") ?? Tag.End {
+        let its = filled(mut vm, inner.map(|t| Stack.from_nbt(t))) else return none
+        return summed(its, Share { top: 1, bottom: 16 }, 1)
+    }
+    if let List(bees) = held(mut vm, stack, "minecraft:bees") ?? Tag.End {
+        if not bees.is_empty() {
+            return some(Share { top: 1, bottom: 1 })
+        }
+    }
+    return some(Share { top: 1, bottom: i64(most_of(mut vm, stack).max(1)) })
+}
+
+// How many more of a stack there's room for.
+fn room_for(vm: mut Vm, all: List<Stack>, stack: Stack) -> i32 {
+    let full = filled(mut vm, all) else return 0
+    let one = share_of(mut vm, stack) else return 0
+    let left = (full.bottom - full.top) * one.bottom / (full.bottom * one.top)
+    return i32.wrap(left.max(0).min(i64(i32.MAX)))
+}
+
+//@ net/minecraft/world/item/component/BundleContents.<init>(Ljava/util/List;)V
+pub fn new_contents(vm: mut Vm, this: Ref, items: Ref) ! Thrown {
+    var tags: List<Tag> = []
+    for one in try each(mut vm, items) {
+        let stack = try item_in(vm, try vm.get_r(try vm.cast(one, ITEM_TEMPLATE), 0))
+        tags.push(stack.to_nbt() ?? Tag.End)
+    }
+    try fill_with(mut vm, this, tags)
+}
+
+fn fill_with(vm: mut Vm, this: Ref, tags: own List<Tag>) ! Thrown {
+    vm.set_data(this, Data.Item(Box(Stack { id: "component", count: 1 })))
+    try put_field(mut vm, this, ALL, Tag.List(tags))
+}
+
+/// What it holds, each a template that makes the stack.
+//@ net/minecraft/world/item/component/BundleContents.items()Ljava/util/List;
+pub fn contents(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for stack in try stacks_of(vm, this) {
+        let made = vm.new_object(ITEM_TEMPLATE)
+        let its = around(mut vm, stack.copy())
+        vm.put_r(made, 0, its)
+        out.push(made)
+    }
+    let list = vm.new_list(out)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ net/minecraft/world/item/component/BundleContents.size()I
+pub fn size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try stacks_of(vm, this)).len())
+}
+
+//@ net/minecraft/world/item/component/BundleContents.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try stacks_of(vm, this)).is_empty()
+}
+
+//@ net/minecraft/world/item/component/BundleContents.getSelectedItemIndex()I
+pub fn picked(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, PICKED)) - 1
+}
+
+//@ net/minecraft/world/item/component/BundleContents.getMaxAmountToAdd(Lnet/minecraft/world/item/ItemStack;)I
+pub fn most_to_add(vm: mut Vm, this: Ref, item: Ref) -> i32 ! Thrown {
+    let all = try stacks_of(vm, this)
+    let stack = try item_in(vm, item)
+    return room_for(mut vm, all, stack)
+}
+
+//@ net/minecraft/world/item/component/BundleContents$Mutable.<init>(Lnet/minecraft/world/item/component/BundleContents;)V
+pub fn new_builder(vm: mut Vm, this: Ref, of: Ref) ! Thrown {
+    let was = try vm.get_i(of, PICKED)
+    let tags = try tags_of(vm, of)
+    try fill_with(mut vm, this, tags)
+    vm.put_i(this, PICKED, was)
+}
+
+/// Puts in as many of a stack as there's room for, which leave it, in front of the others or with those of the same
+/// kind there. How many went in.
+//@ net/minecraft/world/item/component/BundleContents$Mutable.tryInsert(Lnet/minecraft/world/item/ItemStack;)I
+pub fn insert(vm: mut Vm, this: Ref, item: Ref) -> i32 ! Thrown {
+    var all = try stacks_of(vm, this)
+    var stack = try item_in(vm, item)
+    if stack.is_empty() or stack.id.ends_with("shulker_box") {
+        return 0
+    }
+    let amount = stack.count.min(room_for(mut vm, all, stack))
+    if amount <= 0 {
+        return 0
+    }
+    var total = amount
+    if most_of(mut vm, stack) > 1 {
+        if let at = all.position(|s| s.id == stack.id and s.parts == stack.parts) {
+            total += all.remove(at).count
+        }
+    }
+    stack.count = total
+    all.insert(0, stack)
+    try fill_with(mut vm, this, all.map(|s| s.to_nbt() ?? Tag.End))
+    try shrink(mut vm, item, amount)
+    return amount
+}
+
+/// Picks one, or none where it's picked already or isn't there.
+//@ net/minecraft/world/item/component/BundleContents$Mutable.toggleSelectedItem(I)V
+pub fn pick(vm: mut Vm, this: Ref, which: i32) ! Thrown {
+    let there = which >= 0 and usize.wrap(which) < (try stacks_of(vm, this)).len()
+    let now = try vm.get_i(this, PICKED)
+    vm.put_i(this, PICKED, if there and now != which + 1 { which + 1 } else { 0 })
+}
+
+//@ net/minecraft/world/item/component/BundleContents$Mutable.toImmutable()Lnet/minecraft/world/item/component/BundleContents;
+pub fn build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let was = try vm.get_i(this, PICKED)
+    let tags = try tags_of(vm, this)
+    let made = new_value(mut vm, MINECRAFT_BUNDLE_CONTENTS, Tag.List(tags))
+    vm.put_i(made, PICKED, was)
+    return made
+}
+
+/// The stack a template is of.
+//@ net/minecraft/world/item/ItemStackTemplate.create()Lnet/minecraft/world/item/ItemStack;
+pub fn create(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, try vm.get_r(this, 0))
+    return around(mut vm, stack)
+}
+
+//@ net/minecraft/world/item/ItemStackTemplate.fromNonEmptyStack(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/ItemStackTemplate;
+pub fn template_of(vm: mut Vm, item: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, try vm.cast(item, MINECRAFT_ITEM_STACK))
+    if stack.is_empty() {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Stack must be non-empty")
+    }
+    let its = around(mut vm, stack)
+    let made = vm.new_object(ITEM_TEMPLATE)
+    vm.put_r(made, 0, its)
+    return made
+}
+
+// What a resource pack picks a model by.
+
+//@ net/minecraft/world/item/component/CustomModelData.<init>(Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V
+pub fn new_model_data(vm: mut Vm, this: Ref, floats: Ref, flags: Ref, strings: Ref, colors: Ref) ! Thrown {
+    vm.set_data(this, Data.Item(Box(Stack { id: "component", count: 1 })))
+    for (name, kind, given) in [("floats", "float", floats), ("flags", "bool", flags), ("strings", "text", strings), ("colors", "int", colors)] {
+        var tags: List<Tag> = []
+        for one in try each(mut vm, given) {
+            tags.push(try to_tag(mut vm, kind, one))
+        }
+        if not tags.is_empty() {
+            try put_field(mut vm, this, name, Tag.List(tags))
+        }
+    }
+}

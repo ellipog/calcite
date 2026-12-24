@@ -121,6 +121,8 @@ What plugins call past Bukkit, in `net.minecraft` and `org.bukkit.craftbukkit`. 
 | `DedicatedServer.options` has what the server was started with. | It's null. | Nothing planned: Calcite's own options have other names. |
 | `MinecraftServer.getCommands()` has the tree of every command: the game's, Bukkit's and each plugin's. | It has only this plugin's own that are made with Brigadier. Taking one of those out of the tree, or putting one in, does the same as on Paper. A command of the game's or of another plugin's isn't in it, so taking that out does nothing, and one put in under such a name takes its place. | The server telling plugins its tree of commands and taking changes to it. |
 | CommandAPI's `NATIVE` executors get a sender that gives a command for somebody else, a `ProxiedNativeCommandSender`. | Making one throws, so such a command doesn't run. Its other executors do. | A sender in the library that hands what it's told on to another. |
+| A menu that a plugin runs itself with packets, as the library InvUI does, holds back what the server sends of the player's own inventory. | Those packets go out all the same. In a window with a lower half of its own, an item that comes to the player shows there until the plugin sends that slot again. | Letting plugins hold back `container_set_slot` and `container_set_content`, which the server counts on having arrived (CAL-2072). |
+| In such a menu, scrolling over a bundle picks the item that comes out of it next. | The first one always does. | An item in the library that keeps which one is picked. |
 
 ## Connections and their packets
 
