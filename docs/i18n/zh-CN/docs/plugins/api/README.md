@@ -160,14 +160,14 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `events` | 0 | 是 | 订阅事件并更改其结果。 |
 | `commands` | 1 | 是 | 注册命令并回复发送者。 |
 | `world_write` | 2 | 是 | 更改方块、方块实体、实体和物品栏。 |
-| `player_admin` | 3 | 是 | 踢出和转移玩家，更改其游戏模式或能力，并给予他们权限，其中包括 Minecraft 的所有命令的权限，例如 `/op`。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点只有来自同时拥有 `session_op` 的插件时才有效。 |
+| `player_admin` | 3 | 是 | 踢出和转移玩家，更改其游戏模式或能力，并给予他们权限，其中包括 Minecraft 的所有命令的权限，例如 `/op`。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点或 `minecraft.commandblock` 只有来自同时拥有 `session_op` 的插件时才有效。 |
 | `persistence` | 4 | 是 | 在世界数据旁存储持久数据和会话数据（D36）。 |
 | `messaging` | 5 | 是 | 向其他插件发送消息、定义插件事件，以及导出和调用服务。 |
 | `virtual` | 6 | 是 | 向玩家显示仅通过数据包呈现的对象和虚拟容器。 |
 | `files` | 7 | 是 | 读写插件自身目录内的文件。 |
 | `sqlite` | 8 | 是 | 使用插件自身的 SQLite 数据库。 |
 | `registries` | 9 | 否 | 注册自定义内容，这会更改保存的世界及客户端需要掌握的信息。 |
-| `providers` | 10 | 否 | 包装或替换游戏系统。 |
+| `providers` | 10 | 否 | 包装或替换游戏系统。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。 |
 | `dynamic_worlds` | 11 | 否 | 创建和卸载世界。 |
 | `console` | 12 | 否 | 以控制台身份执行命令。 |
 | `net_http` | 13 | 否 | 向其他主机发出 HTTP 和 HTTPS 请求。 |

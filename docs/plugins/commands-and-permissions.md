@@ -245,7 +245,7 @@ Who has a node by default is a `PermissionDefault`:
 | `default: Access.Op, level: n` | `op_level_1` to `op_level_4` | Operators of level `n` and up. `level` is 1 unless given. |
 | `default: Access.Nobody` | `nobody` | No one, until a permissions provider grants it. |
 
-A plugin that claims the permissions provider can grant or deny any node for any player. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4.
+A plugin that claims the permissions provider can grant or deny any node for any player. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does. Where it has no opinion, the default applies. See [Providers](providers.md). A node no plugin registered is held only by operators of level 4.
 
 A command with `requires` is left out of the tree sent to each player who lacks the node, and they can't run it. When what a player may use changes, because a node is registered, a plugin loads or unloads, a permissions provider says so with `permission_invalidate`, or their operator level changes, the server sends them a fresh tree. The console and RCON can run every global command, whatever its node, and no region command.
 
@@ -253,7 +253,7 @@ Answers are cached in each region for the rest of the tick, so checking the same
 
 ### Minecraft's commands
 
-With `player_set_permissions`, a plugin that has `player_admin` can also give players Minecraft's own commands, and take away the ones everybody has. Their nodes have the names Paper gives them: `minecraft.command.` and the command, such as `minecraft.command.time`. That includes `minecraft.command.op`: whoever is given it can run `/op`, and so make themselves an operator. Only give `player_admin` to plugins you'd trust with that. By default `player_admin` is enough for every command, as on Paper. With `require-trusted-plugins=true`, a node of one of Minecraft's commands set to true only counts from a plugin that also has `session_op`. Taking a command away only needs `player_admin` there too, and the log says once which plugin needs the grant.
+With `player_set_permissions`, a plugin that has `player_admin` can also give players Minecraft's own commands, and take away the ones everybody has. Their nodes have the names Paper gives them: `minecraft.command.` and the command, such as `minecraft.command.time`. That includes `minecraft.command.op`: whoever is given it can run `/op`, and so make themselves an operator. Only give `player_admin` to plugins you'd trust with that. By default `player_admin` is enough for every command, as on Paper. With `require-trusted-plugins=true`, a node of one of Minecraft's commands, or `minecraft.commandblock`, set to true only counts from a plugin that also has `session_op`. Taking a command away only needs `player_admin` there too, and the log says once which plugin needs the grant.
 
 - A command that asks for an operator level is for players with the level or the node. Taking the node away takes nothing from an operator.
 - `/me`, `/msg`, `/teammsg`, `/random`, `/trigger`, `/help` and `/list` ask for no level. Once a plugin says something of their node, it decides alone, for operators too. `/tell` and `/w` go by `minecraft.command.msg`, and `/help` by `bukkit.command.help`.
