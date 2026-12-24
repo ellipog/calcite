@@ -17,9 +17,11 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `Runtime.halt` ends the server at once, and nothing since the last save is kept. | The server saves and stops, as `System.exit` and `Bukkit.shutdown()` have it do. | Nothing: nobody is helped by a world that isn't saved. |
-| `dispatchCommand` and `performCommand` run any command before they return. This is assumed for a command inside an `onCommand`, not recorded yet. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. `dispatchCommand` answers true, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
 | A player a plugin gives a profile without a name in `AsyncPlayerPreLoginEvent` comes in with an empty name. | They're turned away and told why, and the log names the plugin. | A name no player can have would have to pass everywhere a name is used. |
 | Before a player goes through a portal into the End, `PortalCreateEvent` comes with `END_PLATFORM` and no blocks, ahead of `PlayerPortalEvent`. | `PlayerPortalEvent` comes first. `PortalCreateEvent` comes after it, and only if the platform changes. | Asking about the platform before it is known whether the player goes. |
+| A help topic factory that throws keeps the server from starting: the exception ends it with a crash report. | It's logged with the plugin's name, and the command goes without a topic. | Nothing: nobody is helped by a server that doesn't start. |
+| A factory for `Command`, `BukkitCommand` or `CommandExecutor` is asked for the server's own commands too. | It's asked for plugins' commands only. The server's own have topics as Paper makes them. | A `Command` object for each of the server's own commands. |
+| With no command running, as in a handler of a click or a scheduled task, `dispatchCommand` and `performCommand` run a command before they return. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. The answer is the same, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
 
 ## Databases
@@ -58,6 +60,14 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | `HttpClient.Builder` takes a proxy, an `Authenticator`, a `CookieHandler`, an `SSLContext`, `SSLParameters` and an address of its own to send from. | Each throws an `UnsupportedOperationException` that says what isn't done yet, and what works instead. `ProxySelector.getDefault()`, `NO_PROXY` and `SSLContext.getDefault()` are taken, as they ask for what a client does anyway. | The server's own client taking them, which sends every plugin's requests. |
 | `BodyPublishers.ofFile` and `ofInputStream` are read as the request is sent. | They're read as the publisher is made. | A request that waits for its body as well as for its answer. |
+
+## Arguments of commands
+
+From Paper's documentation, not recorded.
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| The message of `ArgumentTypes.signedMessage()` has the signature of the player's client, where it signs them. | It's always a message without one, as Paper gives for the console. | The argument shown to the client as Minecraft's `message`, so it signs it, and the signature handed on to the plugin. |
 
 ## Statistics for plugins' authors
 

@@ -147,6 +147,7 @@ What a plugin's command call returns when it didn't fail.
 | --- | --- | --- |
 | `done` | 0 | It ran, as any other value of zero or more says. |
 | `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
+| `threw` | 1414025815 | An exception came out of it. Whoever gave the outermost command that runs is told it failed, with the call's output as the reason, and what still waits in its queue is dropped, as for a command of the game's that throws. |
 
 ### PermissionDefault
 

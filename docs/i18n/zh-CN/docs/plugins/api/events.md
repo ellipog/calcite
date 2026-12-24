@@ -403,6 +403,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。1.21 起的宿主会发送。 可选。 |
 | `thrower` | [`handle:player`](README.md#handles) | 否 | 投掷它的玩家，适用于由物品投出的实体：雪球、鸡蛋、末影珍珠、药水、附魔之瓶、风弹、三叉戟或烟花火箭。此时 `hand` 和 `stack` 是该玩家的。1.21 起的宿主会发送。 可选。 |
 | `spends` | `bool` | 是 | 投掷是否消耗一个 `stack`。1.21 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_remove
 
@@ -437,6 +438,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。1.21 起的宿主会发送。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_death
 
@@ -530,6 +532,8 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。1.11 起的宿主会发送。 可选。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。点燃的 TNT 和末地水晶此时已经消失。1.21 起的宿主会发送。 可选。 |
 | `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。1.21 起的宿主会发送。 可选。 |
+| `fire` | `bool` | 是 | 是否在破坏方块的地方留下火。1.21 起的宿主会发送。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。1.21 起的宿主会发送。 可选。 |
 
 ## entity_target
 
@@ -1312,6 +1316,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 爆炸的实体，前提是它还在世界中。 可选。 |
 | `uuid` | `str` | 否 | 爆炸实体的 UUID，无论它是否还在，只要服务器知道。 可选。 |
 | `actor` | `nbt` | 否 | 引发爆炸者。服务器知道时，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## entity_change_block
 
@@ -1390,6 +1395,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `seconds` | `f32` | 是 | 燃烧的秒数，尚未因盔甲缩短。 |
 | `by` | [`handle:entity`](README.md#handles) | 否 | 点燃它的实体，例如着火的僵尸、箭或闪电。 可选。 |
 | `why` | `str` | 否 | `entity`、`fire`、`lava` 或 `sun`。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## player_fish
 
@@ -1499,6 +1505,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `attacker` 不同时提供，例如箭。 可选。 |
 | `amount` | `f32` | 是 | 伤害。`breaks` 为真时更改它没有作用。 |
 | `breaks` | `bool` | 否 | 是否即将损坏。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## hanging_break
 
@@ -1516,6 +1523,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `direct` | [`handle:entity`](README.md#handles) | 否 | 命中的实体，仅在与 `by` 不同时提供，例如箭。 可选。 |
 | `source` | [`handle:registry_entry`](README.md#handles) | 否 | 受到伤害时的伤害类型。 可选。 |
 | `item` | `bool` | 否 | 是否只打落展示框中的物品，展示框本身留下。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## entity_air
 
@@ -1590,6 +1598,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `why` | `str` | 否 | 任何攻击都有的击退为 `hurt`，疾跑或魔咒附加的为 `attack`，此外有 `sweep`、`shield`，箭自身的为 `projectile`，以及 `explosion`。 |
 | `strength` | `f64` | 否 | 强度，尚未计入抗性。 |
 | `push` | `vec3` | 是 | 对其运动的增量，单位为每 tick 方块数。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## client_payload
 
@@ -1650,6 +1659,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `commands` | `list:str` | 是 | 命令的名称，不含 `/`。 |
+| `trees` | `list:nbt` | 是 | 客户端为你的命令显示的参数，用来代替注册时的参数：一个最初为空的列表，可向其中添加包含 `commands`（命令的句柄）和 `nodes` 的复合标签。如果没有节点，客户端就不显示这些命令。服务器仍按注册时的方式读取命令。 |
 
 ## client_options
 
@@ -1782,11 +1792,12 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `lingering` | `bool` | 否 | 是否为滞留药水。 |
 | `targets` | [`list:handle:entity`](README.md#handles) | 是 | 如果药水有效果，则为受到效果的对象：附近的生物和玩家。处理程序可以加入同一世界的其他对象。滞留药水时为空。 |
-| `strengths` | `nbt` | 是 | 小数列表，与 `targets` 一一对应：效果到达的强度，最大为 1。为 0 的对象不受影响。 |
+| `strengths` | `list:f64` | 是 | 小数列表，与 `targets` 一一对应：效果到达的强度，最大为 1。为 0 的对象不受影响。 |
 | `hurt` | [`list:handle:entity`](README.md#handles) | 是 | 被它的水伤害的对象。处理程序可以去掉一些，也可以加入其他生物。 可选。 |
 | `put_out` | [`list:handle:entity`](README.md#handles) | 是 | 身上着火、会被它的水扑灭的对象。 可选。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | 是 | 因它的水获得空气的美西螈。 可选。 |
 | `cloud` | [`handle:entity`](README.md#handles) | 否 | 滞留药水留下的云雾。它还不在世界里，处理程序可以更改它。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## entity_breed
 
@@ -2192,6 +2203,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `face` | [`enum:Face`](types.md#face) | 否 | 该方块的面。 可选。 |
 | `xp` | `i32` | 是 | 经验值，0 表示没有。 |
 | `shows` | `bool` | 是 | 是否能看到和听到飞溅。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## item_merge
 
@@ -2917,7 +2929,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `pos` | `block_pos` | 否 | 告示牌。 |
 | `front` | `bool` | 否 | 书写的是否为正面。 |
-| `cause` | `str` | 否 | 原因：刚放置的告示牌为 `place`，点击已有的告示牌为 `use`。 |
+| `cause` | `str` | 否 | 原因：刚放置的告示牌为 `place`，点击已有的告示牌为 `use`，由插件打开的为 `plugin`。 |
 
 ## deep_sleep
 
@@ -3136,6 +3148,22 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `uuid` | `str` | 是 | 文本形式的 UUID。只有拥有 `auth` 的插件才能更改。 |
 | `properties` | `list:nbt` | 是 | 会话服务器提供的玩家信息，是由含 `name`、`value` 以及（已签名时）`signature` 的复合标签组成的列表。皮肤位于名为 `textures` 的一项中。 |
 | `reason` | `text` | 是 | 取消时的拒绝原因。 |
+
+## sign_written
+
+客户端发来了玩家在告示牌编辑界面中写下的内容。此事件在任何检查之前触发，因此那里可能没有告示牌，例如只向客户端显示的告示牌。取消后不再处理这些文字，也不会触发 `sign_change`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 242 | 1.21 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 玩家所在的世界。 |
+| `pos` | `block_pos` | 否 | 客户端所说的告示牌位置。 |
+| `front` | `bool` | 否 | 是否为告示牌的正面。 |
+| `lines` | `nbt` | 否 | `lines`，自上而下的四行，每行为一个 NBT 形式的文本组件。 |
 
 ## player_entering
 

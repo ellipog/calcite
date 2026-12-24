@@ -1,0 +1,191 @@
+/// Checks the acts of `entity_act` that only show in the player's client (CAL-2839), on a live server,
+/// natively and on Wasmtime: a message said as somebody's own, a message taken away again, a dialog
+/// opened and closed, and the links of the pause menu. It reads what the client got, and what's refused.
+module test.plugin_client_acts
+
+import protocol.chat.{ClientboundDeleteChat, ClientboundDisguisedChat, ServerboundChatCommand}
+import protocol.common.{ClientboundServerLinks, ClientboundShowDialog, LinkKind}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, load_vanilla_data, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, recorded_server}
+
+const ACTS: str = #"
+import calcite.{ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Greedy, Source, Text, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "acts", api: "1.21")
+pub struct Acts {
+    act: Act
+}
+
+// `given`, with `signature:N` as the bytes 0, 1, 2 and so on, N of them.
+fn filled(given: LinkedMap<String, Tag>) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    for (key, value) in given {
+        var there = value.copy()
+        if key == "signature" {
+            if let n = value.as_int() {
+                var bytes = List<i8>()
+                for i in 0..n { bytes.push(i8.wrap(i)) }
+                there = Tag.ByteArray(bytes)
+            }
+        }
+        out.insert(key.copy(), there)
+    }
+    return Tag.Compound(out)
+}
+
+@command("act")
+pub fn act(ctx: ServerCtx, src: Source, what: String, with: Greedy) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let ok(tag) = parse_snbt(with.text) else fail Text.plain("that isn't SNBT.")
+    let Tag.Compound(given) = tag else fail Text.plain("that isn't a compound.")
+    return match ctx.entity_act(try ctx.player_entity(me), what, to_bytes(filled(given))) {
+        ok(_) => Text.plain("done."),
+        err(e) => Text.plain("refused {e.name()}."),
+    }
+}
+"#
+
+const SEEN: [str; 6] = ["disguised_chat", "delete_chat", "show_dialog", "clear_dialog", "server_links", "system_chat"]
+
+/// What the client of the player at `at` gets from the act `what`: the packets of `SEEN` in order, the
+/// answer to the command among them. A native plugin's act is done as its call ends.
+fn acted(rig: mut Rig, at: usize, what: str) -> List<(String, List<u8>)> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.clients[at].play_bytes = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: "acts:act {what}" }, State.Play))
+    var got: List<(String, List<u8>)> = []
+    var ticks = 200
+    while ticks > 0 {
+        ticks -= 1
+        rig.tick()
+        let sent: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+        for (id, body) in sent {
+            let name = names[usize.wrap(id)].copy()
+            if SEEN.any(|s| name == s) { got.push((name, body.copy())) }
+        }
+        rig.clients[at].play_bytes = some([])
+        if got.any(|p| p.0 == "system_chat") { ticks = ticks.min(3) }
+    }
+    rig.clients[at].play_bytes = none
+    // A command counts 20 towards the spam kick, which falls one a tick.
+    rig.tick_n(20)
+    return got
+}
+
+fn answer(got: List<(String, List<u8>)>) -> String {
+    for (name, body) in got {
+        if name != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        return ClientboundSystemChat.read(mut r)!.content.to_json()
+    }
+    return String("nothing")
+}
+
+/// The one packet the act sent beside its answer.
+fn shown(rig: mut Rig, at: usize, what: str, name: str) -> Reader {
+    let got = acted(mut rig, at, what)
+    assert(answer(got).contains("done."), "{what}: {answer(got)}")
+    let others = got.filter(|p| p.0 != "system_chat")
+    assert(others.len() == 1 and others[0].0 == name, "{what}: {others.map(|p| p.0.copy())}")
+    return Reader.new(others[0].1.copy())
+}
+
+/// Nothing's sent, and a plugin on Wasmtime is told why. A native one's act waits for its call to end.
+fn refused(rig: mut Rig, at: usize, what: str, runtime: String) {
+    let got = acted(mut rig, at, what)
+    let told = if runtime == "wasm" { "refused bad_argument." } else { "done." }
+    assert(got.len() == 1 and answer(got).contains(told), "{what}: {got.map(|p| p.0.copy())} {answer(got)}")
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = recorded_server(dir.copy(), [String("acts")], load_vanilla_data(), join(dir, "world"), runtime == "wasm")
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.tick_n(5)
+
+    // As `/msg` says it, from somebody who isn't there, and with a type that has no target.
+    var r = shown(mut rig, steve, "show_chat \{type:'minecraft:msg_command_incoming',text:\{text:'psst',color:'red'\},name:'Cid',target:'Dan'\}", "disguised_chat")
+    let told = ClientboundDisguisedChat.read(mut r)!
+    assert(told.message.to_json() == #"{"text":"psst","color":"red"}"#, "the message: {told.message.to_json()}")
+    assert(told.chat_type.name.to_json() == "\"Cid\"", "who says it: {told.chat_type.name.to_json()}")
+    let to = told.chat_type.target_name else panic("to nobody")
+    assert(to.to_json() == "\"Dan\"", "to whom: {to.to_json()}")
+    r = shown(mut rig, steve, "show_chat \{text:'hello',name:'Cid'\}", "disguised_chat")
+    let plain = ClientboundDisguisedChat.read(mut r)!
+    assert(plain.chat_type.target_name == none and plain.chat_type.chat_type != told.chat_type.chat_type, "a plain one")
+    refused(mut rig, steve, "show_chat \{type:'nope',text:'hello',name:'Cid'\}", runtime)
+
+    // Taken away by its whole signature.
+    r = shown(mut rig, steve, "delete_chat \{signature:256\}", "delete_chat")
+    let gone = ClientboundDeleteChat.read(mut r)!
+    let full = gone.signature.full else panic("only a number")
+    assert(full.bytes.len() == 256 and full.bytes[1] == 1 and full.bytes[255] == 255, "the signature")
+    refused(mut rig, steve, "delete_chat \{signature:3\}", runtime)
+    refused(mut rig, steve, "delete_chat \{\}", runtime)
+
+    // One of the server's own by its ID, one given whole, and none.
+    r = shown(mut rig, steve, "show_dialog \{dialog:'minecraft:quick_actions'\}", "show_dialog")
+    let named = ClientboundShowDialog.read(mut r)!
+    assert(named.dialog.id > 0 and named.dialog.inline == none, "by its ID")
+    r = shown(mut rig, steve, "show_dialog \{dialog:\{type:'minecraft:notice',title:'Hi'\}\}", "show_dialog")
+    let whole = ClientboundShowDialog.read(mut r)!
+    let inline = whole.dialog.inline else panic("not whole")
+    assert(inline.to_snbt().contains("Hi"), "given whole: {inline.to_snbt()}")
+    _ = shown(mut rig, steve, "show_dialog \{\}", "clear_dialog")
+    refused(mut rig, steve, "show_dialog \{dialog:'minecraft:nope'\}", runtime)
+    refused(mut rig, steve, "show_dialog \{dialog:3\}", runtime)
+
+    // The links of the pause menu, one of the game's own kinds and one with a name.
+    r = shown(mut rig, steve, "show_links \{links:[\{type:6,url:'https://example.com/a'\},\{name:'Wiki',url:'https://example.com/b'\}]\}", "server_links")
+    let links = ClientboundServerLinks.read(mut r)!.links
+    assert(links.len() == 2 and links[0].kind == LinkKind.Known(6) and links[0].link == "https://example.com/a", "a known kind")
+    let LinkKind.Named(called) = links[1].kind else panic("no name")
+    assert(called.to_json() == "\"Wiki\"" and links[1].link == "https://example.com/b", "a named one: {called.to_json()}")
+    r = shown(mut rig, steve, "show_links \{links:[]\}", "server_links")
+    assert(ClientboundServerLinks.read(mut r)!.links.is_empty(), "none")
+    refused(mut rig, steve, "show_links \{links:[\{type:10,url:'https://example.com'\}]\}", runtime)
+    refused(mut rig, steve, "show_links \{links:[\{name:'Wiki'\}]\}", runtime)
+    refused(mut rig, steve, "show_links \{\}", runtime)
+    stopped(mut rig)
+    println(runtime)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_CLIENT_ACTS_DIR") {
+        exercise(dir, variable("CALCITE_CLIENT_ACTS_RUNTIME") ?? String("native"))
+        return
+    }
+    let prebuilt = variable("CALCITE_CLIENT_ACTS_FIXTURES")
+    let publish = "CALCITE_BUILD_CLIENT_ACTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["acts"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "acts", String(ACTS), "\"commands\", \"whole_world\", \"world_write\"", runtime == "wasm", "1.21"), "building acts needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // Native libraries stay mapped till the process that loaded them exits.
+            let child = Command.new(current_exe()).arg("plugin_client_acts").env("CALCITE_CLIENT_ACTS_DIR", dir.copy()).env("CALCITE_CLIENT_ACTS_RUNTIME", String(runtime)).output()!
+            assert(child.status.success(), "{runtime}: {child.text()}{child.error_text()}")
+            print(child.text())
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

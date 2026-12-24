@@ -1,0 +1,564 @@
+module jrt.arguments
+
+import jrt.argument_host.{Argument, Asker, Tested, found_entities, look_at_argument}
+import jrt.argument_kinds.{BLOCK_POS, COLUMN_POS, ENTITY, KIND, KINDS, ONE, PLAYERS, PROFILE, ROTATION, SETTING, VEC2, VEC3, ANGLE, props_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.brigadier.{EXECUTOR, SENDER, WHERE, new_source}
+import jrt.classes.{ANGLE_IMPL, COLUMN_BLOCK_POSITION_IMPL, COLUMN_FINE_POSITION_IMPL, COMMAND_SOURCE, COMPONENT_MESSAGE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, PLACE_ARGUMENT, PROFILE_ARGUMENT, READ_ANGLE, READ_BLOCK, READ_COLUMN, READ_ENTITIES, READ_LINE, READ_PLAYERS, READ_POINT, READ_PROFILES, READ_ROTATION, SELECTOR_ARGUMENT}
+import jrt.entities.{uuid_of}
+import jrt.game.{text_list}
+import jrt.items.{tag_component}
+import jrt.locations.{float_hash}
+import jrt.boxes.{double_hash}
+import jrt.outside.{Place, Uuid}
+import jrt.permissions.{allowed}
+import jrt.positions.{block_position, fine_position, rotation}
+import jrt.profiles.{new_profile}
+import jrt.vm.{CAUSE, Vm}
+import jrt.world_entities.{ref_seen}
+import jrt.worlds.{new_uuid, place_at}
+import std.nbt.{Tag}
+
+// Paper's `ArgumentTypes`: the arguments of Minecraft's own commands, for a plugin's. The server reads
+// each one and says what it could be, by the code of its own commands, through `jrt.argument_host`. So
+// what's wrong with one, and where, is Minecraft's own message.
+//
+// A position, a selector and a few others read as a resolver, which asks the server again once the
+// command runs, for who runs it. What reads as something at once is in `jrt.argument_values`.
+
+/// The places of a `ReadArgument`'s argument, the line it was in, and where it started there.
+const TYPE: usize = 0
+const LINE: usize = 1
+const START: usize = 0
+
+/// An argument of one of the classes for them.
+pub fn new_argument(vm: mut Vm, class: i32, kind: i32, setting: i32) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_i(o, KIND, kind)
+    vm.put_i(o, SETTING, setting)
+    return o
+}
+
+fn as_asked(vm: Vm, this: Ref, line: String, at: i32) -> Argument ! Thrown {
+    return Argument { kind: String(KINDS[usize.wrap(vm.peek_i(this, KIND))].0), props: try props_of(vm, this), text: line.copy(), at: at }
+}
+
+// Who asks.
+
+/// Whoever `source` is. `none` is a line that's nobody's, which may have any selector. Only Paper's own
+/// kind of source has a permission to ask for one.
+fn asker(vm: mut Vm, source: Ref) -> Asker ! Thrown {
+    let nowhere = Place { world: "minecraft:overworld", x: 0.0, y: 0.0, z: 0.0 }
+    if source == NULL or not vm.is_a(source, COMMAND_SOURCE) {
+        return Asker { who: none, place: nowhere, selectors: source == NULL }
+    }
+    let sender = vm.peek_r(source, SENDER)
+    let selectors = try allowed(mut vm, sender, "minecraft.command.selector")
+    return try asker_at(mut vm, source, selectors)
+}
+
+fn asker_at(vm: mut Vm, source: Ref, selectors: bool) -> Asker ! Thrown {
+    let executor = vm.peek_r(source, EXECUTOR)
+    let who: Uuid? = if executor == NULL { none } else { some(try uuid_of(vm, executor)) }
+    let at = vm.peek_r(source, WHERE)
+    let place = try place_at(mut vm, at)
+    return Asker { who: who, place: place, selectors: selectors }
+}
+
+/// Asks the server, which says no only where a plugin can't ask it anything: from another thread, or in
+/// the middle of something.
+fn ask_server(vm: mut Vm, what: str, a: Argument, by: Asker?, on: Tested) -> Tag ! Thrown {
+    return match look_at_argument(mut vm.host, what, a, by, on) {
+        ok(said) => said,
+        err(why) => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Can't {what} an argument now: {why}"),
+    }
+}
+
+// What's wrong with one.
+
+/// Brigadier's exception with a text of Minecraft's, at a place in a line, or at none for -1.
+pub fn syntax_error(vm: mut Vm, message: Ref, line: Ref, at: i32) -> Thrown {
+    return match new_syntax_error(mut vm, message, line, at) {
+        ok(e) => Thrown.Ex(e),
+        err(e) => e,
+    }
+}
+
+fn new_syntax_error(vm: mut Vm, message: Ref, line: Ref, at: i32) -> Ref ! Thrown {
+    let o = vm.new_object(COMPONENT_MESSAGE)
+    vm.put_r(o, 0, message)
+    let kind = try (vm.hooks.new_syntax_type)(mut vm, o)
+    if at < 0 {
+        return try (vm.hooks.new_syntax_error)(mut vm, kind, o)
+    }
+    return try (vm.hooks.new_syntax_error_at)(mut vm, kind, o, line, at)
+}
+
+// Fails with what the server says is wrong, if it says so, `at` a place in `line` or at none for -1.
+fn check(vm: mut Vm, said: Tag, line: Ref, at: i32) ! Thrown {
+    if let message = said.get("error") {
+        let text = tag_component(mut vm, some(message))
+        fail syntax_error(mut vm, text, line, at)
+    }
+}
+
+pub fn whole(t: Tag, key: str) -> i32 {
+    return i32.wrap((t.get(key) ?? Tag.End).as_int() ?? 0)
+}
+
+// Reading one.
+
+/// What an argument reads as, and the line it's in.
+pub struct Reading {
+    pub value: Tag
+    pub line: Ref
+    pub start: i32
+}
+
+/// Reads the argument where `reader` is, which is past it then.
+pub fn read_with(vm: mut Vm, this: Ref, reader: Ref, source: Ref) -> Reading ! Thrown {
+    try vm.not_null(reader)
+    let line = try (vm.hooks.reader_text)(mut vm, reader)
+    let start = try (vm.hooks.reader_cursor)(mut vm, reader)
+    let by = try asker(mut vm, source)
+    let text = try vm.text(line)
+    let a = try as_asked(vm, this, text, start)
+    let said = try ask_server(mut vm, "read", a, some(by), Tested.Nothing)
+    try check(mut vm, said, line, whole(said, "cursor"))
+    try (vm.hooks.reader_goes_to)(mut vm, reader, whole(said, "end"))
+    return Reading { value: said.get("value") ?? Tag.End, line: line, start: start }
+}
+
+/// Reads one that finds what it names later, as an object of `class`.
+pub fn read_later(vm: mut Vm, class: i32, this: Ref, reader: Ref, source: Ref) -> Ref ! Thrown {
+    let r = try read_with(mut vm, this, reader, source)
+    return held_as(mut vm, class, this, r)
+}
+
+/// What was read, as an object of `class` that can ask about it again.
+pub fn held_as(vm: mut Vm, class: i32, this: Ref, r: Reading) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, TYPE, this)
+    vm.put_r(o, LINE, r.line)
+    vm.put_i(o, START, r.start)
+    return o
+}
+
+//@ calcite/VanillaArgument.parse(Lcom/mojang/brigadier/StringReader;)Ljava/lang/Object;
+pub fn parse(vm: mut Vm, this: Ref, reader: Ref) -> Ref ! Thrown {
+    return try (vm.hooks.parse_argument_for)(mut vm, this, reader, NULL)
+}
+
+/// What the server finds for one that was read, for whoever `source` is. Paper asks here too whether they
+/// may use a selector, and what's wrong is at no place in the line.
+pub fn find(vm: mut Vm, this: Ref, source: Ref) -> Tag ! Thrown {
+    try vm.not_null(source)
+    let papers = if vm.is_a(source, COMMAND_SOURCE) { source } else { NULL }
+    let by = try asker(mut vm, papers)
+    let line = try vm.get_r(this, LINE)
+    let text = try vm.text(line)
+    let a = try as_asked(vm, vm.peek_r(this, TYPE), text, vm.peek_i(this, START))
+    let said = try ask_server(mut vm, "find", a, some(by), Tested.Nothing)
+    try check(mut vm, said, line, -1)
+    return said.get("found") ?? Tag.End
+}
+
+/// Whether what was read holds for something: 1, 0, or -1 for a block in a chunk that isn't loaded.
+pub fn test(vm: mut Vm, this: Ref, on: Tested) -> i32 ! Thrown {
+    let text = try vm.text(try vm.get_r(this, LINE))
+    let a = try as_asked(vm, vm.peek_r(this, TYPE), text, vm.peek_i(this, START))
+    let said = try ask_server(mut vm, "test", a, none, on)
+    return whole(said, "passed")
+}
+
+// What it could be.
+
+//@ calcite/VanillaArgument.listSuggestions(Lcom/mojang/brigadier/context/CommandContext;Lcom/mojang/brigadier/suggestion/SuggestionsBuilder;)Ljava/util/concurrent/CompletableFuture;
+pub fn list_suggestions(vm: mut Vm, this: Ref, context: Ref, builder: Ref) -> Ref ! Thrown {
+    try vm.not_null(context)
+    try vm.not_null(builder)
+    let source = try (vm.hooks.context_source)(mut vm, context)
+    let by = try asker(mut vm, source)
+    let line = try (vm.hooks.builder_text)(mut vm, builder)
+    let at = try (vm.hooks.builder_start)(mut vm, builder)
+    let text = try vm.text(line)
+    let a = try as_asked(vm, this, text, at)
+    let said = try ask_server(mut vm, "suggest", a, some(by), Tested.Nothing)
+    let start = whole(said, "start")
+    var to = builder
+    if start != at {
+        to = try (vm.hooks.builder_from)(mut vm, builder, start)
+    }
+    let options = if let List(l) = said.get("options") ?? Tag.End { l } else { [] }
+    for one in options {
+        var tip = NULL
+        if let t = one.get("tooltip") {
+            let shown = tag_component(mut vm, some(t))
+            tip = vm.new_object(COMPONENT_MESSAGE)
+            vm.put_r(tip, 0, shown)
+        }
+        // Brigadier sorts numbers as numbers.
+        if let n = (one.get("number") ?? Tag.End).as_int() {
+            _ = if tip == NULL { try (vm.hooks.suggest_number)(mut vm, to, i32.wrap(n)) } else { try (vm.hooks.suggest_number_with)(mut vm, to, i32.wrap(n), tip) }
+        } else if let String(s) = one.get("text") ?? Tag.End {
+            let word = vm.new_text(s.copy())
+            _ = if tip == NULL { try (vm.hooks.suggest_text)(mut vm, to, word) } else { try (vm.hooks.suggest_text_with)(mut vm, to, word, tip) }
+        }
+    }
+    let total = whole(said, "total")
+    if total > 0 {
+        vm.host.log("WARN", "Only {options.len()} of the {total} completions of an argument are given")
+    }
+    return try (vm.hooks.builder_done)(mut vm, to)
+}
+
+//@ calcite/VanillaArgument.getExamples()Ljava/util/Collection;
+pub fn examples(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = KINDS[usize.wrap(try vm.get_i(this, KIND))].1
+    return text_list(mut vm, all.split("|").map(|s| s.copy()))
+}
+
+// Entities and players.
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.entity()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn entity(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, SELECTOR_ARGUMENT, ENTITY, ONE)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.entities()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn entities(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, SELECTOR_ARGUMENT, ENTITY, 0)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.player()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn player(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, SELECTOR_ARGUMENT, ENTITY, ONE | PLAYERS)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.players()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn players(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, SELECTOR_ARGUMENT, ENTITY, PLAYERS)
+}
+
+//@ calcite/SelectorArgument.parse(Lcom/mojang/brigadier/StringReader;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn parse_selector(vm: mut Vm, this: Ref, reader: Ref, source: Ref) -> Ref ! Thrown {
+    let class = if vm.peek_i(this, SETTING) & PLAYERS != 0 { READ_PLAYERS } else { READ_ENTITIES }
+    return try read_later(mut vm, class, this, reader, source)
+}
+
+/// The entities the server found, as objects.
+fn entity_list(vm: mut Vm, found: Tag) -> Ref {
+    var out: List<Ref> = []
+    if let LongArray(handles) = found {
+        for s in found_entities(vm.host, handles) {
+            let o = ref_seen(mut vm, s)
+            if o != NULL {
+                out.push(o)
+            }
+        }
+    }
+    return vm.new_list(out)
+}
+
+//@ calcite/ReadEntities.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+//@ calcite/ReadPlayers.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_entities(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let found = try find(mut vm, this, source)
+    return entity_list(mut vm, found)
+}
+
+/// `Bukkit.selectEntities`: whom a selector finds for a sender, who can be anyone.
+//@ org/bukkit/Server.selectEntities(Lorg/bukkit/command/CommandSender;Ljava/lang/String;)Ljava/util/List;
+pub fn select_entities(vm: mut Vm, _this: Ref, sender: Ref, selector: Ref) -> Ref ! Thrown {
+    if selector == NULL or sender == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, if selector == NULL { "selector cannot be null" } else { "CommandSender sender cannot be null" })
+    }
+    let source = try new_source(mut vm, sender)
+    let by = try asker_at(mut vm, source, true)
+    let text = try vm.text(selector)
+    let a = Argument { kind: "entity", props: [("single", Tag.Byte(0)), ("players", Tag.Byte(0))], text: text.copy(), at: 0 }
+    let read = try ask_server(mut vm, "read", a, some(by.copy()), Tested.Nothing)
+    if let message = read.get("error") {
+        let shown = tag_component(mut vm, some(message))
+        let cause = try new_syntax_error(mut vm, shown, selector, whole(read, "cursor"))
+        let o = vm.new_throwable(ILLEGAL_ARGUMENT_EXCEPTION, "Could not parse selector: {text}")
+        vm.put_r(o, CAUSE, cause)
+        fail Thrown.Ex(o)
+    }
+    if whole(read, "end") != i32.wrap(text.utf16_len()) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Spurious trailing data in selector: {text}")
+    }
+    let said = try ask_server(mut vm, "find", a, some(by), Tested.Nothing)
+    // There's nobody where it says that nobody was found.
+    return entity_list(mut vm, said.get("found") ?? Tag.End)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.playerProfiles()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn player_profiles(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, PROFILE_ARGUMENT, PROFILE, 0)
+}
+
+//@ calcite/ProfileArgument.parse(Lcom/mojang/brigadier/StringReader;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn parse_profiles(vm: mut Vm, this: Ref, reader: Ref, source: Ref) -> Ref ! Thrown {
+    return try read_later(mut vm, READ_PROFILES, this, reader, source)
+}
+
+//@ calcite/ReadProfiles.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_profiles(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if let List(all) = try find(mut vm, this, source) {
+        for one in all {
+            let id = uuid_object(mut vm, one.get("uuid") ?? Tag.End)
+            var name = NULL
+            if let String(s) = one.get("name") ?? Tag.End {
+                name = vm.new_text(s.copy())
+            }
+            let made = new_profile(mut vm, id, name)
+            out.push(made)
+        }
+    }
+    return vm.new_list(out)
+}
+
+/// The `UUID` that four numbers are, or null.
+pub fn uuid_object(vm: mut Vm, t: Tag) -> Ref {
+    let IntArray(n) = t else return NULL
+    if n.len() != 4 {
+        return NULL
+    }
+    return new_uuid(mut vm, Uuid { most: i64(n[0]) << 32 | i64(u32.wrap(n[1])), least: i64(n[2]) << 32 | i64(u32.wrap(n[3])) })
+}
+
+// Places.
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.blockPosition()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn block_argument(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, PLACE_ARGUMENT, BLOCK_POS, 0)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.columnBlockPosition()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn column_argument(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, PLACE_ARGUMENT, COLUMN_POS, 0)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.finePosition()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn fine_argument(vm: mut Vm) -> Ref {
+    return fine_argument_centered(mut vm, false)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.finePosition(Z)Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn fine_argument_centered(vm: mut Vm, center: bool) -> Ref {
+    return new_argument(mut vm, PLACE_ARGUMENT, VEC3, if center { 1 } else { 0 })
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.columnFinePosition()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn fine_column_argument(vm: mut Vm) -> Ref {
+    return fine_column_argument_centered(mut vm, false)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.columnFinePosition(Z)Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn fine_column_argument_centered(vm: mut Vm, center: bool) -> Ref {
+    return new_argument(mut vm, PLACE_ARGUMENT, VEC2, if center { 1 } else { 0 })
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.rotation()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn rotation_argument(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, PLACE_ARGUMENT, ROTATION, 0)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/ArgumentTypes.angle()Lcom/mojang/brigadier/arguments/ArgumentType;
+pub fn angle_argument(vm: mut Vm) -> Ref {
+    return new_argument(mut vm, PLACE_ARGUMENT, ANGLE, 0)
+}
+
+//@ calcite/PlaceArgument.parse(Lcom/mojang/brigadier/StringReader;Ljava/lang/Object;)Ljava/lang/Object;
+pub fn parse_place(vm: mut Vm, this: Ref, reader: Ref, source: Ref) -> Ref ! Thrown {
+    let class = match vm.peek_i(this, KIND) {
+        BLOCK_POS => READ_BLOCK,
+        COLUMN_POS => READ_COLUMN,
+        VEC3 => READ_POINT,
+        VEC2 => READ_LINE,
+        ROTATION => READ_ROTATION,
+        _ => READ_ANGLE,
+    }
+    return try read_later(mut vm, class, this, reader, source)
+}
+
+fn ints(t: Tag, n: usize) -> List<i32> {
+    if let IntArray(l) = t {
+        if l.len() == n {
+            return l.copy()
+        }
+    }
+    return [0; n]
+}
+
+fn reals(t: Tag, n: usize) -> List<f64> {
+    if let List(l) = t {
+        if l.len() == n {
+            return l.map(|v| v.as_float() ?? 0.0)
+        }
+    }
+    return [0.0; n]
+}
+
+//@ calcite/ReadBlock.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_block(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let at = ints(try find(mut vm, this, source), 3)
+    return block_position(mut vm, at[0], at[1], at[2])
+}
+
+//@ calcite/ReadPoint.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_point(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let at = reals(try find(mut vm, this, source), 3)
+    return fine_position(mut vm, at[0], at[1], at[2])
+}
+
+//@ calcite/ReadColumn.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_column(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let at = ints(try find(mut vm, this, source), 2)
+    let o = vm.new_object(COLUMN_BLOCK_POSITION_IMPL)
+    vm.put_i(o, 0, at[0])
+    vm.put_i(o, 1, at[1])
+    return o
+}
+
+//@ calcite/ReadLine.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_line(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let at = reals(try find(mut vm, this, source), 2)
+    let o = vm.new_object(COLUMN_FINE_POSITION_IMPL)
+    vm.put_d(o, 0, at[0])
+    vm.put_d(o, 1, at[1])
+    return o
+}
+
+//@ calcite/ReadRotation.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)Ljava/lang/Object;
+pub fn resolve_rotation(vm: mut Vm, this: Ref, source: Ref) -> Ref ! Thrown {
+    let turn = reals(try find(mut vm, this, source), 2)
+    return rotation(mut vm, f32.nearest(turn[0]), f32.nearest(turn[1]))
+}
+
+//@ io/papermc/paper/command/brigadier/argument/resolvers/AngleResolver.resolve(Lio/papermc/paper/command/brigadier/CommandSourceStack;)F
+pub fn resolve_angle(vm: mut Vm, this: Ref, source: Ref) -> f32 ! Thrown {
+    return f32.nearest((try find(mut vm, this, source)).as_float() ?? 0.0)
+}
+
+// Places without a height.
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnBlockPosition.blockX()I
+pub fn column_x(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnBlockPosition.blockZ()I
+pub fn column_z(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnBlockPosition.toPosition(I)Lio/papermc/paper/math/BlockPosition;
+pub fn column_at(vm: mut Vm, this: Ref, y: i32) -> Ref ! Thrown {
+    let x = try column_x(vm, this)
+    let z = vm.peek_i(this, 1)
+    return block_position(mut vm, x, y, z)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnBlockPositionImpl.equals(Ljava/lang/Object;)Z
+pub fn column_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, COLUMN_BLOCK_POSITION_IMPL) and vm.peek_i(this, 0) == vm.peek_i(other, 0) and vm.peek_i(this, 1) == vm.peek_i(other, 1)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnBlockPositionImpl.hashCode()I
+pub fn column_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try column_x(vm, this)).wrapping_mul(31).wrapping_add(vm.peek_i(this, 1))
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnBlockPositionImpl.toString()Ljava/lang/String;
+pub fn column_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try column_x(vm, this)
+    let z = vm.peek_i(this, 1)
+    return vm.new_text("ColumnBlockPositionImpl[blockX={x}, blockZ={z}]")
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnFinePosition.x()D
+pub fn line_x(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, 0)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnFinePosition.z()D
+pub fn line_z(vm: Vm, this: Ref) -> f64 ! Thrown {
+    return try vm.get_d(this, 1)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnFinePosition.toPosition(D)Lio/papermc/paper/math/FinePosition;
+pub fn line_at(vm: mut Vm, this: Ref, y: f64) -> Ref ! Thrown {
+    let x = try line_x(vm, this)
+    let z = vm.peek_d(this, 1)
+    return fine_position(mut vm, x, y, z)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnFinePositionImpl.equals(Ljava/lang/Object;)Z
+pub fn line_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, COLUMN_FINE_POSITION_IMPL) and [0usize, 1].all(|at| vm.peek_d(this, at).total_cmp(vm.peek_d(other, at)) == Ordering.Equal)
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnFinePositionImpl.hashCode()I
+pub fn line_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return double_hash(try line_x(vm, this)).wrapping_mul(31).wrapping_add(double_hash(vm.peek_d(this, 1)))
+}
+
+//@ io/papermc/paper/command/brigadier/argument/position/ColumnFinePositionImpl.toString()Ljava/lang/String;
+pub fn line_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try line_x(vm, this)
+    let z = vm.peek_d(this, 1)
+    return vm.new_text("ColumnFinePositionImpl[x={x}, z={z}]")
+}
+
+// `Angle`.
+
+fn new_angle(vm: mut Vm, degrees: f32, by_view: bool) -> Ref {
+    let o = vm.new_object(ANGLE_IMPL)
+    vm.put_f(o, 0, degrees)
+    vm.put_i(o, 1, if by_view { 1 } else { 0 })
+    return o
+}
+
+//@ io/papermc/paper/math/Angle.absolute(F)Lio/papermc/paper/math/Angle;
+pub fn absolute(vm: mut Vm, degrees: f32) -> Ref {
+    return new_angle(mut vm, degrees, false)
+}
+
+//@ io/papermc/paper/math/Angle.relative(F)Lio/papermc/paper/math/Angle;
+pub fn relative(vm: mut Vm, degrees: f32) -> Ref {
+    return new_angle(mut vm, degrees, true)
+}
+
+//@ io/papermc/paper/math/Angle.degrees()F
+pub fn degrees_of(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 0)
+}
+
+//@ io/papermc/paper/math/Angle.relative()Z
+pub fn is_relative(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 1)) != 0
+}
+
+//@ io/papermc/paper/math/AngleImpl.equals(Ljava/lang/Object;)Z
+pub fn angle_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.is_a(other, ANGLE_IMPL) and vm.peek_f(this, 0).total_cmp(vm.peek_f(other, 0)) == Ordering.Equal and vm.peek_i(this, 1) == vm.peek_i(other, 1)
+}
+
+//@ io/papermc/paper/math/AngleImpl.hashCode()I
+pub fn angle_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let hash = float_hash(try degrees_of(vm, this)).wrapping_mul(31)
+    return hash.wrapping_add(if vm.peek_i(this, 1) != 0 { 1231 } else { 1237 })
+}
+
+//@ io/papermc/paper/math/AngleImpl.toString()Ljava/lang/String;
+pub fn angle_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let degrees = try degrees_of(vm, this)
+    let by_view = vm.peek_i(this, 1) != 0
+    return vm.new_text("AngleImpl[degrees={degrees}, relative={by_view}]")
+}

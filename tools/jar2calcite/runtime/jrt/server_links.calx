@@ -1,0 +1,229 @@
+module jrt.server_links
+
+import jrt.access_lists.{field}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit_text.{coded_text}
+import jrt.classes.{CRAFT_SERVER_LINK, CRAFT_SERVER_LINKS, LINK_KIND, TOLD_LINKS}
+import jrt.component.{like}
+import jrt.enums_bukkit.{constant_at, constant_name}
+import jrt.game.{component, json_of, listed, need, set_listed}
+import jrt.legacy.{text_json}
+import jrt.lists.{fixed_list}
+import jrt.net.{new_uri}
+import jrt.outside.{Uuid}
+import jrt.players.{everyone, uuid_of}
+import jrt.shown.{tell}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The links in a client's pause menu, `ServerLinks`. The server sends the one of `bug-report-link` as
+// somebody joins. What a plugin does to the server's own reaches whoever joins after that.
+
+// The places of a link's references: its type or null, its name or null where the type has one, and its
+// `URI`.
+const TYPE: usize = 0
+const NAME: usize = 1
+const URL: usize = 2
+
+fn new_links(vm: mut Vm, all: own List<Ref>) -> Ref {
+    let o = vm.new_object(CRAFT_SERVER_LINKS)
+    let list = vm.new_list(all)
+    vm.put_r(o, 0, list)
+    return o
+}
+
+fn new_link(vm: mut Vm, kind: Ref, name: Ref, url: Ref) -> Ref {
+    let o = vm.new_object(CRAFT_SERVER_LINK)
+    vm.put_r(o, TYPE, kind)
+    vm.put_r(o, NAME, name)
+    vm.put_r(o, URL, url)
+    return o
+}
+
+//@ org/bukkit/Server.getServerLinks()Lorg/bukkit/ServerLinks;
+pub fn own_links(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let kept = vm.single(TOLD_LINKS)
+    let had = vm.peek_r(kept, 0)
+    if had != NULL {
+        return had
+    }
+    var all: List<Ref> = []
+    let bugs = field(vm.host.settings(), "bug-report-link").as_str() ?? ""
+    if not bugs.is_empty() {
+        if let ok(url) = new_uri(mut vm, bugs) {
+            let kind = constant_at(mut vm, LINK_KIND, 0)
+            all.push(new_link(mut vm, kind, NULL, url))
+        }
+    }
+    let made = new_links(mut vm, all)
+    vm.put_i(made, 0, 1)
+    vm.put_r(kept, 0, made)
+    return made
+}
+
+// After a change: where these are the server's own, everybody who joins from now on is told.
+fn changed(vm: mut Vm, links: Ref) ! Thrown {
+    if vm.peek_i(links, 0) == 0 or vm.links_told != none {
+        return
+    }
+    var here: List<Uuid> = []
+    for p in everyone(mut vm) {
+        here.push(try uuid_of(vm, p))
+    }
+    vm.links_told = some(here)
+    vm.tickers.push(tell_new)
+}
+
+fn tell_new(vm: mut Vm) {
+    let kept = vm.single(TOLD_LINKS)
+    let links = vm.peek_r(kept, 0)
+    let told = vm.links_told.copy() ?? List<Uuid>()
+    var here: List<Uuid> = []
+    for p in everyone(mut vm) {
+        let ok(who) = uuid_of(vm, p) else continue
+        here.push(who)
+        if not told.contains(who) {
+            if let err(_) = send_links(mut vm, p, links) { continue }
+        }
+    }
+    vm.links_told = some(here)
+}
+
+//@ org/bukkit/entity/Player.sendLinks(Lorg/bukkit/ServerLinks;)V
+pub fn send_links(vm: mut Vm, this: Ref, links: Ref) ! Thrown {
+    if links == NULL {
+        return
+    }
+    var all: List<Tag> = []
+    for link in listed(vm, try vm.get_r(links, 0)) {
+        var one = LinkedMap<String, Tag>()
+        let kind = vm.peek_r(link, TYPE)
+        if kind != NULL {
+            one.insert("type", Tag.Int(vm.peek_i(kind, 0)))
+        } else {
+            let json = (try json_of(vm, vm.peek_r(link, NAME))) ?? "\"\""
+            one.insert("name", json_tag(json))
+        }
+        let url = try vm.text(vm.peek_r(vm.peek_r(link, URL), 0))
+        one.insert("url", Tag.String(url))
+        all.push(Tag.Compound(one))
+    }
+    try tell(mut vm, this, "show_links", [("links", Tag.List(all))])
+}
+
+//@ org/bukkit/ServerLinks.getLinks()Ljava/util/List;
+pub fn get_links(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, 0))
+    return try fixed_list(mut vm, all)
+}
+
+fn first_of(vm: Vm, links: Ref, kind: Ref) -> usize? ! Thrown {
+    let all = listed(vm, try vm.get_r(links, 0))
+    return all.position(|l| vm.peek_r(l, TYPE) == kind)
+}
+
+//@ org/bukkit/ServerLinks.getLink(Lorg/bukkit/ServerLinks$Type;)Lorg/bukkit/ServerLinks$ServerLink;
+pub fn get_link(vm: mut Vm, this: Ref, kind: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "type cannot be null")
+    let at = (try first_of(vm, this, kind)) else return NULL
+    return listed(vm, vm.peek_r(this, 0))[at]
+}
+
+fn put_all(vm: mut Vm, this: Ref, all: own List<Ref>) ! Thrown {
+    let list = try vm.get_r(this, 0)
+    set_listed(mut vm, list, all)
+    try changed(mut vm, this)
+}
+
+fn add(vm: mut Vm, this: Ref, link: Ref) -> Ref ! Thrown {
+    var all = listed(vm, try vm.get_r(this, 0))
+    all.push(link)
+    try put_all(mut vm, this, all)
+    return link
+}
+
+/// The first of that type is replaced where it is.
+//@ org/bukkit/ServerLinks.setLink(Lorg/bukkit/ServerLinks$Type;Ljava/net/URI;)Lorg/bukkit/ServerLinks$ServerLink;
+pub fn set_link(vm: mut Vm, this: Ref, kind: Ref, url: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "type cannot be null")
+    try need(mut vm, url, "url cannot be null")
+    let link = new_link(mut vm, kind, NULL, url)
+    let at = (try first_of(vm, this, kind)) else return try add(mut vm, this, link)
+    var all = listed(vm, vm.peek_r(this, 0))
+    all[at] = link
+    try put_all(mut vm, this, all)
+    return link
+}
+
+//@ org/bukkit/ServerLinks.addLink(Lorg/bukkit/ServerLinks$Type;Ljava/net/URI;)Lorg/bukkit/ServerLinks$ServerLink;
+pub fn add_known(vm: mut Vm, this: Ref, kind: Ref, url: Ref) -> Ref ! Thrown {
+    try need(mut vm, kind, "type cannot be null")
+    try need(mut vm, url, "url cannot be null")
+    let link = new_link(mut vm, kind, NULL, url)
+    return try add(mut vm, this, link)
+}
+
+//@ org/bukkit/ServerLinks.addLink(Lnet/kyori/adventure/text/Component;Ljava/net/URI;)Lorg/bukkit/ServerLinks$ServerLink;
+pub fn add_named(vm: mut Vm, this: Ref, name: Ref, url: Ref) -> Ref ! Thrown {
+    try need(mut vm, name, "displayName cannot be null")
+    try need(mut vm, url, "url cannot be null")
+    let shown = try like(mut vm, name)
+    let link = new_link(mut vm, NULL, shown, url)
+    return try add(mut vm, this, link)
+}
+
+//@ org/bukkit/ServerLinks.addLink(Ljava/lang/String;Ljava/net/URI;)Lorg/bukkit/ServerLinks$ServerLink;
+pub fn add_text(vm: mut Vm, this: Ref, name: Ref, url: Ref) -> Ref ! Thrown {
+    try need(mut vm, name, "displayName cannot be null")
+    let text = try vm.text(name)
+    let json = try text_json(mut vm, text)
+    let shown = component(mut vm, some(json))
+    return try add_named(mut vm, this, shown, url)
+}
+
+//@ org/bukkit/ServerLinks.removeLink(Lorg/bukkit/ServerLinks$ServerLink;)Z
+pub fn remove_link(vm: mut Vm, this: Ref, link: Ref) -> bool ! Thrown {
+    try need(mut vm, link, "link cannot be null")
+    let all = listed(vm, try vm.get_r(this, 0))
+    let left = all.filter(|l| l != link)
+    if left.len() == all.len() {
+        return false
+    }
+    try put_all(mut vm, this, left)
+    return true
+}
+
+//@ org/bukkit/ServerLinks.copy()Lorg/bukkit/ServerLinks;
+pub fn copy_links(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, 0))
+    return new_links(mut vm, all)
+}
+
+//@ org/bukkit/ServerLinks$ServerLink.getType()Lorg/bukkit/ServerLinks$Type;
+pub fn link_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TYPE)
+}
+
+//@ org/bukkit/ServerLinks$ServerLink.getUrl()Ljava/net/URI;
+pub fn link_url(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, URL)
+}
+
+/// The client's own name for one of the types.
+//@ org/bukkit/ServerLinks$ServerLink.displayName()Lnet/kyori/adventure/text/Component;
+pub fn link_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_r(this, TYPE)
+    if kind == NULL {
+        return vm.peek_r(this, NAME)
+    }
+    let word = (try constant_name(vm, kind)).to_lower_root()
+    return component(mut vm, some("\{\"translate\":\"known_server_link.{word}\"\}"))
+}
+
+//@ org/bukkit/ServerLinks$ServerLink.getDisplayName()Ljava/lang/String;
+pub fn link_name_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try link_name(mut vm, this)
+    let json = (try json_of(vm, name)) ?? "\"\""
+    return coded_text(mut vm, json)
+}

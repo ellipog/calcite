@@ -147,6 +147,7 @@ O que a chamada de um comando de um plugin retorna quando não falha.
 | --- | --- | --- |
 | `done` | 0 | Foi executado, como diz qualquer outro valor de zero ou mais. |
 | `unknown` | 1313820229 | Esse comando não existe para quem o digitou, que recebe a resposta do próprio servidor a um comando desconhecido. É um número que ninguém retorna por acaso. |
+| `threw` | 1414025815 | Uma exceção saiu dele. Quem deu o comando mais externo em execução é avisado de que ele falhou, com a saída da chamada como motivo, e o que ainda espera na fila é descartado, como quando um comando do próprio jogo lança uma exceção. |
 
 ### PermissionDefault
 
