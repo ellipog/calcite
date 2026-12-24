@@ -92,7 +92,7 @@ Gir en spiller tillatelser eller tar dem fra spilleren, uansett hva nivået, sta
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.21 | region, global, server | `player_admin` | `core` | versjonsuavhengig |
+| 507 | 1.23 | region, global, server | `player_admin` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);

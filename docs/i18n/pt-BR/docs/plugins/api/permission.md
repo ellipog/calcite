@@ -92,7 +92,7 @@ Dá permissões a um jogador ou as retira, não importa o que digam o nível, os
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.21 | region, global, server | `player_admin` | `core` | independente da versão do protocolo |
+| 507 | 1.23 | region, global, server | `player_admin` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);

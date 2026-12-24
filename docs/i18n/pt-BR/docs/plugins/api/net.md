@@ -592,7 +592,7 @@ Abre um canal de dados personalizados em jogo, a qualquer momento, quando a cham
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.21 | global, server | `modded_clients` | `core` | independente da versão do protocolo |
+| 504 | 1.23 | global, server | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +610,7 @@ Solta um canal que o plugin abriu com `channel_open`. Os clientes são avisados 
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.21 | global, server | `modded_clients` | `core` | independente da versão do protocolo |
+| 505 | 1.23 | global, server | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +628,7 @@ Envia a um jogador dados personalizados por um canal que o plugin abriu com `cha
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.21 | region, global, server | `modded_clients` | `core` | independente da versão do protocolo |
+| 506 | 1.23 | region, global, server | `modded_clients` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);

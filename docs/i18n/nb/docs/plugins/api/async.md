@@ -169,7 +169,7 @@ Holder serveren igjen til en av pluginens operasjoner har et resultat eller en a
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.21 | global, server | `hold_tick` | `async_io` | versjonsuavhengig |
+| 610 | 1.23 | global, server | `hold_tick` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Lytter etter TCP-tilkoblinger. Det første resultatet sier at porten er åpen, m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.21 | global, server | `tcp_listen` | `async_io` | versjonsuavhengig |
+| 614 | 1.23 | global, server | `tcp_listen` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);

@@ -192,7 +192,7 @@ Världens resultattavla som den är nu, utan det som det här anropet har bett o
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.21 | server | ingen | `core` | versionstålig |
+| 508 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -206,7 +206,7 @@ Resultat: `bytes`. Resultattavlan.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.21 | global, server | `world_write` | `core` | versionstålig |
+| 509 | 1.23 | global, server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -224,7 +224,7 @@ En av listorna som säger vem som får gå med och vad de får göra, utan det s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.21 | region, global, net, server | `moderation` | `core` | versionstålig |
+| 510 | 1.23 | region, global, net, server | `moderation` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -242,7 +242,7 @@ Resultat: `bytes`. En NBT-lista med samlingar. En operatör har `uuid`, `name`, 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.21 | global, server | `moderation` | `core` | versionstålig |
+| 511 | 1.23 | global, server | `moderation` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -262,7 +262,7 @@ Inställningarna som servern kör med nu, efter namnen i `server.properties`. Et
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 512 | 1.21 | region, global, net, server | ingen | `core` | versionstålig |
+| 512 | 1.23 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -276,7 +276,7 @@ Resultat: `bytes`. En NBT-samling: en byte för varje som är av eller på, en i
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 513 | 1.21 | global, server | `console` | `core` | versionstålig |
+| 513 | 1.23 | global, server | `console` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -295,7 +295,7 @@ Numret som spelet ger formatet på sina sparade data, som ökar med varje versio
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 515 | 1.21 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
+| 515 | 1.23 | region, global, worldgen, net, storage, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -309,7 +309,7 @@ Datapaketen servern har hittat och vilka av dem som är på, så som `/datapack 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 641 | 1.21 | region, global, net, server | ingen | `core` | versionstålig |
+| 641 | 1.23 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);

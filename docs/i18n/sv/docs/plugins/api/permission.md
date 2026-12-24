@@ -92,7 +92,7 @@ Ger en spelare behörigheter eller tar dem från spelaren, vad nivån, standardv
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.21 | region, global, server | `player_admin` | `core` | versionstålig |
+| 507 | 1.23 | region, global, server | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);

@@ -70,7 +70,7 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.21 | global, server | `commands` | `core` | プロトコルバージョンに非依存 |
+| 501 | 1.23 | global, server | `commands` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spe
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.21 | global, server | `commands` | `core` | プロトコルバージョンに非依存 |
+| 502 | 1.23 | global, server | `commands` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.21 | region, global, server | `player_admin` | `core` | プロトコルバージョンに非依存 |
+| 503 | 1.23 | region, global, server | `player_admin` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.21 | region, global, net, server | なし | `core` | プロトコルバージョンに非依存 |
+| 517 | 1.23 | region, global, net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.21 | server | `console` | `core` | プロトコルバージョンに非依存 |
+| 522 | 1.23 | server | `console` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.21 | server | `player_admin` | `core` | プロトコルバージョンに非依存 |
+| 523 | 1.23 | server | `player_admin` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.21 | server | `whole_world` | `core` | プロトコルバージョンに非依存 |
+| 640 | 1.23 | server | `whole_world` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t as
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 660 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.21 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 661 | 1.23 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

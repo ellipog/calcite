@@ -1324,7 +1324,7 @@ Una explosión ha dañado y empujado lo que alcanzó y está a punto de romper b
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 80 | 1.21 | region | sí | `core` |
+| 80 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1346,7 +1346,7 @@ Una entidad que no es un jugador está a punto de cambiar un bloque: un enderman
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 81 | 1.21 | region | sí | `core` |
+| 81 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1362,7 +1362,7 @@ Un jugador o una criatura está a punto de disparar un arco o una ballesta. Se d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 82 | 1.21 | region | sí | `core` |
+| 82 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1380,7 +1380,7 @@ Un jugador está a punto de empezar o dejar de agacharse, esprintar, volar, plan
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 83 | 1.21 | region | sí | `core` |
+| 83 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1394,7 +1394,7 @@ La comida de un jugador está a punto de cambiar porque come, le entra hambre o 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 84 | 1.21 | region | sí | `core` |
+| 84 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1409,7 +1409,7 @@ Una criatura o un jugador ha empezado a arder, antes de que el fuego haga nada. 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 85 | 1.21 | region | sí | `core` |
+| 85 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1425,7 +1425,7 @@ Un jugador lanza una caña de pescar o la recoge. Cancelar un lanzamiento impide
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 86 | 1.21 | region | sí | `core` |
+| 86 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1442,7 +1442,7 @@ Un jugador está a punto de esquilar a una criatura. Cancelar deja a la criatura
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 87 | 1.21 | region | sí | `core` |
+| 87 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1457,7 +1457,7 @@ Un jugador está a punto de acostarse en una cama, lo intentó en una que no sir
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 88 | 1.21 | region | sí | `core` |
+| 88 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1476,7 +1476,7 @@ Un plugin ocultó un jugador o una entidad a un jugador, o se lo vuelve a mostra
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 89 | 1.21 | region | no | `core` |
+| 89 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1490,7 +1490,7 @@ Una entidad que no es un jugador está a punto de activar un bloque al estar enc
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 90 | 1.21 | region | sí | `core` |
+| 90 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1505,7 +1505,7 @@ Una entidad o un jugador se sube a otra entidad o se baja de ella. Cancelar lo i
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 91 | 1.21 | region | sí | `core` |
+| 91 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1520,7 +1520,7 @@ Una barca o una vagoneta está a punto de recibir daño de un ataque, un proyect
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 92 | 1.21 | region | sí | `core` |
+| 92 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1538,7 +1538,7 @@ Un cuadro, un marco, el nudo de una correa o un cojín está a punto de romperse
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 94 | 1.21 | region | sí | `core` |
+| 94 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1556,7 +1556,7 @@ El aire de un jugador o de una criatura está a punto de cambiar: menos bajo el 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 95 | 1.21 | region | sí | `core` |
+| 95 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1570,7 +1570,7 @@ La correa de una entidad está a punto de atarse a algo, o se suelta. Cancelar l
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 96 | 1.21 | region | sí | `core` |
+| 96 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1586,7 +1586,7 @@ Un jugador ha domado a una criatura. Cancelar la deja salvaje, como si no hubier
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 97 | 1.21 | region | sí | `core` |
+| 97 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1599,7 +1599,7 @@ Un rayo está a punto de cargar un creeper. Cancelar lo deja como está, pero ig
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 98 | 1.21 | region | sí | `core` |
+| 98 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1612,7 +1612,7 @@ Un golpe o una explosión está a punto de empujar a una criatura o a un jugador
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 99 | 1.21 | region | sí | `core` |
+| 99 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1631,7 +1631,7 @@ Un cliente en juego envió datos personalizados por un canal que los plugins abr
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 100 | 1.21 | region | no | `core` |
+| 100 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1645,7 +1645,7 @@ Un cliente en juego anunció canales de datos personalizados que no tenía, o re
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 101 | 1.21 | region | no | `core` |
+| 101 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1659,7 +1659,7 @@ Un jugador, la consola o RCON dio un comando que nadie conoce, o solo el princip
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 102 | 1.21 | region, global | no | `core` |
+| 102 | 1.23 | region, global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1674,7 +1674,7 @@ El cliente de un jugador está a punto de recibir los comandos que muestra y com
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 103 | 1.21 | region | no | `core` |
+| 103 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1688,7 +1688,7 @@ Un jugador en el juego cambió las opciones de su cliente.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 104 | 1.21 | region | no | `core` |
+| 104 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1702,7 +1702,7 @@ Un jugador está a punto de llenar un cubo con un bloque, o de vaciar uno.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 105 | 1.21 | region | sí | `core` |
+| 105 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1722,7 +1722,7 @@ Un jugador hizo clic en un bloque para picarlo. Ocurre una vez por clic, antes d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 106 | 1.21 | region | sí | `core` |
+| 106 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1738,7 +1738,7 @@ Un jugador soltó un bloque a su alcance antes de romperlo, también uno que no 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 107 | 1.21 | region | no | `core` |
+| 107 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1752,7 +1752,7 @@ Un jugador soltó un objeto que estaba usando, como un arco o un escudo, antes d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 108 | 1.21 | region | no | `core` |
+| 108 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1767,7 +1767,7 @@ El paso de un jugador está a punto de hundir una placa de presión, pisotear ti
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 109 | 1.21 | region | sí | `core` |
+| 109 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1780,7 +1780,7 @@ Un reinicio en caliente está a punto de guardar el mundo y entregar sus jugador
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 112 | 1.21 | global | no | `core` |
+| 112 | 1.23 | global | no | `core` |
 
 ## item_despawn
 
@@ -1788,7 +1788,7 @@ Un objeto lleva cinco minutos ahí y está a punto de desaparecer. Cancelar lo d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 113 | 1.21 | region | sí | `core` |
+| 113 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1801,7 +1801,7 @@ Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evi
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 114 | 1.21 | region | sí | `core` |
+| 114 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1826,7 +1826,7 @@ Dos animales o aldeanos están a punto de tener una cría. Cancelar impide que n
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 115 | 1.21 | region | sí | `core` |
+| 115 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1842,7 +1842,7 @@ Un jugador está a punto de morir si no lo salva un tótem de la inmortalidad. S
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 116 | 1.21 | region | no | `core` |
+| 116 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1856,7 +1856,7 @@ Un slime, un cubo de magma o un cubo de azufre murió y está a punto de dividir
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 117 | 1.21 | region | sí | `core` |
+| 117 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1870,7 +1870,7 @@ Un jugador está a punto de darle algo a un soporte para armaduras, quitarle alg
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 118 | 1.21 | region | sí | `core` |
+| 118 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1887,7 +1887,7 @@ Una barca o una vagoneta se movió o giró. Se dispara una vez al acabar el tick
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 119 | 1.21 | region | no | `core` |
+| 119 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1906,7 +1906,7 @@ Un jugador soltó tras arrastrar una pila por las ranuras de un menú, antes de 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 120 | 1.21 | region | sí | `core` |
+| 120 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1923,7 +1923,7 @@ Un jugador en modo creativo pone una pila en su inventario, o suelta una, desde 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 121 | 1.21 | region | sí | `core` |
+| 121 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1937,7 +1937,7 @@ Un jugador cerró su propio inventario, antes de que vuelva lo que hay en su cua
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 122 | 1.21 | region | no | `core` |
+| 122 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1949,7 +1949,7 @@ Un jugador intercambia lo que sostiene con lo de su otra mano.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 123 | 1.21 | region | sí | `core` |
+| 123 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1963,7 +1963,7 @@ Un objeto que un jugador usa o lleva puesto está a punto de perder durabilidad.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 124 | 1.21 | region | sí | `core` |
+| 124 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1979,7 +1979,7 @@ Un objeto que un jugador usa o lleva puesto está gastado y a punto de romperse.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 125 | 1.21 | region | no | `core` |
+| 125 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1993,7 +1993,7 @@ La experiencia está a punto de reparar un objeto que un jugador sostiene o llev
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 126 | 1.21 | region | sí | `core` |
+| 126 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2010,7 +2010,7 @@ Ha cambiado lo que hay en una cuadrícula de fabricación, un yunque, una mesa d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 127 | 1.21 | region | no | `core` |
+| 127 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2026,7 +2026,7 @@ Una tolva, una vagoneta con tolva, un soltador o un fabricador está a punto de 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 128 | 1.21 | region | sí | `core` |
+| 128 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2042,7 +2042,7 @@ Una tolva está a punto de recoger un objeto que está sobre ella o encima de el
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 129 | 1.21 | region | sí | `core` |
+| 129 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2057,7 +2057,7 @@ Un horno, un alto horno o un ahumador está a punto de quemar combustible. Si se
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 130 | 1.21 | region | sí | `core` |
+| 130 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2073,7 +2073,7 @@ Un horno, un alto horno o un ahumador empieza a cocinar un objeto.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 131 | 1.21 | region | no | `core` |
+| 131 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2089,7 +2089,7 @@ Un horno, un alto horno o un ahumador ha terminado de cocinar un objeto. Si se c
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 132 | 1.21 | region | sí | `core` |
+| 132 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2105,7 +2105,7 @@ Un jugador tomó lo que hizo un horno y recibe la experiencia por ello. Llega un
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 133 | 1.21 | region | no | `core` |
+| 133 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2123,7 +2123,7 @@ Un soporte para pociones está a punto de tomar combustible. Si se cancela, el c
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 134 | 1.21 | region | sí | `core` |
+| 134 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2139,7 +2139,7 @@ Una mesa de encantamientos está a punto de mostrar a un jugador lo que puede ha
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 135 | 1.21 | region | sí | `core` |
+| 135 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2155,7 +2155,7 @@ Un jugador está encantando un objeto en una mesa de encantamientos. Si se cance
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 136 | 1.21 | region | sí | `core` |
+| 136 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2174,7 +2174,7 @@ Un jugador está eligiendo una oferta en el menú de un comerciante, lo que muev
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 137 | 1.21 | region | sí | `core` |
+| 137 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2188,7 +2188,7 @@ Una entidad entró en su mundo: apareció, se cargó con su chunk o vino de otro
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 140 | 1.21 | region | no | `core` |
+| 140 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2201,7 +2201,7 @@ Un aldeano o un vendedor ambulante está a punto de tener una cosa más con la q
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 141 | 1.21 | region | sí | `core` |
+| 141 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2214,7 +2214,7 @@ Un frasco con experiencia se rompió y está a punto de dar su experiencia.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 142 | 1.21 | region | no | `core` |
+| 142 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2232,7 +2232,7 @@ Un objeto que está en el suelo está a punto de unirse a otro igual. Cancelar l
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 143 | 1.21 | region | sí | `core` |
+| 143 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2245,7 +2245,7 @@ Una nube de efectos, como la de una poción persistente, está a punto de dárse
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 144 | 1.21 | region | sí | `core` |
+| 144 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2258,7 +2258,7 @@ Una entidad que no es un jugador está a punto de estar en otro sitio de golpe: 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 145 | 1.21 | region | sí | `core` |
+| 145 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2274,7 +2274,7 @@ Un jugador u otra entidad está en un portal. Se dispara al acabar cada tick mie
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 146 | 1.21 | region | sí | `core` |
+| 146 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2289,7 +2289,7 @@ Un jugador está a punto de recoger una flecha o un tridente. Cancelar lo deja d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 147 | 1.21 | region | sí | `core` |
+| 147 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2303,7 +2303,7 @@ Algo que hizo un jugador, o que le ocurrió, está a punto de darle más hambre.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 148 | 1.21 | region | sí | `core` |
+| 148 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2317,7 +2317,7 @@ Un jugador está a punto de tomar un orbe de experiencia. Cancelar lo deja donde
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 149 | 1.21 | region | sí | `core` |
+| 149 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2330,7 +2330,7 @@ El fuego está a punto de encenderse donde no lo había. Lo que ponen un plugin 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 150 | 1.21 | region | sí | `core` |
+| 150 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2349,7 +2349,7 @@ El fuego está a punto de consumir un bloque.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 151 | 1.21 | region | sí | `core` |
+| 151 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2367,7 +2367,7 @@ Un bloque está a punto de extenderse a otro lugar, como hacen el fuego, la hier
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 152 | 1.21 | region | sí | `core` |
+| 152 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2386,7 +2386,7 @@ Un bloque está a punto de formarse: nieve y hielo con el frío, piedra donde se
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 153 | 1.21 | region | sí | `core` |
+| 153 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2405,7 +2405,7 @@ Un bloque está a punto de derretirse, morir, secarse o apagarse: hielo y nieve,
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 154 | 1.21 | region | sí | `core` |
+| 154 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2424,7 +2424,7 @@ Una planta está a punto de crecer una etapa o un bloque. Los árboles y lo dem�
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 155 | 1.21 | region | sí | `core` |
+| 155 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2443,7 +2443,7 @@ El agua o la lava está a punto de fluir de un bloque al siguiente.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 156 | 1.21 | region | sí | `core` |
+| 156 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2461,7 +2461,7 @@ Algo está a punto de crecer en muchos bloques a la vez: un árbol, una seta o u
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 157 | 1.21 | region | sí | `core` |
+| 157 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2479,7 +2479,7 @@ Un dispensador o un soltador está a punto de hacer algo con un objeto. Cancelar
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 158 | 1.21 | region | sí | `core` |
+| 158 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2500,7 +2500,7 @@ Un jugador está a punto de escribir en un cartel. Cancelarlo deja el texto que 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 159 | 1.21 | region | sí | `core` |
+| 159 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2516,7 +2516,7 @@ Un portal está a punto de formarse: encendido en su marco, construido donde lle
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 160 | 1.21 | region | sí | `core` |
+| 160 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2533,7 +2533,7 @@ Una esponja está a punto de absorber el agua que la rodea. Cancelarlo deja el a
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 161 | 1.21 | region | sí | `core` |
+| 161 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2549,7 +2549,7 @@ Un caldero está a punto de llenarse o vaciarse. Cancelarlo lo deja como está, 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 162 | 1.21 | region | sí | `core` |
+| 162 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2567,7 +2567,7 @@ Un bloque de TNT está a punto de encenderse. Cancelarlo deja el bloque, o solo 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 163 | 1.21 | region | sí | `core` |
+| 163 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2584,7 +2584,7 @@ A un jugador se le enviaron chunks, o dejó atrás algunos que su cliente olvida
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 164 | 1.21 | region | no | `core` |
+| 164 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2599,7 +2599,7 @@ Pasó algo que los sensores de sculk, los wardens y los allays pueden oír, como
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 165 | 1.21 | region | sí | `core` |
+| 165 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2616,7 +2616,7 @@ Un comando, un jugador o un plugin está a punto de cambiar una regla de juego. 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 166 | 1.21 | global | sí | `core` |
+| 166 | 1.23 | global | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2633,7 +2633,7 @@ El reloj de un mundo está a punto de saltar, por un comando, por un plugin o po
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 167 | 1.21 | global | sí | `core` |
+| 167 | 1.23 | global | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2649,7 +2649,7 @@ Las entidades de un chunk entraron en el mundo, o están a punto de guardarse y 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 168 | 1.21 | global | no | `core` |
+| 168 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2665,7 +2665,7 @@ Agua o lava que ya no recibe más está a punto de bajar o secarse. Cancelarlo l
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 169 | 1.21 | region | sí | `core` |
+| 169 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2683,7 +2683,7 @@ Se abrió un mundo mientras el servidor funciona. Se dispara cuando termina la l
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 170 | 1.21 | global | no | `core` |
+| 170 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2697,7 +2697,7 @@ Se cerró un mundo mientras el servidor funciona, y ya no existe. Se dispara cua
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 171 | 1.21 | global | no | `core` |
+| 171 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2711,7 +2711,7 @@ Hay chunks de mundos que un plugin abrió con `made` esperándolo. El plugin los
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 172 | 1.21 | global | no | `core` |
+| 172 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2723,7 +2723,7 @@ Se hizo un mapa, o se leyó por primera vez desde que arrancó el servidor. Se l
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 173 | 1.21 | global | no | `core` |
+| 173 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2735,7 +2735,7 @@ Un jugador tiene un mapa que dibuja un plugin, en su inventario o en un marco ce
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 174 | 1.21 | global | no | `core` |
+| 174 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2750,7 +2750,7 @@ El botín de un cofre, otro contenedor o un vehículo con cofre se ha sacado de 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 175 | 1.21 | region | sí | `core` |
+| 175 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2770,7 +2770,7 @@ Un fabricador está a punto de fabricar. Cancelarlo deja lo que tiene dentro.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 176 | 1.21 | region | sí | `core` |
+| 176 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2785,7 +2785,7 @@ La comida empieza a cocinarse en una hoguera o ya está hecha en ella, o un sopo
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 177 | 1.21 | region | sí | `core` |
+| 177 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2807,7 +2807,7 @@ Un bloque está a punto de romperse sin que nadie lo pique, como una antorcha qu
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 178 | 1.21 | region | sí | `core` |
+| 178 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2826,7 +2826,7 @@ Un bloque musical está a punto de sonar o una campana de tocar, o una campana q
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 179 | 1.21 | region | sí | `core` |
+| 179 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2846,7 +2846,7 @@ Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 180 | 1.21 | region | sí | `core` |
+| 180 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2860,7 +2860,7 @@ Un jugador ha escrito en un libro o lo ha firmado, y el servidor está a punto d
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 181 | 1.21 | region | sí | `core` |
+| 181 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2876,7 +2876,7 @@ El modo de juego de un jugador está a punto de cambiar. Si se cancela, se queda
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 182 | 1.21 | region | sí | `core` |
+| 182 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2891,7 +2891,7 @@ Un jugador ha saltado, antes del `player_move` del mismo movimiento. Si se cance
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 183 | 1.21 | region | sí | `core` |
+| 183 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2909,7 +2909,7 @@ Un jugador que planea está a punto de usar un cohete para ir más rápido. Si s
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 184 | 1.21 | region | sí | `core` |
+| 184 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2926,7 +2926,7 @@ Un huevo que lanzó un jugador ha dado en algo, salga algo de él o no.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 185 | 1.21 | region | no | `core` |
+| 185 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2942,7 +2942,7 @@ Un jugador está a punto de editar un cartel, y su cliente de abrir el editor. S
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 186 | 1.21 | region | sí | `core` |
+| 186 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2957,7 +2957,7 @@ Un jugador ha dormido lo suficiente para ayudar a que pase la noche. Si se cance
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 187 | 1.21 | region | sí | `core` |
+| 187 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2969,7 +2969,7 @@ Un jugador está a punto de poner una planta en una maceta o de sacarla. Si se c
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 188 | 1.21 | region | sí | `core` |
+| 188 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2984,7 +2984,7 @@ El servidor está a punto de rechazar un movimiento de un jugador y devolverlo a
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 189 | 1.21 | region | no | `core` |
+| 189 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3005,7 +3005,7 @@ El servidor está a punto de decirle al cliente de un jugador cómo se mueve, co
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 190 | 1.21 | region | sí | `core` |
+| 190 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3018,7 +3018,7 @@ Un jugador suelta un tridente con Propulsión acuática y está a punto de salir
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 191 | 1.21 | region | sí | `core` |
+| 191 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3032,7 +3032,7 @@ Un jugador ha completado un progreso y ya tiene sus recompensas. A continuación
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 192 | 1.21 | region | no | `core` |
+| 192 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3046,7 +3046,7 @@ Un jugador ha obtenido uno de los criterios de un progreso, o lo ha perdido. Si 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 193 | 1.21 | region | sí | `core` |
+| 193 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3061,7 +3061,7 @@ Un jugador está a punto de recoger las bayas de un arbusto de bayas dulces o de
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 194 | 1.21 | region | sí | `core` |
+| 194 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3076,7 +3076,7 @@ Un jugador está a punto de meter un pez, un ajolote, un renacuajo o un cubo de 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 195 | 1.21 | region | sí | `core` |
+| 195 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3092,7 +3092,7 @@ Un jugador está a punto de recibir en su libro de recetas una receta que no ten
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 196 | 1.21 | region | sí | `core` |
+| 196 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3106,7 +3106,7 @@ Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual s
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 197 | 1.21 | region | no | `core` |
+| 197 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3123,7 +3123,7 @@ El menú que un jugador tiene abierto está a punto de cerrarse, con todo aún e
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 200 | 1.21 | region | no | `core` |
+| 200 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3137,7 +3137,7 @@ Una criatura, un jugador u otra entidad está a punto de hacer algo o acaba de e
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 220 | 1.21 | region | sí | `core` |
+| 220 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3157,7 +3157,7 @@ Una criatura está a punto de moverse. `act` dice cómo: `find_path`, `jump`, o 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 221 | 1.21 | region | sí | `core` |
+| 221 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3174,7 +3174,7 @@ Una de las estadísticas de un jugador subió en el último tick. Los tiempos y 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 222 | 1.21 | region | sí | `core` |
+| 222 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3190,7 +3190,7 @@ Un piglin está a punto de lanzar lo que da en un trueque. Al cancelar no da nad
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 223 | 1.21 | region | sí | `core` |
+| 223 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3205,7 +3205,7 @@ Un jugador está a punto de coger lo que da un intercambio en el menú de un com
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 224 | 1.21 | region | sí | `core` |
+| 224 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3221,7 +3221,7 @@ El punto de reaparición de un jugador está a punto de fijarse, por una cama, u
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 225 | 1.21 | region | sí | `core` |
+| 225 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3241,7 +3241,7 @@ Un bote o una vagoneta chocó con una entidad o un bloque en el último tick, o 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 226 | 1.21 | region | sí | `core` |
+| 226 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3258,7 +3258,7 @@ Una criatura o un soporte para armadura se movió o se giró en el último tick.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 227 | 1.21 | region | sí | `core` |
+| 227 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3277,7 +3277,7 @@ Un bote o una vagoneta tuvo su tick, se moviera o no. Se dispara en cada tick po
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 228 | 1.21 | region | no | `core` |
+| 228 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3290,7 +3290,7 @@ Una entidad se acercó lo bastante para que un jugador la vea, o salió de su vi
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 229 | 1.21 | region | sí | `core` |
+| 229 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3304,7 +3304,7 @@ Lo que una criatura, un soporte para armadura o un jugador sostiene o lleva pues
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 230 | 1.21 | region | no | `core` |
+| 230 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3318,7 +3318,7 @@ Un jugador pulsó o soltó una tecla de movimiento. `player_state` aún da lo qu
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 231 | 1.21 | region | no | `core` |
+| 231 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3331,7 +3331,7 @@ Un jugador hizo clic en una entidad que el servidor no tiene, como una que un pl
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 232 | 1.21 | region | no | `core` |
+| 232 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3347,7 +3347,7 @@ Una criatura está a punto de morir, salvo que la salve un tótem de la inmortal
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 233 | 1.21 | region | no | `core` |
+| 233 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3361,7 +3361,7 @@ Una entidad que no está viva, como un objeto en el suelo, un orbe de experienci
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 234 | 1.21 | region | sí | `core` |
+| 234 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3378,7 +3378,7 @@ Los más pequeños en los que se divide un slime, un cubo de magma o un cubo de 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 235 | 1.21 | region | sí | `core` |
+| 235 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3392,7 +3392,7 @@ Un objeto está a punto de caérsele a un jugador que ha muerto, sin que lo suel
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 236 | 1.21 | region | sí | `core` |
+| 236 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3408,7 +3408,7 @@ Dónde entra en el juego un jugador que se está conectando, antes de que se car
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 240 | 1.21 | global | no | `core` |
+| 240 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3426,7 +3426,7 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 241 | 1.21 | net | sí | `core` |
+| 241 | 1.23 | net | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3445,7 +3445,7 @@ Un cliente envió lo que su jugador escribió en el editor de un cartel. Se disp
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 242 | 1.21 | region | sí | `core` |
+| 242 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3461,7 +3461,7 @@ Un jugador está a punto de usar tijeras en un bloque: para tallar una calabaza,
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 280 | 1.21 | region | sí | `core` |
+| 280 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3477,7 +3477,7 @@ El servidor está a punto de buscar la estructura más cercana, por un comando, 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 281 | 1.21 | global | sí | `core` |
+| 281 | 1.23 | global | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3493,7 +3493,7 @@ La dificultad cambió. Se lanza para cada mundo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 282 | 1.21 | global | no | `core` |
+| 282 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3508,7 +3508,7 @@ Un jugador está a punto de pagar a un faro por los efectos que da. Cancelar dej
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 283 | 1.21 | region | sí | `core` |
+| 283 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3524,7 +3524,7 @@ Una invasión está a punto de empezar o de empeorar, envió una oleada o termin
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 284 | 1.21 | global | sí | `core` |
+| 284 | 1.23 | global | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3543,7 +3543,7 @@ Un comando o un plugin está a punto de cambiar el borde de un mundo, o el borde
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 285 | 1.21 | global | sí | `core` |
+| 285 | 1.23 | global | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3561,7 +3561,7 @@ Un faro está a punto de dar un efecto a un jugador, como hace cada cuatro segun
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 286 | 1.21 | region | sí | `core` |
+| 286 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3577,7 +3577,7 @@ Lo que hizo un jugador en un yunque está a punto de desgastarlo. Cancelar lo de
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 287 | 1.21 | region | sí | `core` |
+| 287 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3593,7 +3593,7 @@ Algo lanzado o disparado dio en una diana, que está a punto de dar su señal. C
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 288 | 1.21 | region | sí | `core` |
+| 288 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3609,7 +3609,7 @@ Una bóveda está a punto de cambiar de estado o de mostrar otro objeto. Cancela
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 289 | 1.21 | region | sí | `core` |
+| 289 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3627,7 +3627,7 @@ Se sorteó el botín que da una bóveda o un generador de desafío, y está a pu
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 290 | 1.21 | region | sí | `core` |
+| 290 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3643,7 +3643,7 @@ Un evento del juego llega a un sensor de sculk, un chillador, un warden o un all
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 291 | 1.21 | region | no | `core` |
+| 291 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3659,7 +3659,7 @@ Un jugador está a punto de abrir un bloque que puede tener cerradura, como un c
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 292 | 1.21 | region | no | `core` |
+| 292 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3677,7 +3677,7 @@ El huevo de dragón está a punto de aparecer, al morir el primer dragón.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 293 | 1.21 | region | sí | `core` |
+| 293 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3692,7 +3692,7 @@ Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 300 | 1.21 | region | no | `core` |
+| 300 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3709,7 +3709,7 @@ Un cliente en juego hizo clic en un texto o en un botón de un diálogo cuyo cli
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 310 | 1.21 | region | no | `core` |
+| 310 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3723,7 +3723,7 @@ Un jugador pasó a otro objeto de un saco en el menú que tiene abierto o en su 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 320 | 1.21 | region | no | `core` |
+| 320 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3740,7 +3740,7 @@ Se calculó de nuevo lo que un mercader da por los pagos de su menú, porque cam
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 321 | 1.21 | region | no | `core` |
+| 321 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3755,7 +3755,7 @@ Una tolva o una vagoneta con tolva está a punto de buscar en un contenedor un o
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 322 | 1.21 | region | no | `core` |
+| 322 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3772,7 +3772,7 @@ Una tolva o una vagoneta con tolva busca un contenedor del que sacar o en el que
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 323 | 1.21 | region | no | `core` |
+| 323 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3788,7 +3788,7 @@ Unos objetos de un jugador están a punto de enfriarse. Si se cancela, siguen li
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 324 | 1.21 | region | sí | `core` |
+| 324 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3803,7 +3803,7 @@ Un jugador está eligiendo un patrón en un telar. Si se cancela, queda el que e
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 325 | 1.21 | region | sí | `core` |
+| 325 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3817,7 +3817,7 @@ Un jugador está eligiendo una receta en un cortapiedras. Si se cancela, queda l
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 326 | 1.21 | region | sí | `core` |
+| 326 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3831,7 +3831,7 @@ Un jugador está pasando la página de un libro en un atril. Si se cancela, la p
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 327 | 1.21 | region | sí | `core` |
+| 327 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3848,7 +3848,7 @@ Un jugador está poniendo un libro en un atril. Si se cancela, se queda en su ma
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 328 | 1.21 | region | sí | `core` |
+| 328 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3862,7 +3862,7 @@ Un jugador usó un mapa vacío, y se le hizo un mapa nuevo.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 329 | 1.21 | region | no | `core` |
+| 329 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3876,7 +3876,7 @@ Un jugador está escogiendo un bloque o una entidad con el botón central del ra
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 330 | 1.21 | region | sí | `core` |
+| 330 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3894,7 +3894,7 @@ Un jugador se está poniendo lo que tiene en la mano al usarlo. Si se cancela, s
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 331 | 1.21 | region | sí | `core` |
+| 331 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3909,7 +3909,7 @@ Un jugador hizo clic en una receta del libro de recetas, lo que pone sus ingredi
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 332 | 1.21 | region | sí | `core` |
+| 332 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3924,7 +3924,7 @@ Un jugador abrió o cerró un libro de recetas, o cambió si muestra solo lo que
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 333 | 1.21 | region | no | `core` |
+| 333 | 1.23 | region | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -3939,7 +3939,7 @@ Un objeto está a punto de entrar en un compostador, de un jugador, un aldeano o
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 334 | 1.21 | region | sí | `core` |
+| 334 | 1.23 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

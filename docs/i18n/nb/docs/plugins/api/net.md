@@ -592,7 +592,7 @@ Returnerer 0 når kallet lykkes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.21 | global, server | `modded_clients` | `core` | versjonsuavhengig |
+| 504 | 1.23 | global, server | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +610,7 @@ Gir slipp på en kanal pluginen åpnet med `channel_open`. Klientene får vite o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.21 | global, server | `modded_clients` | `core` | versjonsuavhengig |
+| 505 | 1.23 | global, server | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +628,7 @@ Sender en spiller en egen datapakke på en kanal pluginen åpnet med `channel_op
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.21 | region, global, server | `modded_clients` | `core` | versjonsuavhengig |
+| 506 | 1.23 | region, global, server | `modded_clients` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);

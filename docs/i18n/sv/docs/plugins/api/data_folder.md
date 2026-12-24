@@ -162,7 +162,7 @@ Säger hur stor disken är som en fil eller mapp ligger på, och hur mycket av d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 611 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ Sätter när en fil eller mapp senast ändrades, utan att ändra innehållet. S�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.21 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
+| 612 | 1.23 | region, global, net, server | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);

@@ -70,7 +70,7 @@ Registrerar ett kommando, som `command_register` gör, efter att pluginen har l�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 501 | 1.21 | global, server | `commands` | `core` | versionstålig |
+| 501 | 1.23 | global, server | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Tar tillbaka ett kommando som pluginen har registrerat. Ger `stale_handle` för 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.21 | global, server | `commands` | `core` | versionstålig |
+| 502 | 1.23 | global, server | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Kör ett kommando som en spelare, med det spelaren får göra, vid barriären. D
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.21 | region, global, server | `player_admin` | `core` | versionstålig |
+| 503 | 1.23 | region, global, server | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Namnen på alla kommandon som finns, serverns egna och pluginens. Ett plugins ko
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 517 | 1.21 | region, global, net, server | ingen | `core` | versionstålig |
+| 517 | 1.23 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Kör ett kommando som konsolen, en entitet eller ett kommandoblock innan funktio
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 522 | 1.21 | server | `console` | `core` | versionstålig |
+| 522 | 1.23 | server | `console` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -158,7 +158,7 @@ Kör ett kommando som en spelare, med det spelaren får göra, innan funktionen 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 523 | 1.21 | server | `player_admin` | `core` | versionstålig |
+| 523 | 1.23 | server | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Tittar på ett argument i ett kommando, för en plugin som läser sina kommandon
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 640 | 1.21 | server | `whole_world` | `core` | versionstålig |
+| 640 | 1.23 | server | `whole_world` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ Medan ett kommando körs, låter dess kö anropa pluginen tillbaka när den komm
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 660 | 1.21 | server | ingen | `core` | versionstålig |
+| 660 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Om en rad skulle kunna köras: om den som skulle köra den har kommandot som det
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 661 | 1.21 | server | ingen | `core` | versionstålig |
+| 661 | 1.23 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

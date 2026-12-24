@@ -592,7 +592,7 @@ int32_t calcite_v1_connection_resend(uint64_t ctx, uint64_t connection);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.21 | global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 504 | 1.23 | global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -610,7 +610,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 505 | 1.21 | global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 505 | 1.23 | global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -628,7 +628,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.21 | region, global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
+| 506 | 1.23 | region, global, server | `modded_clients` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);

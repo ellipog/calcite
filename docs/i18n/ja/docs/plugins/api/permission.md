@@ -92,7 +92,7 @@ Bukkit のアタッチメントのように、レベル、既定値、権限プ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.21 | region, global, server | `player_admin` | `core` | プロトコルバージョンに非依存 |
+| 507 | 1.23 | region, global, server | `player_admin` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);

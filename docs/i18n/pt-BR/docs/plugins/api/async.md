@@ -169,7 +169,7 @@ Segura o servidor até que uma das operações do plugin tenha um resultado ou u
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.21 | global, server | `hold_tick` | `async_io` | independente da versão do protocolo |
+| 610 | 1.23 | global, server | `hold_tick` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Escuta conexões TCP. O primeiro resultado diz que a porta está aberta, com seu
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.21 | global, server | `tcp_listen` | `async_io` | independente da versão do protocolo |
+| 614 | 1.23 | global, server | `tcp_listen` | `async_io` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
