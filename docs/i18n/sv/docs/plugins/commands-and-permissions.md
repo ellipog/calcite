@@ -111,7 +111,7 @@ En spec ger kommandon mer än vad `@command` kan, som en sökväg med flera ord 
 | `args` | En lista med dess argument, upp till 16. |
 | `optional_from` | Index för det första argumentet som får utelämnas, eller antalet argument om inget får det. |
 | `permission` | Noden som det kräver, eller en tom sträng. |
-| `scope` | `"region"` för bara spelare, i deras region, eller `"global"` för den globala instansen, även för konsolen och RCON. |
+| `scope` | `"region"` för bara spelare, i deras region, `"global"` för den globala instansen, även för konsolen och RCON, eller `"live"` för samma sak i pluginens [liveinstans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool för en plugin med `whole_world`: ta `/<name>` fast vanilla har namnet, som en Bukkit-plugins kommando gör. Vanillas heter då `/minecraft:<name>`, och funktioner behåller det som förut. Calcites egna namn kan inte tas. |
 
 Ett kommandoanrop som returnerar `COMMAND_ANSWER_UNKNOWN` säger att kommandot inte finns för avsändaren, som får serverns eget svar på ett okänt kommando.

@@ -122,6 +122,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | `max-world-size`, 世界边界 | 更新世界边界 |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | 由近到远重新发送视距内的区块，数据量与玩家加入时相当。启用 `hide-ores-decoys` 后每次热重启都会如此，因为每个进程的假矿石位置都不同 |
 | 数据包或新构建带来的标签、配方与进度变化 | 重新下发标签、配方、配方书与进度 |
+| 插件注册的频道 | 新的频道列表 |
 | 其他游戏内状态 | 重新同步玩家列表（Tab 栏）、时间、天气、出生点、刻速率、生命值、经验、状态效果、属性、Boss 血条、命令与背包 |
 
 以下配置项不涉及通知客户端，直接在新进程启动时生效：`allow-flight`、`allowed-connection-ids`、`broadcast-console-to-ops`、`broadcast-rcon-to-ops`、`chat-spam-threshold-seconds`、`command-spam-threshold-seconds`、`enable-legacy-status`、`enable-status`、`entity-broadcast-range-percentage`、`function-permission-level`、`hide-online-players`、`key-rotation-period-seconds`、`log-ips`、`max-chained-neighbor-updates`、`max-tick-time`、`pause-when-empty-seconds`、`player-idle-timeout`、`rate-limit`、`region-file-compression`、`spawn-protection`、`status-contact-details`、`sync-chunk-writes`、`text-filtering-config`、`text-filtering-version`；监听器配置 `enable-query`、`query.port`、`enable-rcon`、`rcon.port`、`rcon.password`、`management-server-*`、`status-heartbeat-interval`；以及 `calcite.properties` 中本节其他各表未列出的所有设置。`crash-guard` 和 `crash-keep-players` 仅在你启动的进程启动时读取，因此重启不会改变它们。
@@ -149,6 +150,8 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | 维度变更（如数据包新增或移除维度） |
 | 注册表变更（如数据包修改画作变种、生物群系或维度类型，或新构建带有不同注册表） |
 | 启用的特性包（feature pack） |
+| 插件注册的方块、物品、实体等（如添加、移除或更新插件） |
+| 插件发送给装有其模组的客户端的数据包注册表 |
 | `level-name`（切换为另一个世界） |
 | 旧构建曾发送给客户端但当前构建不识别的未知变更 |
 
@@ -465,6 +468,7 @@ Windows 上没有守护进程。崩溃会结束你启动的进程，需要由启
 | 为玩家编码数据包 | 关闭该玩家连接 |
 | 解析命令 | 向发送者返回 `"An unexpected error occurred while trying to execute that command"` |
 | 计算区块光照 | 重置该维度的光照引擎并对所有已加载区块重新计算光照；在此之前区块保持原有光照。期间保存的区块按未光照状态落盘，下次加载时重新计算 |
+| 在插件的 [live 调用](plugins/live-instance.md)期间就伤害或治疗询问其他插件 | 伤害或治疗照常进行，如同没有询问任何插件 |
 
 上述每次受控异常都会将报告写入 `crash-reports/contained-<time>-<where>.txt`（区块问题写入 `debug/`）并在日志中指出路径。同一位置一分钟内触发超过 20 次（光照引擎超过 3 次）将升级为完整崩溃。其他任何位置的 panic 均直接视为崩溃。
 

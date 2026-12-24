@@ -122,6 +122,7 @@ Uma configuração alterada antes do reinício, ou uma build nova, pode fazer o 
 | `max-world-size`, a borda do mundo | A borda do mundo |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Os chunks deles de novo, os mais próximos primeiro, tantos dados quanto ao entrar. Com `hide-ores-decoys` ativado, isso acontece em todo reinício sem queda, porque cada processo coloca os próprios minérios falsos |
 | Tags, receitas e conquistas, de datapacks ou de uma build nova | As tags, as receitas, o livro de receitas e as conquistas |
+| Os canais que os plugins registram | A lista nova |
 | Qualquer outra coisa no jogo | A lista de jogadores, o horário, o clima, o spawn, a taxa de ticks, a vida, a experiência, os efeitos, os atributos, as boss bars, os comandos e o inventário são enviados de novo |
 
 Estas não avisam nada aos clientes e valem a partir do início do novo processo: `allow-flight`, `allowed-connection-ids`, `broadcast-console-to-ops`, `broadcast-rcon-to-ops`, `chat-spam-threshold-seconds`, `command-spam-threshold-seconds`, `enable-legacy-status`, `enable-status`, `entity-broadcast-range-percentage`, `function-permission-level`, `hide-online-players`, `key-rotation-period-seconds`, `log-ips`, `max-chained-neighbor-updates`, `max-tick-time`, `pause-when-empty-seconds`, `player-idle-timeout`, `rate-limit`, `region-file-compression`, `spawn-protection`, `status-contact-details`, `sync-chunk-writes`, `text-filtering-config`, `text-filtering-version`; os listeners, `enable-query`, `query.port`, `enable-rcon`, `rcon.port`, `rcon.password`, `management-server-*`, `status-heartbeat-interval`; e todas as configurações do calcite.properties que as outras tabelas desta seção não citam. `crash-guard` e `crash-keep-players` só são lidas quando o processo que você iniciou começa, então um reinício não as muda.
@@ -149,6 +150,8 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 | As dimensões, como um datapack que adiciona ou remove uma |
 | Os registros, como um datapack que muda uma variante de pintura, um bioma ou um tipo de dimensão, ou uma build nova com outros registros |
 | As feature flags ativadas, como um feature pack |
+| Os blocos, itens, entidades e o mais que os plugins registram, como ao adicionar, remover ou atualizar um plugin |
+| Um registro de um datapack que um plugin envia aos clientes com o mod dele |
 | `level-name`, outro mundo |
 | Algo que a build antiga informou aos clientes e que esta build não conhece |
 
@@ -465,6 +468,7 @@ Alguns panics derrubam só aquilo em que estavam, e o servidor continua. Isso va
 | Codificando pacotes para um jogador | A conexão desse jogador é fechada |
 | Interpretando um comando | Quem o enviou recebe "An unexpected error occurred while trying to execute that command" |
 | Iluminando chunks | A iluminação da dimensão recomeça e ilumina de novo todo chunk carregado; até lá, os chunks mantêm a luz que tinham. Os chunks salvos nesse meio-tempo são salvos sem iluminação e são iluminados de novo quando carregam outra vez. |
+| Consultar plugins sobre um golpe ou uma cura durante a [chamada live](plugins/live-instance.md) de um plugin | O golpe ou a cura continua como se nenhum plugin tivesse sido consultado |
 
 Cada um escreve um crash report em `crash-reports/contained-<time>-<where>.txt`, ou, no caso de um chunk, em `debug/`, e registra onde ele está. Mais de 20 deles em um minuto no mesmo lugar é um crash, ou mais de 3 na iluminação. Um panic em qualquer outro lugar é um crash.
 

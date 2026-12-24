@@ -10,11 +10,11 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 ## Qué pasa {#what-happens}
 
 1. El comando responde al momento. La nueva versión se prepara fuera del tick: el host encuentra el archivo del plugin por su ID, lo comprueba y decide sus capacidades como hace un arranque, y extrae, compila o copia su biblioteca nativa, o compila su módulo WASM.
-2. Al final de un tick se ejecuta el `on_unload` de la versión antigua y luego el `on_load` de la nueva.
+2. Al final de un tick, la [instancia live](live-instance.md#the-life-of-an-instance) de la versión antigua, si tiene una, recibe `save` y `stop`. Después se ejecuta su `on_unload`, y luego el `on_load` de la nueva.
 3. Si sale bien, la nueva versión ocupa el lugar de la antigua en el orden de carga. Su función `@on_reload` se ejecuta con la versión a la que sustituyó, y los jugadores reciben el nuevo árbol de comandos.
 4. Se avisa a los operadores de que se recargó, de qué versión a cuál y cuánto tardó el cambio, o de por qué no se recargó.
 
-Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente.
+Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo, la versión antigua sigue como estaba: se le devuelven sus comandos, nodos de permiso, tareas, eventos, reclamos de mobs y configuración, y se descarta lo que la nueva versión guardó o envió, y los números aleatorios que sacó. Para entonces su `on_unload` ya se ejecutó, y no se vuelve a cargar, igual que cuando falla un reinicio en caliente. Su instancia live recibe `start` de nuevo.
 
 ## Qué conserva la nueva versión {#what-the-new-version-keeps}
 
@@ -26,6 +26,7 @@ Si la nueva versión no llega a estar lista, o su `on_load` falla o da un fallo,
 | Su lugar en el orden de carga, y los tipos de mob que vuelve a reclamar en `on_load`. | Los eventos a los que se suscribió. La nueva versión se suscribe en `on_load`. |
 | Las metas que vuelve a añadir en `on_load` como las añadió la versión antigua, con la misma prioridad y los mismos controles y en el mismo orden. Conservan su lugar en los mobs, estén en marcha o no, y la nueva versión responde a sus llamadas. | Los cambios de metas y de rutas. La nueva versión hace los suyos en `on_load`. Una meta que ya no añade, o que añade de otra forma, se quita de sus mobs en el siguiente tick sin una llamada a `stop`, y un malus o un tipo de ruta que ya no fija vuelve al de vanilla en el siguiente tick. |
 | Los handles que otros plugins tienen de los servicios que vuelve a exportar, en una versión que pidieron. | Sus propias búsquedas de servicios de otros plugins. La nueva versión los vuelve a buscar. |
+| | La memoria de su [instancia live](live-instance.md#the-life-of-an-instance), a la que antes se avisa para que guarde. |
 | | Sus objetos virtuales. Se quitan a cada jugador en cuanto la nueva versión ha cargado. |
 
 La configuración se vuelve a leer antes del `on_load` de la nueva versión, así que `Config.get` devuelve lo que tiene ahora el archivo. Los valores por defecto que la nueva versión escribe en él se guardan cuando toma el relevo, así que una versión rechazada después de su `on_load` deja el archivo como estaba.
