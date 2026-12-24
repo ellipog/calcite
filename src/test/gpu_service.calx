@@ -2,7 +2,8 @@
 /// test's own program, started as the helper is. One that never reads what it's sent doesn't hold
 /// the service up, one that refuses turns the card off with its reason, one of another build isn't
 /// spoken to, one that sends nonsense is given up on, and one that's started again after it ended
-/// has its first chunks checked anew, however many the one before had right. A card that's wrong in
+/// has its first chunks checked anew, however many the one before had right. One whose driver prints
+/// in the middle of its answers is understood all the same. A card that's wrong in
 /// one dimension is off in every other, its process there ended and what it gave last not used. One
 /// that gives two answers for a chunk is off everywhere too, but what it gave before is right
 /// (D2619).
@@ -11,8 +12,10 @@ module test.gpu_service
 import gpu.helper.{MARK, SAY_DONE, SAY_FAILED, SAY_HERE, SAY_READY, this_build}
 import gpu.plan.{Pass, Plan, Reader, put_count, put_fault, put_text, put_u32, u32_of}
 import gpu.service.{CHECKED_FIRST, Card, Standing, Ticket, Verdict, start_card}
+import gpu.system.{Answers}
 import server.i18n.{CardFault, Locale}
-import std.env.{args}
+import std.c.{CLibrary}
+import std.env.{args, os}
 import std.io.{flush, read_exact, write}
 import std.process.{current_exe}
 import std.thread.{sleep}
@@ -21,12 +24,43 @@ import std.time.{Instant}
 // How many chunks the stand-in works out before it ends.
 const LIFE: usize = 24
 
-fn say(kind: u32, body: List<u8>) {
+// Prints as a driver may: through Calx, through the system's C library, and past both of them.
+fn chatter() {
+    println("a driver's words")
+    flush()
+    let words = "a driver's words\0"
+    let windows = os() == "windows"
+    let name = if windows { "ucrtbase.dll" } else if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" }
+    unsafe {
+        let c = CLibrary.open(name)!
+        _ = (c.symbol("puts").to_fn<extern "C" fn(*const u8) -> i32>())(words.as_ptr())
+        _ = (c.symbol("fflush").to_fn<extern "C" fn(usize) -> i32>())(0)
+        _ = (c.symbol(if windows { "_write" } else { "write" }).to_fn<extern "C" fn(i32, *const u8, u32) -> i32>())(1, words.as_ptr(), 16u32)
+        if windows {
+            let k = CLibrary.open("kernel32.dll")!
+            let out = (k.symbol("GetStdHandle").to_fn<extern "C" fn(u32) -> usize>())(0xFFFFFFF5u32)
+            var n: List<u32> = [0u32]
+            _ = (k.symbol("WriteFile").to_fn<extern "C" fn(usize, *const u8, u32, *u32, usize) -> i32>())(out, words.as_ptr(), 16u32, n.as_mut_ptr(), 0)
+        }
+    }
+}
+
+// Sends one message, with `to` as the helper does and with a driver's words before it, in it and
+// after it.
+fn say(to: Answers?, kind: u32, body: List<u8>) {
     var out = List<u8>()
     put_u32(mut out, MARK)
     put_u32(mut out, kind)
     put_count(mut out, body.len())
     out.extend(body)
+    if let own_way = to {
+        chatter()
+        own_way.send(out[..out.len() / 2].copy())
+        chatter()
+        own_way.send(out[out.len() / 2..].copy())
+        chatter()
+        return
+    }
     write(out)
     flush()
 }
@@ -51,15 +85,16 @@ pub fn stand_in(how: String) {
     if how == "deaf" {
         loop { unsafe { sleep(100000000) } }
     }
+    let to = if how == "chatters" { some(Answers.take()) } else { none }
     var build = List<u8>()
     put_text(mut build, if how == "older" { String("another build") } else { this_build() })
-    say(SAY_HERE, build)
+    say(to, SAY_HERE, build)
     let head = next(8) ?? { return }
     _ = next(usize(u32_of(head, 4))) ?? { return }
     if how == "refuses" {
         var why = List<u8>()
         put_fault(mut why, CardFault.NoDoubles("a stand-in"))
-        say(SAY_FAILED, why)
+        say(to, SAY_FAILED, why)
         return
     }
     if how == "babbles" {
@@ -72,7 +107,7 @@ pub fn stand_in(how: String) {
         flush()
         loop { unsafe { sleep(100000000) } }
     }
-    say(SAY_READY, text("a stand-in"))
+    say(to, SAY_READY, text("a stand-in"))
     var done: usize = 0
     while done < LIFE or how == "stays" {
         let asked = next(16) ?? { return }
@@ -81,7 +116,7 @@ pub fn stand_in(how: String) {
         if how == "wavers" and done > 0 {
             var why = List<u8>()
             put_fault(mut why, CardFault.TwoAnswers)
-            say(SAY_FAILED, why)
+            say(to, SAY_FAILED, why)
             return
         }
         var body = List<u8>()
@@ -91,7 +126,7 @@ pub fn stand_in(how: String) {
             put_u32(mut body, f32.nearest(i32.wrap(u32_of(spots, i * 8))).to_bits())
             put_u32(mut body, f32.nearest(i32.wrap(u32_of(spots, i * 8 + 4))).to_bits())
         }
-        say(SAY_DONE, body)
+        say(to, SAY_DONE, body)
         done += n
     }
 }
@@ -173,6 +208,21 @@ fn babbles() {
     let said = line(mut card, "nonsense")
     assert(said.contains("isn't an answer"), said)
     assert(not standing.value.running() and not standing.value.off(), "one bad answer is for good")
+}
+
+fn chatters() {
+    var card = start("chatters")
+    let standing = card.standing.copy()
+    let asked = ask(mut card, 40, 12)
+    until("the chunks of a card whose driver prints", || asked.all(|t| t.value.ready()) or standing.value.held() == 0)
+    let said = line(mut card, "a card whose driver prints")
+    assert(said.contains("a stand-in"), said)
+    for t in asked {
+        assert(t.value.take(), "a chunk isn't there")
+        assert(t.value.values[0] == f32.nearest(t.value.x) and t.value.values[1] == -7.0, "a driver's words are a chunk's values")
+        assert(t.value.given_by().0 == 1, "it had to be started again")
+    }
+    card.close()
 }
 
 fn wrong_in_one() {
@@ -296,6 +346,7 @@ pub fn main() {
         refuses()
         of_another_build()
         babbles()
+        chatters()
         wrong_in_one()
         two_answers_in_one()
         started_again()
