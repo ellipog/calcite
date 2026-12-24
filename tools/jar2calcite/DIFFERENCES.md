@@ -10,6 +10,12 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `1e400` under `PublicBukkitValues` is read as the text `1`. | It's a fault, since it's too big for a double, and the meta is null. | The same parser. |
 | An `internal` with the data of another block entity than the item's block logs an `IllegalStateException` that starts with "Invalid block entity". | The item is the same, and nothing is logged. | The text of the block and of the class of its block entity, for one line on the console. |
 
+## The server itself
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `Runtime.halt` ends the server at once, and nothing since the last save is kept. | The server saves and stops, as `System.exit` and `Bukkit.shutdown()` have it do. | Nothing: nobody is helped by a world that isn't saved. |
+
 ## Databases
 
 | On Paper | In a converted plugin | What the same would take |
