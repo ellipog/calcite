@@ -1,0 +1,103 @@
+/// A converted plugin's cooldowns on a live server (CAL-2839): it hears of one it begins or ends itself in the
+/// same call, once, and refuses one and changes another there, as a running Paper 26.4.1 has it. So it does of
+/// one that begins as a player throws a pearl. The client is told of those that begin.
+module test.plugin_java_cooldowns
+
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerItemCooldownEvent
+  log "cools", e.getType(), e.getCooldown()
+  if e.getType().equals(Material.DIRT)
+    e.setCancelled(true)
+  end
+  if e.getType().equals(Material.GRAVEL)
+    e.setCooldown(70)
+  end
+command cool
+  Player p = sender as Player
+  p.setCooldown(Material.STONE, 40)
+  log "stone", p.getCooldown(Material.STONE), p.hasCooldown(Material.STONE)
+  p.setCooldown(Material.DIRT, 40)
+  log "dirt", p.getCooldown(Material.DIRT), p.hasCooldown(Material.DIRT)
+  p.setCooldown(Material.GRAVEL, 40)
+  log "gravel", p.getCooldown(Material.GRAVEL), p.hasCooldown(Material.GRAVEL)
+command stop
+  Player p = sender as Player
+  p.setCooldown(Material.STONE, 0)
+  log "stone", p.getCooldown(Material.STONE), p.hasCooldown(Material.STONE)
+command ask
+  Player p = sender as Player
+  log "now", p.hasCooldown(Material.STONE), p.hasCooldown(Material.DIRT), p.hasCooldown(Material.GRAVEL), p.hasCooldown(Material.ENDER_PEARL)
+"#
+
+// The cooldowns among what a client was sent.
+fn cooldowns(sent: List<(String, List<u8>)>) -> List<String> {
+    var out: List<String> = []
+    for (name, body) in sent {
+        if name == "cooldown" {
+            var r = Reader.new(body.copy())
+            out.push("{r.string(32767)!} {r.varint()!}")
+        }
+    }
+    return out
+}
+
+// The plugin said exactly this since, and the client was told of these cooldowns.
+fn after(s: mut Server, at: usize, line: str, want: List<str>, told: List<str>) {
+    var packets: List<(String, List<u8>)> = []
+    if line == "pearl" {
+        _ = s.sent(at)
+        s.rig.send(at, use_item(1, 0.0, -80.0))
+        s.rig.tick_n(5)
+        packets = s.sent(at)
+    } else {
+        packets = s.packets_of(at, String(line))
+    }
+    s.listen()
+    let said = s.log.filter(|l| l.starts_with("[cooldowns] ")).map(|l| l.trim_prefix("[cooldowns] ").copy())
+    s.log.clear()
+    let sent = cooldowns(packets)
+    s.want(said == want.map(|w| String(w)), "{line}: {said}")
+    s.want(sent == told.map(|w| String(w)), "the client after {line}: {sent}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Cooldowns.jar")
+    write(jar, plugin_jar("Cooldowns", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "cooldowns.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    _ = answer_fast(mut s.rig, "gamemode survival Ann")
+    _ = answer_fast(mut s.rig, "item replace entity Ann hotbar.0 with ender_pearl 4")
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    after(mut s, ann, "cool", ["cools STONE 40", "stone 40 true", "cools DIRT 40", "dirt 0 false", "cools GRAVEL 40", "gravel 70 true"], ["minecraft:stone 40", "minecraft:gravel 70"])
+    after(mut s, ann, "ask", ["now true false true false"], [])
+    after(mut s, ann, "stop", ["cools STONE 0", "stone 0 false"], ["minecraft:stone 0"])
+    after(mut s, ann, "pearl", ["cools ENDER_PEARL 20"], ["minecraft:ender_pearl 20"])
+    after(mut s, ann, "ask", ["now false false true true"], [])
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

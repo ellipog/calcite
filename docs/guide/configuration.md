@@ -276,6 +276,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | The hotbar slot a player holds after they die and respawn | The first | The one they held |
 | The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |
 | What a player's client gets with the inventory after a respawn or a change of world | No attributes | The player's attributes too |
+| Selectors, scores and data in a book, as it's opened or put on a lectern | They're filled in and the book is marked as done | The book stays as it is |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 
