@@ -732,6 +732,13 @@ pub enum MobOrder {
     /// Shoot at the mob or player with this entity ID in the way of its kind, its bow drawn to this
     /// power where it has one, `performRangedAttack` (CAL-2835).
     Shoot(i32, f32)
+    /// Go to a disturbance at a block, a warden's `setDisturbanceLocation` (CAL-2835).
+    Disturbance(i32, i32, i32)
+    /// Move against the player with this entity ID, or no longer, a creaking's `activate` and
+    /// `deactivate` (CAL-2835).
+    Rouse(i32?)
+    /// Drink this stack from its main hand, a witch's `setDrinkingPotion` (CAL-2835).
+    Drink(Tag)
     /// Be hurt by an amount of the damage type named, by the entity with this ID where there's
     /// one, `hurtServer`, as `damage` deals it (CAL-1799).
     Hurt(String, f32, i32?)
@@ -761,7 +768,7 @@ impl MobOrder {
             MobOrder.Velocity(_, _, _) => 2,
             MobOrder.Target(_) => 3,
             MobOrder.Attack(_) => 4,
-            MobOrder.Shoot(_, _) => 4,
+            MobOrder.Shoot(_, _) | MobOrder.Drink(_) | MobOrder.Disturbance(_, _, _) | MobOrder.Rouse(_) => 4,
             MobOrder.Hurt(_, _, _) => 5,
             MobOrder.Heal(_) => 6,
             MobOrder.Effect(_, _, _, _) => 7,
@@ -1988,8 +1995,9 @@ pub struct BeeLife {
     /// had nectar, `numCropsGrownSincePollination`.
     pub without_nectar: i32 = 0
     pub stay_out: i32 = 0
-    /// Whether plugins let it into the hive it stands at (CAL-2835).
+    /// Whether plugins let it into the hive it stands at, and whether it rolls, where they say (CAL-2835).
     pub let_in: bool = false
+    pub rolls: bool? = none
     pub crops_grown: i32 = 0
     /// How long till it looks for a hive again, `remainingCooldownBeforeLocatingNewHive`, and a
     /// flower, `remainingCooldownBeforeLocatingNewFlower`.
@@ -2250,6 +2258,10 @@ pub struct Mob {
     pub unaware: bool = false
     /// What a plugin has it leave or keep doing, `KEEPS_DANCING` and those after it (CAL-2835).
     pub plugin_ways: u8 = 0
+    /// What a plugin says of whether it goes in peaceful, whatever its type does, and whom a phantom came
+    /// for (CAL-2835).
+    pub peaceful_says: bool? = none
+    pub came_for: (i64, i64)? = none
     /// How high a plugin lets a horse's temper go, and who lit a creeper (CAL-2835).
     pub own_most_temper: i32? = none
     pub lit_by: (i64, i64)? = none
@@ -6510,7 +6522,8 @@ impl Mob {
                 rolls = dx * dx + dy * dy + dz * dz < 4.0
             }
         }
-        self.set_bee_flag(BEE_ROLLING, rolls)
+        let rolling = self.bee.rolls ?? rolls
+        self.set_bee_flag(BEE_ROLLING, rolling)
         if self.living.body.tick_count % 20 == 0 and not self.hive_valid(f, blocks) {
             self.bee.hive = none
         }
@@ -8302,7 +8315,7 @@ impl Mob {
         if self.species == ENDER_DRAGON or self.species == MANNEQUIN {
             return true
         }
-        if peaceful and not self.peaceful_ok {
+        if peaceful and self.goes_in_peaceful() {
             return false
         }
         let d = nearest else return true
@@ -8339,7 +8352,7 @@ impl Mob {
             // `Entity.checkDespawn`'s, as it's no mob (CAL-485).
             return false
         }
-        if peaceful and not self.peaceful_ok {
+        if peaceful and self.goes_in_peaceful() {
             return true
         }
         let d = nearest else return false
@@ -8371,7 +8384,7 @@ impl Mob {
         if self.species == ENDER_DRAGON or self.species == MANNEQUIN {
             return 0
         }
-        if peaceful and not self.peaceful_ok {
+        if peaceful and self.goes_in_peaceful() {
             return 1
         }
         let d = nearest else return 0
@@ -13049,23 +13062,29 @@ impl Mob {
                 let put = potion_stack("minecraft:potion", drink)
                 self.living.equipment[0] = some(put.copy())
                 self.unequip_heard(was, some(put), sounds.len())
-                self.using_time = 32
                 if self.asks_act {
                     let ready = self.living.equipment[0].copy()
                     self.act_waits(MobAct { act: "ready_potion", data: ready }, sounds.len())
                 }
-                self.living.data.set(MONSTER_OWN + 1, Value.Bool(true))
-                if not self.living.data.flag(SILENT) {
-                    let pitch = 0.8f32 + self.living.body.random.next_float() * 0.4f32
-                    self.living.play(mut sounds, String("entity.witch.drink"), 1.0f32, pitch)
-                }
-                self.living.attributes.take_off(lf.movement_speed, drinking.copy())
-                self.living.attributes.replace(lf.movement_speed, Modifier { id: drinking, amount: -0.25, operation: ADD_VALUE })
+                self.start_drinking(lf, mut sounds)
             }
         }
         if self.living.body.random.next_float() < 0.00075f32 {
             self.living.show(Shown.Event(15i8), sounds.len())
         }
+    }
+
+    // A witch drinks what's in its main hand from now on, for 32 ticks, heard and slowed.
+    fn start_drinking(mut self, lf: LivingFacts, sounds: mut List<EntitySound>) {
+        self.using_time = 32
+        self.living.data.set(MONSTER_OWN + 1, Value.Bool(true))
+        if not self.living.data.flag(SILENT) {
+            let pitch = 0.8f32 + self.living.body.random.next_float() * 0.4f32
+            self.living.play(mut sounds, String("entity.witch.drink"), 1.0f32, pitch)
+        }
+        let drinking = Identifier { namespace: "minecraft", path: String("drinking") }
+        self.living.attributes.take_off(lf.movement_speed, drinking.copy())
+        self.living.attributes.replace(lf.movement_speed, Modifier { id: drinking, amount: -0.25, operation: ADD_VALUE })
     }
 
     // The effects of the potion a witch drank.
@@ -25810,6 +25829,13 @@ impl Mob {
         return true
     }
 
+    /// Has a villager lie down in the bed at x, y, z, wherever it is, as a plugin has it, and says whether
+    /// it did (CAL-2835).
+    pub fn lies_down<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, x: i32, y: i32, z: i32) -> bool {
+        if self.species != VILLAGER or not self.living.alive() { return false }
+        return self.start_sleeping(f, m, blocks, x, y, z, List<EntitySound>())
+    }
+
     // `LivingEntity.startSleeping` in the bed at x, y, z (CAL-160): where that's a bed with a
     // shape, put on it, `setPosToBed`; the bed occupied, which its level sets and updates; its
     // pose sleeping, its size a sleeper's, `refreshDimensions`; where it sleeps held and sent;
@@ -26914,6 +26940,34 @@ impl Mob {
                     if self.target == some(p.id) and prey_at(self.prey, p.id) == none { self.prey.push(Shared(p.copy())) }
                 }
             },
+            MobOrder.Disturbance(x, y, z) => {
+                if self.species != WARDEN { return }
+                if let held = self.live_ai[0].brain.take() {
+                    var brain = held
+                    self.warden_disturbed(mut brain, (x, y, z))
+                    self.live_ai[0].brain = some(brain)
+                }
+            },
+            MobOrder.Rouse(id) => {
+                if self.species != CREAKING { return }
+                var heard = self.told_sounds.take() ?? List<EntitySound>()
+                if let brain = mut self.live_ai[0].brain {
+                    if let p = id { brain.set(MEMORY_ATTACK_TARGET, Memo.Entity(p)) } else { brain.erase(MEMORY_ATTACK_TARGET) }
+                }
+                self.living.post(String("minecraft:entity_action"), none, heard.len())
+                self.make_sound(mut heard, if id == none { "entity.creaking.deactivate" } else { "entity.creaking.activate" })
+                self.living.data.set(MONSTER_OWN + 1, Value.Bool(id != none))
+                if not heard.is_empty() { self.told_sounds = some(heard) }
+            },
+            MobOrder.Drink(stack) => {
+                if self.species != WITCH { return }
+                var heard = self.told_sounds.take() ?? List<EntitySound>()
+                let was = self.living.equipment[0].copy()
+                self.living.equipment[0] = some(stack.copy())
+                self.unequip_heard(was, some(stack.copy()), heard.len())
+                self.start_drinking(lf, mut heard)
+                if not heard.is_empty() { self.told_sounds = some(heard) }
+            },
             MobOrder.Attack(_) | MobOrder.Shoot(_, _) => {
                 var told = self.ai_orders.take() ?? List<MobOrder>()
                 told.push(order.copy())
@@ -26921,6 +26975,30 @@ impl Mob {
             },
             _ => {},
         }
+    }
+
+    /// Has a sulfur cube swallow `stack`, or where that's none lights the block it holds, its fuse a short one
+    /// where `soon`, and says whether it did (CAL-2835).
+    pub fn cube_told(mut self, lf: LivingFacts, stack: Tag?, soon: bool) -> bool {
+        if self.species != SULFUR_CUBE { return false }
+        var heard = self.told_sounds.take() ?? List<EntitySound>()
+        let did = if let s = stack { self.sulfur_pick_up(lf, s, mut heard) } else { self.sulfur_prime(soon, mut heard) }
+        if not heard.is_empty() { self.told_sounds = some(heard) }
+        return did
+    }
+
+    /// The ticks into its attack a guardian's beam is, and makes them `to` (CAL-2835).
+    pub fn beam_ticks(self) -> i32? {
+        return if self.live_ai.is_empty() { none } else { self.live_ai[0].goals.beam_ticks() }
+    }
+
+    pub fn set_beam_ticks(mut self, to: i32) {
+        if not self.live_ai.is_empty() { self.live_ai[0].goals.set_beam_ticks(to) }
+    }
+
+    // Whether it goes in peaceful, as its type does unless a plugin says so.
+    fn goes_in_peaceful(self) -> bool {
+        return self.peaceful_says ?? not self.peaceful_ok
     }
 
     /// Has an enderman teleport between its turns, somewhere near `to` or anywhere about, and says whether it
@@ -27182,7 +27260,7 @@ impl Mob {
                         }
                     }
                 },
-                MobOrder.Shoot(_, _) => {},
+                MobOrder.Shoot(_, _) | MobOrder.Drink(_) | MobOrder.Disturbance(_, _, _) | MobOrder.Rouse(_) => {},
                 MobOrder.Hurt(_, _, _) => {},
                 MobOrder.Heal(_) => {},
                 MobOrder.Effect(_, _, _, _) => {},

@@ -190,8 +190,15 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。エンティティと一緒に保存されます。見え方が変わったプレイヤーの UUID を、参加した順に `changed` で返します。 | 0 か 1 の `on`。 |
 | `target`、`attack` | モブに何かを狙わせるか、1 回攻撃させます。 | `to`。`target` で省略すると、狙うのをやめます。 |
-| `shoot` | 撃ったり投げたりするモブに、次の番で誰かへ撃たせます。 | `to` と、弓を引く強さの `power`。省くと 1。 |
-| `blink` | エンダーマンをテレポートさせます。`moved` を返します。 | 誰かの近くへ行かせる `to`。省くと 32 ブロック以内のどこか。 |
+| `shoot` | 撃ったり投げたりするモブに、次の番で誰かへ撃たせます。 | `entity` と、弓を引く強さの `power`。省くと 1。 |
+| `blink` | エンダーマンをテレポートさせます。`moved` を返します。 | 誰かの近くへ行かせる `entity`。省くと 32 ブロック以内のどこか。 |
+| `burst` | 投げられたポーションやウィンドチャージを、その場ではじけさせます。その後それは消えます。 | |
+| `sleep`, `wake` | 村人をベッドに寝かせるか、起こします。`slept` か `woken` を返します。 | `pos`、ベッドのブロック。 |
+| `drink` | ウィッチにポーションを飲ませます。 | `item`。 |
+| `swallow`, `ignite_cube` | 硫黄キューブにアイテムを飲み込ませるか、持っているブロックに火をつけます。`did` を返します。 | `item`、または `soon`。1 なら導火線が短くなります。 |
+| `disturb` | 誰にも怒っていないウォーデンに、ブロックを調べに行かせます。 | `pos`。 |
+| `rouse` | クリーキングをプレイヤーに向けて動き出させるか、また止まらせます。 | `entity`、または何もなし。 |
+| `school` | タラ、サケ、熱帯魚に別の魚を追わせるか、やめさせます。 | `entity`、または何もなし。 |
 | `walk` | モブをどこかへ歩かせます。 | `to` と `speed`。`to` がなければ止まります。 |
 | `look` | モブにどこかを見させます。 | `at`。`turn` は 1 ティックに回る最大の角度、`tilt` は頭を傾ける最大の角度です。 |
 | `use` | 手に持っているものを使わせます。 | `start`、`stop`、`finish` のいずれかの `do`、`hand`、残り時間の `ticks`。 |
@@ -305,7 +312,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 |
 | モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` は体の向き。`uses_portals` を 0 にするとポータルに入りません。`riptiding` は激流のように回転しているかどうかで、プレイヤーにもあります。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
-| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 |
+| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。`floats`、`opens_doors`、`passes_doors` は、経路が水、閉じたドア、開いたドアを通るかどうか。 `goes_in_peaceful` はピースフルで世界から消えるかどうかで、-1 なら種類のとおりです。 |
 | ウマの仲間 | `rearing`。`most_temper` は気性の上限で、100、ラマは 30。 |
 | ラマ | ついて行く相手 `caravan_head` と、ついて来る相手 `caravan_tail`。 |
 | ブタ、ストライダー | `boost_ticks` は加速が続く時間、`boosted_ticks` はそのうち過ぎた分。ストライダーには `shivering` もあります。 |
@@ -316,14 +323,17 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 村人、行商人 | `unhappy` は首を振るティック数。 |
 | アレイ | `dancing` と `can_duplicate`。`keeps_dancing` を 1 にすると、ジュークボックスがなくても踊り続けます。`jukebox` は、合わせて踊っているジュークボックスの場所で、3 つの int の配列。 |
 | 刈り取れるモブ | 読み取り専用は、いま刈り取れるものがあるかどうかの `shearable`。 |
-| スライム、マグマキューブ、サルファーキューブ | `wanders` を 0 にすると、誰も狙っていない間はその場にとどまります。 |
+| スライム、マグマキューブ、硫黄キューブ | `wanders` を 0 にすると、誰も狙っていない間はその場にとどまります。 |
 | 行商人 | `drinks_potions` と `drinks_milk` を 0 にすると、それを飲みません。 |
 | アルマジロ | `pose`: 0 通常、1 丸まる途中、2 おびえている、3 戻る途中。 |
 | スニッファー | `pose`: 0 通常、1 ごきげん、2 においを感じる、3 においをかぐ、4 探す、5 掘る、6 起き上がる。 |
 | 銅のゴーレム | `pose`: 0 通常、1 アイテムを取る、2 見つからない、3 アイテムを置く、4 置けない。 |
 | ウーパールーパー | `playing_dead`。 |
 | コウモリ | 3 つの int の配列 `flies_to`。 |
-| ミツバチ | `rolling` と、刺してからの時間 `sting_ticks`。 |
+| ミツバチ | `rolling` と、刺してからの時間 `sting_ticks`。 `keeps_rolling` は、1 で回らせ、0 で回らせず、-1 でハチに任せます。 |
+| 硫黄キューブ | 見るだけ: `can_explode`、爆発するものを持っていて、まだ火がついていないか。 |
+| ファントム | 見るだけ: `came_for`、自分から狙って来たプレイヤーの UUID。 |
+| タラ、サケ、熱帯魚 | 見るだけ: `school_size` と `school_most`、群れの数とその上限。`school_leader`、誰を追って泳ぐか。 |
 | ラクダ | `dashing`。 |
 | イルカ | 3 つの int の配列 `treasure`。 |
 | カエル | 舌で狙う相手 `tongue_target`。 |
@@ -334,7 +344,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | クリーパー | `swell` は爆発までの進み具合で、0 が始まる前、30 が爆発。`igniter` は火をつけた相手の UUID で、保存される形。 |
 | エンダーマン | `screaming` と `stared_at`。 |
 | ガスト、ヴェックス | `charging`。 |
-| ガーディアン | `moving` と、ビームの相手 `beam_target`。 |
+| ガーディアン | `moving` と、ビームの相手 `beam_target`。 `beam_ticks` はビームがダメージを与えるまでの進み具合で、-10 から 80、エルダーガーディアンでは 60 までです。 |
 | ピグリン | `charging_crossbow` と `dancing`。`barter_items` と `loved_items` は、ゲーム本来のものに加えて物々交換に応じるアイテムと欲しがるアイテムの ID のリストで、一緒に保存されます。変更専用は、今から踊る長さの `dance_ticks`。 |
 | ゾンビ | `drowning` は、ドラウンドになる途中で震えているかどうか。 |
 | 襲撃者 | `celebrating`。 |

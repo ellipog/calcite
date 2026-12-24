@@ -190,8 +190,15 @@ Estas são para qualquer entidade:
 | `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
 | `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu, o que é salvo com ela. Dá `changed`, os UUIDs dos jogadores que passaram a vê-la ou deixaram de vê-la, na ordem em que entraram. | `on`, 0 ou 1. |
 | `target`, `attack` | Faz um mob ir atrás de algo ou bater nele uma vez. | `to`. Sem ele, com `target` o mob larga o alvo. |
-| `shoot` | Faz um mob que atira ou arremessa fazer isso contra alguém no próximo turno. | `to`, e `power`, o quanto o arco é puxado, 1 se omitido. |
-| `blink` | Faz um enderman se teletransportar. Responde `moved`. | `to`, para chegar perto de alguém, ou nada para qualquer lugar a até 32 blocos. |
+| `shoot` | Faz um mob que atira ou arremessa fazer isso contra alguém no próximo turno. | `entity`, e `power`, o quanto o arco é puxado, 1 se omitido. |
+| `blink` | Faz um enderman se teletransportar. Responde `moved`. | `entity`, para chegar perto de alguém, ou nada para qualquer lugar a até 32 blocos. |
+| `burst` | Faz uma poção arremessada ou uma carga de vento estourar onde está, e depois ela some. | |
+| `sleep`, `wake` | Faz um aldeão se deitar em uma cama ou se levantar. Responde `slept` ou `woken`. | `pos`, o bloco da cama. |
+| `drink` | Faz uma bruxa beber uma poção. | `item`. |
+| `swallow`, `ignite_cube` | Faz um cubo de enxofre engolir um item, ou acende o bloco que ele carrega. Responde `did`. | `item`, ou `soon`, 1 para um pavio curto. |
+| `disturb` | Faz um warden que não está bravo com ninguém ir olhar um bloco. | `pos`. |
+| `rouse` | Faz um creaking ganhar vida contra um jogador, ou ficar parado de novo. | `entity`, ou nada. |
+| `school` | Faz um bacalhau, salmão ou peixe tropical nadar atrás de outro, ou parar com isso. | `entity`, ou nada. |
 | `walk` | Faz um mob andar até algum lugar. | `to` e `speed`. Sem `to` ele para. |
 | `look` | Faz um mob olhar para algum lugar. | `at`, e `turn` e `tilt`, quantos graus ele gira por tick e o quanto inclina a cabeça no máximo. |
 | `use` | Faz com que ela use o que segura. | `do`, que é `start`, `stop` ou `finish`, `hand`, e `ticks`, quanto falta. |
@@ -305,7 +312,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Jogadores, mobs, suportes de armaduras | `collides`, 0 para que outros não a empurrem e os projéteis a atravessem. `most_no_damage_ticks`, em quanto `no_damage_ticks` começa depois de um golpe, normalmente 20. `pose_locked` e `freeze_locked`, 1 para manter a pose, ou o quanto está congelada, como está. Só para mudar: `stance`, o número da pose. `exempt`, uma lista de UUIDs para os quais `collides` vale ao contrário. Só para ler: `slots`, quais espaços de equipamento pode usar agora mesmo, somados: mão principal 1, mão secundária 2, pés 4, pernas 8, peito 16, cabeça 32, corpo 64, sela 128. |
 | Todas menos jogadores | `ticks`, há quanto tempo ela vive. `saved`, 0 para deixá-la fora do salvamento do mundo. `no_physics`, 1 para que atravesse blocos. `incendiary`, se a explosão deixa fogo, ausente até um plugin definir. `blast_power`, a força da explosão de uma bola de fogo ou de um crânio de Wither, ausente até um plugin definir. `shot_from`, o ejetor de onde ela saiu, um int array de três. |
 | Mobs, suportes de armaduras | `most_air`, por quantos ticks prende a respiração. `arrow_ticks` e `stinger_ticks`, quanto falta para a próxima cair. `body_yaw`, para onde o corpo está virado. `uses_portals`, 0 para mantê-la fora de portais. `riptiding`, se ela gira como a Correnteza faz, a de um jogador também. Só para ler: `forwards`, `sideways` e `upwards`, como ela se dirige. |
-| Mobs | `aware`, 0 para que não faça nada por conta própria, embora ainda caia e possa ser empurrado. `aggressive`, se parece pronto para atacar. `idle_ticks`, há quanto tempo está sem um jogador por perto, depois do que pode desaparecer. `burns_in_day`, se a luz do dia o queima. `raid_ticks_outside`, há quanto tempo está longe da sua invasão. Só para ler: `stays_in_peaceful`. `floats`, `opens_doors` e `passes_doors`, se os caminhos passam por água, portas fechadas e portas abertas. |
+| Mobs | `aware`, 0 para que não faça nada por conta própria, embora ainda caia e possa ser empurrado. `aggressive`, se parece pronto para atacar. `idle_ticks`, há quanto tempo está sem um jogador por perto, depois do que pode desaparecer. `burns_in_day`, se a luz do dia o queima. `raid_ticks_outside`, há quanto tempo está longe da sua invasão. Só para ler: `stays_in_peaceful`. `floats`, `opens_doors` e `passes_doors`, se os caminhos passam por água, portas fechadas e portas abertas. `goes_in_peaceful`, se ele deixa o mundo no pacífico, -1 para como o tipo dele faz. |
 | Cavalos e parecidos | `rearing`. `most_temper`, até onde vai o temperamento, 100 ou 30 para uma lhama. |
 | Lhamas | `caravan_head` e `caravan_tail`, quem ela segue e quem a segue. |
 | Porcos, lavagantes | `boost_ticks`, quanto dura a arrancada, e `boosted_ticks`, quanto dela já passou. Um lavagante tem `shivering` também. |
@@ -323,7 +330,10 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Golens de cobre | `pose`: 0 parado, 1 pegando um item, 2 sem achar nenhum, 3 deixando um item, 4 sem deixar nenhum. |
 | Axolotes | `playing_dead`. |
 | Morcegos | `flies_to`, um array de int de três. |
-| Abelhas | `rolling`, e `sting_ticks`, há quanto tempo picou. |
+| Abelhas | `rolling`, e `sting_ticks`, há quanto tempo picou. `keeps_rolling`, 1 ou 0 para que ela role ou não, -1 para deixar por conta da abelha. |
+| Cubos de enxofre | Só para olhar: `can_explode`, se ele carrega algo que explode e ainda não está aceso. |
+| Phantoms | Só para olhar: `came_for`, o UUID do jogador por quem veio por conta própria. |
+| Bacalhaus, salmões, peixes tropicais | Só para olhar: `school_size` e `school_most`, quantos há no cardume e quantos cabem, e `school_leader`, atrás de quem nada. |
 | Camelos | `dashing`. |
 | Golfinhos | `treasure`, um array de int de três. |
 | Sapos | `tongue_target`, quem a língua está buscando. |
@@ -334,7 +344,7 @@ Sim ou não é 1 ou 0. Outra entidade é o seu handle na ação, ou 0 para nenhu
 | Creepers | `swell`, quão perto está de explodir: 0 nada, 30 no ponto. `igniter`, o UUID de quem o acendeu, como é salvo. |
 | Endermans | `screaming` e `stared_at`. |
 | Ghasts, vexes | `charging`. |
-| Guardiões | `moving`, e `beam_target`, em quem está o raio. |
+| Guardiões | `moving`, e `beam_target`, em quem está o raio. `beam_ticks`, quanto falta para o raio causar dano, de -10 a 80, ou 60 em um guardião ancião. |
 | Piglins | `charging_crossbow` e `dancing`. `barter_items` e `loved_items`, listas de IDs de itens pelos quais troca e que procura além dos do jogo, salvas com ele. Só para mudar: `dance_ticks`, por quanto tempo dança a partir de agora. |
 | Zumbis | `drowning`, se treme enquanto vira um afogado. |
 | Invasores | `celebrating`. |

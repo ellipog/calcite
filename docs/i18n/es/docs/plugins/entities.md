@@ -190,8 +190,15 @@ Estas son para cualquier entidad:
 | `event`, `animate`, `hurt_look` | Muestra a quienes la ven un evento de entidad, una animación o la sacudida roja del daño. | `event`, `action` o `yaw`. |
 | `by_default` | Si la ven los jugadores a los que ningún plugin se la ha mostrado ni ocultado, lo que se guarda con ella. Da `changed`, los UUID de los jugadores que han pasado a verla o a no verla, en el orden en que entraron. | `on`, 0 o 1. |
 | `target`, `attack` | Hace que un mob vaya a por algo o lo golpee una vez. | `to`. Sin él, con `target` el mob suelta su objetivo. |
-| `shoot` | Hace que un mob que dispara o lanza lo haga contra alguien en su próximo turno. | `to`, y `power`, cuánto se tensa el arco, 1 si se omite. |
-| `blink` | Hace que un enderman se teletransporte. Devuelve `moved`. | `to`, para quedar cerca de alguien, o nada para cualquier lugar a menos de 32 bloques. |
+| `shoot` | Hace que un mob que dispara o lanza lo haga contra alguien en su próximo turno. | `entity`, y `power`, cuánto se tensa el arco, 1 si se omite. |
+| `blink` | Hace que un enderman se teletransporte. Devuelve `moved`. | `entity`, para quedar cerca de alguien, o nada para cualquier lugar a menos de 32 bloques. |
+| `burst` | Hace que una poción lanzada salpique o que una carga de viento estalle donde está, y después desaparece. | |
+| `sleep`, `wake` | Hace que un aldeano se acueste en una cama o se levante. Devuelve `slept` o `woken`. | `pos`, el bloque de la cama. |
+| `drink` | Hace que una bruja beba una poción. | `item`. |
+| `swallow`, `ignite_cube` | Hace que un cubo de azufre trague un objeto, o enciende el bloque que lleva. Devuelve `did`. | `item`, o `soon`, 1 para una mecha corta. |
+| `disturb` | Hace que un warden que no está enfadado con nadie vaya a mirar un bloque. | `pos`. |
+| `rouse` | Hace que un creaking cobre vida contra un jugador, o que vuelva a quedarse quieto. | `entity`, o nada. |
+| `school` | Hace que un bacalao, un salmón o un pez tropical nade tras otro, o que deje de hacerlo. | `entity`, o nada. |
 | `walk` | Hace que un mob camine a algún sitio. | `to` y `speed`. Sin `to` se para. |
 | `look` | Hace que un mob mire a algún sitio. | `at`, y `turn` y `tilt`, cuántos grados gira por tick y cuánto inclina la cabeza como mucho. |
 | `use` | Hace que use lo que tiene en la mano. | `do`, que es `start`, `stop` o `finish`, `hand`, y `ticks`, cuánto le queda. |
@@ -305,7 +312,7 @@ Sí o no es 1 o 0. Otra entidad es su handle en la acción, o 0 si no hay ningun
 | Jugadores, mobs, soportes para armaduras | `collides`, 0 para que otros no la empujen y los proyectiles la atraviesen. `most_no_damage_ticks`, en cuánto empieza `no_damage_ticks` tras un golpe, normalmente 20. `pose_locked` y `freeze_locked`, 1 para dejar su pose, o cuánto está congelada, como está. Solo para cambiar: `stance`, el número de su pose. `exempt`, una lista de UUID para los que `collides` vale al revés. Solo para leer: `slots`, qué ranuras de equipo puede usar ahora mismo, sumadas: mano principal 1, mano secundaria 2, pies 4, piernas 8, pecho 16, cabeza 32, cuerpo 64, silla 128. |
 | Todas menos los jugadores | `ticks`, cuánto ha vivido. `saved`, 0 para dejarla fuera de los datos guardados del mundo. `no_physics`, 1 para que atraviese bloques. `incendiary`, si su explosión deja fuego, ausente hasta que un plugin la fije. `blast_power`, la fuerza de la explosión de una bola de fuego o de un cráneo de Wither, ausente hasta que un plugin la fije. `shot_from`, el dispensador del que salió, un int array de tres. |
 | Mobs, soportes para armaduras | `most_air`, cuántos ticks aguanta la respiración. `arrow_ticks` y `stinger_ticks`, cuánto falta para que caiga la siguiente. `body_yaw`, hacia dónde mira su cuerpo. `uses_portals`, 0 para mantenerla fuera de los portales. `riptiding`, si gira como con Propulsión acuática, también la de un jugador. Solo para leer: `forwards`, `sideways` y `upwards`, cómo se dirige. |
-| Mobs | `aware`, 0 para que no haga nada por su cuenta, aunque sigue cayendo y se le puede empujar. `aggressive`, si parece listo para atacar. `idle_ticks`, cuánto lleva sin un jugador cerca, tras lo cual puede desaparecer. `burns_in_day`, si la luz del día lo quema. `raid_ticks_outside`, cuánto lleva lejos de su invasión. Solo para leer: `stays_in_peaceful`. `floats`, `opens_doors` y `passes_doors`, si sus caminos pasan por agua, puertas cerradas y puertas abiertas. |
+| Mobs | `aware`, 0 para que no haga nada por su cuenta, aunque sigue cayendo y se le puede empujar. `aggressive`, si parece listo para atacar. `idle_ticks`, cuánto lleva sin un jugador cerca, tras lo cual puede desaparecer. `burns_in_day`, si la luz del día lo quema. `raid_ticks_outside`, cuánto lleva lejos de su invasión. Solo para leer: `stays_in_peaceful`. `floats`, `opens_doors` y `passes_doors`, si sus caminos pasan por agua, puertas cerradas y puertas abiertas. `goes_in_peaceful`, si abandona el mundo en pacífico, -1 para lo que haga su tipo. |
 | Caballos y similares | `rearing`. `most_temper`, hasta dónde llega su temperamento, 100 o 30 para una llama. |
 | Llamas | `caravan_head` y `caravan_tail`, a quién sigue y quién la sigue. |
 | Cerdos, striders | `boost_ticks`, cuánto dura su acelerón, y `boosted_ticks`, cuánto ha pasado ya. Un strider tiene además `shivering`. |
@@ -323,7 +330,10 @@ Sí o no es 1 o 0. Otra entidad es su handle en la acción, o 0 si no hay ningun
 | Gólems de cobre | `pose`: 0 tranquilo, 1 tomando un objeto, 2 sin encontrar ninguno, 3 dejando un objeto, 4 sin dejar ninguno. |
 | Ajolotes | `playing_dead`. |
 | Murciélagos | `flies_to`, un array de int de tres. |
-| Abejas | `rolling`, y `sting_ticks`, cuánto hace que picó. |
+| Abejas | `rolling`, y `sting_ticks`, cuánto hace que picó. `keeps_rolling`, 1 o 0 para que ruede o no, -1 para dejarlo en manos de la abeja. |
+| Cubos de azufre | Solo para mirar: `can_explode`, si lleva algo que explota y aún no está encendido. |
+| Phantoms | Solo para mirar: `came_for`, el UUID del jugador por el que vino por sí mismo. |
+| Bacalaos, salmones, peces tropicales | Solo para mirar: `school_size` y `school_most`, cuántos hay en su banco y cuántos caben, y `school_leader`, tras quién nada. |
 | Camellos | `dashing`. |
 | Delfines | `treasure`, un array de int de tres. |
 | Ranas | `tongue_target`, a quién busca su lengua. |
@@ -334,7 +344,7 @@ Sí o no es 1 o 0. Otra entidad es su handle en la acción, o 0 si no hay ningun
 | Creepers | `swell`, cuánto le falta para explotar: 0 todo, 30 nada. `igniter`, el UUID de quien lo encendió, como se guarda. |
 | Endermans | `screaming` y `stared_at`. |
 | Ghasts, vexes | `charging`. |
-| Guardianes | `moving`, y `beam_target`, a quién apunta su rayo. |
+| Guardianes | `moving`, y `beam_target`, a quién apunta su rayo. `beam_ticks`, cuánto le falta a su rayo para hacer daño, de -10 a 80, o 60 en un guardián anciano. |
 | Piglins | `charging_crossbow` y `dancing`. `barter_items` y `loved_items`, listas de ID de objetos por los que hace trueques y que busca además de los del juego, que se guardan con él. Solo para cambiar: `dance_ticks`, cuánto baila desde ahora. |
 | Zombis | `drowning`, si tiembla mientras se convierte en ahogado. |
 | Invasores | `celebrating`. |

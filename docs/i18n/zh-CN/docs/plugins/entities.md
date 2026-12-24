@@ -190,8 +190,15 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |
 | `target`、`attack` | 让生物追击某个对象，或攻击它一次。 | `to`。`target` 不带它时，生物放弃目标。 |
-| `shoot` | 让会射击或投掷的生物在它的下一回合向某个对象出手。 | `to`，以及拉弓的力度 `power`，省略时为 1。 |
-| `blink` | 让末影人传送。返回 `moved`。 | `to`，传送到某个对象附近；省略则为 32 格以内的任意位置。 |
+| `shoot` | 让会射击或投掷的生物在它的下一回合向某个对象出手。 | `entity`，以及拉弓的力度 `power`，省略时为 1。 |
+| `blink` | 让末影人传送。返回 `moved`。 | `entity`，传送到某个对象附近；省略则为 32 格以内的任意位置。 |
+| `burst` | 让投掷出的药水或风弹在原地迸裂，之后它就消失了。 | |
+| `sleep`, `wake` | 让村民躺到床上，或起床。返回 `slept` 或 `woken`。 | `pos`，床的方块。 |
+| `drink` | 让女巫喝下药水。 | `item`。 |
+| `swallow`, `ignite_cube` | 让硫磺怪吞下物品，或点燃它带着的方块。返回 `did`。 | `item`，或 `soon`，1 表示短引信。 |
+| `disturb` | 让没有对任何人发怒的监守者去查看一个方块。 | `pos`。 |
+| `rouse` | 让嘎枝针对一名玩家活动起来，或重新静止。 | `entity`，或不填。 |
+| `school` | 让鳕鱼、鲑鱼或热带鱼跟着另一条游，或不再跟随。 | `entity`，或不填。 |
 | `walk` | 让生物走到某处。 | `to` 和 `speed`。不带 `to` 时停下。 |
 | `look` | 让生物看向某处。 | `at`，以及 `turn` 和 `tilt`，每刻最多转多少度、头最多倾斜多少度。 |
 | `use` | 让它使用手中的物品。 | `do`（`start`、`stop` 或 `finish`）、`hand`，以及剩余时间 `ticks`。 |
@@ -305,7 +312,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
 | 生物、盔甲架 | `most_air`，它能屏息多少游戏刻。`arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw`，身体的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。只读：`forwards`、`sideways` 和 `upwards`，它的行进方向。 |
-| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 |
+| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。 `goes_in_peaceful`，和平难度下是否离开世界，-1 表示按其类型。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
 | 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
 | 猪、炽足兽 | `boost_ticks`，加速持续多久；`boosted_ticks`，已经过去多少。炽足兽还有 `shivering`。 |
@@ -323,7 +330,10 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 铜傀儡 | `pose`：0 平静，1 取物品，2 没有找到，3 放物品，4 没有放下。 |
 | 美西螈 | `playing_dead`。 |
 | 蝙蝠 | `flies_to`，三个 int 的数组。 |
-| 蜜蜂 | `rolling`；以及 `sting_ticks`，蜇刺后经过的时间。 |
+| 蜜蜂 | `rolling`；以及 `sting_ticks`，蜇刺后经过的时间。 `keeps_rolling`，1 或 0 表示让它翻滚或不翻滚，-1 表示由蜜蜂自己决定。 |
+| 硫磺怪 | 仅供查看：`can_explode`，是否带着会爆炸且尚未点燃的东西。 |
+| 幻翼 | 仅供查看：`came_for`，它自行前来寻找的玩家的 UUID。 |
+| 鳕鱼、鲑鱼、热带鱼 | 仅供查看：`school_size` 和 `school_most`，鱼群的数量和上限，以及 `school_leader`，它跟着谁游。 |
 | 骆驼 | `dashing`。 |
 | 海豚 | `treasure`，三个 int 的数组。 |
 | 青蛙 | `tongue_target`，舌头的目标。 |
@@ -334,7 +344,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 苦力怕 | `swell`，离爆炸有多近：0 尚未开始，30 即将爆炸。`igniter`，点燃它的实体的 UUID，与存档中的格式相同。 |
 | 末影人 | `screaming` 和 `stared_at`。 |
 | 恶魂、恼鬼 | `charging`。 |
-| 守卫者 | `moving`；以及 `beam_target`，光束的目标。 |
+| 守卫者 | `moving`；以及 `beam_target`，光束的目标。 `beam_ticks`，光束离造成伤害的进度，从 -10 到 80，远古守卫者到 60。 |
 | 猪灵 | `charging_crossbow` 和 `dancing`。`barter_items` 和 `loved_items`，除游戏自带的以外它愿意以物易物和想要的物品的 ID 列表，随它一起保存。只写：`dance_ticks`，从现在起跳舞的时间。 |
 | 僵尸 | `drowning`，它是否在变成溺尸时颤抖。 |
 | 袭击者 | `celebrating`。 |
