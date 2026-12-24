@@ -1,6 +1,7 @@
 /// A plugin says who a client comes in as, through `login_profile` (D2904), on a live server with real
 /// clients: the bans, the whitelist, who's online and the player's file go by the new identity, only a
-/// plugin with `auth` can give one, and nobody comes in half named or past a handler that failed.
+/// plugin with `auth` can give one, and nobody comes in half named or past a handler that failed. Once
+/// they're configured, `player_entering` asks once more.
 module test.plugin_login_profile
 
 import java.uuid.{Uuid}
@@ -103,6 +104,8 @@ import std.nbt.{Tag}
 @plugin(id: "usher")
 pub struct Usher {
     late: Late
+    past: Past
+    entering: Entering
 }
 
 fn put(ctx: NetCtx, field: str, to: Tag) ! AbiError {
@@ -130,6 +133,27 @@ pub fn late(ctx: NetCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "{field} {said}")
     }
     try put(ctx, "properties", Tag.List([]))
+}
+
+// Kim gets past what the server has against them.
+@on("player_login", priority: Priority.Late)
+pub fn past(ctx: NetCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if try ctx.player_name(player) == "Kim" { try Event.cancel(ctx, false) }
+}
+
+// As they're about to join, Lea is refused after all, and Moe gets past what the server has against them now.
+@on("player_entering")
+pub fn entering(ctx: NetCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    let waived = if e.fields.contains(String("waived")) { "waived" } else { "nothing" }
+    try ctx.log(LOG_LEVEL_INFO, "entering {name} {try ctx.event_cancelled()} {waived}")
+    if name == "Lea" {
+        try put(ctx, "reason", Tag.String("not after all"))
+        try Event.cancel(ctx, true)
+    }
+    if name == "Moe" { try Event.cancel(ctx, false) }
 }
 "#
 
@@ -166,6 +190,24 @@ impl Case {
         let said = self.log()
         self.want(not said.any(|l| l.contains("joined the game")), "{name} didn't join: {said}")
         return said
+    }
+
+    /// `name` logs in and is configured, `meanwhile` is run in the console, and they go on into the world.
+    /// Whether they're there then, with the server's log and the plugins'.
+    fn enters(mut self, name: str, meanwhile: List<str>) -> (bool, List<String>, List<String>) {
+        let at = self.rig.configure(String(name))
+        for command in meanwhile { self.rig.console(String(command)) }
+        _ = self.log()
+        _ = self.told()
+        self.rig.finish_join(at)
+        let is_in = self.online(name)
+        if is_in {
+            closed(mut self.rig, at)
+        } else {
+            let is_out = self.rig.closes(at)
+            self.want(is_out, "{name}'s connection ends")
+        }
+        return (is_in, self.log(), self.told())
     }
 
     /// What the plugins logged since.
@@ -276,6 +318,27 @@ fn exercise(dir: String) {
     let quiet = t.log()
     t.want(not quiet.any(|l| l.contains("lets Gil")), "a skin alone isn't another identity: {quiet}")
     closed(mut t.rig, gil)
+
+    // Once they're configured the plugins are asked once more, with what the server has against them by then.
+    let (is_ned, _, ned) = t.enters("Ned", [])
+    t.want(is_ned and ned.contains("entering Ned false nothing"), "nothing against Ned: {ned}")
+    let (is_lea, lea, _) = t.enters("Lea", [])
+    t.want(not is_lea and lea.any(|l| l.contains("not after all")) and not lea.any(|l| l.contains("joined the game")), "Lea is refused as the last thing: {lea}")
+    let (is_banned, why, seen) = t.enters("Ned", ["ban Ned too late"])
+    t.want(not is_banned and why.any(|l| l.contains("too late")) and seen.contains("entering Ned true nothing"), "a ban made meanwhile: {why} {seen}")
+    // The server knows whom a ban by name is for once they've been here.
+    let (was_in, _, _) = t.enters("Moe", [])
+    t.want(was_in, "Moe comes in")
+    let (is_moe, _, moe) = t.enters("Moe", ["ban Moe too late"])
+    t.want(is_moe and moe.contains("entering Moe true nothing"), "Moe gets past theirs: {moe}")
+    t.rig.console("pardon Moe")
+    // Past one check, they still have to pass the others.
+    let (is_twice, both, _) = t.enters("Moe", ["ban Moe too late", "whitelist on"])
+    t.want(not is_twice and both.any(|l| l.contains("not white-listed")), "past the ban and not the whitelist: {both}")
+    // The check a plugin let them past as they logged in isn't asked again, and it's told what it would say.
+    let (is_kim, _, kim) = t.enters("Kim", [])
+    t.want(is_kim and kim.contains("entering Kim false waived"), "Kim needn't be let past twice: {kim}")
+    t.rig.console("whitelist off")
 
     t.rig.server.halt()
     assert(t.wrong.is_empty(), t.wrong.join("\n"))

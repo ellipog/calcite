@@ -86,6 +86,7 @@ En spelare lämnade.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `message` | `text` | ja | Meddelandet om att spelaren lämnat, utelämnat för att inte skicka något. Valfritt. |
+| `kicked` | `bool` | nej | Om spelaren lämnar för att någon sparkade ut spelaren. Utelämnas annars. Sedan 1.23. Valfritt. |
 
 ## player_kick
 
@@ -100,6 +101,8 @@ En spelare sparkas ut. Att avbryta behåller spelaren.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `reason` | `text` | ja | Orsaken som spelaren ser. |
 | `by_plugin` | `bool` | nej | Om en plugin bad om det med `player_kick`, och inte `/kick`. Sedan 1.23. |
+| `leave_message` | `text` | ja | Det alla andra får veta när spelaren lämnar. Medan en plugin med `whole_world` är laddad är namnet i den utan något att klicka på, som på Paper. Utelämnas det får ingen veta något. Sedan 1.23. Valfritt. |
+| `cause` | `str` | nej | Varför: `command` för `/kick`, `plugin`, `ban` för `/ban`, `ip_ban` för `/ban-ip`, `whitelist` när de inte står på en vitlista som upprätthålls, `idle` när de inte har gjort något på för länge, eller `flying`, när servern sparkar ut någon som svävar för länge. Alla utom de två första kommer bara medan en plugin med `whole_world` är laddad. Sedan 1.23. Valfritt. |
 
 ## player_move_block
 
@@ -131,6 +134,7 @@ En spelare ska just teleporteras.
 | `to` | `vec3` | ja | Vart spelaren är på väg. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Världen spelaren är på väg till. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nej | Varför spelaren teleporteras. |
+| `gateway` | `block_pos` | nej | Endporten som skickar dem, i världen de är i. Skickas av värdar från 1.23. Valfritt. |
 
 ## player_change_world
 
@@ -1274,7 +1278,7 @@ En spelare är på väg att slå en entitet inom räckhåll med egen hand: en mo
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
-| `aimed` | `bool` | nej | Om det är själva slaget, och inte ett svep eller en stöt som också når entiteten. Tillagt i Calcite 1.23. Valfritt. |
+| `aimed` | `bool` | nej | Om det är själva slaget, och inte ett svep som också når entiteten. En stöt med spjut är det för varje entitet den träffar, precis innan den skadas. Tillagt i Calcite 1.23. Valfritt. |
 
 ## player_boxes_changed
 
@@ -1655,7 +1659,7 @@ En klient i spel anmälde kanaler för egna datapaket som den inte hade, eller t
 
 ## unknown_command
 
-En spelare, konsolen eller RCON gav ett kommando som ingen känner till, eller bara början på ett, och är på väg att få veta det. Ändras meddelandet får de det i stället för serverns eget, och utelämnas det får de inget.
+En spelare, konsolen, RCON, ett kommandoblock eller en gruvvagn med ett gav ett kommando som ingen känner till, eller bara början på ett, och är på väg att få veta det. Ändras meddelandet får de det i stället för serverns eget, och utelämnas det får de inget.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1663,10 +1667,14 @@ En spelare, konsolen eller RCON gav ett kommando som ingen känner till, eller b
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
-| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, utelämnad för konsolen och RCON. Valfritt. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren, utelämnad för alla andra. Valfritt. |
 | `command` | `str` | nej | Kommandot utan `/`. |
 | `message` | `text` | ja | Det de får veta. Valfritt. |
 | `rcon` | `bool` | nej | Om det kom över RCON. Utelämnas annars. Valfritt. |
+| `world` | [`handle:world`](README.md#handles) | nej | Kommandoblockets eller gruvvagnens värld. Utelämnas för alla andra. Valfritt. |
+| `pos` | `block_pos` | nej | Kommandoblocket. Valfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med ett kommandoblock. Valfritt. |
+| `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. Valfritt. |
 
 ## commands_sent
 
@@ -2884,6 +2892,7 @@ En spelares spelläge är på väg att ändras. Avbryts händelsen stannar spela
 | `from` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är i. |
 | `to` | [`enum:GameMode`](types.md#gamemode) | nej | Spelläget spelaren är på väg att få. |
 | `cause` | `str` | nej | Varför: `command`, `switcher` för klientens egen meny, `default` för ett spelläge som servern sätter alla i, `hardcore` för en död i hardcore, eller `plugin`. |
+| `message` | `text` | ja | Det den som gav kommandot får veta om händelsen avbryts. Utan det får de inget veta. Valfritt. |
 
 ## player_jump
 
@@ -3001,7 +3010,7 @@ Servern är på väg att neka en spelares rörelse och skicka tillbaka spelaren.
 
 ## player_velocity
 
-Servern är på väg att tala om för spelarens klient hur spelaren rör sig, till exempel efter ett slag, en explosion eller en knuff från en plugin. Avbryts händelsen får klienten inte veta det och fortsätter som förut.
+Servern är på väg att tala om för spelarens klient hur spelaren rör sig, till exempel efter ett slag, en explosion eller en knuff från en plugin. Avbryts händelsen får klienten inte veta det och fortsätter som förut. Servern behåller rörelsen och frågar igen varje tick med det som är kvar av den, tills den inte avbryts.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3011,6 +3020,7 @@ Servern är på väg att tala om för spelarens klient hur spelaren rör sig, ti
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `velocity` | `vec3` | ja | Rörelsen, i block per tick. |
+| `before` | `vec3` | nej | Vad den var före slaget detta gäller. Utelämnas för allt annat. Valfritt. |
 
 ## player_riptide
 
@@ -3028,7 +3038,7 @@ En spelare släpper en treudd med Strömdrag och är på väg att kastas iväg. 
 
 ## advancement_done
 
-En spelare har slutfört ett framsteg och fått belöningarna. Sedan får alla veta det. Framsteg som bara ger recept kommer också hit.
+En spelare har slutfört ett framsteg. Sedan får spelaren belöningarna, och därefter får alla veta det. Framsteg som bara ger recept kommer också hit.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3038,7 +3048,7 @@ En spelare har slutfört ett framsteg och fått belöningarna. Sedan får alla v
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `advancement` | `str` | nej | Framstegets id. |
-| `message` | `text` | ja | Det alla får veta. Utelämnas om ingen får veta något. Valfritt. |
+| `message` | `text` | ja | Det alla får veta. Utelämnas om framsteget inte tillkännages. Fältet finns även när spelregeln `show_advancement_messages` är av, och då får ingen veta något. Valfritt. |
 
 ## advancement_criterion
 
@@ -3286,7 +3296,7 @@ En båt eller en gruvvagn hade sin tick, vare sig den rörde sig eller inte. Den
 
 ## entity_track
 
-En entitet kom så nära att en spelare kan se den, eller försvann ur deras synhåll. Avbryter du det första döljs den för dem, och händelsen utlöses igen varje tick den är dold. Det andra kan inte avbrytas och utlöses inte för en entitet som är borta från världen.
+En entitet kom så nära att en spelare kan se den, eller försvann ur deras synhåll. Utlöses när ticken är över, och det de får se visas då. Avbryter du det första döljs den för dem tills de har varit utom synhåll för den. Det andra kan inte avbrytas. Det utlöses också för en som doldes så och för en som är borta från världen, men inte när spelaren själv lämnar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3297,6 +3307,7 @@ En entitet kom så nära att en spelare kan se den, eller försvann ur deras syn
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
 | `on` | `bool` | nej | True när de just ska få se den, false när de inte längre gör det. |
+| `gone` | `nbt` | nej | Vad entiteten var, om den är borta från världen: en lista med ett compound, med `entity`, `world` och `body`, dess sparade data. Valfritt. |
 
 ## equipment_change
 
@@ -3454,6 +3465,39 @@ En klient skickade det spelaren skrev i redigeraren för en skylt. Den utlöses 
 | `pos` | `block_pos` | nej | Var skylten är, enligt klienten. |
 | `front` | `bool` | nej | Om det är skyltens framsida. |
 | `lines` | `nbt` | nej | `lines`, de fyra raderna uppifrån, var och en en textkomponent som NBT. |
+
+## player_entering
+
+En spelares konfiguration är klar och hen är på väg att gå med. Händelsen börjar avbruten, med serverns orsak, där servern avvisar hen nu: för en bannlysning som gjorts eller en plats som tagits sedan hen loggade in. Att avbryta avvisar hen med orsaken; att häva avbrottet släpper hen förbi kontrollen som avvisade hen, och serverns andra kontroller gäller fortfarande. Hen avvisas också om en hanterare inte hann köras. Den utlöses inte för en spelare som en varm omstart tog med sig.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 243 | 1.23 | net | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `address` | `str` | nej | Klientens adress, eller den vidarebefordrade bakom en proxy. |
+| `transferred` | `bool` | nej | Om den kom genom en överföring. |
+| `reason` | `text` | ja | Varför hen avvisas, om den är avbruten. |
+| `waived` | `text` | nej | Varför servern skulle ha avvisat hen om inte ett plugin hade släppt hen förbi den kontrollen vid `player_login`. Valfritt. |
+
+## block_command
+
+Ett kommandoblock, eller en gruvvagn med ett, är på väg att köra sitt kommando. Att avbryta gör att det inte körs, med 0 lyckade körningar. Att ändra `command` kräver `console` och ger `missing_capability` utan det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 244 | 1.23 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen det är i. |
+| `pos` | `block_pos` | nej | Kommandoblocket. Valfritt. |
+| `minecart` | [`handle:entity`](README.md#handles) | nej | Gruvvagnen med ett kommandoblock. Valfritt. |
+| `name` | `str` | nej | Namnet det går under: namnet det har fått, eller `@`. |
+| `command` | `str` | ja | Kommandot som det är skrivet, med eller utan ett `/` först. |
 
 ## block_shear
 
