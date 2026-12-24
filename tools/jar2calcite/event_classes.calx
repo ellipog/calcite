@@ -1,0 +1,413 @@
+module tools.jar2calcite.event_classes
+
+import tools.jar2calcite.bytecode.{LDC, decode}
+import tools.jar2calcite.classfile.{ACC_INTERFACE, ClassFile, signature}
+import tools.jar2calcite.jar.{Jar}
+import tools.jar2calcite.loaders.{LibraryJar}
+
+// The classes of LuckPerms' events. Its API only has an interface for each, and LuckPerms makes their classes with
+// Byte Buddy as it runs, once somebody listens for one: a field for each method marked with `@Param`, in the order
+// its number says, which that method gives. No class can be made as a converted plugin runs, but the interfaces are
+// there to see, so the same classes are made here. LuckPerms' own class that makes them is replaced by one that
+// knows these, since all it's asked for is an event of a type with its values.
+
+const EVENT: str = "net/luckperms/api/event/LuckPermsEvent"
+const EVENTS: str = "net/luckperms/api/event/"
+const PARAM: str = "Lnet/luckperms/api/event/util/Param;"
+const API: str = "Lnet/luckperms/api/LuckPerms;"
+const MAKER: str = "luckperms/common/event/gen/GeneratedEventClass"
+/// More than this many isn't LuckPerms.
+const MOST_EVENTS: usize = 500
+
+/// Gives LuckPerms the classes of its events, if it's one of the jars in a plugin's.
+pub fn make_event_classes(jar: Jar, held: mut List<LibraryJar>) {
+    for i in 0..held.len() {
+        for name in held[i].names() {
+            if name.ends_with(MAKER) {
+                let made = event_classes(jar, held, i, name)
+                if not made.is_empty() {
+                    held[i].put_classes(made)
+                }
+                return
+            }
+        }
+    }
+}
+
+fn find_class(jar: Jar, held: List<LibraryJar>, name: String) -> ClassFile? {
+    if let c = jar.classes.find(|c| c.name == name) {
+        return some(c.copy())
+    }
+    for l in held {
+        if let ok(some(c)) = l.read(name) {
+            return some(c)
+        }
+    }
+    return none
+}
+
+// The classes by their names, as the bytes of a class file, or none if something isn't the way LuckPerms has it.
+fn event_classes(jar: Jar, held: List<LibraryJar>, at: usize, maker: String) -> List<(String, List<u8>)> {
+    let package = maker[..maker.len() - "GeneratedEventClass".len()].copy()
+    let ok(some(dispatcher)) = held[at].read("{package.trim_suffix("gen/")}EventDispatcher") else return []
+    var out: List<(String, List<u8>)> = []
+    var made: List<(String, String, usize)> = []
+    for event in known_events(dispatcher) {
+        var values: List<Value> = []
+        var seen: List<String> = []
+        if not read_values(jar, held, event, mut values, mut seen, 0) or not seen.contains(EVENT) {
+            continue
+        }
+        values.sort_by_key(|v| v.order)
+        let name = "{package}{event[EVENTS.len()..]}"
+        out.push((name.copy(), event_class(name, "{package}AbstractEvent", event, values)))
+        made.push((event.copy(), name, values.len()))
+    }
+    if not made.is_empty() {
+        out.push((maker.copy(), maker_class(maker, made)))
+    }
+    return out
+}
+
+// The events LuckPerms says it has, which are the classes in a list of its dispatcher's.
+fn known_events(dispatcher: ClassFile) -> List<String> {
+    var out: List<String> = []
+    for m in dispatcher.methods {
+        if m.desc != "()[Ljava/lang/Class;" {
+            continue
+        }
+        let code = m.code else continue
+        let ok(all) = decode(code.bytes) else continue
+        for x in all {
+            if x.op != LDC or out.len() >= MOST_EVENTS {
+                continue
+            }
+            if let ok(name) = dispatcher.class_name(usize.wrap(x.a)) {
+                if name.starts_with(EVENTS) and not out.contains(name) {
+                    out.push(name)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// One that an event has: what gives it, its type, and its place.
+struct Value {
+    name: String
+    desc: String
+    order: i32
+}
+
+// Those of an interface and all it's made of. Whether every one of them could be read.
+fn read_values(jar: Jar, held: List<LibraryJar>, name: String, out: mut List<Value>, seen: mut List<String>, deep: i32) -> bool {
+    if seen.contains(name) {
+        return true
+    }
+    seen.push(name.copy())
+    let c = find_class(jar, held, name) else return false
+    if deep > 16 or c.flags & ACC_INTERFACE == 0 {
+        return false
+    }
+    for m in c.methods {
+        let marked = m.annotations.find(|a| a.desc == PARAM) else continue
+        let ok(sig) = signature(m.desc) else return false
+        if not sig.params.is_empty() or out.any(|v| v.name == m.name) {
+            continue
+        }
+        var order = 0
+        for (key, value) in marked.values {
+            if let Number(_, Int(n)) = value {
+                if key == "value" {
+                    order = n
+                }
+            }
+        }
+        out.push(Value { name: m.name.copy(), desc: sig.result.copy(), order: order })
+    }
+    for up in c.interfaces {
+        if up.starts_with(EVENTS) and not read_values(jar, held, up, mut out, mut seen, deep + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+// A class of an event's: `new Name(api, values)`.
+fn event_class(name: String, parent: String, event: String, values: List<Value>) -> List<u8> {
+    var w = ClassWriter()
+    var fields: List<Made> = []
+    for v in values {
+        fields.push(Made { flags: 2, name: v.name.copy(), desc: v.desc.copy(), code: [] })
+    }
+    var methods: List<Made> = []
+    var init: List<u8> = [0x2A, 0x2B]
+    init.extend(w.call(0xB7, parent, "<init>", "({API})V"))
+    for (i, v) in values.enumerate() {
+        init.extend([0x2A, 0x2C, 0x11, u8.wrap(i >> 8), u8.wrap(i), 0x32])
+        if let (box, method) = box_of(v.desc) {
+            init.extend(w.named(0xC0, box))
+            init.extend(w.call(0xB6, box, method, "(){v.desc}"))
+        } else {
+            init.extend(w.named(0xC0, class_in(v.desc)))
+        }
+        init.extend(w.field(0xB5, name, v.name, v.desc))
+    }
+    init.push(0xB1)
+    methods.push(Made { flags: 1, name: "<init>", desc: "({API}[Ljava/lang/Object;)V", code: init })
+    for v in values {
+        var code: List<u8> = [0x2A]
+        code.extend(w.field(0xB4, name, v.name, v.desc))
+        code.push(match v.desc.byte_at(0) {
+            b'J' => 0xAD,
+            b'F' => 0xAE,
+            b'D' => 0xAF,
+            b'L' | b'[' => 0xB0,
+            _ => 0xAC,
+        })
+        methods.push(Made { flags: 1, name: v.name.copy(), desc: "(){v.desc}", code: code })
+    }
+    var kind = w.named(0x13, event)
+    kind.push(0xB0)
+    methods.push(Made { flags: 1, name: "getEventType", desc: "()Ljava/lang/Class;", code: kind })
+    methods.push(Made { flags: 1, name: "toString", desc: "()Ljava/lang/String;", code: shown(mut w, name, values) })
+    return w.whole(1, name, parent, [event.copy()], fields, methods)
+}
+
+// `Name{one=..., two=...}`.
+fn shown(w: mut ClassWriter, name: String, values: List<Value>) -> List<u8> {
+    let builder = "java/lang/StringBuilder"
+    var code = w.named(0xBB, builder)
+    code.push(0x59)
+    code.extend(w.call(0xB7, builder, "<init>", "()V"))
+    let simple = name[(name.find_last("/") ?? 0) + 1..].copy()
+    for (i, v) in values.enumerate() {
+        code.extend(w.text("{if i == 0 { "{simple}\{" } else { ", " }}{v.name}="))
+        code.extend(w.call(0xB6, builder, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
+        code.push(0x2A)
+        code.extend(w.field(0xB4, name, v.name, v.desc))
+        let given = match v.desc.byte_at(0) {
+            b'L' | b'[' => String("Ljava/lang/Object;"),
+            b'B' | b'S' => String("I"),
+            _ => v.desc.copy(),
+        }
+        code.extend(w.call(0xB6, builder, "append", "({given})Ljava/lang/StringBuilder;"))
+    }
+    code.extend(w.text(if values.is_empty() { "{simple}\{\}" } else { "\}" }))
+    code.extend(w.call(0xB6, builder, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
+    code.extend(w.call(0xB6, builder, "toString", "()Ljava/lang/String;"))
+    code.push(0xB0)
+    return code
+}
+
+// `GeneratedEventClass`, with the methods LuckPerms calls. `made` has each event, its class and how many values it has.
+fn maker_class(name: String, made: List<(String, String, usize)>) -> List<u8> {
+    let bad = "java/lang/IllegalStateException"
+    let builder = "java/lang/StringBuilder"
+    var w = ClassWriter()
+    var init: List<u8> = [0x2A]
+    init.extend(w.call(0xB7, "java/lang/Object", "<init>", "()V"))
+    init.extend([0x2A, 0x2B])
+    init.extend(w.field(0xB5, name, "type", "Ljava/lang/Class;"))
+    init.push(0xB1)
+    var generate = w.named(0xBB, name)
+    generate.extend([0x59, 0x2A])
+    generate.extend(w.call(0xB7, name, "<init>", "(Ljava/lang/Class;)V"))
+    generate.push(0xB0)
+    // `check(given, expected)`.
+    var check: List<u8> = [0x1A, 0x1B, 0xA0, 0, 4, 0xB1]
+    check.extend(w.named(0xBB, bad))
+    check.push(0x59)
+    check.extend(w.named(0xBB, builder))
+    check.push(0x59)
+    check.extend(w.call(0xB7, builder, "<init>", "()V"))
+    check.extend(w.text("Unexpected number of properties. given: "))
+    check.extend(w.call(0xB6, builder, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
+    check.push(0x1A)
+    check.extend(w.call(0xB6, builder, "append", "(I)Ljava/lang/StringBuilder;"))
+    check.extend(w.text(", expected: "))
+    check.extend(w.call(0xB6, builder, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;"))
+    check.push(0x1B)
+    check.extend(w.call(0xB6, builder, "append", "(I)Ljava/lang/StringBuilder;"))
+    check.extend(w.call(0xB6, builder, "toString", "()Ljava/lang/String;"))
+    check.extend(w.call(0xB7, bad, "<init>", "(Ljava/lang/String;)V"))
+    check.push(0xBF)
+    var new_one: List<u8> = []
+    for (event, class, count) in made {
+        var then: List<u8> = [0x2C, 0xBE, 0x11, u8.wrap(count >> 8), u8.wrap(count)]
+        then.extend(w.call(0xB8, name, "check", "(II)V"))
+        then.extend(w.named(0xBB, class))
+        then.extend([0x59, 0x2B, 0x2C])
+        then.extend(w.call(0xB7, class, "<init>", "({API}[Ljava/lang/Object;)V"))
+        then.push(0xB0)
+        new_one.push(0x2A)
+        new_one.extend(w.field(0xB4, name, "type", "Ljava/lang/Class;"))
+        new_one.extend(w.named(0x13, event))
+        let past = then.len() + 3
+        new_one.extend([0xA6, u8.wrap(past >> 8), u8.wrap(past)])
+        new_one.extend(then)
+    }
+    new_one.extend(w.named(0xBB, bad))
+    new_one.push(0x59)
+    new_one.push(0x2A)
+    new_one.extend(w.field(0xB4, name, "type", "Ljava/lang/Class;"))
+    new_one.extend(w.call(0xB6, "java/lang/Class", "getName", "()Ljava/lang/String;"))
+    new_one.extend(w.call(0xB7, bad, "<init>", "(Ljava/lang/String;)V"))
+    new_one.push(0xBF)
+    return w.whole(0x31, name, "java/lang/Object", [], [Made { flags: 0x12, name: "type", desc: "Ljava/lang/Class;", code: [] }], [
+        Made { flags: 9, name: "generate", desc: "(Ljava/lang/Class;)L{name};", code: generate },
+        Made { flags: 9, name: "preGenerate", desc: "()V", code: [0xB1] },
+        Made { flags: 2, name: "<init>", desc: "(Ljava/lang/Class;)V", code: init },
+        Made { flags: 10, name: "check", desc: "(II)V", code: check },
+        Made { flags: 0x81, name: "newInstance", desc: "({API}[Ljava/lang/Object;)L{EVENT};", code: new_one },
+    ])
+}
+
+// The class a number is in as an object, and the method that gives it.
+fn box_of(desc: String) -> (str, str)? {
+    return match desc.byte_at(0) {
+        b'Z' => some(("java/lang/Boolean", "booleanValue")),
+        b'B' => some(("java/lang/Byte", "byteValue")),
+        b'C' => some(("java/lang/Character", "charValue")),
+        b'S' => some(("java/lang/Short", "shortValue")),
+        b'I' => some(("java/lang/Integer", "intValue")),
+        b'J' => some(("java/lang/Long", "longValue")),
+        b'F' => some(("java/lang/Float", "floatValue")),
+        b'D' => some(("java/lang/Double", "doubleValue")),
+        _ => none,
+    }
+}
+
+// A type as an instruction names its class.
+fn class_in(desc: String) -> String {
+    return if desc.starts_with("L") { desc[1..desc.len() - 1].copy() } else { desc.copy() }
+}
+
+/// A field or a method of a class that's made. A field has no code.
+struct Made {
+    flags: u16
+    name: String
+    desc: String
+    code: List<u8>
+}
+
+/// Writes a class file. Each constant is in it once.
+struct ClassWriter {
+    consts: List<u8> = []
+    known: Map<String, usize> = Map()
+    count: usize = 1
+}
+
+fn put_two(out: mut List<u8>, v: usize) {
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v))
+}
+
+fn put_four(out: mut List<u8>, v: usize) {
+    put_two(mut out, v >> 16)
+    put_two(mut out, v & 0xFFFF)
+}
+
+impl ClassWriter {
+    fn constant(mut self, key: String, bytes: List<u8>) -> usize {
+        if let had = self.known.get(key) {
+            return had
+        }
+        self.consts.extend(bytes)
+        self.known.insert(key.copy(), self.count)
+        self.count += 1
+        return self.count - 1
+    }
+
+    fn utf(mut self, s: String) -> usize {
+        var bytes: List<u8> = [1]
+        put_two(mut bytes, s.len())
+        bytes.extend(s.to_bytes())
+        return self.constant("u{s}", bytes)
+    }
+
+    // A constant of the kind `tag` that names others.
+    fn over(mut self, tag: u8, parts: List<usize>) -> usize {
+        var bytes = [tag].to_list()
+        for p in parts {
+            put_two(mut bytes, p)
+        }
+        return self.constant("{tag} {parts}", bytes)
+    }
+
+    fn class(mut self, name: String) -> usize {
+        let text = self.utf(name)
+        return self.over(7, [text])
+    }
+
+    fn member(mut self, tag: u8, owner: String, name: String, desc: String) -> usize {
+        let first = self.utf(name)
+        let second = self.utf(desc)
+        let pair = self.over(12, [first, second])
+        let class = self.class(owner)
+        return self.over(tag, [class, pair])
+    }
+
+    fn with(op: u8, v: usize) -> List<u8> {
+        return [op, u8.wrap(v >> 8), u8.wrap(v)]
+    }
+
+    fn named(mut self, op: u8, class: String) -> List<u8> {
+        let v = self.class(class)
+        return ClassWriter.with(op, v)
+    }
+
+    fn text(mut self, s: String) -> List<u8> {
+        let of = self.utf(s)
+        let v = self.over(8, [of])
+        return ClassWriter.with(0x13, v)
+    }
+
+    fn call(mut self, op: u8, owner: String, name: String, desc: String) -> List<u8> {
+        let v = self.member(10, owner, name, desc)
+        return ClassWriter.with(op, v)
+    }
+
+    fn field(mut self, op: u8, owner: String, name: String, desc: String) -> List<u8> {
+        let v = self.member(9, owner, name, desc)
+        return ClassWriter.with(op, v)
+    }
+
+    fn whole(mut self, flags: usize, name: String, parent: String, interfaces: List<String>, fields: List<Made>, methods: List<Made>) -> List<u8> {
+        var body: List<u8> = []
+        put_two(mut body, flags | 0x20)
+        put_two(mut body, self.class(name))
+        put_two(mut body, self.class(parent))
+        put_two(mut body, interfaces.len())
+        for i in interfaces {
+            put_two(mut body, self.class(i))
+        }
+        let code_name = self.utf("Code")
+        for all in [fields.copy(), methods.copy()] {
+            put_two(mut body, all.len())
+            for m in all {
+                put_two(mut body, usize(m.flags))
+                put_two(mut body, self.utf(m.name))
+                put_two(mut body, self.utf(m.desc))
+                put_two(mut body, if m.code.is_empty() { 0 } else { 1 })
+                if not m.code.is_empty() {
+                    put_two(mut body, code_name)
+                    put_four(mut body, m.code.len() + 12)
+                    // Nothing here has more than eight values at once, or more than three locals.
+                    put_two(mut body, 8)
+                    put_two(mut body, 3)
+                    put_four(mut body, m.code.len())
+                    body.extend(m.code)
+                    put_two(mut body, 0)
+                    put_two(mut body, 0)
+                }
+            }
+        }
+        put_two(mut body, 0)
+        var out: List<u8> = [0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]
+        put_two(mut out, self.count)
+        out.extend(self.consts)
+        out.extend(body)
+        return out
+    }
+}
