@@ -70233,7 +70233,7 @@ impl Network {
         // Its leash broke or its holder's gone, which plugins only hear of (CAL-2835).
         let snapped = es.list.is_mob(id) and es.list.mob(id).leash_snapped
         self.put_entities(d, es)
-        _ = self.leash_told(d, id, -1, -1, 0, if snapped { "distance" } else { "holder_gone" })
+        _ = self.leash_told(d, id, -1, 0, 0, if snapped { "distance" } else { "holder_gone" })
         return self.take_entities(d)
     }
 
@@ -102648,12 +102648,53 @@ impl Network {
         if not self.plugins_listen(EVENT_ENTITY_TAME) { return true }
         var owner: u64 = 0
         if let bx = self.connections[slot] { if let con = bx.value { owner = plugin_player(con) } }
-        if owner == 0 { return true }
+        return owner == 0 or self.tame_told(d, id, owner)
+    }
+
+    // `tame_let` for the player whose handle is `owner`.
+    fn tame_told(mut self, d: usize, id: i32, owner: u64) -> bool {
         let (x, z) = self.entity_column(d, id) else return true
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
         fields.insert(String("owner"), Tag.Long(i64.wrap(owner)))
         return not self.located_region_event(d, EVENT_ENTITY_TAME, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
+    }
+
+    // The mob `mob` of the level `d`, out of its level's entities `es`, back among them while plugins are
+    // asked whether the player `con`, out of the connections, may tame it with what they gave it. The mob
+    // as they left it, none where they took it away, and whether it's tame: it's wild again where not.
+    fn mob_tame_let(mut self, es: own LevelEntities, d: usize, mob: own Mob, con: mut Connection) -> (LevelEntities, Mob?, bool) {
+        let id = mob.living.body.id
+        var asked = mob
+        // What it has to show waits, as it may be shown something else now.
+        let shown = asked.living.shown.copy()
+        let after = asked.living.shown_after.copy()
+        asked.living.shown.clear()
+        asked.living.shown_after.clear()
+        var all = es
+        all.list.give_back_mob(asked)
+        self.put_entities(d, all)
+        let lent = self.lend_player(con)
+        let may = self.tame_told(d, id, plugin_player(con))
+        self.take_lent(mut con, lent)
+        all = self.take_entities(d)
+        var back = all.list.lend_mob(id) else return (all, none, may)
+        if not may { back.untamed() }
+        for i in 0..shown.len() {
+            match shown[i] {
+                Shown.Tamed(_) => if not may { continue },
+                // Smoke in place of its hearts.
+                Shown.Event(7) => if not may {
+                    back.living.shown.push(Shown.Event(6i8))
+                    back.living.shown_after.push(after[i])
+                    continue
+                },
+                _ => {},
+            }
+            back.living.shown.push(shown[i].copy())
+            back.living.shown_after.push(after[i])
+        }
+        return (all, some(back), may)
     }
 
     // Whether plugins let the leash of the entity `id` of the level `d` be tied to the entity `holder`, or
@@ -102662,12 +102703,13 @@ impl Network {
     fn leash_let(mut self, d: usize, id: i32, holder: i32, con: mut Connection, hand: i32, why: str) -> bool {
         if not self.plugins_listen(EVENT_ENTITY_LEASH) { return true }
         let lent = self.lend_player(con)
-        let may = self.leash_told(d, id, holder, con.player.entity_id, hand, why)
+        let may = self.leash_told(d, id, holder, plugin_player(con), hand, why)
         self.take_lent(mut con, lent)
         return may
     }
 
-    fn leash_told(mut self, d: usize, id: i32, holder: i32, by: i32, hand: i32, why: str) -> bool {
+    // `by` is the handle of the player who does it, 0 where nobody does.
+    fn leash_told(mut self, d: usize, id: i32, holder: i32, by: u64, hand: i32, why: str) -> bool {
         if not self.plugins_listen(EVENT_ENTITY_LEASH) { return true }
         let (x, z) = self.entity_column(d, id) else return true
         var fields = JavaHashMap<String, Tag>()
@@ -102675,13 +102717,13 @@ impl Network {
         if holder >= 0 {
             if let h = self.entity_interact_handle(holder) { fields.insert(String("holder"), Tag.Long(i64.wrap(h))) }
         }
-        if by >= 0 {
-            if let p = self.entity_interact_handle(by) { fields.insert(String("player"), Tag.Long(i64.wrap(p))) }
+        if by != 0 {
+            fields.insert(String("player"), Tag.Long(i64.wrap(by)))
             fields.insert(String("hand"), Tag.Int(hand))
         }
         fields.insert(String("why"), Tag.Str(String(why)))
         let cancelled = self.located_region_event(d, EVENT_ENTITY_LEASH, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
-        return by < 0 or not cancelled
+        return by == 0 or not cancelled
     }
 
     // The mob `mob` of the level `d`, out of its level's entities `es`, back among them while plugins are
@@ -134111,6 +134153,7 @@ impl Network {
                     may = said
                     let there = left else {
                         self.put_entities(d, es)
+                        self.holding_drops = false
                         return true
                     }
                     mob = there
@@ -134718,6 +134761,18 @@ impl Network {
         }
         if let m = done.missing.take() {
             self.levels[d].unimplemented(m)
+        }
+        // Plugins are asked of a mob the use tamed before anybody's shown it (CAL-2835).
+        if self.plugins_listen(EVENT_ENTITY_TAME) and mob.living.shown.any(|s| if let Shown.Tamed(_) = s { true } else { false }) {
+            let (asked, left, _) = self.mob_tame_let(es, d, mob, mut con)
+            es = asked
+            let there = left else {
+                self.put_entities(d, es)
+                self.holding_drops = false
+                self.drop_kept(d, mut con)
+                return true
+            }
+            mob = there
         }
         // A wolf tamed, `Wolf.tryToTame`: the player's `TAME_ANIMAL` with it (CAL-201), and how
         // many sounds preceded taming (e.g. `Parrot.mobInteract`'s `entity.parrot.eat`, CAL-1484).
