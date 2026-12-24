@@ -1,0 +1,369 @@
+/// The shapes a plugin's definitions give for values that hold a stack, text, a block state, an
+/// enum, a registry's entry or a tag (CAL-2676): each through NBT and the wire as the Java codec
+/// it stands for writes it, and in a stack a client clicks, makes in creative, a chest keeps, a
+/// recipe names and `/give` takes.
+module test.plugin_codecs
+
+import hash.ops.{hash_bool, hash_byte, hash_int, hash_list, hash_map, hash_string}
+import json.strict.{parse_strict}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE}
+import plugin.registries.{PluginRegistries}
+import plugin.value_codec.{Codec}
+import protocol.wire.{Reader, Writer}
+import registry.codec.{Codecs, Refs}
+import registry.codecs.{item_stack_template}
+import registry.components.{ItemCodecs, component_patch}
+import registry.registries.{Registries, block_states, builtin_registries}
+import registry.registry.{Registry}
+import registry.streams.{Streams, network_id}
+import resources.identifier.{Identifier}
+import world.blocks.{STATE_COUNT}
+
+fn def(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+fn vanilla() -> Registries {
+    var enchantments = Registry.new(Identifier { namespace: "minecraft", path: "enchantment" }, true)
+    enchantments.add(Identifier { namespace: "minecraft", path: "sharpness" }, some(0))
+    enchantments.add(Identifier { namespace: "minecraft", path: "unbreaking" }, some(0))
+    return Registries { synced: [enchantments], builtin: builtin_registries() }
+}
+
+// A component, a value as NBT has it, and what its shape's `StreamCodec` writes.
+struct Case {
+    name: String
+    value: String
+    wire: List<u8>
+}
+
+struct Server {
+    registries: Shared<Registries>
+    items: ItemCodecs
+    streams: Streams
+    custom: PluginRegistries
+}
+
+fn order() -> String {
+    let stacks = "\{type: 'record', fields: [\{name: 'entries', type: \{type: 'list', of: \{type: 'record', fields: [\{name: 'item_stack', type: 'item'\}, \{name: 'count', type: 'varint'\}]\}\}\}]\}"
+    return "\{type: 'record', fields: [\{name: 'ordered_stacks', type: {stacks}\}, \{name: 'ordered_crafts', type: \{type: 'list', of: \{type: 'record', fields: [\{name: 'pattern', type: {stacks}\}, \{name: 'count', type: 'varint'\}]\}\}\}]\}"
+}
+
+fn attributes() -> String {
+    return "\{type: 'list', of: \{type: 'record', fields: [\{name: 'attribute', type: \{type: 'dispatch', key: 'type', of: [\{name: 'create:placeable'\}, \{name: 'create:in_tag', fields: [\{name: 'value', type: \{type: 'tag', of: 'minecraft:item'\}\}]\}, \{name: 'create:has_enchant', fields: [\{name: 'value', type: \{type: 'entry', of: 'minecraft:enchantment'\}\}]\}, \{name: 'create:has_fluid', fields: [\{name: 'value', type: \{type: 'optional', of: \{type: 'entry', of: 'minecraft:fluid'\}\}\}]\}]\}\}, \{name: 'inverted', type: 'bool'\}]\}\}"
+}
+
+fn junk() -> String {
+    return "\{type: 'record', fields: [\{name: 'chance', type: 'float'\}, \{name: 'junks', type: \{type: 'list', of: \{type: 'record', fields: [\{name: 'id', type: \{type: 'entry', of: 'minecraft:item'\}\}, \{name: 'count', type: \{type: 'default', of: 'varint', value: 1\}\}, \{name: 'components', type: \{type: 'default', of: 'components', value: \{\}\}\}, \{name: 'chance', type: \{type: 'default', of: 'float', value: 1.0f\}\}]\}\}\}]\}"
+}
+
+fn toolbox() -> String {
+    return "\{type: 'record', fields: [\{name: 'items', type: \{type: 'record', fields: [\{name: 'items', type: \{type: 'map', key: 'int', of: 'item'\}\}, \{name: 'size', type: 'int'\}]\}\}, \{name: 'filters', type: \{type: 'list', of: 'item'\}\}]\}"
+}
+
+fn number_of(r: Registries, registry: str, name: str) -> i32 {
+    return network_id(r, String(registry), String(name)) ?? panic("no {name}")
+}
+
+// What `ItemStack.OPTIONAL_STREAM_CODEC` writes of a stack with no patch.
+fn put_stack(w: mut Writer, r: Registries, item: str, count: i32) {
+    w.varint(count)
+    w.varint(number_of(r, "minecraft:item", item))
+    w.varint(0)
+    w.varint(0)
+}
+
+fn cases(r: Registries) -> List<Case> {
+    var out = List<Case>()
+    out.push(Case { name: "raw", value: "[B;1B,-2B,3B]", wire: [1, 254, 3] })
+    out.push(Case { name: "mode", value: "\"chance25\"", wire: [2] })
+    // `ComponentSerialization.TRUSTED_STREAM_CODEC`: NBT with no name.
+    out.push(Case { name: "label", value: "\"Hi\"", wire: [8, 0, 2, 72, 105] })
+    var w = Writer.new()
+    put_stack(mut w, r, "minecraft:stone", 3)
+    out.push(Case { name: "polishing", value: "\{item:\{count:3,id:\"minecraft:stone\"\}\}", wire: w.into_bytes() })
+    out.push(Case { name: "polished", value: "\{item:\{\}\}", wire: [0] })
+    // `ItemContainerContents`: each slot to the last, whether it's filled and its template,
+    // whose item comes before its count.
+    var slots = Writer.new()
+    slots.varint(3)
+    slots.bool(false)
+    slots.bool(false)
+    slots.bool(true)
+    slots.varint(number_of(r, "minecraft:item", "minecraft:dirt"))
+    slots.varint(5)
+    slots.varint(0)
+    slots.varint(0)
+    out.push(Case { name: "contents", value: "[\{item:\{count:5,id:\"minecraft:dirt\"\},slot:2\}]", wire: slots.into_bytes() })
+    var patch = Writer.new()
+    patch.varint(1)
+    patch.varint(1)
+    patch.varint(number_of(r, "minecraft:data_component_type", "minecraft:damage"))
+    patch.varint(300)
+    patch.varint(number_of(r, "minecraft:data_component_type", "minecraft:lore"))
+    out.push(Case { name: "patch", value: "\{\"!minecraft:lore\":\{\},\"minecraft:damage\":300\}", wire: patch.into_bytes() })
+    out.push(Case { name: "block", value: "\"minecraft:stone\"", wire: [1] })
+    let states = block_states(r)!
+    let lever = states.decode(parse("\{id:'minecraft:lever',properties:\{face:'floor',facing:'east',powered:'true'\}\}")!)!
+    var state = Writer.new()
+    state.varint(i32.wrap(lever))
+    out.push(Case { name: "lever", value: states.encode(lever).to_snbt(), wire: state.into_bytes() })
+    out.push(Case { name: "ours", value: "\"testmod:cog\"", wire: ours(r) })
+    var at = Writer.new()
+    at.f64(0.5)
+    at.f64(-1.0)
+    at.f64(2.0)
+    out.push(Case { name: "axis", value: "[0.5d,-1.0d,2.0d]", wire: at.into_bytes() })
+    var bounds = Writer.new()
+    bounds.varint(3)
+    bounds.varint(-1)
+    bounds.varint(200)
+    out.push(Case { name: "bounds", value: "[I;3,-1,200]", wire: bounds.into_bytes() })
+    // `ItemAttribute.STREAM_CODEC`: the type by its place, then its value, then a bool.
+    var list = Writer.new()
+    list.varint(5)
+    list.varint(0)
+    list.bool(true)
+    list.varint(1)
+    list.string("minecraft:logs", 32767)
+    list.bool(false)
+    list.varint(2)
+    list.varint(1)
+    list.bool(false)
+    list.varint(3)
+    list.bool(true)
+    list.varint(number_of(r, "minecraft:fluid", "minecraft:water"))
+    list.bool(false)
+    list.varint(3)
+    list.bool(false)
+    list.bool(true)
+    out.push(Case {
+        name: "attributes",
+        value: "[\{attribute:\{type:\"create:placeable\"\},inverted:1b\},\{attribute:\{type:\"create:in_tag\",value:\"#minecraft:logs\"\},inverted:0b\},\{attribute:\{type:\"create:has_enchant\",value:\"minecraft:unbreaking\"\},inverted:0b\},\{attribute:\{type:\"create:has_fluid\",value:\"minecraft:water\"\},inverted:0b\},\{attribute:\{type:\"create:has_fluid\"\},inverted:1b\}]",
+        wire: list.into_bytes(),
+    })
+    // `ProcessingOutput`: what NBT leaves out is on the wire all the same.
+    var junks = Writer.new()
+    junks.f32(0.75f32)
+    junks.varint(2)
+    junks.varint(number_of(r, "minecraft:item", "minecraft:stick"))
+    junks.varint(1)
+    junks.varint(0)
+    junks.varint(0)
+    junks.f32(1.0f32)
+    junks.varint(number_of(r, "minecraft:item", "minecraft:gravel"))
+    junks.varint(4)
+    junks.varint(0)
+    junks.varint(0)
+    junks.f32(0.5f32)
+    out.push(Case { name: "junk", value: "\{chance:0.75f,junks:[\{id:\"minecraft:stick\"\},\{chance:0.5f,count:4,id:\"minecraft:gravel\"\}]\}", wire: junks.into_bytes() })
+    // `ItemSlots`: a count, then each slot as an int and its stack, then the size as an int.
+    var tools = Writer.new()
+    tools.varint(2)
+    tools.i32(2)
+    put_stack(mut tools, r, "minecraft:stone", 1)
+    tools.i32(10)
+    put_stack(mut tools, r, "minecraft:dirt", 64)
+    tools.i32(32)
+    tools.varint(2)
+    tools.varint(0)
+    put_stack(mut tools, r, "minecraft:stone", 1)
+    out.push(Case { name: "toolbox", value: "\{filters:[\{\},\{count:1,id:\"minecraft:stone\"\}],items:\{items:\{\"10\":\{count:64,id:\"minecraft:dirt\"\},\"2\":\{count:1,id:\"minecraft:stone\"\}\},size:32\}\}", wire: tools.into_bytes() })
+    var ordered = Writer.new()
+    ordered.varint(1)
+    put_stack(mut ordered, r, "minecraft:stone", 1)
+    ordered.varint(300)
+    ordered.varint(1)
+    ordered.varint(1)
+    ordered.varint(0)
+    ordered.varint(0)
+    ordered.varint(2)
+    out.push(Case { name: "order", value: "\{ordered_crafts:[\{count:2,pattern:\{entries:[\{count:0,item_stack:\{\}\}]\}\}],ordered_stacks:\{entries:[\{count:300,item_stack:\{count:1,id:\"minecraft:stone\"\}\}]\}\}", wire: ordered.into_bytes() })
+    out.push(Case { name: "flags", value: "\{on:1b,size:3b\}", wire: [1, 3] })
+    return out
+}
+
+fn ours(r: Registries) -> List<u8> {
+    var w = Writer.new()
+    w.varint(i32.wrap(block_states(r)!.total() - 2))
+    return w.into_bytes()
+}
+
+fn server() -> Server {
+    let base = vanilla()
+    var custom = PluginRegistries.of(base, STATE_COUNT)
+    let (block, h) = custom.register(7, "testmod", REGISTRY_BLOCK, String("cog"), def("\{\}"))
+    assert(block == 0, custom.last_error)
+    let (states, _) = custom.block_states(h, def("\{properties: \{lit: ['true', 'false']\}\}"))
+    assert(states == 0, custom.last_error)
+    for c in shapes() {
+        let (status, _) = custom.register(7, "testmod", REGISTRY_DATA_COMPONENT_TYPE, c.0.copy(), def("\{codec: {c.1}\}"))
+        assert(status == 0, "{c.0}: {custom.last_error}")
+    }
+    let registries = custom.with_items(Shared(base))!
+    return Server { registries: registries.copy(), items: ItemCodecs.new(registries), streams: Streams.new(), custom: custom }
+}
+
+fn shapes() -> List<(String, String)> {
+    let record = String("\{type: 'record', fields: [\{name: 'item', type: 'item'\}]\}")
+    return [
+        ("raw", "'raw'"),
+        ("mode", "\{type: 'enum', values: ['solid', 'checkered', 'chance25']\}"),
+        ("label", "'text'"),
+        ("polishing", record.copy()),
+        ("polished", record),
+        ("contents", "'items'"),
+        ("patch", "'components'"),
+        ("block", "'block_state'"),
+        ("lever", "'block_state'"),
+        ("ours", "'block_state'"),
+        ("axis", "'vec3'"),
+        ("bounds", "'vec3i'"),
+        ("attributes", attributes()),
+        ("junk", junk()),
+        ("toolbox", toolbox()),
+        ("order", order()),
+        ("flags", "\{type: 'record', fields: [\{name: 'on', type: 'bool'\}, \{name: 'size', type: 'byte'\}]\}"),
+    ]
+}
+
+// Each value read from NBT, written as `STREAM_CODEC` writes it, and read back.
+fn both_ways(s: Server) {
+    for c in cases(s.registries.value) {
+        let name = "testmod:{c.name}"
+        let tag = parse(c.value.copy())!
+        let kept = match s.items.read_component(name.copy(), tag) {
+            ok(v) => v,
+            err(e) => panic("{name} doesn't read: {e}"),
+        }
+        assert(kept.to_snbt() == c.value, "{name} in NBT: {kept.to_snbt()}, not {c.value}")
+        var shape = String()
+        for (n, text) in shapes() {
+            if n == c.name { shape = text.copy() }
+        }
+        let codec = Codec.parse(parse(shape)!)!
+        var w = Writer.new()
+        codec.write_with(kept, s.streams, s.registries.value, mut w)!
+        assert(w.problem() == none, "{name}: {w.problem()}")
+        let bytes = w.into_bytes()
+        assert(bytes == c.wire, "{name} on the wire: {bytes}, not {c.wire}")
+        // In a stack, as a client that makes it in creative sends it.
+        let stack = parse("\{components:\{\"{name}\":{c.value}\},count:1,id:\"minecraft:stick\"\}")!
+        var sent = Writer.new()
+        sent.varint(1)
+        sent.varint(number_of(s.registries.value, "minecraft:item", "minecraft:stick"))
+        sent.varint(1)
+        sent.varint(0)
+        sent.varint(network_id(s.registries.value, String("minecraft:data_component_type"), name.copy())!)
+        sent.varint(i32.wrap(bytes.len()))
+        for b in bytes {
+            sent.u8(b)
+        }
+        let made = creative(s, sent.into_bytes())
+        assert(made == stack.to_snbt(), "{name} in a creative slot: {made}")
+        // What a chest or a player's inventory saves and reads back.
+        let saved = s.items.stack(stack, false) ?? panic("{name} isn't kept in a stack")
+        assert(saved.to_snbt() == stack.to_snbt(), "{name} in a stack: {saved.to_snbt()}")
+    }
+}
+
+fn creative(s: Server, bytes: List<u8>) -> String {
+    var items = s.items.copy()
+    var rd = Reader.new(bytes.copy())
+    return match items.read_untrusted(mut rd, s.streams) {
+        ok(stack) => {
+            assert(rd.left() == 0, "{rd.left()} bytes left")
+            (stack ?? Tag.End).to_snbt()
+        },
+        err(e) => e.message.copy(),
+    }
+}
+
+// What a click's `HashedStack` has for a component: a boolean hashes as `HashOps.createBoolean`
+// does and not as the byte NBT has, and a field left out isn't hashed.
+fn clicks(s: Server) {
+    let flags = s.items.component_hash("testmod:flags", parse("\{on:1b,size:3b\}")!)
+    var entries: List<(u32, u32)> = [(hash_string("on"), hash_bool(true)), (hash_string("size"), hash_byte(3))]
+    assert(flags == i32.wrap(hash_map(entries)), "a record's bool in a click")
+    let id = (hash_string("id"), hash_string("minecraft:stone"))
+    let count = (hash_string("count"), hash_int(3))
+    let stack = hash_map([id, count])
+    assert(s.items.component_hash("testmod:polishing", parse("\{item:\{id:'minecraft:stone',count:3\}\}")!) == i32.wrap(hash_map([(hash_string("item"), stack)])), "a stack in a click")
+    assert(s.items.component_hash("testmod:polished", parse("\{item:\{\}\}")!) == i32.wrap(hash_map([(hash_string("item"), hash_map([]))])), "an empty stack in a click")
+    entries = [(hash_string("attribute"), hash_map([(hash_string("type"), hash_string("create:placeable"))])), (hash_string("inverted"), hash_bool(true))]
+    assert(s.items.component_hash("testmod:attributes", parse("[\{attribute:\{type:'create:placeable'\},inverted:1b\}]")!) == i32.wrap(hash_list([hash_map(entries)])), "an attribute in a click")
+}
+
+// A recipe's result, plain JSON, as `ItemStackTemplate.CODEC` reads it.
+fn recipes(s: Server) {
+    var c = Codecs.new()
+    c.registries = some(s.registries.copy())
+    c.states = block_states(s.registries.value)
+    c.item_defaults = Shared(s.registries.value.item_extensions!.value.defaults.copy())
+    _ = component_patch(mut c)
+    let at = item_stack_template(mut c)
+    let text = "\{\"id\": \"minecraft:stick\", \"components\": \{\"testmod:junk\": \{\"chance\": 1, \"junks\": [\{\"id\": \"stick\", \"count\": 1\}, \{\"id\": \"gravel\", \"chance\": 0.5\}]\}, \"testmod:polishing\": \{\"item\": \{\"id\": \"stone\"\}\}, \"testmod:flags\": \{\"on\": true, \"size\": 2\}, \"testmod:axis\": [1, 0, 0.5], \"testmod:block\": \"stone\"\}\}"
+    let json = parse_strict(text.to_bytes())!
+    var refs = Refs.new()
+    let got = c.read(at, json, s.registries.value, mut refs)
+    assert(got.error == none, "a recipe's result: {got.error}")
+    let want = "\{components:\{\"testmod:axis\":[1.0d,0.0d,0.5d],\"testmod:block\":\"minecraft:stone\",\"testmod:flags\":\{on:1b,size:2b\},\"testmod:junk\":\{chance:1.0f,junks:[\{id:\"minecraft:stick\"\},\{chance:0.5f,id:\"minecraft:gravel\"\}]\},\"testmod:polishing\":\{item:\{count:1,id:\"minecraft:stone\"\}\}\},id:\"minecraft:stick\"\}"
+    assert(got.value!.to_snbt() == want, "a recipe's result: {got.value!.to_snbt()}")
+}
+
+// What doesn't read says so, and a definition that isn't a shape is refused.
+fn refused(s: Server) {
+    for (name, value) in [("mode", "'other'"), ("polishing", "\{item:\{id:'minecraft:nothing'\}\}"), ("attributes", "[\{attribute:\{type:'create:in_tag',value:'minecraft:logs'\},inverted:0b\}]"), ("attributes", "[\{attribute:\{type:'create:other'\},inverted:0b\}]"), ("toolbox", "\{items:\{items:\{a:\{\}\},size:1\},filters:[]\}"), ("axis", "[1.0d,2.0d]"), ("block", "'minecraft:nothing'")] {
+        if let ok(v) = s.items.read_component("testmod:{name}", parse(String(value))!) {
+            panic("{name} took {value} as {v.to_snbt()}")
+        }
+    }
+    for shape in ["\{type:'enum'\}", "\{type:'enum',values:[]\}", "\{type:'enum',values:['a','a']\}", "\{type:'entry'\}", "\{type:'map',key:'string',of:'int'\}", "\{type:'default',of:'int'\}", "\{type:'default',of:'int',value:1b\}", "\{type:'dispatch',key:'type',of:[]\}", "\{type:'dispatch',key:'type',of:[\{name:'a',fields:[\{name:'type',type:'int'\}]\}]\}"] {
+        if let ok(_) = Codec.parse(parse(String(shape))!) {
+            panic("{shape} was taken for a codec")
+        }
+    }
+    let places = Codec.parse(parse("\{type:'enum',values:['a','b']\}")!)!
+    var rd = Reader.new([2])
+    if let ok(v) = places.read(mut rd) {
+        panic("an enum past its last value read as {v.to_snbt()}")
+    }
+}
+
+// An entity's synced data with the shapes that need the registries.
+fn entities(s: Server) {
+    var custom = s.custom.copy()
+    let (status, h) = custom.register(7, "testmod", REGISTRY_ENTITY_TYPE, String("ejected"), def("\{data: [\{name: 'item', index: 8, serializer: 7, codec: 'item', default: \{\}\}, \{name: 'bogey', index: 9, serializer: 40, codec: 'raw', default: [B;]\}]\}"))
+    assert(status == 0, custom.last_error)
+    let kind = h.index()
+    let bare = custom.entity_data(kind, JavaHashMap<String, Tag>(), true)!
+    assert(bare == [8, 7, 0, 9, 40, 255], "an entity's defaults: {bare}")
+    var values = JavaHashMap<String, Tag>()
+    values.insert("item", parse("\{id:'minecraft:stone',count:2\}")!)
+    var w = Writer.new()
+    w.u8(8)
+    w.varint(7)
+    put_stack(mut w, s.registries.value, "minecraft:stone", 2)
+    w.u8(255)
+    let sent = custom.entity_data_with(kind, values, false, false, s.streams, s.registries.value)!
+    assert(sent == w.into_bytes(), "an entity's stack: {sent}")
+    if let ok(_) = custom.entity_data(kind, values, false) {
+        panic("a stack was written without the registries")
+    }
+    let (bad, _) = custom.register(7, "testmod", REGISTRY_ENTITY_TYPE, String("wrong"), def("\{data: [\{name: 'item', index: 8, serializer: 7, codec: 'vec3', default: [1.0d]\}]\}"))
+    assert(bad != 0, "a default that isn't its shape was taken")
+}
+
+pub fn main() {
+    let s = server()
+    both_ways(s)
+    clicks(s)
+    recipes(s)
+    refused(s)
+    entities(s)
+    println("ok")
+}

@@ -220,4 +220,6 @@ La cuenta no cambia, y una capa se quita cuando el jugador se desconecta o el pl
 
 `kit.player_head(ctx, player)` devuelve una cabeza de jugador con el aspecto que ven los demás, como el NBT de una pila de objetos.
 
+En una [instancia live](live-instance.md#players) estas llamadas funcionan para todos los jugadores, y `live_player` y otras actúan al instante.
+
 Referencia (en inglés): [jugador](../../../../../docs/plugins/api/player.md).

@@ -111,7 +111,7 @@ En spesifikasjon kan mer enn `@command`, for eksempel en sti på flere ord eller
 | `args` | En liste med argumentene, opptil 16. |
 | `optional_from` | Indeksen til det første argumentet som kan utelates, eller antallet argumenter hvis ingen kan utelates. |
 | `permission` | Noden kommandoen krever, eller en tom streng. |
-| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. |
+| `scope` | `"region"` hvis bare spillere skal kunne kjøre kommandoen, i regionen de er i. `"global"` hvis den skal kjøre i den globale instansen, også fra konsollen og RCON. `"live"` for det samme i pluginens [live-instans](live-instance.md#the-calls-it-gets). |
 | `replace` | En bool for en plugin med `whole_world`: ta `/<name>` selv om vanilla har navnet, slik kommandoen til en Bukkit-plugin gjør. Vanillas heter da `/minecraft:<name>`, og funksjoner beholder den som før. Calcites egne navn kan ikke tas. |
 
 Et kommandokall som returnerer `COMMAND_ANSWER_UNKNOWN`, sier at kommandoen ikke finnes for avsenderen, som får serverens eget svar på en ukjent kommando.

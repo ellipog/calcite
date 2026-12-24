@@ -1,0 +1,358 @@
+/// Checks blocks of a plugin's that go by more than their state (CAL-2676): one that counts as the
+/// block its block entity names, `CopycatBlock`, in how slippery, hard and blast resistant it is and
+/// how it breaks a fall; one whose collision is another for a player, an item and a minecart; one
+/// that holds only what's above it, `ScaffoldingBlock.getCollisionShape`; doors to mobs' paths and
+/// wind charges, `DoorBlock.onExplosionHit`; an entity let through a block; and one fire burns,
+/// `FireBlock.checkBurnOut`.
+module test.plugin_block_manners
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.isolation.{Fault}
+import plugin.loader.{Notice}
+import plugin.registries.{PluginRegistries}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction}
+import protocol.state.{State}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.live_probe.{probe_server}
+import test.support.plugin_fixture.{fixture_dir, published, run_child}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.digging.{START_DESTROY_BLOCK}
+import world.entity_facts.{COMPUTATION_LAND, COMPUTATION_WATER, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED}
+import world.explosion.{Calculator, resistance}
+import world.movement.{MovementStates, Mover, WHO_ITEM, WHO_MINECART, WHO_PLAYER}
+import world.paths.{PathStates}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+
+const ID: str = "manners"
+
+const MANNERS: str = #"
+import calcite.{AbiError, BLOCK_CALLBACK_OPEN, BlockEntityCall, CALL_KIND_CALLBACK, Entity, GlobalCtx, LOG_LEVEL_INFO, LiveCtx, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, World}
+import calcite.abi
+import std.bytes.{u32_le}
+import std.nbt.{encode_any, parse_snbt}
+
+fn nbt(text: String) -> List<u8> {
+    var out = List<u8>()
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match register(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "copycat", nbt("\{blocks:['manners:copycat']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "copycat", nbt("\{template:'minecraft:stone',block_entity:'manners:copycat',counts_as:'Material',hardness:50.0f,resistance:0.0f\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "assembler", nbt("\{template:'minecraft:stone',collision_for:\{minecart:[],item:[[0,0,0,16,8,16]]\}\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "scaffold", nbt("\{template:'minecraft:stone',scaffold:1b,collision:[[0,14,0,16,16,16]]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "door", nbt("\{template:'minecraft:stone',door:'wooden',callbacks:['open'],properties:\{half:['lower','upper'],powered:['false','true'],open:['false','true']\}\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "cardboard", nbt("\{template:'minecraft:stone',collision:[[0,0,0,16,8,16]],ignite:60,burn:255\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "brick", nbt("\{template:'minecraft:stone',collision:[[0,0,0,16,8,16]]\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "gate", nbt("\{template:'minecraft:stone',callbacks:['step_on']\}"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return Manners {}
+}
+
+struct Manners {}
+
+impl abi.LiveInstance for Manners {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        _ = target
+        if kind != CALL_KIND_CALLBACK { return 0 }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        return match told(LiveCtx { token: ctx }, input) {
+            ok => 0,
+            err(e) => e.code,
+        }
+    }
+}
+
+fn told(ctx: LiveCtx, input: List<u8>) ! AbiError {
+    let c = BlockEntityCall.read(input, 4)
+    if u32_le(input, 0) == BLOCK_CALLBACK_OPEN {
+        try ctx.log(LOG_LEVEL_INFO, "open {c.x} {c.y} {c.z} to {c.amount == 1.0} by {c.entity != 0}")
+        // By name, `half`, `open` and `powered`, the last changing fastest.
+        _ = try ctx.live_block_set(World { raw: c.world }, c.x, c.y, c.z, if c.amount == 1.0 { c.state + 2 } else { c.state - 2 }, 10)
+        return
+    }
+    // Who steps on the gate falls through it.
+    try ctx.live_entity_through(Entity { raw: c.entity }, c.x, c.y, c.z, true)
+}
+"#
+
+fn check(okay: bool, reason: String) {
+    if not okay {
+        panic(reason)
+    }
+}
+
+fn builtin(regs: Registries, name: str) -> Registry {
+    let at = regs.find_builtin(String(name)) else panic("no {name} registry")
+    return regs.builtin[at].copy()
+}
+
+fn def(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+fn states_say_who_they_meet() {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    let door = "properties: \{half: [\"lower\", \"upper\"], open: [\"false\", \"true\"]\}"
+    for (name, snbt) in [
+        ("copycat", String("\{template: \"minecraft:stone\", counts_as: \"Material\", resistance: 0.0f\}")),
+        ("assembler", String("\{template: \"minecraft:stone\", collision_for: \{player: [[0, 0, 1, 16, 16, 15]], item: [[0, 0, 0, 16, 8, 16]], minecart: []\}\}")),
+        ("scaffold", String("\{template: \"minecraft:stone\", collision: [[0, 14, 0, 16, 16, 16]], properties: \{bottom: [\"false\", \"true\"]\}, states: [\{when: \{bottom: \"false\"\}, scaffold: 1b\}]\}")),
+        ("wooden", "\{template: \"minecraft:stone\", door: \"wooden\", {door}\}"),
+        ("iron", "\{template: \"minecraft:stone\", door: \"iron\", {door}\}"),
+        ("trapdoor", "\{template: \"minecraft:stone\", door: \"trapdoor\", {door}\}"),
+    ] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String(name), def(snbt.copy()))
+        check(status == STATUS_OK, "{name}: {status} {r.last_error}")
+    }
+    for (snbt, why) in [("\{door: \"glass\"\}", "door"), ("\{counts_as: 3\}", "counts_as"), ("\{collision_for: \{cow: []\}\}", "cow")] {
+        let (status, _) = r.register(7, "t", REGISTRY_BLOCK, String("bad"), def(String(snbt)))
+        check(status == STATUS_BAD_ARGUMENT and r.last_error.contains(why), "{snbt}: {status} {r.last_error}")
+    }
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let f = r.world_facts(vanilla, codec, r.states_table(base, codec))
+    let m = MovementStates.new(f)
+    let paths = PathStates.new(f)
+    let (like, assembler, scaffold, bottom) = (STATE_COUNT, STATE_COUNT + 1, STATE_COUNT + 2, STATE_COUNT + 3)
+    let (wooden, iron, trapdoor) = (STATE_COUNT + 4, STATE_COUNT + 8, STATE_COUNT + 12)
+
+    let obsidian = f.default_state(f.block_named("minecraft:obsidian")!)
+    let made = parse(String("\{Material: \{id: \"minecraft:obsidian\"\}\}"))!
+    check(f.may_count_as(like) and not f.may_count_as(obsidian) and not f.may_count_as(assembler), String("which blocks may count as others"))
+    check(f.counted_as(like, some(made.copy())) == obsidian, String("a copycat of obsidian"))
+    check(f.counted_as(like, none) == like and f.counted_as(like, some(parse(String("\{Material: \{id: \"t:none\"\}\}"))!)) == like, String("a copycat of nothing"))
+    check(f.counted_as(assembler, some(made)) == assembler, String("one that doesn't count as another"))
+    check(resistance(f, Calculator.Plain, 0, 0, 0, like) == some(0.0f32) and resistance(f, Calculator.Plain, 0, 0, 0, like, some(obsidian)) == some(1200.0f32), String("a copycat's resistance"))
+
+    for (who, near, high) in [(0u8, 0.0, 1.0), (WHO_PLAYER, 0.0625, 1.0), (WHO_ITEM, 0.0, 0.5)] {
+        let boxes = m.state_boxes(f, assembler, 0, 0, 0, Mover { y: 5.0, fall: 0.0, who: who })
+        check(boxes.len() == 1 and boxes[0].min_z == near and boxes[0].max_z == 1.0 - near and boxes[0].max_y == high and boxes[0].max_x == 1.0, "an assembler to {who}")
+    }
+    check(m.state_boxes(f, assembler, 0, 0, 0, Mover { y: 5.0, fall: 0.0, who: WHO_MINECART }).is_empty(), String("an assembler to a minecart"))
+    let above = Mover { y: 1.0, fall: 0.0 }
+    check(m.state_boxes(f, scaffold, 0, 0, 0, above).len() == 1, String("scaffolding under what's above it"))
+    check(m.state_boxes(f, scaffold, 0, 0, 0, Mover { y: 0.5, fall: 0.0 }).is_empty() and m.state_boxes(f, scaffold, 0, 0, 0, Mover { y: 1.0, fall: 0.0, descending: true }).is_empty(), String("scaffolding around what's in it or sneaks"))
+    check(m.state_boxes(f, bottom, 0, 0, 0, Mover { y: 0.5, fall: 0.0 }).len() == 1 and f.is_scaffold(f.block(bottom)), String("a state of it that always holds"))
+
+    for (state, shut) in [(wooden, PATH_DOOR_WOOD_CLOSED), (iron, PATH_DOOR_IRON_CLOSED)] {
+        check(paths.of(state) == shut and paths.of(state + 1) == PATH_DOOR_OPEN, "a door's path types {paths.of(state)} {paths.of(state + 1)}")
+        check(f.is_door(f.block(state)) and not f.is_trapdoor(f.block(state)), String("a door that isn't one"))
+    }
+    for state in [wooden, iron, trapdoor] {
+        check(not paths.pathfindable(state, COMPUTATION_LAND) and paths.pathfindable(state + 1, COMPUTATION_LAND) and not paths.pathfindable(state + 1, COMPUTATION_WATER), "whether mobs path through {state}")
+    }
+    check(f.is_trapdoor(f.block(trapdoor)) and not f.is_door(f.block(trapdoor)), String("a trapdoor that isn't one"))
+    check(f.is_door(f.block_named("minecraft:oak_door")!) and f.is_trapdoor(f.block_named("minecraft:oak_trapdoor")!) and not f.is_door(f.block(obsidian)), String("vanilla's doors"))
+}
+
+fn said(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    var faults = List<Fault>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            if id == ID { out.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n { faults.push(f.copy()) }
+    }
+    check(faults.is_empty(), "faults: {faults.map(|f| "{f.handler} {f.message}").join("; ")}, said {out.join("; ")}")
+    return out
+}
+
+fn passes(rig: mut Rig, test: String) {
+    let told = answer(mut rig, "execute if {test}")
+    check(told.contains("passed"), "{test}: {told}")
+}
+
+// A number of the one entity with the tag `tag`.
+fn number(rig: mut Rig, tag: str, path: str) -> f64 {
+    let told = answer(mut rig, "data get entity @e[tag={tag},limit=1] {path}")
+    let at = told.find_last(": ") else panic(told)
+    let text = told[at + 2..].trim()
+    // Without its `d` or `f`.
+    return f64.parse(text[..text.len() - 1])!
+}
+
+// A copycat of `material`, or of nothing.
+fn copycat(rig: mut Rig, x: i32, z: i32, material: str) {
+    let data = if material.is_empty() { String() } else { "\{Material:\{id:\"minecraft:{material}\"\}\}" }
+    rig.console("setblock {x} -60 {z} manners:copycat{data}")
+    passes(mut rig, "block {x} -60 {z} manners:copycat{data}")
+}
+
+fn dig(rig: mut Rig, steve: usize, x: i32, z: i32, sequence: i32) {
+    rig.console("tp Steve {x}.5 -60 {z - 2}.5")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: z }, direction: 1u8, sequence: sequence }, State.Play))
+    rig.tick_n(2)
+}
+
+// Steve's health after a fall of 10 onto the block at `x`, 10.
+fn fall(rig: mut Rig, steve: usize, x: i32) -> f64 {
+    rig.console("tp Steve {x}.5 -49 10.5")
+    rig.accept_pending(steve)
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundMovePlayerPos { x: f64(x) + 0.5, y: -59.0, z: 10.5, flags: 1u8 }, State.Play))
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(2)
+    return number(mut rig, "steve", "Health")
+}
+
+fn blocks_go_by_what_they_are_and_who_meets_them() {
+    if variable("CALCITE_BLOCK_MANNERS") == none {
+        states_say_who_they_meet()
+        let built = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, MANNERS, "\"live\", \"modded_clients\", \"registries\", \"world_write\"")
+        if published(built.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+        run_child("plugin_block_manners", "CALCITE_BLOCK_MANNERS", built)
+        println("ok")
+        return
+    }
+    let dir = variable("CALCITE_BLOCK_MANNERS")!
+    var rig = probe_server(dir, ID)
+    rig.console(String("gamerule natural_health_regeneration false"))
+    let steve = rig.join(String("Steve"))
+    // What's further from Steve ticks too.
+    rig.console(String("forceload add 0 0 47 127"))
+    rig.console(String("op Steve"))
+    rig.console(String("gamemode survival Steve"))
+    rig.console(String("tag Steve add steve"))
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+
+    // Items slide further over copycats of ice, `getSlipperiness`, than over ones of nothing.
+    for x in 0..8 {
+        copycat(mut rig, x, 0, "ice")
+        copycat(mut rig, x, 4, "")
+    }
+    rig.console(String("summon minecraft:item 0.5 -59 0.5 \{Item:\{id:\"minecraft:stick\",count:1\},PickupDelay:200s,Motion:[0.3d,0.0d,0.0d],Tags:[\"iced\"]\}"))
+    rig.console(String("summon minecraft:item 0.5 -59 4.5 \{Item:\{id:\"minecraft:stick\",count:1\},PickupDelay:200s,Motion:[0.3d,0.0d,0.0d],Tags:[\"dry\"]\}"))
+    rig.tick_n(20)
+    let (iced, dry) = (number(mut rig, "iced", "Pos[0]"), number(mut rig, "dry", "Pos[0]"))
+    check(iced > dry + 1.0, "an item slid to {iced} over ice and to {dry}")
+
+    // Steve falls 10: a fifth of its hurt is left on a copycat of hay, all of it on one of nothing.
+    copycat(mut rig, 0, 10, "hay_block")
+    copycat(mut rig, 2, 10, "")
+    let hay = fall(mut rig, steve, 0)
+    check(hay == 19.0, "Steve's health after a fall on hay is {hay}")
+    rig.tick_n(20)
+    let hard = fall(mut rig, steve, 2)
+    check(hard == 12.0, "Steve's health after a fall is {hard}")
+
+    // Slime breaks at once, `getDestroyProgress`; the copycat itself is as hard as obsidian.
+    copycat(mut rig, 0, 14, "slime_block")
+    dig(mut rig, steve, 0, 14, 1)
+    passes(mut rig, String("block 0 -60 14 minecraft:air"))
+    copycat(mut rig, 2, 14, "")
+    dig(mut rig, steve, 2, 14, 2)
+    passes(mut rig, String("block 2 -60 14 manners:copycat"))
+
+    // TNT breaks one of nothing and leaves one of obsidian, `getResistance`.
+    rig.console(String("tp Steve 20.5 -60 20.5"))
+    rig.accept_pending(steve)
+    for (x, material) in [(0, "obsidian"), (30, "")] {
+        copycat(mut rig, x, 50, material)
+        rig.console("summon minecraft:tnt {x}.5 -59 48.5 \{fuse:1\}")
+    }
+    rig.tick_n(3)
+    passes(mut rig, String("block 0 -60 50 manners:copycat"))
+    passes(mut rig, String("block 30 -60 50 minecraft:air"))
+
+    // An assembler holds a stand on its top, an item half as high and no minecart.
+    for (x, tag, kind, more, want) in [(0, "on0", "armor_stand", "", -59.0), (4, "on4", "item", ",Item:\{id:\"minecraft:stick\",count:1\}", -59.5), (8, "on8", "minecart", "", -60.0)] {
+        rig.console("setblock {x} -60 70 manners:assembler")
+        rig.console("summon minecraft:{kind} {x}.5 -57 70.5 \{Tags:[\"{tag}\"]{more}\}")
+        rig.tick_n(30)
+        let y = number(mut rig, tag, "Pos[1]")
+        check((y - want).abs() < 1.0e-6, "a {kind} over an assembler is at {y}, not {want}")
+    }
+
+    // Scaffolding holds what lands on it, and what's in it falls out.
+    rig.console(String("setblock 0 -58 80 manners:scaffold"))
+    rig.console(String("setblock 4 -58 80 manners:scaffold"))
+    rig.console(String("summon minecraft:armor_stand 0.5 -55 80.5 \{Tags:[\"above\"]\}"))
+    rig.console(String("summon minecraft:armor_stand 4.5 -57.6 80.5 \{Tags:[\"within\"]\}"))
+    rig.tick_n(30)
+    let (on, under) = (number(mut rig, "above", "Pos[1]"), number(mut rig, "within", "Pos[1]"))
+    check(on == -57.0 and under == -60.0, "stands at scaffolding are at {on} and {under}")
+    _ = said(mut rig)
+
+    // A wind charge opens a door's lower half, and shuts it again, but not one that's powered.
+    for (x, state) in [(0, ""), (4, "[powered=true]"), (8, "[half=upper]")] {
+        rig.console("setblock {x} -60 90 manners:door{state}")
+    }
+    for x in [0, 4, 8] {
+        rig.console("summon minecraft:wind_charge {x}.5 -59.5 87.5 \{Motion:[0.0d,0.0d,1.0d]\}")
+    }
+    rig.tick_n(6)
+    let opened = said(mut rig)
+    check(opened.join("; ") == "open 0 -60 90 to true by false", "the wind charges: {opened.join("; ")}")
+    passes(mut rig, String("block 0 -60 90 manners:door[open=true]"))
+    passes(mut rig, String("block 4 -60 90 manners:door[open=false]"))
+    rig.console(String("summon minecraft:wind_charge 0.5 -59.5 87.5 \{Motion:[0.0d,0.0d,1.0d]\}"))
+    rig.tick_n(6)
+    let closed = said(mut rig)
+    check(closed.join("; ") == "open 0 -60 90 to false by false", "the second wind charge: {closed.join("; ")}")
+
+    // One let through a gate as it steps on it falls to the ground in it.
+    rig.console(String("setblock 0 -60 100 manners:gate"))
+    rig.console(String("summon minecraft:armor_stand 0.5 -58 100.5 \{Tags:[\"through\"]\}"))
+    rig.tick_n(40)
+    let through = number(mut rig, "through", "Pos[1]")
+    check(through == -60.0, "one let through is at {through}")
+    _ = said(mut rig)
+
+    // Fire stays over a block it burns, whose top isn't sturdy, and burns it away on its first
+    // tick, 30 to 39 after: a draw of 250 is always under 255. Over one it doesn't burn it's out
+    // at once.
+    for (x, block) in [(0, "cardboard"), (4, "brick")] {
+        rig.console("setblock {x} -60 110 manners:{block}")
+        rig.console("setblock {x} -59 110 minecraft:fire")
+    }
+    passes(mut rig, String("block 0 -59 110 minecraft:fire"))
+    passes(mut rig, String("block 4 -59 110 minecraft:air"))
+    rig.tick_n(45)
+    let burnt = answer(mut rig, "execute unless block 0 -60 110 manners:cardboard")
+    check(burnt.contains("passed"), "cardboard after a fire: {burnt}")
+    passes(mut rig, String("block 4 -60 110 manners:brick"))
+    stopped(mut rig)
+    println("ok")
+}
+
+pub fn main() {
+    blocks_go_by_what_they_are_and_who_meets_them()
+}
