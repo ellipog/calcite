@@ -195,6 +195,7 @@ What's asked is an NBT compound:
 | `by` | A compound of who asks: `entity`, the handle of an entity; `world`, `pos` and `turn` (the yaw and the pitch), if it isn't where that entity is; and the byte `selectors`, 1 if they may use selectors such as `@a`. The server checks no permission for that, so check it first. Without `by` it's the console, without selectors. |
 | `world`, `pos` | The block a `block_predicate` is tested on. |
 | `item` | The stack an `item_predicate` is tested on. |
+| `about` | The handle of the entity that `*` in a `component`'s scores means. |
 
 The answer is a compound too:
 
@@ -202,7 +203,7 @@ The answer is a compound too:
 | --- | --- |
 | `read` | `end`, where in `text` the argument ends, and `value`, what it says. An argument that names something to find has no `value`. |
 | `suggest` | `options`, each with its `text`, a `tooltip` if it has one and a `number` if it is one, and `start` and `end`, the part of `text` they replace. The first 16,384 are given. If there are more, `total` says how many. |
-| `find` | `found`: the handles of the entities a selector picks, the `uuid` and `name` of each player of a `game_profile`, the place that coordinates name, the yaw and the pitch of a `rotation`, the number of an `angle`, or the text of a `message` with the names its selectors pick. |
+| `find` | `found`: the handles of the entities a selector picks, the `uuid` and `name` of each player of a `game_profile`, the place that coordinates name, the yaw and the pitch of a `rotation`, the number of an `angle`, the text of a `message` with the names its selectors pick, or a `component` with its selectors, scores and NBT replaced by what they say. |
 | `test` | `passed`: 1, 0, or -1 for a block in a chunk that isn't loaded. |
 
 If the argument doesn't read, or the one entity it should name isn't there, the answer has only `error`, vanilla's message as a text component, and `cursor`, its place in `text` or -1 for none. Places are counted in UTF-16 units, as Brigadier does.
