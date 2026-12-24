@@ -12801,6 +12801,10 @@ pub struct Network {
     live_marks: Map<u32, (u32, u32)> = Map<u32, (u32, u32)>()
     live_following: bool = false
     live_leaving: u64 = 0
+    // Whose leaving plugins are being told of, still theirs to change meanwhile, and whether any of them did
+    // (CAL-2835).
+    quitting: u64 = 0
+    quit_changed: bool = false
     // The slot of whoever `live_act` has act, kept free for the next, whether one acts now, and
     // whether what's used is only the stack they hold, not the block first, or only the block
     // (CAL-2676).
@@ -40622,11 +40626,12 @@ impl Network {
         let join_hook = joins and self.plugins_listen(EVENT_PLAYER_JOIN)
         let adopt_hook = joins and self.plugins_listen(EVENT_HOT_RESTART_ADOPT)
         let dynamic = self.dynamic_handles.copy()
+        let quitting = self.quitting
         let mining_tick = if let d = self.driver.value { d.host.permission_tick } else { 0u64 }
         for slot in slots {
             if let cx_cb_26167 = mut self.connections[slot] {
                 if let c = mut cx_cb_26167.value {
-                    if c.profile == none or (leaving != some(slot) and (c.closing or c.gone)) { continue }
+                    if c.profile == none or (leaving != some(slot) and (quitting == 0 or plugin_player(c) != quitting) and (c.closing or c.gone)) { continue }
                     let due = if c.player.adoption == none { join_hook } else { adopt_hook }
                     if due and not c.player.join_sent {
                         joined.push(online.len())
@@ -44636,6 +44641,11 @@ impl Network {
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
         self.lend_players(some(leaving))
+        let before = (self.quitting, self.quit_changed)
+        if event == EVENT_PLAYER_QUIT {
+            self.quitting = leaving
+            self.quit_changed = false
+        }
         var said = message
         var pending = List<(usize, PlayerChange)>()
         var changed = false
@@ -44690,8 +44700,8 @@ impl Network {
         self.give_back_draws(drawn)
         if event == EVENT_PLAYER_QUIT {
             // A command a handler ran finds what the handlers did before it, and the player still
-            // here, for the plugins too (CAL-2835).
-            let commands = if let d = self.driver.value { d.host.commands_waiting() } else { false }
+            // here, for the plugins too. So does their death, where a handler killed them (CAL-2835).
+            let commands = if let d = self.driver.value { d.host.commands_waiting() or not d.host.entity_orders.is_empty() } else { false }
             if commands {
                 self.queue_plugin_writes()
                 self.apply_player_changes(pending, slots, some(leaving))
@@ -44701,7 +44711,7 @@ impl Network {
             }
             if let d = mut self.driver.value {
                 let writes = d.host.finish_quit(view, id, leaving)
-                changed = commands or writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
+                changed = commands or writes or self.quit_changed or not pending.is_empty() or not d.host.inventory_changes.is_empty()
             }
         } else {
             // Hide the handle again, retaining its records until the actual quit.
@@ -44713,6 +44723,8 @@ impl Network {
         self.apply_player_changes(pending, slots, some(leaving))
         self.drain_between()
         self.take_lent(mut con, lent)
+        self.quitting = before.0
+        self.quit_changed = before.1
         return (said, changed)
     }
 
@@ -45159,7 +45171,7 @@ impl Network {
             put = d.host.inventory_changes.copy()
             put.extend(d.host.kept_inventory.copy())
         }
-        return PlayersNow { network: unsafe { u64(addr_of(mut self).addr()) }, put: put, leaving: leaving }
+        return PlayersNow { network: unsafe { u64(addr_of(mut self).addr()) }, put: put, leaving: leaving ?? (if self.quitting != 0 { some(self.quitting) } else { none }) }
     }
 
     // Kill credit may survive a later environmental killing blow. Report
@@ -50308,7 +50320,10 @@ impl Network {
             return
         }
         if order.player != 0 {
-            let slot = self.plugin_teleport_slot(order.player) else return
+            // An act on who's leaving is still done, as they're saved after it (CAL-2835).
+            let acts = match order.action { EntityAction.Act(_, _) => true, _ => false }
+            let going: u64? = if acts and self.quitting != 0 { some(self.quitting) } else { none }
+            let slot = (if going == some(order.player) { self.plugin_slot(order.player, going) } else { self.plugin_teleport_slot(order.player) }) else return
             let local = {
                 let cx_cb = self.connections[slot] else return
                 let c = cx_cb.value else return
@@ -50579,7 +50594,7 @@ impl Network {
             for slot in 0..self.connections.len() {
                 let bx = self.connections[slot] else continue
                 let c = bx.value else continue
-                if c.player.plugin_entity == raw and not c.closing and not c.gone { return some(Picked.Player(slot)) }
+                if c.player.plugin_entity == raw and ((not c.closing and not c.gone) or self.is_quitting(c)) { return some(Picked.Player(slot)) }
             }
             return none
         }
@@ -50625,6 +50640,7 @@ impl Network {
         if act.what == "settle" {
             answer = LiveAnswer.Done(Tag.End)
         } else if act.entity == 0 or who != none {
+            if self.quitting != 0 { self.quit_changed = true }
             let d = match who {
                 some(Picked.Entity(at, _)) => at,
                 some(Picked.Player(slot)) => self.connections[slot]!.value!.player.dim,
@@ -54685,6 +54701,11 @@ impl Network {
         return String()
     }
 
+    // Whether plugins are being told that the player of `c` leaves.
+    fn is_quitting(self, c: Connection) -> bool {
+        return self.quitting != 0 and plugin_player(c) == self.quitting
+    }
+
     fn plugin_teleport_slot(self, raw: u64) -> usize? {
         let slot = self.plugin_slot(raw) else return none
         if self.connections[slot]!.value!.player.removed { return none }
@@ -55925,7 +55946,7 @@ impl Network {
             if self.stands_in(slot) { continue }
             if let cx_cb = self.connections[slot] {
                 if let con = cx_cb.value {
-                    if leaving == some(slot) or (not con.gone and not con.closing) {
+                    if leaving == some(slot) or (not con.gone and not con.closing) or self.is_quitting(con) {
                         let snap = self.conn_snapshot(con)
                         out.insert(snap.handle, snap)
                     }
