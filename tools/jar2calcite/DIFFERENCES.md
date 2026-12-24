@@ -26,6 +26,13 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | Every setting in the address of a MySQL database does what the driver's documentation says. | Those for accounts, timeouts, connecting again, several servers, time zones, session variables, batches and how values are read do that. The others do nothing. | Each of them written from the documentation, as the driver itself is under the GPL. |
 | MySQL's `prepareCall` calls stored procedures. | It throws an exception that says so. `CALL` in a usual statement works. | Reading a procedure's parameters from the server and its results from variables there. |
 
+## Languages
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `Locale.getDisplayCountry(Locale)` and the like give names in about 200 languages. | In 23 of them, English among them. For another it's the English name, which is what Java gives where it has no translation. | The rest of CLDR's names, 8 KB a language in each plugin that asks for them. |
+| `getDisplayCountry()` and the like without a locale give names in the default one, which a plugin can set. | They're always in English. | Taking the 23 languages along in each plugin that asks for an English name. |
+
 ## Requests to the web
 
 | On Paper | In a converted plugin | What the same would take |
