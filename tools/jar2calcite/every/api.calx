@@ -1,0 +1,290 @@
+// The public API as descriptors: what a plugin's calls and fields are held against to see which it no longer has.
+module tools.jar2calcite.every.api
+
+import std.fs.{read, read_text}
+import std.zip.{Zip}
+import tools.jar2calcite.bytecode.{GETFIELD, GETSTATIC, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, PUTFIELD, PUTSTATIC, decode}
+import tools.jar2calcite.classfile.{ClassFile, read_class}
+import tools.jar2calcite.every.javadoc.{top_level}
+
+/// Whose calls are looked at.
+const OF_THE_API: [str; 5] = ["org/bukkit/", "org/spigotmc/", "io/papermc/", "com/destroystokyo/", "net/kyori/"]
+/// The most jars inside jars that are opened, one in the other.
+const MOST_INSIDE: usize = 3
+
+pub fn is_of_api(class: String) -> bool {
+    return OF_THE_API.any(|x| class.starts_with(x)) and not class.starts_with("org/bukkit/craftbukkit/")
+}
+
+/// A class of the API's, Java's or a plugin's, as far as linking goes.
+pub struct Linked {
+    pub is_interface: bool
+    pub ups: List<String> = []
+    /// `name(desc)result`, and `name:desc` for a field.
+    pub has: Set<String> = Set()
+}
+
+pub struct Api {
+    pub classes: Map<String, Linked> = Map()
+    packages: Set<String> = Set()
+}
+
+/// What a plugin's code asks for.
+pub struct Use {
+    /// `static`, `virtual`, `special`, `iface`, `get`, `put`, `getstatic` or `putstatic`.
+    pub how: str
+    pub owner: String
+    pub name: String
+    pub desc: String
+    /// Whether it takes the class for an interface.
+    pub on_interface: bool
+}
+
+pub enum Found {
+    Yes(String)
+    /// The class isn't there.
+    NoClass
+    /// Nothing above it has it, and these are the first of the API's classes on the way up.
+    No(List<String>)
+    /// Something above it isn't known here.
+    Unsure(String)
+}
+
+/// The API of `facts.calx`'s file, with the classes of `jars` read from their own bytes.
+pub fn read_api(facts: String, jars: List<String>) -> Api ! Error {
+    var out = Api()
+    let text = (try read_text(facts)) else fail "{facts} isn't UTF-8"
+    var of_classes: Map<String, Map<String, String>> = Map()
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p[0] == "C" and p.len() >= 5 {
+            var one = Linked { is_interface: p[2].contains("interface") }
+            for up in if p[4].is_empty() { List<String>() } else { p[4].split(" ; ") } { one.ups.push(bare(up)) }
+            if p[1] != "java/lang/Object" and one.ups.is_empty() { one.ups.push(String("java/lang/Object")) }
+            of_classes.insert(p[1].copy(), bounds(p[3]))
+            out.classes.insert(p[1].copy(), one)
+        }
+    }
+    let none_known = Map<String, String>()
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p[0] == "C" or p.len() < 7 { continue }
+        if not out.classes.contains(p[1]) { continue }
+        let known = of_classes[p[1]].copy()
+        if p[0] == "F" {
+            out.classes[p[1]].has.insert("{p[2]}:{erased(plain(p[6]), known, none_known)}")
+        } else if p.len() >= 8 {
+            let own_ones = bounds(p[4][p[4].find("<") ?? p[4].len()..].copy())
+            var desc = String("(")
+            for t in if p[7].is_empty() { List<String>() } else { plain(p[7]).split(" ; ") } { desc.push_str(erased(t, known, own_ones)) }
+            let result = if p[2] == "<init>" { String("V") } else { erased(plain(p[6]), known, own_ones) }
+            out.classes[p[1]].has.insert("{p[2]}{desc}){result}")
+        }
+    }
+    for jar in jars {
+        for c in classes_in(try read(jar), 0) { out.add(c) }
+    }
+    var packages = Set<String>()
+    for (name, _) in out.classes { packages.insert(name[..name.find_last("/") ?? 0].copy()) }
+    out.packages = packages
+    return out
+}
+
+// Types without their annotations, which can have parts in brackets, and with every name as a descriptor has it.
+fn plain(types: String) -> String {
+    var out = String()
+    var deep = 0
+    var (is_first, begins_small) = (true, true)
+    let all = types.replace("...", "[]").to_bytes()
+    var i: usize = 0
+    while i < all.len() {
+        let b = all[i]
+        i += 1
+        if b == b'(' {
+            deep += 1
+        } else if b == b')' {
+            deep = (deep - 1).max(0)
+        } else if deep > 0 {
+            continue
+        } else if b == b'@' {
+            while i < all.len() and is_named(all[i]) { i += 1 }
+        } else if b == b'.' and i < all.len() and i > 1 {
+            // A class in a class comes after a name that begins with a capital.
+            out.push_str(if begins_small { "/" } else { "$" })
+            is_first = true
+        } else {
+            if is_first { begins_small = b >= b'a' }
+            is_first = not is_named(b) or b == b'/'
+            out.push_str(String.from_utf8([b]) ?? "?")
+        }
+    }
+    return out
+}
+
+fn is_named(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'.' or b == b'/' or b == b'_'
+}
+
+// The class without what's in its angle brackets.
+fn bare(t: String) -> String {
+    return t[..t.find("<") ?? t.len()].trim().copy()
+}
+
+// What each type parameter of `<K extends A & B<C>, V>` is at least.
+fn bounds(params: String) -> Map<String, String> {
+    var out: Map<String, String> = Map()
+    let inside = params.trim()
+    if not inside.starts_with("<") or not inside.ends_with(">") { return out }
+    for one in top_level(inside[1..inside.len() - 1].copy()) {
+        let t = one.trim()
+        if let (name, up) = t.split_once(" extends ") {
+            out.insert(name.trim().copy(), up[..up.find(" & ") ?? up.len()].trim().copy())
+        } else {
+            out.insert(t.copy(), String("java/lang/Object"))
+        }
+    }
+    return out
+}
+
+fn erased(written: String, of_class: Map<String, String>, of_method: Map<String, String>) -> String {
+    var t = written.trim().trim_prefix("may ").trim().copy()
+    var dims: usize = 0
+    loop {
+        if t.ends_with("[]") {
+            t = t[..t.len() - 2].trim().copy()
+        } else {
+            break
+        }
+        dims += 1
+    }
+    let name = bare(t)
+    let one = match name {
+        "boolean" => String("Z"),
+        "byte" => String("B"),
+        "short" => String("S"),
+        "char" => String("C"),
+        "int" => String("I"),
+        "long" => String("J"),
+        "float" => String("F"),
+        "double" => String("D"),
+        "void" => String("V"),
+        _ => if of_method.contains(name) { erased(of_method[name], of_class, of_method) } else if of_class.contains(name) { erased(of_class[name], of_class, of_method) } else { "L{name};" },
+    }
+    return "{"[".repeat(dims)}{one}"
+}
+
+/// Every class in a jar, and in the jars inside it.
+pub fn classes_in(bytes: own List<u8>, deep: usize) -> List<ClassFile> {
+    var out: List<ClassFile> = []
+    let ok(z) = Zip.open(bytes) else return out
+    for (i, e) in z.entries().enumerate() {
+        if e.is_dir() or e.name.starts_with("META-INF/versions/") { continue }
+        if e.name.ends_with(".class") {
+            let ok(data) = z.read(i) else continue
+            let ok(c) = read_class(data) else continue
+            out.push(c)
+        } else if e.name.ends_with(".jar") and deep < MOST_INSIDE {
+            let ok(data) = z.read(i) else continue
+            out.extend(classes_in(data, deep + 1))
+        }
+    }
+    return out
+}
+
+impl Api {
+    pub fn add(mut self, c: ClassFile) {
+        var one = Linked { is_interface: c.is_interface() }
+        if not c.super_name.is_empty() { one.ups.push(c.super_name.copy()) }
+        one.ups.extend(c.interfaces.copy())
+        for m in c.methods {
+            // A private one is found all the same, by the class it's in and those nested in it.
+            one.has.insert("{m.name}{m.desc}")
+        }
+        for f in c.fields { one.has.insert("{f.name}:{f.desc}") }
+        self.classes.insert(c.name.copy(), one)
+    }
+
+    /// Whether it has any class in the package of `class`.
+    pub fn has_package(self, class: String) -> bool {
+        return self.packages.contains(class[..class.find_last("/") ?? 0])
+    }
+
+    /// Where a call or a field is found, first here and then among the plugin's own classes.
+    pub fn find(self, own_ones: Api, use: Use) -> Found {
+        let key = if use.desc.starts_with("(") { "{use.name}{use.desc}" } else { "{use.name}:{use.desc}" }
+        var queue: List<String> = [use.owner.copy()]
+        var at: usize = 0
+        var firsts: List<String> = []
+        var unsure: String? = none
+        while at < queue.len() {
+            let name = queue[at].copy()
+            at += 1
+            let is_apis = self.classes.contains(name)
+            if not is_apis and not own_ones.classes.contains(name) {
+                if name == use.owner { return Found.NoClass }
+                unsure = some(name)
+                continue
+            }
+            let there = if is_apis { self.classes[name].has.contains(key) } else { own_ones.classes[name].has.contains(key) }
+            let ups = if is_apis { self.classes[name].ups.copy() } else { own_ones.classes[name].ups.copy() }
+            if there { return Found.Yes(name) }
+            if use.name == "<init>" { return Found.No(if is_of_api(name) { [name] } else { [] }) }
+            if firsts.is_empty() and is_of_api(name) and self.classes.contains(name) { firsts.push(name.copy()) }
+            for up in ups { if not queue.contains(up) { queue.push(up.copy()) } }
+        }
+        if let class = self.classes.find("java/lang/Object") {
+            if class.has.contains(key) { return Found.Yes("java/lang/Object") }
+        }
+        if let why = unsure { return Found.Unsure(why) }
+        return Found.No(firsts)
+    }
+}
+
+/// What the code of `c` asks for, each once.
+pub fn uses_of(c: ClassFile) -> List<Use> {
+    var out: List<Use> = []
+    var seen = Set<String>()
+    for m in c.methods {
+        let code = m.code else continue
+        let ok(all) = decode(code.bytes) else continue
+        for ins in all {
+            let how: str = match ins.op {
+                GETSTATIC => "getstatic",
+                PUTSTATIC => "putstatic",
+                GETFIELD => "get",
+                PUTFIELD => "put",
+                INVOKEVIRTUAL => "virtual",
+                INVOKESPECIAL => "special",
+                INVOKESTATIC => "static",
+                INVOKEINTERFACE => "iface",
+                _ => continue,
+            }
+            note(c, usize.wrap(ins.a), how, mut seen, mut out)
+        }
+    }
+    // The methods a lambda is made of.
+    for k in c.consts.value {
+        if let Handle(kind, at) = k {
+            let how: str = match kind {
+                1 => "get",
+                2 => "getstatic",
+                3 => "put",
+                4 => "putstatic",
+                5 => "virtual",
+                6 => "static",
+                9 => "iface",
+                _ => "special",
+            }
+            note(c, at, how, mut seen, mut out)
+        }
+    }
+    return out
+}
+
+fn note(c: ClassFile, at: usize, how: str, seen: mut Set<String>, out: mut List<Use>) {
+    let ok(m) = c.member(at) else return
+    let key = "{how} {m.on_interface} {m.owner}.{m.name} {m.desc}"
+    if m.owner.starts_with("[") or seen.contains(key) { return }
+    seen.insert(key)
+    out.push(Use { how: how, owner: m.owner.copy(), name: m.name.copy(), desc: m.desc.copy(), on_interface: m.on_interface })
+}
