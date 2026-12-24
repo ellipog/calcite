@@ -32,6 +32,7 @@ En klient pingade serverlistan. Att ändra fälten ändrar svaret, och sedan 1.2
 | `sample` | `list:str` | ja | Namnen som en klient visar under pekaren på spelarantalet. De första 100 skickas, på upp till 256 byte var. |
 | `hide_players` | `bool` | ja | Om antalen och namnen ska utelämnas, så att klienterna visar `???`. |
 | `icon` | `str` | ja | En ikon som visas i stället för serverns egen: en PNG på 64 × 64 i base64. Den utelämnas tills en hanterare ger en. En tom visar ingen, och en som inte är base64 eller är över 64 KiB ändrar ingenting. Valfritt. |
+| `contact` | `str` | ja | Hur man når dem som driver servern, `status-contact-details` i `server.properties`. Tom för ingen, och en på över 1 KiB ändrar inget. Tillagt i Calcite 1.23. |
 
 ## pre_auth
 
@@ -699,6 +700,8 @@ En ticks världsfas är klar, i varje region och i den globala fasen.
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `tick` | `i64` | nej | Speltiden. |
+| `took` | `i64` | nej | Hur länge ticken har pågått hittills, i nanosekunder. Tillagt i Calcite 1.23. |
+| `left` | `i64` | nej | Hur länge det är tills nästa tick ska starta, i nanosekunder. Under 0 om den är försenad. Tillagt i Calcite 1.23. |
 
 ## datapack_reload
 
@@ -838,6 +841,9 @@ En spelare bad om ett kommandos förslag. Värden skickar de första 1000 som fi
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `command` | `str` | nej | Det spelaren skrev, utan snedstrecket. |
 | `suggestions` | `list:str` | ja | Förslagen, som vart och ett ersätter samma del av kommandot. |
+| `from` | `i32` | ja | Var den delen börjar i `command`, räknat i UTF-16-enheter. Den hålls inom kommandot. Tillagt i Calcite 1.23. |
+| `length` | `i32` | ja | Hur lång den delen är, i UTF-16-enheter. Tillagt i Calcite 1.23. |
+| `tooltips` | `list:nbt` | ja | Det klienten visar om ett förslag under pekaren: en lista med compounds, var och en med förslaget som `text` och en textkomponent som `tooltip`. Förslag utan en sådan text är inte med. Tillagt i Calcite 1.23. |
 
 ## virtual_interact
 
@@ -1689,7 +1695,7 @@ En spelares klient är på väg att få kommandona som den visar och komplettera
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `commands` | `list:str` | ja | Kommandonas namn, utan `/`. |
-| `trees` | `list:nbt` | ja | Argumenten som klienten visar för dina kommandon i stället för dem de registrerades med: en lista, tom från början, där du lägger till compounds med `commands`, deras handtag, och `nodes`. Utan noder visar klienten inget av dem. Servern läser fortfarande ett kommando så som det registrerades. |
+| `trees` | `list:nbt` | ja | Argumenten som klienten visar för dina kommandon i stället för dem de registrerades med: en lista, tom från början, där du lägger till compounds med `commands`, deras handtag, och `nodes`. Utan noder visar klienten inget av dem. En nod med `names` visas som kommandona med de namnen, vems de än är och vare sig de finns eller inte. Servern läser fortfarande ett kommando så som det registrerades. |
 
 ## client_options
 
@@ -3795,6 +3801,113 @@ En klient i spel klickade på en text eller en knapp i en dialog med ett klick a
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `id` | `str` | nej | Klickets ID. |
 | `payload` | `nbt` | nej | Det klicket har med sig, en tagg av vilken typ som helst. Det som fyllts i i en dialog kommer som en compound. Valfritt. |
+
+## whitelist_toggled
+
+Vitlistan är på väg att slås på eller av, med `/whitelist`, från hanteringsservern eller av en plugin.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 311 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `on` | `bool` | nej | Om den är på efteråt. |
+
+## whitelist_change
+
+En spelare är på väg att sättas upp på vitlistan eller tas bort från den, med `/whitelist`, från hanteringsservern eller av en plugin. Avbryter du blir vitlistan som den är. Den utlöses inte när filen läses om eller hela listan töms.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 312 | 1.23 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `name` | `str` | nej | Deras namn, tomt om det inte är känt. |
+| `uuid` | `str` | nej | Deras UUID, med små bokstäver och bindestreck. |
+| `add` | `bool` | nej | True om de sätts upp på den, false om de tas bort. |
+
+## query
+
+Ett program bad om serverns status över GameSpy4-query, som slås på med `enable-query`. Ändrar du fälten ändras svaret. En tick utlöser högst 16, och en förfrågan utöver det får serverns eget svar. Den fullständiga statusen behålls i 5 sekunder, så som Minecraft gör, och skickas igen utan att fråga.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 313 | 1.23 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `address` | `str` | nej | Adressen den kom från. |
+| `full` | `bool` | nej | Om den bad om den fullständiga statusen. Den enkla har inte med `game_version`, `server_version`, `players` och `plugins`. |
+| `motd` | `str` | ja | Dagens meddelande. |
+| `game_version` | `str` | ja | Minecraft-versionen. |
+| `map` | `str` | ja | Världens namn. |
+| `online` | `i32` | ja | Antalet spelare. |
+| `max_players` | `i32` | ja | Hur många spelare det finns plats för. |
+| `port` | `i32` | ja | Serverns port. |
+| `host` | `str` | ja | Serverns adress. |
+| `server_version` | `str` | ja | Serverprogrammet och dess version. Tom om `query-plugins` är av eller det inte finns några pluginer. |
+| `players` | `list:str` | ja | Spelarnas namn. |
+| `plugins` | `list:str` | ja | Pluginerna, var och en med namn, ett mellanslag och versionen. |
+
+## connection_configured
+
+En klient är klar med konfigurationen, förutom spelarens plats i världen, som förbereds härnäst. En plugin som sätter `hold` håller kvar klienten här tills den anropar `connection_go_on`. Håller flera pluginer den går den vidare när alla har släppt den. En plugin som stängs av eller laddas om släpper alla anslutningar den höll. Servern skickar fortfarande keep-alive och kopplar från en klient som inte svarar. En klient som hålls kvar är inte online och räknas inte mot `max-players`, som kontrolleras vid inloggningen och igen när spelaren kommer in. Hålls en klient kvar i 5 minuter står det en gång i loggen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 314 | 1.23 | net | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen, under konfigurationen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som loggar in. De är inte online ännu. |
+| `hold` | `bool` | ja | Om den här pluginen håller kvar anslutningen. Varje plugin får false till att börja med. |
+
+## configuration_click
+
+En klient under konfigurationen klickade på en knapp i en dialog med ett klick av typen `custom`. I spel är det `custom_click`. Klienten skickar själv ID:t och innehållet, så inget av dem bevisar vad spelaren fick se.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 315 | 1.23 | net | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen, under konfigurationen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som loggar in. De är inte online ännu. |
+| `id` | `str` | nej | Klickets ID. |
+| `payload` | `nbt` | nej | Det klicket har med sig, en tagg av vilken typ som helst. Det som fyllts i i en dialog kommer som en compound. Valfritt. |
+
+## cookie_answer
+
+En klient svarade om en kaka som den här pluginen frågade efter med `connection_act`. Inga andra pluginer hör det.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 316 | 1.23 | net | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen, under konfigurationen eller i spel. |
+| `player` | [`handle:player`](README.md#handles) | nej | Anslutningens spelare. Under konfigurationen är de inte online ännu. |
+| `key` | `str` | nej | Kakans nyckel. |
+| `value` | `nbt` | nej | Kakans innehåll, en rad byte. Saknas om klienten inte har den. Valfritt. |
+
+## code_of_conduct
+
+En klient under konfigurationen är på väg att få uppförandekoden, som spelaren måste godta för att komma in. Den utlöses också när servern inte har någon, så att en hanterare kan ge en.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 317 | 1.23 | net | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | nej | Anslutningen, under konfigurationen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som loggar in. De är inte online ännu. |
+| `text` | `str` | ja | Texten, på klientens språk om servern har den. Saknas om servern inte har någon. En tom ber inte om något, och en på över 32767 tecken ändrar inget. Valfritt. |
 
 ## bundle_select
 

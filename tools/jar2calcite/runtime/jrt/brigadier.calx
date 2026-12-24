@@ -4,18 +4,19 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.bukkit_text.{quoted}
 import jrt.classes.{BASIC_COMMAND_WRAPPER, BOOT_CONTEXT, BRIGADIER_COMMAND, COMMANDS_EVENT, COMMANDS_EVENT_TYPE, COMMAND_SOURCE, COMPONENT_MESSAGE, ENTITY, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LIFECYCLE_HANDLER, LIFECYCLE_MANAGER, LINKED_HASH_MAP, MESSAGE_SERIALIZER, NULL_POINTER_EXCEPTION, PAPER_COMMANDS, PENDING_COMMAND, REGISTRAR_CAUSE}
 import jrt.command_checks.{NODE, OWN_NODES, check_command}
-import jrt.command_map.{ABOUT, ALIASES, get_known, register, server_map}
+import jrt.command_map.{ABOUT, ALIASES, FIRST, REGISTERED, get_known, register, server_map}
 import jrt.commands.{init_named}
 import jrt.data.{Data}
 import jrt.enums_bukkit.{known}
 import jrt.events.{full_name}
-import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, need, text_list, texts_in}
+import jrt.game.{add_to, all_plugins, component, elements, json_of, listed, log_thrown, named_in, need, text_list, texts_in}
 import jrt.legacy.{plain_serialize, plain_text}
 import jrt.locations.{new_location, spot}
 import jrt.object.{new_table, table_entries, table_put, table_remove}
 import jrt.outside.{Completed}
 import jrt.permissions.{allowed}
 import jrt.players.{location, send_json}
+import jrt.sets.{unmodifiable_set}
 import jrt.table.{Table}
 import jrt.text_tags.{json_tag}
 import jrt.futures.{future_join}
@@ -32,6 +33,8 @@ import jrt.worlds.{world_ref}
 
 /// The place of `Commands`' table of the commands whose names a handler's took.
 const REPLACED: usize = 3
+/// And of whether its event is over, a number.
+const IS_OVER: usize = 0
 
 // Lifecycle events.
 
@@ -154,6 +157,18 @@ pub fn cause(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return known(mut vm, REGISTRAR_CAUSE, if again { "RELOAD" } else { "INITIAL" })
 }
 
+/// Whether the event that gave it is over, when Paper takes no more commands. Incendo's cloud, a library for commands,
+/// turns this off by reflection while it registers some later, and back on after it. Here they're taken either way.
+//@ calcite/PaperCommands.invalid:Z
+pub fn is_over(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_OVER)) != 0
+}
+
+//@ calcite/PaperCommands.invalid=:Z
+pub fn set_over(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try vm.set_i(this, IS_OVER, if to { 1 } else { 0 })
+}
+
 /// The places of the event's handlers: those that wait for it, and every one there has been. The number is
 /// whether the server reads its data again.
 const WAITING: usize = 0
@@ -235,6 +250,7 @@ fn tell_handlers(vm: mut Vm, all: List<Ref>) {
         order.push((if is_handler { vm.peek_i(h, 1) } else { 0 }, if is_handler { vm.peek_i(h, 0) } else { 0 }, i32.wrap(i), h))
     }
     order.sort_by_key(|o| (o.0, o.1, o.2))
+    vm.put_i(commands, IS_OVER, 0)
     for (_, _, _, h) in order {
         let is_handler = vm.class_at(h) == LIFECYCLE_HANDLER
         let owner = vm.peek_r(h, if is_handler { 1 } else { 4 })
@@ -259,6 +275,7 @@ fn tell_handlers(vm: mut Vm, all: List<Ref>) {
             log_thrown(mut vm, "ERROR", "Could not register the commands of {name}", e)
         }
     }
+    vm.put_i(commands, IS_OVER, 1)
     vm.put_r(commands, 1, NULL)
 }
 
@@ -360,15 +377,14 @@ fn plugin_name(vm: Vm, plugin: Ref) -> String ! Thrown {
 }
 
 // Adds a command to the map, and gives the names it has. Its own name is its from then on, whoever had it, and its
-// other names only if they're free, as recorded on Paper 26.4.1.
+// other names only if they're free, as recorded on Paper 26.4.1. In what order they're put into the set is seen from
+// the sets recorded there: the plugin's first of its own name, and last of the others.
 fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, aliases: List<String>) -> List<String> ! Thrown {
     let text = vm.new_text(name.copy())
     try init_named(mut vm, command, text)
     if about != NULL {
         vm.put_r(command, ABOUT, about)
     }
-    let given = text_list(mut vm, aliases)
-    vm.put_r(command, ALIASES, given)
     let owner = try plugin_name(vm, plugin)
     let map = server_map(mut vm, NULL)
     let known_ones = try get_known(vm, map)
@@ -377,17 +393,45 @@ fn add_command(vm: mut Vm, plugin: Ref, command: Ref, name: String, about: Ref, 
     if had != NULL and not vm.is_a(had, BRIGADIER_COMMAND) and not vm.is_a(had, BASIC_COMMAND_WRAPPER) {
         try note_replaced(mut vm, own_name, had)
     }
-    var names: List<String> = []
+    var names: List<String> = ["{owner}:{name}"]
     if try register(mut vm, map, name, owner, command) {
         names.push(name.copy())
     }
-    names.push("{owner}:{name}")
-    let kept = vm.peek_r(command, ALIASES)
-    for a in try texts_in(mut vm, kept) {
-        names.push(a.copy())
-        names.push("{owner}:{a}")
+    let whole = vm.new_text(names[0].to_lower_root())
+    let second = try new_name(mut vm, command, names[0])
+    _ = try table_put(mut vm, known_ones, whole, second)
+    var others: List<String> = []
+    for a in aliases {
+        for n in [a.copy(), "{owner}:{a}"] {
+            let key = n.to_lower_root()
+            if named_in(vm, known_ones, key) != NULL {
+                continue
+            }
+            let held = vm.new_text(key)
+            let other = try new_name(mut vm, command, n)
+            _ = try table_put(mut vm, known_ones, held, other)
+            others.push(n.copy())
+        }
     }
+    let given = text_list(mut vm, others)
+    vm.put_r(command, ALIASES, given)
+    names.extend(others)
     return names
+}
+
+// Another name of a command, which is an object of its own that runs the same.
+fn new_name(vm: mut Vm, command: Ref, name: String) -> Ref ! Thrown {
+    let class = vm.class_at(command)
+    let o = vm.new_object(class)
+    let text = vm.new_text(name.copy())
+    try init_named(mut vm, o, text)
+    for at in [ABOUT, NODE] {
+        let its = vm.peek_r(command, at)
+        vm.put_r(o, at, its)
+    }
+    vm.put_r(o, FIRST, command)
+    vm.put_i(o, REGISTERED, 1)
+    return o
 }
 
 // Keeps a command whose name a handler's command took.
@@ -409,7 +453,7 @@ fn name_set(vm: mut Vm, names: List<String>) -> Ref ! Thrown {
         let held = vm.new_text(n.copy())
         _ = try table_put(mut vm, out, held, NULL)
     }
-    return out
+    return try unmodifiable_set(mut vm, out)
 }
 
 /// Registers a node as a command of `plugin`'s, and gives the names it has.
@@ -734,8 +778,8 @@ fn translated(text: String) -> String {
     return quoted(text)
 }
 
-// A message as the text component a client is shown, or none for null.
-fn message_json(vm: mut Vm, message: Ref) -> String? ! Thrown {
+/// A message as the text component a client is shown, or none for null.
+pub fn message_json(vm: mut Vm, message: Ref) -> String? ! Thrown {
     if vm.is_a(message, COMPONENT_MESSAGE) {
         return try json_of(vm, vm.peek_r(message, 0))
     }

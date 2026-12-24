@@ -323,7 +323,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_snapshot
 
-Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det eneste øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Gir `unsupported` når `rescue-journal` er på, og det er standard.
+Laster ut en tom, dynamisk Anvil-verden med varig lagring og erstatter det eneste øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_rollback
 
-Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Gir `unsupported` når `rescue-journal` er på, og det er standard.
+Laster ut en tom, dynamisk Anvil-verden og gjenoppretter øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Åpne verdenen på nytt etter navn når operasjonen er ferdig. Etter `io_error` er filene til verdenen som før.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Returnerer 0 når kallet lykkes.
 
 ## world_delete
 
-Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Malen forblir uendret. Gir `unsupported` når `rescue-journal` er på, og det er standard.
+Laster ut og sletter en tom, dynamisk Anvil-verden og øyeblikksbildet utenfor ticken. Gjenta kallet etter `pending`. Malen forblir uendret. Etter `io_error` er filene til verdenen som før.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -730,7 +730,7 @@ Hva en feature, som et tre, ville satt på et sted, uten å sette det. Det blir 
 | 587 | 1.23 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Beskrivelse |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | Verdenen. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen. |
 | `feature` | `str` | ID-en til featuren. |
+| `is_placed` | `bool` | Om det er ID-en til en plassert feature, som selv velger steder rundt posisjonen. |
 
-Resultat: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert der, og `blocks`, X, Y, Z og tilstanden til hver blokk etter tur.
+Resultat: `bytes`. Et NBT-compound: `placed`, 1 hvis den ville blitt plassert der, `blocks`, X, Y, Z og tilstanden til hver blokk etter tur, `data`, en liste med blokkentitetene, hver med `pos` og `data`, og `entities`, entitetenes data.
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | Et NBT-compound der `act` sier hva. `make` lager et kart over `world`, en handle, rundt `x`, `z`, med sin `scale`, `tracking` og `unlimited`, slik `map_look` har dem. `explore` lager et som viser omrisset av landskapet, slik et utforskerkart gjør, av `world` rundt `x`, `z` med `scale`. `set` gir `map` de av `x`, `z`, `scale`, `world`, `tracking`, `unlimited` og `locked` som er med. `draw` sier om pluginen tegner `map` selv, `drawn`. Serveren sender ingen et slikt kart: `map_wanted` spør pluginen om det, og den viser det med `show_map` i `entity_act`. |
 
 Resultat: `bytes`. Et NBT-compound med nummeret til `map`.
+
+## structure_look
+
+Hva en struktur laget på et sted ville satt i én chunk, uten å sette det. Det er den strukturen verdenens seed gir stedet, uansett biome. Spørres det om chunkene etter hverandre innenfor ett tikk, er det den samme hele tiden, og delene beholder høyden den første chunken ga dem. Chunker som ikke er lastet inn, regnes som luft. Returnerer `not_found` for en struktur som ikke finnes, `bad_argument` for et sted utenfor verdenen, og `budget_exceeded` for en chunk med flere blokker enn det er plass til. Bare WebAssembly-plugins kan spørre: en native plugin får `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen. Strukturen starter i chunken til posisjonen. |
+| `structure` | `str` | ID-en til strukturen. |
+| `chunk_x` | `i32` | X for chunken. Svaret har `box` for alle chunker, også dem strukturen ikke er i. |
+| `chunk_z` | `i32` | Z for chunken. |
+
+Resultat: `bytes`. Et NBT-compound: `placed`, 1 hvis strukturen kan være der, `box`, det laveste og det høyeste hjørnet av hele strukturen, og det den ville satt i chunken: `blocks`, `data` og `entities` slik `feature_look` har dem.
 
 ## data_upgrade
 

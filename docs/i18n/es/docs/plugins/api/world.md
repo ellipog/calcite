@@ -323,7 +323,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_snapshot
 
-Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga y guarda de forma duradera un mundo Anvil dinámico vacío, y reemplaza su única instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -341,7 +341,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_rollback
 
-Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga un mundo Anvil dinámico vacío y restaura su instantánea fuera del tick. Repite la llamada tras `pending`. Vuelve a abrir el mundo por nombre al terminar. Tras `io_error`, los archivos del mundo siguen como estaban.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -359,7 +359,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_delete
 
-Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Devuelve `unsupported` mientras `rescue-journal` está activado, que es el valor predeterminado.
+Descarga y elimina un mundo Anvil dinámico vacío y su instantánea fuera del tick. Repite la llamada tras `pending`. La plantilla no cambia. Tras `io_error`, los archivos del mundo siguen como estaban.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -730,7 +730,7 @@ Lo que una feature, como un árbol, colocaría en un lugar, sin colocarlo. Sale 
 | 587 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
-int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parámetro | Tipo | Descripción |
@@ -738,8 +738,9 @@ int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición. |
 | `feature` | `str` | El ID de la feature. |
+| `is_placed` | `bool` | Si es el ID de una feature colocada, que elige ella misma sus lugares alrededor de la posición. |
 
-Resultado: `bytes`. Un compound NBT: `placed`, 1 si se colocaría ahí, y `blocks`, la X, la Y, la Z y el estado de cada bloque, uno tras otro.
+Resultado: `bytes`. Un compound NBT: `placed`, 1 si se colocaría ahí, `blocks`, la X, la Y, la Z y el estado de cada bloque, uno tras otro, `data`, una lista de las entidades de bloque, cada una con `pos` y `data`, y `entities`, los datos de las entidades.
 
 ## chunk_look
 
@@ -948,6 +949,28 @@ int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_l
 | `act` | `bytes` | Un compound NBT cuyo `act` dice qué. `make` hace un mapa de `world`, un identificador, alrededor de `x`, `z`, con su `scale`, `tracking` y `unlimited`, como los tiene `map_look`. `explore` crea uno que muestra los contornos del terreno, como un mapa de explorador, de `world` alrededor de `x`, `z` con `scale`. `set` da al `map` los de `x`, `z`, `scale`, `world`, `tracking`, `unlimited` y `locked` que estén. `draw` dice si el plugin dibuja el `map` él mismo, `drawn`. El servidor no envía a nadie un mapa así: `map_wanted` se lo pide al plugin, que lo muestra con `show_map` de `entity_act`. |
 
 Resultado: `bytes`. Un compound NBT con el número del `map`.
+
+## structure_look
+
+Lo que una estructura hecha en un lugar colocaría en un chunk, sin colocarlo. Es la estructura que la semilla del mundo da a ese lugar, en cualquier bioma. Si se pregunta por sus chunks uno tras otro dentro de un tick, es siempre la misma, y sus partes conservan la altura que les dio el primer chunk. Los chunks que no están cargados cuentan como aire. Devuelve `not_found` para una estructura que no existe, `bad_argument` para un lugar fuera del mundo, y `budget_exceeded` para un chunk con más bloques de los que caben. Solo pueden preguntarlo los plugins WebAssembly: uno nativo recibe `unsupported`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.23 | server | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición. La estructura empieza en el chunk de la posición. |
+| `structure` | `str` | El ID de la estructura. |
+| `chunk_x` | `i32` | La X del chunk. La respuesta tiene `box` para cualquier chunk, también para uno en el que no está la estructura. |
+| `chunk_z` | `i32` | La Z del chunk. |
+
+Resultado: `bytes`. Un compound NBT: `placed`, 1 si la estructura puede estar ahí, `box`, la esquina más baja y la más alta de toda ella, y lo que colocaría en el chunk: `blocks`, `data` y `entities` como los tiene `feature_look`.
 
 ## data_upgrade
 

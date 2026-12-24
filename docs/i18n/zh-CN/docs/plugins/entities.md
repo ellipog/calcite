@@ -223,6 +223,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `active` | 对 `player-idle-timeout` 而言，算作玩家做了某事。 | |
 | `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。 | `pos`。 |
 | `view_distance` | 设置发送给玩家的区块距离，最多为服务器发送的距离。 | `chunks`，为 0 时与服务器相同。 |
+| `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
 | `save` | 立即保存玩家。 | |
 | `commands` | 重新向玩家发送命令。 | |
 | `hide` | 对玩家隐藏或显示另一名玩家或实体。这会持续到插件离开，或被隐藏者离开或被卸载。在 `by` 中给出名称时，算作该名称的插件所为，你的插件离开后仍然有效。给出 `changed`，即玩家看到的内容是否因此改变。 | `uuid`、`on`，以及可选的 `by`。 |
@@ -300,7 +301,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 适用于 | 词 |
 | --- | --- |
-| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值。 |
+| 玩家 | `ticks`，玩家在此的时间。`exp_ticks`，多久之后才能再次捡起经验。`affects_spawning`，设为 0 时不会因他们而生成任何东西。`flying_fall_damage`，设为 1 时即使能飞行也会受到摔落伤害，插件设置之前为 -1。`floating_ticks`，在空中悬停的时间，过久会被断开。只读：`view_chunks`，由 `view_distance` 设置的值；以及 `simulation_chunks`，由 `simulation_distance` 设置的值。 |
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。`exempt`，对其 `collides` 相反的实体的 UUID 列表。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 |
 | 玩家、生物、盔甲架 | `collides`，为 0 时其他实体不会推动它，弹射物也会穿过它。`most_no_damage_ticks`，受击后 `no_damage_ticks` 的起始值，通常为 20。`pose_locked` 和 `freeze_locked`，为 1 时保持它的姿势或冰冻程度不变。只写：`stance`，姿势的编号。只读：`slots`，它现在能使用的装备槽位之和：主手 1、副手 2、脚 4、腿 8、胸 16、头 32、身体 64、鞍 128。 |
