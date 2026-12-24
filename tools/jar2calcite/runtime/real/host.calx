@@ -1,6 +1,6 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
@@ -8,7 +8,7 @@ import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
 import jrt.outside.{Abilities, Border, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, Shown, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
 import jrt.packet_host.{PacketHost}
-import jrt.bodies.{Unborn, Waiting}
+import jrt.bodies.{Unborn, Waiting, tag_uuid}
 import jrt.waits.{HttpAnswer, HttpAsk, HttpFailure, HttpHeader, HttpResult}
 import jrt.wire.{component_bytes}
 import std.nbt.{Tag}
@@ -377,7 +377,7 @@ impl Host {
         return if let ok(now) = self.ctx().server_tick() { now } else { 0 }
     }
 
-    /// Makes one of the server's virtual boss bars, sidebars, teams or lists, by a name of the library's
+    /// Makes one of the server's virtual boss bars, sidebars, teams, lists or borders, by a name of the library's
     /// own, or changes it, or takes it away for `none`.
     pub fn hud(mut self, key: String, spec: Tag?) {
         let had = self.huds.get(key)
@@ -393,7 +393,12 @@ impl Host {
             _ = self.did("changing what's shown", code)
             return
         }
-        let kind = if key.starts_with("bar ") { VIRTUAL_KIND_BOSS_BAR } else if key.starts_with("tab ") { VIRTUAL_KIND_TAB_LIST } else { VIRTUAL_KIND_SCOREBOARD }
+        let kind = match key[..key.find(" ") ?? key.len()] {
+            "bar" => VIRTUAL_KIND_BOSS_BAR,
+            "tab" => VIRTUAL_KIND_TAB_LIST,
+            "border" => VIRTUAL_KIND_WORLD_BORDER,
+            _ => VIRTUAL_KIND_SCOREBOARD,
+        }
         var raw: u64 = 0
         let code = abi.virtual_create(self.token, kind, to_bytes(to), mut raw)
         if self.did("something to show", code) {
@@ -1386,6 +1391,73 @@ impl Host {
         let Byte(placed) = all.find("placed") else return none
         let IntArray(blocks) = all.find("blocks") else return none
         return if placed != 0 { some(blocks.copy()) } else { none }
+    }
+
+    /// A structure template as its file has it: one of the game's, a data pack's or the world's `generated`
+    /// folder. `none` where there isn't one.
+    pub fn template_read(self, name: String) -> Tag? {
+        let ok(bytes) = self.ctx().template_read(name) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        return some(tag)
+    }
+
+    /// What a template would set at a place, as the function `template_look` has it, or `none` for one that
+    /// makes no sense.
+    pub fn template_look(self, id: String, template: Tag) -> Tag? {
+        let w = self.world(id) else return none
+        let ok(bytes) = self.ctx().template_look(w, to_bytes(template)) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        return some(tag)
+    }
+
+    /// What a loot table gives, as the function `loot_look` has it.
+    pub fn loot_look(self, id: String, roll: Tag) -> Tag? {
+        let w = self.world(id) else return none
+        let Compound(given) = roll else return none
+        var ask: LinkedMap<String, Tag> = LinkedMap()
+        for (name, t) in given {
+            // The entities by their handles, and none that's gone.
+            if name == "this" or name == "killer" {
+                let who = tag_uuid(t) else continue
+                let ok(e) = self.ctx().entity_by_uuid(theirs(who)) else continue
+                ask.insert(name.copy(), Tag.Long(i64.wrap(e.raw)))
+            } else {
+                ask.insert(name.copy(), t.copy())
+            }
+        }
+        let ok(bytes) = self.ctx().loot_look(w, to_bytes(Tag.Compound(ask))) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        return some(tag)
+    }
+
+    /// A map: its `view` or its `picture`, as the function `map_look` has them.
+    pub fn map_look(self, map: i32, part: String) -> Tag? {
+        let ok(bytes) = self.ctx().map_look(map, part) else return none
+        let ok(tag) = from_bytes(bytes) else return none
+        return some(tag)
+    }
+
+    /// Makes or changes a map, as the function `map_change` has it. Gives the map's number.
+    pub fn map_change(mut self, act: Tag) -> i32? {
+        let Compound(given) = act else return none
+        var ask = given.copy()
+        // The world by its handle.
+        if let id = (act.get("world") ?? Tag.End).as_str() {
+            let w = self.world(id) else return none
+            ask.insert("world", Tag.Long(i64.wrap(w.raw)))
+        }
+        var status = 0
+        let bytes = match self.ctx().map_change(to_bytes(Tag.Compound(ask))) {
+            ok(given_back) => given_back,
+            err(e) => {
+                status = e.code
+                []
+            },
+        }
+        if not self.did("a map's change", status) { return none }
+        let ok(tag) = from_bytes(bytes) else return none
+        let n = (tag.get("map") ?? Tag.End).as_int() else return none
+        return some(i32.wrap(n))
     }
 
     pub fn world_sound(mut self, id: String, sound: String, category: String, at: (f64, f64, f64), volume: f32, pitch: f32) {

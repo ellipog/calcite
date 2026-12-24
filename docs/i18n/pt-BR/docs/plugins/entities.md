@@ -227,6 +227,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | `show_tile` | Outros dados em uma entidade de bloco. | `pos`, `type` e `data`. |
 | `show_crack` | Um bloco sendo quebrado. | `pos`, `id`, um número para cada bloco mostrado, e `stage`, de 0 a 9. |
 | `show_level_event` | Um evento de nível. | `pos`, `event` e `data`, ou `record`, o item do disco cuja música um evento usa. |
+| `show_map` | O que está em um mapa. | `map`, `scale`, `locked`, `icons`, cada um com `type`, `x`, `y`, `rotation` e talvez `name`, e `x`, `y`, `width`, `height` e `colors`, a parte da imagem que muda. |
 | `show_experience` | Outra barra de experiência. | `progress`, `level` e `total`. |
 | `show_health` | Outros corações e outra comida, ou os dele de novo. | `health`, `food` e `saturation`. |
 | `health_scale` | A vida cheia como tantos pontos, dois por coração, até ele sair. | `scale` e `on`. |

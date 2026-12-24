@@ -1,0 +1,147 @@
+/// Structure templates as plugins hand them over and get them back (CAL-2839): what `template_look`
+/// is asked to try, and what trying it came to.
+module server.plugin_templates
+
+import nbt.tag.{Tag}
+import worldgen.facts.{Facts}
+import worldgen.generator.{PlaceBack, TemplatePlacement}
+import worldgen.region.{Placing}
+import worldgen.template.{Bounds, CLOCKWISE_180, CLOCKWISE_90, COUNTERCLOCKWISE_90, EntityInfo, FRONT_BACK, LEFT_RIGHT, MIRROR_NONE, ROTATION_NONE, Template, template_from}
+
+/// The most blocks a template of a plugin's can have in a direction, twice a structure block's.
+const MOST: i32 = 96
+
+/// The template `given` holds, turned and mirrored as it says, and where it goes. None where that
+/// doesn't make sense.
+pub fn template_asked(f: Facts, given: JavaHashMap<String, Tag>) -> (TemplatePlacement, (i32, i32, i32))? {
+    let Tag.IntArray(at) = given.find("pos") else return none
+    let made = template_in(f, given) else return none
+    if at.len() != 3 { return none }
+    let turn = match word(given, "rotation") {
+        "" | "none" => ROTATION_NONE,
+        "clockwise_90" => CLOCKWISE_90,
+        "180" => CLOCKWISE_180,
+        "counterclockwise_90" => COUNTERCLOCKWISE_90,
+        _ => return none,
+    }
+    let flip = match word(given, "mirror") {
+        "" | "none" => MIRROR_NONE,
+        "left_right" => LEFT_RIGHT,
+        "front_back" => FRONT_BACK,
+        _ => return none,
+    }
+    var kept: f32 = 1.0
+    if let part = given.find("integrity") {
+        kept = part.number_float() ?? -1.0f32
+        if not (kept >= 0.0f32 and kept <= 1.0f32) { return none }
+    }
+    var seed: i64 = 0
+    if let start = given.find("seed") { seed = start.number_long() ?? 0 }
+    var takes_entities = true
+    if let flag = given.find("with_entities") { takes_entities = flag.number_bool() ?? true }
+    let what = TemplatePlacement {
+        id: String("minecraft:of_a_plugin"),
+        mirror: flip,
+        rotation: turn,
+        integrity: kept,
+        seed: seed,
+        millis: 0,
+        strict: false,
+        ignore_entities: not takes_entities,
+        made: some(Shared(made)),
+        one_random: true,
+    }
+    return some((what, (at[0], at[1], at[2])))
+}
+
+fn word(given: JavaHashMap<String, Tag>, name: str) -> String {
+    if let Tag.Str(text) = given.find(name) { return text.copy() }
+    return String()
+}
+
+// Its blocks, one after the other by X, then Z, then Y, and the data and entities among them.
+fn template_in(f: Facts, given: JavaHashMap<String, Tag>) -> Template? {
+    let Tag.IntArray(size) = given.find("size") else return none
+    let Tag.IntArray(states) = given.find("states") else return none
+    if size.len() != 3 { return none }
+    let (sx, sy, sz) = (size[0], size[1], size[2])
+    if sx < 0 or sy < 0 or sz < 0 or sx > MOST or sy > MOST or sz > MOST { return none }
+    if states.len() != usize.wrap(sx * sy * sz) { return none }
+    var datas = Map<i32, JavaHashMap<String, Tag>>()
+    if let Tag.List(all) = given.find("data") {
+        for one in all {
+            let Tag.Compound(held) = one else return none
+            let place = held.find("at") else return none
+            let Tag.Compound(data) = held.find("data") else return none
+            datas.insert(place.number_int() ?? -1, data.copy())
+        }
+    }
+    var blocks = List<(i32, i32, i32, u32, JavaHashMap<String, Tag>?)>()
+    for (i, state) in states.enumerate() {
+        if state < 0 { continue }
+        if u32.wrap(state) >= f.codec.total() { return none }
+        let n = i32.wrap(i)
+        let data: JavaHashMap<String, Tag>? = if let d = datas.find(n) { some(d.copy()) } else { none }
+        blocks.push((n % sx, n / (sx * sz), n / sx % sz, u32.wrap(state), data))
+    }
+    var entities = List<EntityInfo>()
+    if let Tag.List(all) = given.find("entities") {
+        for one in all {
+            let Tag.Compound(held) = one else return none
+            let Tag.List(pos) = held.find("pos") else return none
+            let Tag.IntArray(block) = held.find("block") else return none
+            let Tag.Compound(data) = held.find("data") else return none
+            if pos.len() != 3 or block.len() != 3 { return none }
+            let x = pos[0].number_double() else return none
+            let y = pos[1].number_double() else return none
+            let z = pos[2].number_double() else return none
+            entities.push(EntityInfo { x: x, y: y, z: z, bx: block[0], by: block[1], bz: block[2], nbt: data.copy() })
+        }
+    }
+    return some(template_from(f, (sx, sy, sz), blocks, entities, String("?")))
+}
+
+/// What placing a template came to: whether it placed, where its box starts and how large that is, the
+/// state each block of it would have in the end, -1 where it leaves it as it is, those `beside` it that
+/// change with it, the `data` of its block entities, its `entities`, and the `random` it ended with.
+pub fn template_tried(back: PlaceBack, covers: Bounds) -> JavaHashMap<String, Tag> {
+    let (wide, high, deep) = (covers.max_x - covers.min_x + 1, covers.max_y - covers.min_y + 1, covers.max_z - covers.min_z + 1)
+    var states: List<i32> = []
+    for _ in 0..wide.max(0) * high.max(0) * deep.max(0) { states.push(-1) }
+    var beside = Map<(i32, i32, i32), i32>()
+    var data = Map<(i32, i32, i32), Tag>()
+    var entities = List<Tag>()
+    for step in back.done {
+        match step {
+            Placing.Set(x, y, z, state, _) => {
+                if covers.inside(x, y, z) {
+                    states[usize.wrap(((y - covers.min_y) * deep + z - covers.min_z) * wide + x - covers.min_x)] = i32.wrap(state)
+                } else {
+                    beside.insert((x, y, z), i32.wrap(state))
+                }
+            },
+            Placing.Loaded(x, y, z, tag) => data.insert((x, y, z), tag.copy()),
+            Placing.Entity(tag, _, _, _) => entities.push(tag.copy()),
+            _ => {},
+        }
+    }
+    var out = JavaHashMap<String, Tag>()
+    out.insert("placed", Tag.Byte(if back.placed { 1 } else { 0 }))
+    out.insert("from", Tag.IntArray([covers.min_x, covers.min_y, covers.min_z]))
+    out.insert("size", Tag.IntArray([wide, high, deep]))
+    out.insert("states", Tag.IntArray(states))
+    var others = List<i32>()
+    for ((x, y, z), state) in beside { others.extend([x, y, z, state]) }
+    out.insert("beside", Tag.IntArray(others))
+    var held = List<Tag>()
+    for ((x, y, z), tag) in data {
+        var one = JavaHashMap<String, Tag>()
+        one.insert("pos", Tag.IntArray([x, y, z]))
+        one.insert("data", tag.copy())
+        held.push(Tag.Compound(one))
+    }
+    out.insert("data", Tag.List(held))
+    out.insert("entities", Tag.List(entities))
+    out.insert("random", Tag.Long(back.random_after))
+    return out
+}
