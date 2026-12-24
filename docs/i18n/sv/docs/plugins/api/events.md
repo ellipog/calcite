@@ -3156,3 +3156,20 @@ En klient skickade det spelaren skrev i redigeraren för en skylt. Den utlöses 
 | `pos` | `block_pos` | nej | Var skylten är, enligt klienten. |
 | `front` | `bool` | nej | Om det är skyltens framsida. |
 | `lines` | `nbt` | nej | `lines`, de fyra raderna uppifrån, var och en en textkomponent som NBT. |
+
+## brew_mix
+
+Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fick med `calcite:asks`. Ett svar gäller den sortens stapel i det stället i en sekund.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Bryggstället. |
+| `mix` | `str` | nej | Blandningens ID. Låt andra plugins blandningar vara. |
+| `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
+| `item` | `item` | nej | Stapeln. |
+| `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |

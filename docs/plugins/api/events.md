@@ -3156,3 +3156,20 @@ A client sent what its player wrote in a sign's editor. This is fired before any
 | `pos` | `block_pos` | no | Where the sign is, as their client says. |
 | `front` | `bool` | no | Whether it's the sign's front. |
 | `lines` | `nbt` | no | `lines`, the four lines from the top, each a text component as NBT. |
+
+## brew_mix
+
+Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `mix` | `str` | no | The mix's ID. Leave out those of other plugins. |
+| `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
+| `item` | `item` | no | The stack. |
+| `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |

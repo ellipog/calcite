@@ -8,15 +8,6 @@ import std.json.{Json, parse}
 // Plain components as JSON, and components as text with `§` codes, for the Bukkit methods that give a
 // String. `jrt.legacy` turns such text into components. The server has the words of what's translatable.
 
-struct Look {
-    color: String = ""
-    bold: bool = false
-    italic: bool = false
-    underlined: bool = false
-    strikethrough: bool = false
-    obfuscated: bool = false
-}
-
 const CODES: str = "0123456789abcdef"
 const COLORS: [str; 16] = [
     "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
@@ -38,11 +29,12 @@ pub fn red_component(text: String) -> String {
     return "\{\"text\":{quoted(text)},\"color\":\"red\"\}"
 }
 
-/// A component as text with `§` codes, as Bukkit's String getters give one.
+/// A component as text with `§` codes, as Bukkit's String getters give one. Each part has the codes of its own
+/// style alone, after a reset where one before it left any and it has no color.
 pub fn coded(vm: mut Vm, json: String) -> String {
     var out = Coded()
     if let ok(v) = parse(json) {
-        out.add(mut vm, v, Look())
+        out.add(mut vm, v)
     }
     return out.text
 }
@@ -53,18 +45,64 @@ pub fn coded_text(vm: mut Vm, json: String) -> Ref {
     return vm.new_text(text)
 }
 
-/// A component as text without any codes.
+/// A component as text without any codes but those it's written with.
 pub fn plain(vm: mut Vm, json: String) -> String {
-    let text = coded(mut vm, json)
     var out = String()
-    var skip = false
-    for r in text.runes() {
-        if skip {
-            skip = false
-        } else if r == '§' {
-            skip = true
-        } else {
-            out.push(r)
+    if let ok(v) = parse(json) {
+        say(mut vm, v, mut out)
+    }
+    return out
+}
+
+// What a component says, with all that's in it.
+fn say(vm: mut Vm, v: Json, out: mut String) {
+    if let Array(all) = v {
+        for x in all {
+            say(mut vm, x, mut out)
+        }
+        return
+    }
+    if let s = words_of(mut vm, v) {
+        out.push_str(s)
+    }
+    if let Array(more) = v.get("extra") ?? Json.Null {
+        for x in more {
+            say(mut vm, x, mut out)
+        }
+    }
+}
+
+// What a component says itself, or none where that's an empty text.
+fn words_of(vm: mut Vm, v: Json) -> String? {
+    if v == Json.Null {
+        return none
+    }
+    if let s = v.as_str() {
+        return if s.is_empty() { none } else { some(s) }
+    }
+    let Object(_) = v else return some("{v}")
+    if let text = v.get("text") {
+        let s = text.as_str() ?? ""
+        return if s.is_empty() { none } else { some(s) }
+    }
+    if let key = v.get("translate") {
+        let name = key.as_str() ?? ""
+        let shape = words_under(mut vm, name) ?? (v.get("fallback") ?? Json.Null).as_str() ?? name
+        return some(translated(mut vm, shape, v.get("with") ?? Json.Null))
+    }
+    return some((v.get("keybind") ?? v.get("selector") ?? Json.Null).as_str() ?? "")
+}
+
+// Puts what goes with a translation in its place, without its codes. With too little, it's as it was.
+fn translated(vm: mut Vm, shape: String, with: Json) -> String {
+    var out = String()
+    for piece in pieces(shape, false) {
+        match piece {
+            Text(t) => out.push_str(t),
+            Given(n) => {
+                let one = with.at(n) else return shape.copy()
+                say(mut vm, one, mut out)
+            },
         }
     }
     return out
@@ -72,72 +110,41 @@ pub fn plain(vm: mut Vm, json: String) -> String {
 
 struct Coded {
     text: String = ""
-    last: Look = Look()
+    /// Whether a code is still in force.
+    had: bool = false
 }
 
 impl Coded {
-    fn add(mut self, vm: mut Vm, v: Json, around: Look) {
-        match v {
-            Str(s) => self.write(s, around),
-            Array(all) => {
-                // The first is what the others go in.
-                let look = if all.is_empty() { around.copy() } else { look_of(all[0], around) }
-                for (i, x) in all.enumerate() {
-                    self.add(mut vm, x, if i == 0 { around.copy() } else { look.copy() })
-                }
-            },
-            Object(_) => {
-                let look = look_of(v, around)
-                if let text = v.get("text") {
-                    self.write(text.as_str() ?? "", look)
-                } else if let key = v.get("translate") {
-                    let name = key.as_str() ?? ""
-                    let shape = words_under(mut vm, name) ?? (v.get("fallback") ?? Json.Null).as_str() ?? name
-                    self.add_translated(mut vm, shape, v.get("with") ?? Json.Null, look)
-                } else if let key = v.get("keybind") {
-                    self.write(key.as_str() ?? "", look)
-                } else if let name = v.get("selector") {
-                    self.write(name.as_str() ?? "", look)
-                }
-                if let Array(more) = v.get("extra") ?? Json.Null {
-                    for x in more {
-                        self.add(mut vm, x, look)
-                    }
-                }
-            },
-            Null => {},
-            _ => self.write("{v}", around),
-        }
-    }
-
-    // Puts what goes with a translation in its place.
-    fn add_translated(mut self, vm: mut Vm, shape: String, with: Json, look: Look) {
-        for piece in pieces(shape, false) {
-            match piece {
-                Text(t) => self.write(t, look),
-                Given(n) => self.add(mut vm, with.at(n) ?? Json.Null, look),
+    fn add(mut self, vm: mut Vm, v: Json) {
+        if let Array(all) = v {
+            for x in all {
+                self.add(mut vm, x)
             }
-        }
-    }
-
-    fn write(mut self, s: String, look: Look) {
-        if s.is_empty() {
             return
         }
-        let had = self.last.copy()
-        let lost = (had.bold and not look.bold) or (had.italic and not look.italic) or (had.underlined and not look.underlined) or (had.strikethrough and not look.strikethrough) or (had.obfuscated and not look.obfuscated)
-        var from = had.copy()
-        if had.color != look.color or lost {
-            self.text.push_str(color_code(look.color))
-            from = Look()
+        let words = words_of(mut vm, v)
+        if let color = v.get("color") {
+            self.code(color_code(color.as_str() ?? ""))
+        } else if self.had and words != none {
+            self.text.push_str("§r")
+            self.had = false
         }
-        for (on, was, code) in [(look.obfuscated, from.obfuscated, "§k"), (look.bold, from.bold, "§l"), (look.strikethrough, from.strikethrough, "§m"), (look.underlined, from.underlined, "§n"), (look.italic, from.italic, "§o")] {
-            if on and not was {
-                self.text.push_str(code)
+        for (name, code) in [("bold", "§l"), ("italic", "§o"), ("underlined", "§n"), ("strikethrough", "§m"), ("obfuscated", "§k")] {
+            if (v.get(name) ?? Json.Null).as_bool() ?? false {
+                self.code(code)
             }
         }
-        self.text.push_str(s)
-        self.last = look.copy()
+        self.text.push_str(words ?? "")
+        if let Array(more) = v.get("extra") ?? Json.Null {
+            for x in more {
+                self.add(mut vm, x)
+            }
+        }
+    }
+
+    fn code(mut self, code: String) {
+        self.text.push_str(code)
+        self.had = true
     }
 }
 
@@ -158,19 +165,6 @@ fn color_code(color: String) -> String {
         }
     }
     return "§r"
-}
-
-fn look_of(v: Json, around: Look) -> Look {
-    var look = around.copy()
-    if let color = v.get("color") {
-        look.color = color.as_str() ?? ""
-    }
-    look.bold = (v.get("bold") ?? Json.Null).as_bool() ?? look.bold
-    look.italic = (v.get("italic") ?? Json.Null).as_bool() ?? look.italic
-    look.underlined = (v.get("underlined") ?? Json.Null).as_bool() ?? look.underlined
-    look.strikethrough = (v.get("strikethrough") ?? Json.Null).as_bool() ?? look.strikethrough
-    look.obfuscated = (v.get("obfuscated") ?? Json.Null).as_bool() ?? look.obfuscated
-    return look
 }
 
 fn lower(r: rune) -> rune {

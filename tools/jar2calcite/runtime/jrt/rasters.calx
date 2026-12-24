@@ -1,0 +1,885 @@
+module jrt.rasters
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, AWT_RECTANGLE, BYTE_ARRAY, COLOR_SPACE, COMPONENT_COLOR_MODEL, DATA_BUFFER_BYTE, DATA_BUFFER_INT, DIRECT_COLOR_MODEL, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_COLOR_MODEL, INT_ARRAY, WRITABLE_RASTER}
+import jrt.data.{Data}
+import jrt.images.{ACROSS, BYTES_ABGR, BYTES_BGR, FIRST, GRAY, HEIGHT, INDEXED, INT_ARGB, INT_BGR, INT_RGB, MODEL, PIXELS, RASTER, TYPE, WIDTH, cannot, check_place, is_solid, new_image, put_back, taken}
+import jrt.vm.{Vm}
+
+// The numbers behind a `BufferedImage`: its `Raster`, the `DataBuffer` that holds them, and the `ColorModel` that says
+// what they mean. A raster has the image's own array and the same places in it, so `jrt.images` reads both.
+
+/// How many numbers a pixel has: red, green and blue, then alpha, or the one of a gray or a palette's.
+fn bands(kind: i32) -> i32 {
+    return if is_solid(kind) { 3 } else if kind == INT_ARGB or kind == BYTES_ABGR { 4 } else { 1 }
+}
+
+// Where a band is in a color as `taken` gives it.
+fn shift_of(kind: i32, band: i32) -> u32 {
+    return if bands(kind) == 1 { 0 } else {
+        match band {
+            0 => 16,
+            1 => 8,
+            2 => 0,
+            _ => 24,
+        }
+    }
+}
+
+fn is_known(kind: i32) -> bool {
+    return [INT_RGB, INT_ARGB, INT_BGR, BYTES_BGR, BYTES_ABGR, GRAY, INDEXED].contains(kind)
+}
+
+fn new_raster(vm: mut Vm, w: i32, h: i32, kind: i32, array: Ref) -> Ref {
+    let made = vm.new_object(WRITABLE_RASTER)
+    new_image(mut vm, made, w, h, kind, array)
+    return made
+}
+
+//@ java/awt/image/BufferedImage.getRaster()Ljava/awt/image/WritableRaster;
+pub fn raster_of(vm: mut Vm, image: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(image, RASTER)
+    if had != NULL {
+        return had
+    }
+    let kind = vm.peek_i(image, TYPE)
+    let array = vm.peek_r(image, PIXELS)
+    if not is_known(kind) or (kind == INDEXED and vm.class_at(array) != BYTE_ARRAY) {
+        fail cannot(mut vm, "java/awt/image/BufferedImage.getRaster of an image of the type {kind}")
+    }
+    let a1 = vm.peek_i(image, WIDTH)
+    let a2 = vm.peek_i(image, HEIGHT)
+    let made = new_raster(mut vm, a1, a2, kind, array)
+    let its_first = vm.peek_i(image, FIRST)
+    vm.put_i(made, FIRST, its_first)
+    let its_across = vm.peek_i(image, ACROSS)
+    vm.put_i(made, ACROSS, its_across)
+    vm.put_r(image, RASTER, made)
+    return made
+}
+
+/// A raster of its own with the same numbers.
+//@ java/awt/image/BufferedImage.getData()Ljava/awt/image/Raster;
+pub fn raster_copy(vm: mut Vm, image: Ref) -> Ref ! Thrown {
+    let from = try raster_of(mut vm, image)
+    let a3 = vm.peek_i(from, WIDTH)
+    let a4 = vm.peek_i(from, HEIGHT)
+    let a5 = vm.peek_i(from, TYPE)
+    let made = try fresh(mut vm, a3, a4, a5)
+    let all = taken(vm, from, 0, 0, vm.peek_i(from, WIDTH), vm.peek_i(from, HEIGHT))
+    let a6 = vm.peek_i(from, WIDTH)
+    let a7 = vm.peek_i(from, HEIGHT)
+    put_back(mut vm, made, 0, 0, a6, a7, all)
+    return made
+}
+
+fn bytes_in(kind: i32) -> i32 {
+    return match kind {
+        BYTES_BGR => 3,
+        BYTES_ABGR => 4,
+        GRAY | INDEXED => 1,
+        _ => 0,
+    }
+}
+
+// An empty raster of a kind.
+fn fresh(vm: mut Vm, w: i32, h: i32, kind: i32) -> Ref ! Thrown {
+    if w <= 0 or h <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) must be > 0")
+    }
+    let each = bytes_in(kind)
+    if i64(w) * i64(h) * i64(each.max(1)) > i64(i32.MAX) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) are too large")
+    }
+    let array = if each == 0 { try vm.new_ints(INT_ARRAY, w * h) } else { try vm.new_bytes(BYTE_ARRAY, w * h * each) }
+    return new_raster(mut vm, w, h, kind, array)
+}
+
+//@ java/awt/image/Raster.createCompatibleWritableRaster(II)Ljava/awt/image/WritableRaster;
+pub fn raster_like(vm: mut Vm, this: Ref, w: i32, h: i32) -> Ref ! Thrown {
+    let a1 = try vm.get_i(this, TYPE)
+    return try fresh(mut vm, w, h, a1)
+}
+
+//@ java/awt/image/Raster.createCompatibleWritableRaster()Ljava/awt/image/WritableRaster;
+pub fn raster_like_whole(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let w = try vm.get_i(this, WIDTH)
+    let a2 = vm.peek_i(this, HEIGHT)
+    let a3 = vm.peek_i(this, TYPE)
+    return try fresh(mut vm, w, a2, a3)
+}
+
+// The numbers an `int[]` holds.
+fn ints_in(vm: Vm, array: Ref) -> List<i32> ! Thrown {
+    try vm.not_null(array)
+    if let Ints(xs) = vm.objects[array.page()].value[array.slot()].data {
+        return xs.copy()
+    }
+    fail Thrown.BadCast(vm.class_at(array), INT_ARRAY)
+}
+
+/// Of a buffer whose bytes are a palette's places or grays, or colors the way `BufferedImage` has them.
+//@ java/awt/image/Raster.createInterleavedRaster(Ljava/awt/image/DataBuffer;IIII[ILjava/awt/Point;)Ljava/awt/image/WritableRaster;
+pub fn interleaved(vm: mut Vm, buffer: Ref, w: i32, h: i32, scan: i32, each: i32, offsets: Ref, _at: Ref) -> Ref ! Thrown {
+    try vm.not_null(buffer)
+    let places = try ints_in(vm, offsets)
+    let kind = if places == [0] and each == 1 { INDEXED } else if places == [2, 1, 0] and each == 3 { BYTES_BGR } else if places == [3, 2, 1, 0] and each == 4 { BYTES_ABGR } else { 0 }
+    if kind == 0 or vm.class_at(buffer) != DATA_BUFFER_BYTE or scan % each != 0 {
+        fail cannot(mut vm, "java/awt/image/Raster.createInterleavedRaster with its bands at {places}, {each} apart")
+    }
+    let array = vm.peek_r(buffer, 0)
+    let made = try over(mut vm, array, w, h, kind, scan / each, i64(scan) * i64(h - 1) + i64(w) * i64(each))
+    return made
+}
+
+// A raster on an array that's there, if it has room for it.
+fn over(vm: mut Vm, array: Ref, w: i32, h: i32, kind: i32, across: i32, needs: i64) -> Ref ! Thrown {
+    if w <= 0 or h <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) must be > 0")
+    }
+    if i64(try vm.array_length(array)) < needs {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Data array too small (should be > {needs - 1})")
+    }
+    let made = new_raster(mut vm, w, h, kind, array)
+    vm.put_i(made, ACROSS, across)
+    return made
+}
+
+//@ java/awt/image/Raster.createPackedRaster(Ljava/awt/image/DataBuffer;III[ILjava/awt/Point;)Ljava/awt/image/WritableRaster;
+pub fn packed(vm: mut Vm, buffer: Ref, w: i32, h: i32, scan: i32, masks: Ref, _at: Ref) -> Ref ! Thrown {
+    try vm.not_null(buffer)
+    let bits = try ints_in(vm, masks)
+    let kind = if bits == [0xff0000, 0xff00, 0xff] { INT_RGB } else if bits == [0xff0000, 0xff00, 0xff, i32.wrap(0xff000000u32)] { INT_ARGB } else if bits == [0xff, 0xff00, 0xff0000] { INT_BGR } else { 0 }
+    if kind == 0 or vm.class_at(buffer) != DATA_BUFFER_INT {
+        fail cannot(mut vm, "java/awt/image/Raster.createPackedRaster with the masks {bits}")
+    }
+    let array = vm.peek_r(buffer, 0)
+    return try over(mut vm, array, w, h, kind, scan, i64(scan) * i64(h - 1) + i64(w))
+}
+
+//@ java/awt/image/Raster.getWidth()I
+pub fn raster_width(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, WIDTH)
+}
+
+//@ java/awt/image/Raster.getHeight()I
+pub fn raster_height(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, HEIGHT)
+}
+
+//@ java/awt/image/Raster.getMinX()I
+//@ java/awt/image/Raster.getMinY()I
+//@ java/awt/image/BufferedImage.getMinX()I
+//@ java/awt/image/BufferedImage.getMinY()I
+pub fn at_zero(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}
+
+/// None is part of another here that a plugin could go up to.
+//@ java/awt/image/Raster.getParent()Ljava/awt/image/Raster;
+pub fn no_parent(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+//@ java/awt/image/Raster.getBounds()Ljava/awt/Rectangle;
+pub fn raster_bounds(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let w = try vm.get_i(this, WIDTH)
+    let made = vm.new_object(AWT_RECTANGLE)
+    vm.put_i(made, 2, w)
+    let its_height = vm.peek_i(this, HEIGHT)
+    vm.put_i(made, 3, its_height)
+    return made
+}
+
+//@ java/awt/image/Raster.getNumBands()I
+pub fn band_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return bands(try vm.get_i(this, TYPE))
+}
+
+//@ java/awt/image/Raster.getNumDataElements()I
+pub fn element_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return bytes_in(try vm.get_i(this, TYPE)).max(1)
+}
+
+//@ java/awt/image/Raster.getTransferType()I
+pub fn transfer_type(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if bytes_in(try vm.get_i(this, TYPE)) == 0 { TYPE_INT } else { TYPE_BYTE }
+}
+
+// Numbers in and out.
+
+fn check_part(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) ! Thrown {
+    let across = i64(try vm.get_i(this, WIDTH))
+    if w < 0 or h < 0 or x < 0 or y < 0 or i64(x) + i64(w) > across or i64(y) + i64(h) > i64(vm.peek_i(this, HEIGHT)) {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Coordinate out of bounds!")
+    }
+}
+
+fn check_band(vm: Vm, this: Ref, band: i32) ! Thrown {
+    let count = bands(try vm.get_i(this, TYPE))
+    if band < 0 or band >= count {
+        fail Thrown.Bounds(band, count)
+    }
+}
+
+// Where what's asked for goes: the array that's given if it has room, or one of its own if there's none.
+fn room(vm: mut Vm, given: Ref, count: usize) -> Ref ! Thrown {
+    if given == NULL {
+        return try vm.new_ints(INT_ARRAY, i32.wrap(count))
+    }
+    let has = try vm.array_length(given)
+    if usize.wrap(has) < count {
+        fail Thrown.Bounds(has, has)
+    }
+    return given
+}
+
+fn fill_ints(vm: mut Vm, to: Ref, numbers: List<i32>) ! Thrown {
+    for (i, v) in numbers.enumerate() {
+        try vm.store_i(to, i32.wrap(i), v)
+    }
+}
+
+//@ java/awt/image/Raster.getSample(III)I
+pub fn get_sample(vm: mut Vm, this: Ref, x: i32, y: i32, band: i32) -> i32 ! Thrown {
+    try check_place(mut vm, this, x, y)
+    try check_band(vm, this, band)
+    let v = taken(vm, this, x, y, 1, 1)[0]
+    return (v >> shift_of(vm.peek_i(this, TYPE), band)) & 0xff
+}
+
+//@ java/awt/image/WritableRaster.setSample(IIII)V
+pub fn set_sample(vm: mut Vm, this: Ref, x: i32, y: i32, band: i32, v: i32) ! Thrown {
+    try check_place(mut vm, this, x, y)
+    try check_band(vm, this, band)
+    let shift = shift_of(vm.peek_i(this, TYPE), band)
+    let had = taken(vm, this, x, y, 1, 1)[0]
+    put_back(mut vm, this, x, y, 1, 1, [(had & ~(0xff << shift)) | ((v & 0xff) << shift)])
+}
+
+//@ java/awt/image/Raster.getSamples(IIIII[I)[I
+pub fn get_samples(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, band: i32, to: Ref) -> Ref ! Thrown {
+    try check_part(mut vm, this, x, y, w, h)
+    try check_band(vm, this, band)
+    let shift = shift_of(vm.peek_i(this, TYPE), band)
+    let all = taken(vm, this, x, y, w, h).map(|v| (v >> shift) & 0xff)
+    let out = try room(mut vm, to, all.len())
+    try fill_ints(mut vm, out, all)
+    return out
+}
+
+//@ java/awt/image/WritableRaster.setSamples(IIIII[I)V
+pub fn set_samples(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, band: i32, from: Ref) ! Thrown {
+    try check_part(mut vm, this, x, y, w, h)
+    try check_band(vm, this, band)
+    let shift = shift_of(vm.peek_i(this, TYPE), band)
+    let given = try ints_in(vm, from)
+    var all = taken(vm, this, x, y, w, h)
+    if given.len() < all.len() {
+        fail Thrown.Bounds(i32.wrap(given.len()), i32.wrap(given.len()))
+    }
+    for i in 0..all.len() {
+        all[i] = (all[i] & ~(0xff << shift)) | ((given[i] & 0xff) << shift)
+    }
+    put_back(mut vm, this, x, y, w, h, all)
+}
+
+//@ java/awt/image/Raster.getPixels(IIII[I)[I
+pub fn get_pixels(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, to: Ref) -> Ref ! Thrown {
+    try check_part(mut vm, this, x, y, w, h)
+    let kind = vm.peek_i(this, TYPE)
+    var all: List<i32> = []
+    for v in taken(vm, this, x, y, w, h) {
+        for band in 0..bands(kind) {
+            all.push((v >> shift_of(kind, band)) & 0xff)
+        }
+    }
+    let out = try room(mut vm, to, all.len())
+    try fill_ints(mut vm, out, all)
+    return out
+}
+
+//@ java/awt/image/WritableRaster.setPixels(IIII[I)V
+pub fn set_pixels(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, from: Ref) ! Thrown {
+    try check_part(mut vm, this, x, y, w, h)
+    let kind = vm.peek_i(this, TYPE)
+    let given = try ints_in(vm, from)
+    let count = usize.wrap(bands(kind))
+    let pixels = usize.wrap(w) * usize.wrap(h)
+    if given.len() < pixels * count {
+        fail Thrown.Bounds(i32.wrap(given.len()), i32.wrap(given.len()))
+    }
+    var all: List<i32> = []
+    for i in 0..pixels {
+        var v: i32 = 0
+        for band in 0..count {
+            v = v | ((given[i * count + band] & 0xff) << shift_of(kind, i32.wrap(band)))
+        }
+        all.push(v)
+    }
+    put_back(mut vm, this, x, y, w, h, all)
+}
+
+//@ java/awt/image/Raster.getPixel(II[I)[I
+pub fn get_pixel(vm: mut Vm, this: Ref, x: i32, y: i32, to: Ref) -> Ref ! Thrown {
+    return try get_pixels(mut vm, this, x, y, 1, 1, to)
+}
+
+//@ java/awt/image/WritableRaster.setPixel(II[I)V
+pub fn set_pixel(vm: mut Vm, this: Ref, x: i32, y: i32, from: Ref) ! Thrown {
+    try set_pixels(mut vm, this, x, y, 1, 1, from)
+}
+
+/// The numbers as they are in the array: one of an `int[]` for a pixel, or a byte for each of its bands.
+//@ java/awt/image/Raster.getDataElements(IIIILjava/lang/Object;)Ljava/lang/Object;
+pub fn get_elements(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, to: Ref) -> Ref ! Thrown {
+    try check_part(mut vm, this, x, y, w, h)
+    let kind = vm.peek_i(this, TYPE)
+    let colors = taken(vm, this, x, y, w, h)
+    if bytes_in(kind) == 0 {
+        let out = try room(mut vm, to, colors.len())
+        try fill_ints(mut vm, out, colors.map(|v| raw(kind, v)))
+        return out
+    }
+    let count = usize.wrap(bytes_in(kind))
+    var out = to
+    if out == NULL {
+        out = try vm.new_bytes(BYTE_ARRAY, i32.wrap(colors.len() * count))
+    }
+    if vm.class_at(out) != BYTE_ARRAY {
+        fail Thrown.BadCast(vm.class_at(out), BYTE_ARRAY)
+    }
+    for (i, v) in colors.enumerate() {
+        for band in 0..count {
+            try vm.store_b(out, i32.wrap(i * count + band), i32(i8.wrap(v >> shift_of(kind, i32.wrap(band)))))
+        }
+    }
+    return out
+}
+
+// A color as an `int[]` has it, and back.
+fn raw(kind: i32, v: i32) -> i32 {
+    return match kind {
+        INT_RGB => v & 0xffffff,
+        INT_BGR => ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff),
+        _ => v,
+    }
+}
+
+//@ java/awt/image/WritableRaster.setDataElements(IIIILjava/lang/Object;)V
+pub fn set_elements(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, from: Ref) ! Thrown {
+    try check_part(mut vm, this, x, y, w, h)
+    try vm.not_null(from)
+    let kind = vm.peek_i(this, TYPE)
+    let pixels = usize.wrap(w) * usize.wrap(h)
+    var all: List<i32> = []
+    if bytes_in(kind) == 0 {
+        let given = try ints_in(vm, from)
+        if given.len() < pixels {
+            fail Thrown.Bounds(i32.wrap(given.len()), i32.wrap(given.len()))
+        }
+        for i in 0..pixels {
+            all.push(raw(kind, given[i]))
+        }
+    } else {
+        if vm.class_at(from) != BYTE_ARRAY {
+            fail Thrown.BadCast(vm.class_at(from), BYTE_ARRAY)
+        }
+        let given = try byte_array(vm, from)
+        let count = usize.wrap(bytes_in(kind))
+        if given.len() < pixels * count {
+            fail Thrown.Bounds(i32.wrap(given.len()), i32.wrap(given.len()))
+        }
+        for i in 0..pixels {
+            var v: i32 = 0
+            for band in 0..count {
+                v = v | (i32(given[i * count + band]) << shift_of(kind, i32.wrap(band)))
+            }
+            all.push(v)
+        }
+    }
+    put_back(mut vm, this, x, y, w, h, all)
+}
+
+//@ java/awt/image/Raster.getDataElements(IILjava/lang/Object;)Ljava/lang/Object;
+pub fn get_element(vm: mut Vm, this: Ref, x: i32, y: i32, to: Ref) -> Ref ! Thrown {
+    return try get_elements(mut vm, this, x, y, 1, 1, to)
+}
+
+//@ java/awt/image/WritableRaster.setDataElements(IILjava/lang/Object;)V
+pub fn set_element(vm: mut Vm, this: Ref, x: i32, y: i32, from: Ref) ! Thrown {
+    try set_elements(mut vm, this, x, y, 1, 1, from)
+}
+
+/// What of the other raster is in this one, with its corner at `x` and `y`.
+//@ java/awt/image/WritableRaster.setRect(IILjava/awt/image/Raster;)V
+pub fn set_rect(vm: mut Vm, this: Ref, x: i32, y: i32, from: Ref) ! Thrown {
+    let (across, down) = (try vm.get_i(this, WIDTH), vm.peek_i(this, HEIGHT))
+    let (w, h) = (try vm.get_i(from, WIDTH), vm.peek_i(from, HEIGHT))
+    let (left, top) = (0.max(x), 0.max(y))
+    let (wide, high) = (across.min(x.saturating_add(w)) - left, down.min(y.saturating_add(h)) - top)
+    if wide > 0 and high > 0 {
+        let part = taken(vm, from, left - x, top - y, wide, high)
+        put_back(mut vm, this, left, top, wide, high, part)
+    }
+}
+
+//@ java/awt/image/WritableRaster.setRect(Ljava/awt/image/Raster;)V
+//@ java/awt/image/BufferedImage.setData(Ljava/awt/image/Raster;)V
+pub fn set_whole(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    try set_rect(mut vm, this, 0, 0, from)
+}
+
+// `DataBuffer`. refs: its array.
+
+const TYPE_BYTE: i32 = 0
+const TYPE_INT: i32 = 3
+
+/// The array itself, so what a plugin changes in it is in the picture.
+//@ java/awt/image/Raster.getDataBuffer()Ljava/awt/image/DataBuffer;
+pub fn buffer_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, RASTER)
+    if had != NULL {
+        return had
+    }
+    let array = vm.peek_r(this, PIXELS)
+    let class = if vm.class_at(array) == BYTE_ARRAY { DATA_BUFFER_BYTE } else { DATA_BUFFER_INT }
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, array)
+    vm.put_r(this, RASTER, made)
+    return made
+}
+
+//@ java/awt/image/DataBufferInt.<init>(I)V
+pub fn buffer_init_ints(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    let array = try vm.new_ints(INT_ARRAY, size)
+    vm.put_r(this, 0, array)
+}
+
+//@ java/awt/image/DataBufferByte.<init>(I)V
+pub fn buffer_init_bytes(vm: mut Vm, this: Ref, size: i32) ! Thrown {
+    let array = try vm.new_bytes(BYTE_ARRAY, size)
+    vm.put_r(this, 0, array)
+}
+
+//@ java/awt/image/DataBufferInt.<init>([II)V
+//@ java/awt/image/DataBufferByte.<init>([BI)V
+pub fn buffer_init_over(vm: mut Vm, this: Ref, array: Ref, size: i32) ! Thrown {
+    let has = try vm.array_length(array)
+    if size < 0 or size > has {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Bad size : {size}")
+    }
+    vm.put_r(this, 0, array)
+}
+
+//@ java/awt/image/DataBufferInt.getData()[I
+//@ java/awt/image/DataBufferByte.getData()[B
+pub fn buffer_array(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/awt/image/DataBufferInt.getData(I)[I
+//@ java/awt/image/DataBufferByte.getData(I)[B
+pub fn buffer_bank(vm: Vm, this: Ref, bank: i32) -> Ref ! Thrown {
+    if bank != 0 {
+        fail Thrown.Bounds(bank, 1)
+    }
+    return try vm.get_r(this, 0)
+}
+
+//@ java/awt/image/DataBuffer.getSize()I
+pub fn buffer_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.array_length(try vm.get_r(this, 0))
+}
+
+//@ java/awt/image/DataBuffer.getNumBanks()I
+pub fn buffer_banks(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 1
+}
+
+//@ java/awt/image/DataBuffer.getOffset()I
+pub fn buffer_offset(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}
+
+//@ java/awt/image/DataBuffer.getDataType()I
+pub fn buffer_type(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if (try vm.class_of(this)) == DATA_BUFFER_BYTE { TYPE_BYTE } else { TYPE_INT }
+}
+
+//@ java/awt/image/DataBuffer.getElem(I)I
+pub fn buffer_get(vm: Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let array = try vm.get_r(this, 0)
+    return if vm.class_at(array) == BYTE_ARRAY { (try vm.load_b(array, at)) & 0xff } else { try vm.load_i(array, at) }
+}
+
+//@ java/awt/image/DataBuffer.setElem(II)V
+pub fn buffer_set(vm: mut Vm, this: Ref, at: i32, v: i32) ! Thrown {
+    let array = try vm.get_r(this, 0)
+    if vm.class_at(array) == BYTE_ARRAY {
+        try vm.store_b(array, at, i32(i8.wrap(v)))
+    } else {
+        try vm.store_i(array, at, v)
+    }
+}
+
+// `ColorModel`. refs: a palette, an int[] of colors, or null. prims: the type of image it's for, and of a palette how
+// many bits its places have, which of its colors is the clear one or -1, and how clear any is, as `Transparency` has it.
+
+const CLEAR_ONE: usize = 2
+const HOW_CLEAR: usize = 3
+const OPAQUE: i32 = 1
+const BITMASK: i32 = 2
+const TRANSLUCENT: i32 = 3
+
+fn new_model(vm: mut Vm, kind: i32) -> Ref {
+    let made = vm.new_object(if bytes_in(kind) == 0 { DIRECT_COLOR_MODEL } else { COMPONENT_COLOR_MODEL })
+    vm.put_i(made, 0, kind)
+    vm.put_i(made, 1, if bytes_in(kind) == 0 { if kind == INT_ARGB { 32 } else { 24 } } else { bytes_in(kind) * 8 })
+    vm.put_i(made, CLEAR_ONE, -1)
+    vm.put_i(made, HOW_CLEAR, if bands(kind) == 4 { TRANSLUCENT } else { OPAQUE })
+    return made
+}
+
+//@ java/awt/image/BufferedImage.getColorModel()Ljava/awt/image/ColorModel;
+pub fn model_of(vm: mut Vm, image: Ref) -> Ref ! Thrown {
+    let model = try vm.get_r(image, MODEL)
+    if model != NULL {
+        return model
+    }
+    let kind = vm.peek_i(image, TYPE)
+    if not is_known(kind) or kind == INDEXED {
+        fail cannot(mut vm, "java/awt/image/BufferedImage.getColorModel of an image of the type {kind}")
+    }
+    return new_model(mut vm, kind)
+}
+
+//@ java/awt/image/ColorModel.getRGBdefault()Ljava/awt/image/ColorModel;
+pub fn default_model(vm: mut Vm) -> Ref {
+    return new_model(mut vm, INT_ARGB)
+}
+
+//@ java/awt/image/ColorModel.hasAlpha()Z
+pub fn model_has_alpha(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, HOW_CLEAR)) != OPAQUE
+}
+
+//@ java/awt/image/ColorModel.isAlphaPremultiplied()Z
+//@ java/awt/image/BufferedImage.isAlphaPremultiplied()Z
+pub fn never_worked_in(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ java/awt/image/ColorModel.getTransparency()I
+pub fn model_clear(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, HOW_CLEAR)
+}
+
+//@ java/awt/image/BufferedImage.getTransparency()I
+pub fn image_clear(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let model = try vm.get_r(this, MODEL)
+    return if model != NULL { vm.peek_i(model, HOW_CLEAR) } else if bands(vm.peek_i(this, TYPE)) == 4 { TRANSLUCENT } else { OPAQUE }
+}
+
+//@ java/awt/image/ColorModel.getPixelSize()I
+pub fn model_bits(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 1)
+}
+
+//@ java/awt/image/ColorModel.getNumComponents()I
+pub fn model_parts(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    return if kind == INDEXED { if try model_has_alpha(vm, this) { 4 } else { 3 } } else { bands(kind) }
+}
+
+//@ java/awt/image/ColorModel.getNumColorComponents()I
+pub fn model_colors(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if (try vm.get_i(this, 0)) == GRAY { 1 } else { 3 }
+}
+
+//@ java/awt/image/ColorModel.getComponentSize(I)I
+pub fn model_part_bits(vm: Vm, this: Ref, part: i32) -> i32 ! Thrown {
+    let count = try model_parts(vm, this)
+    if part < 0 or part >= count {
+        fail Thrown.Bounds(part, count)
+    }
+    return 8
+}
+
+//@ java/awt/image/ColorModel.getComponentSize()[I
+pub fn model_all_bits(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let count = usize.wrap(try model_parts(vm, this))
+    return vm.new_with(INT_ARRAY, Data.Ints([8i32; count]))
+}
+
+//@ java/awt/image/ColorModel.getTransferType()I
+pub fn model_transfer(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if bytes_in(try vm.get_i(this, 0)) == 0 { TYPE_INT } else { TYPE_BYTE }
+}
+
+// A pixel's number as a color.
+fn meant(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    if kind == INDEXED {
+        let palette = vm.peek_r(this, 0)
+        return try vm.load_i(palette, pixel)
+    }
+    if bytes_in(kind) > 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "More than one component per pixel")
+    }
+    return match kind {
+        INT_RGB => pixel | i32.wrap(0xff000000u32),
+        INT_BGR => raw(INT_BGR, pixel) | i32.wrap(0xff000000u32),
+        INT_ARGB => pixel,
+        _ => fail cannot(mut vm, "java/awt/image/ColorModel.getRGB of a gray"),
+    }
+}
+
+//@ java/awt/image/ColorModel.getRGB(I)I
+pub fn model_color(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
+    return try meant(mut vm, this, pixel)
+}
+
+//@ java/awt/image/ColorModel.getAlpha(I)I
+pub fn model_alpha(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
+    return ((try meant(mut vm, this, pixel)) >> 24) & 0xff
+}
+
+//@ java/awt/image/ColorModel.getRed(I)I
+pub fn model_red(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
+    return ((try meant(mut vm, this, pixel)) >> 16) & 0xff
+}
+
+//@ java/awt/image/ColorModel.getGreen(I)I
+pub fn model_green(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
+    return ((try meant(mut vm, this, pixel)) >> 8) & 0xff
+}
+
+//@ java/awt/image/ColorModel.getBlue(I)I
+pub fn model_blue(vm: mut Vm, this: Ref, pixel: i32) -> i32 ! Thrown {
+    return (try meant(mut vm, this, pixel)) & 0xff
+}
+
+// `ColorSpace`. prims: its number.
+
+const IS_SRGB: i32 = 1000
+const IS_GRAY: i32 = 1003
+
+//@ java/awt/color/ColorSpace.getInstance(I)Ljava/awt/color/ColorSpace;
+pub fn space_named(vm: mut Vm, which: i32) -> Ref ! Thrown {
+    if which < 1000 or which > 1004 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown color space")
+    }
+    if which != IS_SRGB and which != IS_GRAY {
+        fail cannot(mut vm, "java/awt/color/ColorSpace.getInstance of {which}")
+    }
+    let made = vm.new_object(COLOR_SPACE)
+    vm.put_i(made, 0, which)
+    return made
+}
+
+//@ java/awt/image/ColorModel.getColorSpace()Ljava/awt/color/ColorSpace;
+pub fn model_space(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let is_one = (try vm.get_i(this, 0)) == GRAY
+    return try space_named(mut vm, if is_one { IS_GRAY } else { IS_SRGB })
+}
+
+//@ java/awt/color/ColorSpace.getType()I
+pub fn space_type(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if (try vm.get_i(this, 0)) == IS_GRAY { 6 } else { 5 }
+}
+
+//@ java/awt/color/ColorSpace.getNumComponents()I
+pub fn space_parts(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if (try vm.get_i(this, 0)) == IS_GRAY { 1 } else { 3 }
+}
+
+//@ java/awt/color/ColorSpace.isCS_sRGB()Z
+pub fn space_is_usual(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) == IS_SRGB
+}
+
+// `IndexColorModel`.
+
+fn check_palette(vm: mut Vm, bits: i32, size: i32) ! Thrown {
+    if bits < 1 or bits > 16 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Number of bits must be between 1 and 16.")
+    }
+    if size < 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Map size ({size}) must be >= 1")
+    }
+}
+
+// Sets a palette up from its colors, of which the one at `clear` is clear, whatever it says.
+fn put_palette(vm: mut Vm, this: Ref, bits: i32, colors: own List<i32>, clear: i32) {
+    var all = colors
+    var first_clear = -1
+    var how = OPAQUE
+    for i in 0..all.len() {
+        if i32.wrap(i) == clear {
+            all[i] = all[i] & 0xffffff
+        }
+        let solid = (all[i] >> 24) & 0xff
+        if solid == 0 {
+            how = how.max(BITMASK)
+            if first_clear < 0 { first_clear = i32.wrap(i) }
+        } else if solid != 255 {
+            how = TRANSLUCENT
+        }
+    }
+    let chosen = if clear >= 0 and usize.wrap(clear) < all.len() { clear } else { first_clear }
+    let palette = vm.new_with(INT_ARRAY, Data.Ints(all))
+    vm.put_r(this, 0, palette)
+    vm.put_i(this, 0, INDEXED)
+    vm.put_i(this, 1, bits)
+    vm.put_i(this, CLEAR_ONE, chosen)
+    vm.put_i(this, HOW_CLEAR, how)
+}
+
+fn palette_from(vm: mut Vm, this: Ref, bits: i32, size: i32, reds: Ref, greens: Ref, blues: Ref, alphas: Ref, clear: i32) ! Thrown {
+    try check_palette(mut vm, bits, size)
+    var colors: List<i32> = []
+    for i in 0..size {
+        let solid = if alphas == NULL { 0xff } else { (try vm.load_b(alphas, i)) & 0xff }
+        colors.push((solid << 24) | (((try vm.load_b(reds, i)) & 0xff) << 16) | (((try vm.load_b(greens, i)) & 0xff) << 8) | ((try vm.load_b(blues, i)) & 0xff))
+    }
+    put_palette(mut vm, this, bits, colors, clear)
+}
+
+//@ java/awt/image/IndexColorModel.<init>(II[B[B[B)V
+pub fn palette_init(vm: mut Vm, this: Ref, bits: i32, size: i32, reds: Ref, greens: Ref, blues: Ref) ! Thrown {
+    try palette_from(mut vm, this, bits, size, reds, greens, blues, NULL, -1)
+}
+
+//@ java/awt/image/IndexColorModel.<init>(II[B[B[BI)V
+pub fn palette_init_clear(vm: mut Vm, this: Ref, bits: i32, size: i32, reds: Ref, greens: Ref, blues: Ref, clear: i32) ! Thrown {
+    try palette_from(mut vm, this, bits, size, reds, greens, blues, NULL, clear)
+}
+
+//@ java/awt/image/IndexColorModel.<init>(II[B[B[B[B)V
+pub fn palette_init_alphas(vm: mut Vm, this: Ref, bits: i32, size: i32, reds: Ref, greens: Ref, blues: Ref, alphas: Ref) ! Thrown {
+    try palette_from(mut vm, this, bits, size, reds, greens, blues, alphas, -1)
+}
+
+//@ java/awt/image/IndexColorModel.<init>(II[IIZII)V
+pub fn palette_init_ints(vm: mut Vm, this: Ref, bits: i32, size: i32, colors: Ref, start: i32, has_alpha: bool, clear: i32, transfer: i32) ! Thrown {
+    try check_palette(mut vm, bits, size)
+    if transfer != TYPE_BYTE and transfer != 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "transferType must be eitherDataBuffer.TYPE_BYTE or DataBuffer.TYPE_USHORT")
+    }
+    var all: List<i32> = []
+    for i in 0..size {
+        let v = try vm.load_i(colors, start + i)
+        all.push(if has_alpha { v } else { v | i32.wrap(0xff000000u32) })
+    }
+    put_palette(mut vm, this, bits, all, clear)
+}
+
+//@ java/awt/image/IndexColorModel.<init>(II[BIZ)V
+pub fn palette_init_bytes(vm: mut Vm, this: Ref, bits: i32, size: i32, bytes: Ref, start: i32, has_alpha: bool) ! Thrown {
+    try palette_init_bytes_clear(mut vm, this, bits, size, bytes, start, has_alpha, -1)
+}
+
+//@ java/awt/image/IndexColorModel.<init>(II[BIZI)V
+pub fn palette_init_bytes_clear(vm: mut Vm, this: Ref, bits: i32, size: i32, bytes: Ref, start: i32, has_alpha: bool, clear: i32) ! Thrown {
+    try check_palette(mut vm, bits, size)
+    let each = if has_alpha { 4 } else { 3 }
+    var all: List<i32> = []
+    for i in 0..size {
+        let at = start + i * each
+        let solid = if has_alpha { (try vm.load_b(bytes, at + 3)) & 0xff } else { 0xff }
+        all.push((solid << 24) | (((try vm.load_b(bytes, at)) & 0xff) << 16) | (((try vm.load_b(bytes, at + 1)) & 0xff) << 8) | ((try vm.load_b(bytes, at + 2)) & 0xff))
+    }
+    put_palette(mut vm, this, bits, all, clear)
+}
+
+//@ java/awt/image/IndexColorModel.getMapSize()I
+pub fn palette_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.array_length(try vm.get_r(this, 0))
+}
+
+//@ java/awt/image/IndexColorModel.getTransparentPixel()I
+pub fn palette_clear(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CLEAR_ONE)
+}
+
+//@ java/awt/image/IndexColorModel.getRGBs([I)V
+pub fn palette_colors(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let all = try ints_in(vm, try vm.get_r(this, 0))
+    try fill_ints(mut vm, to, all)
+}
+
+fn palette_part(vm: mut Vm, this: Ref, to: Ref, shift: u32) ! Thrown {
+    for (i, v) in (try ints_in(vm, try vm.get_r(this, 0))).enumerate() {
+        try vm.store_b(to, i32.wrap(i), i32(i8.wrap(v >> shift)))
+    }
+}
+
+//@ java/awt/image/IndexColorModel.getReds([B)V
+pub fn palette_reds(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try palette_part(mut vm, this, to, 16)
+}
+
+//@ java/awt/image/IndexColorModel.getGreens([B)V
+pub fn palette_greens(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try palette_part(mut vm, this, to, 8)
+}
+
+//@ java/awt/image/IndexColorModel.getBlues([B)V
+pub fn palette_blues(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try palette_part(mut vm, this, to, 0)
+}
+
+//@ java/awt/image/IndexColorModel.getAlphas([B)V
+pub fn palette_alphas(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try palette_part(mut vm, this, to, 24)
+}
+
+/// Only those with a byte for a pixel: the ones with less pack several into it.
+//@ java/awt/image/BufferedImage.<init>(IIILjava/awt/image/IndexColorModel;)V
+pub fn image_with_palette(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, model: Ref) ! Thrown {
+    if kind != INDEXED and kind != 12 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid image type ({kind}).  Image type must be either TYPE_BYTE_BINARY or  TYPE_BYTE_INDEXED")
+    }
+    try vm.not_null(model)
+    if kind == 12 {
+        fail cannot(mut vm, "a java/awt/image/BufferedImage of the type 12")
+    }
+    let raster = try fresh(mut vm, w, h, INDEXED)
+    let a1 = vm.peek_r(raster, PIXELS)
+    new_image(mut vm, this, w, h, INDEXED, a1)
+    vm.put_r(this, MODEL, model)
+    vm.put_r(this, RASTER, raster)
+}
+
+/// The picture is the raster's from then on.
+//@ java/awt/image/BufferedImage.<init>(Ljava/awt/image/ColorModel;Ljava/awt/image/WritableRaster;ZLjava/util/Hashtable;)V
+pub fn image_over(vm: mut Vm, this: Ref, model: Ref, raster: Ref, _worked_in: bool, _about: Ref) ! Thrown {
+    let its_kind = try vm.get_i(raster, TYPE)
+    let is_palette = vm.is_a(model, INDEX_COLOR_MODEL)
+    let wanted = if is_palette { INDEXED } else { try vm.get_i(model, 0) }
+    // A raster of one byte each is a gray's as well as a palette's.
+    let fits = wanted == its_kind or (bytes_in(wanted) == 1 and bytes_in(its_kind) == 1)
+    if not fits {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Raster of the type {its_kind} is incompatible with ColorModel of the type {wanted}")
+    }
+    let a2 = vm.peek_i(raster, WIDTH)
+    let a3 = vm.peek_i(raster, HEIGHT)
+    let a4 = vm.peek_r(raster, PIXELS)
+    new_image(mut vm, this, a2, a3, wanted, a4)
+    let its_first = vm.peek_i(raster, FIRST)
+    vm.put_i(this, FIRST, its_first)
+    let its_across = vm.peek_i(raster, ACROSS)
+    vm.put_i(this, ACROSS, its_across)
+    vm.put_i(raster, TYPE, wanted)
+    vm.put_r(this, RASTER, raster)
+    if is_palette {
+        vm.put_r(this, MODEL, model)
+    }
+}

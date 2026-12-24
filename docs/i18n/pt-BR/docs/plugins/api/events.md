@@ -3156,3 +3156,20 @@ Um cliente enviou o que seu jogador escreveu no editor de uma placa. É disparad
 | `pos` | `block_pos` | não | Onde a placa está, segundo o cliente dele. |
 | `front` | `bool` | não | Se é a frente da placa. |
 | `lines` | `nbt` | não | `lines`, as quatro linhas de cima para baixo, cada uma um componente de texto em NBT. |
+
+## brew_mix
+
+Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_mix_add` recebeu com `calcite:asks`. Uma resposta vale por um segundo para esse tipo de pilha nesse suporte.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O suporte de poções. |
+| `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
+| `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
+| `item` | `item` | não | A pilha. |
+| `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |

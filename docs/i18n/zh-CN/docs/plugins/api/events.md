@@ -3156,3 +3156,20 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `pos` | `block_pos` | 否 | 客户端所说的告示牌位置。 |
 | `front` | `bool` | 否 | 是否为告示牌的正面。 |
 | `lines` | `nbt` | 否 | `lines`，自上而下的四行，每行为一个 NBT 形式的文本组件。 |
+
+## brew_mix
+
+针对 `brew_mix_add` 以 `calcite:asks` 接收的混合方式，询问酿造台中的一个物品堆叠。对于该酿造台中的同类堆叠，回答在一秒内有效。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 该酿造台。 |
+| `mix` | `str` | 否 | 混合方式的 ID。不要处理其他插件的混合方式。 |
+| `ingredient` | `bool` | 否 | 是否位于原料槽位，而不是瓶子槽位。 |
+| `item` | `item` | 否 | 该物品堆叠。 |
+| `takes` | `bool` | 是 | 该混合方式是否接受它。初始为 false。 |
