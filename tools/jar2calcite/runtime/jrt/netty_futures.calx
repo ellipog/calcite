@@ -3,7 +3,7 @@ module jrt.netty_futures
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.classes.{CALLABLE, CANCELLATION_EXCEPTION, EXECUTION_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LOOP_TASK, NETTY_CHANNEL_PROMISE, NETTY_LOOP, NETTY_PROMISE, PROMISE_NEWS, TIMEOUT_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.throwable.{caused_by}
-import jrt.game.{add_to, listed, log_thrown}
+import jrt.game.{add_to, listed, log_thrown, set_listed}
 import jrt.jobs.{IS_DAEMON, NEVER, after_nanos, cancel, current, new_thread, pause, room, run_thread, until}
 import jrt.object.{text_of}
 import jrt.times.{time_unit, unit_convert, unit_nanos}
@@ -76,11 +76,11 @@ pub fn execute(vm: mut Vm, _this: Ref, work: Ref) ! Thrown {
     _ = try give(mut vm, work, 0, 0, false)
 }
 
-fn new_task(vm: mut Vm, work: Ref, result: Ref, delay: i64, every: i64, from_end: bool) -> Ref ! Thrown {
+fn new_task(vm: mut Vm, work: Ref, value: Ref, delay: i64, every: i64, from_end: bool) -> Ref ! Thrown {
     try vm.not_null(work)
     let t = vm.new_object(LOOP_TASK)
     vm.put_r(t, WORK, work)
-    vm.put_r(t, RESULT, result)
+    vm.put_r(t, RESULT, value)
     let due = vm.now_nanos().saturating_add(delay.max(0))
     vm.put_l(t, DUE, due)
     vm.put_l(t, EVERY, every)
@@ -96,8 +96,8 @@ pub fn submit(vm: mut Vm, _this: Ref, work: Ref) -> Ref ! Thrown {
 }
 
 //@ calcite/NettyLoop.submit(Ljava/lang/Runnable;Ljava/lang/Object;)Lio/netty/util/concurrent/Future;
-pub fn submit_for(vm: mut Vm, _this: Ref, work: Ref, result: Ref) -> Ref ! Thrown {
-    return try new_task(mut vm, work, result, 0, 0, false)
+pub fn submit_for(vm: mut Vm, _this: Ref, work: Ref, value: Ref) -> Ref ! Thrown {
+    return try new_task(mut vm, work, value, 0, 0, false)
 }
 
 //@ calcite/NettyLoop.schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Lio/netty/util/concurrent/ScheduledFuture;
@@ -122,16 +122,16 @@ pub fn run_task(vm: mut Vm, this: Ref) ! Thrown {
     }
     let work = vm.peek_r(this, WORK)
     var value = vm.peek_r(this, RESULT)
-    var went_wrong: Thrown? = none
+    var failed: Thrown? = none
     if vm.is_a(work, CALLABLE) {
         match (vm.hooks.callable)(mut vm, work) {
             ok(given) => value = given,
-            err(e) => went_wrong = some(e),
+            err(e) => failed = some(e),
         }
     } else if let err(e) = (vm.hooks.run)(mut vm, work) {
-        went_wrong = some(e)
+        failed = some(e)
     }
-    if let e = went_wrong {
+    if let e = failed {
         let error = vm.caught(e)
         let job = vm.peek_r(this, JOB)
         _ = cancel(mut vm, job)
@@ -241,16 +241,28 @@ fn settle(vm: mut Vm, this: Ref, state: i32, value: Ref, error: Ref) -> bool {
     return true
 }
 
-/// Has a promise be done. Nothing if it's over already, or no promise of ours.
+/// Has a promise be done, one of ours or one a plugin has from Netty's own classes. Nothing if it's over
+/// already, or if there's none.
 pub fn done(vm: mut Vm, promise: Ref) {
+    if promise == NULL {
+        return
+    }
     if vm.is_a(promise, NETTY_PROMISE) {
         _ = settle(mut vm, promise, DONE, NULL, NULL)
+    } else if let err(e) = (vm.hooks.promise_done)(mut vm, promise, NULL) {
+        log_thrown(mut vm, "WARN", "Couldn't say that something was sent", e)
     }
 }
 
 /// Has a promise fail, and says whether there was one to.
 pub fn went_wrong(vm: mut Vm, promise: Ref, error: Ref) -> bool {
-    return vm.is_a(promise, NETTY_PROMISE) and settle(mut vm, promise, FAILED, NULL, error)
+    if promise == NULL {
+        return false
+    }
+    if vm.is_a(promise, NETTY_PROMISE) {
+        return settle(mut vm, promise, FAILED, NULL, error)
+    }
+    return if let ok(heard) = (vm.hooks.promise_failed)(mut vm, promise, error) { heard != 0 } else { false }
 }
 
 // Who waits hears of it on the loop.
@@ -320,8 +332,8 @@ pub fn add_listeners(vm: mut Vm, this: Ref, listeners: Ref) -> Ref ! Thrown {
 pub fn remove_listener(vm: mut Vm, this: Ref, listener: Ref) -> Ref ! Thrown {
     let all = try vm.get_r(this, WAITERS)
     if all != NULL {
-        let left = vm.new_list(listed(vm, all).filter(|w| w != listener))
-        vm.put_r(this, WAITERS, left)
+        let left = listed(vm, all).filter(|w| w != listener)
+        set_listed(mut vm, all, left)
     }
     return this
 }

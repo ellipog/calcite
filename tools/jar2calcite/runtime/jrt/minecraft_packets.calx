@@ -1,27 +1,19 @@
 module jrt.minecraft_packets
 
 import jrt.base.{Ref, Thrown}
+import jrt.classes.{DECODER_EXCEPTION, SOME_PACKET}
 import jrt.data.{Data}
+import jrt.netty.{buffer_with, release, rest_of}
 import jrt.outside.{Uuid}
+import jrt.packet_lists.{sent_class}
 import jrt.vm.{Vm}
 import std.nbt.{Tag, encode_any}
 
 // Minecraft's packets as objects. One holds its ID and its bytes as they go to the client, so one that
-// a plugin only passes on needs nothing of the library's that knows what's in it. The IDs are those of
-// 26.4.1, protocol 779, which `src/test/plugin_java_minecraft.calx` compares with the server's own.
+// a plugin only passes on needs nothing of the library's that knows what's in it.
 
 /// The place of a packet's ID.
 const ID: usize = 0
-
-// The packets the server sends, by their names without `Clientbound` and `Packet`.
-pub const CLIENTBOUND_CLEAR_TITLES: i32 = 15
-pub const CLIENTBOUND_OPEN_SCREEN: i32 = 61
-pub const CLIENTBOUND_SET_ACTION_BAR_TEXT: i32 = 90
-pub const CLIENTBOUND_SET_SUBTITLE_TEXT: i32 = 115
-pub const CLIENTBOUND_SET_TITLE_TEXT: i32 = 117
-pub const CLIENTBOUND_SET_TITLES_ANIMATION: i32 = 118
-pub const CLIENTBOUND_SYSTEM_CHAT: i32 = 125
-pub const CLIENTBOUND_TAB_LIST: i32 = 126
 
 /// What's in a packet, written as Minecraft writes it.
 pub struct Body {
@@ -65,10 +57,63 @@ pub fn fill(vm: mut Vm, this: Ref, id: i32, body: own Body) {
 
 /// Sends a packet to a player.
 pub fn send_to(vm: mut Vm, who: Uuid, packet: Ref) ! Thrown {
+    let (id, body) = try bytes_of(mut vm, packet)
+    vm.host.packets.send(who, id, body)
+}
+
+/// A packet's ID and what's in it, with what the plugin has changed of it.
+pub fn bytes_of(vm: mut Vm, packet: Ref) -> (i32, List<u8>) ! Thrown {
     let id = try vm.get_i(packet, ID)
+    let class = vm.class_at(packet)
+    for n in 0..vm.packers.len() {
+        let (which, pack) = vm.packers[n]
+        if which == class {
+            try pack(mut vm, packet)
+        }
+    }
     var body: List<u8> = []
     if let Bytes(b) = vm.objects[packet.page()].value[packet.slot()].data {
         body = b.map(|x| u8.wrap(x))
     }
-    vm.host.packets.send(who, id, body)
+    return (id, body)
+}
+
+/// The packet the server sends or a player has sent, `inward`.
+pub fn packet_from(vm: mut Vm, inward: bool, id: i32, body: List<u8>) -> Ref {
+    let made = vm.new_object(if inward { SOME_PACKET } else { sent_class(id) })
+    fill(mut vm, made, id, Body { bytes: body.copy() })
+    return made
+}
+
+// As the network has them: a `ByteBuf` with a packet's ID and then what's in it.
+
+pub fn packet_buffer(vm: mut Vm, packet: Ref) -> Ref ! Thrown {
+    let (id, body) = try bytes_of(mut vm, packet)
+    var whole = Body {}
+    whole.varint(id)
+    whole.bytes.extend(body)
+    return try buffer_with(mut vm, whole.bytes.map(|b| i8.wrap(b)))
+}
+
+/// The ID and what's in the packet that a buffer has, from where it's read next.
+pub fn raw_in(vm: mut Vm, buffer: Ref) -> (i32, List<u8>) ! Thrown {
+    let all = (try rest_of(mut vm, buffer)).map(|b| u8.wrap(b))
+    var id: u32 = 0
+    for (n, b) in all.enumerate() {
+        id |= u32(b & 127) << u32.wrap(n * 7)
+        if b < 128 {
+            return (i32.wrap(id), all[n + 1..].copy())
+        }
+        if n == 4 {
+            break
+        }
+    }
+    fail vm.raise(DECODER_EXCEPTION, "the buffer has no packet in it: it doesn't start with an ID")
+}
+
+/// The packet in a buffer, which is let go of.
+pub fn packet_in(vm: mut Vm, buffer: Ref, inward: bool) -> Ref ! Thrown {
+    let (id, body) = try raw_in(mut vm, buffer)
+    _ = try release(mut vm, buffer)
+    return packet_from(mut vm, inward, id, body)
 }
