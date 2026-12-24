@@ -1,0 +1,230 @@
+module jrt.takings
+
+import jrt.base.{NULL, Ref}
+import jrt.bodies.{Unborn, place_tags}
+import jrt.classes.{
+    AREA_EFFECT_CLOUD_APPLY_EVENT, ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, ENTITY_EXHAUSTION_EVENT_EXHAUSTION_REASON, EXP_BOTTLE_EVENT, ITEM_MERGE_EVENT, PLAYER_PICKUP_ARROW_EVENT,
+    PLAYER_PICKUP_EXPERIENCE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT,
+}
+import jrt.entities.{never_came, uuid_of}
+import jrt.entity_events.{entity_in, put_struck}
+import jrt.entity_host.{raw_of}
+import jrt.enums_bukkit.{known}
+import jrt.events.{new_event}
+import jrt.game.{listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{random_uuid}
+import jrt.merchants.{offer_of, recipe_from}
+import jrt.outside.{Uuid}
+import jrt.player_events.{about, tell}
+import jrt.players.{entity_ref}
+import jrt.vm.{Vm, int}
+import std.nbt.{Tag}
+
+// What entities take and use up, and what's given to them: air, strength, arrows, experience, effects,
+// other items like them and things to trade.
+
+fn change(vm: Vm, reply: mut Reply, event: Ref, name: str, had: i32) {
+    let now = vm.peek_i(event, 2)
+    if now != had {
+        reply.set(name, Tag.Int(now))
+    }
+}
+
+//@on entity_air org/bukkit/event/entity/EntityAirChangeEvent
+pub fn breathed(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let entity = entity_in(mut vm, e, "entity")
+    let air = e.int("air") else return
+    if entity == NULL {
+        return
+    }
+    let event = new_event(mut vm, ENTITY_AIR_CHANGE_EVENT, entity)
+    vm.put_i(event, 2, air)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    change(vm, mut reply, event, "air", air)
+}
+
+//@on player_exhaustion org/bukkit/event/entity/EntityExhaustionEvent
+pub fn tired(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let event = about(mut vm, e, ENTITY_EXHAUSTION_EVENT) else return
+    let reason = known(mut vm, ENTITY_EXHAUSTION_EVENT_EXHAUSTION_REASON, match e.text("why") ?? "" {
+        "mined" => "BLOCK_MINED",
+        "hunger" => "HUNGER_EFFECT",
+        "hurt" => "DAMAGED",
+        "attack" => "ATTACK",
+        "sprint_jump" => "JUMP_SPRINT",
+        "jump" => "JUMP",
+        "swim" => "SWIM",
+        "under_water" => "WALK_UNDERWATER",
+        "on_water" => "WALK_ON_WATER",
+        "sprint" => "SPRINT",
+        "sneak" => "CROUCH",
+        "walk" => "WALK",
+        "healing" => "REGEN",
+        "enchantment" => "ENCHANTMENT_EFFECT",
+        _ => "UNKNOWN",
+    })
+    vm.put_r(event, 2, reason)
+    let had = f32.nearest(e.decimal("amount") ?? 0.0)
+    vm.put_f(event, 2, had)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_f(event, 2)
+    if now != had {
+        reply.set("amount", Tag.Float(now))
+    }
+}
+
+/// The arrow lies there as an entity of its own kind, so the item in the event is one that's nowhere, and
+/// what a listener does to it changes nothing.
+//@on arrow_pickup org/bukkit/event/player/PlayerPickupArrowEvent
+pub fn took_arrow(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let arrow_id = e.entity(vm, "entity") else return
+    let now = vm.host.entity(arrow_id) else return
+    let arrow = entity_in(mut vm, e, "entity")
+    let id = random_uuid(mut vm)
+    let ok(who) = uuid_of(vm, id) else return
+    let (pos, turn) = place_tags(now.place)
+    var tag: LinkedMap<String, Tag> = LinkedMap()
+    tag.insert("Pos", pos)
+    tag.insert("Rotation", turn)
+    tag.insert("Health", Tag.Short(5))
+    tag.insert("Age", Tag.Short(0))
+    tag.insert("PickupDelay", Tag.Short(0))
+    tag.insert("Item", e.tag("item") ?? Tag.End)
+    vm.host.unborn.push(Unborn { id: who, kind: "minecraft:item", world: now.place.world.copy(), tag: Tag.Compound(tag) })
+    let item = entity_ref(mut vm, who)
+    if let event = about(mut vm, e, PLAYER_PICKUP_ARROW_EVENT) {
+        vm.put_r(event, 2, item)
+        vm.put_r(event, 3, arrow)
+        vm.put_i(event, 3, 1)
+        if tell(mut vm, event) {
+            reply.cancel()
+        }
+    }
+    if let at = vm.host.unborn.position(|u| u.id == who) {
+        _ = vm.host.unborn.swap_remove(at)
+    }
+    never_came(mut vm, item, who)
+}
+
+//@on orb_pickup com/destroystokyo/paper/event/player/PlayerPickupExperienceEvent
+pub fn took_orb(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let orb = entity_in(mut vm, e, "entity")
+    let event = about(mut vm, e, PLAYER_PICKUP_EXPERIENCE_EVENT) else return
+    if orb == NULL {
+        return
+    }
+    vm.put_r(event, 2, orb)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on item_merge org/bukkit/event/entity/ItemMergeEvent
+pub fn joined(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let item = entity_in(mut vm, e, "entity")
+    let other = entity_in(mut vm, e, "target")
+    if item == NULL or other == NULL {
+        return
+    }
+    let event = new_event(mut vm, ITEM_MERGE_EVENT, item)
+    vm.put_r(event, 2, other)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+/// Those a listener takes out of the list get nothing, and those it puts in do.
+//@on cloud_apply org/bukkit/event/entity/AreaEffectCloudApplyEvent
+pub fn applied(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let cloud = entity_in(mut vm, e, "entity")
+    if cloud == NULL {
+        return
+    }
+    let had: List<Uuid> = e.entities(vm, "targets")
+    var those: List<Ref> = []
+    for who in had {
+        those.push(entity_ref(mut vm, who))
+    }
+    let event = new_event(mut vm, AREA_EFFECT_CLOUD_APPLY_EVENT, cloud)
+    let all = vm.new_list(those)
+    vm.put_r(event, 2, all)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    var left: List<Uuid> = []
+    for one in listed(vm, vm.peek_r(event, 2)) {
+        if one != NULL {
+            if let ok(who) = uuid_of(vm, one) {
+                left.push(who)
+            }
+        }
+    }
+    if left != had {
+        var out: List<Tag> = []
+        for who in left {
+            if let raw = raw_of(vm.host, who) {
+                out.push(Tag.Long(i64.wrap(raw)))
+            }
+        }
+        reply.set("targets", Tag.List(out))
+    }
+}
+
+/// It broke, which `ProjectileHitEvent` was told of just before.
+//@on xp_bottle org/bukkit/event/entity/ExpBottleEvent
+pub fn broke(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let bottle = entity_in(mut vm, e, "entity")
+    if bottle == NULL {
+        return
+    }
+    let event = new_event(mut vm, EXP_BOTTLE_EVENT, bottle)
+    let struck = entity_in(mut vm, e, "hit")
+    put_struck(mut vm, e, event, struck)
+    let shows = e.flag("shows")
+    vm.put_i(event, 2, int(shows))
+    let had = e.int("xp") ?? 0
+    vm.put_i(event, 3, had)
+    _ = tell(mut vm, event)
+    let now = vm.peek_i(event, 3)
+    if now != had {
+        reply.set("xp", Tag.Int(now.max(0)))
+    }
+    let still = vm.peek_i(event, 2) != 0
+    if still != shows {
+        reply.set("shows", Tag.Byte(if still { 1 } else { 0 }))
+    }
+}
+
+//@on merchant_offer org/bukkit/event/entity/VillagerAcquireTradeEvent
+pub fn learned(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let merchant = entity_in(mut vm, e, "entity")
+    let offer = e.tag("offer") else return
+    let ok(recipe) = recipe_from(mut vm, offer) else return
+    if merchant == NULL {
+        return
+    }
+    let event = new_event(mut vm, VILLAGER_ACQUIRE_TRADE_EVENT, merchant)
+    vm.put_r(event, 2, recipe)
+    let ok(was) = offer_of(mut vm, recipe) else return
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let left = vm.peek_r(event, 2)
+    if left == NULL {
+        return
+    }
+    if let ok(now) = offer_of(mut vm, left) {
+        if now != was {
+            reply.set("offer", now)
+        }
+    }
+}

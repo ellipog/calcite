@@ -37,10 +37,15 @@ pub fn address_of(url: String) -> Address? {
     for kind in ["loadbalance:", "replication:", "failover:"] {
         rest = rest.trim_prefix(kind).copy()
     }
-    if not rest.starts_with("//") {
+    return address_after(rest)
+}
+
+/// What comes after the driver's name: `//`, the servers, the database and the settings.
+pub fn address_after(text: String) -> Address? {
+    if not text.starts_with("//") {
         return none
     }
-    rest = rest[2..].copy()
+    var rest = text[2..].copy()
     var settings: List<(String, String)> = []
     if let (before, query) = rest.split_once("?") {
         for part in query.split("&") {
@@ -53,7 +58,7 @@ pub fn address_of(url: String) -> Address? {
     }
     let (places, database) = rest.split_once("/") ?? (rest.copy(), String())
     var servers: List<(String, i32)> = []
-    for part in places.split(",") {
+    for part in apart(places) {
         var place = part.copy()
         if let at = place.find_last("@") {
             let (user, password) = place[..at].split_once(":") ?? (place[..at].copy(), String())
@@ -61,13 +66,57 @@ pub fn address_of(url: String) -> Address? {
             settings.push(("password", decode(password)))
             place = place[at + 1..].copy()
         }
-        let server = server_at(place) else return none
-        servers.push(server)
+        // Several with the same user are in brackets, as an address of IPv6 is.
+        let within = place.trim_prefix("[").trim_suffix("]").copy()
+        let all: List<String> = if within.len() + 2 == place.len() and bytes_of(within) == none { apart(within) } else { [place] }
+        for one in all {
+            let server = server_at(one, mut settings) else return none
+            servers.push(server)
+        }
     }
     return some(Address { servers: servers, database: decode(database), settings: settings })
 }
 
-fn server_at(text: String) -> (String, i32)? {
+// The parts of a text between its commas, but for those in parentheses or brackets.
+fn apart(text: String) -> List<String> {
+    var out: List<String> = []
+    var from: usize = 0
+    var depth = 0
+    for (i, b) in text.to_bytes().enumerate() {
+        match b {
+            // ( [ ) ]
+            0x28 | 0x5B => depth += 1,
+            0x29 | 0x5D => depth -= 1,
+            _ => if b == b',' and depth == 0 {
+                out.push(text[from..i].copy())
+                from = i + 1
+            },
+        }
+    }
+    out.push(text[from..].copy())
+    return out
+}
+
+// `host:port`, or either of the forms with names: `(host=a,port=1)` and `address=(host=a)(port=1)`. What else
+// those have are settings.
+fn server_at(text: String, settings: mut List<(String, String)>) -> (String, i32)? {
+    let named = text.trim_prefix("address=")
+    if named.starts_with("(") and named.ends_with(")") {
+        var host = String("localhost")
+        var port = 3306
+        for pair in named[1..named.len() - 1].replace(")(", ",").split(",") {
+            let (key, value) = pair.split_once("=") else return none
+            match key.trim() {
+                "host" => host = decode(value.trim()),
+                "port" => {
+                    let given = i32.parse(value.trim()) else return none
+                    port = given
+                },
+                other => settings.push((other.copy(), decode(value.trim()))),
+            }
+        }
+        return some((host, port))
+    }
     var place = text.copy()
     var host = place.copy()
     var port = 3306
@@ -291,6 +340,11 @@ pub fn ways_of(vm: mut Vm, info: Ref) -> Ways ! Thrown {
     w.sends_fractions = not try is_off(mut vm, info, "sendFractionalSeconds")
     w.sends_time_fractions = not try is_off(mut vm, info, "sendFractionalSecondsForTime")
     w.joins_rows = is_on(try setting(mut vm, info, "rewriteBatchedStatements"), false)
+    w.prepares = is_on(try setting(mut vm, info, "useServerPrepStmts"), false)
+    if is_on(try setting(mut vm, info, "cachePrepStmts"), false) {
+        w.keeps = usize.parse(try setting(mut vm, info, "prepStmtCacheSize")) ?? 25
+        w.keeps_below = usize.parse(try setting(mut vm, info, "prepStmtCacheSqlLimit")) ?? 256
+    }
     w.kinds = Kinds {
         tiny_is_bit: not try is_off(mut vm, info, "tinyInt1isBit"),
         bit_is_boolean: is_on(try setting(mut vm, info, "transformedBitIsBoolean"), false),
