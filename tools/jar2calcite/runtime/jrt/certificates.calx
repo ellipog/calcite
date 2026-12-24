@@ -3,7 +3,7 @@ module jrt.certificates
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.big_integer.{new_big}
 import jrt.charsets.{byte_array, new_byte_array, text_of_units, units_of}
-import jrt.classes.{BAD_KEY_EXCEPTION, BOOLEAN_ARRAY, CERTIFICATE_ARRAY, CERTIFICATE_EXCEPTION, CERTIFICATE_EXPIRED_EXCEPTION, CERTIFICATE_FACTORY, CERTIFICATE_IMPL, CERTIFICATE_NOT_YET_VALID_EXCEPTION, CHAR_ARRAY, DATE, ILLEGAL_ARGUMENT_EXCEPTION, INVALID_NAME_EXCEPTION, IOEXCEPTION, KEY_STORE, KEY_STORE_EXCEPTION, NULL_POINTER_EXCEPTION, RDN, RSAPUBLIC_KEY_IMPL, SIGNATURE_EXCEPTION, STORE_ENTRY, UNRECOVERABLE_KEY_EXCEPTION, X500_NAME, X500_PRINCIPAL}
+import jrt.classes.{BAD_KEY_EXCEPTION, BOOLEAN_ARRAY, CERTIFICATE_ARRAY, CERTIFICATE_EXCEPTION, CERTIFICATE_EXPIRED_EXCEPTION, CERTIFICATE_FACTORY, CERTIFICATE_IMPL, CERTIFICATE_NOT_YET_VALID_EXCEPTION, CHAR_ARRAY, DATE, EOFEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INVALID_NAME_EXCEPTION, IOEXCEPTION, KEY_STORE, KEY_STORE_EXCEPTION, NULL_POINTER_EXCEPTION, RDN, RSAPUBLIC_KEY_IMPL, SIGNATURE_EXCEPTION, STORE_ENTRY, UNRECOVERABLE_KEY_EXCEPTION, X500_NAME, X500_PRINCIPAL}
 import jrt.data.{Data}
 import jrt.der.{Der, tagged}
 import jrt.hashes.{HashKind, hash_named}
@@ -15,6 +15,7 @@ import jrt.pkcs12.{read_file}
 import jrt.rsa
 import jrt.security.{key_from, not_here, private_from, public_of}
 import jrt.streams_io.{drain, read_n}
+import jrt.throwable.{init_cause}
 import jrt.vm.{Vm}
 import jrt.x509.{Certificate, Style, algorithm_name, blocks, escape_value, format, hex_value, parse_name, read, read_name, split_name, unescape_value, write_name}
 
@@ -315,10 +316,17 @@ fn some_of(vm: mut Vm, stream: Ref, n: i32) -> List<u8> ! Thrown {
     }
 }
 
+// Bytes that aren't a certificate, with the cause Java gives.
+fn unread(vm: mut Vm, why: str) -> Thrown ! Thrown {
+    let cause = vm.new_throwable(IOEXCEPTION, String(why))
+    let e = vm.new_throwable(CERTIFICATE_EXCEPTION, "Could not parse certificate: java.io.IOException: {why}")
+    return Thrown.Ex(try init_cause(mut vm, e, cause))
+}
+
 fn read_one(vm: mut Vm, stream: Ref) -> List<u8> ! Thrown {
     var all = try some_of(mut vm, stream, 1)
     if all.is_empty() {
-        fail vm.raise(CERTIFICATE_EXCEPTION, "Could not parse certificate: java.io.IOException: Empty input")
+        fail try unread(mut vm, "Empty input")
     }
     if all[0] == 0x30 {
         let size = try some_of(mut vm, stream, 1)
@@ -362,12 +370,14 @@ fn read_one(vm: mut Vm, stream: Ref) -> List<u8> ! Thrown {
             line = []
         }
         if next.is_empty() or all.len() > MOST {
-            fail vm.raise(CERTIFICATE_EXCEPTION, "Could not parse certificate: java.io.IOException: Incomplete data")
+            // Without a line to begin it there's nothing to read at all.
+            let has_begun = (String.from_utf8(all) ?? String()).contains("-----BEGIN ")
+            fail try unread(mut vm, if has_begun { "Incomplete data" } else { "Empty input" })
         }
     }
     let found = blocks(String.from_utf8(all) ?? String()) ?? List<List<u8>>()
     if found.is_empty() {
-        fail vm.raise(CERTIFICATE_EXCEPTION, "Could not parse certificate: java.io.IOException: Illegal header")
+        fail try unread(mut vm, "Illegal header")
     }
     return found[0].copy()
 }
@@ -385,7 +395,7 @@ pub fn generate_all(vm: mut Vm, _this: Ref, stream: Ref) -> Ref ! Thrown {
             found.push(one.whole)
         }
     } else if let text = String.from_utf8(bytes) {
-        let all = blocks(text) else fail vm.raise(CERTIFICATE_EXCEPTION, "Could not parse certificate: java.io.IOException: Incomplete data")
+        let all = blocks(text) else fail try unread(mut vm, "Incomplete data")
         found = all
     }
     var out: List<Ref> = []
@@ -658,12 +668,28 @@ fn new_chain(vm: mut Vm, all: List<List<u8>>) -> Ref ! Thrown {
     return vm.new_array_of(CERTIFICATE_ARRAY, out)
 }
 
+// What a key store with another password throws, and the cause by which one tells it from a file that can't be read.
+fn locked(vm: mut Vm, message: str, why: str) -> Thrown ! Thrown {
+    let cause = vm.new_throwable(UNRECOVERABLE_KEY_EXCEPTION, String(why))
+    let e = vm.new_throwable(IOEXCEPTION, String(message))
+    return Thrown.Ex(try init_cause(mut vm, e, cause))
+}
+
 fn load_new(vm: mut Vm, this: Ref, bytes: List<u8>, password: Ref) ! Thrown {
+    // Java looks at the first four bytes for which kind it is.
+    if bytes.len() < 4 {
+        fail Thrown.Ex(vm.new_object(EOFEXCEPTION))
+    }
+    // A PEM file, most likely, which starts with `-----BEGIN`.
+    if bytes[0] != 0x30 and bytes[1] < 0x80 and usize(bytes[1]) + 2 <= bytes.len() {
+        fail vm.raise(IOEXCEPTION, "toDerInputStream rejects tag type {bytes[0]}")
+    }
     let word: String? = if password == NULL { none } else { some(try password_text(vm, password)) }
     let file = match read_file(bytes, word) {
         ok(f) => f,
         err(why) => match why {
-            WrongPassword => fail vm.raise(IOEXCEPTION, "keystore password was incorrect"),
+            WrongPassword => fail try locked(mut vm, "keystore password was incorrect", "failed to decrypt safe contents entry: javax.crypto.BadPaddingException: Given final block not properly padded. Such issues can arise if a bad key is used during decryption."),
+            WrongSum => fail try locked(mut vm, "Integrity check failed: java.security.UnrecoverableKeyException: Failed PKCS12 integrity checking", "Failed PKCS12 integrity checking"),
             Bad(what) => fail vm.raise(IOEXCEPTION, "Calcite can't read this key store: {what}"),
         },
     }
@@ -739,7 +765,7 @@ fn load_old(vm: mut Vm, this: Ref, bytes: List<u8>, password: Ref) ! Thrown {
         all.extend("Mighty Aphrodite".to_bytes())
         all.extend(bytes[..end])
         if HashKind.Sha1.digest(all) != bytes[end..].copy() {
-            fail vm.raise(IOEXCEPTION, "Keystore was tampered with, or password was incorrect")
+            fail try locked(mut vm, "Keystore was tampered with, or password was incorrect", "Password verification failed")
         }
     }
     var r = Old { b: bytes[..end].copy(), at: 4 }
