@@ -5,6 +5,8 @@
 ///   writes go at 512 ready, when idle, at 1 s (`WRITE_WAIT_NS`) or 64 MiB (`WRITE_HELD_BYTES`).
 /// - With any read waiting (held for an encode or queued/deferred behind saves), writes wait for
 ///   reads unless `WRITE_WAIT_NS` or `WRITE_HELD_BYTES` is reached.
+/// - Once a region has gone, the reads that waited for it go before the next region (D2679), unless
+///   `WRITE_HELD_BYTES` is reached.
 /// - `PendingWrites`'s O(1) ready key set, per-key ready timestamp, `ready_len`, `ready_bytes`,
 ///   `place`, `bytes` and exact `ready_since` match an independent brute-force shadow model across
 ///   every mutation, and `take_ready_region` writes whole regions either largest-first or oldest-first.
@@ -1058,6 +1060,46 @@ fn io_region_flush_reports_failed_keys() {
     remove_dir_all(dir)!
 }
 
+// A read waiting while writes in several regions are overdue goes after the first of them, not after them all
+// (D2679), and what's asked after it doesn't hold the writes up: the next region goes once what waited is taken.
+fn io_reads_go_between_overdue_regions() {
+    let dir = temp_dir()!
+    make_dir_all(dir.copy())!
+    var h = IoLoopHarness.new(dir.copy())
+    for region in 1..4 {
+        let pos = ChunkPos { x: region * 32, z: 0 }
+        h.put_ready_at(pos, parked(pos, 5), 0)
+    }
+    unsafe { sleep(1050000000) }
+    h.send_peek(ChunkPos { x: 0, z: 0 })
+    h.send_peek(ChunkPos { x: 1, z: 0 })
+    check(h.step(), String("expected the first overdue region to be written"))
+    check(h.writes_len() == 2 and h.inbox_reads() == 2, String("expected one region written and both reads waiting"))
+    // Asked once the first region's written, so it waits for the second.
+    h.send_peek(ChunkPos { x: 2, z: 0 })
+    // Saves whose encoding ended as the region was written go first, and take no read's turn.
+    for n in 1..3 {
+        h.send_saved(ChunkPos { x: 100 + n, z: 0 }, u64.wrap(n), 0, none)
+    }
+    for n in 1..3 {
+        check(h.step(), String("expected an encoded save to be taken in"))
+        check(h.writes_len() == 2 and h.inbox_reads() == 3, "encoded save {n} went after {h.writes_len()} regions, with {h.inbox_reads()} reads left")
+    }
+    for x in 0..2 {
+        check(h.step(), String("expected a waiting read to be answered"))
+        check(h.writes_len() == 2, "read {x} waited for another region, with {h.writes_len()} left")
+    }
+    check(h.step(), String("expected the second overdue region to be written"))
+    check(h.writes_len() == 1 and h.inbox_reads() == 1, String("a read asked later held the second region up"))
+    check(h.step(), String("expected the last read to be answered"))
+    check(h.writes_len() == 1 and h.inbox_reads() == 0, String("the last read waited for the third region"))
+    check(h.step(), String("expected the third region to be written"))
+    check(h.writes_len() == 0, String("the third region wasn't written"))
+    h.send_close()
+    check(h.step(), String("expected close"))
+    remove_dir_all(dir)!
+}
+
 // CAL-1879: per-key save generation prevents older held writes from acknowledging newer failed
 // encodes without rejecting older valid protos behind a failed newer level save:
 // 1. Older write (gen=1) held, newer ParkStarts (gen=2) fails -> failed=[(K, 2)]; flushing the
@@ -1429,6 +1471,7 @@ pub fn main() {
     io_starts_held_on_encode_read_held()
     io_loop_and_seal_ordering()
     io_region_flush_reports_failed_keys()
+    io_reads_go_between_overdue_regions()
     io_failed_encode_retried_and_written()
     io_older_held_write_does_not_clear_newer_encode_failure()
     older_level_save_failure_leaves_newer_save_pending()

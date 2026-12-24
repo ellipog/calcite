@@ -23,7 +23,7 @@ import std.process.{Command, current_exe}
 import test.anti_xray_audit.{read_sent}
 import test.support.hostile.{Rig, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
-import world.anti_xray.{Settings as XraySettings}
+import world.anti_xray.{FAKE_REACH, Settings as XraySettings}
 import world.blocks.{default_offsets, first_states}
 import world.digging.{ABORT_DESTROY_BLOCK, START_DESTROY_BLOCK}
 import world.flat.{FlatWorld}
@@ -432,9 +432,14 @@ fn lone_fake(view: List<i32>, stone: i32, mid: (i32, i32, i32), digs: List<(i32,
     return none
 }
 
+// How far from a block dug a fake can be that goes with it: a vein's arm goes with its anchor.
+const TAKEN_BACK: i32 = FAKE_REACH + 1
+
 // The rows the plugin reads of the last break, each checked against what the client had: how many
-// said a fake was there, and when the one at `target` was sent, or -1 if its row doesn't say.
-fn check_repairs(rig: mut Rig, at: usize, before: List<i32>, target: (i32, i32, i32), what: str) -> (i32, i64) {
+// said a fake was there, and when the one at `target` was sent, or -1 if its row doesn't say. Of
+// `digs`, the blocks broken in that tick, a fake near one is put down to it, and one near two to
+// neither, though the plugin's told what it was where the client was sent it on its own (CAL-3241).
+fn check_repairs(rig: mut Rig, at: usize, before: List<i32>, target: (i32, i32, i32), digs: List<(i32, i32, i32)>, what: str) -> (i32, i64) {
     let text = said(mut rig, at, "scope:repairs")
     var found = 0
     var when = -1i64
@@ -445,9 +450,12 @@ fn check_repairs(rig: mut Rig, at: usize, before: List<i32>, target: (i32, i32, 
         assert(v.len() == 11, "{what}: {part}")
         let (x, y, z) = (i32.parse(v[1])!, i32.parse(v[2])!, i32.parse(v[3])!)
         if (x, y, z) == target { listed = true }
+        var close = 0
+        for (dx, dy, dz) in digs { if (dx - x).abs() + (dy - y).abs() + (dz - z).abs() <= TAKEN_BACK { close += 1 } }
+        assert(close < 2 or v[4] == "unknown", "{what}, at {digs}: put down to one: {part}")
         if v[5] != "fake" { continue }
         assert(i32.parse(v[6])! == had(before, x, y, z), "{what}: said {v[6]} at {x},{y},{z}, the client had {had(before, x, y, z)}")
-        assert(i32.parse(v[7])! > 0 and v[4] == "direct", "{what}: {part}")
+        assert(i32.parse(v[7])! > 0 and v[4] == (if close == 1 { "direct" } else { "unknown" }), "{what}, at {digs}: {part}")
         // A vein at the box's foot can have the grass under it as a neighbour, which isn't ground.
         assert(v[8] == "1" or y < BOX_Y + 2, "{what}: {part}")
         let (sent, now) = (i32.parse(v[9])!, i32.parse(v[10])!)
@@ -499,7 +507,7 @@ fn mine_by_fake(rig: mut Rig, who: usize, views: mut List<List<i32>>, stone: i32
         for other in 0..views.len() { follow(mut rig, other, mut views[other]) }
         assert(had(views[who], dig.0, dig.1, dig.2) == 0, "{what}: the dig didn't go through")
         assert(had(views[who], target.0, target.1, target.2) == stone, "{what}: the fake wasn't taken back")
-        let (count, when) = check_repairs(mut rig, who, before, target, what)
+        let (count, when) = check_repairs(mut rig, who, before, target, [dig], what)
         named += count
         if when > 0 { return (named, when) }
         let now = rig.server.repair_tally()
@@ -586,14 +594,24 @@ fn live_repairs(dir: String, runtime: String, flat: bool) {
     let (both, first) = lone_fake(views[steve], stone, (mx, my, mz), digs, doubted, flat) else panic("no lone fake for two digs after {digs}, outside the chunks {doubted}")
     let (ddx, ddy, ddz) = ((first.0 - both.0) / 5, (first.1 - both.1) / 5, (first.2 - both.2) / 5)
     let second = (both.0 + ddx * 4 + ddy, both.1 + ddy * 4 + ddz, both.2 + ddz * 4 + ddx)
+    // Dirt there is sent as the same fake, but on its own, so what it was is known whatever the digs
+    // before sent. Then stone again, for the client to be sent once it's taken back.
+    let shown = had(views[steve], both.0, both.1, both.2)
+    for block in ["dirt", "stone"] {
+        rig.console("setblock {both.0} {both.1} {both.2} {block}")
+        rig.tick_n(3)
+        follow(mut rig, steve, mut views[steve])
+        let now = had(views[steve], both.0, both.1, both.2)
+        assert(now == shown, "with {block} at {both} the client has {now} there, and {shown} before")
+    }
     let whole_view = views[steve].copy()
     mine(mut rig, steve, first, 50)
     mine(mut rig, steve, second, 51)
     rig.tick_n(3)
     follow(mut rig, steve, mut views[steve])
     assert(had(views[steve], both.0, both.1, both.2) == stone, "the fake near two digs stayed")
-    let (_, double) = check_repairs(mut rig, steve, whole_view, both, "two digs at once")
-    assert(double < 0, "a fake two digs took back was put down to one")
+    let (_, told) = check_repairs(mut rig, steve, whole_view, both, [first, second], "two digs at once")
+    assert(told > 0, "the plugin wasn't told what the fake two digs took back was")
     stopped(mut rig)
 }
 

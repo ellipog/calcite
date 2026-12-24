@@ -49993,11 +49993,11 @@ impl Network {
             self.link.diverged("unknown dynamic world lifecycle handle {handle.index()}")
             return
         }
-        let live = if self.link.replaying() { STATUS_OK }
+        let live = if self.link.replaying() { self.replay_flush(d) }
         else if self.shared_provider_dimensions.contains(d) { STATUS_UNSUPPORTED }
         else if self.dynamic_root == none { STATUS_IO_ERROR }
         else if not managed_anvil(join_path(self.dynamic_root.copy()!, self.dim_folder(d))) { STATUS_CONFLICT }
-        // Before the flush, whose work on the world a replay doesn't do where it stays open.
+        // Before the flush, as a replay takes a conflict for one that did nothing, `replay_flush`.
         else if op != WORLD_SNAPSHOT and not self.journal_alone() { STATUS_CONFLICT }
         else { self.flush_dynamic_world(d) }
         let outcome = if live == STATUS_OK { 0u8 }
@@ -50096,7 +50096,18 @@ impl Network {
     // in a replay too, which has no batch but has read the same (CAL-3074).
     fn save_before_unload(mut self, d: usize) -> i32 {
         self.read_before_pause()
-        return if self.link.replaying() { STATUS_OK } else { self.flush_dynamic_world(d) }
+        return if self.link.replaying() { self.replay_flush(d) } else { self.flush_dynamic_world(d) }
+    }
+
+    // What the recording's flush of the world `d` did to it, before what the flush came to is read: it waits for
+    // the entities it has to read, which the log then has before that (CAL-3194). Where it came to a conflict, or
+    // the world can't have what was asked, nothing had been done to the world. What this gives isn't used, as the
+    // log has the status that the plugin got.
+    fn replay_flush(mut self, d: usize) -> i32 {
+        if let outcome = self.link.next_flush_outcome() {
+            if outcome == 0 or outcome == 2 { self.flush_dynamic_level(d) }
+        }
+        return STATUS_OK
     }
 
     /// For a test: what an unload of the world `d` saves, and the status the plugin gets (CAL-3074).
@@ -50116,18 +50127,28 @@ impl Network {
     fn flush_level(mut self, d: usize) -> i32 {
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
         if self.saving == none { return STATUS_IO_ERROR }
-        self.save_dimension(d)
-        self.levels[d].pump()
-        self.entity_drops(d)
-        self.levels[d].save_all_flush()
-        self.save_all_entity_chunks(d)
-        self.save_level()
-        self.journal_now()
+        self.flush_dynamic_level(d)
         let began = self.tick_waits.start()
         let written = self.saver_durable()
         self.tick_waits.end(WAIT_SAVES, began)
         if not written or not self.sync_level(d) { return STATUS_IO_ERROR }
         return STATUS_OK
+    }
+
+    // Hands all of the world `d` over to be saved, as a flush of every level does with each, `save`. A replay does
+    // the same, with nothing to write it.
+    fn flush_dynamic_level(mut self, d: usize) {
+        self.save_dimension(d)
+        self.levels[d].pump()
+        self.entity_drops(d)
+        let who = FLUSH_WAITS - i32.wrap(d)
+        self.light_waits_from_log(d, who)
+        self.levels[d].save_all_flush()
+        self.light_waits_back(d)
+        self.light_waits_taken(d, who, "as a plugin's world was saved")
+        self.save_all_entity_chunks(d)
+        self.save_level()
+        self.journal_now()
     }
 
     fn close_dynamic_world(mut self, d: usize) {
@@ -73588,15 +73609,34 @@ impl Network {
         return back
     }
 
-    // What `show` does of `what`, before the bursts it queued go off.
+    // What `show` does of `what`, before the bursts it queued go off. Each kind is in a group,
+    // a function of its own: a Windows debug build keeps a copy of the entities for each arm that
+    // hands them on, 1.4 MiB when all of them were in here (CAL-3183). It's inlined where the tick
+    // shows an entity's effects, so a release build copies them there no more often than before.
+    @inline
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
-            Shown.Shrieked(shown) => return self.shown_shrieked(es, d, shown),
-            Shown.SensorStep(shown) => return self.shown_sensor_step(es, d, shown),
-            Shown.GameEvent(shown) => return self.shown_game_event(es, d, shown),
+            Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Hurts(_) | Shown.Burns(_) | Shown.Targets | Shown.Acts | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
+            Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
+            Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
+            Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.Jumped(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
+            Shown.Fell(_) | Shown.Plate(_) | Shown.Tripwire(_) | Shown.Dripleaf(_) | Shown.Rail(_) | Shown.Pressed(_) | Shown.Door(_) | Shown.Shrieked(_) | Shown.SensorStep(_) | Shown.Hopper(_) | Shown.EggFall(_) | Shown.EggStep(_) | Shown.BrittleIce(_) | Shown.BrittleStep(_) | Shown.Snow(_) | Shown.Bubbles(_) | Shown.Honey(_) | Shown.Melted(_) | Shown.Doused(_) | Shown.Emptied(_) | Shown.Trampled(_) | Shown.PassedFall(_) | Shown.ChangedBlock | Shown.Waypoint(_) | Shown.Walls(_) | Shown.Air(_) | Shown.EquipLocated => return self.show_touch(es, d, id, what),
+            Shown.Grazed(_) | Shown.Lit(_) | Shown.Broke(_) | Shown.Cracked(_) | Shown.Opened(_) | Shown.ChestOpened(_) | Shown.ChestLoot(_) | Shown.ChestItems(_) | Shown.ChestSpilled(_) | Shown.Harvested(_) | Shown.Planted(_) | Shown.Placed(_) | Shown.Grew(_) | Shown.Grown(_) | Shown.Statue(_) | Shown.Hived(_) | Shown.Composted(_) | Shown.Bed(_) | Shown.Laid(_) | Shown.Destroyed(_) | Shown.WitherBroke(_) | Shown.Rang(_) | Shown.SnowTrail(_) | Shown.Bolt(_) | Shown.Woke(_) => return self.show_block(es, d, id, what),
+            Shown.Worn(_) | Shown.Wore(_) | Shown.ArmorWore(_) | Shown.ArmorWorn(_) | Shown.WolfWorn(_) | Shown.CartLoot(_) | Shown.CartTake(_) | Shown.Took(_) | Shown.Dropped(_) | Shown.Ended | Shown.Merging(_) | Shown.Converted(_) | Shown.Merged(_) | Shown.SkeletonTrap(_) | Shown.Summoned(_) | Shown.CallGolem(_) | Shown.Wololo(_) | Shown.IronGolemGift(_) | Shown.Repriced | Shown.Offers(_) | Shown.Bred(_) | Shown.ShulkerSplit(_) | Shown.FoxBerries(_) | Shown.Tossed(_) | Shown.AllayDropped(_) | Shown.Flung(_) | Shown.Hunt(_) | Shown.Barter(_) | Shown.Picked(_) | Shown.Left(_) | Shown.Awarded(_) => return self.show_thing(es, d, id, what),
+            Shown.Dust(_) | Shown.Level(_) | Shown.Global(_) | Shown.Particle(_) | Shown.Vibration(_) | Shown.Spread(_) | Shown.Event(_) | Shown.EventOf(_) | Shown.GameEvent(_) | Shown.ReleasePoi(_) | Shown.Intersected(_) | Shown.Listening(_) | Shown.ListenerAt(_) | Shown.PoiTold(_) | Shown.Missing(_) | Shown.Warned(_) => return self.show_told(es, d, id, what),
+        }
+    }
+
+    // `show_one`'s group for what a mob's attack does, or a block that hurts as it falls, and what plugins hear
+    // of whom it goes after.
+    fn show_fight(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
             Shown.FallingHurt(hurt) => return self.shown_falling_hurt(es, d, id, hurt),
-            Shown.Fell(fell) => return self.shown_fell(es, d, id, fell),
             Shown.Swung(shown) => return self.shown_swung(es, d, id, shown),
+            Shown.Hurts((kind, amount, lava)) => return self.shown_hurts(es, d, id, kind, amount, lava),
+            Shown.Burns(shown) => return self.shown_burns(es, d, id, shown),
+            Shown.Targets => return self.shown_targets(es, d, id),
+            Shown.Acts => return self.shown_acts(es, d, id),
             Shown.Attack(hit) => return self.shown_attack(es, d, id, hit),
             Shown.Tongued(pull) => return shown_tongued(es, pull),
             Shown.Eaten(hit) => return self.shown_eaten(es, d, id, hit),
@@ -73606,34 +73646,30 @@ impl Network {
             Shown.Darkness(at) => return self.shown_darkness(es, d, id, at),
             Shown.SonicBoom(b) => return self.shown_sonic_boom(es, d, id, b),
             Shown.Ram(r) => return self.shown_ram(es, d, id, r),
-            Shown.Shot(hits, shot) => return self.shown_shot(es, d, id, hits, shot),
             Shown.Stabbed(stabs) => return self.shown_stabbed(es, d, id, stabs),
             Shown.Sting(s) => return self.shown_sting(es, d, id, s),
             Shown.CubeHit(cube) => return self.shown_cube_hit(es, d, id, cube),
             Shown.Beamed(b) => return self.shown_beamed(es, d, id, b),
             Shown.Fatigue(at) => return self.shown_fatigue(es, d, id, at),
             Shown.Breath(player) => return self.shown_breath(es, d, player),
-            Shown.Supported(shown) => return self.shown_supported(es, d, id, shown),
-            Shown.Grace(player) => return self.shown_grace(es, d, id, player),
             Shown.Blinded(target) => return self.shown_blinded(es, d, id, target),
-            Shown.Exploded(c) => return self.shown_exploded(es, d, id, c),
-            Shown.BarProgress(p) => return self.shown_bar_progress(es, d, id, p),
-            Shown.Blasted(c) => return self.shown_blasted(es, d, id, c),
-            Shown.Removed(r) => return self.shown_removed(es, d, id, r),
             Shown.Beaten(beats) => return self.shown_beaten(es, d, id, beats),
-            Shown.Breathed(shown) => return self.shown_breathed(es, d, id, shown),
-            Shown.Quenched(cloud_id) => return self.shown_quenched(es, d, cloud_id),
-            Shown.DragonSeen(progress) => return self.shown_dragon_seen(es, d, id, progress),
-            Shown.DragonKilled => {
-                // `EnderDragonFight.setDragonKilled` (D627), its level's blocks changed with the
-                // entities given back, the items what it broke drops added then.
+            Shown.Fanged(b) => return self.shown_fanged(es, d, b),
+            Shown.Fangs(shown) => return self.shown_fangs(es, d, id, shown),
+            Shown.Roared => {
                 self.send_level_events(d)
-                self.put_entities(d, es)
-                self.dragon_killed(d)
-                self.make_drops(d)
-                self.send_level_events(d)
-                return self.take_entities(d)
+                return self.ravager_roar(es, d, id)
             },
+            Shown.Ravaged(leaves) => return self.shown_ravaged(es, d, id, leaves),
+            Shown.Damaged(kind) => return self.shown_damaged(es, d, id, kind),
+            _ => panic("show_fight was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for what's shot or thrown, and what it does where it lands.
+    fn show_shot(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Shot(hits, shot) => return self.shown_shot(es, d, id, hits, shot),
             Shown.FireballShot(shown) => return self.shown_fireball_shot(es, d, shown),
             Shown.HitAsk(target, pos) => return self.shown_hit_ask(es, d, id, target, pos),
             Shown.Struck(struck) => return self.shown_struck(es, d, id, struck),
@@ -73653,25 +73689,68 @@ impl Network {
             Shown.CrossbowShot(shot) => return self.shown_crossbow_shot(es, d, shot),
             Shown.Hurled(thrown) => return self.shown_hurled(es, d, id, thrown),
             Shown.FireballFired(shot) => return self.shown_fireball_fired(es, d, shot),
-            Shown.Dust(dust) => self.levels[d].fall_dust(dust.state, dust.x, dust.y, dust.z, dust.count),
-            Shown.Level((kind, x, y, z, data)) => self.levels[d].mob_level_event(kind, x, y, z, data),
-            Shown.Global((kind, x, y, z, data)) => self.levels[d].mob_global_event(kind, x, y, z, data),
-            Shown.Awarded(shown) => return self.shown_awarded(es, d, shown),
-            Shown.Particle(p) => self.levels[d].send_particle(p.particle.copy(), p.x, p.y, p.z),
-            Shown.Vibration((x, y, z, offset, ticks)) => self.levels[d].send_entity_vibration(x, y, z, id, offset, ticks),
-            Shown.Spread(s) => return self.shown_spread(es, d, s),
-            Shown.Event(event) => return self.shown_event(es, d, id, event),
-            Shown.EventOf(shown) => return self.shown_event_of(es, d, shown),
-            Shown.Leashed(holder) => return self.shown_leashed(es, d, id, holder),
             Shown.Redirected(shown) => return self.shown_redirected(es, d, shown),
+            Shown.Firework(shown) => return self.shown_firework(es, d, shown),
+            Shown.Spat(t) => return self.shown_spat(es, d, t),
+            _ => panic("show_shot was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for explosions, deaths and what comes of them, the dragon's fight, raids, and
+    // a dolphin's grace.
+    fn show_death(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Supported(shown) => return self.shown_supported(es, d, id, shown),
+            Shown.Grace(player) => return self.shown_grace(es, d, id, player),
+            Shown.Exploded(c) => return self.shown_exploded(es, d, id, c),
+            Shown.BarProgress(p) => return self.shown_bar_progress(es, d, id, p),
+            Shown.Blasted(c) => return self.shown_blasted(es, d, id, c),
+            Shown.Removed(r) => return self.shown_removed(es, d, id, r),
+            Shown.Breathed(shown) => return self.shown_breathed(es, d, id, shown),
+            Shown.Quenched(cloud_id) => return self.shown_quenched(es, d, cloud_id),
+            Shown.DragonSeen(progress) => return self.shown_dragon_seen(es, d, id, progress),
+            Shown.DragonKilled => {
+                // `EnderDragonFight.setDragonKilled` (D627), its level's blocks changed with the
+                // entities given back, the items what it broke drops added then.
+                self.send_level_events(d)
+                self.put_entities(d, es)
+                self.dragon_killed(d)
+                self.make_drops(d)
+                self.send_level_events(d)
+                return self.take_entities(d)
+            },
+            Shown.Raided(shown) => return self.shown_raided(es, d, id, shown),
+            Shown.RaidRecruit(b) => return self.shown_raid_recruit(es, d, id, b),
+            Shown.Shattered(shown) => return self.shown_shattered(es, d, id, shown),
+            Shown.Check => {
+                self.send_level_events(d)
+                return self.check_hanging(es, d, id)
+            },
+            Shown.Infested(fish) => return self.shown_infested(es, d, fish),
+            Shown.Reinforce(t) => return self.shown_reinforce(es, d, id, t),
+            Shown.Omen(due) => return self.shown_omen(es, d, due),
+            Shown.Murdered(who) => return self.shown_murdered(es, d, id, who),
+            Shown.Split(s) => return self.shown_split(es, d, s),
+            Shown.RaidHurt(shown) => return self.shown_raid_hurt(es, d, id, shown),
+            Shown.RaidJoin(shown) => return self.shown_raid_join(es, d, id, shown),
+            Shown.RaidLeader(shown) => return self.shown_raid_leader(es, d, id, shown),
+            Shown.Died(death) => return self.shown_died(es, d, id, death),
+            Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
+            Shown.Spilled(s) => return self.shown_spilled(es, d, id, s),
+            Shown.Survived(s) => return self.shown_survived(es, d, s),
+            _ => panic("show_death was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for riding, leashes, carts, and its way to another place.
+    fn show_ride(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Leashed(holder) => return self.shown_leashed(es, d, id, holder),
+            Shown.Jumped(from) => return self.shown_jumped(es, d, id, from),
             Shown.KnotLeft(knot) => return self.shown_knot_left(es, d, id, knot),
             Shown.PushBroken(knot) => return self.shown_push_broken(es, d, id, knot),
             Shown.Knotted(at) => return self.shown_knotted(es, d, id, at),
             Shown.Tamed(owner) => return self.shown_tamed(es, d, id, owner),
-            Shown.Burns(shown) => return self.shown_burns(es, d, id, shown),
-            Shown.Hurts((kind, amount, lava)) => return self.shown_hurts(es, d, id, kind, amount, lava),
-            Shown.Targets => return self.shown_targets(es, d, id),
-            Shown.Acts => return self.shown_acts(es, d, id),
             Shown.Shouldered(shown) => return self.shown_shouldered(es, d, id, shown),
             Shown.ThrewPlayer => {
                 self.send_level_events(d)
@@ -73720,17 +73799,6 @@ impl Network {
                 self.player_got_off_vehicle(d, id, rider)
                 return self.take_entities(d)
             },
-            Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
-            Shown.Raided(shown) => return self.shown_raided(es, d, id, shown),
-            Shown.RaidRecruit(b) => return self.shown_raid_recruit(es, d, id, b),
-            Shown.Grazed(g) => return self.shown_grazed(es, d, id, g),
-            Shown.Lit(shown) => return self.shown_lit(es, d, shown),
-            Shown.Plate(shown) => return self.shown_plate(es, d, shown),
-            Shown.Tripwire(shown) => return self.shown_tripwire(es, d, shown),
-            Shown.Dripleaf(shown) => return self.shown_dripleaf(es, d, shown),
-            Shown.Rail(shown) => return self.shown_rail(es, d, shown),
-            Shown.Pressed(shown) => return self.shown_pressed(es, d, shown),
-            Shown.Hopper(shown) => return self.shown_hopper(es, d, id, shown),
             Shown.CartSpawner => {
                 // A spawner minecart's spawner's tick (CAL-388), the level's entities back for it
                 // meanwhile.
@@ -73748,122 +73816,6 @@ impl Network {
                 return self.take_entities(d)
             },
             Shown.CartPull(shown) => return self.shown_cart_pull(es, d, id, shown),
-            Shown.CartLoot(at) => return self.shown_cart_loot(es, d, id, at),
-            Shown.CartTake(at) => return self.shown_cart_take(es, d, id, at),
-            Shown.Shattered(shown) => return self.shown_shattered(es, d, id, shown),
-            Shown.Waypoint(shown) => return self.shown_waypoint(es, d, id, shown),
-            Shown.Walls(boxes) => return self.shown_walls(es, d, id, boxes),
-            Shown.Took(shown) => return self.shown_took(es, d, id, shown),
-            Shown.Door(shown) => return self.shown_door(es, d, id, shown),
-            Shown.Firework(shown) => return self.shown_firework(es, d, shown),
-            Shown.Check => {
-                self.send_level_events(d)
-                return self.check_hanging(es, d, id)
-            },
-            Shown.Infested(fish) => return self.shown_infested(es, d, fish),
-            Shown.Reinforce(t) => return self.shown_reinforce(es, d, id, t),
-            Shown.ShulkerSplit(shown) => return self.shown_shulker_split(es, d, shown),
-            Shown.Rang(shown) => return self.shown_rang(es, d, id, shown),
-            Shown.ChestOpened(shown) => return self.shown_chest_opened(es, d, id, shown),
-            Shown.ChestLoot(shown) => return self.shown_chest_loot(es, d, id, shown),
-            Shown.ChestItems(shown) => return self.shown_chest_items(es, d, id, shown),
-            Shown.Opened(shown) => return self.shown_opened(es, d, id, shown),
-            Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
-            Shown.Broke(shown) => return self.shown_broke(es, d, id, shown),
-            Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
-            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
-            Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
-            Shown.EquipLocated => return self.shown_equip_located(es, d, id),
-            Shown.EggFall(shown) => return self.shown_egg_fall(es, d, id, shown),
-            // A snowflake of powder snow it moved in, where its level's random drew one (D698).
-            Shown.Snow(shown) => return self.shown_snow(es, d, shown),
-            // The top of a bubble column it went into, its splashes and bubbles where its level's
-            // random drew them (D700).
-            Shown.Bubbles(((x, y, z), drawn)) => self.levels[d].bubble_particles(x, y, z, drawn),
-            // A honey block it slid down, its slide heard where its level's random drew it and it
-            // isn't silent, and its entity event, 53, where it drew that (D699).
-            Shown.Honey(shown) => return self.shown_honey(es, d, id, shown),
-            // Powder snow it burnt in, melted where mob griefing lets it and it may interact
-            // there, `mayInteract`, a projectile as its owner lets it (D698).
-            Shown.Melted(shown) => return self.shown_melted(es, d, id, shown),
-            Shown.Doused(shown) => return self.shown_doused(es, d, id, shown),
-            Shown.Emptied(shown) => return self.shown_emptied(es, d, shown),
-            Shown.Ended => return self.shown_ended(es, d, id),
-            Shown.Air(shown) => return self.shown_air(es, d, id, shown),
-            Shown.Jumped(from) => return self.shown_jumped(es, d, id, from),
-            Shown.Merging(pair) => return self.shown_merging(es, d, pair),
-            Shown.ChestSpilled(spilled) => return self.shown_chest_spilled(es, d, spilled),
-            Shown.Dropped(shown) => return self.shown_dropped(es, d, id, shown),
-            Shown.EggStep(shown) => return self.shown_egg_step(es, d, id, shown),
-            Shown.BrittleIce(shown) => return self.shown_brittle_ice(es, d, id, shown),
-            Shown.Harvested(shown) => return self.shown_harvested(es, d, id, shown),
-            Shown.Planted(shown) => return self.shown_planted(es, d, shown),
-            Shown.Placed(shown) => return self.shown_placed(es, d, id, shown),
-            Shown.Grew(shown) => return self.shown_grew(es, d, shown),
-            Shown.Grown(shown) => return self.shown_grown(es, d, shown),
-            Shown.Converted(shown) => return self.shown_converted(es, d, id, shown),
-            Shown.Merged(shown) => return self.shown_merged(es, d, shown),
-            Shown.Statue(shown) => return self.shown_statue(es, d, shown),
-            Shown.Hived(shown) => return self.shown_hived(es, d, id, shown),
-            Shown.Fanged(b) => return self.shown_fanged(es, d, b),
-            Shown.Bolt(due) => return self.shown_bolt(es, d, due),
-            Shown.Omen(due) => return self.shown_omen(es, d, due),
-            Shown.Fangs(shown) => return self.shown_fangs(es, d, id, shown),
-            Shown.SkeletonTrap(pushes) => return self.shown_skeleton_trap(es, d, id, pushes),
-            Shown.Summoned(shown) => return self.shown_summoned(es, d, id, shown),
-            Shown.CallGolem(shown) => return self.shown_call_golem(es, d, id, shown),
-            Shown.SnowTrail(spots) => return self.shown_snow_trail(es, d, id, spots),
-            Shown.Wololo(sheep) => return self.shown_wololo(es, d, sheep),
-            Shown.ReleasePoi((dimension, at, kinds, told)) => self.release_poi_in(dimension, at, kinds, told),
-            // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
-            Shown.Intersected(met) => self.debug_intersections_of(d, met),
-            // Its listeners registered again as its move put it in another section, after what
-            // came before, `DynamicGameEventListener.move` (CAL-613).
-            Shown.Listening(radii) => return self.shown_listening(es, d, id, radii),
-            // Where its listeners hear from after its own move, for the game events it made after
-            // it (CAL-858).
-            Shown.ListenerAt(at) => self.levels[d].listener_at(id, at),
-            // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
-            // (CAL-604).
-            Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
-            Shown.IronGolemGift(golem) => return self.shown_iron_golem_gift(es, d, golem),
-            Shown.Murdered(who) => return self.shown_murdered(es, d, id, who),
-            Shown.Roared => {
-                self.send_level_events(d)
-                return self.ravager_roar(es, d, id)
-            },
-            Shown.Ravaged(leaves) => return self.shown_ravaged(es, d, id, leaves),
-            Shown.Destroyed(shown) => return self.shown_destroyed(es, d, id, shown),
-            Shown.WitherBroke(shown) => return self.shown_wither_broke(es, d, id, shown),
-            Shown.Woke(shown) => return self.shown_woke(es, d, id, shown),
-            Shown.Repriced => {
-                self.send_level_events(d)
-                return self.repriced_for(es, d, id)
-            },
-            Shown.Offers(shown) => return self.shown_offers(es, d, id, shown),
-            Shown.Left(shown) => return self.shown_left(es, d, id, shown),
-            Shown.Bred(b) => return self.shown_bred(es, d, id, b),
-            Shown.Split(s) => return self.shown_split(es, d, s),
-            Shown.RaidHurt(shown) => return self.shown_raid_hurt(es, d, id, shown),
-            Shown.RaidJoin(shown) => return self.shown_raid_join(es, d, id, shown),
-            Shown.RaidLeader(shown) => return self.shown_raid_leader(es, d, id, shown),
-            Shown.Damaged(kind) => return self.shown_damaged(es, d, id, kind),
-            Shown.Missing(m) => self.levels[d].unimplemented(m),
-            Shown.Warned(m) => self.logs.push(Entry.warn(m.copy())),
-            Shown.Died(death) => return self.shown_died(es, d, id, death),
-            Shown.Wore(shown) => return self.shown_wore(es, d, id, shown),
-            Shown.ArmorWore(shown) => return self.shown_armor_wore(es, d, id, shown),
-            Shown.ArmorWorn(shown) => return self.shown_armor_worn(es, d, id, shown),
-            Shown.WolfWorn(shown) => return self.shown_wolf_worn(es, d, id, shown),
-            Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
-            Shown.Spilled(s) => return self.shown_spilled(es, d, id, s),
-            Shown.Survived(s) => return self.shown_survived(es, d, s),
-            Shown.Spat(t) => return self.shown_spat(es, d, t),
-            Shown.FoxBerries(shown) => return self.shown_fox_berries(es, d, id, shown),
-            Shown.Tossed(t) => return self.shown_tossed(es, d, t),
-            Shown.AllayDropped(shown) => return self.shown_allay_dropped(es, d, shown),
-            Shown.Flung(t) => return self.shown_flung(es, d, t),
-            Shown.Hunt(h) => return self.shown_hunt(es, d, h),
             Shown.Mount(v) => return self.shown_mount(es, d, id, v),
             Shown.Boarded(shown) => return self.shown_boarded(es, d, id, shown),
             Shown.Dismount(_) => return self.shown_dismount(es, d, id),
@@ -73891,13 +73843,7 @@ impl Network {
                 return self.seat_in(all, d)
             },
             Shown.PeekPush(push) => return self.shown_peek_push(es, d, id, push),
-            Shown.BrittleStep(shown) => return self.shown_brittle_ice(es, d, id, shown),
             Shown.Unride(from) => return self.shown_unride(es, d, id, from),
-            Shown.Barter(b) => return self.shown_barter(es, d, id, b),
-            Shown.Bed(shown) => return self.shown_bed(es, d, shown),
-            Shown.Composted(shown) => return self.shown_composted(es, d, shown),
-            Shown.Picked(shown) => return self.shown_picked(es, d, id, shown),
-            Shown.Laid(laid) => return self.shown_laid(es, d, id, laid),
             Shown.Travel(way) => return self.shown_travel(es, d, id, way),
             // An end gateway it went into, whose cooldown begins (D594).
             Shown.Gateway(g) => return self.shown_gateway(es, d, g),
@@ -73908,6 +73854,154 @@ impl Network {
             // the End with the world's spawn in it (CAL-687), `teleportSameDimension`:
             // `moved_within`.
             Shown.Moved(m) => return self.moved_within(es, d, m),
+            _ => panic("show_ride was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for what comes of where it is: what the blocks it's in, on or falls to do,
+    // the ones a dragon flies into, its waypoint, and its enchantments that depend on the place.
+    fn show_touch(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Shrieked(shown) => return self.shown_shrieked(es, d, shown),
+            Shown.SensorStep(shown) => return self.shown_sensor_step(es, d, shown),
+            Shown.Fell(fell) => return self.shown_fell(es, d, id, fell),
+            Shown.Plate(shown) => return self.shown_plate(es, d, shown),
+            Shown.Tripwire(shown) => return self.shown_tripwire(es, d, shown),
+            Shown.Dripleaf(shown) => return self.shown_dripleaf(es, d, shown),
+            Shown.Rail(shown) => return self.shown_rail(es, d, shown),
+            Shown.Pressed(shown) => return self.shown_pressed(es, d, shown),
+            Shown.Hopper(shown) => return self.shown_hopper(es, d, id, shown),
+            Shown.Waypoint(shown) => return self.shown_waypoint(es, d, id, shown),
+            Shown.Walls(boxes) => return self.shown_walls(es, d, id, boxes),
+            Shown.Door(shown) => return self.shown_door(es, d, id, shown),
+            Shown.Trampled(shown) => return self.shown_trampled(es, d, id, shown),
+            Shown.PassedFall(shown) => return self.shown_passed_fall(es, d, id, shown),
+            Shown.ChangedBlock => return self.shown_changed_block(es, d, id),
+            Shown.EquipLocated => return self.shown_equip_located(es, d, id),
+            Shown.Air(shown) => return self.shown_air(es, d, id, shown),
+            Shown.EggFall(shown) => return self.shown_egg_fall(es, d, id, shown),
+            // A snowflake of powder snow it moved in, where its level's random drew one (D698).
+            Shown.Snow(shown) => return self.shown_snow(es, d, shown),
+            // The top of a bubble column it went into, its splashes and bubbles where its level's
+            // random drew them (D700).
+            Shown.Bubbles(((x, y, z), drawn)) => self.levels[d].bubble_particles(x, y, z, drawn),
+            // A honey block it slid down, its slide heard where its level's random drew it and it
+            // isn't silent, and its entity event, 53, where it drew that (D699).
+            Shown.Honey(shown) => return self.shown_honey(es, d, id, shown),
+            // Powder snow it burnt in, melted where mob griefing lets it and it may interact
+            // there, `mayInteract`, a projectile as its owner lets it (D698).
+            Shown.Melted(shown) => return self.shown_melted(es, d, id, shown),
+            Shown.Doused(shown) => return self.shown_doused(es, d, id, shown),
+            Shown.Emptied(shown) => return self.shown_emptied(es, d, shown),
+            Shown.EggStep(shown) => return self.shown_egg_step(es, d, id, shown),
+            Shown.BrittleIce(shown) => return self.shown_brittle_ice(es, d, id, shown),
+            Shown.BrittleStep(shown) => return self.shown_brittle_ice(es, d, id, shown),
+            _ => panic("show_touch was given what another group shows"),
+        }
+        return es
+    }
+
+    // `show_one`'s group for what it does to a block, or to what a block holds.
+    fn show_block(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Grazed(g) => return self.shown_grazed(es, d, id, g),
+            Shown.Lit(shown) => return self.shown_lit(es, d, shown),
+            Shown.Rang(shown) => return self.shown_rang(es, d, id, shown),
+            Shown.ChestOpened(shown) => return self.shown_chest_opened(es, d, id, shown),
+            Shown.ChestLoot(shown) => return self.shown_chest_loot(es, d, id, shown),
+            Shown.ChestItems(shown) => return self.shown_chest_items(es, d, id, shown),
+            Shown.Opened(shown) => return self.shown_opened(es, d, id, shown),
+            Shown.Cracked(shown) => return self.shown_cracked(es, d, id, shown),
+            Shown.Broke(shown) => return self.shown_broke(es, d, id, shown),
+            Shown.ChestSpilled(spilled) => return self.shown_chest_spilled(es, d, spilled),
+            Shown.Harvested(shown) => return self.shown_harvested(es, d, id, shown),
+            Shown.Planted(shown) => return self.shown_planted(es, d, shown),
+            Shown.Placed(shown) => return self.shown_placed(es, d, id, shown),
+            Shown.Grew(shown) => return self.shown_grew(es, d, shown),
+            Shown.Grown(shown) => return self.shown_grown(es, d, shown),
+            Shown.Statue(shown) => return self.shown_statue(es, d, shown),
+            Shown.Hived(shown) => return self.shown_hived(es, d, id, shown),
+            Shown.Bolt(due) => return self.shown_bolt(es, d, due),
+            Shown.SnowTrail(spots) => return self.shown_snow_trail(es, d, id, spots),
+            Shown.Destroyed(shown) => return self.shown_destroyed(es, d, id, shown),
+            Shown.WitherBroke(shown) => return self.shown_wither_broke(es, d, id, shown),
+            Shown.Woke(shown) => return self.shown_woke(es, d, id, shown),
+            Shown.Bed(shown) => return self.shown_bed(es, d, shown),
+            Shown.Composted(shown) => return self.shown_composted(es, d, shown),
+            Shown.Laid(laid) => return self.shown_laid(es, d, id, laid),
+            _ => panic("show_block was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for items it wears, takes or drops, trades, and mobs that come of it.
+    fn show_thing(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.Awarded(shown) => return self.shown_awarded(es, d, shown),
+            Shown.Worn(slots) => return self.shown_worn(es, d, id, slots),
+            Shown.CartLoot(at) => return self.shown_cart_loot(es, d, id, at),
+            Shown.CartTake(at) => return self.shown_cart_take(es, d, id, at),
+            Shown.Took(shown) => return self.shown_took(es, d, id, shown),
+            Shown.ShulkerSplit(shown) => return self.shown_shulker_split(es, d, shown),
+            Shown.Dropped(shown) => return self.shown_dropped(es, d, id, shown),
+            Shown.Ended => return self.shown_ended(es, d, id),
+            Shown.Merging(pair) => return self.shown_merging(es, d, pair),
+            Shown.Converted(shown) => return self.shown_converted(es, d, id, shown),
+            Shown.Merged(shown) => return self.shown_merged(es, d, shown),
+            Shown.SkeletonTrap(pushes) => return self.shown_skeleton_trap(es, d, id, pushes),
+            Shown.Summoned(shown) => return self.shown_summoned(es, d, id, shown),
+            Shown.CallGolem(shown) => return self.shown_call_golem(es, d, id, shown),
+            Shown.Wololo(sheep) => return self.shown_wololo(es, d, sheep),
+            Shown.IronGolemGift(golem) => return self.shown_iron_golem_gift(es, d, golem),
+            Shown.Repriced => {
+                self.send_level_events(d)
+                return self.repriced_for(es, d, id)
+            },
+            Shown.Offers(shown) => return self.shown_offers(es, d, id, shown),
+            Shown.Left(shown) => return self.shown_left(es, d, id, shown),
+            Shown.Bred(b) => return self.shown_bred(es, d, id, b),
+            Shown.Wore(shown) => return self.shown_wore(es, d, id, shown),
+            Shown.ArmorWore(shown) => return self.shown_armor_wore(es, d, id, shown),
+            Shown.ArmorWorn(shown) => return self.shown_armor_worn(es, d, id, shown),
+            Shown.WolfWorn(shown) => return self.shown_wolf_worn(es, d, id, shown),
+            Shown.FoxBerries(shown) => return self.shown_fox_berries(es, d, id, shown),
+            Shown.Tossed(t) => return self.shown_tossed(es, d, t),
+            Shown.AllayDropped(shown) => return self.shown_allay_dropped(es, d, shown),
+            Shown.Flung(t) => return self.shown_flung(es, d, t),
+            Shown.Hunt(h) => return self.shown_hunt(es, d, h),
+            Shown.Barter(b) => return self.shown_barter(es, d, id, b),
+            Shown.Picked(shown) => return self.shown_picked(es, d, id, shown),
+            _ => panic("show_thing was given what another group shows"),
+        }
+    }
+
+    // `show_one`'s group for what's only sent, heard, told or logged, and for a point of interest
+    // let go.
+    fn show_told(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
+        match what {
+            Shown.GameEvent(shown) => return self.shown_game_event(es, d, shown),
+            Shown.Dust(dust) => self.levels[d].fall_dust(dust.state, dust.x, dust.y, dust.z, dust.count),
+            Shown.Level((kind, x, y, z, data)) => self.levels[d].mob_level_event(kind, x, y, z, data),
+            Shown.Global((kind, x, y, z, data)) => self.levels[d].mob_global_event(kind, x, y, z, data),
+            Shown.Particle(p) => self.levels[d].send_particle(p.particle.copy(), p.x, p.y, p.z),
+            Shown.Vibration((x, y, z, offset, ticks)) => self.levels[d].send_entity_vibration(x, y, z, id, offset, ticks),
+            Shown.Spread(s) => return self.shown_spread(es, d, s),
+            Shown.Event(event) => return self.shown_event(es, d, id, event),
+            Shown.EventOf(shown) => return self.shown_event_of(es, d, shown),
+            Shown.ReleasePoi((dimension, at, kinds, told)) => self.release_poi_in(dimension, at, kinds, told),
+            // What it met as the blocks it was inside acted on it, sent as it met them (CAL-604).
+            Shown.Intersected(met) => self.debug_intersections_of(d, met),
+            // Its listeners registered again as its move put it in another section, after what
+            // came before, `DynamicGameEventListener.move` (CAL-613).
+            Shown.Listening(radii) => return self.shown_listening(es, d, id, radii),
+            // Where its listeners hear from after its own move, for the game events it made after
+            // it (CAL-858).
+            Shown.ListenerAt(at) => self.levels[d].listener_at(id, at),
+            // A point of interest a behavior of its told the debug view `pois` of, `updatePoi`
+            // (CAL-604).
+            Shown.PoiTold(pos) => self.levels[d].debug_poi_told(pos),
+            Shown.Missing(m) => self.levels[d].unimplemented(m),
+            Shown.Warned(m) => self.logs.push(Entry.warn(m.copy())),
+            _ => panic("show_told was given what another group shows"),
         }
         return es
     }
@@ -132383,8 +132477,8 @@ impl Network {
         let who = CLOSING_WAITS - i32.wrap(d)
         self.light_waits_from_log(d, who)
         self.levels[d].close_chunks(drains)
-        // One world unloaded by itself was saved first, which waited for light where a replay, that
-        // saves nothing, doesn't. Nobody sees its light again, so those waits aren't kept.
+        // One world unloaded by itself was saved just before, `flush_dynamic_level`, whose waits for light
+        // are recorded. Nobody sees its light again, so what it waits for here isn't kept.
         if self.unloading_world == some(d) and self.levels[d].light_to_wait.is_empty() and self.levels[d].forget_light_waited() { return }
         self.light_waits_taken(d, who, "as the server stopped")
     }
