@@ -169,7 +169,7 @@ Holds the server up until one of the plugin's operations has a result or one of 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 610 | 1.23 | global, server, live | `hold_tick` | `async_io` | version-resilient |
+| 610 | 1.24 | global, server, live | `hold_tick` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Listens for TCP connections. The first result says that the port is open, with i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 614 | 1.23 | global, server, live | `tcp_listen` | `async_io` | version-resilient |
+| 614 | 1.24 | global, server, live | `tcp_listen` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Asks for a `between` call as soon as the server has time between two ticks. Aski
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 630 | 1.23 | global, server, live | none | `async_io` | version-resilient |
+| 630 | 1.24 | global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ How much longer the `between` call may go on, as recorded in the input log. A pl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 631 | 1.23 | global, server, live | none | `async_io` | version-resilient |
+| 631 | 1.24 | global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);

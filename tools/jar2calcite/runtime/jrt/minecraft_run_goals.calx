@@ -1,0 +1,369 @@
+module jrt.minecraft_run_goals
+
+import jrt.bags.{Bag}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{state_facts, state_material}
+import jrt.block_table.{LIQUID}
+import jrt.classes.{MINECRAFT_AVOID_ENTITY_GOAL, MINECRAFT_LIVING_ENTITY, MINECRAFT_NEAREST_ATTACKABLE_TARGET_GOAL, MINECRAFT_WATER_NAVIGATION}
+import jrt.entities.{body_of, here, info}
+import jrt.entity_host.{attribute, entities_in}
+import jrt.enums_bukkit.{constant_name, is_occluding, is_solid}
+import jrt.lang.{atan2, cos, sin, unit_double}
+import jrt.minecraft_entities.{get_level}
+import jrt.minecraft_goals.{MOVES, TARGETS, is_own, make_nearest, not_here, take}
+import jrt.minecraft_handles.{craft_of, handle_of}
+import jrt.minecraft_moving.{get_target, go_along, is_done, navigation, path_to, sees, set_target}
+import jrt.mob_rest.{is_allied}
+import jrt.outside.{Uuid}
+import jrt.slots.{slots_at}
+import jrt.vm.{Vm}
+import jrt.world_entities.{ref_seen}
+
+// Two of Minecraft's own goals that ask the plugin about whom they find: `NearestAttackableTargetGoal` with a
+// test, or of a class of the plugin's that extends it, and `AvoidEntityGoal`. The server can't ask while a
+// mob takes its turn, so these are run here, as a goal of the plugin's own is.
+
+// refs, after a goal's own: the mob, the class it looks for, the test of that, a second one, the one it
+// found, and the way it goes. prims: for the first its interval, whether it has to see them, and how long it
+// hasn't; for the other how far, how fast from afar and how fast from near, and whether it's near.
+const WHO: usize = 4
+const CLASS: usize = 5
+const TEST: usize = 6
+const FIRST: usize = 7
+const FOUND: usize = 8
+const WAY: usize = 9
+const INTERVAL: usize = 1
+const MUST_SEE: usize = 2
+const UNSEEN: usize = 3
+const FAR: usize = 1
+const WALK: usize = 2
+const SPRINT: usize = 3
+const IS_NEAR: usize = 4
+
+// Whom they look at.
+
+/// The heads that hide someone from their own kind.
+const HEADS: [(str, str); 5] = [
+    ("minecraft:skeleton", "minecraft:skeleton_skull"),
+    ("minecraft:zombie", "minecraft:zombie_head"),
+    ("minecraft:creeper", "minecraft:creeper_head"),
+    ("minecraft:piglin", "minecraft:piglin_head"),
+    ("minecraft:piglin_brute", "minecraft:piglin_head"),
+]
+
+// How much of its reach a mob of this kind sees somebody from.
+fn seen_from(vm: mut Vm, who: Uuid, craft: Ref, is_player: bool, by: String) -> f64 ! Thrown {
+    let body = (try body_of(mut vm, craft)) else return 1.0
+    let slots = slots_at(mut vm, if is_player { Bag.Player(who) } else { Bag.Gear(who) })
+    let first: usize = if is_player { 36 } else { 2 }
+    var out = 1.0
+    if body.sneaking { out *= 0.8 }
+    if body.invisible {
+        var worn = 0
+        for at in first..first + 4 {
+            if at < slots.len() and slots[at] != none { worn += 1 }
+        }
+        let cover = f64(worn) / 4.0
+        out *= 0.7 * (if cover < 0.1 { 0.1 } else { cover })
+    }
+    if first + 3 < slots.len() {
+        if let head = slots[first + 3] {
+            if HEADS.any(|h| by == h.0 and head.id == h.1) { out *= 0.5 }
+        }
+    }
+    return out
+}
+
+// The nearest of its class that the mob may go after, `flat` and `up` around it: one it can fight, within
+// `reach` as far as it shows itself, in sight, and that the tests let through. Null for nobody.
+fn nearest(vm: mut Vm, this: Ref, reach: f64, up: f64, from_eyes: bool, must_see: bool) -> Ref ! Thrown {
+    let mob = vm.peek_r(this, WHO)
+    let craft = try craft_of(mut vm, mob)
+    let body = (try body_of(mut vm, craft)) else return NULL
+    let me = (try info(mut vm, craft)) else return NULL
+    let mine = (try here(mut vm, craft)) else return NULL
+    let class = vm.peek_i(vm.peek_r(this, CLASS), 0)
+    let b = body.box
+    let around = (b.0 - reach, b.1 - up, b.2 - reach, b.3 + reach, b.4 + up, b.5 + reach)
+    let level = vm.host.world_says(me.place.world, "settings", String("difficulty")).as_int() ?? 2
+    let peaceful = level == 0
+    var close: List<(f64, Ref, Ref)> = []
+    for s in entities_in(vm.host, me.place.world, some(around)) {
+        if s.id == mine or not s.info.living or s.info.health <= 0.0 or s.info.kind == "minecraft:ghast" { continue }
+        let is_player = s.info.kind == "minecraft:player"
+        if is_player and (peaceful or [1, 3].contains(vm.host.game_mode(s.id))) { continue }
+        let other = ref_seen(mut vm, s)
+        if other == NULL { continue }
+        let handle = try handle_of(mut vm, other)
+        if not vm.is_a(handle, class) or (try is_allied(mut vm, craft, other)) { continue }
+        let (x, y, z) = (s.info.place.x - me.place.x, s.info.place.y - me.place.y, s.info.place.z - me.place.z)
+        let within = (reach * (try seen_from(mut vm, s.id, other, is_player, me.kind))).max(2.0)
+        if x * x + y * y + z * z > within * within { continue }
+        let h = if from_eyes { y - body.eye_height } else { y }
+        close.push((x * x + h * h + z * z, handle, other))
+    }
+    close.sort_by(|one, two| one.0.total_cmp(two.0))
+    // From the nearest on, so that the plugin is asked, and a line of sight looked along, for few.
+    for c in close {
+        if (try lets_through(mut vm, this, c.1)) and (not must_see or (try sees(mut vm, mob, c.1))) { return c.1 }
+    }
+    return NULL
+}
+
+// What the plugin says of one: a `TargetingConditions.Selector` or a `Predicate`, or null for yes.
+fn lets_through(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let first = vm.peek_r(this, FIRST)
+    if first != NULL and (try (vm.hooks.test_one)(mut vm, first, other)) == 0 { return false }
+    let test = vm.peek_r(this, TEST)
+    if test == NULL { return true }
+    if vm.class_at(this) == MINECRAFT_AVOID_ENTITY_GOAL or vm.extends(vm.class_at(this), MINECRAFT_AVOID_ENTITY_GOAL) {
+        return (try (vm.hooks.test_one)(mut vm, test, other)) != 0
+    }
+    let mob = vm.peek_r(this, WHO)
+    let level = try get_level(mut vm, mob)
+    return (try (vm.hooks.test_target)(mut vm, test, other, level)) != 0
+}
+
+// `NearestAttackableTargetGoal`.
+
+// The server runs it where nothing of it is the plugin's.
+fn init_target(vm: mut Vm, this: Ref, mob: Ref, of: Ref, interval: i32, must_see: bool, test: Ref) ! Thrown {
+    if test == NULL and vm.class_at(this) == MINECRAFT_NEAREST_ATTACKABLE_TARGET_GOAL {
+        try make_nearest(mut vm, this, mob, of, interval, must_see)
+        return
+    }
+    try vm.not_null(mob)
+    try vm.not_null(of)
+    try take(mut vm, this, TARGETS)
+    vm.put_r(this, WHO, mob)
+    vm.put_r(this, CLASS, of)
+    vm.put_r(this, TEST, test)
+    vm.put_i(this, INTERVAL, (interval + 1) / 2)
+    vm.put_i(this, MUST_SEE, if must_see { 1 } else { 0 })
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.<init>(Lnet/minecraft/world/entity/Mob;Ljava/lang/Class;Z)V
+pub fn init_nearest(vm: mut Vm, this: Ref, mob: Ref, of: Ref, must_see: bool) ! Thrown {
+    try init_target(mut vm, this, mob, of, 10, must_see, NULL)
+}
+
+/// Whether they have to be reached doesn't matter to this goal: only those that defend somebody ask that.
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.<init>(Lnet/minecraft/world/entity/Mob;Ljava/lang/Class;ZZ)V
+pub fn init_nearest_reached(vm: mut Vm, this: Ref, mob: Ref, of: Ref, must_see: bool, _reached: bool) ! Thrown {
+    try init_target(mut vm, this, mob, of, 10, must_see, NULL)
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.<init>(Lnet/minecraft/world/entity/Mob;Ljava/lang/Class;ZLnet/minecraft/world/entity/ai/targeting/TargetingConditions$Selector;)V
+pub fn init_nearest_such(vm: mut Vm, this: Ref, mob: Ref, of: Ref, must_see: bool, test: Ref) ! Thrown {
+    try init_target(mut vm, this, mob, of, 10, must_see, test)
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.<init>(Lnet/minecraft/world/entity/Mob;Ljava/lang/Class;IZZLnet/minecraft/world/entity/ai/targeting/TargetingConditions$Selector;)V
+pub fn init_nearest_tested(vm: mut Vm, this: Ref, mob: Ref, of: Ref, interval: i32, must_see: bool, _reached: bool, test: Ref) ! Thrown {
+    try init_target(mut vm, this, mob, of, interval, must_see, test)
+}
+
+fn follow_range(vm: mut Vm, mob: Ref) -> f64 ! Thrown {
+    let craft = try craft_of(mut vm, mob)
+    let who = (try here(mut vm, craft)) else return 0.0
+    return if let a = attribute(vm.host, who, "minecraft:follow_range") { a.value } else { 16.0 }
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.canUse()Z
+pub fn target_can_use(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if try is_own(vm, this) { fail not_here(mut vm, this) }
+    let interval = vm.peek_i(this, INTERVAL)
+    if interval > 0 and vm.host.random_bits() % u64.wrap(interval) != 0 { return false }
+    let mob = vm.peek_r(this, WHO)
+    let reach = try follow_range(mut vm, mob)
+    let up = if vm.peek_i(vm.peek_r(this, CLASS), 0) == MINECRAFT_LIVING_ENTITY { reach } else { 4.0 }
+    let must_see = vm.peek_i(this, MUST_SEE) != 0
+    let found = try nearest(mut vm, this, reach, up, true, must_see)
+    vm.put_r(this, FOUND, found)
+    return found != NULL
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.start()V
+pub fn target_start(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_own(vm, this) { fail not_here(mut vm, this) }
+    vm.put_i(this, UNSEEN, 0)
+    let (mob, found) = (vm.peek_r(this, WHO), vm.peek_r(this, FOUND))
+    try set_target(mut vm, mob, found)
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.canContinueToUse()Z
+pub fn target_goes_on(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if try is_own(vm, this) { fail not_here(mut vm, this) }
+    let mob = vm.peek_r(this, WHO)
+    let now = try get_target(mut vm, mob)
+    let other = if now == NULL { vm.peek_r(this, FOUND) } else { now }
+    if other == NULL { return false }
+    let (craft, theirs) = (try craft_of(mut vm, mob), try craft_of(mut vm, other))
+    let me = (try info(mut vm, craft)) else return false
+    let them = (try info(mut vm, theirs)) else return false
+    if them.health <= 0.0 or them.place.world != me.place.world { return false }
+    if them.kind == "minecraft:player" {
+        let who = (try here(mut vm, theirs)) else return false
+        if [1, 3].contains(vm.host.game_mode(who)) { return false }
+    }
+    if try is_allied(mut vm, craft, theirs) { return false }
+    let reach = try follow_range(mut vm, mob)
+    let (x, y, z) = (them.place.x - me.place.x, them.place.y - me.place.y, them.place.z - me.place.z)
+    if x * x + y * y + z * z > reach * reach { return false }
+    if vm.peek_i(this, MUST_SEE) != 0 {
+        if try sees(mut vm, mob, other) {
+            vm.put_i(this, UNSEEN, 0)
+        } else {
+            let unseen = vm.peek_i(this, UNSEEN) + 1
+            vm.put_i(this, UNSEEN, unseen)
+            if unseen > 30 { return false }
+        }
+    }
+    try set_target(mut vm, mob, other)
+    return true
+}
+
+//@ net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.stop()V
+pub fn target_stop(vm: mut Vm, this: Ref) ! Thrown {
+    if try is_own(vm, this) { fail not_here(mut vm, this) }
+    let mob = vm.peek_r(this, WHO)
+    try set_target(mut vm, mob, NULL)
+    vm.put_r(this, FOUND, NULL)
+}
+
+// `AvoidEntityGoal`.
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.<init>(Lnet/minecraft/world/entity/PathfinderMob;Ljava/lang/Class;FDD)V
+pub fn init_avoid(vm: mut Vm, this: Ref, mob: Ref, of: Ref, far: f32, walk: f64, sprint: f64) ! Thrown {
+    try init_avoid_both(mut vm, this, mob, of, NULL, far, walk, sprint, NULL)
+}
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.<init>(Lnet/minecraft/world/entity/PathfinderMob;Ljava/lang/Class;FDDLjava/util/function/Predicate;)V
+pub fn init_avoid_such(vm: mut Vm, this: Ref, mob: Ref, of: Ref, far: f32, walk: f64, sprint: f64, test: Ref) ! Thrown {
+    try init_avoid_both(mut vm, this, mob, of, NULL, far, walk, sprint, test)
+}
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.<init>(Lnet/minecraft/world/entity/PathfinderMob;Ljava/lang/Class;Ljava/util/function/Predicate;FDDLjava/util/function/Predicate;)V
+pub fn init_avoid_both(vm: mut Vm, this: Ref, mob: Ref, of: Ref, first: Ref, far: f32, walk: f64, sprint: f64, test: Ref) ! Thrown {
+    try vm.not_null(mob)
+    try vm.not_null(of)
+    try take(mut vm, this, MOVES)
+    vm.put_r(this, WHO, mob)
+    vm.put_r(this, CLASS, of)
+    vm.put_r(this, FIRST, first)
+    vm.put_r(this, TEST, test)
+    vm.put_d(this, FAR, f64(far))
+    vm.put_d(this, WALK, walk)
+    vm.put_d(this, SPRINT, sprint)
+}
+
+/// The blocks a mob on foot won't end its way in or on.
+const BAD: [str; 11] = ["FIRE", "SOUL_FIRE", "CACTUS", "SWEET_BERRY_BUSH", "WITHER_ROSE", "POWDER_SNOW", "COBWEB", "MAGMA_BLOCK", "CAMPFIRE", "SOUL_CAMPFIRE", "LAVA_CAULDRON"]
+
+// Whether a mob would go there: on something whole and free, or in water for one that swims.
+fn may_stand(vm: mut Vm, world: String, swims: bool, x: i32, y: i32, z: i32) -> bool ! Thrown {
+    let there = vm.host.state_at(world, x, y, z) else return false
+    let below = vm.host.state_at(world, x, y - 1, z) else return false
+    let is_wet = state_facts(mut vm).value.is(there, LIQUID)
+    let what = state_material(mut vm, there)
+    if swims { return is_wet and (try constant_name(vm, what)) == "WATER" }
+    let under = state_material(mut vm, below)
+    if is_wet or (try is_solid(vm, what)) or not (try is_occluding(vm, under)) { return false }
+    let (a, b) = (try constant_name(vm, what), try constant_name(vm, under))
+    return not BAD.any(|n| a == n or b == n)
+}
+
+// A place up to 16 across and 7 up or down, away from another place: `DefaultRandomPos.getPosAway`.
+fn place_away(vm: mut Vm, swims: bool, world: String, me: (f64, f64, f64), from: (f64, f64, f64)) -> (i32, i32, i32)? ! Thrown {
+    let right = 1.5707963705062866
+    let middle = atan2(me.2 - from.2, me.0 - from.0) - right
+    for _ in 0..10 {
+        let turn = middle + (2.0 * unit_double(vm.host.random_bits()) - 1.0) * right
+        let far = unit_double(vm.host.random_bits()).sqrt() * 16.0 * 1.4142135381698608
+        let (x, z) = (-far * sin(turn), far * cos(turn))
+        let up = i32.wrap(vm.host.random_bits() % 15) - 7
+        if x.abs() > 16.0 or z.abs() > 16.0 { continue }
+        let at = (whole(me.0 + x), whole(me.1) + up, whole(me.2 + z))
+        if try may_stand(mut vm, world, swims, at.0, at.1, at.2) { return some(at) }
+    }
+    return none
+}
+
+fn whole(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+fn apart(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let (x, y, z) = (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+    return x * x + y * y + z * z
+}
+
+// Where the handle of an entity is.
+fn place(vm: mut Vm, handle: Ref) -> (f64, f64, f64)? ! Thrown {
+    let craft = try craft_of(mut vm, handle)
+    return if let e = try info(mut vm, craft) { some((e.place.x, e.place.y, e.place.z)) } else { none }
+}
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.canUse()Z
+pub fn avoid_can_use(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let far = vm.peek_d(this, FAR)
+    let found = try nearest(mut vm, this, far, 3.0, false, true)
+    vm.put_r(this, FOUND, found)
+    if found == NULL { return false }
+    let mob = vm.peek_r(this, WHO)
+    let me = (try place(mut vm, mob)) else return false
+    let them = (try place(mut vm, found)) else return false
+    let craft = try craft_of(mut vm, mob)
+    let about = (try info(mut vm, craft)) else return false
+    let way = try navigation(mut vm, mob)
+    let swims = vm.class_at(way) == MINECRAFT_WATER_NAVIGATION
+    let to = (try place_away(mut vm, swims, about.place.world, me, them)) else return false
+    // Where it goes is the middle of the block's floor.
+    let at = (f64(to.0) + 0.5, f64(to.1), f64(to.2) + 0.5)
+    if apart(them, at) < apart(them, me) { return false }
+    let path = try path_to(mut vm, way, at.0, at.1, at.2, 0)
+    vm.put_r(this, WAY, path)
+    return path != NULL
+}
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.canContinueToUse()Z
+pub fn avoid_goes_on(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let mob = vm.peek_r(this, WHO)
+    let way = try navigation(mut vm, mob)
+    return not (try is_done(mut vm, way))
+}
+
+fn go(vm: mut Vm, this: Ref, speed: f64) ! Thrown {
+    let mob = vm.peek_r(this, WHO)
+    let way = try navigation(mut vm, mob)
+    let path = vm.peek_r(this, WAY)
+    _ = try go_along(mut vm, way, path, speed)
+}
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.start()V
+pub fn avoid_start(vm: mut Vm, this: Ref) ! Thrown {
+    vm.put_i(this, IS_NEAR, 0)
+    let speed = vm.peek_d(this, WALK)
+    try go(mut vm, this, speed)
+}
+
+/// Faster within 7 blocks of who it flees.
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.tick()V
+pub fn avoid_tick(vm: mut Vm, this: Ref) ! Thrown {
+    let found = vm.peek_r(this, FOUND)
+    if found == NULL { return }
+    let mob = vm.peek_r(this, WHO)
+    let me = (try place(mut vm, mob)) else return
+    let them = (try place(mut vm, found)) else return
+    let near = if apart(me, them) < 49.0 { 1 } else { 0 }
+    if near == vm.peek_i(this, IS_NEAR) { return }
+    vm.put_i(this, IS_NEAR, near)
+    let speed = vm.peek_d(this, if near == 1 { SPRINT } else { WALK })
+    try go(mut vm, this, speed)
+}
+
+//@ net/minecraft/world/entity/ai/goal/AvoidEntityGoal.stop()V
+pub fn avoid_stop(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, FOUND, NULL)
+}

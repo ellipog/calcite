@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.24")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -264,7 +264,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | `stop_sound` | Stopper lyder. | `sound` og `category`. |
 | `game_event` | En spillhendelse, for eksempel regn. | `event` og `param`. |
 
-`world_act` har én handling som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`. Uten `source` slipper hver blokk som ødelegges noe. Med en avgjør spillreglene for TNT eller for mobber.
+`world_act` har to handlinger som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`. Uten `source` slipper hver blokk som ødelegges noe. Med en avgjør spillreglene for TNT eller for mobber. Den andre, `save`, lagrer alle verdener slik `save-all flush` gjør, og filene er ferdig skrevet når kallet er over.
 
 ### Oppslag {#looks}
 

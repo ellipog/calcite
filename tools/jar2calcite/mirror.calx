@@ -1,7 +1,8 @@
 module tools.jar2calcite.mirror
 
 import std.hash.{sha1}
-import tools.jar2calcite.classfile.{Annotation, ClassFile, Element, Field, Method}
+import tools.jar2calcite.classfile.{Annotation, ClassFile, Const, Element, Field, Method}
+import tools.jar2calcite.library.{LibField}
 import tools.jar2calcite.program.{Program, is_library}
 import tools.jar2calcite.reflect.{BUDDY_NOTES, GSON_NOTES, SAVES}
 
@@ -10,6 +11,8 @@ import tools.jar2calcite.reflect.{BUDDY_NOTES, GSON_NOTES, SAVES}
 
 /// For a constant of the library's that may not be there. `jrt/members.calx` has it too.
 const PERHAPS: i32 = 0x100000
+/// For one that's read by a function which reads others too and is given its name. `jrt/members.calx` has it too.
+const BY_NAME: i32 = 0x200000
 /// `ACC_SUPER`, which Java leaves out of a class's flags.
 const ACC_SUPER: u16 = 0x20
 /// How deep a generic type may be, and how long. Reading one goes as deep as it does.
@@ -95,9 +98,17 @@ fn librarys(p: Program, class: i32) -> String {
         outer = p.class_ids.get(name[..at].copy()) ?? -1
     }
     var lines = [line(["c", "{flags}", "{p.reflected.kept.get(class) ?? 0}", if outer >= 0 { "m" } else { "t" }, "{outer}", "", c.interfaces.map(|i| "{i}").join(",")])].to_list()
+    var told = Set<String>()
+    if p.reflected.whole.contains(class) {
+        add_public(p, class, name, mut lines, mut told)
+    }
+    var known: Map<String, LibField> = Map()
+    for f in p.lib.fields_of(name) {
+        known.insert("{f.name}:{f.desc}", f.copy())
+    }
     for (n, x) in p.reflected.callables.enumerate() {
         // What sets a field is told with the field.
-        if x.class != class or x.name.ends_with("=") {
+        if x.class != class or x.name.ends_with("=") or x.name.ends_with("*") or told.contains("{x.name}:{x.desc}") {
             continue
         }
         if x.desc.starts_with("(") {
@@ -109,15 +120,65 @@ fn librarys(p: Program, class: i32) -> String {
             // for Minecraft's, which plugins read and set themselves.
             let setter = p.reflected.callable_ids.get("{class}.{x.name}={x.desc}")
             var of = if x.is_static { 25 } else { (if name.starts_with("net/minecraft/") { 1 } else { 2 }) | (if setter == none { 16 } else { 0 }) }
+            let field = "{x.name}:{x.desc}"
+            let paper = if known.contains(field) { some(known[field].copy()) } else { none }
+            if let f = paper {
+                of = f.flags
+            }
             let is_known = if let (_, all) = p.lib.constants.find(name) { all.contains(x.name) } else { false }
             if not is_known and not p.lib.functions.contains("{name}.{x.name}:{x.desc}") {
                 of |= PERHAPS | (if up == "java/lang/Enum" { 0x4000 } else { 0 })
             }
-            let whole = if let said = p.lib.signatures.find("{name}.{x.name}") { signature_of(p, said) } else { String() }
-            lines.push(line(["f", "{of}", "{-1 - i32.wrap(n)}", x.name.copy(), x.desc.copy(), whole, "", if let sets = setter { "{sets}" } else { "" }]))
+            let whole = if let said = p.lib.signatures.find("{name}.{x.name}") { signature_of(p, said) } else if let f = paper { signature_of(p, f.signature) } else { String() }
+            let notes = if let f = paper { notes_of(p, f) } else { String() }
+            lines.push(line(["f", "{of}", "{-1 - i32.wrap(n)}", x.name.copy(), x.desc.copy(), whole, notes, if let sets = setter { "{sets}" } else { "" }]))
         }
     }
     return lines.join("\n")
+}
+
+// All the public fields of one of the library's classes that the library can give, in Java's order. Those that only
+// their names tell apart are in one line.
+fn add_public(p: Program, class: i32, name: String, lines: mut List<String>, told: mut Set<String>) {
+    var names: List<String> = []
+    var start = String()
+    for f in p.lib.fields_of(name) {
+        let by = p.lib.found_by(name, f.name, f.desc) ?? f.name.copy()
+        let n = p.reflected.callable_ids.get("{class}.{by}{f.desc}") else continue
+        told.insert("{f.name}:{f.desc}")
+        let flags = f.flags | (if by.ends_with("*") { BY_NAME } else { 0 })
+        let said = notes_of(p, f)
+        if let setter = p.reflected.callable_ids.get("{class}.{f.name}={f.desc}") {
+            add_names(mut lines, start, names)
+            names = []
+            lines.push(line(["f", "{flags}", "{-1 - i32.wrap(n)}", f.name.copy(), f.desc.copy(), signature_of(p, f.signature), said, "{setter}"]))
+            continue
+        }
+        let head = line(["g", "{flags}", "{-1 - i32.wrap(n)}", f.desc.copy(), signature_of(p, f.signature), said])
+        if head != start {
+            add_names(mut lines, start, names)
+            names = []
+            start = head
+        }
+        names.push(f.name.copy())
+    }
+    add_names(mut lines, start, names)
+}
+
+// `@Deprecated`, the one annotation of a field that's there as the server runs.
+fn notes_of(p: Program, f: LibField) -> String {
+    let (since, goes) = f.deprecated else return String()
+    let there = Element.Number(b'Z', Const.Int(if goes { 1 } else { 0 }))
+    return annotations_of(p, [Annotation { desc: "Ljava/lang/Deprecated;", values: [("since", Element.Text(since.copy())), ("forRemoval", there)] }])
+}
+
+fn add_names(lines: mut List<String>, start: String, names: List<String>) {
+    if names.is_empty() {
+        return
+    }
+    // `line` leaves out what's empty at the end, and the names are the seventh part.
+    let tabs = start.split("\t").len() - 1
+    lines.push("{start}{"\t".repeat(6 - tabs)}{names.join(" ")}")
 }
 
 fn plugins(p: Program, class: i32, k: usize) -> String {

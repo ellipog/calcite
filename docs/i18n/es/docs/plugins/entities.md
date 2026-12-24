@@ -124,7 +124,7 @@ import calcite.attrs.{command, plugin}
 import calcite.kit.{Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.23")
+@plugin(id: "strike", name: "Strike", version: "0.1.0", api: "1.24")
 pub struct StrikePlugin {
     strike: Strike
 }
@@ -264,7 +264,7 @@ Y estas solo cambian lo que muestra el cliente de un jugador, hasta que el servi
 | `stop_sound` | Detiene sonidos. | `sound` y `category`. |
 | `game_event` | Un evento de juego, como la lluvia. | `event` y `param`. |
 
-`world_act` tiene una que hace algo: `explode`, con `at`, `power`, hasta 128, `fire`, `breaks`, 0 para no tocar los bloques, y `source`. Sin `source`, todos los bloques que rompe sueltan algo. Con uno, deciden las reglas del juego de la TNT o de las criaturas.
+`world_act` tiene dos que hacen algo: `explode`, con `at`, `power`, hasta 128, `fire`, `breaks`, 0 para no tocar los bloques, y `source`. Sin `source`, todos los bloques que rompe sueltan algo. Con uno, deciden las reglas del juego de la TNT o de las criaturas. La otra, `save`, guarda todos los mundos como `save-all flush`, y los archivos están completos cuando termina la llamada.
 
 ### Consultas {#looks}
 

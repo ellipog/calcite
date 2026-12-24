@@ -34,10 +34,11 @@ import plugin.abi_v1.{CAP_CONSOLE, CAP_LIVE, EVENT_BLOCK_COMMAND, EVENT_COMMAND_
 import plugin.abi_v1.{Abilities, AsyncWait, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, STATUS_WRONG_SCOPE, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
-import plugin.abi_v1.{WorldBorderState, WorldInfo}
+import plugin.abi_v1.{WorldBorderState, WorldInfo, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.block_tables.{OwnFacts, block_table, state_table}
 import plugin.item_stacks.{checked_stack}
+import plugin.load_packs.{MadePack, runs_commands}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
 import datafix.pieces.{upgrade_piece}
@@ -374,6 +375,8 @@ pub struct Registration {
     pub local_identity_claimed: bool = false
     pub events: Map<u32, u32> = Map<u32, u32>()
     recipe_reader: Box<RecipeReader>? = none
+    /// The files of the data pack it makes as it loads (D2980).
+    pub pack: MadePack = MadePack {}
     pub custom: PluginRegistries
     pub hooks: Declarations
     next_subscription: u32 = 0
@@ -1144,6 +1147,16 @@ pub interface LentChunks {
     fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings, before: mut BeforeClosing) -> i32 {
         return STATUS_UNSUPPORTED
     }
+    /// Deletes the folder of the closed world `name` as `world_remove` says, for the plugin `by`. `whole`
+    /// for one that may delete what the server didn't make. `why` gets the reason where it can't.
+    fn remove_world(self, name: Identifier, whole: bool, by: String, why: mut String) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+    /// Copies the folder of the world `from` to `to` as `world_clone` says, for the plugin `by`. What the
+    /// call did `before` it goes first where the world is open.
+    fn clone_world(self, from: Identifier, to: Identifier, whole: bool, by: String, b: mut Bindings, before: mut BeforeClosing, why: mut String) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 /// What a call did before it closes a world that the server would only do as the call ends, though it has
@@ -1475,6 +1488,8 @@ impl PlayerChange {
     /// ended a step.
     pub fn goes_early(self) -> bool {
         return match self {
+            // Only where the call closes the world they leave, `moves_to`.
+            PlayerChange.Handoff(_, _) => false,
             PlayerChange.Teleport(_, _) => true,
             PlayerChange.Mode(_, _) => true,
             PlayerChange.Abilities(_, _) => true,
@@ -1485,6 +1500,15 @@ impl PlayerChange {
             PlayerChange.SetExperience(_, _) => true,
             PlayerChange.ShowExperience(_, _) => true,
             _ => false,
+        }
+    }
+
+    /// Whom it sends where at no cost, or none for any other change.
+    pub fn moves_to(self) -> (u64, Location)? {
+        return match self {
+            PlayerChange.Teleport(who, to) => some((who, to)),
+            PlayerChange.Handoff(who, to) => some((who, to)),
+            _ => none,
         }
     }
 }
@@ -2246,6 +2270,42 @@ impl WorldChange {
             _ => {},
         }
     }
+
+    fn project_state(self, row: mut WorldRow) {
+        match self {
+            WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
+            WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
+            WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
+            WorldChange.Time(ticks) => row.time = ticks,
+            WorldChange.Weather(kind, _) => {
+                row.set(WORLD_FLAG_RAINING, kind != 0)
+                row.set(WORLD_FLAG_THUNDERING, kind == 2)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A world's state as `world_state` gives it: `flags` are `WorldFlag`'s, `time` and `day_length`
+/// its default clock's, 0 where it has none, and `world` its handle, 0 for one that's gone.
+pub struct WorldRow {
+    pub world: u64 = 0
+    pub time: i64 = 0
+    pub day_length: u32 = 0
+    pub type_id: u32 = 0
+    pub moon_phase: u32 = 0
+    pub difficulty: u32 = 0
+    pub flags: u32 = 0
+}
+
+impl WorldRow {
+    pub fn has(self, flag: u32) -> bool {
+        return self.flags & flag != 0
+    }
+
+    pub fn set(mut self, flag: u32, on: bool) {
+        self.flags = if on { self.flags | flag } else { self.flags & ~flag }
+    }
 }
 
 impl SpawnWish {
@@ -2297,6 +2357,65 @@ pub struct BanFrame {
     pub epoch: String
     pub now: i64
     pub pending: Set<String> = Set<String>()
+}
+
+/// The parts of a plugin that ran in a call, as it said itself with `part_running`: a converted bundle has
+/// several plugins in it, and whoever reads the log wants to know which (D2991).
+pub struct Parts {
+    names: List<String> = []
+    took: List<u64> = []
+    now: usize? = none
+    since: u64 = 0
+}
+
+/// The most parts a call can name, and how long a name can be, in bytes.
+const MOST_PARTS: usize = 256
+const PART_BYTES: usize = 256
+
+impl Parts {
+    // Ends the time of the part that ran.
+    fn close(mut self) {
+        let at = unsafe { cx_clock_ns() }
+        if let i = self.now { self.took[i] += at.saturating_sub(self.since) }
+        self.since = at
+    }
+
+    // Whether there's room for the part called `name`.
+    fn turn(mut self, name: String) -> bool {
+        self.close()
+        self.now = none
+        if name.is_empty() { return true }
+        if let i = self.names.position(|n| n == name) {
+            self.now = some(i)
+            return true
+        }
+        if self.names.len() >= MOST_PARTS { return false }
+        self.names.push(name.copy())
+        self.took.push(0)
+        self.now = some(self.names.len() - 1)
+        return true
+    }
+
+    /// Which part ran as the call ended, and which took the most of it, for the log and the report.
+    pub fn text(self) -> String {
+        var most: usize = 0
+        for i in 1..self.took.len() {
+            if self.took[i] > self.took[most] { most = i }
+        }
+        let long = "{f64.nearest(self.took[most]) / 1000000.0:.1} ms"
+        let i = self.now else { return "after {long} in {self.names[most]}" }
+        return if i == most { "in {self.names[i]}, which took {long}" } else { "in {self.names[i]}, after {long} in {self.names[most]}" }
+    }
+}
+
+/// Takes what the call said of the plugin's parts, or none if it named none.
+pub fn take_parts(addr: u64) -> Parts? {
+    if addr == 0 { return none }
+    var s = unsafe { state_at(addr) }
+    var out = s.value.parts.take()
+    if let p = mut out { p.close() }
+    unsafe { _ = s.into_ptr() }
+    return out
 }
 
 pub struct Effects {
@@ -2927,6 +3046,10 @@ pub struct Bindings {
     pub world_clocks: Shared<Map<u64, bool>>? = none
     pub world_weather: Shared<Map<u64, bool>>? = none
     pub world_borders_read_only: bool = false
+    /// Each world's state, by its place among the dimensions, and each game rule's value by its
+    /// name: replaced whenever either changes, so every call sees them as they are.
+    pub world_rows: Shared<List<WorldRow>>? = none
+    pub game_rules: Shared<Map<String, String>>? = none
     pub world_opens: Shared<WorldOpens>? = none
     /// The name of the time zone the server's machine is in, UTC where none's told.
     pub time_zone: Shared<String>? = none
@@ -2943,6 +3066,8 @@ pub struct Bindings {
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: Shared<List<(u64, String)>>? = none
+    /// Those closed whose `world_unload` plugins haven't had yet, which still answer with their name.
+    pub closed_worlds: List<(u64, String)> = []
     pub owners: Shared<Owners>? = none
     // Net callbacks keep the tick's view even while a join sees the newly placed player.
     pub net_players: Shared<List<OnlinePlayer>>? = none
@@ -3471,6 +3596,8 @@ pub struct CoreState {
     failed: (u32, i32)? = none
     // Whether the call under way said why it failed itself.
     said: bool = false
+    // The plugin's parts that ran in this call, once it names one.
+    parts: Parts? = none
     storage_failure: String? = none
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
@@ -3613,6 +3740,7 @@ impl CoreState {
         }
         if not self.error.is_empty() { self.error.clear() }
         self.failed = none
+        if self.parts != none { self.parts = none }
         self.storage_failure = none
         self.log_bytes = 0
         self.log_lines = 0
@@ -4353,6 +4481,17 @@ impl CoreHost {
         return status
     }
 
+    // The name of a world that's closed, where its `world_unload` is still to come.
+    fn closed_world(self, world: AbiHandle) -> String? {
+        let s = unsafe { state_at(self.state) }
+        var name: String? = none
+        if let b = s.value.bindings {
+            for (raw, called) in b.closed_worlds { if raw == world.raw { name = some(called.copy()) } }
+        }
+        unsafe { _ = s.into_ptr() }
+        return name
+    }
+
     fn world_open_status(self, world: AbiHandle) -> i32 {
         var host = self
         var state = 0u32
@@ -4464,7 +4603,7 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if s.value.effects != 0 {
             let e = s.value.changes()
-            if not waits and e.value.service_players.is_empty() and e.value.players.all(|c| c.goes_early()) { before.players = e.value.players.copy() }
+            if not waits and e.value.service_players.is_empty() and e.value.players.all(|c| c.goes_early() or c.moves_to() != none) { before.players = e.value.players.copy() }
             before.orders = e.value.entity_orders.filter(|o| not o.after)
             if save {
                 before.blocks = e.value.blocks.filter(|w| w.world == world.raw)
@@ -4729,6 +4868,44 @@ impl CoreHost {
         let whole = lent else fail STATUS_WRONG_PHASE
         if native { fail STATUS_UNSUPPORTED }
         return whole
+    }
+
+    // `world`'s state, with this call's own changes of it that wait to be applied. What a plugin
+    // reads of it is refused as `world_name` refuses it, and while a plugin loads, when the
+    // server's worlds may not be read yet.
+    fn world_row(self, ctx: CtxToken, world: AbiHandle) -> WorldRow ! i32 {
+        if ctx.in_load() { fail STATUS_WRONG_PHASE }
+        if not world.is(HANDLE_WORLD) { fail STATUS_BAD_HANDLE }
+        if let p = self.permission_subject() {
+            if p.location.world != world.raw { fail STATUS_STALE_HANDLE }
+        }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { fail status }
+        }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var found: WorldRow? = none
+        if let b = s.value.bindings {
+            if let rows = b.world_rows {
+                status = STATUS_STALE_HANDLE
+                for row in rows.value {
+                    if row.world == world.raw { found = some(row) }
+                }
+            }
+        }
+        if s.value.effects != 0 {
+            if let row = mut found {
+                let e = s.value.changes()
+                for (raw, change) in e.value.world_changes {
+                    if raw == world.raw { change.project_state(mut row) }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let row = found else fail status
+        return row
     }
 
     fn keep_world_change(self, world: AbiHandle, change: own WorldChange) -> i32 {
@@ -7250,6 +7427,11 @@ fn work_in(given: JavaHashMap<String, Tag>, pos: BlockPos) -> BlockDeed? {
 
 fn number_in(fields: JavaHashMap<String, Tag>, key: str) -> i32 {
     return if let n = fields.find(key) { i32.wrap(n.number_long() ?? 0) } else { 0 }
+}
+
+// Why the data of a block entity of the type `kind` was refused.
+fn needs_console(kind: String) -> String {
+    return "only a plugin with `console` can write the data of {kind}, which vanilla lets only operators set"
 }
 
 fn one_block(pos: BlockPos) -> BlockBox {
@@ -10196,7 +10378,11 @@ impl HostV1 for CoreHost {
             var kind: String? = none
             if let Tag.Compound(fields) = had { if let Tag.Str(id) = fields.find("id") { kind = some(id.copy()) } }
             let id = kind else { unsafe { _ = s.into_ptr() }; return STATUS_NOT_FOUND }
-            if op_only(id) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 { unsafe { _ = s.into_ptr() }; return STATUS_DENIED }
+            if op_only(id) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+                unsafe { _ = s.into_ptr() }
+                self.say_why(needs_console(id))
+                return STATUS_DENIED
+            }
         }
         let most = s.value.most_blocks()
         var e = s.value.changes()
@@ -10273,7 +10459,9 @@ impl HostV1 for CoreHost {
         let Tag.Compound(fields) = data else return leave(s, e, STATUS_INTERNAL)
         let Tag.Str(kind) = fields.find("id") else return leave(s, e, STATUS_NOT_FOUND)
         if op_only(kind) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
-            return leave(s, e, STATUS_DENIED)
+            let refused = leave(s, e, STATUS_DENIED)
+            self.say_why(needs_console(kind))
+            return refused
         }
         if e.value.blocks.len() >= most { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let bytes = BLOCK_WRITE_BYTES + nbt.len()
@@ -10676,6 +10864,48 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn world_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut WorldState) -> i32 {
+        match self.world_row(ctx, world) {
+            ok(row) => out = WorldState {
+                time: row.time,
+                day: if row.day_length == 0 { 0 } else { row.time.floor_div(i64(row.day_length)) },
+                dimension_type: entry_handle(REGISTRY_DIMENSION_TYPE, row.type_id).raw,
+                day_length: row.day_length,
+                moon_phase: row.moon_phase,
+                difficulty: row.difficulty,
+                flags: row.flags,
+            },
+            err(status) => return status,
+        }
+        return STATUS_OK
+    }
+
+    fn world_game_rule(mut self, ctx: CtxToken, world: AbiHandle, rule: String, out: mut String) -> i32 {
+        let row = match self.world_row(ctx, world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let ok(id) = Identifier.parse(rule) else return STATUS_NOT_FOUND
+        if id.namespace != "minecraft" { return STATUS_NOT_FOUND }
+        let name = id.path
+        // A world has its own of these two where a plugin set it.
+        if name == "pvp" or name == "spawn_mobs" {
+            out = String(if row.has(if name == "pvp" { WORLD_FLAG_PVP } else { WORLD_FLAG_SPAWNING }) { "true" } else { "false" })
+            return STATUS_OK
+        }
+        let s = unsafe { state_at(self.state) }
+        var value: String? = none
+        if let b = s.value.bindings {
+            if let rules = b.game_rules {
+                if let text = rules.value.find(name) { value = some(text.copy()) }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let known = value else return STATUS_NOT_FOUND
+        out = known
+        return STATUS_OK
+    }
+
     fn world_set_border_size(mut self, ctx: CtxToken, world: AbiHandle, diameter: f64, ticks: i32) -> i32 {
         if not diameter.is_finite() or diameter < 1.0 or diameter > 59999968.0 or ticks < 0 { return STATUS_BAD_ARGUMENT }
         return self.keep_world_change(world, WorldChange.Size(diameter, ticks))
@@ -10979,9 +11209,13 @@ impl HostV1 for CoreHost {
         let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
         if let given = fields.find(String("like")) {
             let Tag.Str(like) = given else return STATUS_BAD_ARGUMENT
-            if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("seed") or fields.contains("flat") { return STATUS_BAD_ARGUMENT }
+            if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("seed") or fields.contains("flat") or fields.contains("stem") { return STATUS_BAD_ARGUMENT }
             let worlds = self.worlds() else return STATUS_WRONG_PHASE
             if not worlds.value.any(|entry| entry.0 != 0 and entry.1 == like) { return STATUS_NOT_FOUND }
+        } else if let stem = fields.find(String("stem")) {
+            let Tag.Compound(_) = stem else return STATUS_BAD_ARGUMENT
+            if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("flat") { return STATUS_BAD_ARGUMENT }
+            let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
         } else {
             let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
             let Tag.Str(generator) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
@@ -11028,9 +11262,11 @@ impl HostV1 for CoreHost {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
         let status = self.world_open_status(world)
         if status != STATUS_OK {
-            // The server's own worlds stay open as long as it runs.
             let worlds = self.worlds() else return STATUS_WRONG_PHASE
-            return if world_slot(worlds.value, world) != none { STATUS_DENIED } else { status }
+            let slot = world_slot(worlds.value, world) else return status
+            // The Overworld stays open as long as the server runs.
+            let closes = worlds.value[slot].1 == "minecraft:the_nether" or worlds.value[slot].1 == "minecraft:the_end"
+            if not closes or self.has_capability(ctx, CAP_WHOLE_WORLD) != 1 { return STATUS_DENIED }
         }
         let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
         var before = self.before_closing(world, save, frame.waiting_players != none)
@@ -11043,6 +11279,59 @@ impl HostV1 for CoreHost {
         self.world_changed(held, wall, cpu)
         if before.done { self.went_before_closing(world, before, if moved { held.online.copy() } else { none }) }
         return closed
+    }
+
+    fn world_remove(mut self, ctx: CtxToken, name: String) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let ok(id) = Identifier.parse(name) else return STATUS_BAD_ARGUMENT
+        if not world_name_fits(name, id) { return STATUS_BAD_ARGUMENT }
+        let (lent, frame, by) = match self.world_lent() {
+            ok(l) => l,
+            err(e) => {
+                if e == STATUS_UNSUPPORTED { self.say_why(self.why_no_worlds()) }
+                return e
+            },
+        }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var why = String()
+        let status = lent.remove_world(id, self.has_capability(ctx, CAP_WHOLE_WORLD) == 1, by, mut why)
+        self.world_changed(frame, wall, cpu)
+        if status != STATUS_OK { self.say_why(why) }
+        return status
+    }
+
+    fn world_clone(mut self, ctx: CtxToken, from: String, to: String) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let ok(source) = Identifier.parse(from) else return STATUS_BAD_ARGUMENT
+        let ok(target) = Identifier.parse(to) else return STATUS_BAD_ARGUMENT
+        if not world_name_fits(from, source) or not world_name_fits(to, target) or from == to { return STATUS_BAD_ARGUMENT }
+        let (lent, frame, by) = match self.world_lent() {
+            ok(l) => l,
+            err(e) => {
+                if e == STATUS_UNSUPPORTED { self.say_why(self.why_no_worlds()) }
+                return e
+            },
+        }
+        var before = BeforeClosing {}
+        var world = AbiHandle { raw: 0 }
+        if let worlds = self.worlds() {
+            for (raw, name) in worlds.value { if name == from { world = AbiHandle { raw: raw } } }
+        }
+        if world.raw != 0 {
+            before = self.before_closing(world, true, frame.waiting_players != none)
+            // Nobody leaves for a copy.
+            before.players.clear()
+        }
+        var held = frame
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        var why = String()
+        let status = lent.clone_world(source, target, self.has_capability(ctx, CAP_WHOLE_WORLD) == 1, by, mut held, mut before, mut why)
+        self.world_changed(held, wall, cpu)
+        if before.done { self.went_before_closing(world, before, none) }
+        if status != STATUS_OK { self.say_why(why) }
+        return status
     }
 
     fn terrain_next(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
@@ -11091,6 +11380,10 @@ impl HostV1 for CoreHost {
         if let p = self.permission_subject() {
             if p.location.world != world.raw { return STATUS_STALE_HANDLE }
             out = p.dimension
+            return STATUS_OK
+        }
+        if let name = self.closed_world(world) {
+            out = name
             return STATUS_OK
         }
         if world.generation() == 2 {
@@ -11577,6 +11870,52 @@ impl HostV1 for CoreHost {
             out = s.value.bindings!.handle(registry, h.index())
         }
         return leave_registration(s, e, status)
+    }
+
+    fn data_pack_file(mut self, ctx: CtxToken, path: String, contents: List<u8>) -> i32 {
+        if runs_commands(path) and (self.granted & (1u64 << u64(CAP_CONSOLE))) == 0 {
+            self.say_why("{path} can run commands, which takes the capability `console`")
+            return STATUS_DENIED
+        }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.registration()
+        var why = String()
+        if let reg = mut e.value.load {
+            if let err(problem) = reg.pack.put(path, contents) { why = problem }
+        } else { panic("no load") }
+        let status = leave_registration(s, e, if why.is_empty() { STATUS_OK } else { STATUS_BAD_ARGUMENT })
+        self.say_why(why)
+        return status
+    }
+
+    // The packs are opened by the first call that reads them, whose budget that time isn't on.
+    fn data_pack_read(mut self, ctx: CtxToken, folder: String, out: mut List<u8>) -> i32 {
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        unsafe { _ = s.into_ptr() }
+        var status = STATUS_UNSUPPORTED
+        var why = String("this server has no data packs to read as plugins load")
+        var h = unsafe { services_at(at) }
+        if let packs = mut h.value.load_packs {
+            // What a native plugin's call makes is on that plugin's heap, so it can't stay.
+            match packs.read_all(folder, not native) {
+                ok(files) => {
+                    status = if let err(_) = files.write_any(mut out) { STATUS_INTERNAL } else { STATUS_OK }
+                    why = String()
+                },
+                err(problem) => {
+                    status = STATUS_BAD_ARGUMENT
+                    why = problem
+                },
+            }
+        }
+        unsafe { _ = h.into_ptr() }
+        self.kept_off(wall, cpu)
+        self.say_why(why)
+        return status
     }
 
     fn block_states_register(mut self, ctx: CtxToken, block: AbiHandle, properties: List<u8>, out: mut u32) -> i32 {
@@ -13386,6 +13725,20 @@ impl HostV1 for CoreHost {
         return answer.status
     }
 
+    fn world_folder_stat(mut self, ctx: CtxToken, path: String, out: mut DataFolderStat) -> i32 {
+        _ = ctx
+        let answer = self.data_folder(FolderAsk.WorldStat(path.copy()))
+        if let stat = answer.stat { out = stat }
+        return answer.status
+    }
+
+    fn world_folder_list(mut self, ctx: CtxToken, path: String, out: mut String) -> i32 {
+        _ = ctx
+        let answer = self.data_folder(FolderAsk.WorldList(path.copy()))
+        out = String.from_utf8(answer.data) ?? String()
+        return answer.status
+    }
+
     fn data_folder_make(mut self, ctx: CtxToken, path: String) -> i32 {
         _ = ctx
         return self.data_folder(FolderAsk.Make(path.copy())).status
@@ -13633,6 +13986,19 @@ impl HostV1 for CoreHost {
         let runs = component.runs(h.value.language)
         unsafe { _ = h.into_ptr() }
         return self.keep_line(u8.wrap(LOG_LEVEL_INFO) | SAID, pack_runs(runs), log_lines(runs.map(|r| r.text.copy()).join("")))
+    }
+
+    fn part_running(mut self, ctx: CtxToken, name: String) -> i32 {
+        _ = ctx
+        if name.len() > PART_BYTES or name.contains("\n") { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        var parts = s.value.parts.take() ?? Parts()
+        let fits = parts.turn(name)
+        if not parts.names.is_empty() { s.value.parts = some(parts) }
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return if fits { STATUS_OK } else { STATUS_BUDGET_EXCEEDED }
     }
 
     fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
@@ -13946,6 +14312,14 @@ impl HostBox {
     /// invocation: called twice, it's as it was (CAL-2676).
     pub fn swap_lent(mut self, bindings: mut Bindings) {
         if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+    }
+
+    /// Has what's left of the invocation under way read `rows` and `rules`.
+    pub fn show_worlds(mut self, rows: Shared<List<WorldRow>>?, rules: Shared<Map<String, String>>?) {
+        if let there = mut self.state.value.bindings {
+            there.world_rows = rows.copy()
+            there.game_rules = rules.copy()
+        }
     }
 
     pub fn wasm_host(self) -> dyn HostV1 {

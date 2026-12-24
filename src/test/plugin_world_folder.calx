@@ -1,0 +1,115 @@
+/// Checks what a plugin sees of the server's world folder with `world_folder_stat` and
+/// `world_folder_list` (CAL-2839): the folders of worlds that are open, closed or only on the disk, what's
+/// kept from it, that nothing there is a way out, and that a replay has the same answers from the log alone.
+module test.plugin_world_folder
+
+import plugin.abi_v1.{DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND}
+import plugin.data_folder.{Ask, DataFolders}
+import server.link.{PlayerFileTape}
+import std.env.{os}
+import std.fs.{exists, make_dir_all, make_link, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+// The names in a folder with commas between them, or why there are none.
+fn names(f: mut DataFolders, path: String) -> String {
+    let a = f.run("homes", Ask.WorldList(path.copy()))
+    return if a.status < 0 { "{a.status} {a.why}" } else { (String.from_utf8(a.data) ?? "?").replace("\u{0}", ",") }
+}
+
+fn lists(f: mut DataFolders, path: str, want: String) {
+    let got = names(mut f, String(path))
+    check(got == want, "in {path} there's {got} and not {want}")
+}
+
+// Whether there's a folder, or a file of some size.
+fn seen(f: mut DataFolders, path: str) -> String {
+    let a = f.run("homes", Ask.WorldStat(String(path)))
+    let stat = a.stat else return "{a.status} {a.why}"
+    check(stat.modified > 0, "{path} was never changed")
+    return if stat.kind == DATA_FOLDER_KIND_FOLDER { String("folder") } else { "file {stat.kind == DATA_FOLDER_KIND_FILE} {stat.size}" }
+}
+
+fn is(f: mut DataFolders, path: str, want: String) {
+    let got = seen(mut f, path)
+    check(got == want, "{path} is {got} and not {want}")
+}
+
+fn folders(plugins: String, world: String?) -> DataFolders {
+    var f = DataFolders.new(plugins, false)
+    f.open("homes", ["Homes"])
+    f.world = world.copy()
+    f.open_worlds = ["minecraft:overworld", "founder:deep/hills"]
+    return f
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let plugins = join(dir, "plugins")
+    let world = join(dir, "world")
+    make_dir_all(join(plugins, "Homes"))!
+    for path in ["players/data", "dimensions/minecraft/overworld/region", "dimensions/minecraft/the_nether/region", "dimensions/founder/shut", "dimensions/founder/~calcite-new"] { make_dir_all(join(world, path))! }
+    write_text(join(world, "level.dat"), "level")!
+    write_text(join(world, "players/data/steve.dat"), "steve")!
+    write_text(join(world, "dimensions/minecraft/overworld/region/r.0.0.mca"), "chunks!")!
+    write_text(join(world, "dimensions/founder/shut/calcite-world.dat"), "kept")!
+    let gone = "{STATUS_NOT_FOUND} the world's "
+
+    var f = folders(plugins, some(world.copy()))
+    f.tape.recording = true
+    lists(mut f, "", String("dimensions,level.dat,players"))
+    is(mut f, "", String("folder"))
+    is(mut f, "level.dat", String("file true 5"))
+    let recorded = f.tape.kept.copy()
+    lists(mut f, "dimensions", String("founder,minecraft"))
+    // An open world has all its folders, though nothing's saved in most.
+    lists(mut f, "dimensions/minecraft", String("overworld,the_nether"))
+    lists(mut f, "dimensions/minecraft/overworld", String("data,entities,poi,region"))
+    lists(mut f, "dimensions/minecraft/overworld/region", String("r.0.0.mca"))
+    is(mut f, "dimensions/minecraft/overworld/region/r.0.0.mca", String("file true 7"))
+    lists(mut f, "dimensions/minecraft/overworld/poi", String())
+    // One that's only on the disk has what's there, and one a plugin made has all of them when it's closed too.
+    lists(mut f, "dimensions/minecraft/the_nether", String("region"))
+    lists(mut f, "dimensions/founder", String("deep,shut"))
+    lists(mut f, "dimensions/founder/shut", String("data,entities,poi,region"))
+    is(mut f, "dimensions/founder/shut/data", String("folder"))
+    // One in a folder of its namespace, with nothing on the disk yet.
+    lists(mut f, "dimensions/founder/deep", String("hills"))
+    lists(mut f, "dimensions/founder/deep/hills", String("data,entities,poi,region"))
+    is(mut f, "dimensions/founder/deep/hills/region", String("folder"))
+
+    for path in ["dimensions/founder/shut/calcite-world.dat", "dimensions/founder/~calcite-new", "dimensions/minecraft/the_nether/poi", "dimensions/minecraft/the_end", "players/data", "players/data/steve.dat"] { is(mut f, path, "{gone}{path}: not found") }
+    let players = names(mut f, String("players"))
+    check(not players.contains("steve"), "of the players it said {players}")
+    for path in ["../plugins", "/etc", "dimensions/../level.dat", "a\nb"] {
+        let got = seen(mut f, path)
+        check(got.starts_with("{STATUS_DENIED} "), "{path} is {got}")
+    }
+    let of_file = names(mut f, String("level.dat"))
+    check(of_file.starts_with("{STATUS_IO_ERROR} the world's level.dat: "), "the names in a file are {of_file}")
+    if os() != "windows" {
+        make_link(plugins, join(world, "dimensions/minecraft/the_end"))!
+        let got = seen(mut f, "dimensions/minecraft/the_end")
+        check(got.starts_with("{STATUS_DENIED} "), "a link is {got}")
+    }
+
+    // A server that saves nothing has its open worlds.
+    var bare = folders(plugins, none)
+    lists(mut bare, "", String("dimensions"))
+    lists(mut bare, "dimensions", String("founder,minecraft"))
+    lists(mut bare, "dimensions/minecraft/overworld", String("data,entities,poi,region"))
+    is(mut bare, "level.dat", "{gone}level.dat: not found")
+
+    var again = DataFolders.new(join(dir, "nowhere"), true)
+    again.open("homes", ["Homes"])
+    again.tape = PlayerFileTape { replay: some(recorded) }
+    lists(mut again, "", String("dimensions,level.dat,players"))
+    is(mut again, "", String("folder"))
+    is(mut again, "level.dat", String("file true 5"))
+    check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
+    remove_dir_all(dir)!
+    println("ok")
+}

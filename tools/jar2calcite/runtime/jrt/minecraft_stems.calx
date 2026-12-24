@@ -1,0 +1,550 @@
+module jrt.minecraft_stems
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{DEBUG_LEVEL_SOURCE, FIXED_BIOME_SOURCE, FLAT_CODEC, FLAT_LEVEL_SOURCE, FLAT_SETTINGS, HOLDER_DIRECT, ILLEGAL_STATE_EXCEPTION, LEVEL_STEM, LINKED_HASH_MAP, MINECRAFT_BIOME_SOURCE, MINECRAFT_CHUNK_GENERATOR, MINECRAFT_NOISE_SETTINGS, NOISE_BASED_CHUNK_GENERATOR, STEM_REGISTRY, UNSUPPORTED_OPERATION_EXCEPTION, WORLD_DIMENSIONS, WORLD_OPTIONS}
+import jrt.data.{Data}
+import jrt.entries.{entry_key}
+import jrt.maps.{pairs_of}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.minecraft_ids.{id_in, identifier}
+import jrt.minecraft_levels.{OF}
+import jrt.minecraft_patches.{tree_with}
+import jrt.minecraft_registries.{BIOMES, DIMENSION_TYPES, NOISE_SETTINGS, direct, held, holder_of, key_in, thing_in}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.optionals.{empty, of}
+import jrt.sets.{fixed_set}
+import jrt.stack.{Stack}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{Vm}
+import jrt.world_making.{flat_settings}
+import jrt.worlds.{id_of as world_id}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+// What a dimension is made with, as Minecraft has it: its type and its generator, a stem. A generator, a
+// biome source and a flat one's settings each hold what a data pack writes for them, which is what the
+// server takes and gives.
+
+/// A stem's places.
+pub const TYPE: usize = 0
+pub const GENERATOR: usize = 1
+/// Dimensions' and a registry's: the map of their stems by their keys.
+const STEMS: usize = 0
+/// The place of a chunk source's generator.
+const SOURCES_GENERATOR: usize = 2
+// Options' places.
+pub const SEED: usize = 0
+pub const STRUCTURES: usize = 1
+pub const CHEST: usize = 2
+
+// An object with parts in it, of any class here.
+fn hold(vm: mut Vm, class: i32, parts: LinkedMap<String, Tag>) -> Ref {
+    return vm.new_with(class, Data.Item(Box(Stack { id: String(), parts: parts.copy() })))
+}
+
+fn fill(vm: mut Vm, this: Ref, parts: LinkedMap<String, Tag>) {
+    vm.set_data(this, Data.Item(Box(Stack { id: String(), parts: parts.copy() })))
+}
+
+/// What's in one, or nothing for what the server has by itself.
+pub fn parts_in(vm: Vm, o: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    try vm.not_null(o)
+    if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
+        return s.value.parts.copy()
+    }
+    return LinkedMap()
+}
+
+fn typed(name: String, rest: List<(str, Tag)>) -> LinkedMap<String, Tag> {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("type", Tag.String(name.copy()))
+    for (part, tag) in rest { out.insert(String(part), tag.copy()) }
+    return out
+}
+
+fn whole(id: String) -> String {
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+// The text of a part, as an ID.
+fn named(parts: LinkedMap<String, Tag>, part: str) -> String {
+    if let String(id) = parts.find(part) { return whole(id) }
+    return String()
+}
+
+fn inside(parts: LinkedMap<String, Tag>, part: str) -> LinkedMap<String, Tag> {
+    if let Compound(all) = parts.find(part) { return all.copy() }
+    return LinkedMap()
+}
+
+// Generators.
+
+/// The generator that `parts` are of.
+fn generator_with(vm: mut Vm, parts: LinkedMap<String, Tag>) -> Ref {
+    let class = match named(parts, "type") {
+        "minecraft:noise" => NOISE_BASED_CHUNK_GENERATOR,
+        "minecraft:flat" => FLAT_LEVEL_SOURCE,
+        "minecraft:debug" => DEBUG_LEVEL_SOURCE,
+        _ => MINECRAFT_CHUNK_GENERATOR,
+    }
+    return hold(mut vm, class, parts)
+}
+
+/// What the server says of how a world is made.
+fn stem_said(vm: mut Vm, id: String) -> LinkedMap<String, Tag> {
+    if let Compound(all) = vm.host.world_says(id, "generator", String("stem")) { return all.copy() }
+    return LinkedMap()
+}
+
+//@ net/minecraft/server/level/ServerChunkCache.getGenerator()Lnet/minecraft/world/level/chunk/ChunkGenerator;
+pub fn generator_there(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, SOURCES_GENERATOR)
+    if had != NULL { return had }
+    let id = try world_id(vm, try vm.get_r(vm.peek_r(this, 0), OF))
+    let stem = stem_said(mut vm, id)
+    let made = generator_with(mut vm, inside(stem, "generator"))
+    vm.put_r(this, SOURCES_GENERATOR, made)
+    return made
+}
+
+//@ net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.<init>(Lnet/minecraft/world/level/biome/BiomeSource;Lnet/minecraft/core/Holder;)V
+pub fn init_noise(vm: mut Vm, this: Ref, source: Ref, settings: Ref) ! Thrown {
+    let from = try parts_in(vm, source)
+    if from.is_empty() {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't make terrain with the biomes of a generator it doesn't know")
+    }
+    let what = try held(vm, settings)
+    try vm.not_null(what)
+    let made_of = if vm.class_at(settings) == HOLDER_DIRECT { Tag.Compound(try parts_in(vm, what)) } else { Tag.String(try entry_key(vm, what)) }
+    fill(mut vm, this, typed("minecraft:noise", [("settings", made_of), ("biome_source", Tag.Compound(from))]))
+}
+
+/// Its noise settings: those of the registry, or some of its own.
+//@ net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.generatorSettings()Lnet/minecraft/core/Holder;
+pub fn noise_settings(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let parts = try parts_in(vm, this)
+    let own_ones = inside(parts, "settings")
+    if not own_ones.is_empty() {
+        let made = hold(mut vm, MINECRAFT_NOISE_SETTINGS, own_ones)
+        return direct(mut vm, made)
+    }
+    let entry = thing_in(mut vm, NOISE_SETTINGS, named(parts, "settings"))
+    return holder_of(mut vm, entry)
+}
+
+/// Whether its noise settings are the registry's with this key.
+//@ net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.stable(Lnet/minecraft/resources/ResourceKey;)Z
+pub fn is_stable(vm: Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    let wanted = try id_in(vm, try vm.get_r(key, 1))
+    return named(try parts_in(vm, this), "settings") == wanted
+}
+
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.OVERWORLD:Lnet/minecraft/resources/ResourceKey; = overworld
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.LARGE_BIOMES:Lnet/minecraft/resources/ResourceKey; = large_biomes
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.AMPLIFIED:Lnet/minecraft/resources/ResourceKey; = amplified
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.NETHER:Lnet/minecraft/resources/ResourceKey; = nether
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.END:Lnet/minecraft/resources/ResourceKey; = end
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.CAVES:Lnet/minecraft/resources/ResourceKey; = caves
+//@ net/minecraft/world/level/levelgen/NoiseGeneratorSettings.FLOATING_ISLANDS:Lnet/minecraft/resources/ResourceKey; = floating_islands
+pub fn noise_key(vm: mut Vm, name: str) -> Ref {
+    return key_in(mut vm, "minecraft:worldgen/noise_settings", "minecraft:{name}")
+}
+
+//@ net/minecraft/world/level/dimension/BuiltinDimensionTypes.OVERWORLD:Lnet/minecraft/resources/ResourceKey; = overworld
+//@ net/minecraft/world/level/dimension/BuiltinDimensionTypes.NETHER:Lnet/minecraft/resources/ResourceKey; = the_nether
+//@ net/minecraft/world/level/dimension/BuiltinDimensionTypes.END:Lnet/minecraft/resources/ResourceKey; = the_end
+//@ net/minecraft/world/level/dimension/BuiltinDimensionTypes.OVERWORLD_CAVES:Lnet/minecraft/resources/ResourceKey; = overworld_caves
+pub fn type_key(vm: mut Vm, name: str) -> Ref {
+    return key_in(mut vm, "minecraft:dimension_type", "minecraft:{name}")
+}
+
+// Biome sources.
+
+/// A generator's biomes: one everywhere for a flat world and the debug world.
+//@ net/minecraft/world/level/chunk/ChunkGenerator.getBiomeSource()Lnet/minecraft/world/level/biome/BiomeSource;
+pub fn biome_source(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let parts = try parts_in(vm, this)
+    var from = inside(parts, "biome_source")
+    match named(parts, "type") {
+        "minecraft:flat" => from = one_biome(named(inside(parts, "settings"), "biome")),
+        "minecraft:debug" => from = one_biome("minecraft:plains"),
+        _ => {},
+    }
+    return hold(mut vm, if named(from, "type") == "minecraft:fixed" { FIXED_BIOME_SOURCE } else { MINECRAFT_BIOME_SOURCE }, from)
+}
+
+fn one_biome(id: String) -> LinkedMap<String, Tag> {
+    return typed("minecraft:fixed", [("biome", Tag.String(if id.is_empty() { String("minecraft:plains") } else { id.copy() }))])
+}
+
+//@ net/minecraft/world/level/biome/FixedBiomeSource.<init>(Lnet/minecraft/core/Holder;)V
+pub fn init_fixed(vm: mut Vm, this: Ref, biome: Ref) ! Thrown {
+    let entry = try held(vm, biome)
+    try vm.not_null(entry)
+    let id = try entry_key(vm, entry)
+    fill(mut vm, this, one_biome(id))
+}
+
+//@ net/minecraft/world/level/biome/FixedBiomeSource.possibleBiomes()Ljava/util/Set;
+pub fn fixed_biomes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let parts = try parts_in(vm, this)
+    let entry = thing_in(mut vm, BIOMES, named(parts, "biome"))
+    let holder = holder_of(mut vm, entry)
+    return try fixed_set(mut vm, [holder], false)
+}
+
+// Flat worlds' settings.
+
+//@ net/minecraft/world/level/levelgen/FlatLevelSource.<init>(Lnet/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings;)V
+pub fn init_flat(vm: mut Vm, this: Ref, settings: Ref) ! Thrown {
+    let from = try parts_in(vm, settings)
+    fill(mut vm, this, typed("minecraft:flat", [("settings", Tag.Compound(from))]))
+}
+
+//@ net/minecraft/world/level/levelgen/FlatLevelSource.settings()Lnet/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings;
+pub fn settings_of_flat(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let parts = try parts_in(vm, this)
+    return hold(mut vm, FLAT_SETTINGS, inside(parts, "settings"))
+}
+
+/// Vanilla's own: bedrock, dirt and grass in plains, with strongholds and villages.
+//@ net/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings.getDefault(Lnet/minecraft/core/HolderGetter;Lnet/minecraft/core/HolderGetter;Lnet/minecraft/core/HolderGetter;)Lnet/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings;
+pub fn default_flat(vm: mut Vm, _biomes: Ref, _structures: Ref, _features: Ref) -> Ref ! Thrown {
+    let Compound(all) = try flat_settings(mut vm, String()) else return NULL
+    return hold(mut vm, FLAT_SETTINGS, all)
+}
+
+//@ net/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings.CODEC:Lcom/mojang/serialization/Codec;
+pub fn flat_codec(vm: mut Vm) -> Ref {
+    return vm.single(FLAT_CODEC)
+}
+
+//@ calcite/FlatCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_flat(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var tag = Tag.End
+    if let (read, _) = vm.nbt_and_back {
+        if nbt { tag = try read(vm, input) }
+    }
+    if not nbt { tag = json_tag(try text_of(mut vm, input)) }
+    let Compound(all) = tag else return try fault(mut vm, "Not a map: {tag.to_snbt()}")
+    if not all.contains("layers") { return try fault(mut vm, "No key layers in MapLike[{tag.to_snbt()}]") }
+    let made = hold(mut vm, FLAT_SETTINGS, all)
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}
+
+/// The settings with both flags, which vanilla writes always.
+//@ calcite/FlatCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_flat(vm: mut Vm, _this: Ref, settings: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    var parts = try parts_in(vm, settings)
+    var flags: List<(str, bool)> = []
+    for name in ["lakes", "features"] {
+        let on = if let given = parts.find(name) { (given.as_int() ?? 0) != 0 } else { false }
+        flags.push((name, on))
+        parts.insert(String(name), Tag.Byte(if on { 1 } else { 0 }))
+    }
+    if nbt {
+        let tree = try tree_with(mut vm, true, Tag.Compound(parts))
+        return try (vm.hooks.data_success)(mut vm, tree)
+    }
+    // A flag of NBT is a number, and one of JSON isn't.
+    var json = String("null")
+    if let ok(Object(all)) = parse(tag_json(Tag.Compound(parts)) ?? "null") {
+        var out = all.copy()
+        for (name, on) in flags { out.insert(String(name), Json.Bool(on)) }
+        json = "{Json.Object(out)}"
+    }
+    let text = vm.new_text(json)
+    let tree = try (vm.hooks.parse_json)(mut vm, text)
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+// Stems.
+
+//@ net/minecraft/world/level/dimension/LevelStem.type()Lnet/minecraft/core/Holder;
+pub fn stem_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TYPE)
+}
+
+//@ net/minecraft/world/level/dimension/LevelStem.generator()Lnet/minecraft/world/level/chunk/ChunkGenerator;
+pub fn stem_generator(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, GENERATOR)
+}
+
+/// The stem that `parts` are of.
+fn stem_with(vm: mut Vm, parts: LinkedMap<String, Tag>) -> Ref {
+    let entry = thing_in(mut vm, DIMENSION_TYPES, named(parts, "type"))
+    let kind = holder_of(mut vm, entry)
+    let generator = generator_with(mut vm, inside(parts, "generator"))
+    let made = vm.new_object(LEVEL_STEM)
+    vm.put_r(made, TYPE, kind)
+    vm.put_r(made, GENERATOR, generator)
+    return made
+}
+
+/// A stem as the server takes it.
+pub fn stem_tag(vm: mut Vm, stem: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    let entry = try held(vm, try vm.get_r(stem, TYPE))
+    try vm.not_null(entry)
+    let generator = try parts_in(vm, vm.peek_r(stem, GENERATOR))
+    if generator.is_empty() {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can't make a world with a generator that isn't one of Minecraft's own")
+    }
+    return typed(try entry_key(vm, entry), [("generator", Tag.Compound(generator))])
+}
+
+fn stem_key(vm: mut Vm, id: String) -> Ref {
+    return key_in(mut vm, "minecraft:dimension", id)
+}
+
+fn table_of(vm: mut Vm, stems: List<(String, LinkedMap<String, Tag>)>) -> Ref ! Thrown {
+    let table = new_table(mut vm, LINKED_HASH_MAP, true)
+    for (id, parts) in stems {
+        let key = stem_key(mut vm, id)
+        let stem = stem_with(mut vm, parts)
+        _ = try table_put(mut vm, table, key, stem)
+    }
+    return table
+}
+
+fn noise(settings: str, source: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    return typed("minecraft:noise", [("settings", Tag.String(String(settings))), ("biome_source", Tag.Compound(source.copy()))])
+}
+
+fn climates(preset: str) -> LinkedMap<String, Tag> {
+    return typed("minecraft:multi_noise", [("preset", Tag.String(String(preset)))])
+}
+
+fn stem_of(kind: str, generator: LinkedMap<String, Tag>) -> (String, LinkedMap<String, Tag>) {
+    return (String(kind), typed(kind, [("generator", Tag.Compound(generator.copy()))]))
+}
+
+/// Vanilla's three dimensions, the first with the generator `first`.
+fn three(first: LinkedMap<String, Tag>) -> List<(String, LinkedMap<String, Tag>)> {
+    return [
+        stem_of("minecraft:overworld", first),
+        stem_of("minecraft:the_nether", noise("minecraft:nether", climates("minecraft:nether"))),
+        stem_of("minecraft:the_end", noise("minecraft:end", typed("minecraft:the_end", []))),
+    ]
+}
+
+/// The generator that a world preset gives the first dimension, with a flat one's settings.
+fn preset_generator(vm: mut Vm, preset: String, flat: String) -> LinkedMap<String, Tag> ! Thrown {
+    return match preset.trim_prefix("minecraft:") {
+        "flat" => typed("minecraft:flat", [("settings", try flat_settings(mut vm, flat))]),
+        "large_biomes" | "largebiomes" => noise("minecraft:large_biomes", climates("minecraft:overworld")),
+        "amplified" => noise("minecraft:amplified", climates("minecraft:overworld")),
+        "single_biome_surface" => noise("minecraft:overworld", one_biome("minecraft:plains")),
+        "debug_all_block_states" => typed("minecraft:debug", []),
+        _ => noise("minecraft:overworld", climates("minecraft:overworld")),
+    }
+}
+
+// The dimensions of a world.
+
+/// Those of a world preset, with what `generator-settings` would have for a flat one.
+//@ net/minecraft/server/dedicated/DedicatedServerProperties$WorldDimensionData.<init>(Lcom/google/gson/JsonObject;Ljava/lang/String;)V
+pub fn init_dimension_data(vm: mut Vm, this: Ref, settings: Ref, preset: Ref) {
+    vm.put_r(this, 0, settings)
+    vm.put_r(this, 1, preset)
+}
+
+//@ net/minecraft/server/dedicated/DedicatedServerProperties$WorldDimensionData.create(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/world/level/levelgen/WorldDimensions;
+pub fn create_dimensions(vm: mut Vm, this: Ref, _registries: Ref) -> Ref ! Thrown {
+    let settings = try vm.get_r(this, 0)
+    let preset = try vm.text(try vm.get_r(this, 1))
+    let given = if settings == NULL { String() } else { try text_of(mut vm, settings) }
+    let first = try preset_generator(mut vm, preset, given)
+    let table = try table_of(mut vm, three(first))
+    return holding(mut vm, WORLD_DIMENSIONS, table)
+}
+
+fn holding(vm: mut Vm, class: i32, table: Ref) -> Ref {
+    let made = vm.new_object(class)
+    vm.put_r(made, STEMS, table)
+    return made
+}
+
+//@ net/minecraft/world/level/levelgen/WorldDimensions.<init>(Ljava/util/Map;)V
+pub fn init_dimensions(vm: mut Vm, this: Ref, stems: Ref) ! Thrown {
+    try vm.not_null(stems)
+    let first = stem_key(mut vm, "minecraft:overworld")
+    if (try (vm.hooks.map_get)(mut vm, stems, first)) == NULL {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Overworld settings missing")
+    }
+    vm.put_r(this, STEMS, stems)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldDimensions.<init>(Lnet/minecraft/core/Registry;)V
+//@ net/minecraft/world/level/levelgen/WorldDimensions.<init>(Lnet/minecraft/core/HolderLookup;)V
+pub fn init_from_registry(vm: mut Vm, this: Ref, registry: Ref) ! Thrown {
+    let from = try vm.cast(registry, STEM_REGISTRY)
+    let stems = try vm.get_r(from, STEMS)
+    try init_dimensions(mut vm, this, stems)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldDimensions.dimensions()Ljava/util/Map;
+//@ net/minecraft/world/level/levelgen/WorldDimensions$Complete.dimensions()Lnet/minecraft/core/Registry;
+pub fn stems_in(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, STEMS)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldDimensions.get(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;
+pub fn stem_for(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, STEMS)
+    let found = try (vm.hooks.map_get)(mut vm, table, key)
+    return if found == NULL { empty(mut vm) } else { try of(mut vm, found) }
+}
+
+/// The first dimension's generator.
+//@ net/minecraft/world/level/levelgen/WorldDimensions.overworld()Lnet/minecraft/world/level/chunk/ChunkGenerator;
+pub fn first_generator(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, STEMS)
+    let key = stem_key(mut vm, "minecraft:overworld")
+    let found = try (vm.hooks.map_get)(mut vm, table, key)
+    if found == NULL { fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Overworld settings missing") }
+    return vm.peek_r(found, GENERATOR)
+}
+
+/// These beside those that data packs have, in a registry.
+//@ net/minecraft/world/level/levelgen/WorldDimensions.bake(Lnet/minecraft/core/Registry;)Lnet/minecraft/world/level/levelgen/WorldDimensions$Complete; = #net/minecraft/world/level/levelgen/WorldDimensions$Complete
+pub fn bake(vm: mut Vm, class: i32, this: Ref, others: Ref) -> Ref ! Thrown {
+    let own_ones = try vm.get_r(this, STEMS)
+    let from = try vm.cast(others, STEM_REGISTRY)
+    let theirs = try vm.get_r(from, STEMS)
+    let table = new_table(mut vm, LINKED_HASH_MAP, true)
+    for map in [theirs, own_ones] {
+        for (key, stem) in try pairs_of(mut vm, map) { _ = try table_put(mut vm, table, key, stem) }
+    }
+    let registry = holding(mut vm, STEM_REGISTRY, table)
+    return holding(mut vm, class, registry)
+}
+
+/// The dimensions of a world that a plugin or the server made: its own, among vanilla's.
+pub fn dimensions_of(vm: mut Vm, id: String) -> Ref ! Thrown {
+    let own_one = stem_said(mut vm, id)
+    var all = three(noise("minecraft:overworld", climates("minecraft:overworld")))
+    if not own_one.is_empty() {
+        let key = key_for(named(own_one, "type"))
+        all = all.map(|one| if one.0 == key { (key.copy(), own_one.copy()) } else { one.copy() })
+    }
+    let table = try table_of(mut vm, all)
+    return holding(mut vm, WORLD_DIMENSIONS, table)
+}
+
+/// Those a saved world has in `dimensions`.
+pub fn dimensions_with(vm: mut Vm, saved: LinkedMap<String, Tag>) -> Ref ! Thrown {
+    var all: List<(String, LinkedMap<String, Tag>)> = []
+    for (id, one) in saved {
+        if let Compound(parts) = one { all.push((whole(id), parts.copy())) }
+    }
+    let table = try table_of(mut vm, all)
+    return holding(mut vm, WORLD_DIMENSIONS, table)
+}
+
+/// Which of vanilla's dimensions a world of this type is made as.
+pub fn key_for(kind: String) -> String {
+    return if kind == "minecraft:the_nether" or kind == "minecraft:the_end" { kind.copy() } else { String("minecraft:overworld") }
+}
+
+// The registry of the dimensions that the server makes by itself.
+
+/// What `Registries.LEVEL_STEM` names from now on. Without this only a plugin that makes worlds has it.
+pub fn have_stems(vm: mut Vm) {
+    vm.stems = some(server_stems)
+}
+
+fn server_stems(vm: mut Vm) -> Ref ! Thrown {
+    var all = three(noise("minecraft:overworld", climates("minecraft:overworld")))
+    for world in vm.host.loaded_worlds() {
+        if (vm.host.world_says(world.id, "generator", String("server")).as_int() ?? 0) == 0 { continue }
+        let stem = stem_said(mut vm, world.id)
+        if stem.is_empty() { continue }
+        if let at = all.position(|one| one.0 == world.id) { all[at] = (world.id.copy(), stem) } else { all.push((world.id.copy(), stem)) }
+    }
+    let table = try table_of(mut vm, all)
+    return holding(mut vm, STEM_REGISTRY, table)
+}
+
+/// The stem a level was made of, by its key.
+//@ net/minecraft/server/level/ServerLevel.getTypeKey()Lnet/minecraft/resources/ResourceKey;
+pub fn key_of_level(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try world_id(vm, try vm.get_r(this, OF))
+    let is_servers = (vm.host.world_says(id, "generator", String("server")).as_int() ?? 0) != 0
+    let name = if is_servers { id } else { key_for(named(stem_said(mut vm, id), "type")) }
+    return stem_key(mut vm, name)
+}
+
+/// The level that's made of a stem has its name.
+//@ net/minecraft/core/registries/Registries.levelStemToLevel(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;
+//@ net/minecraft/core/registries/Registries.levelToLevelStem(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/resources/ResourceKey;
+pub fn level_key(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    let id = try id_in(vm, try vm.get_r(key, 1))
+    return key_in(mut vm, "minecraft:dimension", id)
+}
+
+//@ calcite/StemRegistry.getValue(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;
+pub fn stem_there(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, STEMS)
+    return if key == NULL { NULL } else { try (vm.hooks.map_get)(mut vm, table, key) }
+}
+
+//@ calcite/StemRegistry.getValue(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;
+pub fn stem_named(vm: mut Vm, this: Ref, id: Ref) -> Ref ! Thrown {
+    if id == NULL { return NULL }
+    let named_so = try id_in(vm, id)
+    let key = stem_key(mut vm, named_so)
+    return try stem_there(mut vm, this, key)
+}
+
+//@ calcite/StemRegistry.keySet()Ljava/util/Set;
+pub fn stem_ids(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, STEMS)
+    var all: List<Ref> = []
+    for (key, _) in try pairs_of(mut vm, table) {
+        let id = try id_in(vm, try vm.get_r(key, 1))
+        all.push(identifier(mut vm, id))
+    }
+    return try fixed_set(mut vm, all, false)
+}
+
+//@ calcite/StemRegistry.iterator()Ljava/util/Iterator;
+pub fn each_stem(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let table = try vm.get_r(this, STEMS)
+    let all = (try pairs_of(mut vm, table)).map(|one| one.1)
+    let list = vm.new_list(all)
+    return try (vm.hooks.iterator)(mut vm, list)
+}
+
+// A world's options.
+
+//@ net/minecraft/world/level/levelgen/WorldOptions.<init>(JZZ)V
+pub fn init_options(vm: mut Vm, this: Ref, seed: i64, structures: bool, chest: bool) {
+    vm.put_l(this, SEED, seed)
+    vm.put_i(this, STRUCTURES, if structures { 1 } else { 0 })
+    vm.put_i(this, CHEST, if chest { 1 } else { 0 })
+}
+
+pub fn new_options(vm: mut Vm, seed: i64, structures: bool, chest: bool) -> Ref {
+    let made = vm.new_object(WORLD_OPTIONS)
+    init_options(mut vm, made, seed, structures, chest)
+    return made
+}
+
+//@ net/minecraft/world/level/levelgen/WorldOptions.seed()J
+pub fn seed_in(vm: Vm, this: Ref) -> i64 ! Thrown {
+    return try vm.get_l(this, SEED)
+}
+
+//@ net/minecraft/world/level/levelgen/WorldOptions.generateStructures()Z
+pub fn structures_in(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STRUCTURES)) != 0
+}
+
+//@ net/minecraft/world/level/levelgen/WorldOptions.generateBonusChest()Z
+pub fn chest_in(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, CHEST)) != 0
+}

@@ -1,0 +1,269 @@
+/// Command storage changed where it's stored, by a path, is what a copy of it changed and put back
+/// is: the tags, their order, what's found, what fails, and what's to be saved. And the loot the
+/// levels roll by themselves reads storage as the command just before left it, in the middle of a
+/// function too, though the world's lent them only once something may roll.
+module test.storage_commands
+
+import nbt.path.{NbtPath, PathFailure, parse as parse_path}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag, merge_compound}
+import pack.repository.{Setup as PackSetup}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.command_storage.{CommandStorage, StorageEdit}
+import world.modes.{Difficulty, GameType}
+
+const MCMETA: str = #"{"pack":{"description":"storage","min_format":129,"max_format":129}}"#
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn tag(text: str) -> Tag {
+    return parse(String(text))!
+}
+
+fn path(text: String) -> NbtPath {
+    return match parse_path(text) {
+        ok(p) => p,
+        err(_) => panic("no path: {text}"),
+    }
+}
+
+fn failure(f: PathFailure) -> String {
+    return match f {
+        PathFailure.NothingFound(s) => "nothing at {s}",
+        PathFailure.TooDeep => String("too deep"),
+        PathFailure.ExpectedList(t) => "no list: {t.to_snbt()}",
+        PathFailure.ExpectedObject(t) => "no object: {t.to_snbt()}",
+        PathFailure.InvalidIndex(i) => "no place {i}",
+        PathFailure.Unexpected(s) => "unexpected: {s}",
+    }
+}
+
+// A cheap random, a step of a linear congruential generator.
+struct Dice {
+    s: u64
+}
+
+impl Dice {
+    fn next(mut self, n: u64) -> usize {
+        self.s = self.s * 6364136223846793005u64 + 1442695040888963407u64
+        return usize.wrap((self.s >> 33) % n)
+    }
+}
+
+// Every ID's compound, in order, and what's to be saved of them.
+fn all_of(s: CommandStorage) -> String {
+    var out = String()
+    for id in s.keys() {
+        out.push_str("{id.to_string()}={s.get(id).to_snbt()} ")
+    }
+    for (id, saved) in s.peek_saves() {
+        out.push_str("| {id.to_string()} {saved.to_snbt()} ")
+    }
+    return out
+}
+
+// `edit` at `at` of the compound stored as `id`, as a copy changed and put back has it.
+fn on_a_copy(s: mut CommandStorage, id: Identifier, at: NbtPath, edit: StorageEdit, always: bool) -> String {
+    let held = s.holds(id)
+    var copy = s.get(id)
+    var said = String()
+    var stored = false
+    match edit.done(at, mut copy) {
+        ok(n) => {
+            said = "{n}"
+            stored = n != 0 or always
+        },
+        err(f) => said = failure(f),
+    }
+    if stored {
+        s.set(id, copy)
+    } else if held {
+        // It stays changed, but isn't to be saved for it: as nothing asks for that alone, it's
+        // changed the same way here, and what's found of it is checked against the copy.
+        _ = match s.change(id, at, edit) {
+            ok(_) => 0,
+            err(_) => 0,
+        }
+        check(s.get(id).to_snbt(), copy.to_snbt(), String("changed where it's stored, unsaved"))
+    }
+    return said
+}
+
+fn changes() {
+    let ids = [Identifier.parse(String("a:x"))!, Identifier.parse(String("a:y"))!, Identifier.parse(String("b:x"))!]
+    let paths = ["list", "list[0]", "list[-1]", "list[]", "list[\{id:1\}]", "list[\{id:1\}].n", "map", "map.a", "map.b.c", "\{map:\{\}\}", "map\{a:1\}", "map\{a:1\}.b", "bytes", "bytes[0]", "bytes[]", "n", "list[].n", "none.at[0].all"]
+    let values = ["1", "2", "\{id:1\}", "\{id:2,n:3\}", "\{a:1\}", "\{b:\{c:2\}\}", "[]", "[1,2]", "[B;1b,2b]", "\"text\"", "\{\}"]
+    var one = CommandStorage()
+    var two = CommandStorage()
+    var dice = Dice { s: 7 }
+    var changed = 0
+    for step in 0..20000 {
+        let id = ids[dice.next(3)].copy()
+        let text = String(paths[dice.next(u64(paths.len()))])
+        let at = path(text)
+        let a = tag(values[dice.next(u64(values.len()))])
+        let b = tag(values[dice.next(u64(values.len()))])
+        let always = dice.next(4) == 0
+        let edit = match dice.next(6) {
+            0 => StorageEdit.Insert(i32.wrap(i64.wrap(dice.next(5))) - 2, [a, b]),
+            1 => StorageEdit.Insert(-1, [a]),
+            2 => {
+                var from = JavaHashMap<String, Tag>()
+                if let Tag.Compound(m) = a {
+                    merge_compound(mut from, m)
+                }
+                StorageEdit.Merge(from)
+            },
+            3 => StorageEdit.Remove,
+            _ => StorageEdit.Set(a),
+        }
+        let before = one.stamp()
+        let got = match one.change(id, at, edit, always: always) {
+            ok(n) => "{n}",
+            err(f) => failure(f),
+        }
+        let want = on_a_copy(mut two, id, at, edit, always)
+        check(got, want, "step {step}, {text}")
+        check(all_of(one), all_of(two), "step {step}, {text}")
+        if one.holds(id) and one.stamp() == before {
+            panic("step {step}: {text} changed with no new stamp")
+        }
+        // What a path finds is what it finds in a copy, and as many.
+        let seen = String(paths[dice.next(u64(paths.len()))])
+        let look = path(seen)
+        var found = String()
+        match one.found(id, look) {
+            ok(tags) => {
+                found = Tag.List(tags.copy()).to_snbt()
+                check("{one.count_matching(id, look)}", "{tags.len()}", "step {step}: how many {seen} finds")
+            },
+            err(f) => {
+                found = failure(f)
+                check("{one.count_matching(id, look)}", "0", "step {step}: how many {seen} finds")
+            },
+        }
+        let copied = match look.get(one.get(id)) {
+            ok(tags) => Tag.List(tags).to_snbt(),
+            err(f) => failure(f),
+        }
+        check(found, copied, "step {step}: what {seen} finds")
+        if got != "0" {
+            changed += 1
+        }
+        if dice.next(50) == 0 {
+            check("{one.take_saves().len()}", "{two.take_saves().len()}", "step {step}: saved")
+        }
+    }
+    println("changes: {changed} of 20000 changed something or failed")
+}
+
+fn put(dir: String, name: str, text: String) {
+    make_dir_all(dir.copy())!
+    write_text(join(dir, name), text)!
+}
+
+// A block whose loot is told by a storage: an emerald where it's 1, a diamond where it's 2, else
+// a stick.
+fn table() -> String {
+    let is = |n: i32, item: str| "\{\"type\":\"minecraft:item\",\"name\":\"minecraft:{item}\",\"condition\":\{\"type\":\"minecraft:int_value_check\",\"value\":\{\"type\":\"minecraft:storage\",\"storage\":\"lent:box\",\"path\":\"v\"\},\"test\":{n}\}\}"
+    return "\{\"type\":\"minecraft:block\",\"pools\":[\{\"rolls\":1,\"entries\":[\{\"type\":\"minecraft:alternatives\",\"children\":[{is(1, "emerald")},{is(2, "diamond")},\{\"type\":\"minecraft:item\",\"name\":\"minecraft:stick\"\}]\}]\}]\}"
+}
+
+fn dropped(rig: mut Rig, item: str) -> bool {
+    return answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\"\}\}]").contains("Test passed")
+}
+
+fn lent() {
+    let packs = join(variable("TMPDIR") ?? temp_dir()!, "calcite-storage-commands-packs")
+    if is_dir(packs.copy()) {
+        remove_dir_all(packs.copy())!
+    }
+    let root = join(packs.copy(), "on")
+    put(root.copy(), "pack.mcmeta", String(MCMETA))
+    put(join(root.copy(), "data/minecraft/loot_table/blocks"), "stone.json", table())
+    let functions = join(root, "data/lent/function")
+    // Each block's broken by the very next command, as any but a change of storage would have the
+    // levels lent it as it's done.
+    put(functions.copy(), "both.mcfunction", String("setblock 0 -50 0 minecraft:stone\nsetblock 2 -50 0 minecraft:stone\ndata modify storage lent:box v set value 1\nsetblock 0 -50 0 minecraft:air destroy\ndata modify storage lent:box v set value 2\ndata modify storage lent:other v set value 2\nsetblock 2 -50 0 minecraft:air destroy\n"))
+    put(functions.copy(), "store.mcfunction", String("setblock 0 -50 0 minecraft:stone\nexecute store result storage lent:box v int 1 run data get storage lent:other one\nsetblock 0 -50 0 minecraft:air destroy\n"))
+    put(functions.copy(), "last.mcfunction", String("data modify storage lent:other one set value 1\ndata modify storage lent:box v set value 7\n"))
+    put(functions.copy(), "test.mcfunction", String("data modify storage lent:box v set value 5\nexecute if data storage lent:box v run execute if entity @e[type=item,predicate=lent:five] run data modify storage lent:other saw set value 1\n"))
+    put(functions.copy(), "given.mcfunction", String("data modify storage lent:box v set value 5\nfunction lent:take with entity @e[type=item,limit=1,predicate=lent:five] Item\n"))
+    put(functions.copy(), "stored.mcfunction", String("execute store result storage lent:box v int 1 run scoreboard players get #n five\nexecute if predicate lent:five run data modify storage lent:other kept set value 1\n"))
+    put(functions, "take.mcfunction", String("$data modify storage lent:other took set value \"$(id)\"\n"))
+    put(join(packs.copy(), "on/data/lent/predicate"), "five.json", String("\{\"type\":\"minecraft:int_value_check\",\"value\":\{\"type\":\"minecraft:storage\",\"storage\":\"lent:box\",\"path\":\"v\"\},\"test\":5\}"))
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("storage-commands"), String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("storage"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("storage"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.console(String("reload"))
+    rig.tick()
+
+    // Each block's loot reads the storage as the commands before it in the function left it.
+    rig.console(String("function lent:both"))
+    assert(dropped(mut rig, "emerald"), "the first block's loot didn't read the storage as just changed")
+    assert(dropped(mut rig, "diamond"), "the second block's loot didn't read the storage as just changed")
+    assert(not dropped(mut rig, "stick"), "a block's loot read a storage that was neither")
+
+    // After a function that ends on a change of storage, the levels are lent it as it ended.
+    rig.console(String("function lent:last"))
+    let (_, at, _, _, _) = rig.server.loot_loan_snapshot(0) ?? panic("nothing lent")
+    rig.console(String("kill @e[type=item]"))
+    rig.console(String("data get storage lent:box"))
+    let (_, then, _, _, _) = rig.server.loot_loan_snapshot(0) ?? panic("nothing lent")
+    assert(at == then, "the function's last change was lent late")
+    rig.console(String("setblock 0 -50 0 minecraft:stone"))
+    rig.console(String("setblock 0 -50 0 minecraft:air destroy"))
+    assert(dropped(mut rig, "stick"), "loot didn't read the storage as a function left it")
+
+    // What `execute store` stores too.
+    rig.console(String("kill @e[type=item]"))
+    rig.console(String("function lent:store"))
+    assert(dropped(mut rig, "emerald"), "loot didn't read what execute store stored")
+
+    // And a predicate of a selector.
+    rig.console(String("function lent:test"))
+    let saw = answer(mut rig, String("data get storage lent:other saw"))
+    assert(saw.contains("1"), "a selector's predicate didn't read the storage as just changed: {saw}")
+
+    // What `execute store` stored of a command that isn't storage's, by the condition after it.
+    let kept = answer(mut rig, String("data get storage lent:other kept"))
+    assert(not kept.contains("has the following"), "it's there already: {kept}")
+    rig.console(String("data modify storage lent:box v set value 4"))
+    rig.console(String("scoreboard objectives add five dummy"))
+    rig.console(String("scoreboard players set #n five 5"))
+    rig.console(String("function lent:stored"))
+    let then_kept = answer(mut rig, String("data get storage lent:other kept"))
+    assert(then_kept.contains("1"), "a predicate didn't read what execute store just stored: {then_kept}")
+
+    // And a predicate of the selector that picks what a function is given.
+    rig.console(String("data modify storage lent:box v set value 4"))
+    rig.console(String("function lent:given"))
+    let took = answer(mut rig, String("data get storage lent:other took"))
+    assert(took.contains("minecraft:emerald"), "what a function's given was picked by the storage as it was before: {took}")
+    stopped(mut rig)
+    remove_dir_all(packs)!
+    println("lent: loot reads storage as the command before left it")
+}
+
+pub fn main() {
+    changes()
+    lent()
+    println("ok")
+}

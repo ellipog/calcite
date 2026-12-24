@@ -1,0 +1,137 @@
+// Addresses that a plugin opens its own way, with a `URLStreamHandler`, as javassist has for classes in memory. Beside
+// it, how Java writes an address of a file.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HTTP_URLCONNECTION, URL, URLCONNECTION, URLSTREAM_HANDLER}
+import jrt.net
+import jrt.object.{text_of}
+import jrt.streams_io.{drain, new_input}
+import jrt.url_handlers
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    var vm = start()
+    vm.hooks.open_url = opens
+    vm.hooks.connection_stream = streams
+    vm.pausable.connection_stream = streams
+    vm.hooks.header_field = says
+    addresses(mut vm)!
+    opened(mut vm)!
+    plain(mut vm)!
+    println("url handlers: all passed")
+}
+
+fn is(got: String, want: str, why: str) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn shown(vm: mut Vm, o: Ref) -> String ! Thrown {
+    return if o == NULL { "null" } else { try text_of(mut vm, o) }
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_of(o)!
+    let name = vm.class_name(class)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { name } else { "{name}: {vm.text(message)!}" }
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+// The plugin's: a connection of its own, which gives its address back as text.
+fn opens(vm: mut Vm, _handler: Ref, url: Ref) -> Ref ! Thrown {
+    let c = vm.new_object(URLCONNECTION)
+    try url_handlers.connection_init(mut vm, c, url)
+    return c
+}
+
+fn streams(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    let url = try net.connection_url(vm, c)
+    let path = try shown(mut vm, url)
+    return new_input(mut vm, path.to_bytes())
+}
+
+fn says(vm: mut Vm, _c: Ref, name: Ref) -> Ref ! Thrown {
+    return match try vm.text(name) {
+        "content-type" => vm.new_text("text/plain; charset=utf-8"),
+        "content-length" => vm.new_text("12"),
+        _ => NULL,
+    }
+}
+
+fn addresses(vm: mut Vm) ! Thrown {
+    let handler = vm.new_object(URLSTREAM_HANDLER)
+    let url = vm.new_object(URL)
+    let spec = t(mut vm, " Memory:/classes/A.class?x=1#top ")
+    try url_handlers.url_init_by(mut vm, url, NULL, spec, handler)
+    is(try shown(mut vm, url), "memory:/classes/A.class?x=1#top", "one with a scheme of the plugin's")
+    let (path, query, fragment) = (try net.get_raw_path(vm, url), try net.get_raw_query(vm, url), try net.field(vm, url, net.FRAGMENT))
+    is("{try shown(mut vm, path)} {try shown(mut vm, query)} {fragment ?? "none"}", "/classes/A.class x=1 top", "its parts")
+    assert((try net.url_default_port(mut vm, url)) == -1, "its port")
+    // Without the handler nobody knows the scheme, and without a scheme it's no address.
+    let bare = vm.new_object(URL)
+    if let err(e) = url_handlers.url_init_by(mut vm, bare, NULL, spec, NULL) { is(told(mut vm, e), "java.net.MalformedURLException: unknown protocol: memory", "nobody's scheme") } else { panic("nobody's scheme") }
+    let relative = t(mut vm, "a/b")
+    if let err(e) = url_handlers.url_init_by(mut vm, bare, NULL, relative, handler) { is(told(mut vm, e), "java.net.MalformedURLException: no protocol: a/b", "no scheme") } else { panic("no scheme") }
+    let (scheme, host, file) = (t(mut vm, "plugin"), t(mut vm, "files"), t(mut vm, "/x.png"))
+    let parts = vm.new_object(URL)
+    try url_handlers.url_init_parts_by(mut vm, parts, scheme, host, 8, file, handler)
+    is(try shown(mut vm, parts), "plugin://files:8/x.png", "one of its parts")
+    // One read from another has the same handler.
+    let web = vm.new_object(URL)
+    let page = t(mut vm, "http://a.test/one/two")
+    try url_handlers.url_init_by(mut vm, web, NULL, page, handler)
+    let next = vm.new_object(URL)
+    let there = t(mut vm, "three")
+    try net.url_init_from(mut vm, next, web, there)
+    is(try shown(mut vm, next), "http://a.test/one/three", "beside another")
+    assert(vm.peek_r(next, net.HANDLER) == handler, "and by the same handler")
+    // What a handler sets itself.
+    try url_handlers.set_url(mut vm, handler, url, scheme, host, -1, host, NULL, file, NULL, NULL)
+    is(try shown(mut vm, url), "plugin://files/x.png", "setURL")
+    let other = vm.new_object(URLSTREAM_HANDLER)
+    if let err(e) = url_handlers.set_url(mut vm, other, url, scheme, host, -1, host, NULL, file, NULL, NULL) { is(told(mut vm, e), "java.lang.SecurityException: handler for url different from this handler", "another's address") } else { panic("another's address") }
+}
+
+fn opened(vm: mut Vm) ! Thrown {
+    let handler = vm.new_object(URLSTREAM_HANDLER)
+    let url = vm.new_object(URL)
+    let spec = t(mut vm, "memory:/a")
+    try url_handlers.url_init_by(mut vm, url, NULL, spec, handler)
+    let stream = try net.open_stream(mut vm, url)
+    assert((try drain(mut vm, stream)).map(|b| u8.wrap(b)) == "memory:/a".to_bytes(), "openStream")
+    let c = try net.open_connection(mut vm, url)
+    is(try shown(mut vm, c), "java.net.URLConnection:memory:/a", "toString")
+    let kind = try net.get_content_type(mut vm, c)
+    is(try shown(mut vm, kind), "text/plain; charset=utf-8", "its own headers")
+    assert((try net.get_content_length(mut vm, c)) == 12, "and a number of them")
+    assert((try net.get_header_at(mut vm, c, 1)) == NULL, "one it says nothing of")
+    let made = try url_handlers.url_content(mut vm, url)
+    assert((try drain(mut vm, made)).len() == 9, "getContent of a text is its bytes")
+    // What a plugin's own doesn't do itself.
+    if let err(e) = net.get_input_stream(mut vm, c) { is(told(mut vm, e), "java.net.UnknownServiceException: protocol doesn't support input", "no input") } else { panic("no input") }
+    if let err(e) = net.get_output_stream(mut vm, c) { is(told(mut vm, e), "java.net.UnknownServiceException: protocol doesn't support output", "no output") } else { panic("no output") }
+    try url_handlers.set_its_connected(mut vm, c, true)
+    if let err(e) = net.set_do_output(mut vm, c, true) { is(told(mut vm, e), "java.lang.IllegalStateException: Already connected", "too late") } else { panic("too late") }
+}
+
+fn plain(vm: mut Vm) ! Thrown {
+    for (text, want) in [("file:///srv/a.txt", "file:/srv/a.txt"), ("file:/srv/a.txt", "file:/srv/a.txt"), ("file://host/a", "file://host/a"), ("http://a.test", "http://a.test")] {
+        let url = vm.new_object(URL)
+        let spec = t(mut vm, text)
+        try net.url_init(mut vm, url, spec)
+        is(try shown(mut vm, url), want, text)
+    }
+    let (scheme, file) = (t(mut vm, "file"), t(mut vm, "/srv/a.txt"))
+    let url = vm.new_object(URL)
+    try net.url_init_parts(mut vm, url, scheme, NULL, -1, file)
+    is(try shown(mut vm, url), "file:/srv/a.txt", "a file without a host")
+    let (web, six, page) = (t(mut vm, "http"), t(mut vm, "::1"), t(mut vm, "/x"))
+    try net.url_init_parts(mut vm, url, web, six, 80, page)
+    is(try shown(mut vm, url), "http://[::1]:80/x", "an address of version 6")
+    let c = try net.open_connection(mut vm, url)
+    assert(vm.class_at(c) == HTTP_URLCONNECTION, "one of Java's own")
+}

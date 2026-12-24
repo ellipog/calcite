@@ -1,0 +1,109 @@
+/// A spear's lunge as a converted plugin hears of it, `EntityLungeEvent`, on a live server (CAL-2835): that it comes
+/// before anything has happened, and what its power and cancelling it do. It's as Paper 26.4.1 has it.
+module test.plugin_java_lunge
+
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{STAB}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String mode
+enable
+  mode = "nothing"
+on PlayerCommandPreprocessEvent
+  mode = e.getMessage().substring(1)
+  if mode.equals("hungry")
+    e.getPlayer().setFoodLevel(0)
+  end
+on EntityLungeEvent
+  log e.getEntity().getName(), e.getLungePower(), e.isCancelled()
+  if mode.equals("cancel")
+    e.setCancelled(true)
+  end
+  if mode.startsWith("power ")
+    e.setLungePower(Integer.parseInt(mode.substring(6)))
+  end
+on PlayerItemDamageEvent
+  log "wears", e.getDamage()
+on EntityExhaustionEvent
+  if e.getExhaustionReason().name().equals("ENCHANTMENT_EFFECT")
+    log "tired", e.getExhaustion()
+  end
+"#
+
+// How fast Ann moves east.
+fn east(s: mut Server) -> f64 {
+    let said = answer(mut s.rig, "data get entity Ann Motion[0]")
+    let words = said.split(": ")
+    let number = words[words.len() - 1].copy()
+    return f64.parse(number.trim().trim_suffix("d")) ?? panic("her motion: {said}")
+}
+
+// Has her stab at nothing with the plugin in `mode`, and gives what it logged and how much faster east she is.
+fn stab(s: mut Server, ann: usize, mode: String) -> (String, f64) {
+    _ = s.run(ann, mode)
+    s.rig.tick_n(30)
+    s.listen()
+    s.log.clear()
+    let was = east(mut s)
+    s.rig.send(ann, packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    s.rig.tick_n(2)
+    let now = east(mut s)
+    s.listen()
+    return (s.log.map(|l| l.trim_prefix("[lunge] ").copy()).join(", "), now - was)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Lunge.jar")
+    write(jar, plugin_jar("Lunge", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "lunge.calcite"))
+    assert(not told.contains("aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["op Ann", "gamemode survival Ann", "tp Ann ~ ~ ~ -90 0", "item replace entity Ann weapon.mainhand with minecraft:iron_spear[minecraft:enchantments=\{\"minecraft:lunge\":2\}]"] {
+        s.rig.console(String(line))
+        s.rig.tick_n(2)
+    }
+    // How far a power goes is in the server's data, so the stabs are held against each other.
+    let (own_log, own_push) = stab(mut s, ann, "nothing")
+    let tires = "Ann 2 false, wears 1, tired "
+    let own_way: String = "left alone: {own_log}, and she's {own_push} faster"
+    s.want(own_log.starts_with(tires) and own_push > 0.1, own_way)
+    var last = (-1000.0, -1000.0)
+    for (power, sign) in [(-1, -1), (0, 0), (1, 1), (2, 1), (5, 1)] {
+        let (said, push) = stab(mut s, ann, "power {power}")
+        let tired = f64.parse(said.trim_prefix(tires)) ?? -1000.0
+        let what: String = "a power of {power}: {said}, and she's {push} faster"
+        s.want(said.starts_with(tires) and push > last.0 + 0.1 and tired > last.1, what)
+        let zero = push.abs() < 0.001 and tired == 0.0
+        s.want(if sign == 0 { zero } else { push * f64(sign) > 0.1 and tired * f64(sign) > 0.0 }, what)
+        if power == 2 { s.want(said == own_log and (push - own_push).abs() < 0.001, what) }
+        last = (push, tired)
+    }
+    // Without food the spear's enchantment does nothing.
+    for (mode, logs) in [("cancel", "Ann 2 false"), ("hungry", "")] {
+        let (said, push) = stab(mut s, ann, mode)
+        let what: String = "{mode}: {said}, and she's {push} faster"
+        s.want(said == logs and push.abs() < 0.001, what)
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
