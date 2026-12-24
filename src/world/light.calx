@@ -2268,6 +2268,18 @@ struct Storage {
     retained: Set<i64> = Set<i64>()
     removing: Set<i64> = Set<i64>()
     inconsistent: bool = false
+    // Layers let go of only because a chunk beside theirs went, for the saves of their own chunk
+    // while light isn't kept for them again: the last light they had, none that's empty (CAL-3084).
+    // `here` has the columns whose chunks are here to be saved, `leaving` is on while a chunk that
+    // goes takes its sections' blocks away, and `left` has the sections in `removing` since then.
+    // `again` has those light is kept for again since the last run, till whose end a save has
+    // nothing newer. Where `goes_on`, they go on from the light they had.
+    save_only: Map<i64, Layer> = Map<i64, Layer>()
+    here: Set<i64> = Set<i64>()
+    leaving: bool = false
+    left: Set<i64> = Set<i64>()
+    again: List<i64> = List<i64>()
+    goes_on: bool = false
     // For each column, one above its highest stored section, and the lowest stored section
     // there ever was; `lowest` stands for a column with none.
     tops: Map<i64, i32> = Map<i64, i32>()
@@ -2461,6 +2473,67 @@ impl Storage {
             let section = section_node(x, y, z)
             self.shared.remove(section)
             _ = self.queued.remove(section)
+        }
+    }
+
+    // The section has no blocks in it or beside it any more: the end of the next run lets go of
+    // its layer, unless it has some again by then.
+    fn let_go(mut self, section: i64) {
+        self.removing.insert(section)
+        self.inconsistent = true
+        if self.leaving {
+            self.left.insert(section)
+        }
+    }
+
+    // Keeps `layer`, just let go of, for the saves of its chunk.
+    fn keep_for_save(mut self, section: i64, layer: own Layer) {
+        if layer.is_empty() {
+            return
+        }
+        var last = layer
+        last.compact()
+        self.save_only.insert(section, last)
+    }
+
+    // Lets go of the layers kept only for the column's saves.
+    fn drop_save_only(mut self, column: i64) {
+        if self.save_only.is_empty() {
+            return
+        }
+        for at in 0..self.rows_height {
+            _ = self.save_only.remove(section_node(x_of(column), self.rows_low + at, z_of(column)))
+        }
+    }
+
+    // `drop_save_only` for each column whose light this run has changed so far, and that's no more
+    // than a chunk away from one of `blocks`, the columns whose blocks it checked: the light one
+    // block changes goes no further.
+    fn drop_changed_save_only(mut self, blocks: Set<i64>) {
+        var columns = Set<i64>()
+        for section in self.changed {
+            columns.insert(zero_node(section))
+        }
+        for column in columns {
+            var near = false
+            for dx in -1..2 {
+                for dz in -1..2 {
+                    near = near or blocks.contains(section_offset(column, dx, 0, dz))
+                }
+            }
+            if near {
+                self.drop_save_only(column)
+            }
+        }
+    }
+
+    // The column's chunk is here, to be saved with its light, or isn't.
+    fn set_here(mut self, column: i64, here: bool) {
+        if here {
+            self.here.insert(column)
+        } else {
+            self.here.remove(column)
+            self.drop_save_only(column)
         }
     }
 
@@ -2771,8 +2844,7 @@ impl Storage {
                     self.initialize(section)
                 }
             } else if self.set_cell(row, here, 0) != 0 {
-                self.removing.insert(section)
-                self.inconsistent = true
+                self.let_go(section)
             }
         }
         let step = if empty { -1 } else { 1 }
@@ -2806,8 +2878,7 @@ impl Storage {
                             }
                         } else if had != 0 {
                             _ = self.set_cell(row, at, 0)
-                            self.removing.insert(neighbour)
-                            self.inconsistent = true
+                            self.let_go(neighbour)
                         }
                     }
                 }
@@ -2878,8 +2949,7 @@ impl Storage {
             self.drop_row(column, row)
         }
         if old != 0 {
-            self.removing.insert(section)
-            self.inconsistent = true
+            self.let_go(section)
         }
     }
 
@@ -2892,8 +2962,7 @@ impl Storage {
                 self.initialize(section)
             }
         } else if (self.far_states.remove(section) ?? 0) != 0 {
-            self.removing.insert(section)
-            self.inconsistent = true
+            self.let_go(section)
         }
     }
 
@@ -2940,10 +3009,22 @@ impl Storage {
     fn initialize(mut self, section: i64) {
         if self.removing.contains(section) {
             self.removing.remove(section)
+            self.left.remove(section)
             return
         }
+        // In a pregeneration, it goes on from the light it lost, as if the chunk that took it away
+        // had never gone. That one can go before the chunk beside it is lit, and come back for it,
+        // as the threads happen to run, and doesn't give its light again as it's read lit
+        // (CAL-3084). Where players are, it starts anew, as vanilla's does.
+        var last: Layer? = none
+        if not self.save_only.is_empty() and self.save_only.contains(section) {
+            self.again.push(section)
+            if self.goes_on and not self.queued.contains(section) {
+                last = some(self.save_only[section].copy())
+            }
+        }
         self.touch(section)
-        let layer = self.create_layer(section)
+        let layer = last ?? self.create_layer(section)
         let s = self.put(section, layer)
         if self.noting {
             self.marks[s] = ALL_AROUND
@@ -3013,11 +3094,17 @@ impl Storage {
 
     // After a run, `markNewInconsistencies`: sections no longer kept are let go of, their light
     // queued again where the column keeps its data, and queued layers move in to sections kept.
+    // One let go of as a chunk beside its own went is kept for its own chunk's saves. Vanilla
+    // lets go of it too, but nearly always has it on the disk by then, as it saves a chunk within
+    // a tick or so of making it, where Calcite saves most as they go (CAL-3084).
     fn mark_new_inconsistencies(mut self) {
         if not self.inconsistent {
             return
         }
         self.inconsistent = false
+        while let section = self.again.pop() {
+            _ = self.save_only.remove(section)
+        }
         var gone = List<i64>()
         for section in self.removing {
             gone.push(section)
@@ -3028,18 +3115,15 @@ impl Storage {
             self.touch(section)
             let queued = self.queued.remove(section)
             let stored = self.take(section)
+            let last = if shared or queued == none { stored } else { queued }
+            let layer = last else continue
             if self.retained.contains(zero_node(section)) {
-                if shared {
-                    if let layer = stored {
-                        self.queued.insert(section, layer)
-                    }
-                } else if let layer = queued {
-                    self.queued.insert(section, layer)
-                } else if let layer = stored {
-                    self.queued.insert(section, layer)
-                }
+                self.queued.insert(section, layer)
+            } else if self.left.contains(section) and self.here.contains(zero_node(section)) {
+                self.keep_for_save(section, layer)
             }
         }
+        self.left.clear()
         if self.sky {
             for section in gone {
                 self.node_removed(section)
@@ -3093,6 +3177,15 @@ impl Storage {
         }
         out.push(LightLayer { data: self.layers[at].bytes() })
         return 2
+    }
+
+    // Puts the layer kept only for the section's saves on `out`, and says whether there's one.
+    fn send_save_only(self, section: i64, out: mut List<LightLayer>) -> bool {
+        if not self.save_only.contains(section) {
+            return false
+        }
+        out.push(LightLayer { data: self.save_only[section].bytes() })
+        return true
     }
 
     fn send_compact_layer(mut self, section: i64, out: mut List<CompactLayer>) -> i32 {
@@ -4047,6 +4140,8 @@ impl Engine {
         self.reads += 1
         cache.begin_run()
         self.storage.running = true
+        // The columns of the blocks to check, where any of the sky's light is kept only for saves.
+        var blocks = Set<i64>()
         if not self.checks.is_empty() {
             var nodes = List<i64>()
             for node in self.checks {
@@ -4056,6 +4151,11 @@ impl Engine {
             self.checks = OpenHashSet<i64>(512, 0.5)
             for node in nodes {
                 self.check_node(states, chunks, node)
+            }
+            if self.sky and not self.storage.save_only.is_empty() {
+                for node in nodes {
+                    blocks.insert(zero_node(section_of(node)))
+                }
             }
         }
         var count = 0
@@ -4075,6 +4175,12 @@ impl Engine {
         count += self.spread(states, chunks, mut cache)
         self.read.clear()
         cache.trim_bytes()
+        // A block set far above can change the sky's light in a section that light isn't kept for,
+        // so what was kept for its saves goes. Light from blocks can't change there: every block
+        // is at least 17 away, more than it reaches.
+        if not blocks.is_empty() {
+            self.storage.drop_changed_save_only(blocks)
+        }
         self.storage.mark_new_inconsistencies()
         self.storage.running = false
         self.storage.swap()
@@ -5139,6 +5245,28 @@ impl Light {
         }
     }
 
+    /// Whether the chunk is here to be saved with its light, `saved_data`, rather than a copy of
+    /// one another light engine saves. Until it goes, a layer of it that's let go of because a
+    /// chunk beside it went is kept for its saves (CAL-3084).
+    pub fn set_here(mut self, chunk_x: i32, chunk_z: i32, here: bool) {
+        let column = column_node(chunk_x, chunk_z)
+        self.block.storage.set_here(column, here)
+        if self.has_sky {
+            self.sky.storage.set_here(column, here)
+        }
+    }
+
+    /// The chunk went, which took the blocks of its sections at `ys` away: `update_column_status`,
+    /// with the layers it has the chunks around let go of kept for their saves.
+    pub fn column_went(mut self, x: i32, z: i32, ys: List<i32>) {
+        self.set_here(x, z, false)
+        self.block.storage.leaving = true
+        self.sky.storage.leaving = true
+        self.update_column_status(x, z, ys, true)
+        self.block.storage.leaving = false
+        self.sky.storage.leaving = false
+    }
+
     /// Turns the chunk's light on or off, `setLightEnabled`: a block gives light only where it's
     /// on, and turning the sky's on fills the sections above its sources with 15.
     pub fn set_light_enabled<C: LightChunks>(mut self, chunks: C, chunk_x: i32, chunk_z: i32, on: bool) {
@@ -5323,6 +5451,13 @@ impl Light {
         }
     }
 
+    /// In a pregeneration, a section light is kept for again goes on from the light it lost as the
+    /// chunk beside it went, where it otherwise starts anew, as vanilla's does (CAL-3084).
+    pub fn set_goes_on(mut self, on: bool) {
+        self.block.storage.goes_on = on
+        self.sky.storage.goes_on = on
+    }
+
     /// Whether per-block/per-section `marks` and `affected` tracking is currently active.
     pub fn is_noting(self) -> bool {
         return self.block.storage.noting
@@ -5440,20 +5575,28 @@ impl Light {
     /// The chunk's light as a packet sends it, vanilla's `ClientboundLightUpdatePacketData` for
     /// every section: from the one below the world to the one above.
     pub fn light_data(self, chunk_x: i32, chunk_z: i32) -> LightData {
-        return self.layers_data(chunk_x, chunk_z, false)
+        return self.layers_data(chunk_x, chunk_z, false, false)
+    }
+
+    /// The chunk's light to save it with: `light_data`, and the last light of each section that
+    /// has none only because a chunk beside it went (CAL-3084).
+    pub fn saved_data(self, chunk_x: i32, chunk_z: i32) -> LightData {
+        return self.layers_data(chunk_x, chunk_z, false, true)
     }
 
     /// The chunk's light to hand to another light engine, which takes it as a save's,
-    /// `Layer.handed` (CAL-2583): `light_data`, but with each empty layer as a layer of no bytes
+    /// `Layer.handed` (CAL-2583): `saved_data`, but with each empty layer as a layer of no bytes
     /// rather than in the empty mask. Those 2048 bytes of 0 would be a layer that isn't empty,
     /// saved as it is, where this engine saves none. It's not a packet's or a save's light: a
-    /// layer of no bytes is neither sent nor saved.
+    /// layer of no bytes is neither sent nor saved. The layers kept only for saves come there as
+    /// if the chunk had been saved and read again.
     pub fn handoff_data(self, chunk_x: i32, chunk_z: i32) -> LightData {
-        return self.layers_data(chunk_x, chunk_z, true)
+        return self.layers_data(chunk_x, chunk_z, true, true)
     }
 
-    // `light_data`, with each empty layer as a layer of no bytes if `handing`.
-    fn layers_data(self, chunk_x: i32, chunk_z: i32, handing: bool) -> LightData {
+    // `light_data`, with each empty layer as a layer of no bytes if `handing`, and with the layers
+    // kept only for saves if `saving`.
+    fn layers_data(self, chunk_x: i32, chunk_z: i32, handing: bool, saving: bool) -> LightData {
         var data = LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] }
         for i in 0..self.sections + 2 {
             let section = section_node(chunk_x, self.min_section - 1 + i, chunk_z)
@@ -5468,7 +5611,11 @@ impl Light {
                         }
                     },
                     2 => set_bit(mut data.sky_mask, i),
-                    _ => {}
+                    _ => {
+                        if saving and self.sky.storage.send_save_only(section, mut data.sky) {
+                            set_bit(mut data.sky_mask, i)
+                        }
+                    },
                 }
             }
             match self.block.storage.send_layer(section, mut data.block) {
@@ -5481,7 +5628,11 @@ impl Light {
                     }
                 },
                 2 => set_bit(mut data.block_mask, i),
-                _ => {}
+                _ => {
+                    if saving and self.block.storage.send_save_only(section, mut data.block) {
+                        set_bit(mut data.block_mask, i)
+                    }
+                },
             }
         }
         return data

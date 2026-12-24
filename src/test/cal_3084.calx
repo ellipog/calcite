@@ -1,0 +1,405 @@
+/// CAL-3084: a chunk is saved with the same light whether the chunk beside it goes before or after.
+///
+/// Light keeps a layer for a section with blocks and the 26 around it. A section of only air that
+/// borders on a neighbour's blocks loses its layer as the neighbour goes, and a chunk saved after
+/// that was saved without the light in it. Which of the two went first follows how the threads ran,
+/// so two worlds of one seed had different light, and one of them a dark patch at the seam.
+///
+/// Here the chunk on one side of a seam has a roof high up and nothing under it, and the one on the
+/// other side has glowstone in the air at the seam. The first is saved with the same layers before
+/// the second goes and after, on one light thread, on the pool's threads with the second in another
+/// thread's part, and after its light was handed to another light engine. What players are sent is
+/// as it was, without the layer, as vanilla's.
+///
+/// In a pregeneration, where nobody's sent light, a chunk also goes on from the light it lost once the
+/// one that took it away is back: the chunk with the roof is lit only then, and is saved as if the
+/// one with the glowstone had stayed. That's so with a chunk near it watched, as those that spawn
+/// their mobs are.
+module test.cal_3084
+
+import protocol.play.{LightData}
+import registry.builtin.{builtin_entries}
+import server.level.{decode_light_layers}
+import server.light_service.{LightAsk, LightBody, LightDone, LightRouter, LightService, LightSetup, SavedLight, light_shard_of}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{BlockStates, Chunk}
+import world.flat.{FlatChunk}
+import world.light.{CompactLight, LightStates, SkySources}
+import world.pos.{ChunkPos}
+
+// Sections from the one below the world to the one above it.
+const TOTAL: i32 = 26
+const SHARDS: usize = 3
+// The glowstone's height, its section's place from the one below the world, and the roof's height.
+const GLOW_Y: i32 = 72
+const GLOW_AT: i32 = 9
+const ROOF_Y: i32 = 160
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn block_state(name: str) -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == name {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no block {name}")
+}
+
+// What every check here starts from: the tables, and the chunk with the roof, `cx`, 0, with the
+// glowstone in the one after it.
+struct Place {
+    table: BlockStates
+    states: LightStates
+    setup: LightSetup
+    stone: u32
+    glowstone: u32
+    cx: i32
+}
+
+fn place(cx: i32) -> Place {
+    let table = BlockStates.new([1, 2], [1, 2], 1)
+    let states = LightStates.new()
+    let flat_chunk = Chunk.new(table, -64, 24, 0u32)
+    var sources = SkySources.new(-64)
+    sources.fill_from(flat_chunk, states)
+    let flat = FlatChunk { chunk: flat_chunk, sources: sources, states: states.copy() }
+    let setup = LightSetup { min_section: -4, sections: 24, sky: true, flat: flat, table: table.copy() }
+    return Place { table: table, states: states, setup: setup, stone: block_state("stone"), glowstone: block_state("glowstone"), cx: cx }
+}
+
+impl Place {
+    fn roofed(self) -> i64 {
+        return ChunkPos { x: self.cx, z: 0 }.pack()
+    }
+
+    fn beside(self) -> i64 {
+        return ChunkPos { x: self.cx + 1, z: 0 }.pack()
+    }
+
+    // The chunk at `k`: a floor at the bottom of the world, and the roof or the glowstone.
+    fn body(self, k: i64) -> LightBody {
+        return self.with_stone(k, -64)
+    }
+
+    // `body` with a stone at `y` too.
+    fn with_stone(self, k: i64, y: i32) -> LightBody {
+        var ch = Chunk.new(self.table, -64, 24, 0u32)
+        for x in 0..16 {
+            for z in 0..16 {
+                _ = ch.set_block(self.table, x, -64, z, self.stone)
+                if k == self.roofed() {
+                    _ = ch.set_block(self.table, x, ROOF_Y, z, self.stone)
+                }
+            }
+        }
+        if k == self.beside() {
+            _ = ch.set_block(self.table, 0, GLOW_Y, 8, self.glowstone)
+        }
+        _ = ch.set_block(self.table, 8, y, 8, self.stone)
+        var sources = SkySources.new(-64)
+        sources.fill_from(ch, self.states)
+        return LightBody.Saved(ch.without_packed().into_shared(), sources)
+    }
+
+    // The chunk at `k` as it comes lit, with the light `l`.
+    fn came_lit(self, k: i64, l: LightData) -> LightAsk {
+        let sky = decode_light_layers(l.sky_mask, l.empty_sky_mask, l.sky, TOTAL)
+        let block = decode_light_layers(l.block_mask, l.empty_block_mask, l.block, TOTAL)
+        return LightAsk.Came { k: k, body: self.body(k), sky: sky, block: block, lighted: true }
+    }
+
+    // The 7 by 7 about 0, 0, unlit, its middle 5 by 5 made full.
+    fn arrivals(self) -> List<LightAsk> {
+        var out = List<LightAsk>()
+        for x in -3..4 {
+            for z in -3..4 {
+                let k = ChunkPos { x: x, z: z }.pack()
+                out.push(LightAsk.Came { k: k, body: self.body(k), sky: [], block: [], lighted: false })
+            }
+        }
+        for x in -2..3 {
+            for z in -2..3 {
+                out.push(LightAsk.Full { k: ChunkPos { x: x, z: z }.pack(), full: true })
+            }
+        }
+        return out
+    }
+}
+
+// One light thread, or the pool.
+enum Lighter {
+    One(LightService)
+    Pool(LightRouter)
+}
+
+// Hands `asks` to light and has it do all it has to, and gives what it did.
+fn tell(l: mut Lighter, asks: own List<LightAsk>) -> List<LightDone> {
+    var out = List<LightDone>()
+    var last_first = asks
+    var left = Deque<LightAsk>()
+    while let a = last_first.pop() {
+        left.push_first(a)
+    }
+    match mut l {
+        Lighter.One(svc) => {
+            while not left.is_empty() or svc.pending() {
+                let n = left.len()
+                let d = svc.step(mut left, n) else break
+                out.push(d)
+            }
+        },
+        Lighter.Pool(router) => {
+            while let a = left.pop_first() {
+                router.send(a)
+            }
+
+            loop {
+                router.flush()
+                if router.is_idle() {
+                    break
+                }
+                let sd = router.wait() else panic("the light pool's channel closed")
+                out.push(sd.done)
+            }
+        },
+    }
+    return out
+}
+
+fn lit(p: Place, pool: bool) -> Lighter {
+    var l = if pool { Lighter.Pool(LightRouter.new(p.setup.copy(), SHARDS, none)) } else { Lighter.One(p.setup.service(0)) }
+    _ = tell(mut l, p.arrivals())
+    return l
+}
+
+// The one save `asks` ends with.
+fn saved(l: mut Lighter, asks: own List<LightAsk>) -> SavedLight {
+    var out: SavedLight? = none
+    var n = 0
+    for d in tell(mut l, asks) {
+        for s in d.saves {
+            out = some(s.copy())
+            n += 1
+        }
+    }
+    check(n == 1, "{n} saves, want 1")
+    return out!
+}
+
+fn has(mask: List<u8>, i: i32) -> bool {
+    let byte = usize.wrap(i >> 3)
+    return byte < mask.len() and (mask[byte] & u8.wrap(1 << (i & 7))) != 0u8
+}
+
+// The layer a save has `at` sections up from the one below the world.
+fn layer(data: LightData, sky: bool, at: i32) -> List<u8>? {
+    let mask = if sky { data.sky_mask.copy() } else { data.block_mask.copy() }
+    var n: usize = 0
+    for i in 0..at {
+        if has(mask, i) {
+            n += 1
+        }
+    }
+    if not has(mask, at) {
+        return none
+    }
+    return some(if sky { data.sky[n].data.copy() } else { data.block[n].data.copy() })
+}
+
+fn level_at(bytes: List<u8>, x: i32, y: i32, z: i32) -> i32 {
+    let i = usize.wrap((y & 15) << 8 | z << 4 | x)
+    return (i32(bytes[i / 2]) >> (if i % 2 == 0 { 0 } else { 4 })) & 15
+}
+
+fn same(want: SavedLight, got: SavedLight, what: String) {
+    check(want.on and got.on, "{what}: saved lit {got.on}, want {want.on}")
+    let w = want.light else panic("{what}: no light to compare with")
+    let g = got.light else panic("{what}: no light")
+    for sky in [false, true] {
+        let kind = if sky { "sky" } else { "block" }
+        for at in 0..TOTAL {
+            let wanted = layer(w, sky, at)
+            let given = layer(g, sky, at)
+            check((wanted == none) == (given == none), "{what}: {kind} light in section {at - 5} saved {given != none}, want {wanted != none}")
+            check(wanted == given, "{what}: {kind} light in section {at - 5} is not what it was")
+        }
+    }
+}
+
+// The light sent for the chunk with the roof as it's watched from now on.
+fn sent(l: mut Lighter, k: i64) -> CompactLight {
+    var out: CompactLight? = none
+    for d in tell(mut l, [LightAsk.Watch(k)]) {
+        for (at, light) in d.data {
+            if at == k {
+                out = some(light.copy())
+            }
+        }
+    }
+    return out!
+}
+
+// Saved before the chunk beside it goes, and after, the light is the same.
+fn either_order(p: Place, pool: bool) {
+    let what = "{if pool { "the pool" } else { "one thread" }}, chunk {p.cx}"
+    var first = lit(p, pool)
+    let want = saved(mut first, [LightAsk.Save(p.roofed())])
+    let w = want.light.copy()!
+    let block = layer(w, false, GLOW_AT) else panic("{what}: no block light by the glowstone")
+    check(level_at(block, 15, GLOW_Y, 8) == 14, "{what}: block light {level_at(block, 15, GLOW_Y, 8)} beside the glowstone, want 14")
+    let sky = layer(w, true, GLOW_AT) else panic("{what}: no sky light under the roof")
+    let shade = level_at(sky, 8, GLOW_Y, 8)
+    check(shade > 0 and shade < 15, "{what}: sky light {shade} under the roof, want some and not all")
+    // In one go, then with a run of light between, then as it goes itself, as it does as a level
+    // lets go of its chunks.
+    same(want, saved(mut first, [LightAsk.Went { k: p.beside(), save: false }, LightAsk.Save(p.roofed())]), "{what}, saved as the one beside it goes")
+    same(want, saved(mut first, [LightAsk.Save(p.roofed())]), "{what}, saved after the one beside it went")
+    let light = sent(mut first, p.roofed())
+    check(not has(light.block_mask, GLOW_AT) and not has(light.sky_mask, GLOW_AT), "{what}: a layer light isn't kept for is sent")
+    var second = lit(p, pool)
+    _ = tell(mut second, [LightAsk.Went { k: p.beside(), save: false }])
+    same(want, saved(mut second, [LightAsk.Went { k: p.roofed(), save: true }]), "{what}, saved as it goes after the one beside it")
+    // It comes back with no light, and has none of what it had.
+    _ = tell(mut second, [LightAsk.Came { k: p.roofed(), body: p.body(p.roofed()), sky: [], block: [], lighted: false }])
+    let again = saved(mut second, [LightAsk.Save(p.roofed())]).light!
+    check(layer(again, false, GLOW_AT) == none and layer(again, true, GLOW_AT) == none, "{what}: light from before it went came back")
+    println("ok either order: {what}")
+}
+
+// Handed to another light engine after the chunk beside it went, it's saved the same there.
+fn handed_over(p: Place) {
+    var first = lit(p, false)
+    let want = saved(mut first, [LightAsk.Save(p.roofed())])
+    _ = tell(mut first, [LightAsk.Went { k: p.beside(), save: false }])
+    var given: LightData? = none
+    for d in tell(mut first, [LightAsk.Export(p.roofed())]) {
+        for (_, s) in d.exported {
+            given = s.light.copy()
+        }
+    }
+    var second = Lighter.One(p.setup.service(0))
+    _ = tell(mut second, [p.came_lit(p.roofed(), given!)])
+    same(want, saved(mut second, [LightAsk.Save(p.roofed())]), "handed over")
+
+    println("ok handed over")
+}
+
+// The chunk beside it comes back, and light keeps the section again, anew as vanilla's does where
+// players can be: what's saved is what light has, then and once that chunk has gone again.
+fn comes_back(p: Place) {
+    var l = lit(p, false)
+    _ = tell(mut l, [LightAsk.Went { k: p.beside(), save: false }])
+    _ = tell(mut l, [LightAsk.Came { k: p.beside(), body: p.body(p.beside()), sky: [], block: [], lighted: true }])
+    let light = sent(mut l, p.roofed())
+    check(not has(light.block_mask, GLOW_AT), "back: light from before is sent")
+    let now = saved(mut l, [LightAsk.Save(p.roofed())]).light!
+    for at in 0..TOTAL {
+        check((layer(now, false, at) != none) == has(light.block_mask, at), "back: block light in section {at - 5} saved and not sent, or sent and not saved")
+        check((layer(now, true, at) != none) == has(light.sky_mask, at), "back: sky light in section {at - 5} saved and not sent, or sent and not saved")
+    }
+    let last = saved(mut l, [LightAsk.Went { k: p.beside(), save: false }, LightAsk.Save(p.roofed())]).light!
+    check(layer(last, false, GLOW_AT) == layer(now, false, GLOW_AT), "back and gone again: block light from the first time is saved")
+    let after = saved(mut l, [LightAsk.Save(p.roofed())]).light!
+    check(layer(after, false, GLOW_AT) == layer(now, false, GLOW_AT), "back and gone again: block light from the first time is saved after")
+
+    println("ok comes back")
+}
+
+// The light the chunk with the roof is saved with in a pregeneration where it's lit last. By then the
+// one with the glowstone has been lit, and has gone and come back with what it was saved with if it
+// `went`. One beside them, in the same thread's part, is watched.
+fn lit_last(p: Place, pool: bool, went: bool) -> SavedLight {
+    var l = if pool { Lighter.Pool(LightRouter.new(p.setup.copy(), SHARDS, none)) } else { Lighter.One(p.setup.service(0)) }
+    _ = tell(mut l, [LightAsk.Bulk(true)])
+    var asks = List<LightAsk>()
+    for a in p.arrivals() {
+        let last = match a {
+            LightAsk.Full { k, .. } => k == p.roofed(),
+            _ => false,
+        }
+        if not last {
+            asks.push(a.copy())
+        }
+    }
+    asks.push(LightAsk.Watch(ChunkPos { x: p.cx, z: 1 }.pack()))
+    _ = tell(mut l, asks)
+    if went {
+        let kept = saved(mut l, [LightAsk.Went { k: p.beside(), save: true }])
+        check(kept.on, "the chunk with the glowstone went unlit")
+        _ = tell(mut l, [p.came_lit(p.beside(), kept.light!)])
+    }
+    _ = tell(mut l, [LightAsk.Full { k: p.roofed(), full: true }])
+    return saved(mut l, [LightAsk.Save(p.roofed())])
+}
+
+// Whether the glowstone's chunk stays or goes and comes back before the one with the roof is lit, that
+// one is saved with the glowstone's light.
+fn goes_on(cx: i32, pool: bool) {
+    let what = "a pregeneration on {if pool { "the pool" } else { "one thread" }}, chunk {cx}"
+    let p = place(cx)
+    let want = lit_last(p, pool, false)
+    let block = layer(want.light.copy()!, false, GLOW_AT) else panic("{what}: no block light by the glowstone")
+    check(level_at(block, 15, GLOW_Y, 8) == 14, "{what}: block light {level_at(block, 15, GLOW_Y, 8)} beside the glowstone, want 14")
+    same(want, lit_last(p, pool, true), what)
+    println("ok goes on: {what}")
+}
+
+// A block that changes two chunks away can't change the light under the roof, so all of it is still
+// saved, also where light has to do with the chunk with the roof in the same run: the one behind it
+// comes back with a stone far above.
+fn far_change(p: Place) {
+    var l = lit(p, false)
+    let want = saved(mut l, [LightAsk.Save(p.roofed())])
+    _ = tell(mut l, [LightAsk.Went { k: p.beside(), save: false }])
+    let behind = ChunkPos { x: p.cx - 1, z: 0 }.pack()
+    let light = saved(mut l, [LightAsk.Went { k: behind, save: true }]).light!
+    let came = match p.came_lit(behind, light) {
+        LightAsk.Came { k, sky, block, lighted, .. } => LightAsk.Came { k: k, body: p.with_stone(behind, 280), sky: sky, block: block, lighted: lighted },
+        _ => panic("not a chunk that comes"),
+    }
+    _ = tell(mut l, [came, LightAsk.Block { k: ChunkPos { x: p.cx + 2, z: 2 }.pack(), x: (p.cx + 2) * 16 + 8, y: 0, z: 40, state: p.stone }])
+    let got = saved(mut l, [LightAsk.Save(p.roofed())]).light!
+    for sky in [false, true] {
+        check(layer(got, sky, GLOW_AT) == layer(want.light.copy()!, sky, GLOW_AT), "a block two chunks away changed what's saved under the roof")
+    }
+    println("ok far change")
+}
+
+// A hole in the roof lets the sky in under it, so the sky's light from before isn't saved. The
+// glowstone's is.
+fn roof_opens(p: Place) {
+    var l = lit(p, false)
+    let want = saved(mut l, [LightAsk.Save(p.roofed())]).light!
+    _ = tell(mut l, [LightAsk.Went { k: p.beside(), save: false }])
+    _ = tell(mut l, [LightAsk.Block { k: p.roofed(), x: p.cx * 16 + 8, y: ROOF_Y, z: 8, state: 0 }])
+    let now = saved(mut l, [LightAsk.Save(p.roofed())]).light!
+    check(layer(now, true, GLOW_AT) == none, "the sky's light from before the roof opened is saved")
+    check(layer(now, false, GLOW_AT) == layer(want, false, GLOW_AT), "the glowstone's light isn't saved after the roof opened")
+    println("ok roof opens")
+}
+
+pub fn main() {
+    let inside = place(0)
+    let seam = place(-1)
+    let (a, b) = (light_shard_of(-1, 0, SHARDS), light_shard_of(0, 0, SHARDS))
+    check(a != b, "both chunks at the seam are in one thread's part")
+    either_order(inside, false)
+    either_order(seam, false)
+    either_order(inside, true)
+    either_order(seam, true)
+    handed_over(inside)
+    comes_back(inside)
+    goes_on(0, false)
+    goes_on(-1, false)
+    goes_on(0, true)
+    goes_on(-1, true)
+    far_change(inside)
+    roof_opens(inside)
+    println("ok")
+}
