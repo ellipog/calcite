@@ -57,7 +57,7 @@ certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0
 
 Du kan låta Calcite ta fram SHA-256-summan. Skriv bara värden, så som pluginen har den i sina inställningar, och porten: `certificates = ["db.example.net:3306"]`. Då misslyckas anslutningen, och felet innehåller hela raden att kopiera. Kontrollera först att certifikatet är din servers. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` visar SHA-256-summan på själva servern.
 
-Därefter godtar pluginen det här certifikatet från den värden och porten, och inget annat. Får servern ett nytt certifikat misslyckas anslutningen, och felet innehåller den nya raden. En plugin kan inte ändra något av detta själv.
+Därefter godtar pluginen det här certifikatet från den värden och porten, och inget annat. Visar servern ett annat certifikat en dag misslyckas anslutningen, och felet säger att det har ändrats. Det kan vara ett angrepp. Tillåt det nya först när du har sett på själva servern att SHA-256-summan stämmer. En plugin kan inte ändra något av detta själv.
 
 ## Budgetar {#budgets}
 

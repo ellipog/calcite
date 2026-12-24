@@ -57,7 +57,7 @@ certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0
 
 You can have Calcite find the SHA-256 for you. Write only the host, as the plugin has it in its settings, and the port: `certificates = ["db.example.net:3306"]`. The connection then fails, and the error has the whole line to copy. First make sure that the certificate is your server's. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` shows its SHA-256 on the server itself.
 
-From then on the plugin takes this certificate from that host and port and no other one. If the server gets a new certificate, the connection fails, and the error has the new line. A plugin can't change any of this itself.
+From then on the plugin takes this certificate from that host and port and no other one. If the server shows another certificate one day, the connection fails, and the error says that it has changed. That can be an attack. Only allow the new one once you've seen on the server itself that its SHA-256 is right. A plugin can't change any of this itself.
 
 ## Budgets
 

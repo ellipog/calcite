@@ -57,7 +57,7 @@ certificates = ["db.example.net:3306 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0
 
 Calcite puede averiguar el SHA-256 por ti. Escribe solo el host, tal como el plugin lo tiene en su configuración, y el puerto: `certificates = ["db.example.net:3306"]`. La conexión falla entonces, y el error incluye la línea completa para copiarla. Antes, asegúrate de que el certificado es el de tu servidor. `openssl x509 -in server-cert.pem -noout -fingerprint -sha256` muestra su SHA-256 en el propio servidor.
 
-A partir de ahí, el plugin acepta este certificado de ese host y puerto, y ningún otro. Si el servidor recibe un certificado nuevo, la conexión falla y el error incluye la línea nueva. Un plugin no puede cambiar nada de esto por sí mismo.
+A partir de ahí, el plugin acepta este certificado de ese host y puerto, y ningún otro. Si un día el servidor muestra otro certificado, la conexión falla y el error dice que ha cambiado. Puede ser un ataque. Permite el nuevo solo cuando hayas visto en el propio servidor que su SHA-256 es correcto. Un plugin no puede cambiar nada de esto por sí mismo.
 
 ## Presupuestos {#budgets}
 
