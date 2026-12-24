@@ -301,6 +301,8 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_poi` | 周围兴趣点的类型 `found` 及各自的位置 `at`。 | `pos`；`of`，类型 ID 列表；`radius`，以方块计，最多 4096；`taken`，0 表示还有空位的，1 表示已被占用的。 |
 | `get_attributes` | `attributes`，某类实体初始拥有的属性，各带其基础值。 | `of`，类型的 ID。 |
 | `get_burn` | 物品作为燃料燃烧的 `ticks`，不能燃烧时为 0。高炉和烟熏炉会更快耗尽它。 | 物品 `item`。 |
+| `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
+| `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
 | `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
 
 ### 状态词 {#states}
@@ -316,7 +318,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 除玩家外的所有实体 | `ticks`，它存在的时间。`saved`，为 0 时不随世界保存。`no_physics`，为 1 时可穿过方块。`incendiary`，它的爆炸是否留下火，在插件设置之前不出现。`blast_power`，火球或凋灵之首的爆炸有多强，在插件设置之前不出现。`shot_from`，射出它的发射器的位置，三个数的 int array。 `size`，它的宽和高，两个 float，在决定其大小的东西改变之前有效；空列表恢复平常的大小。只能查看：`controller`，谁在驾驭它；`can_be_shot`，弹射物能否击中它；`lets_through`，火球是否仍会穿过它。`ticks_itself`，为 0 时服务器不会对它执行刻，它会保持原样，直到插件更改它。`step_height`，它一步能上多高，而活物的则由属性决定。 `friction`，为 0 时空气和地面都不会使它减速，为 1 时总会减速，为 -1 时按其种类而定。物品只保持水平速度，矿车不受其影响。`needs_sync`，设为1则在本刻内告知客户端它如何移动。只能查看：`was_at`，它上一刻开始时所在的位置，三个double；`collided`，它当时撞到了什么，相加：墙为1，上方或下方的东西为2，地面为4。 |
 | 生物 | 只能查看：`seats`，骑乘者在它转身之前所在的位置，每个是三个 double 的列表。`moves_to`，它沿直线去的地方和速度，四个 double，空列表则停下。`behaviors`，它的大脑是否有事可做，0 则全部去掉。只能更改：`strafes`，向前和向侧面走多少，两个 float；`jumps`，1 让它跳。只能查看：`moves` 和 `looks`，它是否正沿直线前进、是否看向某处；`looks_to`，看向哪里。 |
 | 生物、盔甲架 | `arrow_ticks` 和 `stinger_ticks`，下一支脱落前的时间。`body_yaw` 和 `head_yaw`，身体和头部的朝向。`uses_portals`，为 0 时不进入传送门。`riptiding`，是否像激流那样旋转，玩家也有。`forwards`、`sideways` 和 `upwards`，它的行进方向，以及 `speed`，它朝那里走得多快。`travels`，为 0 时它会定方向但不会自行移动，供用 `travel` 移动它的插件使用。`hurt_ticks`，它还会显得受伤多久。`steps_heard`，为 0 时脚步无声。只能更改：`step_sound`，脚步的声音。只读：`steps`，它走了多少无声的步子。 `fire_immune` 和 `fall_immune`，火焰和摔落是否对它无效。 |
-| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`；`sunlight`，假如它会被阳光点燃，每刻被点燃的几率。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。只能更改：`ambient_sound`、`hurt_sound` 和 `death_sound`，用来代替它自己声音的声音 ID，空文本则无声。 `goes_in_peaceful`，和平难度下是否离开世界，-1 表示按其类型。 |
+| 生物 | `aware`，为 0 时它不会自行做任何事，但仍会下落，也能被推动。`aggressive`，它是否摆出攻击姿态。`idle_ticks`，附近没有玩家的时间，足够长后可以消失。`burns_in_day`，日光是否会点燃它。`raid_ticks_outside`，它离开袭击的时间。只读：`stays_in_peaceful`；`sunlight`，假如它会被阳光点燃，每刻被点燃的几率。`floats`、`opens_doors` 和 `passes_doors`，它的路径是否经过水、关着的门和开着的门。只能更改：`ambient_sound`、`hurt_sound` 和 `death_sound`，用来代替它自己声音的声音 ID，空文本则无声。 `goes_in_peaceful`，和平难度下是否离开世界，-1 表示按其类型。 只能更改的 `synced` 是一个值列表，写法与 `get_synced` 相同，用于该种类自己的 8 号及以后的值，生命值除外，指向其他内容的值（如变种或物品）也除外。 |
 | 马及同类 | `rearing`。`most_temper`，脾气的上限，100，羊驼为 30。 |
 | 羊驼 | `caravan_head` 和 `caravan_tail`，它跟随谁，谁跟随它。 |
 | 猪、炽足兽 | `boost_ticks`，加速持续多久；`boosted_ticks`，已经过去多少。炽足兽还有 `shivering`。 |
