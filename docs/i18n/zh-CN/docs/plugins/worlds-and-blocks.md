@@ -5,7 +5,7 @@ description: 查找和创建世界，更改世界的边界和规则，读取和�
 
 # 世界和方块
 
-插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。
+插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。对于在一刻之内各项更改相互依赖的机器，原生插件可以使用 [live 实例](live-instance.md)，它能立即更改任何世界中的方块。
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名，或者设置缺少某个键或类型错误时返回 `bad_argument`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间或服务调用中返回 `wrong_phase`。 |
+| `world_create(name, settings)` | 在插件的命名空间中创建一个世界，如果该名称下已有保存的世界，则打开它。返回的句柄起初处于等待状态。 | 命名空间属于其他插件时返回 `denied`。名称超过 255 字节或不能用作文件夹名，或者设置缺少某个键或类型错误时返回 `bad_argument`。世界已加载或正在打开时返回 `conflict`。`source` 与其他 `storage` 一起使用时返回 `unsupported`。在加载期间、服务调用中，或在 [live 调用](live-instance.md)期间运行的事件处理函数中返回 `wrong_phase`。 |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY` 或 `WORLD_OPEN_STATE_FAILED`，以上一个游戏刻边界时的状态为准。失败原因记录在服务器日志中。尚未就绪的世界无法按名称查找。 | 句柄不是这类句柄，或世界已不存在时返回 `stale_handle`。 |
 | `world_unload(world, save)` | 保存并卸载插件创建的世界。`save` 必须为 true。完成之前返回 `pending`：请在之后的游戏刻再次调用。 | 世界中有玩家，或仍在加载或保存区块时返回 `conflict`。不会移动任何人，因此请先将玩家传送出去，再重新调用。`save` 为 false 时返回 `bad_argument`。世界属于其他插件时返回 `denied`。无法保存时返回 `io_error`。 |
 | `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
@@ -154,7 +154,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 ## 规则、时间和天气 {#rules-time-and-weather}
 
-以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.22 加入。
+以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.23 加入。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |

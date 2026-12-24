@@ -1224,7 +1224,7 @@ A hora de um mundo foi movida, seu relógio começou ou parou, ou seu clima, dif
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 80 | 1.22 | global | não | `core` |
+| 80 | 1.23 | global | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1240,7 +1240,7 @@ Uma regra do jogo tem um novo valor. Entregue na próxima barreira de plugins, e
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 81 | 1.22 | global | não | `core` |
+| 81 | 1.23 | global | não | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

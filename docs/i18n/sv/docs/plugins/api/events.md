@@ -1224,7 +1224,7 @@ En världs tid flyttades, dess klocka startade eller stannade, eller dess väder
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 80 | 1.22 | global | nej | `core` |
+| 80 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -1240,7 +1240,7 @@ En spelregel har fått ett nytt värde. Levereras vid nästa pluginbarriär, i o
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 81 | 1.22 | global | nej | `core` |
+| 81 | 1.23 | global | nej | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

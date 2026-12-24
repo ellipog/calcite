@@ -1224,7 +1224,7 @@ A world's time was moved, its clock started or stopped, or its weather, difficul
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 80 | 1.22 | global | no | `core` |
+| 80 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1240,7 +1240,7 @@ A game rule has a new value. Delivered at the next plugin barrier, in order with
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 81 | 1.22 | global | no | `core` |
+| 81 | 1.23 | global | no | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

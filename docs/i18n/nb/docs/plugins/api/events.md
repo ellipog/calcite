@@ -1224,7 +1224,7 @@ Tiden i en verden ble flyttet, klokken startet eller stoppet, eller været, vans
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 80 | 1.22 | global | nei | `core` |
+| 80 | 1.23 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1240,7 +1240,7 @@ En spillregel har fått en ny verdi. Leveres ved neste plugin-barriere, i rekkef
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 81 | 1.22 | global | nei | `core` |
+| 81 | 1.23 | global | nei | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

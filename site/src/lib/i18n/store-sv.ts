@@ -129,6 +129,7 @@ export const STORE_SV: StoreDict = {
 		whole_world: 'Når alla spelare, block och entiteter från alla anrop',
 		data_folder: 'Läser och skriver en mapp i plugins, till exempel den gamla Java-mappen',
 		hold_tick: 'Kan hålla upp servern i upp till 5 sekunder åt gången',
+		live: 'Läser och ändrar världen, dess entiteter och spelarna direkt, med eget minne',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

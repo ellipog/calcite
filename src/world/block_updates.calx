@@ -25,6 +25,8 @@ import world.experimental_wire.{update_power_strength_with_notice as experimenta
 import world.golem_building.{try_spawn_golem_with_notice}
 import world.menu.{count_of, with_count}
 import world.level_writer.{UPDATE_LIMIT}
+import world.block_level.{ask_holder}
+import world.callbacks.{BLOCK_HOLDS, HolderUse}
 import world.pos.{BlockPos}
 import world.orientation.{Orientation, with_front_of}
 import world.pistons.{check_if_extend, fitting_base}
@@ -1522,8 +1524,9 @@ fn warning_level<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> i32 {
 // nothing, the crafter fails with its event. Otherwise its crafting is counted 6 ticks, it's set
 // crafting with flags 2, and what it made, then each of what's left in the grid, is dispensed,
 // `dispenseItem`, before one of each of its stacks is used, `setChanged` telling the comparators
-// by it.
-fn crafter_craft<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+// by it. Where a plugin has to say first what the grid makes, it waits for that, unless it was
+// `asked` (CAL-2676).
+pub fn crafter_craft<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, asked: bool = false) ! Thrown {
     let saved = level.block_entity_tag(x, y, z) else return
     // Its loot to come isn't made, `asCraftInput` reading `getItems`, and its slots are empty
     // while it has a table, `tryLoadLootTable` (CAL-335).
@@ -1537,6 +1540,7 @@ fn crafter_craft<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mu
     for i in 0usize..9 {
         grid[i] = level.adventure_marked(grid[i].copy())
     }
+    if not asked and level.crafter_asks(grid, state, x, y, z) { return }
     let (recipe, made, left) = level.crafter_recipe(grid.copy()) else {
         level.level_event(CRAFTER_FAIL, x, y, z, 0)
         return
@@ -1581,7 +1585,7 @@ fn has_loot_table(saved: Tag) -> bool {
 }
 
 // The way a crafter `state` faces, its `orientation`'s `front`.
-fn crafter_front(f: Facts, state: u32) -> i32 {
+pub fn crafter_front(f: Facts, state: u32) -> i32 {
     let o = f.get_name(state, "orientation") ?? String("north_up")
     if o.starts_with("down") {
         return DOWN
@@ -1607,8 +1611,19 @@ fn crafter_front(f: Facts, state: u32) -> i32 {
 // as the level's random draws it, the players by it told of the recipe `recipe` and the grid
 // `grid` as it was, then its level events, 1049 and its smoke out of its front, 2010.
 fn crafter_dispense<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, front: i32, made: Tag, recipe: usize, grid: List<Tag?>) ! Thrown {
+    if f.any_callbacks(BLOCK_HOLDS) {
+        if try ask_holder(f, mut level, HolderUse.Craft(made.copy(), recipe, grid.copy()), x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), BlockPos { x: x, y: y, z: z }) {
+            return
+        }
+    }
     let (_, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, made)
     let stack = rest else return
+    crafter_throws(mut level, x, y, z, front, stack, recipe, grid)
+}
+
+/// The part of `CrafterBlock.dispenseItem` for `stack`, what no container took: thrown from the
+/// crafter's front, as `crafter_dispense` has it.
+pub fn crafter_throws<L: BlockAccess + BlockLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: own Tag, recipe: usize, grid: List<Tag?>) {
     let sx = f64(x) + 0.5 + f64(step_x(front)) * 0.7
     let sy = f64(y) + 0.5 + f64(step_y(front)) * 0.7 - (if front == DOWN or front == UP { 0.125 } else { 0.15625 })
     let sz = f64(z) + 0.5 + f64(step_z(front)) * 0.7
@@ -2390,14 +2405,16 @@ fn forms<L: BlockAccess + BlockLevel + RandomSource>(level: mut L, x: i32, y: i3
 }
 
 // `LiquidBlock.shouldSpreadLiquid`: lava beside water turns to obsidian if it's a source and to
-// cobblestone if it isn't, and lava over soul soil beside blue ice to basalt, each with a fizz,
-// and doesn't spread; water horizontally beside blue ice turns to brittle ice without a sound and
-// doesn't spread; anything else spreads.
+// cobblestone if it isn't, lava over soul soil beside blue ice to basalt, and lava beside a
+// plugin's fluid to what its `turns_lava` says (CAL-2676), each with a fizz, and doesn't spread;
+// water horizontally beside blue ice turns to brittle ice without a sound and doesn't spread;
+// anything else spreads.
 fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLevel)>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, notify: F) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let fluid = f.fluid(state)
     if fluid == LAVA_FLUID {
         let soul_soil = f.is(try level.state(f, x, y - 1, z), f.ids.soul_soil)
+        let turners = f.lava_turners()
         var i = 0
         while i < 5 {
             let d = opposite(flow_direction(i))
@@ -2420,6 +2437,14 @@ fn should_spread<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(L.NoticeLe
                     _ = level.recause(was)
                 }
                 return false
+            }
+            if turners != 0 and turners >> f.fluid(there) & 1 != 0 {
+                if let (source, flowing) = f.own_fluid_turns_lava(f.fluid(there)) {
+                    let into = if f.is_source(try level.state(f, x, y, z)) { source } else { flowing }
+                    _ = level.set_block_with_notice(x, y, z, into, 3, 512, notify)
+                    level.level_event(LAVA_FIZZ, x, y, z, 0)
+                    return false
+                }
             }
             i += 1
         }

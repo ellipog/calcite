@@ -82,4 +82,6 @@ The receiving plugin gets the payload on the channel in its global instance, as 
 
 When a plugin unloads, its tasks and the messages to and from it are dropped.
 
+In a plugin with a [live instance](live-instance.md#later), tasks and messages see its memory but can't use the `live_*` functions.
+
 Reference: [task](api/task.md), [message](api/message.md).

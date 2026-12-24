@@ -1,0 +1,375 @@
+/// Checks the fluids plugins register in the world (CAL-2676): how they flow by their definition's
+/// `tick_rate`, `spread`, `slope_distance` and `source_conversion`, `FlowingFluid.tick` with a
+/// plugin's own block put down, what they give way to, `canBeReplacedWith`, what lava beside them
+/// turns to, `turns_lava`, how they carry, push and slow what's in them, `physics` and
+/// `fall_distance`, what mobs' paths make of them, and how a bucket empties and
+/// takes up one.
+module test.plugin_fluids
+
+import nbt.snbt.{parse}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_FLUID, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.registries.{MAX_FLUIDS, PluginRegistries}
+import registry.names.{Names}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.body.{Body, BodyFacts, EntitySound}
+import world.bucket.{Poured, empty_contents, pickup_block}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.entity_facts.{PATH_OPEN, PATH_WATER}
+import world.flat.{FlatBlocks, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.paths.{PathStates}
+import world.pos.{ChunkPos}
+import worldgen.facts.{Facts, LAVA_FLUID}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+// The row the fluids are put in, one block above the flat world's grass.
+const Y: i32 = -60
+
+fn registries() -> Registries {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin_registries() }
+}
+
+fn builtin(regs: Registries, name: str) -> Registry {
+    return regs.builtin[regs.find_builtin(String(name)) ?? panic("no registry {name}")].copy()
+}
+
+fn bytes(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+// The block of the fluid `name`, its levels as a liquid's block has them. Brine's says once which
+// fluid all its states have.
+fn liquid_block(name: str) -> String {
+    let once = name == "brine"
+    var levels = List<String>()
+    var states = List<String>()
+    for i in 0..16 {
+        levels.push("\"{i}\"")
+        states.push(if once { "\{when:\{level:\"{i}\"\},fluid_level:{i}\}" } else { "\{when:\{level:\"{i}\"\},fluid:\"mod:{name}\",fluid_level:{i}\}" })
+    }
+    let all = if once { "fluid:\"mod:{name}\"," } else { String() }
+    return "\{template:\"minecraft:water\",{all}properties:\{level:[{levels.join(",")}]\},default:\{level:\"0\"\},states:[{states.join(",")}]\}"
+}
+
+// Syrup is thick and like water to what's in it, brine as water is with no conversion of lava, and
+// tar like lava; mist has no block.
+fn plugins(regs: Registries, states: u32) -> PluginRegistries {
+    var p = PluginRegistries.of(regs, states)
+    for (name, more) in [
+        ("syrup", "tick_rate:25,spread:3,slope_distance:3,source_conversion:0b,bucket:\"mod:syrup_bucket\",turns_lava:[\"minecraft:obsidian\",\"minecraft:oak_log[axis=x]\"],physics:\"water\",fall_distance:0.5f"),
+        ("brine", "tick_rate:5,spread:7"),
+        ("tar", "tick_rate:10,spread:1,turns_lava:[\"other:rock\",\"minecraft:stone\"],physics:\"lava\""),
+    ] {
+        let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String(name), bytes("\{block:\"mod:{name}\",{more}\}"))
+        assert(status == STATUS_OK, "{name}: {p.last_error}")
+        let (placed, _) = p.register(7, "mod", REGISTRY_BLOCK, String(name), bytes(liquid_block(name)))
+        assert(placed == STATUS_OK, "{name}'s block: {p.last_error}")
+    }
+    for name in ["mist", "fog", "dew", "haze"] {
+        let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String(name), bytes(String("\{\}")))
+        assert(status == STATUS_OK, p.last_error.copy())
+    }
+    // One of those a block state's byte has no room for.
+    let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String("oil"), bytes(String("\{block:\"mod:oil\"\}")))
+    assert(status == STATUS_OK, p.last_error.copy())
+    let (placed, _) = p.register(7, "mod", REGISTRY_BLOCK, String("oil"), bytes(liquid_block("oil")))
+    assert(placed == STATUS_OK, "oil's block: {p.last_error}")
+    return p
+}
+
+struct World {
+    f: Facts
+    level: Level
+    e: Env
+}
+
+// A flat level whose chunks tick, with the plugins' blocks and fluids.
+fn world() -> World {
+    let regs = registries()
+    let base = BlockStates.new([1], [1], 1)
+    // What fluids flow into, as vanilla's tag has it: without the airs in it nothing spreads.
+    var blocks = builtin(regs, "block")
+    let plain = Facts.new(blocks.copy(), builtin(regs, "fluid"), base.copy())!
+    var washed = List<i32>()
+    for name in ["air", "cave_air", "void_air", "water", "lava"] { washed.push(i32.wrap(plain.block(named(plain, name)))) }
+    // The plugin's data pack adds its own blocks, as vanilla's tag has water and lava.
+    for i in 0..4 { washed.push(i32.wrap(plain.block_count) + i) }
+    blocks.tags.push(Tag { name: Identifier { namespace: "minecraft", path: "washed_away_by_fluids" }, values: washed })
+    let vanilla = Facts.new(blocks, builtin(regs, "fluid"), base.copy())!
+    var p = plugins(regs, vanilla.table.len())
+    p.freeze()
+    let codec = p.states_codec(vanilla.codec)
+    let f = p.world_facts(vanilla, codec, p.states_table(base, codec))
+    var format = ChunkFormat.new(regs)!
+    format.states = f.codec.copy()
+    format.fluids = p.fluid_names(format.fluids)
+    var level = Level.new(10, 10)
+    var flat = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, f.table.copy())
+    level.ground(flat.take_chunk() ?? panic("no flat chunk"))
+    level.open(none, ChunkContext { format: format, table: f.table.copy(), min_section: -4, sections: 24, sky_light: true }, none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 { assert(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), "a chunk wasn't asked for") }
+    }
+    assert(level.full_around(spawn, SPAWN_RADIUS), "the spawn isn't full")
+    level.add_player(spawn, 1)
+    level.pump()
+    let e = Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 }
+    level.set_env(e.copy())
+    return World { f: f, level: level, e: e }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return f.default_state(f.block_named(String(name)) ?? panic("no block {name}"))
+}
+
+// The state of `name` at the level `n`.
+fn at_level(f: Facts, name: str, n: i32) -> u32 {
+    return f.with_int(named(f, name), String("level"), n)!
+}
+
+fn set(w: mut World, x: i32, y: i32, z: i32, state: u32) {
+    assert(w.level.set_block(x, y, z, state, UPDATE_ALL), "{x} {y} {z} wasn't set")
+}
+
+fn run(w: mut World, ticks: i32) {
+    for _ in 0..ticks {
+        w.level.game_time += 1
+        w.level.run_block_ticks()
+        w.level.run_fluid_ticks()
+    }
+}
+
+// The row from `x` to `to` at `y`, `z`, each its liquid's level, `-` for air, or `#`.
+fn row(w: World, x: i32, to: i32, y: i32, z: i32) -> String {
+    var out = List<String>()
+    for i in x..=to {
+        let state = w.level.spawn_state(i, y, z)
+        out.push(if state == AIR_STATE { String("-") } else if let n = w.f.get_int(state, "level") { "{n}" } else { String("#") })
+    }
+    return out.join(" ")
+}
+
+fn is(want: String, got: String, what: String) {
+    assert(got == want, "{what}: {got}, not {want}")
+}
+
+fn definitions() {
+    let regs = registries()
+    var p = PluginRegistries.of(regs, 100)
+    for (bad, why) in [("spread:0", "spread from 1 to 8"), ("slope_distance:9", "slope_distance is from 1 to 8"), ("turns_lava:[\"minecraft:stone\"]", "two block states"), ("turns_lava:3", "isn't a list"), ("physics:\"honey\"", "`none`, `water` or `lava`"), ("fall_distance:1.5f", "from 0 to 1")] {
+        let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String("bad"), bytes("\{{bad}\}"))
+        assert(status == STATUS_BAD_ARGUMENT and p.last_error.contains(why), "{bad}: {status} {p.last_error}")
+    }
+    for i in 0..MAX_FLUIDS {
+        let (status, _) = p.register(7, "mod", REGISTRY_FLUID, "fluid{i}", bytes(String("\{\}")))
+        assert(status == STATUS_OK, p.last_error.copy())
+    }
+    let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String("more"), bytes(String("\{\}")))
+    assert(status == STATUS_BAD_ARGUMENT and p.last_error.contains("room for 29"), "one more: {status} {p.last_error}")
+    let names = p.fluid_names(Names.from(builtin(regs, "fluid")))
+    is(String("mod:fluid0"), names.name(LAVA_FLUID + 1), String("the first fluid's saved name"))
+}
+
+fn resolved() {
+    let w = world()
+    let f = w.f.copy()
+    // The first fluid registered is in its block too.
+    for (i, name) in [(0u32, "mod:syrup"), (1, "mod:brine"), (2, "mod:tar"), (7, "mod:oil")] {
+        let block = named(f, name)
+        assert(f.fluid(block) == LAVA_FLUID + 1 + i and f.is_source(block), "{name} isn't in its block")
+        for n in 0..=8 { assert(f.own_fluid_state(LAVA_FLUID + 1 + i, n) == some(at_level(f, name, n)), "{name} at {n}") }
+        assert(f.legacy_block(at_level(f, name, 11)) == at_level(f, name, 8), "{name} past 8")
+    }
+    assert(f.own_flow(LAVA_FLUID + 1) == some((2, 3, 25, false)), "syrup's flow")
+    assert(f.own_flow(LAVA_FLUID + 2) == some((1, 4, 5, true)), "brine's flow")
+    assert(f.own_flow(LAVA_FLUID + 3) == some((4, 4, 10, true)), "tar's flow")
+    assert(f.own_flow(LAVA_FLUID + 4) == none, "mist has no block to flow with")
+    assert(f.own_flow(LAVA_FLUID + 8) == some((2, 4, 5, true)), "oil's flow")
+    assert(f.own_bucket_fluid(String("mod:syrup_bucket")) == some(LAVA_FLUID + 1) and f.own_bucket_fluid(String("mod:brine_bucket")) == none, "the buckets")
+}
+
+fn flows() {
+    var w = world()
+    let f = w.f.copy()
+    set(mut w, 5, Y, 5, named(f, "mod:syrup"))
+    run(mut w, 24)
+    is(String("- - - - 0 - - - -"), row(w, 1, 9, Y, 5), String("syrup before its tick"))
+    run(mut w, 1)
+    is(String("- - - 2 0 2 - - -"), row(w, 1, 9, Y, 5), String("syrup a tick on"))
+    run(mut w, 50)
+    is(String("- 6 4 2 0 2 4 6 -"), row(w, 1, 9, Y, 5), String("syrup flowed out"))
+    // Taken away, it dries up.
+    set(mut w, 5, Y, 5, AIR_STATE)
+    run(mut w, 200)
+    is(String("- - - - - - - - -"), row(w, 1, 9, Y, 5), String("syrup dried up"))
+    // The default spread comes to three blocks.
+    set(mut w, 5, Y, 5, named(f, "mod:oil"))
+    run(mut w, 60)
+    is(String("- 6 4 2 0 2 4 6 -"), row(w, 1, 9, Y, 5), String("oil flowed out"))
+    set(mut w, 5, Y, 5, AIR_STATE)
+    run(mut w, 200)
+    is(String("- - - - - - - - -"), row(w, 1, 9, Y, 5), String("oil dried up"))
+    // Two sources make no third, and two of brine do.
+    for (x, name, want) in [(1, "mod:syrup", "0 2 0"), (9, "mod:brine", "0 0 0")] {
+        for i in 0..3 {
+            set(mut w, x + i, Y, 11, named(f, "stone"))
+            set(mut w, x + i, Y, 13, named(f, "stone"))
+        }
+        set(mut w, x - 1, Y, 12, named(f, "stone"))
+        set(mut w, x + 3, Y, 12, named(f, "stone"))
+        set(mut w, x, Y, 12, named(f, name))
+        set(mut w, x + 2, Y, 12, named(f, name))
+        run(mut w, 60)
+        is(String(want), row(w, x, x + 2, Y, 12), "two sources of {name}")
+    }
+    // Down, falling, over an edge, and spreading where it lands.
+    set(mut w, 5, Y + 3, 5, named(f, "mod:tar"))
+    run(mut w, 10)
+    is(String("8"), row(w, 5, 5, Y + 2, 5), String("tar falls"))
+    run(mut w, 60)
+    // The source spreads a block to each side too, over its own fall, as water's does, and those
+    // fall beside it. Tar goes a block from where it lands.
+    is(String("4 0 4"), row(w, 4, 6, Y + 3, 5), String("tar's source"))
+    is(String("- 4 8 8 8 4 -"), row(w, 2, 8, Y, 5), String("tar lands"))
+}
+
+fn slopes() {
+    // Four blocks from the source to a hole: out of syrup's reach, 3, so it goes every way, and
+    // three away it goes to it alone.
+    for (hole, want) in [(5, "2 0 2"), (4, "- 0 2")] {
+        var w = world()
+        let f = w.f.copy()
+        set(mut w, 5 + hole, Y - 1, 5, AIR_STATE)
+        set(mut w, 5, Y, 5, named(f, "mod:syrup"))
+        run(mut w, 25)
+        is(String(want), row(w, 4, 6, Y, 5), "a hole {hole} away")
+    }
+}
+
+fn gives_way() {
+    var w = world()
+    let f = w.f.copy()
+    // Water beside syrup leaves it, and from above takes its place.
+    set(mut w, 5, Y, 5, named(f, "mod:syrup"))
+    set(mut w, 6, Y, 5, named(f, "water"))
+    run(mut w, 6)
+    assert(w.level.spawn_state(5, Y, 5) == named(f, "mod:syrup"), "water took syrup's place from its side")
+    set(mut w, 5, Y + 1, 5, named(f, "water"))
+    run(mut w, 6)
+    assert(f.is_water(w.level.spawn_state(5, Y, 5)), "water from above left syrup")
+    // Syrup from above takes water's.
+    set(mut w, 10, Y, 10, named(f, "water"))
+    set(mut w, 10, Y + 1, 10, named(f, "mod:syrup"))
+    run(mut w, 26)
+    assert(w.level.spawn_state(10, Y, 10) == at_level(f, "mod:syrup", 8), "syrup from above left water")
+}
+
+fn turns_lava() {
+    var w = world()
+    let f = w.f.copy()
+    _ = w.level.take_events()
+    set(mut w, 5, Y, 5, named(f, "mod:syrup"))
+    set(mut w, 6, Y, 5, named(f, "lava"))
+    assert(w.level.spawn_state(6, Y, 5) == named(f, "obsidian"), "a source beside syrup")
+    set(mut w, 4, Y, 5, at_level(f, "lava", 2))
+    let log = f.with_name(named(f, "oak_log"), String("axis"), String("x"))!
+    assert(w.level.spawn_state(4, Y, 5) == log, "flowing lava beside syrup")
+    // Syrup under it does nothing, as water does nothing there.
+    set(mut w, 9, Y, 9, named(f, "mod:syrup"))
+    set(mut w, 9, Y + 1, 9, named(f, "lava"))
+    assert(f.is_lava(w.level.spawn_state(9, Y + 1, 9)), "lava over syrup")
+    // Nor do brine, which turns none, and tar, which names a block there isn't.
+    for (x, name) in [(1, "mod:brine"), (12, "mod:tar")] {
+        set(mut w, x, Y, 12, named(f, name))
+        set(mut w, x + 1, Y, 12, named(f, "lava"))
+        assert(f.is_lava(w.level.spawn_state(x + 1, Y, 12)), "lava beside {name}")
+    }
+}
+
+// A body half a block wide and 1.8 high with its feet at the height `y` over 5.5, 5.5.
+fn body(y: f64) -> Body {
+    return Body.made(10, 99i64, 5.5, y, 5.5, 0.6f32, 1.8f32, 1.62f32, 0.08)
+}
+
+fn carries() {
+    let f64_y = f64(Y)
+    for (name, liquid, water) in [("mod:syrup", true, true), ("mod:tar", true, false), ("mod:brine", false, false)] {
+        var w = world()
+        let f = w.f.copy()
+        let t = BodyFacts.new(f)
+        for y in 0..3 { set(mut w, 5, Y + y, 5, named(f, name)) }
+        var b = body(f64_y)
+        b.fall = 8.0
+        var sounds = List<EntitySound>()
+        assert(b.update_fluids(f, t, w.level, false, true, mut sounds), "{name}: a body in it is in a fluid")
+        assert(not b.in_water and not b.in_lava() and sounds.is_empty() and b.fall == 8.0, "{name} is taken for water or lava")
+        assert(b.in_liquid() == liquid and b.moves_as_in_water() == water and b.in_own.water_eyes == water, "{name}: liquid {b.in_liquid()}, water {b.moves_as_in_water()}, eyes {b.in_own.water_eyes}")
+        // The body reaches into the second block, whose top is two over its feet.
+        assert(b.in_own.depth == if liquid { 2.0 } else { 0.0 }, "{name}'s depth {b.in_own.depth}")
+        b.accumulate_fall(0.0)
+        assert(b.fall == if liquid { 4.0 } else { 8.0 }, "{name} left a fall of {b.fall}")
+    }
+    // Flowing syrup pushes as flowing water does, and brine doesn't.
+    var pushes = List<f64>()
+    for name in ["mod:syrup", "water", "mod:brine"] {
+        var w = world()
+        let f = w.f.copy()
+        set(mut w, 4, Y, 5, at_level(f, name, 0))
+        set(mut w, 5, Y, 5, at_level(f, name, 3))
+        var b = body(f64_y)
+        var sounds = List<EntitySound>()
+        _ = b.update_fluids(f, BodyFacts.new(f), w.level, false, false, mut sounds)
+        pushes.push(b.vx)
+    }
+    assert(pushes[0] > 0.0 and pushes[0] == pushes[1] and pushes[2] == 0.0, "pushed {pushes}")
+}
+
+fn paths() {
+    let w = world()
+    let types = PathStates.new(w.f)
+    for (name, want) in [("water", PATH_WATER), ("mod:syrup", PATH_WATER), ("mod:tar", PATH_OPEN), ("mod:brine", PATH_OPEN)] {
+        let got = types.of(named(w.f, name))
+        assert(got == want, "{name}'s path type {got}, not {want}")
+    }
+}
+
+fn buckets() {
+    var w = world()
+    let f = w.f.copy()
+    let syrup = f.own_bucket_fluid(String("mod:syrup_bucket")) ?? panic("no syrup")
+    let poured = empty_contents(w.e, mut w.level, syrup, 1, false, false, 5, Y, 5, none)!
+    assert(poured == Poured.At((5, Y, 5)) and w.level.spawn_state(5, Y, 5) == named(f, "mod:syrup"), "syrup wasn't poured")
+    let taken = pickup_block(w.e, mut w.level, 5, Y, 5, false)! ?? panic("syrup wasn't taken up")
+    assert(taken.item == "mod:syrup_bucket" and taken.sound == "item.bucket.fill" and w.level.spawn_state(5, Y, 5) == AIR_STATE, "took {taken.item}")
+    // What flows, and what has no bucket, stay.
+    set(mut w, 7, Y, 7, at_level(f, "mod:syrup", 2))
+    assert(pickup_block(w.e, mut w.level, 7, Y, 7, false)! == none, "flowing syrup was taken up")
+    set(mut w, 9, Y, 9, named(f, "mod:tar"))
+    assert(pickup_block(w.e, mut w.level, 9, Y, 9, false)! == none and w.level.spawn_state(9, Y, 9) == named(f, "mod:tar"), "tar was taken up")
+}
+
+pub fn main() {
+    definitions()
+    resolved()
+    flows()
+    slopes()
+    gives_way()
+    turns_lava()
+    carries()
+    paths()
+    buckets()
+    println("ok")
+}

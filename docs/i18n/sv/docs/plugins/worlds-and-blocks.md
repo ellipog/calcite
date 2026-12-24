@@ -5,7 +5,7 @@ description: Hitta och skapa världar, ändra deras gränser och regler, läsa o
 
 # Världar och block
 
-En plugin namnger en värld med ett `World`-handtag, ett per inläst dimension. Blockanrop tar en värld och en `BlockPos` i den anropande regionen, och block är blocktillstånds-id:n vid körning, som i [Världsgenerering](worldgen.md).
+En plugin namnger en värld med ett `World`-handtag, ett per inläst dimension. Blockanrop tar en värld och en `BlockPos` i den anropande regionen, och block är blocktillstånds-id:n vid körning, som i [Världsgenerering](worldgen.md). För maskiner vars ändringar beror på varandra inom en tick kan en native plugin ha en [liveinstans](live-instance.md), som ändrar block i vilken värld som helst direkt.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -48,7 +48,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
-| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen eller i ett tjänsteanrop. |
+| `world_create(name, settings)` | Skapar en värld i pluginens namnrymd, eller öppnar den som redan är sparad under det namnet. Returnerar ett handtag som börjar som väntande. | `denied` för en annan plugins namnrymd. `bad_argument` för ett namn över 255 byte eller ett som inte kan vara en mapp, eller inställningar där en nyckel saknas eller har fel typ. `conflict` för en värld som är inläst eller på väg. `unsupported` för en `source` med en annan `storage`. `wrong_phase` under laddningen, i ett tjänsteanrop eller i en händelsehanterare som körs under ett [liveanrop](live-instance.md). |
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, som det var vid den senaste tickgränsen. Orsaken till ett misslyckande står i serverloggen. En värld som inte är klar går inte att hitta via namn. | `stale_handle` för ett handtag som inte är ett av de här eller en värld som är borta. |
 | `world_unload(world, save)` | Sparar och laddar ur en värld som pluginen har skapat. `save` måste vara true. Det misslyckas med `pending` tills det är klart: anropa det igen i senare tickar. | `conflict` medan en spelare är i världen eller den fortfarande läser in eller sparar chunkar. Ingen flyttas, så teleportera ut dem och anropa det igen. `bad_argument` när `save` är false. `denied` för en annan plugins värld. `io_error` när den inte kunde sparas. |
 | `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
@@ -154,7 +154,7 @@ Till skillnad från den [virtuella gränsen](virtual-objects.md#camera-and-borde
 
 ## Regler, tid och väder {#rules-time-and-weather}
 
-De här läser vilken inläst värld som helst, från en region eller den globala instansen, och kräver ingen kapabilitet. De kom med API 1.22.
+De här läser vilken inläst värld som helst, från en region eller den globala instansen, och kräver ingen kapabilitet. De kom med API 1.23.
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |

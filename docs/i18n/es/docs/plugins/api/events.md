@@ -1224,7 +1224,7 @@ Se movió la hora de un mundo, su reloj arrancó o se detuvo, o su clima, dificu
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 80 | 1.22 | global | no | `core` |
+| 80 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -1240,7 +1240,7 @@ Una regla de juego tiene un valor nuevo. Se entrega en la siguiente barrera de p
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 81 | 1.22 | global | no | `core` |
+| 81 | 1.23 | global | no | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

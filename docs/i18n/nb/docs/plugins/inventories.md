@@ -5,7 +5,7 @@ description: Les og endre spillernes inventar, lag egne items og bestem hva de g
 
 # Inventar
 
-En plugin henter spillerens inventar med `player_inventory` og leser og skriver én plass om gangen. Stabler med items sendes gjennom ABI-et som NBT på samme måte som vanilla lagrer dem. Det er en compound med `id`, `count` og eventuelt `components`. En tom plass er en tom bytesekvens.
+En plugin henter spillerens inventar med `player_inventory` og leser og skriver én plass om gangen. Stabler med items sendes gjennom ABI-et som NBT på samme måte som vanilla lagrer dem. Det er en compound med `id`, `count` og eventuelt `components`. En tom plass er en tom bytesekvens. En [live-instans](live-instance.md#menus) kan åpne menyer der den selv holder styr på plassene, også for klienter med en mod.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
