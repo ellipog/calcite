@@ -1,0 +1,650 @@
+module jrt.map_views
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, CRAFT_MAP_RENDERER, CRAFT_MAP_VIEW, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INT_ARRAY, LINKED_HASH_MAP, MAPS_KEPT, MAP_CURSOR_COLLECTION, MAP_INITIALIZE_EVENT, MAP_SCALE, MAP_SHEET, MAP_VIEWER, NULL_POINTER_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_at}
+import jrt.events.{ASYNC, new_event}
+import jrt.game.{add_to, component, json_of, listed, log_thrown, need, set_listed}
+import jrt.happenings.{Happening}
+import jrt.jobs.{is_server_thread}
+import jrt.map_canvases.{CHANGES, CURSORS, NO_PART, PART, PIXELS, SHEET, SIDE, TOUCHED, UNSET, WHOLE, changed, corners, joined, new_canvas, part_of}
+import jrt.map_cursors.{CAPTION, DIRECTION, TYPE, VISIBLE, X, Y, cursors_in, new_collection, new_cursor}
+import jrt.map_host.{leave_map, make_map, map_look, maps_asked, paint_map, set_map, show_map}
+import jrt.entries.{entry_key}
+import jrt.item_meta.{put_part}
+import jrt.metas.{get_map_id, has_map_id, set_map_id}
+import jrt.object.{box_int, new_table, table_get, table_put}
+import jrt.outside.{MapPatch}
+import jrt.player_events.{tell}
+import jrt.players.{has_left, is_here, player_ref, uuid_of}
+import jrt.registry_things.{map_mark_ref}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.vm.{Vm, int}
+import jrt.world_state.{get_spawn}
+import jrt.worlds.{id_of, world_ref}
+import std.nbt.{Tag}
+
+// `MapView`, a map as plugins see it, and what they draw on one with their `MapRenderer`s. The server draws
+// the world on maps and sends them itself. It leaves a map to the plugin once that has other renderers than the
+// server's own: then it only says each tick who has it, and the renderers draw for a player every fifth time, and
+// whenever pixels changed since they last did. Paper has them draw then too.
+
+// A view.
+const RENDERERS: usize = 0
+const CANVASES: usize = 1
+const SHEETS: usize = 2
+const ID: usize = 0
+const PAINTS: usize = 1
+
+// Who paints a map.
+const SERVER: i32 = 0
+const ALONE: i32 = 1
+const OVER: i32 = 2
+
+// A sheet. Its canvases are in the order of the renderers.
+const FOR: usize = 0
+const LAYERS: usize = 1
+const COLORS: usize = 2
+const MARKS: usize = 3
+const PAST: usize = 4
+const VIEWERS: usize = 5
+const VERSION: usize = 0
+const SUM: usize = 1
+const MARKS_VERSION: usize = 2
+
+// What a player has seen: which versions of the sheet, and how often the view's pixels had changed.
+const SEEN: usize = 0
+const SEEN_MARKS: usize = 1
+const SEEN_TOUCHED: usize = 2
+
+/// How many changes a sheet knows the part of. Whoever has missed more is shown it whole.
+const KNOWN: i32 = 32
+
+// What the server says of who has a map: that there's nothing to show them, or that they've only now got it.
+const NOT_DUE: i8 = 0
+const ALL_DUE: i8 = 2
+
+/// The scale of a map a plugin makes, which has 8 blocks to a pixel.
+const FAR: i32 = 3
+
+// The view of the map `id`, or null if there's no object for it so far.
+fn known(vm: mut Vm, id: i32) -> Ref {
+    let store = views(mut vm)
+    let key = box_int(mut vm, id)
+    return if let ok(had) = table_get(mut vm, store, key) { had } else { NULL }
+}
+
+fn views(vm: mut Vm) -> Ref {
+    let o = vm.single(MAPS_KEPT)
+    if vm.peek_r(o, 0) == NULL {
+        let all = new_table(mut vm, LINKED_HASH_MAP, true)
+        vm.put_r(o, 0, all)
+        vm.tickers.push(show_all)
+    }
+    return vm.peek_r(o, 0)
+}
+
+fn new_view(vm: mut Vm, id: i32) -> Ref {
+    let o = vm.new_object(CRAFT_MAP_VIEW)
+    vm.put_i(o, ID, id)
+    let drawer = vm.new_object(CRAFT_MAP_RENDERER)
+    let renderers = vm.new_list([drawer])
+    vm.put_r(o, RENDERERS, renderers)
+    let canvas = new_canvas(mut vm, o)
+    let canvases = vm.new_list([canvas])
+    vm.put_r(o, CANVASES, canvases)
+    let sheets = vm.new_list([])
+    vm.put_r(o, SHEETS, sheets)
+    let store = views(mut vm)
+    let key = box_int(mut vm, id)
+    // A number for a key can't throw.
+    _ = table_put(mut vm, store, key, o)!
+    return o
+}
+
+fn said(vm: Vm, view: Ref) -> LinkedMap<String, Tag> ! Thrown {
+    return map_look(vm.host, try vm.get_i(view, ID), false) ?? LinkedMap()
+}
+
+fn say(vm: mut Vm, view: Ref, key: str, v: Tag) ! Thrown {
+    let id = try vm.get_i(view, ID)
+    var parts = LinkedMap<String, Tag>()
+    parts.insert(String(key), v.copy())
+    set_map(mut vm.host, id, parts)
+}
+
+fn number(vm: Vm, view: Ref, key: str) -> i32 ! Thrown {
+    return int_in(try said(vm, view), key)
+}
+
+fn field(m: LinkedMap<String, Tag>, key: str) -> Tag {
+    return if let v = m.find(key) { v.copy() } else { Tag.End }
+}
+
+fn int_in(m: LinkedMap<String, Tag>, key: str) -> i32 {
+    return i32.wrap(field(m, key).as_int() ?? 0)
+}
+
+// Finding and making them.
+
+/// The view of a map the server has, which it reads if it hasn't yet, or null.
+//@ org/bukkit/Server.getMap(I)Lorg/bukkit/map/MapView;
+pub fn get_map(vm: mut Vm, _this: Ref, id: i32) -> Ref {
+    let had = known(mut vm, id)
+    if had != NULL { return had }
+    let there = map_look(vm.host, id, false) else return NULL
+    let view = new_view(mut vm, id)
+    if there.contains("fresh") { ready(mut vm, view) }
+    return view
+}
+
+//@ org/bukkit/Server.createMap(Lorg/bukkit/World;)Lorg/bukkit/map/MapView;
+pub fn create_map(vm: mut Vm, _this: Ref, world: Ref) -> Ref ! Thrown {
+    try need(mut vm, world, "World cannot be null")
+    var parts = LinkedMap<String, Tag>()
+    parts.insert("dimension", Tag.String(try id_of(vm, world)))
+    parts.insert("scale", Tag.Int(FAR))
+    parts.insert("tracking", Tag.Byte(0))
+    let spawn = try get_spawn(mut vm, world)
+    parts.insert("center_x", Tag.Int(middle(vm.peek_d(spawn, 0))))
+    parts.insert("center_z", Tag.Int(middle(vm.peek_d(spawn, 2))))
+    let id = make_map(mut vm.host, parts) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The server can't make a map now")
+    let view = new_view(mut vm, id)
+    ready(mut vm, view)
+    return view
+}
+
+// The middle of the map that has the place `at` on it, of all there are side by side.
+fn middle(at: f64) -> i32 {
+    let size = SIDE << u32.wrap(FAR)
+    return i32.saturate(((at + 64.0) / f64(size)).floor()) * size + size / 2 - 64
+}
+
+// Tells the plugins of a map that wasn't there before.
+fn ready(vm: mut Vm, view: Ref) {
+    let event = new_event(mut vm, MAP_INITIALIZE_EVENT, view)
+    let is_async = not is_server_thread(mut vm)
+    vm.put_i(event, ASYNC, int(is_async))
+    _ = tell(mut vm, event)
+}
+
+//@on map_ready org/bukkit/event/server/MapInitializeEvent
+pub fn came(vm: mut Vm, e: Happening) {
+    if e.text("plugin") == some(vm.host.own_id()) { return }
+    let id = e.int("map") else return
+    var view = known(mut vm, id)
+    if view == NULL { view = new_view(mut vm, id) }
+    ready(mut vm, view)
+}
+
+// What the server has of them.
+
+//@ org/bukkit/map/MapView.getId()I
+pub fn get_id(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, ID)
+}
+
+//@ org/bukkit/map/MapView.getScale()Lorg/bukkit/map/MapView$Scale;
+pub fn get_scale(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try number(vm, this, "scale")
+    return constant_at(mut vm, MAP_SCALE, at)
+}
+
+//@ org/bukkit/map/MapView.setScale(Lorg/bukkit/map/MapView$Scale;)V
+pub fn set_scale(vm: mut Vm, this: Ref, scale: Ref) ! Thrown {
+    if scale == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.map.MapView$Scale.getValue()\" because \"scale\" is null") }
+    let at = try vm.get_i(scale, 0)
+    try say(mut vm, this, "scale", Tag.Int(at))
+}
+
+//@ org/bukkit/map/MapView.getCenterX()I = center_x
+//@ org/bukkit/map/MapView.getCenterZ()I = center_z
+pub fn get_center(vm: Vm, what: str, this: Ref) -> i32 ! Thrown {
+    return try number(vm, this, what)
+}
+
+//@ org/bukkit/map/MapView.setCenterX(I)V = center_x
+//@ org/bukkit/map/MapView.setCenterZ(I)V = center_z
+pub fn set_center(vm: mut Vm, what: str, this: Ref, to: i32) ! Thrown {
+    try say(mut vm, this, what, Tag.Int(to))
+}
+
+//@ org/bukkit/map/MapView.isTrackingPosition()Z = tracking
+//@ org/bukkit/map/MapView.isUnlimitedTracking()Z = unlimited
+//@ org/bukkit/map/MapView.isLocked()Z = locked
+pub fn is_so(vm: Vm, what: str, this: Ref) -> bool ! Thrown {
+    return (try number(vm, this, what)) != 0
+}
+
+//@ org/bukkit/map/MapView.setTrackingPosition(Z)V = tracking
+//@ org/bukkit/map/MapView.setUnlimitedTracking(Z)V = unlimited
+//@ org/bukkit/map/MapView.setLocked(Z)V = locked
+pub fn set_so(vm: mut Vm, what: str, this: Ref, yes: bool) ! Thrown {
+    try say(mut vm, this, what, Tag.Byte(if yes { 1 } else { 0 }))
+}
+
+/// Null if the world isn't loaded.
+//@ org/bukkit/map/MapView.getWorld()Lorg/bukkit/World;
+pub fn get_world(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = field(try said(vm, this), "dimension").as_str() else return NULL
+    return if vm.host.loaded_worlds().any(|w| w.id == id) { world_ref(mut vm, id) } else { NULL }
+}
+
+//@ org/bukkit/map/MapView.setWorld(Lorg/bukkit/World;)V
+pub fn set_world(vm: mut Vm, this: Ref, world: Ref) ! Thrown {
+    if world == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.craftbukkit.CraftWorld.getHandle()\" because \"world\" is null") }
+    let id = try id_of(vm, world)
+    try say(mut vm, this, "dimension", Tag.String(id))
+}
+
+/// Whether the lowest renderer is a plugin's, so nothing of the world shows.
+//@ org/bukkit/map/MapView.isVirtual()Z
+pub fn is_virtual(vm: Vm, this: Ref) -> bool ! Thrown {
+    let all = listed(vm, try vm.get_r(this, RENDERERS))
+    return not all.is_empty() and not is_servers(vm, all[0])
+}
+
+//@ org/bukkit/map/MapView$Scale.getValue()B
+pub fn scale_value(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try vm.get_i(this, 0))
+}
+
+//@ org/bukkit/map/MapView$Scale.valueOf(B)Lorg/bukkit/map/MapView$Scale;
+pub fn scale_of(vm: mut Vm, value: i8) -> Ref {
+    return if value >= 0 and value <= 4 { constant_at(mut vm, MAP_SCALE, i32(value)) } else { NULL }
+}
+
+// Renderers.
+
+//@ org/bukkit/map/MapRenderer.<init>()V
+pub fn init_renderer(_vm: Vm, _this: Ref) {
+}
+
+//@ org/bukkit/map/MapRenderer.<init>(Z)V
+pub fn init_contextual(vm: mut Vm, this: Ref, contextual: bool) {
+    vm.put_i(this, 0, int(contextual))
+}
+
+//@ org/bukkit/map/MapRenderer.isContextual()Z
+pub fn is_contextual(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ org/bukkit/map/MapRenderer.allowsMapUnload()Z
+pub fn allows_unload(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ org/bukkit/map/MapRenderer.initialize(Lorg/bukkit/map/MapView;)V
+pub fn initialize(vm: Vm, this: Ref, _map: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// The server's own. It has drawn already what it has to when a plugin calls this.
+//@ org/bukkit/craftbukkit/map/CraftMapRenderer.render(Lorg/bukkit/map/MapView;Lorg/bukkit/map/MapCanvas;Lorg/bukkit/entity/Player;)V
+pub fn render_world(vm: Vm, this: Ref, _map: Ref, _canvas: Ref, _player: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+fn is_servers(vm: Vm, renderer: Ref) -> bool {
+    return vm.is_a(renderer, CRAFT_MAP_RENDERER)
+}
+
+//@ org/bukkit/map/MapView.getRenderers()Ljava/util/List;
+pub fn get_renderers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, RENDERERS))
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/map/MapView.addRenderer(Lorg/bukkit/map/MapRenderer;)V
+pub fn add_renderer(vm: mut Vm, this: Ref, renderer: Ref) ! Thrown {
+    let held = try vm.get_r(this, RENDERERS)
+    if listed(vm, held).contains(renderer) { return }
+    // Paper keeps null too, till a plugin takes it away.
+    let contextual = renderer != NULL and try is_contextual(vm, renderer)
+    let before = has_contextual(vm, this)
+    add_to(mut vm, held, renderer)
+    let canvas = if contextual { NULL } else { new_canvas(mut vm, this) }
+    let canvases = vm.peek_r(this, CANVASES)
+    add_to(mut vm, canvases, canvas)
+    for sheet in sheets_left(mut vm, this, before) {
+        let its = if canvas == NULL { new_canvas(mut vm, this) } else { canvas }
+        let layers = vm.peek_r(sheet, LAYERS)
+        add_to(mut vm, layers, its)
+        vm.put_i(sheet, SUM, -1)
+    }
+    settle(mut vm, this)
+    if renderer == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.map.MapRenderer.initialize(org.bukkit.map.MapView)\" because \"renderer\" is null") }
+    try (vm.hooks.set_up_renderer)(mut vm, renderer, this)
+}
+
+//@ org/bukkit/map/MapView.removeRenderer(Lorg/bukkit/map/MapRenderer;)Z
+pub fn remove_renderer(vm: mut Vm, this: Ref, renderer: Ref) -> bool ! Thrown {
+    let held = try vm.get_r(this, RENDERERS)
+    let at = listed(vm, held).position(|r| r == renderer) else return false
+    let before = has_contextual(vm, this)
+    take_at(mut vm, held, at)
+    let canvases = vm.peek_r(this, CANVASES)
+    take_at(mut vm, canvases, at)
+    for sheet in sheets_left(mut vm, this, before) {
+        let layers = vm.peek_r(sheet, LAYERS)
+        take_at(mut vm, layers, at)
+        vm.put_i(sheet, SUM, -1)
+    }
+    let often = vm.peek_i(this, TOUCHED)
+    vm.put_i(this, TOUCHED, often + 1)
+    settle(mut vm, this)
+    return true
+}
+
+fn take_at(vm: mut Vm, list: Ref, at: usize) {
+    var all = listed(vm, list)
+    _ = all.remove(at)
+    set_listed(mut vm, list, all)
+}
+
+fn has_contextual(vm: Vm, view: Ref) -> bool {
+    return listed(vm, vm.peek_r(view, CANVASES)).contains(NULL)
+}
+
+// A view's sheets now that its renderers changed. There's one for everybody or one for each player, and once
+// it's the other way round the ones it had are of no use.
+fn sheets_left(vm: mut Vm, view: Ref, before: bool) -> List<Ref> {
+    let held = vm.peek_r(view, SHEETS)
+    if has_contextual(vm, view) != before { set_listed(mut vm, held, []) }
+    return listed(vm, held)
+}
+
+// Has the server leave a map to the plugin or take it back, by what renderers it has now.
+fn settle(vm: mut Vm, view: Ref) {
+    let all = listed(vm, vm.peek_r(view, RENDERERS))
+    let has_servers = all.any(|r| is_servers(vm, r))
+    let now = if has_servers and all.len() == 1 { SERVER } else if has_servers { OVER } else { ALONE }
+    if now == vm.peek_i(view, PAINTS) { return }
+    vm.put_i(view, PAINTS, now)
+    let id = vm.peek_i(view, ID)
+    if now == SERVER {
+        leave_map(mut vm.host, id)
+        // The server shows it to them in between, so what they've seen of it doesn't count any more.
+        let sheets = vm.peek_r(view, SHEETS)
+        set_listed(mut vm, sheets, [])
+    } else {
+        paint_map(mut vm.host, id, now == OVER)
+    }
+}
+
+// What the server has drawn goes on its renderer's canvas.
+fn world_drawn(vm: mut Vm, view: Ref, colors: List<i8>?, marks: Tag?) {
+    let at = listed(vm, vm.peek_r(view, RENDERERS)).position(|r| is_servers(vm, r)) else return
+    let canvas = listed(vm, vm.peek_r(view, CANVASES))[at]
+    if let all = colors {
+        let held = vm.peek_r(canvas, PIXELS)
+        vm.set_data(held, Data.Bytes(all.copy()))
+        changed(mut vm, canvas, WHOLE)
+    }
+    if let List(all) = marks.copy() ?? Tag.End {
+        var made: List<Ref> = []
+        for one in all {
+            let Compound(m) = one else continue
+            let type_ = map_mark_ref(mut vm, field(m, "type").as_str() ?? "minecraft:player")
+            let caption = component(mut vm, tag_json(field(m, "name")))
+            made.push(new_cursor(mut vm, (int_in(m, "x"), int_in(m, "y")), int_in(m, "rotation"), type_, true, caption))
+        }
+        let cursors = new_collection(mut vm, MAP_CURSOR_COLLECTION, made)
+        vm.put_r(canvas, CURSORS, cursors)
+    }
+}
+
+// Drawing them.
+
+// The sheet a player sees, made if there's none.
+fn sheet_for(vm: mut Vm, view: Ref, player: Ref) -> Ref {
+    let held = vm.peek_r(view, SHEETS)
+    let whose = if has_contextual(vm, view) { player } else { NULL }
+    let all = listed(vm, held)
+    if let at = all.position(|s| vm.peek_r(s, FOR) == whose) { return all[at] }
+    let left = all.filter(|s| vm.peek_r(s, FOR) == NULL or not has_left(vm, vm.peek_r(s, FOR)))
+    set_listed(mut vm, held, left)
+    let sheet = vm.new_object(MAP_SHEET)
+    vm.put_r(sheet, FOR, whose)
+    var layers: List<Ref> = []
+    for canvas in listed(vm, vm.peek_r(view, CANVASES)) {
+        layers.push(if canvas == NULL { new_canvas(mut vm, view) } else { canvas })
+    }
+    let all_layers = vm.new_list(layers)
+    vm.put_r(sheet, LAYERS, all_layers)
+    let colors = vm.new_with(BYTE_ARRAY, Data.Bytes([0i8; 16384]))
+    vm.put_r(sheet, COLORS, colors)
+    let marks = vm.new_text("")
+    vm.put_r(sheet, MARKS, marks)
+    let past = vm.new_with(INT_ARRAY, Data.Ints([0; 32]))
+    vm.put_r(sheet, PAST, past)
+    let viewers = vm.new_list([])
+    vm.put_r(sheet, VIEWERS, viewers)
+    vm.put_i(sheet, SUM, -1)
+    add_to(mut vm, held, sheet)
+    return sheet
+}
+
+/// Has the maps the plugin paints drawn for whoever has them and it's time for, and shows them. Once a tick.
+pub fn show_all(vm: mut Vm) {
+    for ask in maps_asked(mut vm.host) {
+        let view = known(mut vm, ask.map)
+        if view == NULL or vm.peek_i(view, PAINTS) == SERVER { continue }
+        world_drawn(mut vm, view, ask.colors, ask.marks)
+        for (i, who) in ask.players.enumerate() {
+            if not vm.host.is_online(who) { continue }
+            let player = player_ref(mut vm, who)
+            let sheet = sheet_for(mut vm, view, player)
+            let viewer = viewer_of(mut vm, sheet, player)
+            if ask.due[i] == ALL_DUE { forget(mut vm, viewer) }
+            if ask.due[i] == NOT_DUE and vm.peek_i(viewer, SEEN_TOUCHED) == vm.peek_i(view, TOUCHED) { continue }
+            render(mut vm, view, sheet, viewer)
+        }
+    }
+}
+
+// Has the renderers draw for a player, and shows them what's new.
+fn render(vm: mut Vm, view: Ref, sheet: Ref, viewer: Ref) {
+    let player = vm.peek_r(viewer, 0)
+    for renderer in listed(vm, vm.peek_r(view, RENDERERS)) {
+        if renderer == NULL or is_servers(vm, renderer) { continue }
+        // One before it may have taken it away.
+        let at = listed(vm, vm.peek_r(view, RENDERERS)).position(|r| r == renderer) else continue
+        let layers = listed(vm, vm.peek_r(sheet, LAYERS))
+        if at >= layers.len() { continue }
+        vm.put_r(layers[at], SHEET, sheet)
+        draw_one(mut vm, renderer, view, layers[at], player)
+    }
+    put_together(mut vm, sheet)
+    // What it's drawn for them is no news to them, but it is to the others.
+    let often = vm.peek_i(view, TOUCHED)
+    vm.put_i(viewer, SEEN_TOUCHED, often)
+    show(mut vm, view, sheet, viewer)
+}
+
+fn draw_one(vm: mut Vm, renderer: Ref, view: Ref, canvas: Ref, player: Ref) {
+    if let err(e) = (vm.hooks.render_map)(mut vm, renderer, view, canvas, player) {
+        let name = vm.class_name(vm.class_at(renderer))
+        log_thrown(mut vm, "ERROR", "Could not render map using renderer {name}", e)
+    }
+}
+
+// Puts a sheet's canvases on each other, where any has changed since it was last done.
+fn put_together(vm: mut Vm, sheet: Ref) {
+    let layers = listed(vm, vm.peek_r(sheet, LAYERS))
+    let is_shared = vm.peek_r(sheet, FOR) == NULL
+    var sum = 0
+    var part = NO_PART
+    var marks = String()
+    for canvas in layers {
+        sum += vm.peek_i(canvas, CHANGES)
+        part = joined(part, vm.peek_i(canvas, PART))
+        if is_shared { vm.put_i(canvas, PART, NO_PART) }
+        let ok(cursors) = cursors_in(vm, vm.peek_r(canvas, CURSORS)) else continue
+        for c in cursors {
+            if vm.peek_i(c, VISIBLE) != 0 {
+                marks.push_str("{vm.peek_r(c, TYPE).id} {vm.peek_i(c, X)} {vm.peek_i(c, Y)} {vm.peek_i(c, DIRECTION)} {vm.peek_r(c, CAPTION).id};")
+            }
+        }
+    }
+    let is_same = if let ok(had) = vm.text(vm.peek_r(sheet, MARKS)) { had == marks } else { false }
+    if not is_same {
+        let kept = vm.new_text(marks)
+        vm.put_r(sheet, MARKS, kept)
+        let version = vm.peek_i(sheet, MARKS_VERSION)
+        vm.put_i(sheet, MARKS_VERSION, version + 1)
+    }
+    let before = vm.peek_i(sheet, SUM)
+    if sum == before { return }
+    // A canvas on several players' sheets doesn't know what part each of them is behind with.
+    if before < 0 or not is_shared { part = WHOLE }
+    vm.put_i(sheet, SUM, sum)
+    if part == NO_PART { return }
+    let (left, top, right, bottom) = corners(part)
+    var out: List<i8> = [0i8; 16384].to_list()
+    for canvas in layers {
+        let held = vm.peek_r(canvas, PIXELS)
+        if let Bytes(pixels) = vm.objects[held.page()].value[held.slot()].data {
+            for y in top..=bottom {
+                for i in usize.wrap(y * SIDE + left)..=usize.wrap(y * SIDE + right) {
+                    if pixels[i] != UNSET { out[i] = pixels[i] }
+                }
+            }
+        }
+    }
+    var new_part = NO_PART
+    let held = vm.peek_r(sheet, COLORS)
+    if let Bytes(colors) = mut vm.objects[held.page()].value[held.slot()].data {
+        for y in top..=bottom {
+            for x in left..=right {
+                let i = usize.wrap(y * SIDE + x)
+                if colors[i] == out[i] { continue }
+                colors[i] = out[i]
+                new_part = joined(new_part, part_of(x, y, x, y))
+            }
+        }
+    }
+    if new_part == NO_PART { return }
+    let version = vm.peek_i(sheet, VERSION) + 1
+    vm.put_i(sheet, VERSION, version)
+    let past = vm.peek_r(sheet, PAST)
+    if let Ints(parts) = mut vm.objects[past.page()].value[past.slot()].data { parts[usize.wrap(version % KNOWN)] = new_part }
+}
+
+// What's known of a player who's shown a sheet, made if there's nothing.
+fn viewer_of(vm: mut Vm, sheet: Ref, player: Ref) -> Ref {
+    let held = vm.peek_r(sheet, VIEWERS)
+    let all = listed(vm, held)
+    if let at = all.position(|v| vm.peek_r(v, 0) == player) { return all[at] }
+    let viewer = vm.new_object(MAP_VIEWER)
+    vm.put_r(viewer, 0, player)
+    forget(mut vm, viewer)
+    var left = all.filter(|v| not has_left(vm, vm.peek_r(v, 0)))
+    left.push(viewer)
+    set_listed(mut vm, held, left)
+    return viewer
+}
+
+// Has a player shown all of the sheet the next time, whatever they've seen of it.
+fn forget(vm: mut Vm, viewer: Ref) {
+    vm.put_i(viewer, SEEN, -1)
+    vm.put_i(viewer, SEEN_MARKS, -1)
+    vm.put_i(viewer, SEEN_TOUCHED, -1)
+}
+
+// Shows a player what of a sheet has changed since they last were, or all of it the first time.
+fn show(vm: mut Vm, view: Ref, sheet: Ref, viewer: Ref) {
+    let version = vm.peek_i(sheet, VERSION)
+    let seen = vm.peek_i(viewer, SEEN)
+    var part = NO_PART
+    if seen < 0 or version - seen >= KNOWN {
+        part = WHOLE
+    } else {
+        let past = vm.peek_r(sheet, PAST)
+        if let Ints(parts) = vm.objects[past.page()].value[past.slot()].data {
+            for v in seen + 1..=version { part = joined(part, parts[usize.wrap(v % KNOWN)]) }
+        }
+    }
+    var marks: Tag? = none
+    if vm.peek_i(viewer, SEEN_MARKS) != vm.peek_i(sheet, MARKS_VERSION) { marks = some(marks_on(vm, sheet)) }
+    if part == NO_PART and marks == none { return }
+    vm.put_i(viewer, SEEN, version)
+    let marks_version = vm.peek_i(sheet, MARKS_VERSION)
+    vm.put_i(viewer, SEEN_MARKS, marks_version)
+    let patch: MapPatch? = if part == NO_PART { none } else { some(patch_of(vm, sheet, part)) }
+    if let ok(who) = uuid_of(vm, vm.peek_r(viewer, 0)) { show_map(mut vm.host, vm.peek_i(view, ID), who, marks, patch) }
+}
+
+fn patch_of(vm: Vm, sheet: Ref, part: i32) -> MapPatch {
+    let (left, top, right, bottom) = corners(part)
+    var out: List<i8> = []
+    let held = vm.peek_r(sheet, COLORS)
+    if let Bytes(colors) = vm.objects[held.page()].value[held.slot()].data {
+        for y in top..=bottom { out.extend(colors[usize.wrap(y * SIDE + left)..=usize.wrap(y * SIDE + right)]) }
+    }
+    return MapPatch { x: left, y: top, width: right - left + 1, height: bottom - top + 1, colors: out }
+}
+
+// A sheet's marks as the server takes them.
+fn marks_on(vm: Vm, sheet: Ref) -> Tag {
+    var out: List<Tag> = []
+    for canvas in listed(vm, vm.peek_r(sheet, LAYERS)) {
+        let ok(cursors) = cursors_in(vm, vm.peek_r(canvas, CURSORS)) else continue
+        for c in cursors {
+            if vm.peek_i(c, VISIBLE) == 0 { continue }
+            let ok(type_) = entry_key(vm, vm.peek_r(c, TYPE)) else continue
+            var m = LinkedMap<String, Tag>()
+            m.insert("type", Tag.String(type_))
+            m.insert("x", Tag.Byte(i8.wrap(vm.peek_i(c, X))))
+            m.insert("y", Tag.Byte(i8.wrap(vm.peek_i(c, Y))))
+            m.insert("rotation", Tag.Byte(i8.wrap(vm.peek_i(c, DIRECTION))))
+            if let ok(name) = json_of(vm, vm.peek_r(c, CAPTION)) {
+                if let json = name { m.insert("name", json_tag(json)) }
+            }
+            out.push(Tag.Compound(m))
+        }
+    }
+    return Tag.List(out)
+}
+
+//@ org/bukkit/entity/Player.sendMap(Lorg/bukkit/map/MapView;)V
+pub fn send_map(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
+    if not try is_here(vm, this) { return }
+    if view == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.craftbukkit.map.CraftMapView.render(org.bukkit.craftbukkit.entity.CraftPlayer)\" because \"map\" is null")
+    }
+    let id = try vm.get_i(view, ID)
+    if vm.peek_i(view, PAINTS) != ALONE {
+        if let had = map_look(vm.host, id, true) {
+            let colors: List<i8>? = if let ByteArray(all) = field(had, "colors") { some(all.copy()) } else { none }
+            world_drawn(mut vm, view, colors, some(field(had, "marks")))
+        }
+    }
+    let sheet = sheet_for(mut vm, view, this)
+    let viewer = viewer_of(mut vm, sheet, this)
+    forget(mut vm, viewer)
+    render(mut vm, view, sheet, viewer)
+}
+
+// Items.
+
+/// Null for an item whose map isn't there.
+//@ org/bukkit/inventory/meta/MapMeta.getMapView()Lorg/bukkit/map/MapView;
+pub fn meta_view(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not try has_map_id(vm, this) { fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Item does not have map associated - check hasMapView() first!") }
+    let id = try get_map_id(mut vm, this)
+    return get_map(mut vm, NULL, id)
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.setMapView(Lorg/bukkit/map/MapView;)V
+pub fn set_meta_view(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
+    if view == NULL {
+        try put_part(mut vm, this, "map_id", none)
+        return
+    }
+    let id = try get_id(vm, view)
+    try set_map_id(mut vm, this, id)
+}

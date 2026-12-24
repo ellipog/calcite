@@ -1,0 +1,212 @@
+module jrt.map_canvases
+
+import jrt.awt_color.{new_color}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, CRAFT_MAP_CANVAS, ILLEGAL_ARGUMENT_EXCEPTION, MAP_CURSOR_COLLECTION, NULL_POINTER_EXCEPTION}
+import jrt.data.{Data}
+import jrt.game.{listed}
+import jrt.map_cursors.{new_collection}
+import jrt.map_fonts.{COLOR_MARK, LINE_END, color_at, get_height, is_valid, letters, sprite_of, sprite_parts}
+import jrt.map_palette.{nearest, picture_bytes, shown}
+import jrt.vm.{Vm}
+
+// `MapCanvas`, what a renderer draws on: its own layer of a map, which covers those of the renderers before it.
+
+pub const SIDE: i32 = 128
+/// A pixel the renderer has left alone, so the layers below show.
+pub const UNSET: i8 = -1
+
+// A canvas.
+pub const VIEW: usize = 0
+pub const PIXELS: usize = 1
+pub const CURSORS: usize = 2
+pub const SHEET: usize = 3
+pub const CHANGES: usize = 0
+pub const PART: usize = 1
+
+// The part of a map from one corner to the other, both in it, as one number, and no part at all.
+pub const NO_PART: i32 = 0x7f7f0000
+pub const WHOLE: i32 = 0x00007f7f
+
+pub fn corners(part: i32) -> (i32, i32, i32, i32) {
+    return ((part >> 24) & 0x7f, (part >> 16) & 0x7f, (part >> 8) & 0x7f, part & 0x7f)
+}
+
+/// The smallest part with both in it.
+pub fn joined(a: i32, b: i32) -> i32 {
+    let (left, top, right, bottom) = corners(a)
+    let (x, y, to_x, to_y) = corners(b)
+    return part_of(left.min(x), top.min(y), right.max(to_x), bottom.max(to_y))
+}
+
+pub fn part_of(left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+    return (left << 24) | (top << 16) | (right << 8) | bottom
+}
+
+pub fn new_canvas(vm: mut Vm, view: Ref) -> Ref {
+    let o = vm.new_object(CRAFT_MAP_CANVAS)
+    vm.put_r(o, VIEW, view)
+    let pixels = vm.new_with(BYTE_ARRAY, Data.Bytes([UNSET; 16384]))
+    vm.put_r(o, PIXELS, pixels)
+    let cursors = new_collection(mut vm, MAP_CURSOR_COLLECTION, [])
+    vm.put_r(o, CURSORS, cursors)
+    vm.put_i(o, PART, NO_PART)
+    return o
+}
+
+/// Draws an image on a canvas, a byte for each pixel, as far as it's on the map.
+pub fn draw(vm: mut Vm, canvas: Ref, x: i32, y: i32, width: i32, all: List<i8>) {
+    if width <= 0 { return }
+    let held = vm.peek_r(canvas, PIXELS)
+    var part = NO_PART
+    if let Bytes(pixels) = mut vm.objects[held.page()].value[held.slot()].data {
+        for (i, color) in all.enumerate() {
+            let at = i32.wrap(i)
+            let (to_x, to_y) = (x.saturating_add(at % width), y.saturating_add(at / width))
+            if to_x < 0 or to_y < 0 or to_x >= SIDE or to_y >= SIDE { continue }
+            let place = usize.wrap(to_y * SIDE + to_x)
+            if pixels[place] == color { continue }
+            pixels[place] = color
+            part = joined(part, part_of(to_x, to_y, to_x, to_y))
+        }
+    }
+    if part != NO_PART { changed(mut vm, canvas, part) }
+}
+
+/// How often pixels of a view changed, in its numbers.
+pub const TOUCHED: usize = 2
+
+/// Notes that part of a canvas isn't as it was.
+pub fn changed(vm: mut Vm, canvas: Ref, part: i32) {
+    let view = vm.peek_r(canvas, VIEW)
+    let often = vm.peek_i(view, TOUCHED)
+    vm.put_i(view, TOUCHED, often + 1)
+    let before = vm.peek_i(canvas, PART)
+    vm.put_i(canvas, PART, joined(before, part))
+    let count = vm.peek_i(canvas, CHANGES)
+    vm.put_i(canvas, CHANGES, count + 1)
+}
+
+fn on_map(x: i32, y: i32) -> bool {
+    return x >= 0 and y >= 0 and x < SIDE and y < SIDE
+}
+
+//@ org/bukkit/map/MapCanvas.getMapView()Lorg/bukkit/map/MapView;
+pub fn get_view(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VIEW)
+}
+
+//@ org/bukkit/map/MapCanvas.getCursors()Lorg/bukkit/map/MapCursorCollection;
+pub fn get_cursors(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CURSORS)
+}
+
+//@ org/bukkit/map/MapCanvas.setCursors(Lorg/bukkit/map/MapCursorCollection;)V
+pub fn set_cursors(vm: mut Vm, this: Ref, cursors: Ref) ! Thrown {
+    try vm.set_r(this, CURSORS, cursors)
+}
+
+//@ org/bukkit/map/MapCanvas.setPixel(IIB)V
+pub fn set_pixel(vm: mut Vm, this: Ref, x: i32, y: i32, color: i8) ! Thrown {
+    let held = try vm.get_r(this, PIXELS)
+    if not on_map(x, y) { return }
+    if let Bytes(pixels) = mut vm.objects[held.page()].value[held.slot()].data {
+        let place = usize.wrap(y * SIDE + x)
+        if pixels[place] == color { return }
+        pixels[place] = color
+    }
+    changed(mut vm, this, part_of(x, y, x, y))
+}
+
+//@ org/bukkit/map/MapCanvas.getPixel(II)B
+pub fn get_pixel(vm: Vm, this: Ref, x: i32, y: i32) -> i8 ! Thrown {
+    let held = try vm.get_r(this, PIXELS)
+    if not on_map(x, y) { return 0 }
+    if let Bytes(pixels) = vm.objects[held.page()].value[held.slot()].data { return pixels[usize.wrap(y * SIDE + x)] }
+    return 0
+}
+
+/// What the renderers before this one have drawn there.
+//@ org/bukkit/map/MapCanvas.getBasePixel(II)B
+pub fn get_base(vm: Vm, this: Ref, x: i32, y: i32) -> i8 ! Thrown {
+    let sheet = try vm.get_r(this, SHEET)
+    if not on_map(x, y) or sheet == NULL { return 0 }
+    var out: i8 = 0
+    for canvas in listed(vm, vm.peek_r(sheet, 1)) {
+        if canvas == this { break }
+        if canvas == NULL { continue }
+        let color = try get_pixel(vm, canvas, x, y)
+        if color != UNSET { out = color }
+    }
+    return out
+}
+
+//@ org/bukkit/map/MapCanvas.setPixelColor(IILjava/awt/Color;)V
+pub fn set_color(vm: mut Vm, this: Ref, x: i32, y: i32, color: Ref) ! Thrown {
+    var number = UNSET
+    if color != NULL {
+        let argb = try vm.get_i(color, 0)
+        number = nearest(mut vm, argb)
+    }
+    try set_pixel(mut vm, this, x, y, number)
+}
+
+//@ org/bukkit/map/MapCanvas.getPixelColor(II)Ljava/awt/Color;
+pub fn get_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> Ref ! Thrown {
+    let number = try get_pixel(vm, this, x, y)
+    return if number == UNSET { NULL } else { new_color(mut vm, shown(number)) }
+}
+
+//@ org/bukkit/map/MapCanvas.getBasePixelColor(II)Ljava/awt/Color;
+pub fn get_base_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> Ref ! Thrown {
+    let number = try get_base(vm, this, x, y)
+    return new_color(mut vm, shown(number))
+}
+
+//@ org/bukkit/map/MapCanvas.drawImage(IILjava/awt/Image;)V
+pub fn draw_image(vm: mut Vm, this: Ref, x: i32, y: i32, image: Ref) ! Thrown {
+    try vm.not_null(this)
+    if image == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.awt.Image.getWidth(java.awt.image.ImageObserver)\" because \"image\" is null") }
+    let (width, all) = try picture_bytes(mut vm, image)
+    draw(mut vm, this, x, y, width, all)
+}
+
+/// The color a text has before it says another.
+const TEXT_COLOR: i8 = 44
+
+//@ org/bukkit/map/MapCanvas.drawText(IILorg/bukkit/map/MapFont;Ljava/lang/String;)V
+pub fn draw_text(vm: mut Vm, this: Ref, x: i32, y: i32, font: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    if not try is_valid(mut vm, font, text) {
+        let what = try vm.text(text)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "text ({what}) contains invalid characters")
+    }
+    let high = try get_height(vm, font)
+    let all = try letters(vm, text)
+    var (at_x, at_y) = (x, y)
+    var color = TEXT_COLOR
+    var i = 0usize
+    while i < all.len() {
+        let c = all[i]
+        i += 1
+        if c == LINE_END {
+            at_x = x
+            at_y += high + 1
+            continue
+        }
+        if c == COLOR_MARK {
+            let (number, next) = try color_at(mut vm, all, i)
+            color = number
+            i = next
+            continue
+        }
+        let sprite = try sprite_of(mut vm, font, c)
+        let (width, height, pixels) = sprite_parts(vm, sprite)
+        for row in 0..height {
+            for column in 0..width {
+                if pixels[usize.wrap(row * width + column)] != 0 { try set_pixel(mut vm, this, at_x + column, at_y + row, color) }
+            }
+        }
+        at_x += width + 1
+    }
+}
