@@ -34,6 +34,13 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `PluginManager.loadPlugin(File)` and `loadPlugins(File)` load the plugins of jars while the server runs. | They load none. The first throws the `InvalidPluginException` Paper has for a jar without a plugin, the other gives an empty array, and the log says for each jar that it has to be converted first. | A converter in the server, or a file of the same plugin that's converted already beside the jar. |
 | `EntityCompostItemEvent` comes for each seed a farmer puts in a composter, and a handler can cancel it or say whether it adds a layer. This is assumed, not recorded yet. | It comes for what a player puts in, and `CompostItemEvent` for a hopper's. A farmer's seeds go in without either event. | A villager's turn putting off what it does to a composter until the server can ask, and going on with the answer. The seeds it has left, the layers and the numbers drawn have to come out as they do now where no plugin listens. |
 
+## Worlds
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `createWorld` throws an `IllegalStateException`, "Cannot create additional worlds on STARTUP", as the server starts, and an `IllegalArgumentException`, "Cannot create a world with key … and name … one (or both) already match a world that exists", for a name that's taken. | Both are the same. The one while worlds are ticked, "Cannot create a world while worlds are being ticked", is assumed, not recorded yet. Where Calcite itself can't make or read the world, it throws an `IllegalStateException`, "Cannot create the world NAME: " and why. That's so with `record-inputs=true`, in a replay, for a world that a storage provider kept, and for files it can't read. | Opening worlds in a recording, and a recording of what Paper says of files it can't read. |
+| A world that's closed and opened again is another `World`, and one a plugin kept from before counts as closed. | It's the same `World`, which works again. | Nothing: it only keeps a plugin from an error. |
+
 ## Databases
 
 | On Paper | In a converted plugin | What the same would take |

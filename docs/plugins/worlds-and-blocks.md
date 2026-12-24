@@ -55,7 +55,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `world_rollback(world)` | Unloads the world and puts the snapshot back. | The same. |
 | `world_delete(world)` | Unloads the world and deletes it and its snapshot. The template stays. | The same. |
 | `world_open(name, settings)` | Opens a world in any namespace while the call waits, and makes it where there's none. The handle works at once. | `conflict` for a world that's open or on its way. `bad_argument` as for `world_create`. `io_error` when it couldn't be made or read. `wrong_phase` during load, in a service call and in the middle of other work with the worlds, as in an event about a block that changes by itself. `unsupported` in a native plugin, and while input is recorded or replayed. |
-| `world_close(world, save)` | Closes a world that a plugin opened while the call waits. Without `save`, what changed in it since it was last saved is dropped. | `conflict` while a player is in the world. `denied` for one of the server's own. `io_error` when it couldn't be saved. Otherwise as `world_open`. |
+| `world_close(world, save)` | Closes a world that a plugin opened while the call waits. Without `save`, what changed in it since it was last saved is dropped. Players the same call sent to another world are out of it first. | `conflict` while a player is in the world. `denied` for one of the server's own. `io_error` when it couldn't be saved. Otherwise as `world_open`. |
 
 `settings` is an NBT compound:
 
@@ -68,7 +68,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
 
-`world_open` is for code that needs the world in the same call, such as a plugin converted from Java, and holds the tick up meanwhile. It takes no `storage` or `source`, a world that's saved already keeps its settings whatever is given, and it knows four more keys. With `minecraft:flat` as `generator`, the compound `flat` has what `generator_settings` in `server.properties` would. `structures` is a byte, 0 for a world without any. `made` and `without` are for a world whose terrain the plugin [makes itself](worldgen.md#in-the-running-plugin).
+`world_open` is for code that needs the world in the same call, such as a plugin converted from Java, and holds the tick up meanwhile. It takes no `storage` or `source`, a world that's saved already keeps its settings whatever is given, and it knows five more keys. With `minecraft:flat` as `generator`, the compound `flat` has what `generator_settings` in `server.properties` would, and `minecraft:debug` makes the world with every block state. `biome` is the ID of the one biome of a world with noise settings. `structures` is a byte, 0 for a world without any. `made` and `without` are for a world whose terrain the plugin [makes itself](worldgen.md#in-the-running-plugin). A new world gets its spawn where vanilla would put a new world's, unless the plugin makes some of its terrain, and `world_look` has it as `spawn`.
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 

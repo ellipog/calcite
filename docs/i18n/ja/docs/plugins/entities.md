@@ -286,6 +286,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
 | `get_structure` | 最も近い構造物の ID `found` とその場所 `at`、またはなし。 | `pos`、構造物の ID のリスト `of`、配置の区画をいくつ先まで探すかの `radius`（省略時は 100）、まだ探検家の地図が示していないものだけなら 1 の `unexplored`。 |
 | `get_biome` | 最も近いバイオームの ID `found` とその場所 `at`、またはなし。 | `pos`、バイオームの ID のリスト `of`、ブロック単位の `radius`、探す間隔の `across` と `up`（省略時は 32 と 64）。 |
+| `get_biome` と `natural` | チャンクの中身に関係なく、ワールド自身のジェネレーターが示すもの。`biome` ではその場所のバイオームの ID、`all` では作れるすべてのバイオームのリストである `found`、または、その場所の温度、湿度、大陸度、侵食度、深さ、奇妙さを 1 万分の 1 単位で示す `climate`。 | `biome`、`all`、`climate` のどれかの `natural` と、場所の `pos`。 |
 | `get_poi` | 周りの目標地点の種類 `found` と、それぞれの場所 `at`。 | `pos`、種類の ID のリスト `of`、ブロック単位で最大 4096 の `radius`、空きのあるものなら 0、だれかが使っているものなら 1 の `taken`。 |
 | `get_burn` | アイテムが燃料として燃える `ticks`。燃えないものは 0。溶鉱炉や燻製器ではもっと早く燃え尽きます。 | アイテムの `item`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |

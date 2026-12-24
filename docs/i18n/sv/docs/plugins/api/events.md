@@ -3731,6 +3731,22 @@ Drakägget är på väg att dyka upp, när den första draken dör.
 | `was` | `u32` | nej | Blocktillstånds-ID:t vid körning som det har nu. |
 | `state` | `u32` | ja | Blocktillstånds-ID:t vid körning som det får. |
 
+## block_break_block
+
+Vatten som rinner in eller en kolv har sönder ett block, och det som blocket släpper är på väg att komma ut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som går sönder. |
+| `state` | `u32` | nej | Dess blocktillstånds-ID vid körning. |
+| `from` | `block_pos` | nej | Vattnet eller kolven som har sönder det. |
+| `items` | `list:item` | ja | Det som det släpper. |
+
 ## brew_mix
 
 Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fick med `calcite:asks`. Ett svar gäller den sortens stapel i det stället i en sekund.
