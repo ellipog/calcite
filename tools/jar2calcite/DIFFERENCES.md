@@ -72,6 +72,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `setTicksPerAnimalSpawns(-1)` and those like it are read back as -1. | They're read back as what the world goes by then, 400 for animals and 1 for the rest. | Nothing: it's what the world does. |
 | A trial spawner's `setCooldownLength` and its configurations' `setRequiredPlayerRange` are lost with `update`: the block has 36000 and 14 again. | The block keeps what the plugin set. | Nothing: it only makes the calls work. |
 | The events of a plugin's own `setSize` and `setCenter` of a border, `setDifficulty`, `setSpawnLocation`, `setStorm` and `setThundering` come before the call returns. | They come once the plugin's own call from the server is over. | The same. |
+| After a change of world or a respawn, a player with a border of their own from `setWorldBorder` is shown the world's, while `getWorldBorder()` still gives theirs. | They're still shown their own. | Nothing: a plugin that gives a border wants it seen. One that puts it up again gets the same either way. |
+| `getViewDistance()` and `getSimulationDistance()` of a player give the new number a few ticks after it was set, and `getSendViewDistance()` doesn't follow `setViewDistance`. | All of them give the new one at once. | Keeping the number to look at apart from the one that counts. |
 
 ## Entities
 
