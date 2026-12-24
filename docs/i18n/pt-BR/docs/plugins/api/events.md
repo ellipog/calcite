@@ -550,9 +550,9 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
-| `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. |
+| `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. Pode ser mudado para um jogador em um portal do Nether ou do End, e é `denied` para um portal de passagem e para tudo o que não é um jogador. |
 | `kind` | `str` | não | De que tipo: `nether`, `end` ou `gateway`. Só para um jogador, desde a 1.21. Opcional. |
-| `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether. Só para um jogador, desde a 1.21. Opcional. |
+| `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether, e em um do End, que então o leva a esse lugar exato. Só para um jogador, desde a 1.21. Opcional. |
 | `search_radius` | `i32` | sim | A que distância procura um portal lá, em blocos, no máximo 256. Só para um portal do Nether, desde a 1.21. Opcional. |
 | `creates` | `bool` | sim | Se um portal é construído quando não há nenhum. Sem ele, não vai a lugar nenhum. Só para um portal do Nether, desde a 1.21. Opcional. |
 | `creation_radius` | `i32` | sim | A que distância procura espaço para construir um, no máximo 64. Só para um portal do Nether, desde a 1.21. Opcional. |
