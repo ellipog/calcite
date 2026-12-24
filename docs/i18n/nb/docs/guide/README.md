@@ -31,5 +31,6 @@ På Linux og macOS holder spillerne seg tilkoblet mens serveren starter på nytt
 9. [Installere plugins](installing-plugins.md)
 10. [Opptak og avspilling](recording.md)
 11. [Verdener og vanilla](vanilla.md)
-12. [Profilering](profiling.md)
-13. [Din første native Calx-plugin](../plugins/first-plugin.md)
+12. [Kart over verdener og generatorer](maps.md)
+13. [Profilering](profiling.md)
+14. [Din første native Calx-plugin](../plugins/first-plugin.md)

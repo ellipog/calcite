@@ -575,6 +575,24 @@ impl Section {
         }
     }
 
+    // Its `TickBits` at the end of `words`, `states` room to read its blocks into. Of 64 blocks that
+    // `ticking` says none may tick of, a bit for each as in `CellGroups`, none is read.
+    fn tick_bits(self, table: BlockStates, ticking: u64, states: mut List<u32>, words: mut List<u64>) {
+        states.clear()
+        self.block_container.values_into(mut states)
+        for g in 0..64usize {
+            var word = 0u64
+            if ticking >> u64(g) & 1u64 != 0u64 {
+                for i in 0..64usize {
+                    if table.cell_flags(states[g * 64 + i]) & MAY_TICK != 0u8 {
+                        word |= 1u64 << u64(i)
+                    }
+                }
+            }
+            words.push(word)
+        }
+    }
+
     // Its `CellGroups`, `states` room to read its blocks into.
     fn cell_groups(self, table: BlockStates, states: mut List<u32>) -> CellGroups {
         // Custom states can count as air and still need random ticks.
@@ -1089,6 +1107,41 @@ struct CellGroups {
     ticking: u64 = 0u64
 }
 
+/// A bit for each block of a chunk's sections that tick, set where the block or its fluid may tick at
+/// random, so a random tick's roll that finds nothing reads one word and no more (CAL-3062). A chunk
+/// has them while it ticks.
+pub struct TickBits {
+    // Which sections have theirs, from the bottom, and 64 words for each of those in that order: a bit
+    // for each block, along x first, then z, then y.
+    of: u64 = 0u64
+    words: List<u64> = List<u64>()
+}
+
+impl TickBits {
+    // Where the words of the section `i` are, or would be.
+    fn at(self, i: usize) -> usize {
+        return usize.wrap((self.of & ((1u64 << u64(i)) - 1u64)).count_ones()) * 64usize
+    }
+
+    fn has(self, i: usize) -> bool {
+        return self.of >> u64(i) & 1u64 != 0u64
+    }
+
+    /// The bit of the block at `x`, `y`, `z`, each from 0 to 15, of the section `i`, none where the
+    /// section doesn't have its bits.
+    pub fn bit(self, i: usize, x: i32, y: i32, z: i32) -> bool? {
+        if i >= 64usize or not self.has(i) {
+            return none
+        }
+        return some(self.words[self.at(i) + usize.wrap(y << 2 | z >> 2)] >> u64.wrap((z & 3) << 4 | x) & 1u64 != 0u64)
+    }
+
+    /// How many bytes they take.
+    pub fn bytes(self) -> usize {
+        return self.words.len() * 8usize
+    }
+}
+
 // A chunk's heightmaps as its copies share them, and `WORLD_SURFACE`'s heights in the open, as each
 // mob spawn reads one of a chunk picked at random.
 struct SharedHeights {
@@ -1143,6 +1196,8 @@ pub struct Chunk {
     // Each section's `CellGroups`, from the bottom, where they've been worked out: a random read
     // of the chunk, as a mob spawn or random tick makes, mostly needs no more than this.
     groups: Shared<List<CellGroups>>? = none
+    // Its `TickBits`, while it's a level's own to change and ticks.
+    tick_bits: TickBits? = none
     // Cached uniform biome ID (`>= 0` if every section has 0-bit biomes with that ID, `-1` if mixed).
     single_biome_cached: i32 = -1
     // Whether anything in it may have changed since `take_changed` last asked, as each method
@@ -2145,6 +2200,14 @@ impl Chunk {
     /// starting at `(start_sec, start_roll)`, returning `(next_rv, hit_sec, hit_roll, lx, ly, lz,
     /// state, flags)` where `hit_roll == -1` means no remaining roll hit a ticking block or fluid.
     pub fn scan_random_ticks(self, table: BlockStates, start_sec: usize, start_roll: i32, speed: i32, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
+        if let bits = self.tick_bits {
+            return self.scan_random_ticks_by(bits, table, start_sec, start_roll, speed, rv)
+        }
+        return self.scan_random_ticks_by(TickBits(), table, start_sec, start_roll, speed, rv)
+    }
+
+    /// `scan_random_ticks` with its `TickBits` held beside it, as those of one that's shared are.
+    pub fn scan_random_ticks_by(self, bits: TickBits, table: BlockStates, start_sec: usize, start_roll: i32, speed: i32, rv: i32) -> (i32, usize, i32, i32, i32, i32, u32, u32) {
         let sec_count = self.place.len()
         var rem = if start_sec < 64usize { self.tick_mask & (~0u64 << u64(start_sec)) } else { 0u64 }
         if start_roll > 0 and start_sec < sec_count and start_sec < 64usize {
@@ -2157,10 +2220,25 @@ impl Chunk {
                 break
             }
             rem &= rem - 1u64
-            let r0 = if sec_idx == start_sec { start_roll } else { 0 }
-            if let groups = self.groups {
-                // Check each roll while at least half the groups can skip a lookup.
-                // In denser sections the loop below picks the palette just once.
+            var r0 = if sec_idx == start_sec { start_roll } else { 0 }
+            if bits.has(sec_idx) {
+                // A roll at a block that doesn't tick only moves the generator on.
+                let from = bits.at(sec_idx)
+                while r0 < speed {
+                    let next = cur * 3 + 1013904223
+                    let v = next >> 2
+                    let word = bits.words[from + usize.wrap(((v >> 16) & 15) << 2 | ((v >> 8) & 15) >> 2)]
+                    if word >> u64.wrap(((v >> 8) & 3) << 4 | (v & 15)) & 1u64 != 0u64 {
+                        break
+                    }
+                    cur = next
+                    r0 += 1
+                }
+                if r0 >= speed {
+                    continue
+                }
+            } else if let groups = self.groups {
+                // Without exact bits, skip lookups in sparse sections by group.
                 let ticking = groups.value[sec_idx].ticking
                 if ticking.count_ones() <= 32 {
                     for r in r0..speed {
@@ -2321,11 +2399,114 @@ impl Chunk {
         self.groups = some(Shared(groups))
     }
 
-    // Keeps the `CellGroups` of the section `i` true of the state `state` set in it.
-    fn regroup(mut self, table: BlockStates, i: usize, y: i32, z: i32, state: u32) {
+    // The `TickBits` of the section `i` at the end of `words`, `states` room to read its blocks into.
+    fn section_tick_bits(self, table: BlockStates, i: usize, states: mut List<u32>, words: mut List<u64>) {
+        let ticking = if let groups = self.groups { groups.value[i].ticking } else { ~0u64 }
+        let p = self.place[i]
+        if p != SHARED {
+            self.mine[usize(p)].tick_bits(table, ticking, mut states, mut words)
+        } else {
+            match self.kept[i] {
+                some(s) => s.value.tick_bits(table, ticking, mut states, mut words),
+                none => panic("section {i} is neither a chunk's own nor shared"),
+            }
+        }
+    }
+
+    /// The `TickBits` of its sections that tick, worked out from their blocks, or none where none do
+    /// or it has more sections than a mask holds.
+    pub fn tick_bits_now(self, table: BlockStates) -> TickBits? {
+        if self.tick_mask == 0u64 or self.place.len() > 64usize {
+            return none
+        }
+        var bits = TickBits { of: self.tick_mask }
+        bits.words.reserve(usize.wrap(self.tick_mask.count_ones()) * 64usize)
+        var states = List<u32>()
+        for i in 0..self.place.len() {
+            if bits.has(i) {
+                self.section_tick_bits(table, i, mut states, mut bits.words)
+            }
+        }
+        return some(bits)
+    }
+
+    /// Whether it ticks and has yet to work out its `TickBits`.
+    pub fn wants_tick_bits(self) -> bool {
+        return self.tick_bits == none and self.tick_mask != 0u64
+    }
+
+    /// Has it hold `bits`, its own as it is now, or let go of those it holds.
+    pub fn hold_tick_bits(mut self, bits: own TickBits?) {
+        self.tick_bits = bits
+    }
+
+    /// A copy of the `TickBits` it holds.
+    pub fn tick_bits_held(self) -> TickBits? {
+        return self.tick_bits.copy()
+    }
+
+    /// How many bytes the `TickBits` it holds take.
+    pub fn tick_bits_bytes(self) -> usize {
+        return if let bits = self.tick_bits { bits.bytes() } else { 0usize }
+    }
+
+    /// A copy without its `TickBits`, for what reads its blocks and never ticks them.
+    pub fn copy_to_read(mut self) -> Chunk {
+        let bits = self.tick_bits.take()
+        let out = self.copy()
+        self.tick_bits = bits
+        return out
+    }
+
+    // Keeps the `TickBits` of the section `i` true of the state just set at `x`, `y`, `z` of it.
+    fn rebit(mut self, table: BlockStates, i: usize, x: i32, y: i32, z: i32, ticks: bool) {
+        var added: List<u64>? = none
+        if let bits = mut self.tick_bits {
+            if i >= 64usize {
+                return
+            }
+            if bits.has(i) {
+                let at = bits.at(i) + usize.wrap(y << 2 | z >> 2)
+                let bit = 1u64 << u64.wrap((z & 3) << 4 | x)
+                if ticks {
+                    bits.words[at] |= bit
+                } else {
+                    bits.words[at] &= ~bit
+                }
+                return
+            }
+            if not ticks {
+                return
+            }
+            added = some(List<u64>())
+        }
+        // The first block that ticks in a section that had none.
+        if let taken = added {
+            var words = taken
+            var states = List<u32>()
+            self.section_tick_bits(table, i, mut states, mut words)
+            if let bits = mut self.tick_bits {
+                let from = bits.at(i)
+                let after = bits.words[from..].copy()
+                bits.words.truncate(from)
+                bits.words.extend(words)
+                bits.words.extend(after)
+                bits.of |= 1u64 << u64(i)
+            }
+        }
+    }
+
+    // Keeps the `CellGroups` and the `TickBits` of the section `i` true of the state `state` just set at
+    // `x`, `y`, `z` of it.
+    fn regroup(mut self, table: BlockStates, i: usize, x: i32, y: i32, z: i32, state: u32) {
+        let flags = table.cell_flags(state)
+        self.regroup_cells(i, y, z, flags)
+        self.rebit(table, i, x, y, z, flags & MAY_TICK != 0u8)
+    }
+
+    fn regroup_cells(mut self, i: usize, y: i32, z: i32, flags: u8) {
         let was = if let held = self.groups { held.value[i] } else { return }
         let group = cell_group(y, z)
-        let flags = table.cell_flags(state)
         let conduct = if flags & CONDUCTS != 0 { was.conduct } else { was.conduct & ~group }
         let clear = if flags & NEVER_CONDUCTS != 0 { was.clear } else { was.clear & ~group }
         let ticking = if flags & MAY_TICK != 0 { was.ticking | group } else { was.ticking }
@@ -2408,7 +2589,7 @@ impl Chunk {
             return none
         }
         self.changed = true
-        self.regroup(table, i, y & 15, z & 15, state)
+        self.regroup(table, i, x & 15, y & 15, z & 15, state)
         if i < 64usize {
             let bit = 1u64 << u64(i)
             if self.mine[o].only_air() {
@@ -2682,6 +2863,7 @@ impl Chunk {
     /// chunk's own from then on.
     pub fn recount(mut self, table: BlockStates) {
         self.changed = true
+        self.tick_bits = none
         var mask = 0u64
         self.non_empty_mask = 0u64
         for i in 0..self.place.len() {

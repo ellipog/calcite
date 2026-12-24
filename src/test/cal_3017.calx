@@ -3,19 +3,20 @@
 /// for a second or more after a chunk was unloaded, the provider has an older one.
 ///
 /// - `held`: which saves are kept to read from, by themselves: one handed over while an older one is
-///   on its way, one the store couldn't take, all once the journal has failed, and how many at most.
+///   on its way, one the store couldn't take, all once a store has ended, and how many at most.
 /// - `chunk_thread`: a chunk thread answers with them, and has worldgen wait while too many of them do.
 /// - `rounds`: a chunk is changed, unloaded and loaded again, over and over: a block, an armor stand's
 ///   name, and the name of a chest in a chunk that's loaded but doesn't tick. Each time it must be
 ///   back with its last change. With a provider that's quick, slow, takes chunks by section, refuses
-///   saves, or has more refused than the server keeps; with the regions' threads; and once the
-///   journal has failed. Then a freeze for a hot restart that's given up, and a stop, each just after
-///   an unload.
+///   saves, or has more refused than the server keeps; with the regions' threads; and while the
+///   journal can't be written, with room for what waits and without (CAL-2891). Then a freeze for a hot
+///   restart that's given up, and a stop, each just after an unload.
 /// - `border`: a chunk that's loaded again before a batch had its save, and not touched since, still
 ///   gets to the provider.
 /// - `many`: 576 chunks unloaded at once and loaded again, with a slow provider.
 module test.cal_3017
 
+import nbt.tag.{Tag}
 import server.chunk_jobs.{Ask, HeldSave, IoGenReader, IoState, UNSTORED_HIGH, UNSTORED_LOW, Whole, Work, open_io_state, step_io}
 import server.i18n.{StoreEvent}
 import server.log.{Look}
@@ -60,30 +61,30 @@ fn held() {
     all.put(key(1), 11, true, true)
     all.put(key(2), 20, true, false)
     check(all.waiting == 2, "{all.waiting} chunks wait, not 2")
-    all.stored(1, [])
+    _ = all.stored(1, [])
     check(kept(all) == [(key(1), 11), (key(2), 20)], "after the first batch: {kept(all)}")
     all.batched(2)
-    all.stored(2, [])
+    _ = all.stored(2, [])
     check(kept(all) == [(key(2), 20)], "after the second batch: {kept(all)}")
     // Only now it's in a batch. The store has it, but not another, which stays till there's a newer one.
     all.put(key(2), 20, true, true)
     all.put(key(3), 30, false, true)
     all.batched(3)
-    all.stored(3, [key(3), key(9)])
+    _ = all.stored(3, [key(3), key(9)])
     check(kept(all) == [(key(3), 30)] and all.waiting == 0, "with one refused: {kept(all)}, {all.waiting} wait")
     all.batched(4)
-    all.stored(4, [])
+    _ = all.stored(4, [])
     check(kept(all) == [(key(3), 30)], "a batch later: {kept(all)}")
     all.put(key(3), 31, true, true)
     all.batched(5)
-    all.stored(5, [])
+    _ = all.stored(5, [])
     check(kept(all).is_empty() and all.waiting == 0, "saved again: {kept(all)}, {all.waiting} wait")
-    // The journal fails, with some on their way. The newest are kept.
+    // Its store ends, with some on their way. The newest are kept.
     for i in 0..8 { all.put(key(i), i, true, true) }
     all.batched(6)
     all.lose_all()
-    all.stored(6, [])
-    check(kept(all).len() == 8 and all.waiting == 0, "the journal failed: {kept(all)}, {all.waiting} wait")
+    _ = all.stored(6, [])
+    check(kept(all).len() == 8 and all.waiting == 0, "the store ended: {kept(all)}, {all.waiting} wait")
     all.put(key(0), 100, true, true)
     all.put(key(8), 8, true, true)
     check(kept(all) == [(key(0), 100), (key(3), 3), (key(4), 4), (key(5), 5), (key(6), 6), (key(7), 7), (key(8), 8)], "past the most: {kept(all)}")
@@ -127,6 +128,7 @@ fn chunk_thread() {
     let (state, asks, to_asks, work, saves, done, reader) = open_io_state(store, net.waker()!)
     var thread = ChunkThread { io: state, inbox: asks, to: to_asks, gen: reader }
     var to_read = work
+    var to_encode = saves
     let context = Shared(test_context())
     let full = Whole { chunk: Shared(sample_chunk(context.value.table, 1)), rest: empty_rest(), last_update: 100, inhabited: 1 }
     var half = full.copy()
@@ -148,19 +150,36 @@ fn chunk_thread() {
     thread.tell(Ask.Peek(TICKS))
     check(thread.events() == [String("peek_nothing:10,0")], String("it's read from the store once the store has it"))
 
+    // Its starts change while an older save of it is encoded, and before that's done the level hands
+    // it over finished, with the change in it. So there's no more to encode of it.
+    thread.tell(Ask.ParkStarts(TICKS, 7, Shared(Tag.Compound(JavaHashMap<String, Tag>()))))
+    let Work.ParkStarts(_, n, _, _) = to_encode.next() else panic("cal_3017: a half-made chunk isn't encoded")
+    thread.tell(Ask.PatchStarts(TICKS, Shared([]), 1))
+    thread.tell(Ask.Unstored(TICKS, HeldSave { whole: full.copy(), context: context.copy() }, true, true))
+    thread.tell(Ask.Saved(TICKS, n, 7, some([1u8])))
+    if let _ = to_encode.next() { panic("cal_3017: the change of an older save is put in a finished chunk's") }
+    _ = thread.events()
+    thread.tell(Ask.Peek(TICKS))
+    check(thread.events() == [String("peek_full:10,0")], String("a full chunk's save, handed over while an older one was encoded"))
+    thread.tell(Ask.Batched(2))
+    thread.tell(Ask.Stored(2, []))
+    check(thread.events() == [String("written:1")], String("worldgen isn't told that the store has it"))
+
     let high = i32.wrap(UNSTORED_HIGH)
     let low = i32.wrap(UNSTORED_LOW)
     for i in 0..high - 1 { thread.tell(Ask.Unstored(ChunkPos { x: i, z: 1 }, HeldSave { whole: full.copy(), context: context.copy() }, true, true)) }
     thread.tell(Ask.Unstored(TICKS, HeldSave { whole: full.copy(), context: context.copy() }, false, true))
     check(thread.events().is_empty(), "worldgen waits with {high - 1} chunks unloaded")
-    thread.tell(Ask.Batched(2))
+    thread.tell(Ask.Batched(3))
     for i in 0..low { thread.tell(Ask.Unstored(ChunkPos { x: i, z: 2 }, HeldSave { whole: full.copy(), context: context.copy() }, true, true)) }
     check(thread.events() == [String("save_pressure:true")], "worldgen doesn't wait with {high} chunks unloaded")
-    thread.tell(Ask.Stored(2, []))
-    check(thread.events() == [String("save_pressure:false")], "worldgen waits with {low} chunks unloaded")
+    thread.tell(Ask.Stored(3, []))
+    // Worldgen's told that the store has each finished chunk, so it needn't keep what it knows of it.
+    let events = thread.events()
+    check(events == ["written:{high}", String("save_pressure:false")], "with {low} chunks unloaded worldgen was told {events}")
     thread.tell(Ask.Close)
     check(thread.io.unstored.saves.is_empty(), String("a closed thread holds saves"))
-    _ = (saves, done)
+    _ = done
     remove_dir_all(folder)!
     println("ok chunk_thread")
 }
@@ -338,23 +357,50 @@ fn refusing(v: Vanilla, name: str, room: bool) {
     println("ok rounds, {name}")
 }
 
-// The journal can't write a batch, so nothing's saved any more. What was is still read.
-fn failed(v: Vanilla) {
-    let folder = world("failed")
+// The journal can't be written for a while. What was saved meanwhile is still read: from the store's
+// memory, or, where that has no `room`, from the saves themselves. Then the journal can be written again,
+// and the provider gets what there was room for, and all that's saved after.
+fn behind_journal(v: Vanilla, name: str, room: bool) {
+    let folder = world(name)
     let provider = Provider.new()
-    var rig = served(v, folder.copy(), provider, WorldId.mint(), true)
+    let limit: u64? = if room { none } else { some(2000u64) }
+    var rig = served(v, folder.copy(), provider, WorldId.mint(), true, held_limit: limit)
     begin(mut rig)
-    let (last, _) = rounds(mut rig, provider, 0, 2, "before it failed")
-    rig.server.fail_journal_for_test()
-    let (end, behind) = rounds(mut rig, provider, last, 8, "the journal failed")
-    check(behind >= 7, "the journal failed: the provider had {8 - behind} rounds all the same")
-    loaded(mut rig, false, "the journal failed")
+    let (last, _) = rounds(mut rig, provider, 0, 2, name)
+    rig.server.fail_journal_syncs_for_test(1000000)
+    let (end, behind) = rounds(mut rig, provider, last, 8, name)
+    check(behind >= 7, "{name}: the provider had {8 - behind} rounds all the same")
+    loaded(mut rig, false, name)
     for _ in 0..60 { step(mut rig) }
-    loaded(mut rig, true, "the journal failed")
-    check_read(mut rig, end, "the journal failed")
-    stop_server(mut rig)
+    loaded(mut rig, true, name)
+    check_read(mut rig, end, name)
+    // With room, the chunk thread lets go of them all the same, as the store reads with them.
+    let failing = unsafe { Instant.now() }
+    while room and rig.server.chunk_io_for_test(0)!.unstored > 0 {
+        check(unsafe { Instant.now() }.secs_since(failing) < 120.0, "{name}: the chunk thread keeps {rig.server.chunk_io_for_test(0)!.unstored} saves of what's in the store's memory")
+        step(mut rig)
+    }
+    check(room or rig.server.chunk_io_for_test(0)!.unstored > 0, "{name}: the chunk thread let go of saves there was no room for")
+    check(not has_round(provider, end), "{name}: the provider has what the journal couldn't have")
+    rig.server.fail_journal_syncs_for_test(0)
+    let start = unsafe { Instant.now() }
+    // It's tried again up to 30 seconds later. A save made before that still finds no room.
+    var again = false
+    while not again or (room and not has_round(provider, end)) {
+        check(unsafe { Instant.now() }.secs_since(start) < 120.0, "{name}: the journal was written again: {again}, but the provider never got what waited")
+        step(mut rig)
+        for e in rig.server.take_logs() { again = again or e.message.contains("is written again") }
+    }
+    change(mut rig, end + 1)
+    let (after, _) = rounds(mut rig, provider, end + 1, 4, name)
+    // One there was no room for is kept until a newer save of its chunk is in the store.
+    while not has_round(provider, after) or (room and rig.server.chunk_io_for_test(0)!.unstored > 0) {
+        check(unsafe { Instant.now() }.secs_since(start) < 300.0, "{name}: the provider has what was saved after: {has_round(provider, after)}, and the chunk thread keeps {rig.server.chunk_io_for_test(0)!.unstored} saves")
+        step(mut rig)
+    }
+    stop_after(mut rig, provider, after, name)
     remove_dir_all(folder)!
-    println("ok rounds, the journal failed")
+    println("ok rounds, {name}")
 }
 
 // The chunks load again before the journal has had their saves, and nothing changes them once they
@@ -433,7 +479,8 @@ pub fn main() {
     quick(v, "regions", false, true, 0, 8)
     refusing(v, "refusing", true)
     refusing(v, "no room", false)
-    failed(v)
+    behind_journal(v, "journal behind", true)
+    behind_journal(v, "journal behind, no room", false)
     border(v)
     many(v)
     println("ok")

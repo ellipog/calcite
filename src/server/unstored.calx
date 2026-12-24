@@ -6,11 +6,12 @@
 /// Each of the level's IO threads that reads what the journal saves has one of these. The server's thread
 /// tells it of each save and of each batch, in order, before the journal's saver has the batch, and the
 /// saver tells it what came of that. A save counts as stored once the provider took it, or once the
-/// store holds it as one the provider refused, as the store answers with it from then on (D2580).
+/// store holds it as one the provider refused (D2580) or the journal couldn't have (D2576), as the store
+/// answers with it from then on.
 module server.unstored
 
 /// How many saves that nothing takes to the store any more are still read, the newest of them: those the
-/// store had no room for or couldn't take, and all of them once the journal has failed.
+/// store had no room for or couldn't take, and all of them once a store has ended.
 pub const LOST_MOST: usize = 4096
 
 pub struct Unsaved<T> {
@@ -35,7 +36,7 @@ pub struct Unstored<T> {
     // How many nothing takes there any more, and how many saves there were so far.
     lost: usize = 0
     puts: u64 = 0
-    // Whether the journal has failed, so no batch gets to the store any more.
+    // Whether a store has ended, so no batch gets to one any more.
     failed: bool = false
 }
 
@@ -43,7 +44,7 @@ impl<T> Unstored<T> {
     /// Keeps `what`, the save of the chunk at `key`, in the place of an older one: its chunk unloaded with
     /// it where `gone`, and to be in the journal's next batch where `ready`.
     pub fn put(mut self, key: i64, what: own T, gone: bool, ready: bool) {
-        self.remove(key)
+        _ = self.remove(key)
         self.puts += 1
         self.saves.insert(key, Unsaved { what: what, gone: gone, ready: ready, at: self.puts })
         if gone { self.waiting += 1 }
@@ -61,8 +62,9 @@ impl<T> Unstored<T> {
     }
 
     /// The store has those of the batches up to `batch`, except those of the chunks in `refused`, which
-    /// nothing takes there again. A save handed over since is in a later batch, and stays.
-    pub fn stored(mut self, batch: u64, refused: List<i64>) {
+    /// nothing takes there again. A save handed over since is in a later batch, and stays. Gives those
+    /// it has, which go from here.
+    pub fn stored(mut self, batch: u64, refused: List<i64>) -> List<(i64, T)> {
         var done = List<i64>()
         for (k, s) in self.saves {
             if s.batch > 0 and s.batch <= batch and not s.lost { done.push(k) }
@@ -70,13 +72,16 @@ impl<T> Unstored<T> {
         for k in refused {
             if self.saves.contains(k) and self.saves[k].batch > 0 and self.saves[k].batch <= batch { self.lose(k) }
         }
+        var out = List<(i64, T)>()
         for k in done {
-            if not self.saves[k].lost { self.remove(k) }
+            if self.saves[k].lost { continue }
+            if let s = self.remove(k) { out.push((k, s.what)) }
         }
         self.trim()
+        return out
     }
 
-    /// The journal has failed, so no batch takes anything to the store from here.
+    /// A store has ended, so no batch takes anything to one from here.
     pub fn lose_all(mut self) {
         if self.failed { return }
         self.failed = true
@@ -92,13 +97,14 @@ impl<T> Unstored<T> {
         self.lost = 0
     }
 
-    fn remove(mut self, key: i64) {
-        let s = self.saves.remove(key) else return
+    fn remove(mut self, key: i64) -> Unsaved<T>? {
+        let s = self.saves.remove(key) else return none
         if s.lost {
             self.lost -= 1
         } else if s.gone {
             self.waiting -= 1
         }
+        return some(s)
     }
 
     fn lose(mut self, key: i64) {
@@ -117,6 +123,6 @@ impl<T> Unstored<T> {
             if s.lost { all.push((s.at, k)) }
         }
         all.sort()
-        for i in 0..self.lost - self.most * 7 / 8 { self.remove(all[i].1) }
+        for i in 0..self.lost - self.most * 7 / 8 { _ = self.remove(all[i].1) }
     }
 }

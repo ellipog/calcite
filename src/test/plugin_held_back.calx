@@ -1,0 +1,465 @@
+/// A plugin isn't turned off for the time the machine held the server back (CAL-3082). On Linux, a
+/// server whose thread waits tenths of a second for a processor, or whose CPU quota is used up,
+/// runs a plugin's calls of a few milliseconds, natively and on Wasmtime: none is a fault. On the
+/// same server, and on every system, a native one that sleeps in its calls is still at fault and is
+/// turned off. Where no user's systemd can set a quota, as on CI, the run under one is left out:
+/// waiting for a processor takes the same way there.
+///
+/// A call that never ends is stopped too while the server, with the watchdog that stops it, has one
+/// busy processor. So is one of a plugin that may hold the tick up, which there gets so little of the
+/// processor that its own time would let it go on past the hang restart.
+module test.plugin_held_back
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.thread_clock.{HELD_BACK_NS, call_begins_ns, call_clock_ns, call_time_since}
+import plugin.wasm.{WasmConfig}
+import server.chunk_jobs.{set_bg_worker_priority}
+import server.cpu_probe.{probes, thread_sched}
+import server.i18n.{Locale}
+import std.c.{CLibrary}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.thread.{Task, set_name, sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+
+extern "C" fn cx_clock_thread_cpu_ns() -> u64
+extern "C" fn calcite_waits_due(cpu: u64, least: u64) -> i32
+extern "C" fn calcite_waits_read(cpu: u64, wait: u64) -> i32
+extern "C" fn calcite_deadline_watch_new(waited: extern "C" fn(i32) -> u64, can_run: extern "C" fn(i32) -> i32) -> u64
+extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
+extern "C" fn calcite_deadline_watch_free(watch: u64)
+extern "C" fn calcite_deadline_arm(watch: u64, began: u64, began_cpu: u64, limit: u64, cpu_limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, real_end: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
+extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
+extern "C" fn calcite_deadline_flag(deadline: u64) -> *const u32
+
+// Both plugins' code but for the name.
+const BUSY: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+IMPORTS
+@plugin(id: "NAME", api: "1.20")
+pub struct Busy {
+    work: Work
+    draw: Draw
+FIELDS
+}
+
+@command("work")
+pub fn work(ctx: GlobalCtx, thousands: i64) -> Text ! Text {
+    var n: i64 = 1
+    for i in 0i64..thousands * 1000 { n = (n * 6364136223846793005 + i) ^ (n >> 7) }
+    return Text.plain("worked {n | 1 != 0} at {try ctx.server_tick() >= 0}")
+}
+
+/// Has the server do most of its work.
+@command("draw")
+pub fn draw(ctx: GlobalCtx, times: i64) -> Text ! Text {
+    var n = 0usize
+    for _ in 0i64..times { n += (try ctx.random_bytes(4096)).len() }
+    return Text.plain("drew {n}")
+}
+"#
+
+// Natively, a call can sleep.
+const NAPS: str = #"
+
+@command("nap")
+pub fn nap(ctx: GlobalCtx, ms: i64) -> Text ! Text {
+    unsafe { sleep(u64.wrap(ms) * 1000000) }
+    return Text.plain("slept at {try ctx.server_tick() >= 0}")
+}
+
+@command("doze")
+pub fn doze(ctx: GlobalCtx, times: i64) -> Text ! Text {
+    for _ in 0i64..times {
+        unsafe { sleep(1000000) }
+        _ = try ctx.server_tick()
+    }
+    return Text.plain("dozed")
+}
+"#
+
+// How long a call is held back where it counts here: well past the 50 ms after which a call's over
+// whatever it took of the processor's time.
+const LONG_NS: u64 = 60000000
+// How many such calls each server runs. Five faults turn a plugin off.
+const HELD_CALLS: usize = 12
+// How many thousand turns of the plugin's loop a call may take: twice as many run out of fuel in
+// WebAssembly.
+const MOST_TURNS: i64 = 400
+// How long the plugin that may hold the tick up has for a call, in milliseconds.
+const HOLD_MS: i32 = 400
+// By when, in milliseconds of its own time, a call that never ends was stopped. One that isn't takes
+// seconds.
+const STOPPED_MS: u64 = 500
+
+// Works till it's told to stop, on processor `cpu` alone where there is one.
+struct Spinner {
+    cpu: usize?
+    stop: Receiver<bool>
+}
+
+impl Task for Spinner {
+    fn run(own self) {
+        if let cpu = self.cpu { run_on(cpu) }
+        var n: u64 = 1
+        while self.stop.next() == none {
+            for i in 0u64..200000 { n = n.wrapping_mul(6364136223846793005) ^ (n >> 7) ^ i }
+        }
+        assert(n | 1 != 0)
+    }
+}
+
+// Threads that work, on processor `cpu` alone where there is one, till they're `stopped`.
+struct Spinners {
+    threads: List<Thread> = []
+    stops: List<Sender<bool>> = []
+}
+
+impl Spinners {
+    fn start(mut self, count: usize, cpu: usize?) {
+        for _ in 0..count {
+            let stop = Receiver<bool>()
+            self.stops.push(stop.sender())
+            self.threads.push(unsafe { Thread.spawn(Spinner { cpu: cpu, stop: stop }) })
+        }
+    }
+
+    fn stopped(mut self) {
+        for i in 0usize..self.stops.len() { self.stops[i].send(true) }
+        while let thread = self.threads.pop() { thread.join() }
+    }
+}
+
+// The first processor the calling thread may run on.
+fn a_processor() -> usize {
+    let libc = unsafe { CLibrary.open(String("libc.so.6")) }!
+    // The kernel's own form: a bit for each.
+    var mask: List<u64> = [0u64; 16]
+    unsafe {
+        let get = libc.symbol(String("sched_getaffinity")).to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        assert(get(0, 128usize, mask.as_mut_ptr().cast<u8>()) >= 0, "sched_getaffinity")
+    }
+    for i in 0usize..1024 {
+        if mask[i / 64] >> u64(i % 64) & 1 != 0 { return i }
+    }
+    panic("no processor")
+}
+
+// Has the calling thread run on processor `cpu` alone, and the ones it starts from here on.
+fn run_on(cpu: usize) {
+    let libc = unsafe { CLibrary.open(String("libc.so.6")) }!
+    var mask: List<u64> = [0u64; 16]
+    mask[cpu / 64] = 1u64 << u64(cpu % 64)
+    unsafe {
+        let set = libc.symbol(String("sched_setaffinity")).to_fn<extern "C" fn(i32, usize, *u8) -> i32>()
+        assert(set(0, 128usize, mask.as_mut_ptr().cast<u8>()) == 0, "sched_setaffinity")
+    }
+}
+
+fn started(dir: String, runtime: String) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("busy"), String("patient")], hold_ms: HOLD_MS }
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 2 and host.plugins[0].runtime == runtime)
+    let vanilla = load_vanilla_data()
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// What the server answers `line` from RCON, which it runs at once, on a tick budget of its own.
+fn typed(rig: mut Rig, line: String) -> String {
+    if let d = mut rig.server.driver.value { d.host.new_tick() }
+    rig.server.rcon(line)
+    return rig.server.rcon_reply()
+}
+
+// The faults since the last look, and whether `busy` is turned off.
+fn faults(rig: mut Rig) -> (List<String>, bool) {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n { out.push(f.message.copy()) }
+    }
+    let busy = d.host.find("busy") else panic("busy is gone")
+    return (out, d.host.plugins[busy].guard.disabled)
+}
+
+// How many thousand turns of its loop have a call take a millisecond and a half of the processor's
+// time or more, and mostly no more than twice that, or as many as its fuel has room for.
+fn turns(rig: mut Rig) -> i64 {
+    var thousands: i64 = 50
+    loop {
+        var least = u64.MAX
+        for _ in 0..3 {
+            let before = unsafe { cx_clock_thread_cpu_ns() }
+            _ = typed(mut rig, "busy:work 0")
+            let between = unsafe { cx_clock_thread_cpu_ns() }
+            let said = typed(mut rig, "busy:work {thousands}")
+            assert(said.contains("worked true at true"), "{thousands}: {said} {faults(mut rig)}")
+            least = least.min((unsafe { cx_clock_thread_cpu_ns() } - between).saturating_sub(between - before))
+        }
+        if least >= 1500000 or thousands == MOST_TURNS { return thousands }
+        thousands *= 2
+    }
+}
+
+// What the calling thread has waited for a processor so far.
+fn waited() -> u64 {
+    let s = thread_sched() else panic("this kernel doesn't say how long a thread waits")
+    return s.wait_ns
+}
+
+// Works till the machine has held the calling thread back for as long as `LONG_NS`.
+fn wait_long() {
+    let before = waited()
+    while waited() - before < LONG_NS {}
+}
+
+// Runs short calls on a server held back `how`, till enough of them were: none is at fault.
+fn held_back(rig: mut Rig, spinners: mut Spinners, runtime: String, how: String) {
+    let thousands = turns(mut rig)
+    let line = how == "line"
+    let here = a_processor()
+    if line {
+        // Behind two that count for far more than it does.
+        spinners.start(2, some(here))
+        run_on(here)
+        set_bg_worker_priority(19)
+    } else {
+        // Enough of them use the quota up that the server stands still for most of the time.
+        spinners.start(8, none)
+    }
+    let start = unsafe { Instant.now() }
+    var last = start
+    var held = 0usize
+    var calls = 0usize
+    while held < HELD_CALLS {
+        let now = unsafe { Instant.now() }
+        assert(now.secs_since(start) < 300.0, "{how}: {held} of {calls} calls held back in five minutes")
+        // Some kernels let a thread that's just been asleep go first, whatever it counts for. There it
+        // takes many more to keep it waiting.
+        if line and now.secs_since(last) > 2.0 and spinners.threads.len() < 64 {
+            let more = spinners.threads.len()
+            spinners.start(more, some(here))
+            last = now
+        }
+        let before = waited()
+        let said = typed(mut rig, "busy:work {thousands}")
+        calls += 1
+        if waited() - before >= LONG_NS {
+            held += 1
+            last = unsafe { Instant.now() }
+        }
+        let (wrong, off) = faults(mut rig)
+        assert(wrong.is_empty() and not off and said.contains("worked true at true"), "{runtime}, {how}: call {calls}, {held} held back, was {said}, with {wrong}, off {off}")
+    }
+    println("{runtime}, {how}: {held} of {calls} calls held back, no fault")
+    // What the server times itself doesn't lose what the thread waited before that.
+    for i in 1..=10 {
+        wait_long()
+        let began = call_begins_ns()
+        unsafe { sleep(5000000) }
+        let took = call_time_since(began)
+        // Less than `HELD_BACK_NS` of a wait as it began isn't looked for.
+        assert(took >= 5000000 - HELD_BACK_NS - 100000, "{runtime}, {how}: {i}, 5 ms asleep counted as {took} ns")
+    }
+}
+
+// Runs calls that never end on a server whose threads all have one processor, which eight more keep
+// busy: each is stopped.
+fn endless(rig: mut Rig, spinners: mut Spinners, runtime: String) {
+    spinners.start(8, none)
+    if runtime == "native" {
+        // The second is in line for the processor each time it wakes.
+        for line in ["busy:draw 1000000", "busy:doze 3000"] {
+            let began = call_begins_ns()
+            let said = typed(mut rig, String(line))
+            let took = call_time_since(began) / 1000000
+            let (wrong, _) = faults(mut rig)
+            assert(wrong.len() == 1 and took < STOPPED_MS, "{line}: {took} ms, said {said}, with {wrong}")
+            println("{runtime}, one: {line} stopped after {took} ms, {wrong[0]}")
+        }
+    }
+    // This one is stopped with some of its own time left.
+    let before = unsafe { cx_clock_thread_cpu_ns() }
+    let said = typed(mut rig, "patient:draw 1000000000")
+    let used = (unsafe { cx_clock_thread_cpu_ns() } - before) / 1000000
+    let (wrong, _) = faults(mut rig)
+    assert(wrong.len() == 1 and wrong[0].starts_with("ran past its {HOLD_MS} ms budget on the wall clock") and used < u64.wrap(HOLD_MS), "{runtime}, one: patient after {used} ms on the CPU, said {said}, with {wrong}")
+    println("{runtime}, one: patient stopped after {used} ms on the CPU")
+}
+
+// Runs a server held back `how`, natively or not as `runtime` says.
+fn exercise(dir: String, runtime: String, how: String) {
+    // The threads it starts run where this one does.
+    if how == "one" { run_on(a_processor()) }
+    var rig = started(dir, runtime)
+    var spinners = Spinners {}
+    if how == "one" { endless(mut rig, mut spinners, runtime.copy()) } else if how != "free" { held_back(mut rig, mut spinners, runtime.copy(), how.copy()) }
+    if runtime == "native" and how != "one" {
+        // Asleep, it isn't held back, whatever the thread waited just before the call.
+        for i in 1..=5 {
+            if how != "free" { wait_long() }
+            _ = typed(mut rig, "busy:nap 70")
+            let (wrong, off) = faults(mut rig)
+            assert(wrong.len() == 1 and wrong[0].contains("on the wall clock"), "{how}: sleep {i} is a fault: {wrong}")
+            assert(off == (i == 5), "{how}: the fifth turns it off: {i}, {off}")
+        }
+        println("{runtime}, {how}: asleep five times, turned off")
+    }
+    spinners.stopped()
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// A thread whose call began 100 ms ago and has taken `cpu_ns` of its CPU time, on limits of a
+// millisecond and, on the wall, of 50. It takes each name it's sent, and says when it has.
+struct NamedCall {
+    watch: u64
+    cpu_ns: u64
+    names: Receiver<str>
+    said: Sender<u64>
+}
+
+impl Task for NamedCall {
+    fn run(own self) {
+        while unsafe { cx_clock_thread_cpu_ns() } < self.cpu_ns {}
+        let now = call_clock_ns()
+        let began = unsafe { cx_clock_thread_cpu_ns() } - self.cpu_ns
+        let call = unsafe { calcite_deadline_arm(self.watch, now - 100000000, began, 1000000, 1000000, now - 50000000, 0, 0, 0, 0, 0, 0, 0, 0, 0) }
+        self.said.send(call)
+        while let name = self.names.wait() {
+            set_name(name)
+            self.said.send(call)
+        }
+        unsafe { calcite_deadline_disarm(self.watch, call) }
+    }
+}
+
+@export_c("calcite_test_waited_nothing")
+fn waited_nothing(_tid: i32) -> u64 {
+    return 0
+}
+
+// Whether a `NamedCall`'s thread could run, by its name.
+@export_c("calcite_test_in_line")
+fn in_line(tid: i32) -> i32 {
+    let name = read_text("/proc/self/task/{tid}/comm")! ?? String()
+    return if name.trim() == "in line" { 1 } else { 0 }
+}
+
+// While the machine holds a call's thread back, the watchdog can't say how much of the time was the
+// call's. It stops the call for its CPU time alone then, and lets a stop from an earlier look stand.
+fn looks() {
+    for (cpu_ns, first) in [(0u64, false), (2000000, true)] {
+        let watch = unsafe { calcite_deadline_watch_new(waited_nothing, in_line) }
+        let names = Receiver<str>()
+        var send = names.sender()
+        var said = Receiver<u64>()
+        let thread = unsafe { Thread.spawn(NamedCall { watch: watch, cpu_ns: cpu_ns, names: names, said: said.sender() }) }
+        let call = said.wait()!
+        for (name, wanted) in [("in line", first), ("asleep", true), ("in line", true)] {
+            send.send(name)
+            _ = said.wait()!
+            unsafe {
+                // Till it waits for the next name, so its CPU time stands still.
+                sleep(20000000)
+                calcite_deadline_watch_poll(watch, 0)
+                let ended = calcite_deadline_flag(call).read() != 0
+                assert(ended == wanted, "{cpu_ns} ns of its own, {name}: stopped {ended}")
+            }
+        }
+        send.close()
+        thread.join()
+        unsafe { calcite_deadline_watch_free(watch) }
+    }
+    println("a call held back is stopped for its CPU time alone, and stays stopped")
+}
+
+// A thread that's off its processor while what it waited is read reads that again.
+fn reads_again() {
+    unsafe {
+        let cpu = cx_clock_thread_cpu_ns()
+        assert(calcite_waits_due(cpu, HELD_BACK_NS) != 0, "never read, so it's due")
+        sleep(5000000)
+        assert(calcite_waits_read(cpu, waited()) == 0, "what came before the first reading isn't taken off")
+        assert(calcite_waits_due(cx_clock_thread_cpu_ns(), HELD_BACK_NS) != 0, "off its processor as it was read, so it's due again")
+    }
+    println("a reading the machine held the thread back in is taken again")
+}
+
+// Runs this test again as `how`, in a process of its own: a native plugin's library stays with the
+// one that loaded it, and a thread that let others go first stays behind them.
+fn run_as(dir: String, runtime: String, how: String) {
+    let env = [("CALCITE_HELD_BACK_DIR", dir.copy()), ("CALCITE_HELD_BACK_RUNTIME", runtime.copy()), ("CALCITE_HELD_BACK_HOW", how.copy())]
+    var child = if how == "quota" {
+        Command.new("systemd-run").args(["--user", "--scope", "--quiet", "-p", "CPUQuota=100%", current_exe()])
+    } else { Command.new(current_exe()) }
+    child = child.arg("plugin_held_back")
+    for (key, value) in env { child = child.env(key, value.copy()) }
+    let out = child.output()!
+    assert(out.status.success(), "{runtime}, {how}: {out.text()}{out.error_text()}")
+    print(out.text())
+}
+
+// Whether a process can be started under a CPU quota here.
+fn has_quota() -> bool {
+    return match Command.new("systemd-run").args(["--user", "--scope", "--quiet", "-p", "CPUQuota=100%", "true"]).output() {
+        ok(tried) => tried.status.success(),
+        err(_) => false,
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HELD_BACK_DIR") {
+        exercise(dir, variable("CALCITE_HELD_BACK_RUNTIME")!, variable("CALCITE_HELD_BACK_HOW")!)
+        return
+    }
+    var ways: List<String> = ["free"]
+    if probes() {
+        reads_again()
+        looks()
+        ways = ["line", "one"]
+        if has_quota() { ways.push("quota") } else { println("no systemd of the user's, so the run under a CPU quota is left out") }
+    }
+    let prebuilt = variable("CALCITE_HELD_BACK_FIXTURES")
+    let publish = "CALCITE_BUILD_HELD_BACK_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["busy", "patient"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins)!
+        } else {
+            let native = runtime == "native"
+            for (id, needs) in [("busy", "\"commands\""), ("patient", "\"commands\", \"hold_tick\"")] {
+                let code = BUSY.replace("NAME", id).replace("IMPORTS", if native { "import std.thread.\{sleep\}\n" } else { "" }).replace("FIELDS", if native { "    nap: Nap\n    doze: Doze" } else { "" })
+                assert(build_plugin(dir.copy(), id, if native { "{code}{NAPS}" } else { code }, needs, not native, "1.20", native), "building {id} needs calx")
+            }
+            if let root = variable(publish) {
+                make_dir_all(root.copy())!
+                copy_dir_all(plugins, join(root, String(runtime)))!
+                remove_dir_all(dir)!
+                continue
+            }
+        }
+        for how in ways { run_as(dir.copy(), String(runtime), how.copy()) }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}
