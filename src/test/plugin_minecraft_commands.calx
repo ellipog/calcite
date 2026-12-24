@@ -1,7 +1,7 @@
 /// Checks what a plugin says of Minecraft's own commands for one player (CAL-2835, D2927), on a live server,
 /// natively and on Wasmtime: `player_set_permissions` with the nodes Paper has for them, in what the player may
-/// type and in the tree their client is sent, the few other nodes the server goes by, and that a player no plugin
-/// says anything of is sent the same bytes as without plugins.
+/// type and in the tree their client is sent, the few other nodes the server goes by, `permission_answers` for
+/// another plugin's check, and that a player no plugin says anything of is sent the same bytes as without plugins.
 module test.plugin_minecraft_commands
 
 import protocol.chat.{ServerboundChatCommand}
@@ -21,14 +21,29 @@ import world.pos.{BlockPos}
 
 /// It's told what to do by commands nobody has, so it registers none and the players' commands are Minecraft's.
 const RIGHTS: str = ##"
-import calcite.{AbiError, GlobalCtx}
+import calcite.{AbiError, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
 import calcite.attrs.{on, plugin}
-import calcite.kit.{Event, to_bytes}
+import calcite.kit.{Event, Part, output, recall, remember, to_bytes, u64_le}
 import std.nbt.{Tag}
 
 @plugin(id: "rights", api: "1.23")
 pub struct Rights {
+    asked: Asked
     told: Told
+}
+
+/// The server asks about a node it wasn't told of.
+pub struct Asked {}
+
+impl Part for Asked {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_PROVIDER or target != 0 { return none }
+        let node = String.from_utf8(data[12..]) ?? String()
+        let ctx = GlobalCtx { token: token }
+        ctx.log(LOG_LEVEL_INFO, "asked for {node} of {u64_le(data[4..12]) != 0}")!
+        output(ctx, [u8.wrap(recall(token, "answer {node}") ?? 2)])!
+        return some(0)
+    }
 }
 
 @on("unknown_command")
@@ -42,6 +57,10 @@ pub fn told(token: u64, event: Event) ! AbiError {
             if let (node, has) = word.split_once("=") { nodes.insert(String(node), Tag.Byte(if has == "1" { 1 } else { 0 })) }
         }
         try ctx.player_set_permissions(try ctx.player_by_name(words[1]), to_bytes(Tag.Compound(nodes)))
+    } else if words[0] == "rights-ask" {
+        try ctx.permission_answers(words[1] == "on")
+    } else if words[0] == "rights-answer" {
+        try remember(token, "answer {words[1]}", if words[2] == "1" { 1 } else { 0 })
     }
 }
 "##
@@ -325,12 +344,27 @@ fn exercise(dir: String, runtime: String) {
     g.may("time query gametime", UNKNOWN)
     assert(g.commands().0 == before, "after they left, the commands aren't the same bytes")
 
-    // Another plugin's check goes by what's said.
+    // Another plugin's check asks the one that answers, once, and only if it said nothing.
+    g.console("asks Steve asks.early")
+    g.console("rights-answer asks.shop 1")
+    g.console("rights-ask on")
+    g.console("asks Steve asks.shop")
+    g.console("asks Steve asks.shop")
     g.console("asks Steve asks.other")
     g.console("rights Steve asks.other=1")
     g.console("asks Steve asks.other")
-    let checked = g.logged.filter(|l| l.contains("asks.other is ")).map(|l| l[l.len() - 1..].copy())
-    assert(checked == ["0", "1"], "what another plugin's check gives: {checked}")
+    g.console("rights-ask off")
+    g.console("asks Steve asks.shop")
+    let all = g.logged.filter(|l| l.contains("asked for ") or l.contains("asks.")).join("\n")
+    let wanted = ["asks.early is 0", "asked for asks.shop of true", "asks.shop is 1", "asks.shop is 1", "asked for asks.other of true", "asks.other is 0", "asks.other is 1", "asks.shop is 0"]
+    var from: usize = 0
+    let lines = g.logged.filter(|l| l.contains("asks.") and not l.contains("issued"))
+    for want in wanted {
+        while from < lines.len() and not lines[from].contains(want) { from += 1 }
+        assert(from < lines.len(), "the log hasn't {want} in its place:\n{all}")
+        from += 1
+    }
+    assert(lines.filter(|l| l.contains("asked for")).len() == 2, "it's asked again:\n{all}")
 
     // With commands of plugins' own there it's the same.
     g.console("rights Steve")

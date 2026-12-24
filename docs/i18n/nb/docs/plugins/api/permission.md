@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | En NBT-samling med en byte for hver tillatelse, opptil 4096: 1 hvis spilleren har den, 0 hvis ikke. |
 
 Returnerer 0 når kallet lykkes.
+
+## permission_answers
+
+Får serveren til å spørre pluginen om en spiller har en tillatelsesnode den ikke har sagt noe om med `player_set_permissions`, eller til å slutte med det. Spørsmålet kommer i et kall av typen `provider` med tomt mål. Inndataene er operasjonen, 0, som `u32`, spillerens håndtak som `u64` og noden, og resultatet er én byte: 1 hvis spilleren har den, 0 hvis ikke og 2 for ingen mening. Bare en annen plugins sjekk i global- eller server-omfanget venter på svaret, aldri en i en region. Svaret gjelder til pluginen kaller `player_set_permissions` for spilleren eller denne funksjonen. Svarer flere plugins, blir den som kalte denne sist, spurt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `on` | `bool` | Om den skal spørres. |
+
+Returnerer 0 når kallet lykkes.
+
+## permission_nodes
+
+Tillatelsesnodene pluginene har registrert, og de kommandoene deres krever, for en plugin som sier hvem som har dem. En NBT-samling: `version`, en long som endres når en node kommer til eller forsvinner, og med mindre den er `seen`, `nodes`, en samling med en byte for hver node, dens `PermissionDefault`. En node ingen plugin har registrert, har `op_level_4`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `seen` | `u64` | Versjonen pluginen allerede har, eller 0. |
+
+Resultat: `bytes`. Nodene, en NBT-samling.

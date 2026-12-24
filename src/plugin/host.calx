@@ -2657,6 +2657,9 @@ pub interface ServiceRouter {
     /// `input`, as `route` runs a service's call (CAL-2085).
     fn route_event(mut self, scope: u32, owner: String, call: EventCall, target: u64, input: List<u8>, parent: CtxToken) -> Routed
 
+    /// Has plugin `owner` answer whether the player `player` has `node`, run as a service's call (D2927).
+    fn ask_permission(mut self, scope: u32, owner: String, player: u64, node: String, parent: CtxToken) -> Routed
+
     /// The plugins lent here that subscribe to plugin event `event`, in load order, each with its
     /// priorities, one bit each (CAL-2085).
     fn subscribers(self, event: u32) -> List<(String, u32)>
@@ -6374,6 +6377,28 @@ impl CoreHost {
         return STATUS_OK
     }
 
+    // Has the plugin that answers for players' permissions say whether this one has `node`, where nothing
+    // was said of it yet, and keeps that (D2927). A region's thread never waits for one.
+    fn ask_answerer(self, ctx: CtxToken, player: AbiHandle, node: String) {
+        if ctx.scope() != SCOPE_GLOBAL and ctx.scope() != SCOPE_SERVER { return }
+        let (at, token) = self.services() else return
+        let h = unsafe { services_at(at) }
+        let who = h.value.permission_answerer(token, player, node)
+        let mark = h.value.service_mark(token)
+        unsafe { _ = h.into_ptr() }
+        let owner = who else return
+        let s = unsafe { state_at(self.state) }
+        var router = if let b = s.value.bindings { b.router.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        var routed = Routed { status: STATUS_DENIED }
+        if let r = mut router { routed = r.ask_permission(ctx.scope(), owner, player.raw, node, token) }
+        var said = List<u8>()
+        if self.take_routed(routed, at, token, mark, mut router, mut said) != STATUS_OK or said.len() != 1 { return }
+        var keeper = unsafe { services_at(at) }
+        keeper.value.permission_answered(owner, player, node, Answer.of_byte(said[0]))
+        unsafe { _ = keeper.into_ptr() }
+    }
+
     // What a service's or layer's call that came back `routed` comes to in the call whose token
     // with the services at `at` is `token`, which `mark` counted as it began (CAL-1760,
     // CAL-1800): its status where it failed; else `ok`, its effects joined to this call's, after
@@ -7367,6 +7392,7 @@ impl HostV1 for CoreHost {
         var voter = state.value.bindings!.voter.copy()
         let selected = state.value.bindings!.permissions != none
         unsafe { _ = state.into_ptr() }
+        self.ask_answerer(ctx, player, node)
         if selected and voter == none { return STATUS_DENIED }
         var refused = STATUS_OK
         var subject: ProfileId? = none
@@ -12401,9 +12427,36 @@ impl HostV1 for CoreHost {
         return self.keep_ban_change(id, BanAction.Pardon(ban.revision), 0)
     }
 
+    fn permission_answers(mut self, ctx: CtxToken, on: bool) -> i32 {
+        _ = ctx
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        h.value.answer_permissions(token, on)
+        unsafe { _ = h.into_ptr() }
+        return STATUS_OK
+    }
+
+    fn permission_nodes(mut self, ctx: CtxToken, seen: u64, out: mut List<u8>) -> i32 {
+        _ = ctx
+        let (at, _) = self.services() else return STATUS_UNSUPPORTED
+        let h = unsafe { services_at(at) }
+        let (version, nodes) = h.value.registered_nodes(seen)
+        unsafe { _ = h.into_ptr() }
+        var m = JavaHashMap<String, Tag>()
+        m.insert("version", Tag.Long(i64.wrap(version)))
+        if let all = nodes {
+            var each = JavaHashMap<String, Tag>()
+            for (node, granted_to) in all { each.insert(node.copy(), Tag.Byte(i8.wrap(granted_to))) }
+            m.insert("nodes", Tag.Compound(each))
+        }
+        if let err(_) = Tag.Compound(m).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
+    }
+
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
         if self.permission_subject() != none { return STATUS_DENIED }
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        self.ask_answerer(ctx, player, node)
         let state = unsafe { state_at(self.state) }
         var voter = state.value.bindings!.voter.copy()
         let selected = state.value.bindings!.permissions != none

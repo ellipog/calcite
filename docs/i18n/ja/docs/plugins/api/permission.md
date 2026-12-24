@@ -104,3 +104,39 @@ int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const u
 | `nodes` | `bytes` | 権限ごとに 1 バイトの NBT compound。最大 4096 個。持っていれば 1、持っていなければ 0。 |
 
 成功時は 0 を返します。
+
+## permission_answers
+
+`player_set_permissions` で何も指定していない権限ノードについて、プレイヤーがそれを持つかをサーバーがプラグインに問い合わせるようにします。やめさせることもできます。問い合わせはターゲットが空の `provider` 種別の呼び出しです。入力は操作を表す `u32` の 0、プレイヤーのハンドルを表す `u64`、ノードの順で、出力は 1 バイトです。持っていれば 1、持っていなければ 0、意見がなければ 2 です。回答を待つのは global または server スコープでの他のプラグインのチェックだけで、リージョンでのチェックは待ちません。回答は、プラグインがそのプレイヤーについて `player_set_permissions` を呼び出すか、この関数を呼び出すまで保持されます。複数のプラグインが回答する場合は、最後にこれを呼び出したものに問い合わせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.23 | region, global, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `on` | `bool` | このプラグインに問い合わせるかどうか。 |
+
+成功時は 0 を返します。
+
+## permission_nodes
+
+プラグインが登録した権限ノードと、そのコマンドが必要とするノード。誰がそれを持つかを決めるプラグインのためのものです。NBT compound で、`version` はノードが増えるか減ると変わる long です。それが `seen` と違うときは `nodes` も入ります。これはノードごとに 1 バイトの compound で、値はその `PermissionDefault` です。どのプラグインも登録していないノードは `op_level_4` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.23 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `seen` | `u64` | プラグインがすでに持っているバージョン。なければ 0。 |
+
+結果: `bytes`. ノードを表す NBT compound。
