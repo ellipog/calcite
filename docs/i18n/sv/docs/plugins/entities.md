@@ -199,6 +199,9 @@ De här är för alla entiteter:
 | `zombify` | Gör en bybo till en zombiebybo. Svarar med dess `uuid`. | |
 | `trades` | Ändrar vad en bybo säljer. Svarar med `added`, hur många byten den fick. | `do`, som är `restock`, `demand` för att bara räkna om priserna, `add` eller `levels`, och `amount`, hur många byten av nivån eller hur många nivåer upp. `make` får en bybo eller en vandrande handlare som ingen har frågat än att skapa det den säljer nu, och `added` är hur många byten det blev. |
 | `memory` | Får hjärnan hos en mobb som har en att minnas något för gott, eller glömma det. | `name`, som `minecraft:home`, och `value` som sparade data har det, eller inget för att glömma. |
+| `trades` | Ändrar vad en bybo säljer. Svarar med `added`, hur många byten den fick. | `do`, som är `restock`, `demand` för att bara räkna om priserna, `add` eller `levels`, och `amount`, hur många byten av nivån eller hur många nivåer upp. |
+| `memory` | Får hjärnan hos en mobb som har en att minnas något, eller glömma det. | `name`, som `minecraft:home`, `value` som sparade data har det, eller inget för att glömma, och `ticks`, hur länge den minns det, för gott när det utelämnas. |
+| `combat` | Ändrar skadorna en spelare eller en mobb minns från striden den är i, som dödsmeddelandet görs av. | `reset`, 1 för att glömma alla, `entries`, de den ska ha i stället, och `add`, en till, var och en som `get_combat` har dem. |
 | `goals_out` | Tar bort mål från en mobb så länge den är inläst: de med ett `name`, de som tar en av `controls`, eller alla. | `name`, som `get_goals` har det, och `controls`: 1 röra sig, 2 titta, 4 hoppa och 8 vem den är ute efter, summerade. |
 | `goal` | Håller en plats bland en mobbs mål åt ett som pluginen kör själv. Så länge det vill köra (`wants`) och har sina kontroller får inget mål med ett högre `priority`-tal dem. | `id`, ett tal som pluginen väljer, `priority`, `controls` och `wants`. `gone` ger upp platsen. |
 
@@ -265,6 +268,7 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_path` | Vägen en mobb går, eller den den skulle hitta: `nodes`, en heltals-array med `x`, `y` och `z` för varje punkt, `next`, punkten den går mot, och `reached`, om den kommer ända fram. Tom när det inte finns någon. | `to` och `reach`, hur många block bort som är nära nog. |
 | `get_goals` | `goals`, en compound för varje mål en mobb har: `name`, eller `id` för ett av pluginens egna, `priority`, `controls` och `running`. | |
 | `get_memory` | `value`, det en mobbs hjärna minns under ett namn, utelämnat när det är inget. | `name`. |
+| `get_combat` | Striden en spelare eller en mobb är i. `entries` är skadorna, äldst först: `type`, en skadetyp, `cause` och `direct`, UUID:n för den som gjorde det och det som träffade, `amount`, `distance`, hur långt den hade fallit, och `fall`, vad den föll från: `generic`, `ladder`, `vines`, `weeping_vines`, `twisting_vines`, `scaffolding`, `other_climbable` eller `water`. `significant` är platsen för det värsta fallet bland dem, `hurting` och `fighting` om striden fortfarande pågår, och om den är mot någon, `duration`, hur många tickar den har varat, `last`, hur gammal den var vid senaste skadan, och `falling`, vad den skulle falla från nu. | `message`, för att även få det `message` döden skulle ha nu. |
 | `get_reward` | `experience`, det en mobb skulle släppa nu. En del av det dras varje gång. | |
 | `get_hangs` | 1, eller 0 om en tavla eller en ram skulle falla ner med detta ändrat. | `Facing` för en ram, `facing` eller `variant` för en tavla, så som de sparar dem. |
 | `get_viewers` | `viewers`, UUID:n för spelarna vars klienter har den, och `by_default`. | |
@@ -295,7 +299,7 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | För | Ord |
 | --- | --- |
 | Spelare | `ticks`, hur länge de har varit här. `exp_ticks`, hur länge tills de kan plocka upp erfarenhet igen. `affects_spawning`, 0 för att inget ska dyka upp för deras skull. `flying_fall_damage`, 1 för att fall ska skada dem även om de får flyga, -1 tills en plugin ställer in det. `floating_ticks`, hur länge de har hängt i luften, vilket de kopplas från för. Bara för läsning: `view_chunks`, det `view_distance` satte. |
-| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
+| Spelare, mobbar, rustningsställ | `collides`, 0 för att andra inte ska knuffa den. `most_no_damage_ticks`, det som `no_damage_ticks` börjar på efter ett slag, vanligen 20. `pose_locked` och `freeze_locked`, 1 för att hålla ställningen, eller hur frusen den är, som den är. Bara för ändring: `stance`, ställningens nummer. `exempt`, en lista med UUID:n som `collides` gäller tvärtom för. Bara för läsning: `slots`, vilka utrustningsplatser den kan använda just nu, hopräknade: huvudhand 1, andra handen 2, fötter 4, ben 8, bröst 16, huvud 32, kropp 64, sadel 128. |
 | Alla utom spelare | `ticks`, hur länge den har levt. `saved`, 0 för att hålla den utanför världens sparning. `no_physics`, 1 för att släppa den genom block. `incendiary`, om explosionen lämnar eld, utelämnat tills en plugin sätter det. `shot_from`, dispensern den kom ut ur, en int array på tre. |
 | Mobbar, rustningsställ | `most_air`, hur många tickar den kan hålla andan. `arrow_ticks` och `stinger_ticks`, hur länge tills nästa faller ut. `body_yaw`, vart kroppen är vänd. `uses_portals`, 0 för att hålla den borta från portaler. `riptiding`, om den snurrar som med vattenström, även en spelares. Bara för läsning: `forwards`, `sideways` och `upwards`, hur den styr. |
 | Mobbar | `aware`, 0 för att den inte ska göra något av sig själv, även om den fortfarande faller och kan knuffas. `aggressive`, om den ser redo ut att anfalla. `idle_ticks`, hur länge den inte har haft någon spelare i närheten, vilket till slut låter den försvinna. `burns_in_day`, om dagsljus bränner den. `raid_ticks_outside`, hur länge den har varit borta från sin räd. Bara för läsning: `stays_in_peaceful`. `floats`, `opens_doors` och `passes_doors`, om dess vägar går genom vatten, stängda dörrar och öppna dörrar. |
@@ -328,12 +332,13 @@ Ja eller nej är 1 eller 0. En annan entitet är sitt handtag i handlingen, elle
 | Endermän | `screaming` och `stared_at`. |
 | Ghaster, vexer | `charging`. |
 | Guardians | `moving`, och `beam_target`, vem strålen är riktad mot. |
-| Pigliner | `charging_crossbow` och `dancing`. |
+| Pigliner | `charging_crossbow` och `dancing`. `barter_items` och `loved_items`, listor med ID:n på föremål den byter för och är ute efter utöver spelets egna, som sparas med den. Bara för ändring: `dance_ticks`, hur länge den dansar från och med nu. |
 | Zombier | `drowning`, om den skakar medan den blir en drowned. |
 | Rädare | `celebrating`. |
 | Evokers, illusionister | `spell`: 0 ingen, 1 vexer, 2 käftar, 3 wololo, 4 försvinner, 5 blindhet. En evoker har `wololo` också, fåret den vill göra rött. |
 | Häxor | `drinking`, och `using_ticks`, hur länge tills drycken är tom. |
-| Withers | `head_0`, `head_1` och `head_2`, vem varje huvud är ute efter, det mittersta först. |
+| Withers | `head_0`, `head_1` och `head_2`, vem varje huvud är ute efter, det mittersta först. `boss_bar`, ett compound med dess bossmätare, som `raids` i en värld har den, med `add` och `remove` också. |
+| Enderdrakar | `podium`, blocket den cirklar kring och landar på, en int array på tre, 0, 0, 0 när ingen plugin har ändrat det. Bara för läsning: `parts`, en lista med `id`, `uuid`, `pos`, `width` och `height` för varje del av kroppen, och `gone`. |
 | Rustningsställ | `moves`, 0 för att hålla det där det är. `ticks_itself`, 0 för att inget ska hända med det. |
 | Föremål | `mob_pickup`, 0 för att hindra mobbar från att plocka upp det. |
 | Fallande block | `expires`, 0 för att låta det falla så länge det tar. |

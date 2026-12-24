@@ -1454,6 +1454,7 @@ Um jogador está prestes a tosquiar uma criatura. Cancelar deixa a criatura e a 
 | `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
 | `item` | `item` | não | A tesoura. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que a segura. |
+| `items` | `list:item` | sim | O que sai dela. |
 
 ## player_bed
 
@@ -3744,7 +3745,7 @@ Pergunta sobre uma pilha em um suporte de poções, para uma mistura que `brew_m
 | `pos` | `block_pos` | não | O suporte de poções. |
 | `mix` | `str` | não | O ID da mistura. Não responda pelas de outros plugins. |
 | `ingredient` | `bool` | não | Se está no espaço do ingrediente, e não em um das garrafas. |
-| `item` | `item` | não | A pilha. |
+| `item` | `item` | não | A pilha. Falta para um lugar sem garrafa, que um preparo que termina também enche se a mistura aceitar. Opcional. |
 | `takes` | `bool` | sim | Se a mistura a aceita. Começa como falso. |
 
 ## custom_click
@@ -3979,7 +3980,7 @@ Um jogador abriu ou fechou um livro de receitas, ou mudou se ele mostra só o qu
 
 ## compost
 
-Um item está prestes a entrar em uma composteira, de um jogador, um aldeão ou um funil. Cancelar deixa o item e a composteira como estão. O de um funil não pode ser cancelado, porque o item já saiu dele.
+Um item está prestes a entrar em uma composteira, de um jogador ou um funil. Cancelar deixa o item e a composteira como estão. O de um funil não pode ser cancelado, porque o item já saiu dele. O que um fazendeiro coloca não é avisado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3991,5 +3992,20 @@ Um item está prestes a entrar em uma composteira, de um jogador, um aldeão ou 
 | `pos` | `block_pos` | não | A composteira. |
 | `item` | `item` | não | O item. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador de quem vem. Opcional. |
-| `entity` | [`handle:entity`](README.md#handles) | não | O aldeão de quem vem. Opcional. |
 | `levels` | `i32` | sim | Quantas camadas acrescenta. Com 0 o item some e a composteira fica como está. |
+
+## dispenser_shear
+
+Um ejetor está prestes a tosquiar uma criatura à sua frente. Cancelar deixa a criatura e a tesoura como estão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O ejetor. |
+| `item` | `item` | não | A tesoura. |
+| `items` | `list:item` | sim | O que sai dela. |
