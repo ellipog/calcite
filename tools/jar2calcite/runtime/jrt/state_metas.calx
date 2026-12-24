@@ -1,0 +1,128 @@
+module jrt.state_metas
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{as_text_of, block_table, new_data}
+import jrt.block_states.{new_state, number_of, whole_tile}
+import jrt.classes.{CRAFT_META_SHIELD, ILLEGAL_ARGUMENT_EXCEPTION, NULL_POINTER_EXCEPTION}
+import jrt.enums_bukkit.{key_text}
+import jrt.game.{need}
+import jrt.item_meta.{keep, put_part}
+import jrt.item_tiles.{put_tile, tile_fields, tile_parts}
+import jrt.slots.{stack_of}
+import jrt.stack.{Stack, compound, int_in}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The block an item places, as its meta gives it to a plugin: the state of its block with all the block
+// entity will have, which is in no world, and the properties its block will have. A state is a copy. What a
+// plugin changes on it is the item's once the plugin gives the state back to the meta.
+
+const NO_BLOCK: str = "Cannot invoke \"net.minecraft.world.level.block.Block.defaultBlockState()\" because the return value of \"org.bukkit.craftbukkit.block.CraftBlockType.bukkitToMinecraft(org.bukkit.Material)\" is null"
+
+/// The block of an item with the ID `id`. A shield has what a banner has, one of the shield's color.
+fn block_of(s: Stack, is_shield: bool) -> String {
+    return if is_shield { "minecraft:{s.text_part("base_color") ?? "white"}_banner" } else { s.id.copy() }
+}
+
+/// The number of a block's own state, with those properties of `words` it has.
+fn state_with(vm: mut Vm, block: String, words: LinkedMap<String, Tag>) -> i32? {
+    let table = block_table(mut vm)
+    let b = table.value.find(block) else return none
+    var state = table.value.default[usize.wrap(b)]
+    for (name, value) in words {
+        let String(word) = value else continue
+        let spot = table.value.spot(b, name) else continue
+        let place = table.value.find_value(spot, word) else continue
+        state = table.value.with(state, spot, place)
+    }
+    return some(state)
+}
+
+//@ org/bukkit/inventory/meta/BlockStateMeta.hasBlockState()Z
+pub fn has_state(vm: Vm, this: Ref) -> bool ! Thrown {
+    let s = try stack_of(vm, this)
+    if vm.is_a(this, CRAFT_META_SHIELD) {
+        return s.has("base_color") or s.has("banner_patterns")
+    }
+    return tile_parts(s.id).any(|name| s.has(name))
+}
+
+//@ org/bukkit/inventory/meta/BlockStateMeta.clearBlockState()V
+pub fn clear_state(vm: mut Vm, this: Ref) ! Thrown {
+    var s = try stack_of(vm, this)
+    let names: List<str> = if vm.is_a(this, CRAFT_META_SHIELD) { ["base_color", "banner_patterns"] } else { tile_parts(s.id) }
+    for name in names {
+        s.reset(name)
+    }
+    keep(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/meta/BlockStateMeta.getBlockState()Lorg/bukkit/block/BlockState;
+pub fn get_state(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let s = try stack_of(vm, this)
+    let block = block_of(s, vm.is_a(this, CRAFT_META_SHIELD))
+    let state = state_with(mut vm, block, compound(s.part("block_state"))) ?? 0
+    let o = new_state(mut vm, state, tile_fields(s, block))
+    // It's in no world, but the place it was copied from is still there.
+    let data = compound(s.part("block_entity_data"))
+    for (at, name) in ["x", "y", "z"].enumerate() {
+        vm.put_i(o, at, int_in(data, name, 0))
+    }
+    return o
+}
+
+/// Takes a state of the same kind, so a chest takes a trapped chest's.
+//@ org/bukkit/inventory/meta/BlockStateMeta.setBlockState(Lorg/bukkit/block/BlockState;)V
+pub fn set_state(vm: mut Vm, this: Ref, state: Ref) ! Thrown {
+    try need(mut vm, state, "blockState must not be null")
+    var s = try stack_of(vm, this)
+    let is_shield = vm.is_a(this, CRAFT_META_SHIELD)
+    let number = try number_of(vm, state)
+    let block = block_table(mut vm).value.name_of(number)
+    let now = try get_state(mut vm, this)
+    if vm.class_at(state) != vm.class_at(now) {
+        let what = if is_shield { String() } else { " for {s.id.trim_prefix("minecraft:").to_upper_root()}" }
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Invalid blockState{what}")
+    }
+    if is_shield {
+        s.put("base_color", Tag.String(block.trim_prefix("minecraft:").trim_suffix("_banner")))
+    }
+    put_tile(mut s, block, try whole_tile(mut vm, state))
+    keep(mut vm, this, s)
+}
+
+//@ org/bukkit/inventory/meta/BlockDataMeta.hasBlockData()Z
+pub fn has_data(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try stack_of(vm, this)).has("block_state")
+}
+
+/// The data of the block `material` is, with those of the item's properties it has.
+//@ org/bukkit/inventory/meta/BlockDataMeta.getBlockData(Lorg/bukkit/Material;)Lorg/bukkit/block/data/BlockData;
+pub fn get_data(vm: mut Vm, this: Ref, material: Ref) -> Ref ! Thrown {
+    let words = compound((try stack_of(vm, this)).part("block_state"))
+    if material != NULL {
+        let block = try key_text(vm, material)
+        if let state = state_with(mut vm, block, words) {
+            return new_data(mut vm, state)
+        }
+    }
+    fail vm.raise(NULL_POINTER_EXCEPTION, NO_BLOCK)
+}
+
+//@ org/bukkit/inventory/meta/BlockDataMeta.setBlockData(Lorg/bukkit/block/data/BlockData;)V
+pub fn set_data(vm: mut Vm, this: Ref, data: Ref) ! Thrown {
+    if data == NULL {
+        try put_part(mut vm, this, "block_state", none)
+        return
+    }
+    var words: LinkedMap<String, Tag> = LinkedMap()
+    let shown = try as_text_of(mut vm, data, true)
+    let text = try vm.text(shown)
+    if let (_, given) = text.split_once("[") {
+        for one in given.trim_suffix("]").split(",") {
+            let (name, value) = one.split_once("=") else continue
+            words.insert(name, Tag.String(value))
+        }
+    }
+    try put_part(mut vm, this, "block_state", some(Tag.Compound(words)))
+}

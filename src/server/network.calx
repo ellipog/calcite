@@ -101,7 +101,7 @@ import plugin.host.{LentLive, LiveAct, LiveAnswer}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND}
 import plugin.host.{Fare, PacketFx}
 import plugin.live_recipes.{LiveRecipes, RecipeOp}
-import world.plugin_asks.{BLOCK_ASKS, ItemMove, MovePlace, MoveSaid, WorkAsk, WorkSaid, ask_bit}
+import world.plugin_asks.{BLOCK_ASKS, ItemMove, MovePlace, MoveSaid, WorkAsk, WorkSaid, ask_bit, who_tag}
 import world.smithing.{smithing_find}
 import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, sized, view_tag}
 import plugin.abi_v1.{Vec3 as AbiVec3}
@@ -205,7 +205,7 @@ import server.client_debug_info.{ClientDebugInfo}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
-import server.handoff.{HandedClaim, HandedPlayer, HandedServer, needs_configuring}
+import server.handoff.{HandedClaim, HandedPack, HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{cmd_plugin_recording, cmd_plugin_store_checking, local_chat_tag, local_whitelist_request, store_removing}
 import server.commands.{PluginAsk}
 import server.plugin_store.{HostPlugin, PluginState, StoreNames, host_plugin}
@@ -474,6 +474,7 @@ import plugin.abi_v1.{EVENT_HANGING_BREAK, EVENT_VEHICLE_DAMAGE}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{SPAWN_REASON_BREEDING, SPAWN_REASON_COMMAND, SPAWN_REASON_CONVERSION, SPAWN_REASON_NATURAL, SPAWN_REASON_OTHER, SPAWN_REASON_PLUGIN, SPAWN_REASON_SPAWNER, SPAWN_REASON_SPAWN_EGG}
 import world.entities.{entity_mob, entity_spot, entity_stand, mob_entity, stand_entity}
+import plugin.abi_v1.{EVENT_CHUNK_ENTITIES, EVENT_CHUNK_VIEW, EVENT_FLUID_CHANGE, EVENT_GAME_EVENT, EVENT_RULE_CHANGE, EVENT_TIME_SKIP}
 import plugin.abi_v1.{EVENT_BLOCK_DISPENSE, EVENT_CAULDRON_CHANGE, EVENT_PORTAL_CREATE, EVENT_SIGN_CHANGE, EVENT_SPONGE_ABSORB, EVENT_STRUCTURE_GROW, EVENT_TNT_PRIME, EVENT_BLOCK_BURN, EVENT_BLOCK_FADE, EVENT_BLOCK_FORM, EVENT_BLOCK_GROW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_SPREAD, EVENT_FLUID_FLOW}
 import world.ticks.{ScheduledTick}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
@@ -4453,9 +4454,11 @@ fn dispatch_work(dr: mut Driver, c: RuleCaller, here: u64, what: WorkAsk, pos: B
         WorkAsk.SpongeAbsorb => dispatch_in_level(mut dr, c, here, EVENT_SPONGE_ABSORB, pos, sent),
         WorkAsk.CauldronChange => dispatch_in_level(mut dr, c, here, EVENT_CAULDRON_CHANGE, pos, sent),
         WorkAsk.TntPrime => dispatch_in_level(mut dr, c, here, EVENT_TNT_PRIME, pos, sent),
+        WorkAsk.GameEvent => dispatch_in_level(mut dr, c, here, EVENT_GAME_EVENT, pos, sent),
+        WorkAsk.FluidChange => dispatch_in_level(mut dr, c, here, EVENT_FLUID_CHANGE, pos, sent),
     }
     let outcome = said else return WorkSaid { fields: asked }
-    for name in ["burn_time", "consume", "ticks", "result", "power", "state", "states", "item", "velocity"] {
+    for name in ["burn_time", "consume", "ticks", "result", "power", "state", "states", "item", "velocity", "radius"] {
         if not outcome.changed(name) { continue }
         if let now = outcome.field(name) { asked.insert(String(name), now.copy()) }
     }
@@ -11037,6 +11040,9 @@ pub struct Network {
     // Whether players get the pack made of the plugins' assets: from the listener of
     // `plugin_pack_settings`, or from the game's own port without them.
     plugin_assets_offered: bool = false
+    // Whether it's settled if there's such a pack and which, so what a player a hot restart kept has can be
+    // held against it.
+    plugin_pack_decided: bool = false
     plugin_pack_settings: PluginPackSettings? = none
     plugin_pack_listener: PluginPackListener? = none
     // Whether it's stopped for a restart, and the packs plugins publish that it was last told of, by
@@ -11087,6 +11093,11 @@ pub struct Network {
     hiding_due: bool = false
     // What plugins are told of it at the end of the tick: whose client, what of, and whether it's hidden.
     hidings_told: List<(u64, (i64, i64), bool)> = []
+    // And of the chunks a client was sent or left behind: whose, by their handle, whether it was sent,
+    // which level's, and which (CAL-2839).
+    views_told: List<(u64, bool, usize, ChunkPos)> = []
+    // And of the chunks whose entities came into their level.
+    entities_came: List<(usize, i64)> = []
     kept_away: Everyone = Everyone()
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
@@ -12491,6 +12502,33 @@ struct Carried {
     // In the new process, the advancements of a player it carries on, read as their chunks load,
     // which their join takes, and what reading them logged.
     advancements: (PlayerAdvancements, List<Entry>)? = none
+    // The pack made of the plugins' assets the client was last told to get, which it keeps over a hot
+    // restart, and through a configuration. In the new process, whether that's yet to be held against
+    // the one offered here, `settle_kept_pack` (CAL-3091).
+    pack: HandedPack? = none
+    pack_unsettled: bool = false
+    // Whether it was the server before that told it to get that one, which it may have had no time to.
+    pack_kept: bool = false
+}
+
+// Takes what `con`'s client says of the pack `pack`, where that's the one made of the plugins' assets it
+// was told to get. True where it's to be told once more: the server before told it to and it failed, as the
+// restart cuts a download off, or moves the pack to another address (CAL-3091).
+fn plugin_pack_answered(con: mut Connection, pack: Uuid, action: ResourcePackAction) -> bool {
+    let had = con.carried.pack.copy() else return false
+    if had.id != pack or not action.is_terminal() or action == ResourcePackAction.Declined { return false }
+    let loaded = action == ResourcePackAction.SuccessfullyLoaded
+    // Without it, a hot restart offers it again.
+    con.carried.pack = if loaded { some(HandedPack { id: had.id, hash: had.hash.copy(), loaded: true }) } else { none }
+    return con.carried.pack_kept and not loaded and not had.loaded
+}
+
+// What a client that's on its way to configuration says of a pack, before it says it's there: it says so
+// once, so it isn't dropped with what else it sent from the world it leaves.
+fn leaving_pack_answered(con: mut Connection, r: mut Reader) {
+    if r.peek_varint() != some(ServerboundResourcePack.id(State.Play)) { return }
+    let ok(_) = r.varint() else return
+    if let ok(said) = ServerboundResourcePack.read(mut r) { _ = plugin_pack_answered(mut con, said.pack, said.action) }
 }
 
 // Like 26.3, make one server key off the network thread and use Link for replay.
@@ -14217,7 +14255,7 @@ impl Network {
                     some(l) => String(l.code()),
                     none => String(),
                 }
-                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
+                players.push(HandedPlayer { claim: self.handed_claim(con), handshake: con.hooks.handshake.copy(), client_protocol: con.hooks.client_protocol, pack: con.carried.pack.copy(), pack_known: true, socket: fd, unsent: unsent, decoder: con.codec.handed(), encoder: encoder, accepted: con.accepted, transferred: con.transferred, waived: con.waived, profile: profile, information: con.information.copy(), keep_alive_challenge: con.keep_alive_time, keep_alive_age: ms - con.keep_alive_time, keep_alive_pending: con.keep_alive_pending, latency: con.latency, times_sent: con.times_sent, times_read: con.times_read, entity_id: con.player.entity_id, joined: con.player.joined, tick_count: con.player.tick_count, teleport_id: con.player.teleport_id, awaiting: con.player.awaiting, awaiting_time: con.player.awaiting_time, awaiting_x: con.player.awaiting_x, awaiting_y: con.player.awaiting_y, awaiting_z: con.player.awaiting_z, ack: con.player.ack, kept_entities: con.player.kept_entities.copy(), container_counter: con.player.container_counter, menu_state: con.player.menu_state, asked: con.player.asked, action_age: ms - con.player.last_action, sender: con.player.sender.handed(), session: con.player.session.copy(), chain: con.player.chain.handed(), last_seen: con.player.last_seen.handed(), signatures: con.player.signatures.handed(), next_chat_index: con.player.next_chat_index, entities: entities, bars: con.carried.bars.copy(), cooldowns: con.player.cooldowns.handed(), secure: con.carried.secure ?? con.carried.told_secure, digging: con.player.digging, load_timer: con.player.load_timer, waiting_for_respawn: con.player.waiting_for_respawn, peer: peer_text(con.peer), locale_override: override_code })
             }
             self.put_conn(slot, con)
         }
@@ -14720,6 +14758,8 @@ impl Network {
             // A connection kept what it was told of secure chat as it logged in.
             con.carried.secure = some(p.secure)
             con.waived = p.waived
+            con.carried.pack = p.pack.copy()
+            con.carried.pack_unsettled = p.pack_known
             // Where their client connected, which plugins read and a restart by transfer sends them
             // back to (CAL-2821).
             if let said = p.handshake {
@@ -14993,6 +15033,8 @@ impl Network {
     // then this one offered, as configuration offers it, required or not.
     fn repack(mut self, con: mut Connection) {
         self.send(mut con, ClientboundResourcePackPop { pack: none }, State.Play)
+        // The one made of the plugins' assets went with it, so it's offered again (CAL-3091).
+        con.carried.pack = none
         var push: ClientboundResourcePackPush? = none
         if let pack = self.configuration.pack {
             push = some(ClientboundResourcePackPush { pack: pack.id, url: pack.url.copy(), hash: pack.hash.copy(), required: pack.required, prompt: pack.prompt.copy() })
@@ -16161,7 +16203,7 @@ impl Network {
         if let r = self.world.registries.copy() {
             if let c = r.value.find(String("world_clock")) {
                 if let id = r.value.synced[c].id(Identifier { namespace: "minecraft", path: "overworld" }) {
-                    _ = self.move_to_marker(id, Identifier { namespace: "minecraft", path: "noon" })
+                    _ = self.move_to_marker(id, Identifier { namespace: "minecraft", path: "noon" }, none)
                 }
             }
         }
@@ -20988,6 +21030,7 @@ impl Network {
         self.profiler.parts()
         self.sync_ranks()
         self.sync_hiding()
+        self.tell_chunks()
         self.dispatch_all()
         self.flush_by_joining()
         self.profiler.part(STEP_FLUSH)
@@ -32477,7 +32520,7 @@ impl Network {
         if d < self.entities.len() {
             if let cx_eb_22469 = self.entities[d] {
                 let es = cx_eb_22469.value else panic("empty es")
-                if es.list.len() > 0 {
+                if es.list.len() > 0 or es.list.remembers_gone() {
                     // The entities a player's behind, `tryGetPlayer`, as what makes game events, so a
                     // shrieker hears a sensor's clicking they made (CAL-710).
                     var steering = List<Follower>()
@@ -35554,18 +35597,22 @@ impl Network {
                         con.keep_alive_pending = false
                         con.tasks = [Task.SynchronizeRegistries, Task.ResumePlay]
                         self.next_task(mut con)
+                    } else {
+                        leaving_pack_answered(mut con, mut r)
                     }
                     return true
                 }
                 // A connection a hot restart asked back to configuration takes only its client's
                 // word that it's gone, then configures as a login does; what came before is from
-                // a world it's left, and dropped (CAL-909).
+                // a world it's left, and dropped (CAL-909), but for what it says of its packs.
                 if con.carried.reconfiguring {
                     con.received += 1
                     if r.peek_varint() == some(ServerboundConfigurationAcknowledged.id(State.Play)) {
                         con.carried.reconfiguring = false
                         con.phase = Phase.Configuration
                         self.configure(mut con, now)
+                    } else {
+                        leaving_pack_answered(mut con, mut r)
                     }
                     return true
                 }
@@ -37486,7 +37533,12 @@ impl Network {
                 return true
             },
             ConfigurationIn.ResourcePack(r) => {
+                // The pack made of the plugins' assets, which it was told to get before it came back here,
+                // is never required, nor what this waits for.
+                let plugins = if let pack = con.carried.pack { pack.id == r.pack } else { false }
+                _ = plugin_pack_answered(mut con, r.pack, r.action)
                 self.resource_pack_status(mut con, r.pack, r.action, PROTOCOL_STATE_CONFIGURATION)
+                if plugins { return true }
                 var required = false
                 if let pack = self.configuration.pack {
                     required = pack.required
@@ -37608,6 +37660,7 @@ impl Network {
             }
         }
         self.plugin_assets_offered = true
+        self.plugin_pack_decided = true
         self.refresh_plugin_resource_pack(first: true)
     }
 
@@ -37676,7 +37729,10 @@ impl Network {
         }
         let before = if let old = self.plugin_asset_pack { old.hash.copy() } else { String() }
         let after = if let pack = next { pack.hash.copy() } else { String() }
-        if before == after { return }
+        if before == after {
+            self.settle_kept_packs()
+            return
+        }
         if let pack = next {
             if self.link.replaying() {
                 if let publication = self.link.replay_pack_publication() {
@@ -37725,7 +37781,8 @@ impl Network {
         } else { none }
         self.plugin_asset_pack = next
         // Who's in play as the server starts was kept through a hot restart, and has the pack from the
-        // server before. Sent again, it has their game load every texture anew (CAL-3091).
+        // server before. A build from before CAL-3091 doesn't say which that is: it's taken as this one
+        // where they'd find it at the same address.
         let based = if let d = self.driver.value { d.host.has_pack_base() } else { false }
         let kept_have_it = first and here and not based
         for slot in self.by_joining() {
@@ -37733,17 +37790,64 @@ impl Network {
             if not con.gone and not con.closing {
                 if con.registry_configuring {
                     if con.pending_plugin_pack == none { con.pending_plugin_pack = some(PluginPackUpdate { previous: previous }) }
-                } else if con.phase == Phase.Play and not kept_have_it {
-                    self.update_plugin_resource_pack(mut con, previous)
+                } else if con.phase == Phase.Play and not con.carried.reconfiguring {
+                    // One asked back to configuration by the restart gets it as it joins again.
+                    if con.carried.pack_unsettled {
+                        self.settle_kept_pack(mut con)
+                    } else if not kept_have_it {
+                        self.update_plugin_resource_pack(mut con, previous)
+                    }
                 }
             }
             self.put_conn(slot, con)
         }
     }
 
+    /// Offers players no pack made of the plugins' assets, as the owner has that off: those a hot restart
+    /// kept let go of the one they have.
+    pub fn offer_no_plugin_assets(mut self) {
+        self.plugin_pack_decided = true
+        self.settle_kept_packs()
+    }
+
+    fn settle_kept_packs(mut self) {
+        for slot in self.by_joining() {
+            var con = self.take_conn(slot) else continue
+            if con.carried.pack_unsettled and con.phase == Phase.Play and not con.carried.reconfiguring and not con.gone and not con.closing {
+                self.settle_kept_pack(mut con)
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
+    // `con`'s client was kept through a hot restart with the pack it has: it's sent the one offered here
+    // only where that's another, as its game loads every texture anew for each. Where it's the same one,
+    // it has it by the ID the server before gave it, so what it says of that ID counts here, and the
+    // blocks and entities with a model of their own show it again if it has loaded (CAL-3091).
+    fn settle_kept_pack(mut self, con: mut Connection) {
+        con.carried.pack_unsettled = false
+        let had = con.carried.pack.copy() else {
+            self.push_plugin_resource_pack(mut con)
+            return
+        }
+        // It may yet decline the one it has, which isn't the one this server may require.
+        if self.plugin_asset_epoch == 0 { self.plugin_asset_epoch = 1 }
+        let same = if let pack = self.plugin_asset_pack { pack.hash == had.hash } else { false }
+        if not same {
+            self.update_plugin_resource_pack(mut con, none)
+        } else {
+            con.carried.pack_kept = true
+            if self.display_models.is_empty() { return }
+            con.type_displays.offer = some(had.id)
+            if had.loaded { self.load_type_displays(mut con) }
+        }
+    }
+
     fn update_plugin_resource_pack(mut self, con: mut Connection, previous: Uuid?) {
         self.clear_type_displays(mut con)
-        if let id = previous {
+        // The one it has, which may have the ID a server before gave it.
+        let had = if let pack = con.carried.pack.take() { some(pack.id) } else { previous }
+        if let id = had {
             self.send(mut con, ClientboundResourcePackPop { pack: some(id) }, State.Play)
         }
         self.push_plugin_resource_pack(mut con)
@@ -37755,6 +37859,8 @@ impl Network {
         let url = self.plugin_asset_url(con, pack.hash) else return
         let id = self.plugin_asset_offer ?? plugin_pack_id()
         if not self.display_models.is_empty() { con.type_displays.offer = some(id) }
+        con.carried.pack = some(HandedPack { id: id, hash: pack.hash.copy(), loaded: false })
+        con.carried.pack_kept = false
         let push = ClientboundResourcePackPush { pack: id, url: url, hash: pack.hash.copy(), required: false, prompt: none }
         self.send(mut con, push, State.Play)
     }
@@ -39756,7 +39862,7 @@ impl Network {
         for (what, event) in [(WorkAsk.FurnaceBurn, EVENT_FURNACE_BURN), (WorkAsk.FurnaceStart, EVENT_FURNACE_START), (WorkAsk.FurnaceSmelt, EVENT_FURNACE_SMELT), (WorkAsk.BrewFuel, EVENT_BREW_FUEL)] {
             if self.plugins_listen(event) { works |= ask_bit(what) }
         }
-        for (what, event) in [(WorkAsk.BlockIgnite, EVENT_BLOCK_IGNITE), (WorkAsk.BlockBurn, EVENT_BLOCK_BURN), (WorkAsk.BlockSpread, EVENT_BLOCK_SPREAD), (WorkAsk.BlockForm, EVENT_BLOCK_FORM), (WorkAsk.BlockFade, EVENT_BLOCK_FADE), (WorkAsk.BlockGrow, EVENT_BLOCK_GROW), (WorkAsk.FluidFlow, EVENT_FLUID_FLOW), (WorkAsk.StructureGrow, EVENT_STRUCTURE_GROW), (WorkAsk.BlockDispense, EVENT_BLOCK_DISPENSE), (WorkAsk.PortalCreate, EVENT_PORTAL_CREATE), (WorkAsk.SpongeAbsorb, EVENT_SPONGE_ABSORB), (WorkAsk.CauldronChange, EVENT_CAULDRON_CHANGE), (WorkAsk.TntPrime, EVENT_TNT_PRIME)] {
+        for (what, event) in [(WorkAsk.BlockIgnite, EVENT_BLOCK_IGNITE), (WorkAsk.BlockBurn, EVENT_BLOCK_BURN), (WorkAsk.BlockSpread, EVENT_BLOCK_SPREAD), (WorkAsk.BlockForm, EVENT_BLOCK_FORM), (WorkAsk.BlockFade, EVENT_BLOCK_FADE), (WorkAsk.BlockGrow, EVENT_BLOCK_GROW), (WorkAsk.FluidFlow, EVENT_FLUID_FLOW), (WorkAsk.StructureGrow, EVENT_STRUCTURE_GROW), (WorkAsk.BlockDispense, EVENT_BLOCK_DISPENSE), (WorkAsk.PortalCreate, EVENT_PORTAL_CREATE), (WorkAsk.SpongeAbsorb, EVENT_SPONGE_ABSORB), (WorkAsk.CauldronChange, EVENT_CAULDRON_CHANGE), (WorkAsk.TntPrime, EVENT_TNT_PRIME), (WorkAsk.GameEvent, EVENT_GAME_EVENT), (WorkAsk.FluidChange, EVENT_FLUID_CHANGE)] {
             if self.plugins_listen(event) { works |= ask_bit(what) }
         }
         for level in mut self.levels {
@@ -43679,6 +43785,9 @@ impl Network {
         self.send(mut con, login, State.Play)
         if let update = con.pending_plugin_pack.take() {
             self.update_plugin_resource_pack(mut con, update.previous)
+        } else if let pack = con.carried.pack.copy() {
+            // It may have loaded as they configured.
+            if pack.loaded and con.type_displays.offer == some(pack.id) { self.load_type_displays(mut con) }
         }
         self.close_menu(mut con)
         let attributes = own_attributes(con, con.player.attributes.syncable())
@@ -44211,7 +44320,23 @@ impl Network {
         fields.insert(String("was_raining"), Tag.Byte(if old.raining { 1 } else { 0 }))
         fields.insert(String("was_thundering"), Tag.Byte(if old.thundering { 1 } else { 0 }))
         fields.insert(String("cause"), Tag.Int(by))
-        let ok(input) = frame_event(fields) else return some(proposed)
+        let outcome = self.ask_server(EVENT_WEATHER_CHANGE, fields) else return some(proposed)
+        if outcome.cancelled { return none }
+        var weather = proposed
+        if let field = outcome.field("raining") { weather.raining = field.number_bool() ?? weather.raining }
+        if let field = outcome.field("thundering") { weather.thundering = field.number_bool() ?? weather.thundering }
+        if timed_clear and (weather.raining or weather.thundering) {
+            let (raining, thundering) = (weather.raining, weather.thundering)
+            weather.set_parameters(0, proposed.clear_weather_time, raining, thundering)
+        }
+        return some(weather)
+    }
+
+    // Asks plugins of `event` between what the levels do themselves, with the whole server at hand
+    // for those that may read it. None where nobody could be asked.
+    fn ask_server(mut self, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome? {
+        if not self.plugins_listen(event) { return none }
+        let ok(input) = frame_event(fields) else return none
         let worlds = Shared(self.plugin_worlds())
         let whole = self.lend_whole()
         var drawn: EntityDraws? = none
@@ -44222,21 +44347,122 @@ impl Network {
             if let loan = whole { bind_whole(mut driver.host, loan) }
             let client = driver.host.client
             driver.host.client = 0
-            outcome = driver.host.dispatch_fields(EVENT_WEATHER_CHANGE, SCOPE_GLOBAL, input)
+            outcome = driver.host.dispatch_fields(event, SCOPE_GLOBAL, input)
             driver.host.client = client
             if whole != none { drawn = unbind_whole(mut driver.host) }
             driver.host.bindings.worlds = previous
         }
         self.give_back_draws(drawn)
+        return some(outcome)
+    }
+
+    // What plugins leave of the game rule `name` going from `was` to `value`, as whoever runs in the
+    // level `d` has it; none where they keep it as it is.
+    fn choose_rule(mut self, d: usize, name: String, was: i32, value: i32, reason: str, who: (i64, i64)?) -> i32? {
+        if not self.plugins_listen(EVENT_RULE_CHANGE) { return some(value) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("rule"), Tag.Str(name.copy()))
+        fields.insert(String("was"), Tag.Int(was))
+        fields.insert(String("value"), Tag.Int(value))
+        fields.insert(String("reason"), Tag.Str(String(reason)))
+        if let by = who { fields.insert(String("actor"), who_tag(by)) }
+        let outcome = self.ask_server(EVENT_RULE_CHANGE, fields) else return some(value)
         if outcome.cancelled { return none }
-        var weather = proposed
-        if let field = outcome.field("raining") { weather.raining = field.number_bool() ?? weather.raining }
-        if let field = outcome.field("thundering") { weather.thundering = field.number_bool() ?? weather.thundering }
-        if timed_clear and (weather.raining or weather.thundering) {
-            let (raining, thundering) = (weather.raining, weather.thundering)
-            weather.set_parameters(0, proposed.clear_weather_time, raining, thundering)
+        let field = outcome.field("value") else return some(value)
+        let Tag.Int(now) = field else return some(value)
+        // Nothing the rule can't be: a number out of its range, or a switch that's neither.
+        if rule_is_number(name.copy()) == some(false) { return some(if now != 0 { 1 } else { 0 }) }
+        let (low, high) = rule_range(name.copy()) else return some(now)
+        return some(now.max(low).min(high))
+    }
+
+    // How many ticks plugins let the clock `name` jump from `total`, where it's to jump `amount`, as
+    // whoever runs in the level `d` has it; none where they keep it as it is.
+    fn choose_skip(mut self, d: usize, name: String, total: i64, amount: i64, reason: str) -> i64? {
+        if not self.plugins_listen(EVENT_TIME_SKIP) { return some(amount) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("clock"), Tag.Str(name.copy()))
+        fields.insert(String("reason"), Tag.Str(String(reason)))
+        fields.insert(String("time"), Tag.Long(total))
+        fields.insert(String("amount"), Tag.Long(amount))
+        let outcome = self.ask_server(EVENT_TIME_SKIP, fields) else return some(amount)
+        if outcome.cancelled { return none }
+        let field = outcome.field("amount") else return some(amount)
+        return if let Tag.Long(now) = field { some(now) } else { some(amount) }
+    }
+
+    // Who runs a command, by their UUID: the player or the entity it runs as.
+    fn source_who(self, source: Source) -> (i64, i64)? {
+        if source.entity != none {
+            let id = self.source_player_id(source) else return none
+            return some((id.most, id.least))
         }
-        return some(weather)
+        let (d, id) = source.other else return none
+        if d >= self.entities.len() { return none }
+        if let bx = self.entities[d] { if let es = bx.value { return es.list.uuid_of(id) } }
+        return none
+    }
+
+    // At the end of a tick, plugins hear of the chunks whose entities came in it, and of those the
+    // players were sent or left behind (CAL-2839).
+    fn tell_chunks(mut self) {
+        if not self.entities_came.is_empty() {
+            let came = self.entities_came.copy()
+            self.entities_came.clear()
+            for (d, k) in came { self.tell_chunk_entities(d, k, true) }
+        }
+        if self.views_told.is_empty() { return }
+        let seen = self.views_told.copy()
+        self.views_told.clear()
+        if not self.plugins_listen(EVENT_CHUNK_VIEW) { return }
+        var at = 0usize
+        while at < seen.len() {
+            let (raw, sent, d, _) = seen[at]
+            var places = List<i32>()
+            while at < seen.len() and seen[at].0 == raw and seen[at].1 == sent and seen[at].2 == d {
+                let c = seen[at].3
+                places.push(c.x)
+                places.push(c.z)
+                at += 1
+            }
+            let slot = self.plugin_slot(raw) else continue
+            var con = self.take_conn(slot) else continue
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("sent"), Tag.Byte(if sent { 1 } else { 0 }))
+            var chunks = JavaHashMap<String, Tag>()
+            chunks.insert(String("chunks"), Tag.IntArray(places))
+            fields.insert(String("chunks"), Tag.Compound(chunks))
+            _ = self.client_player_event(mut con, EVENT_CHUNK_VIEW, fields)
+            self.put_conn(slot, con)
+        }
+    }
+
+    // Tells plugins of the entities in the chunk at `k` of the level `d`, which came or are about to
+    // go with it. One that went before anyone heard it came is told of neither way.
+    fn tell_chunk_entities(mut self, d: usize, k: i64, loaded: bool) {
+        if not loaded and not self.entities_came.is_empty() {
+            let before = self.entities_came.len()
+            self.entities_came.retain(|one| one != (d, k))
+            if self.entities_came.len() != before { return }
+        }
+        if not self.plugins_listen(EVENT_CHUNK_ENTITIES) { return }
+        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+        var handles = List<Tag>()
+        if let bx = self.entities[d] {
+            let es = bx.value else return
+            if es.saved_all or es.loads.get(k) != some(true) { return }
+            for id in es.list.in_chunk(pos) { if id >= 0 { handles.push(Tag.Long(i64.wrap(mob_handle(id)))) } }
+        } else { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("x"), Tag.Int(pos.x))
+        fields.insert(String("z"), Tag.Int(pos.z))
+        fields.insert(String("loaded"), Tag.Byte(if loaded { 1 } else { 0 }))
+        fields.insert(String("entities"), Tag.List(handles))
+        _ = self.ask_server(EVENT_CHUNK_ENTITIES, fields)
     }
 
     fn advance_dimension_weather(mut self, d: usize, local: bool) -> List<WeatherEvent> {
@@ -44311,9 +44537,11 @@ impl Network {
                     }
                 },
                 WorldChange.Rule(name, value) => {
-                    if self.world.game_rules.value_of(name.copy()) == some(value) { continue }
-                    self.world.game_rules.set(name.copy(), value)
-                    self.rule_changed(name.copy(), value)
+                    let was = self.world.game_rules.value_of(name.copy()) ?? 0
+                    if was == value { continue }
+                    let chosen = self.choose_rule(d, name, was, value, "plugin", none) else continue
+                    self.world.game_rules.set(name.copy(), chosen)
+                    self.rule_changed(name.copy(), chosen)
                 },
                 WorldChange.Spawn(at, yaw, pitch) => {
                     let spawn = Spawn { dimension: self.world.dims[d].id.copy(), pos: BlockPos { x: at.0, y: at.1, z: at.2 }, yaw: wrap_degrees(yaw), pitch: clamp_f32(pitch, -90.0, 90.0) }
@@ -44394,7 +44622,11 @@ impl Network {
         let clock = self.world.dims[d].default_clock else return
         var clocks = self.clocks_in(d)
         let i = clocks.index_of(clock) else return
-        clocks.clocks[i].total_ticks = ticks
+        let total = clocks.clocks[i].total_ticks
+        if total != ticks {
+            let amount = self.choose_skip(d, clocks.clocks[i].name.to_string(), total, ticks - total, "plugin") else return
+            clocks.clocks[i].total_ticks = (total + amount).max(0)
+        }
         clocks.clocks[i].partial_tick = 0.0f32
         clocks.dirty = true
         let update = clocks.update_at(i, self.world.advance_time)
@@ -48951,7 +49183,11 @@ impl Network {
         // `TextFilter.join`, before the login's sent (CAL-506).
         self.filter_join(mut con, profile)
         self.send(mut con, login, State.Play)
-        if not self.hot.adopting { self.push_plugin_resource_pack(mut con) }
+        if con.carried.pack_unsettled {
+            if not self.hot.adopting and self.plugin_pack_decided { self.settle_kept_pack(mut con) }
+        } else if not self.hot.adopting {
+            self.push_plugin_resource_pack(mut con)
+        }
         let difficulty = self.difficulty_in(con.player.dim)
         let locked = self.difficulty_locked()
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
@@ -54395,15 +54631,22 @@ impl Network {
                     slots.passenger_depth = es.list.passenger_depth(es.list.vehicle_of(owner))
                     // Another viewer or a pair of shears can change the mount between clicks.
                     if open.opening.mount != none {
-                        if let (_, _, contents, mount) = es.list.mount_items(owner, some(open.opening.mount_made)) {
-                            slots.container = contents
+                        if let (_, made, contents, mount) = es.list.mount_items(owner) {
+                            // Once its chest's slots were made again, only what it wears is still its own.
+                            slots.container = if made == open.opening.mount_made { contents } else { [contents[0].copy(), contents[1].copy()] }
                             slots.mount = some(mount)
                         }
                     }
                 }
             }
             // Keep the player's slot numbers after a vehicle breaks and until the menu closes (CAL-530).
-            while slots.container.len() < open.opening.slots() { slots.container.push(none) }
+            // Its container was emptied then. A menu on a mount keeps the chest's slots it opened on, with
+            // what was in them, when they're made again or the mount goes. What a mount that goes to
+            // another dimension wore goes with it, `Mob.removeAfterChangingDimensions` (CAL-3111).
+            while slots.container.len() < open.opening.slots() {
+                let n = slots.container.len()
+                slots.container.push(if open.opening.mount == none or n < 2 { none } else { open.menu.last_seen(n) })
+            }
         }
         // A merchant's offers, as it has them now, and its menu's picked trade and active offer.
         if let trader = open.opening.trader {
@@ -59023,6 +59266,7 @@ impl Network {
             // One their client kept across a hot restart is as it was saved: it isn't sent again
             // as it loads here (CAL-909).
             if con.carried.kept.remove(k) {
+                self.type_display_chunk(mut con, ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
                 continue
             }
             con.player.sender.ready_again(ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) })
@@ -59225,6 +59469,7 @@ impl Network {
         }
         if (sent or (near and not pending)) and alive {
             self.send(mut con, ClientboundForgetLevelChunk { pos: c }, State.Play)
+            if self.hooks.has(EVENT_CHUNK_VIEW) { self.views_told.push((plugin_player(con), false, d, c)) }
         }
     }
 
@@ -98583,6 +98828,7 @@ impl Network {
             }
             self.put_entities(d, after)
             self.levels[d].entities_loaded(k, true)
+            if self.hooks.has(EVENT_CHUNK_ENTITIES) { self.entities_came.push((d, k)) }
             came.push(k)
         }
         return came
@@ -98695,6 +98941,7 @@ impl Network {
     // items gone from the level, `unloadEntity`, and from those who saw them, as their trackers
     // go, and the kept let go of; `false` if it can't be saved yet.
     fn unload_entity_chunk_collect(mut self, d: usize, k: i64, to_ask: mut List<ChunkPos>) -> bool {
+        if self.hooks.has(EVENT_CHUNK_ENTITIES) { self.tell_chunk_entities(d, k, false) }
         let ids = self.store_entity_chunk_collect(d, k, mut to_ask, true) else return false
         var es = self.take_entities(d)
         for id in ids {
@@ -109987,7 +110234,7 @@ impl Network {
         }
         if self.world.advance_time {
             if let clock = self.world.dims[d].default_clock {
-                _ = self.move_to_marker(clock, Identifier { namespace: "minecraft", path: "wake_up_from_sleep" })
+                _ = self.move_to_marker(clock, Identifier { namespace: "minecraft", path: "wake_up_from_sleep" }, some((d, "sleep")))
             }
         }
         // `wakeUpAllPlayers`: none counted asleep, then each who is woken.
@@ -110017,7 +110264,8 @@ impl Network {
     // `moveToTimeMarker` of the clock `id` to the marker `marker` (CAL-165, D574): none moved
     // where it has no marker of that name, 0, or where it's there already, 1; else moved to it,
     // 2. The clock's then sent to every player, saved and read again, `modifyClock`, any way.
-    fn move_to_marker(mut self, id: i32, marker: Identifier) -> i32 {
+    // Plugins are asked first, where `told` says for which level and why it moves.
+    fn move_to_marker(mut self, id: i32, marker: Identifier, told: (usize, str)?) -> i32 {
         let i = self.world.clocks.index_of(id) else return 0
         let total = self.world.clocks.clocks[i].total_ticks
         var found: (bool, i64)? = none
@@ -110031,8 +110279,12 @@ impl Network {
             if at {
                 result = 1
             } else {
-                self.world.clocks.clocks[i].total_ticks = to
-                self.world.clocks.clocks[i].partial_tick = 0.0f32
+                let name = self.world.clocks.clocks[i].name.to_string()
+                let amount = if let (d, reason) = told { self.choose_skip(d, name, total, to - total, reason) } else { some(to - total) }
+                if let ticks = amount {
+                    self.world.clocks.clocks[i].total_ticks = (total + ticks).max(0)
+                    self.world.clocks.clocks[i].partial_tick = 0.0f32
+                }
                 result = 2
             }
         }
@@ -115791,9 +116043,13 @@ impl Network {
             let v = value else continue
             let shown = rule_shown(number ?? false, v)
             if rule_enabled(name.copy(), self.world_features() & MINECART_IMPROVEMENTS != 0) {
-                self.world.game_rules.set(name.copy(), v)
-                self.rule_changed(name.copy(), v)
-                self.rule_told(mut con, name.copy(), v != 0)
+                let id = player_id(con)
+                let was = self.world.game_rules.value_of(name.copy()) ?? v
+                let asked = if v == was { some(v) } else { self.choose_rule(con.player.dim, name, was, v, "screen", some((id.most, id.least))) }
+                let chosen = asked else continue
+                self.world.game_rules.set(name.copy(), chosen)
+                self.rule_changed(name.copy(), chosen)
+                self.rule_told(mut con, name.copy(), chosen != 0)
             } else {
                 self.logs.push(Entry.warn("Tried to set invalid game rule 'minecraft:{name}' to value '{shown}'"))
             }
@@ -120345,6 +120601,9 @@ impl Network {
             self.send(mut con, ClientboundChunkBatchFinished { batch_size: i32.wrap(size) }, State.Play)
             at += size
         }
+        if self.hooks.has(EVENT_CHUNK_VIEW) {
+            for c in batch { self.views_told.push((plugin_player(con), true, d, c)) }
+        }
     }
 
     // Whether a player other than the one being sent chunks, who's taken out of the connections,
@@ -120539,7 +120798,12 @@ impl Network {
             // `handleResourcePackResponse` in play (CAL-505): a pack declined where the server
             // requires it ends the connection, as in configuration.
             PlayIn.ResourcePack(r) => {
+                let again = plugin_pack_answered(mut con, r.pack, r.action)
                 self.resource_pack_status(mut con, r.pack, r.action, PROTOCOL_STATE_PLAY)
+                if again {
+                    self.push_plugin_resource_pack(mut con)
+                    return true
+                }
                 if con.type_displays.offer == some(r.pack) {
                     if r.action == ResourcePackAction.SuccessfullyLoaded {
                         self.load_type_displays(mut con)
@@ -129572,6 +129836,13 @@ impl Network {
                     con.carried.loading = false
                     con.held = false
                     is_released = true
+                    // The blocks in them with a model of their own, which weren't here as its pack was
+                    // found to have loaded.
+                    if con.type_displays.loaded {
+                        for pos in con.player.sender.view_chunks() {
+                            if con.player.sender.has(pos) { self.type_display_chunk(mut con, pos) }
+                        }
+                    }
                     if not self.decode(mut con, now) {
                         self.close(mut con)
                     }
@@ -145030,8 +145301,11 @@ impl Network {
         if given == current {
             fail Failure.alone(Component.translatable_args("commands.gamerule.not_set", [named_text(name.copy()), named_text(shown)]))
         }
-        self.world.game_rules.set(name.copy(), given)
-        self.rule_changed(name.copy(), given)
+        let who = self.source_who(source)
+        if let chosen = self.choose_rule(source.dim, name, current, given, "command", who) {
+            self.world.game_rules.set(name.copy(), chosen)
+            self.rule_changed(name.copy(), chosen)
+        }
         self.success(source, Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)]), true)
         return given
     }
@@ -150465,8 +150739,10 @@ impl Network {
                 if total == i64(t) {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time", [named_text(name), Argument.Number(Tag.Int(t))]))
                 }
-                self.world.clocks.clocks[i].total_ticks = i64(t)
-                self.world.clocks.clocks[i].partial_tick = 0.0f32
+                if let ticks = self.choose_skip(d, name, total, i64(t) - total, "command") {
+                    self.world.clocks.clocks[i].total_ticks = (total + ticks).max(0)
+                    self.world.clocks.clocks[i].partial_tick = 0.0f32
+                }
                 self.clock_changed(i)
                 self.success(source, Component.translatable_args("commands.time.set.absolute", [named_text(name), Argument.Number(Tag.Int(t))]), true)
                 return t
@@ -150474,7 +150750,7 @@ impl Network {
             TimeAction.SetMarker(marker) => {
                 // `moveToTimeMarker`: none there, there already, or moved.
                 let marked = marker.to_string()
-                let result = self.move_to_marker(id, marker)
+                let result = self.move_to_marker(id, marker, some((d, "command")))
                 if result == 0 {
                     fail Failure.alone(Component.translatable_args("commands.time.no_time_marker_found", [named_text(marked), named_text(name)]))
                 }
@@ -150486,7 +150762,9 @@ impl Network {
             },
             TimeAction.Add(t) => {
                 let to = (total + i64(t)).max(0)
-                self.world.clocks.clocks[i].total_ticks = to
+                if let ticks = self.choose_skip(d, name, total, to - total, "command") {
+                    self.world.clocks.clocks[i].total_ticks = (total + ticks).max(0)
+                }
                 self.clock_changed(i)
                 self.success(source, Component.translatable_args("commands.time.set.absolute", [named_text(name), Argument.Number(Tag.Long(to))]), true)
                 return wrap_time(to)

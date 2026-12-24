@@ -2157,8 +2157,11 @@ A dispenser or a dropper is about to do something with an item. Cancelling leave
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The dispenser or dropper. |
-| `item` | `item` | yes | One of the item it drew. Another one is dispensed in its place, and one of what was drawn is used up. |
+| `item` | `item` | yes | One of the item it drew. Another one that does the same is dispensed in its place, for one of what was drawn. One that does something else is dispensed for itself: the event fires again for it, and nothing is used up. |
 | `slot` | `i32` | no | The slot it's in, 0 to 8. |
+| `count` | `i32` | no | How many of it are in the slot. |
+| `behavior` | `str` | no | What's done with it, such as `minecraft:shoot_projectile` or `minecraft:drop_item`. |
+| `to` | `block_pos` | no | The block in front of it. |
 | `dropper` | `bool` | no | Whether it's a dropper. |
 | `velocity` | `vec3` | yes | How fast the item goes, only where it's dropped. Optional. |
 | `wearer` | `nbt` | no | Who would put it on, only where someone does, as a compound with the `uuid` as four ints. Optional. |
@@ -2246,6 +2249,105 @@ A block of TNT is about to be primed. Cancelling leaves the block, or only the T
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The dispenser that lit it, if one did. Optional. |
+
+## chunk_view
+
+A player was sent chunks, or left some behind that their client forgets. It comes at the end of the tick, so what a plugin sends of its own then comes after them.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world the chunks are in. |
+| `sent` | `bool` | no | Whether they were sent, and not left behind. |
+| `chunks` | `nbt` | no | `chunks`, two ints for each: its X and its Z, in chunks. |
+
+## game_event
+
+Something happened that sculk sensors, wardens and allays can hear, such as a step or a block that's placed. Cancelling keeps all of them from hearing it, and what happened stays as it is. It comes very often: do little in it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block it's in. |
+| `at` | `vec3` | no | Where exactly. |
+| `event` | `str` | no | The game event, such as `minecraft:step`. |
+| `radius` | `i32` | yes | How far it's heard, in blocks. At most 128. |
+| `actor` | `nbt` | no | Whoever made it, as a compound with the `uuid` as four ints. Optional. |
+
+## rule_change
+
+A command, a player or a plugin is about to change a game rule. Cancelling leaves it as it is. What plugins change fires once the tick is over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world of whoever changes it. The rule changes in every world. |
+| `rule` | `str` | no | The rule, such as `keep_inventory`. |
+| `was` | `i32` | no | What it is now. A rule that's on or off is 1 or 0. |
+| `value` | `i32` | yes | What it's to be. A value the rule can't have becomes the closest one it can. |
+| `reason` | `str` | no | `command`, `screen` for a client's screen of rules, or `plugin`. |
+| `actor` | `nbt` | no | The player or entity that changes it, as a compound with the `uuid` as four ints. Optional. |
+
+## time_skip
+
+A world's clock is about to jump, as a command or a plugin has it or because everyone slept. Cancelling leaves the clock as it is. What plugins change fires once the tick is over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world whose players slept or that a plugin changes, or that of whoever ran the command. |
+| `clock` | `str` | no | The clock, such as `minecraft:overworld`. |
+| `reason` | `str` | no | `command`, `sleep` or `plugin`. |
+| `time` | `i64` | no | The ticks the clock has now. |
+| `amount` | `i64` | yes | How many ticks it jumps, back where it's below 0. |
+
+## chunk_entities
+
+The entities of a chunk came into the world, or are about to be saved and leave it with their chunk. They can come some ticks after `chunk_load`, and it fires for a chunk without any too.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `x` | `i32` | no | The chunk's X, in chunks. |
+| `z` | `i32` | no | The chunk's Z, in chunks. |
+| `loaded` | `bool` | no | Whether they came, and don't leave. |
+| `entities` | [`list:handle:entity`](README.md#handles) | no | The entities in it. |
+
+## fluid_change
+
+Water or lava that isn't fed any more is about to sink or dry up. Cancelling keeps it as high as it is.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The fluid. |
+| `was` | `u32` | no | Its runtime block-state ID. |
+| `state` | `u32` | yes | The runtime block-state ID it becomes. |
+| `cause` | `i32` | no | What changes it, a `CAUSE_` value. |
+| `source` | `str` | no | The type of the entity behind it, or empty for none. |
+| `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 
 ## lectern_take
 

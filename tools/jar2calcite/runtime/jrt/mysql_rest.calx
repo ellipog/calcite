@@ -1,0 +1,281 @@
+module jrt.mysql_rest
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{text_of_units}
+import jrt.classes.{HASH_MAP, MYSQL_XML, PROPERTIES, SQLCLIENT_INFO_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION}
+import jrt.maps
+import jrt.mysql.{CLIENT, TYPES, is_open}
+import jrt.mysql_asks.{MOST_BYTES, put, put_text, set_number}
+import jrt.mysql_clobs.{new_reader, stream, units, writer}
+import jrt.mysql_rows.{find, get_object, get_string}
+import jrt.object.{new_table}
+import jrt.properties
+import jrt.sql.{info_init_state, sql_error}
+import jrt.streams_io.{new_input}
+import jrt.vm.{Vm}
+
+// What Java's interfaces have and hardly a plugin asks MySQL's driver for: what a client says of itself,
+// types of its own, XML, and what's known of a parameter.
+
+const WRONG_USE: str = "S1009"
+
+// What the client says of itself, which the connection keeps.
+
+fn client_of(vm: mut Vm, c: Ref) -> Ref ! Thrown {
+    if vm.peek_r(c, CLIENT) == NULL {
+        let all = vm.new_object(PROPERTIES)
+        try properties.init(mut vm, all)
+        vm.put_r(c, CLIENT, all)
+    }
+    return vm.peek_r(c, CLIENT)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getClientInfo()Ljava/util/Properties;
+pub fn get_client(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let all = try client_of(mut vm, this)
+    let copy = vm.new_object(PROPERTIES)
+    try properties.init(mut vm, copy)
+    for (name, value) in try properties.texts_in(mut vm, all) {
+        _ = try properties.set_property(mut vm, copy, name, value)
+    }
+    return copy
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getClientInfo(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_client_value(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let all = try client_of(mut vm, this)
+    return if name == NULL { NULL } else { try properties.get_property(mut vm, all, name) }
+}
+
+// These two throw an exception of their own, which says for each value why it couldn't be set.
+fn is_open_for_client(vm: mut Vm, c: Ref) ! Thrown {
+    if let err(e) = is_open(mut vm, c) {
+        _ = try vm.landed(e)
+        let made = vm.new_object(SQLCLIENT_INFO_EXCEPTION)
+        let words = vm.new_text("No operations allowed after connection closed.")
+        let state = vm.new_text("08003")
+        let failed = new_table(mut vm, HASH_MAP, false)
+        info_init_state(mut vm, made, words, state, failed)
+        fail Thrown.Ex(made)
+    }
+}
+
+/// Null takes a value out.
+//@ com/mysql/cj/jdbc/ConnectionImpl.setClientInfo(Ljava/lang/String;Ljava/lang/String;)V
+pub fn set_client_value(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    try is_open_for_client(mut vm, this)
+    let all = try client_of(mut vm, this)
+    if value == NULL {
+        _ = try maps.remove(mut vm, all, name)
+    } else {
+        _ = try properties.set_property(mut vm, all, name, value)
+    }
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setClientInfo(Ljava/util/Properties;)V
+pub fn set_client(vm: mut Vm, this: Ref, given: Ref) ! Thrown {
+    try is_open_for_client(mut vm, this)
+    vm.put_r(this, CLIENT, NULL)
+    let all = try client_of(mut vm, this)
+    if given != NULL {
+        for (name, value) in try properties.texts_in(mut vm, given) {
+            _ = try properties.set_property(mut vm, all, name, value)
+        }
+    }
+}
+
+// Types of one's own, which MySQL has none of: the map is only kept.
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.getTypeMap()Ljava/util/Map;
+pub fn get_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    if vm.peek_r(this, TYPES) == NULL {
+        let map = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(this, TYPES, map)
+    }
+    return vm.peek_r(this, TYPES)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.setTypeMap(Ljava/util/Map;)V
+pub fn set_types(vm: mut Vm, this: Ref, map: Ref) ! Thrown {
+    try is_open(mut vm, this)
+    vm.put_r(this, TYPES, map)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(ILjava/util/Map;)Ljava/lang/Object;
+pub fn get_mapped(vm: mut Vm, this: Ref, column: i32, _types: Ref) -> Ref ! Thrown {
+    return try get_object(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(Ljava/lang/String;Ljava/util/Map;)Ljava/lang/Object;
+pub fn get_mapped_of(vm: mut Vm, this: Ref, name: Ref, _types: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_object(mut vm, this, column)
+}
+
+// A statement's.
+
+/// Java has nothing happen where a database can't change rows by a cursor's name.
+//@ com/mysql/cj/jdbc/StatementImpl.setCursorName(Ljava/lang/String;)V
+pub fn set_cursor(vm: Vm, this: Ref, _name: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ com/mysql/cj/jdbc/StatementImpl.getMaxFieldSize()I
+pub fn get_most_bytes(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MOST_BYTES)
+}
+
+//@ com/mysql/cj/jdbc/StatementImpl.setMaxFieldSize(I)V
+pub fn set_most_bytes(vm: mut Vm, this: Ref, bytes: i32) ! Thrown {
+    try set_number(mut vm, this, MOST_BYTES, bytes, "setMaxFieldSize")
+}
+
+/// A `CALL` in any other statement runs a procedure too.
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareCall(Ljava/lang/String;)Ljava/sql/CallableStatement;
+pub fn prepare_call(vm: mut Vm, this: Ref, _sql: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Calcite's driver for MySQL has no prepareCall. createStatement().execute(\"CALL ...\") runs a procedure, and gives its results", "0A000")
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareCall(Ljava/lang/String;II)Ljava/sql/CallableStatement;
+pub fn prepare_call_of(vm: mut Vm, this: Ref, sql: Ref, _kind: i32, _changes: i32) -> Ref ! Thrown {
+    return try prepare_call(mut vm, this, sql)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareCall(Ljava/lang/String;III)Ljava/sql/CallableStatement;
+pub fn prepare_call_held(vm: mut Vm, this: Ref, sql: Ref, _kind: i32, _changes: i32, _holds: i32) -> Ref ! Thrown {
+    return try prepare_call(mut vm, this, sql)
+}
+
+// What's known of a parameter, whose reference is null and whose number is how many there are. The server is
+// only asked once the whole statement is there.
+
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterClassName(I)Ljava/lang/String;
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterTypeName(I)Ljava/lang/String;
+pub fn parameter_text(vm: mut Vm, this: Ref, _at: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail unknown(mut vm)
+}
+
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterType(I)I
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.getPrecision(I)I
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.getScale(I)I
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.isNullable(I)I
+pub fn parameter_number(vm: mut Vm, this: Ref, _at: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    fail unknown(mut vm)
+}
+
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.isSigned(I)Z
+pub fn parameter_signed(vm: mut Vm, this: Ref, _at: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    fail unknown(mut vm)
+}
+
+/// All go in.
+//@ com/mysql/cj/jdbc/MysqlParameterMetadata.getParameterMode(I)I
+pub fn parameter_mode(vm: Vm, this: Ref, _at: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 1
+}
+
+fn unknown(vm: mut Vm) -> Thrown {
+    return sql_error(mut vm, SQLEXCEPTION, "Parameter metadata not available for the given statement", "S1C00")
+}
+
+// XML, which is a text here. Its reference is that text, or null once it's freed, as a `Clob`'s is.
+
+fn new_xml(vm: mut Vm, text: Ref) -> Ref {
+    let x = vm.new_object(MYSQL_XML)
+    vm.put_r(x, 0, text)
+    return x
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createSQLXML()Ljava/sql/SQLXML;
+pub fn make_xml(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let nothing = vm.new_text("")
+    return new_xml(mut vm, nothing)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getSQLXML(I)Ljava/sql/SQLXML;
+pub fn get_xml(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let text = try get_string(mut vm, this, column)
+    return if text == NULL { NULL } else { new_xml(mut vm, text) }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getSQLXML(Ljava/lang/String;)Ljava/sql/SQLXML;
+pub fn get_xml_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_xml(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setSQLXML(ILjava/sql/SQLXML;)V
+pub fn set_xml(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    if v == NULL {
+        try put(mut vm, this, at, "NULL")
+        return
+    }
+    if not vm.is_a(v, MYSQL_XML) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Calcite only takes an SQLXML here that a MySQL connection made", WRONG_USE)
+    }
+    let held = try held_text(mut vm, v)
+    let all = try units(mut vm, held)
+    try put_text(mut vm, this, at, text_of_units(all))
+}
+
+fn held_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, 0)) == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Invalid operation on a freed SQLXML", WRONG_USE)
+    }
+    return this
+}
+
+//@ com/mysql/cj/jdbc/MysqlSQLXML.getString()Ljava/lang/String;
+pub fn xml_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try held_text(mut vm, this)
+    return vm.peek_r(held, 0)
+}
+
+//@ com/mysql/cj/jdbc/MysqlSQLXML.setString(Ljava/lang/String;)V
+pub fn set_xml_text(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    _ = try held_text(mut vm, this)
+    let given = if text == NULL { vm.new_text("") } else { text }
+    vm.put_r(this, 0, given)
+}
+
+//@ com/mysql/cj/jdbc/MysqlSQLXML.getCharacterStream()Ljava/io/Reader;
+pub fn xml_reader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try held_text(mut vm, this)
+    let all = try units(mut vm, held)
+    return try new_reader(mut vm, all)
+}
+
+//@ com/mysql/cj/jdbc/MysqlSQLXML.getBinaryStream()Ljava/io/InputStream;
+pub fn xml_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try held_text(mut vm, this)
+    let all = try units(mut vm, held)
+    return new_input(mut vm, text_of_units(all).to_bytes())
+}
+
+/// What's written is its text once the writer is closed.
+//@ com/mysql/cj/jdbc/MysqlSQLXML.setCharacterStream()Ljava/io/Writer;
+pub fn xml_writer(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try set_xml_text(mut vm, this, NULL)
+    return try writer(mut vm, this, 1)
+}
+
+//@ com/mysql/cj/jdbc/MysqlSQLXML.setBinaryStream()Ljava/io/OutputStream;
+pub fn xml_into(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try set_xml_text(mut vm, this, NULL)
+    return try stream(mut vm, this, 1)
+}
+
+//@ com/mysql/cj/jdbc/MysqlSQLXML.free()V
+pub fn xml_free(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 0, NULL)
+}

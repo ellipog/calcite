@@ -2157,8 +2157,11 @@ Um ejetor ou liberador está prestes a fazer algo com um item. Cancelar deixa o 
 | --- | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo. |
 | `pos` | `block_pos` | não | O ejetor ou liberador. |
-| `item` | `item` | sim | Um do item que ele sorteou. Se outro for colocado, ele é usado no lugar, e um do que foi sorteado é gasto. |
+| `item` | `item` | sim | Um do item que ele sorteou. Outro que faz o mesmo é usado no lugar, em troca de um do que foi sorteado. Um que faz outra coisa é usado por si só: o evento dispara de novo para ele, e nada é gasto. |
 | `slot` | `i32` | não | O espaço em que está, de 0 a 8. |
+| `count` | `i32` | não | Quantos há no slot. |
+| `behavior` | `str` | não | O que é feito com ele, como `minecraft:shoot_projectile` ou `minecraft:drop_item`. |
+| `to` | `block_pos` | não | O bloco à frente dele. |
 | `dropper` | `bool` | não | Se é um liberador. |
 | `velocity` | `vec3` | sim | A velocidade com que o item sai, só quando ele é solto. Opcional. |
 | `wearer` | `nbt` | não | Quem o vestiria, só quando há alguém, como um composto com o `uuid` em quatro inteiros. Opcional. |
@@ -2246,6 +2249,105 @@ Um bloco de TNT está prestes a ser aceso. Cancelar deixa o bloco, ou só o TNT 
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 | `from` | `block_pos` | não | O ejetor que o acendeu, se foi um. Opcional. |
+
+## chunk_view
+
+Um jogador recebeu chunks, ou deixou para trás alguns que o cliente dele esquece. Vem no fim do tick, então o que um plugin enviar por conta própria nessa hora chega depois deles.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 164 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que os chunks estão. |
+| `sent` | `bool` | não | Se foram enviados, e não deixados para trás. |
+| `chunks` | `nbt` | não | `chunks`, com dois inteiros para cada um: o X e o Z dele, em chunks. |
+
+## game_event
+
+Aconteceu algo que sensores de sculk, wardens e allays podem ouvir, como um passo ou um bloco colocado. Cancelar impede que qualquer um deles ouça, e o que aconteceu fica como está. Vem com muita frequência: faça pouco nele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 165 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco em que acontece. |
+| `at` | `vec3` | não | O lugar exato. |
+| `event` | `str` | não | O evento de jogo, como `minecraft:step`. |
+| `radius` | `i32` | sim | Até onde se ouve, em blocos. No máximo 128. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## rule_change
+
+Um comando, um jogador ou um plugin está prestes a mudar uma regra de jogo. Cancelar a deixa como está. O que plugins mudam dispara quando o tick termina.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 166 | 1.21 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo de quem a muda. A regra muda em todos os mundos. |
+| `rule` | `str` | não | A regra, como `keep_inventory`. |
+| `was` | `i32` | não | O que vale agora. Uma regra de sim ou não é 1 ou 0. |
+| `value` | `i32` | sim | O que vai valer. Um valor que a regra não aceita vira o mais próximo que ela aceita. |
+| `reason` | `str` | não | `command`, `screen` para a tela de regras de um cliente, ou `plugin`. |
+| `actor` | `nbt` | não | O jogador ou a entidade que a muda, como um composto com o `uuid` em quatro inteiros. Opcional. |
+
+## time_skip
+
+O relógio de um mundo está prestes a saltar, por um comando, um plugin ou porque todos dormiram. Cancelar deixa o relógio como está. O que plugins mudam dispara quando o tick termina.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 167 | 1.21 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo cujos jogadores dormiram ou que um plugin muda, ou o de quem executou o comando. |
+| `clock` | `str` | não | O relógio, como `minecraft:overworld`. |
+| `reason` | `str` | não | `command`, `sleep` ou `plugin`. |
+| `time` | `i64` | não | Os ticks que o relógio tem agora. |
+| `amount` | `i64` | sim | Quantos ticks ele salta, para trás se for menor que 0. |
+
+## chunk_entities
+
+As entidades de um chunk entraram no mundo, ou estão prestes a ser salvas e sair dele com o chunk. Elas podem chegar alguns ticks depois de `chunk_load`, e dispara também para um chunk sem nenhuma.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 168 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `x` | `i32` | não | O X do chunk, em chunks. |
+| `z` | `i32` | não | O Z do chunk, em chunks. |
+| `loaded` | `bool` | não | Se entraram, e não estão saindo. |
+| `entities` | [`list:handle:entity`](README.md#handles) | não | As entidades que estão nele. |
+
+## fluid_change
+
+Água ou lava que não recebe mais está prestes a baixar ou secar. Cancelar a mantém na altura em que está.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 169 | 1.21 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O fluido. |
+| `was` | `u32` | não | O ID de estado de bloco em execução dele. |
+| `state` | `u32` | sim | O ID de estado de bloco em execução que ele passa a ter. |
+| `cause` | `i32` | não | O que o faz, com os números de causa de `world_guards_set`. |
+| `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
+| `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 
 ## lectern_take
 

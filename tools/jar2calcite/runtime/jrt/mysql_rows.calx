@@ -5,13 +5,13 @@ import jrt.big_decimal
 import jrt.big_integer
 import jrt.boxes.{parse_double, parse_float}
 import jrt.charsets.{byte_array, new_byte_array}
-import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, MYSQL_BLOB, BOOLEAN, BYTE_ARRAY, DOUBLE as DOUBLE_CLASS, FLOAT as FLOAT_CLASS, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG as LONG_CLASS, MYSQL_COLUMNS, OBJECT, SHORT as SHORT_CLASS, SQLDATA_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQL_DATE, STRING as STRING_CLASS, TIME as TIME_CLASS, TIMESTAMP as TIMESTAMP_CLASS}
+import jrt.classes.{BIG_DECIMAL, BIG_INTEGER, CALENDAR, DATE as UTIL_DATE, GREGORIAN_CALENDAR, MYSQL_BLOB, BOOLEAN, BYTE_ARRAY, DOUBLE as DOUBLE_CLASS, FLOAT as FLOAT_CLASS, INSTANT, INTEGER, LOCAL_DATE, LOCAL_DATE_TIME, LOCAL_TIME, LONG as LONG_CLASS, MYSQL_COLUMNS, OBJECT, OFFSET_DATE_TIME, SHORT as SHORT_CLASS, SQLDATA_EXCEPTION, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQL_DATE, STRING as STRING_CLASS, TIME as TIME_CLASS, TIMESTAMP as TIMESTAMP_CLASS, ZONED_DATE_TIME}
 import jrt.data.{Data}
 import jrt.moments
 import jrt.mysql_parts.{Found, Part}
-import jrt.mysql_talk.{BIT, COUNTS_UP, Column, DATE, DATE_TIME, DECIMAL, DOUBLE, FLOAT, LONG, LONG_LONG, MEDIUM, NOT_NULL, NULL_KIND, OLD_DECIMAL, SHORT, TIME, TIMESTAMP, TINY, YEAR}
+import jrt.mysql_talk.{BIT, COUNTS_UP, Column, DATE, DATE_TIME, DECIMAL, DOUBLE, FLOAT, LONG, LONG_LONG, MEDIUM, NOT_NULL, NULL_KIND, OLD_DECIMAL, SHORT, TIME, TIMESTAMP, TINY, Ways, YEAR, ZEROS_ARE_NULL, ZEROS_ROUND}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, text_of}
-import jrt.old_dates.{sql_date_of_text, sql_time_of_text, stamp_instant, stamp_of_text}
+import jrt.old_dates.{calendar_init, calendar_set_millis, moment_of_clock, new_date, sql_date_of_text, sql_time_of_text, stamp_instant, stamp_of_text, time_zone_called}
 import jrt.sql.{sql_error}
 import jrt.streams_io.{new_input}
 import jrt.vm.{Vm}
@@ -19,12 +19,16 @@ import jrt.vm.{Vm}
 // What a query of `jrt.mysql` gave: MySQL's `ResultSet` and `ResultSetMetaData`. All the rows are here
 // once the query is over, and each value is the text the server sent, or its bytes.
 
-// A result's references and numbers: its statement, and whether the last value was NULL, whether it's
-// closed, and whether it goes back too.
-const STATEMENT: usize = 0
+/// A result's references: its statement, and the one that keeps what the row is set to (`jrt.mysql_updates`).
+pub const STATEMENT: usize = 0
+pub const CHANGES: usize = 1
+// Its numbers: whether the last value was NULL, whether it's closed, and whether it goes back too.
 const WAS_NULL: usize = 0
 const IS_CLOSED: usize = 1
 const GOES_BACK: usize = 2
+/// Then whether its rows can be changed, and whether it's at one that isn't there yet.
+pub const CAN_CHANGE: usize = 3
+pub const ON_NEW: usize = 4
 
 const FORWARD_ONLY: i32 = 1003
 const WRONG_USE: str = "S1009"
@@ -39,7 +43,7 @@ pub fn new_rows(vm: mut Vm, class: i32, found: own Found, statement: Ref, goes_b
     return r
 }
 
-fn is_open(vm: mut Vm, this: Ref) ! Thrown {
+pub fn is_open(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     if vm.peek_i(this, IS_CLOSED) != 0 {
         fail sql_error(mut vm, SQLEXCEPTION, "Operation not allowed after ResultSet closed", GENERAL)
@@ -67,6 +71,9 @@ fn count(vm: Vm, this: Ref) -> i64 {
 }
 
 fn go_to(vm: mut Vm, this: Ref, row: i64) -> bool {
+    // What a row was set to is forgotten unless `updateRow` came first.
+    vm.put_r(this, CHANGES, NULL)
+    vm.put_i(this, ON_NEW, 0)
     if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
         if let Found(f) = mut b.value {
             return f.go_to(row)
@@ -195,10 +202,10 @@ pub fn get_type(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     return FORWARD_ONLY + vm.peek_i(this, GOES_BACK)
 }
 
-/// It's only for reading.
+/// `CONCUR_READ_ONLY`, or `CONCUR_UPDATABLE`.
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getConcurrency()I
-pub fn get_changes(_this: Ref) -> i32 {
-    return 1007
+pub fn get_changes(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return 1007 + try vm.get_i(this, CAN_CHANGE)
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getFetchDirection()I
@@ -254,7 +261,7 @@ pub fn find(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
 }
 
 // A column's kind, where it can be read now.
-fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
+pub fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
     try is_open(mut vm, this)
     var most: usize = 0
     var kind: u8 = 0
@@ -275,6 +282,9 @@ fn look(vm: mut Vm, this: Ref, column: i32) -> (u8, bool) ! Thrown {
     }
     if usize.wrap(column) > most {
         fail sql_error(mut vm, SQLEXCEPTION, "Column Index out of range, {column} > {most}.", WRONG_USE)
+    }
+    if vm.peek_i(this, ON_NEW) != 0 {
+        fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't read a new row before insertRow and moveToCurrentRow", GENERAL)
     }
     if not has_row {
         let words = if count(vm, this) == 0 {
@@ -309,7 +319,7 @@ fn bits_text(bytes: List<u8>) -> String {
     return "{n}"
 }
 
-fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
+pub fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
     let (kind, _) = try look(mut vm, this, column)
     if kind == BIT {
         let bytes = bytes_in(mut vm, this, column) else return none
@@ -330,8 +340,9 @@ fn text_in(vm: mut Vm, this: Ref, column: i32) -> String? ! Thrown {
 pub fn get_string(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
     let (kind, _) = try look(mut vm, this, column)
     let text = try text_in(mut vm, this, column) else return NULL
-    // A year is a date to Java.
-    return vm.new_text(if kind == YEAR { "{text}-01-01" } else { text })
+    // A year is a date to Java, unless the settings say it's a number.
+    let is_date = kind == YEAR and ways_in(vm, this).kinds.year_is_date
+    return vm.new_text(if is_date { "{text}-01-01" } else { text })
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getString(Ljava/lang/String;)Ljava/lang/String;
@@ -341,7 +352,7 @@ pub fn get_string_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     return try get_string(mut vm, this, column)
 }
 
-fn is_number(kind: u8) -> bool {
+pub fn is_number(kind: u8) -> bool {
     return match kind {
         TINY | SHORT | MEDIUM | LONG | LONG_LONG | FLOAT | DOUBLE | DECIMAL | OLD_DECIMAL | BIT | YEAR => true,
         _ => false,
@@ -548,6 +559,39 @@ pub fn get_decimal_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
 
 // Dates and times, which come as `2024-02-29 12:30:00.5` or a part of that.
 
+fn ways_in(vm: Vm, this: Ref) -> Ways {
+    if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
+        if let Found(f) = b.value {
+            return f.ways.copy()
+        }
+    }
+    return Ways {}
+}
+
+// The zone that the connection's settings give a column's moments, or null for the default one. A day alone
+// isn't a moment, and neither is a time.
+fn zone_at(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let (kind, is_text) = try look(mut vm, this, column)
+    let ways = ways_in(vm, this)
+    let is_moment = kind == TIMESTAMP or kind == DATE_TIME or (is_text and not is_number(kind) and kind != DATE and kind != TIME)
+    if ways.zone.is_empty() or not ways.keeps_moments or not is_moment {
+        return NULL
+    }
+    return time_zone_called(mut vm, ways.zone)
+}
+
+/// A value's moment in a zone, with its nanoseconds, or none for a NULL.
+pub fn moment_in(vm: mut Vm, this: Ref, column: i32, class: i32, name: str, zone: Ref) -> (i64, i64)? ! Thrown {
+    let its_own = try local(mut vm, this, column, class, name)
+    if its_own == NULL {
+        return none
+    }
+    let clock = vm.peek_l(its_own, 0)
+    let nanos = vm.peek_l(its_own, 1)
+    let at = try moment_of_clock(vm, zone, clock * 1000)
+    return some((at, nanos))
+}
+
 // A value's date and time as text, where either can be missing.
 fn moment(vm: mut Vm, this: Ref, column: i32, name: str) -> (String, String)? ! Thrown {
     let (kind, is_text) = try look(mut vm, this, column)
@@ -561,7 +605,14 @@ fn moment(vm: mut Vm, this: Ref, column: i32, name: str) -> (String, String)? ! 
         fail sql_error(mut vm, SQLDATA_EXCEPTION, "Unsupported conversion from {from} to {name}", WRONG_USE)
     }
     if text.starts_with("0000-00-00") {
-        fail sql_error(mut vm, SQLDATA_EXCEPTION, "Zero date value prohibited", WRONG_USE)
+        match ways_in(vm, this).zeros {
+            ZEROS_ARE_NULL => {
+                vm.put_i(this, WAS_NULL, 1)
+                return none
+            },
+            ZEROS_ROUND => return some((String("0001-01-01"), String("00:00:00"))),
+            _ => fail sql_error(mut vm, SQLDATA_EXCEPTION, "Zero date value prohibited", WRONG_USE),
+        }
     }
     let (date, time) = text.split_once(" ") ?? text.split_once("T") ?? if text.contains(":") { (String(), text.copy()) } else { (text.copy(), String()) }
     let parts = date.split("-")
@@ -585,11 +636,23 @@ fn type_name_at(vm: Vm, this: Ref, column: i32) -> String {
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(I)Ljava/sql/Timestamp;
 pub fn get_stamp(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let zone = try zone_at(mut vm, this, column)
+    if zone != NULL {
+        return try get_stamp_in(mut vm, this, column, zone)
+    }
     let (date, time) = try moment(mut vm, this, column, "java.sql.Timestamp") else return NULL
     let day: String = if date.is_empty() { "1970-01-01" } else { date }
     let clock: String = if time.is_empty() { "00:00:00" } else { time }
     let s = vm.new_text("{day} {clock}")
     return try stamp_of_text(mut vm, s)
+}
+
+pub fn get_stamp_in(vm: mut Vm, this: Ref, column: i32, zone: Ref) -> Ref ! Thrown {
+    let (at, nanos) = try moment_in(mut vm, this, column, LOCAL_DATE_TIME, "java.sql.Timestamp", zone) else return NULL
+    let o = vm.new_object(TIMESTAMP_CLASS)
+    vm.put_l(o, 0, at + nanos / 1000000)
+    vm.put_l(o, 1, nanos)
+    return o
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(Ljava/lang/String;)Ljava/sql/Timestamp;
@@ -628,8 +691,8 @@ pub fn get_time_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     return try get_time(mut vm, this, column)
 }
 
-// Its parts as numbers: a LocalDateTime, or the LocalDate or LocalTime in it.
-fn local(vm: mut Vm, this: Ref, column: i32, class: i32, name: str) -> Ref ! Thrown {
+/// Its parts as numbers: a LocalDateTime, or the LocalDate or LocalTime in it.
+pub fn local(vm: mut Vm, this: Ref, column: i32, class: i32, name: str) -> Ref ! Thrown {
     let (date, time) = try moment(mut vm, this, column, name) else return NULL
     var numbers = [1970, 1, 1, 0, 0, 0, 0]
     if not date.is_empty() {
@@ -675,6 +738,7 @@ pub fn get_object(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
             let v = try get_int(mut vm, this, column)
             return box_int(mut vm, v)
         },
+        "java.lang.Short" => return try boxed_short(mut vm, this, column),
         "java.lang.Long" => {
             let v = try get_long(mut vm, this, column)
             return box_long(mut vm, v)
@@ -696,6 +760,13 @@ pub fn get_object(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
         "[B" => return try get_bytes(mut vm, this, column),
         _ => return try get_string(mut vm, this, column),
     }
+}
+
+fn boxed_short(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let v = try get_short(mut vm, this, column)
+    let o = vm.new_object(SHORT_CLASS)
+    vm.put_i(o, 0, i32(v))
+    return o
 }
 
 fn big_whole(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
@@ -734,12 +805,7 @@ pub fn get_as(vm: mut Vm, this: Ref, column: i32, class: Ref) -> Ref ! Thrown {
             let v = try get_long(mut vm, this, column)
             return box_long(mut vm, v)
         },
-        SHORT_CLASS => {
-            let v = try get_short(mut vm, this, column)
-            let o = vm.new_object(SHORT_CLASS)
-            vm.put_i(o, 0, i32(v))
-            return o
-        },
+        SHORT_CLASS => return try boxed_short(mut vm, this, column),
         BOOLEAN => {
             let v = try get_boolean(mut vm, this, column)
             return box_bool(mut vm, v)
@@ -761,16 +827,37 @@ pub fn get_as(vm: mut Vm, this: Ref, column: i32, class: Ref) -> Ref ! Thrown {
         LOCAL_DATE_TIME => return try local(mut vm, this, column, c, "java.time.LocalDateTime"),
         LOCAL_DATE => return try local(mut vm, this, column, c, "java.time.LocalDate"),
         LOCAL_TIME => return try local(mut vm, this, column, c, "java.time.LocalTime"),
-        INSTANT => {
-            let stamp = try get_stamp(mut vm, this, column)
-            return try stamp_instant(mut vm, stamp)
-        },
+        INSTANT | OFFSET_DATE_TIME | ZONED_DATE_TIME | UTIL_DATE | CALENDAR => return try moment_as(mut vm, this, column, c),
         OBJECT => return try get_object(mut vm, this, column),
         _ => {
             let shown = vm.class_name(c)
             fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Conversion not supported for type {shown}", WRONG_USE)
         },
     }
+}
+
+// A value's moment as another class that means one. Those with a zone have Java's own.
+fn moment_as(vm: mut Vm, this: Ref, column: i32, class: i32) -> Ref ! Thrown {
+    let stamp = try get_stamp(mut vm, this, column)
+    if stamp == NULL {
+        return NULL
+    }
+    let millis = vm.peek_l(stamp, 0)
+    if class == UTIL_DATE {
+        return new_date(mut vm, UTIL_DATE, millis)
+    }
+    if class == CALENDAR {
+        let c = vm.new_object(GREGORIAN_CALENDAR)
+        try calendar_init(mut vm, c)
+        try calendar_set_millis(mut vm, c, millis)
+        return c
+    }
+    let instant = try stamp_instant(mut vm, stamp)
+    if class == INSTANT {
+        return instant
+    }
+    let zone = try moments.zone_default(mut vm)
+    return if class == OFFSET_DATE_TIME { try moments.offset_of_instant(mut vm, instant, zone) } else { try moments.zoned_of_instant(mut vm, instant, zone) }
 }
 
 //@ com/mysql/cj/jdbc/result/ResultSetImpl.getObject(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
@@ -795,7 +882,8 @@ pub fn get_facts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return m
 }
 
-fn column_at(vm: mut Vm, this: Ref, at: i32) -> Column ! Thrown {
+/// A column of what a result's metadata tells of.
+pub fn column_at(vm: mut Vm, this: Ref, at: i32) -> Column ! Thrown {
     try vm.not_null(this)
     if let MySql(b) = vm.objects[this.page()].value[this.slot()].data {
         if let Found(f) = b.value {
@@ -911,7 +999,7 @@ pub fn display_size(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
 
 // A Blob's reference is its bytes, or null once it's freed.
 
-fn blob_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+pub fn blob_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
     let held = try vm.get_r(this, 0)
     if held == NULL {
         fail sql_error(mut vm, SQLEXCEPTION, "Invalid operation on closed BLOB", WRONG_USE)
