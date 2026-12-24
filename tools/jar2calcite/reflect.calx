@@ -57,6 +57,8 @@ const MOST_ROUNDS: usize = 40
 /// The calls that can run a method, and those that can make an object.
 const RUNS: [str; 7] = ["Method.invoke", "MethodHandles$Lookup.unreflect", "MethodHandles$Lookup.unreflectSpecial", "MethodHandles$Lookup.findVirtual", "MethodHandles$Lookup.findStatic", "MethodHandles$Lookup.findSpecial", "MethodHandles$Lookup.bind"]
 const MAKES: [str; 4] = ["Constructor.newInstance", "Class.newInstance", "MethodHandles$Lookup.unreflectConstructor", "MethodHandles$Lookup.findConstructor"]
+/// Those that can set a field, but for the ones of each type of number, which start with the first.
+const SETS: [str; 6] = ["Field.set", "MethodHandles$Lookup.unreflectSetter", "MethodHandles$Lookup.findSetter", "MethodHandles$Lookup.findVarHandle", "MethodHandles$Lookup.unreflectVarHandle", "Field.setInt"]
 
 /// The calls that ask for what `jrt.meta` has on a class's own line.
 const ASKS_OF_CLASS: [str; 31] = ["Class.getModifiers", "Class.getInterfaces", "Class.getGenericInterfaces", "Class.getGenericSuperclass", "Class.getAnnotatedSuperclass", "Class.getAnnotatedInterfaces", "Class.getEnclosingClass", "Class.getEnclosingMethod", "Class.getDeclaringClass", "Class.getDeclaredClasses", "Class.getClasses", "Class.getNestHost", "Class.isAnonymousClass", "Class.isMemberClass", "Class.isLocalClass", "Class.isAnnotation", "Class.isSynthetic", "Class.getTypeParameters", "Class.getCanonicalName", "Class.getAnnotation", "Class.getAnnotations", "Class.getDeclaredAnnotation", "Class.getDeclaredAnnotations", "Class.getAnnotationsByType", "Class.getDeclaredAnnotationsByType", "Class.isAnnotationPresent", "Class.toGenericString", "Class.getRecordComponents", "AnnotatedElement.getAnnotation", "AnnotatedElement.isAnnotationPresent", "AnnotatedElement.getAnnotations"]
@@ -184,6 +186,8 @@ struct Who {
     is_many: bool = false
     /// How many classes of the libraries it came with, or of Paper's, were left out of `plugins`.
     left: usize = 0
+    /// The library's classes that got here by their names, and not as the class of some object.
+    by_name: List<i32> = []
 }
 
 /// The names at a place.
@@ -208,6 +212,7 @@ struct Keeper {
     library: Map<String, List<(String, String)>>
     can_run: bool = false
     can_make: bool = false
+    can_set: bool = false
     /// `Program.below` for as many classes as it has, and `kin_of`'s answers by its class.
     below: List<List<i32>> = []
     kin: Map<i32, List<i32>> = Map()
@@ -299,6 +304,7 @@ impl Keeper {
         }
         self.can_run = RUNS.any(|n| self.calls(n))
         self.can_make = MAKES.any(|n| self.calls(n))
+        self.can_set = SETS.any(|n| self.calls(n))
         note_wants(mut p, self.flow.calls)
         for (where_at, in_library) in self.flow.by_unknown_name {
             p.reflected.in_library = in_library
@@ -385,7 +391,12 @@ impl Keeper {
         for v in values {
             var all: List<i32> = []
             match v {
-                Class(c) => all.push(c),
+                Class(c) => {
+                    all.push(c)
+                    if self.flow.found_by_name.contains(c) and not out.by_name.contains(c) {
+                        out.by_name.push(c)
+                    }
+                },
                 Over(c) => all = above(p, c),
                 Below(t) => {
                     if below.contains(t) {
@@ -844,6 +855,9 @@ impl Keeper {
             }
         }
         let w = wanted else {
+            for c in open_ones(p, who.others) {
+                self.keep_all_of(mut p, c, ":")
+            }
             note_walk(mut p, who.others, "fields", where_at)
             return
         }
@@ -911,8 +925,7 @@ impl Keeper {
                     is_there = true
                     keep_bits(mut p, id, bits)
                     if kind == ":" {
-                        let takes = p.lib.functions["{owner}.{name}{desc}"].takes
-                        _ = p.need_callable(id, name, desc[1..].copy(), takes == 0)
+                        self.keep_field_of(mut p, id, owner, name, desc)
                     } else if takes_one_of(desc, counts) {
                         let takes = p.lib.functions["{owner}.{name}{desc}"].takes
                         let is_static = if let ok(sig) = signature(desc) { takes == sig.params.len() } else { false }
@@ -971,6 +984,9 @@ impl Keeper {
 
     fn keep_walked(self, p: mut Program, who: Who, where_at: String) {
         self.keep_sources(mut p, who.others)
+        for c in open_ones(p, who.others) {
+            self.keep_all_of(mut p, c, "(")
+        }
         note_walk(mut p, who.others, "methods", where_at)
         for c in who.plugins {
             for up in above(p, c) {
@@ -993,20 +1009,40 @@ impl Keeper {
             if c == source or not p.is_a(c, source) or p.classes[usize.wrap(c)].is_interface {
                 continue
             }
-            let named = name_of(p, c)
-            keep_bits(mut p, c, METHODS)
-            var has: List<(String, String)> = []
-            for (name, all) in self.library {
-                for (owner, desc) in all {
-                    if owner == named and desc.starts_with("(") and not name.starts_with("<") {
-                        has.push((name.copy(), desc.copy()))
-                    }
+            self.keep_all_of(mut p, c, "(")
+        }
+    }
+
+    // All methods or all fields that the library has in its class `c` itself.
+    fn keep_all_of(self, p: mut Program, c: i32, kind: str) {
+        let named = name_of(p, c)
+        keep_bits(mut p, c, if kind == ":" { FIELDS } else { METHODS })
+        var has: List<(String, String)> = []
+        for (name, all) in self.library {
+            for (owner, desc) in all {
+                if owner == named and desc.starts_with(kind) and not name.starts_with("<") and not name.ends_with("=") {
+                    has.push((name.copy(), desc.copy()))
                 }
             }
-            has.sort()
-            for (name, desc) in has {
-                _ = p.need_callable(c, name, desc, false)
+        }
+        has.sort()
+        for (name, desc) in has {
+            if kind == ":" {
+                self.keep_field_of(mut p, c, named, name, desc)
+                continue
             }
+            let takes = p.lib.functions["{named}.{name}{desc}"].takes
+            let is_static = if let ok(sig) = signature(desc) { takes == sig.params.len() } else { false }
+            _ = p.need_callable(c, name, desc, is_static)
+        }
+    }
+
+    // One of the library's own fields, with what sets it if it can be set. `desc` has the colon in front.
+    fn keep_field_of(self, p: mut Program, class: i32, owner: String, name: String, desc: String) {
+        let takes = p.lib.functions["{owner}.{name}{desc}"].takes
+        _ = p.need_callable(class, name, desc[1..].copy(), takes == 0)
+        if self.can_set and p.lib.functions.contains("{owner}.{name}={desc}") {
+            _ = p.need_callable(class, "{name}=", desc[1..].copy(), false)
         }
     }
 
@@ -1099,7 +1135,9 @@ impl Keeper {
         let all = self.library.find("<init>") else return
         for (owner, desc) in all.copy() {
             let id = p.class_ids.get(owner) else continue
-            if who.others.contains(id) and plugin_file(p, id) == none and who.kin.is_empty() and takes_one_of(desc, counts) {
+            // Of the classes of any object that can get here, those are meant that something found by name.
+            let is_one = if who.kin.is_empty() { who.others.contains(id) } else { who.by_name.contains(id) }
+            if is_one and plugin_file(p, id) == none and takes_one_of(desc, counts) {
                 keep_bits(mut p, id, CONSTRUCTORS)
                 _ = p.need_callable(id, "<init>", desc, false)
                 if self.can_make { p.make(id) }
@@ -1200,10 +1238,33 @@ impl Keeper {
 }
 
 // Whether a class can be meant where any can get: a plugin's own, or one of a library's that the code
-// names as a class or that has something annotated for whoever goes over it.
+// names as a class, that the library in Calx makes for the plugin, or that has something annotated for
+// whoever goes over it.
 fn is_meant(p: Program, class: i32) -> bool {
     let k = plugin_file(p, class) else return true
-    return not p.is_librarys(k) or p.named.contains(class) or has_marks(p, k)
+    return not p.is_librarys(k) or p.named.contains(class) or is_made_here(p, class) or has_marks(p, k)
+}
+
+// Whether the library in Calx makes objects of the class with a static method of a jar's.
+fn is_made_here(p: Program, class: i32) -> bool {
+    for (v, h) in p.lib.hooks.enumerate() {
+        if h.is_exact and h.name != "<init>" and p.is_live(v) {
+            if let of = p.class_ids.get(h.owner) {
+                if p.is_a(class, of) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// Those of the classes that say `open` in the class lists.
+fn open_ones(p: Program, classes: List<i32>) -> List<i32> {
+    return classes.filter(|c| match p.classes[usize.wrap(c)].origin {
+        Library(k) => p.lib.classes[k].is_open,
+        _ => false,
+    })
 }
 
 fn has_marks(p: Program, file: usize) -> bool {
