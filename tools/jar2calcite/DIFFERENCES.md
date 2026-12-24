@@ -41,7 +41,6 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | --- | --- | --- |
 | `Locale.getDisplayCountry(Locale)` and the like give names in about 200 languages. | In 23 of them, English among them. For another it's the English name, which is what Java gives where it has no translation. | The rest of CLDR's names, 8 KB a language in each plugin that asks for them. |
 | `getDisplayCountry()` and the like without a locale give names in the default one, which a plugin can set. | They're always in English. | Taking the 23 languages along in each plugin that asks for an English name. |
-
 | `Currency.getSymbol(Locale)` gives the sign a country writes for its own currency. | That's right for the 32 currencies most servers' countries have. For another it's the shortest sign English text has for it, such as `$` in Argentina and `£` in Egypt. | CLDR's currencies for every country, 2 KB in each plugin that writes an amount. |
 | `Locale.getAvailableLocales()` gives 1158 locales. | It isn't there, so the converter lists it. | CLDR's list of those it has much of, which its files for programs don't have. |
 
@@ -50,7 +49,17 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
 | `nextGaussian(mean, stddev)` and `nextExponential()` of a generator with a seed come from McFarland's tables, and so does `nextGaussian()` of a `SplittableRandom` or of a plugin's own `RandomGenerator`. | They're spread the same, but the numbers are others. `Random.nextGaussian()` gives Java's own. | Those tables, 8 KB in each plugin that asks. |
-| `RandomGenerator.of` starts its generators from numbers nobody can foretell. | The same, by the algorithm of that name. `RandomGeneratorFactory`, which can give one a seed, isn't there. | A recording of what Java makes of a seed for each of ten algorithms. |
+| `RandomGeneratorFactory` makes a generator from a `long` or from a `byte[]`, and says which can jump ahead. | From a `long` it only makes a `Random` and a `SplittableRandom`, and throws an `UnsupportedOperationException` that says so for the others. `create(byte[])`, `isJumpable` and `isLeapable` aren't there, so the converter lists them. | How Java makes a seed into a state, which only its source says, and the jumps, which are published. |
+
+## Pictures
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `new Font("Arial", …)` is a font of the machine's, if it has one by that name, and `getAvailableFontFamilyNames` lists them. | It's Aileron, a small font every plugin that draws text has with it: ASCII and a few marks. The list has Java's five own names and what the plugin has registered. A font a plugin brings itself, by `Font.createFont`, is drawn as it is. | Reading the machine's fonts, which a plugin has no way to. A plugin that wants its own font brings its file along. |
+| Bold and italic text of a font without a file for them is thickened and slanted. | It's drawn as the plain one. | Doing the same to the outlines, by a recording of how much. |
+| Small text is fitted to the pixels where the font says how. | Letters are drawn by their outlines, smooth if `RenderingHints` ask for it. | An interpreter for the programs in TrueType fonts. |
+| Which pixels an oval, a curve or a wide line covers, how dark a smooth edge is and how two see-through colors round are Java's own. | They're worked out from what Java's documentation says and haven't been held against its pixels, so one at an edge can be another, or a shade off. | A recording of Java's pixels for each. |
+| `ImageIO` reads and writes PNG, JPEG, GIF, BMP and WBMP. | It reads and writes PNG, and says so of any other. | Readers for them that run in WebAssembly, which Calx's `std.image` doesn't have yet. |
 
 ## Requests to the web
 
