@@ -10,13 +10,14 @@ import tools.jar2calcite.flow.{Names, read_names}
 import tools.jar2calcite.group.{Group, PluginJar, grouped}
 import tools.jar2calcite.jar.{Jar, MOST_JAR, Platform, PluginInfo, names as listed, platform_name, read_jar}
 import tools.jar2calcite.library.{Lib, read_library}
-import tools.jar2calcite.licences.{judge}
+import tools.jar2calcite.licences.{data_notices, judge}
 import tools.jar2calcite.loaders.{LibraryJar, Member, World, new_world, open_library}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, pack, plan, server_files, unheard, write_all}
 import tools.jar2calcite.old_names.{names_for}
 import tools.jar2calcite.program.{Program, shown}
 import tools.jar2calcite.reflect.{build}
+import tools.jar2calcite.versions.{is_games}
 import tools.repo.{root}
 
 // Turns Java plugins' jars into a Calcite plugin. `HELP` says how it's used.
@@ -82,6 +83,7 @@ fn paper_names() -> Names ! Error {
     var names = read_names(text)
     let vanilla = path.join(root(), VANILLA)
     if is_file(vanilla) {
+        names.game = vanilla.copy()
         names.vanilla = vanilla
     }
     return names
@@ -375,9 +377,10 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     let as_plugin = try plan_of(r, called)
     let p = try convert(r)
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
-    let missing = p.missing.copy()
+    let missing = left_of(p)
     let in_libraries = p.only_libraries.copy()
     let nowhere = p.nowhere.copy()
+    let others = others_of(p)
     let deaf = unheard(p)
     let asks = asks_for(p)
     let notes = p.reflected.notes.copy()
@@ -413,6 +416,7 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
         say("  Calcite never tells it of {name.replace("/", ".")}, so what it does then never happens")
     }
     tell_missing(missing, in_libraries, " in the log")
+    tell_others(others, false)
     tell_nowhere(nowhere)
     tell_notes(notes)
 }
@@ -452,7 +456,6 @@ fn tell_missing(missing: SortedMap<String, String>, in_libraries: Set<String>, w
     }
 }
 
-// The classes it names that nobody has: those of plugins that aren't in the bundle, and an older server's.
 // What it wants a capability for that the server's functions it calls don't say themselves.
 fn tell_asks(all: List<Ask>) {
     for a in all {
@@ -460,10 +463,68 @@ fn tell_asks(all: List<Ask>) {
     }
 }
 
+// What's missing without what's only for other versions of Minecraft.
+fn left_of(p: Program) -> SortedMap<String, String> {
+    var out = SortedMap<String, String>()
+    for (what, needed_by) in p.missing {
+        if not p.gone.contains(what) and not p.for_older.contains(what) {
+            out.insert(what.copy(), needed_by.copy())
+        }
+    }
+    return out
+}
+
+// What's only for other versions of Minecraft, a line for each: what this one hasn't got either, and what
+// only the plugin's helpers for older ones need.
+struct Others {
+    gone: List<String> = []
+    older: List<String> = []
+    // Whether the vanilla server's jar could tell more of them, but isn't here.
+    game_absent: bool = false
+}
+
+fn others_of(p: Program) -> Others {
+    var out = Others { game_absent: p.game_absent }
+    for (name, needed_by) in p.nowhere {
+        if is_games(name) and not needed_by.is_empty() {
+            out.gone.push("{shown(name.replace("/", "."))}, which {needed_by} needs")
+        }
+    }
+    for (what, needed_by) in p.missing {
+        if p.gone.contains(what) {
+            out.gone.push("{what}, in {needed_by}")
+        } else if p.for_older.contains(what) {
+            out.older.push("{what}, in {needed_by}")
+        }
+    }
+    return out
+}
+
+fn tell_others(o: Others, lists_them: bool) {
+    if not o.gone.is_empty() {
+        say("  {o.gone.len()} things it can use are other versions of Minecraft's, and {GAME} hasn't got them either. It fails where it gets to one, as on Paper")
+        tell_each(if lists_them { o.gone.copy() } else { [] })
+    }
+    if not o.older.is_empty() {
+        say("  {o.older.len()} things that aren't there are only for older versions of Minecraft: the plugin has helpers for them that it doesn't take on {GAME}, as it has its own for that")
+        tell_each(if lists_them { o.older.copy() } else { [] })
+    }
+    if o.game_absent {
+        say("  The vanilla server's jar isn't on this machine, so some of what counts as missing may be other versions' too, and another machine can count less. `calx oracle/fetch.calx` downloads it")
+    }
+}
+
+fn tell_each(lines: List<String>) {
+    for l in lines {
+        say("      {l}")
+    }
+}
+
+// The classes it names that nobody has, but for Minecraft's: those of plugins that aren't in the bundle.
 fn tell_nowhere(nowhere: SortedMap<String, String>) {
     var lines: List<String> = []
     for (name, needed_by) in nowhere {
-        if not needed_by.is_empty() {
+        if not needed_by.is_empty() and not is_games(name) {
             lines.push("    {shown(name.replace("/", "."))}, which {needed_by} needs")
         }
     }
@@ -542,6 +603,7 @@ fn notices_of(p: Program) -> List<(String, String)> ! Error {
             out.extend(try l.notices())
         }
     }
+    out.extend(try data_notices(|name| p.uses(name)))
     return out
 }
 
@@ -619,19 +681,22 @@ fn inspect(files: List<String>) ! Error {
             say("    {what}, {those}")
         }
     }
-    if p.missing.is_empty() {
-        say("  everything it calls is there")
-        return
+    let left = left_of(p)
+    let others = others_of(p)
+    if left.is_empty() {
+        say("  everything {if p.missing.is_empty() { "" } else { "else " }}it calls is there")
     }
-    tell_missing(p.missing, p.only_libraries, "")
+    tell_missing(left, p.only_libraries, "")
+    tell_others(others, true)
 }
 
 fn write_calx(jars: List<String>, out: String) ! Error {
     let r = try ready(try open_jars(jars, tell_nothing))
     let p = try convert(r)
     let lib = p.lib.copy()
-    let missing = p.missing.copy()
+    let missing = left_of(p)
     let nowhere = p.nowhere.copy()
+    let others = others_of(p)
     let resources = try jars_files(r.group, p)
     let written = try write_program(p, mains_of(r), resources)
     try write_files(out, lib, written)
@@ -640,6 +705,7 @@ fn write_calx(jars: List<String>, out: String) ! Error {
         say("  {what}, in {needed_by}")
     }
     tell_nowhere(nowhere)
+    tell_others(others, false)
     for (n, one) in r.group.all.enumerate() {
         tell_differences(one, r.notes[n], r.group.all.len() == 1)
     }

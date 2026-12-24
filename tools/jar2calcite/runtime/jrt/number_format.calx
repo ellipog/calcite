@@ -878,6 +878,7 @@ pub fn set_minus_suffix(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
 }
 
 //@ java/text/NumberFormat.clone()Ljava/lang/Object;
+//@ java/text/CompactNumberFormat.clone()Ljava/text/CompactNumberFormat;
 pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let made = try same_again(mut vm, this)
     if vm.is_a(this, DECIMAL_FORMAT) {
@@ -1223,6 +1224,9 @@ fn special(vm: Vm, this: Ref, v: f64) -> Line ! Thrown {
 
 fn line_of_double(vm: mut Vm, this: Ref, v: f64) -> Line ! Thrown {
     try vm.not_null(this)
+    if vm.is_a(this, COMPACT_NUMBER_FORMAT) {
+        return if v.is_finite() { try compact(mut vm, this, as_shown(v)) } else { try special(vm, vm.peek_r(this, INSIDE), v) }
+    }
     if not v.is_finite() {
         return try special(vm, this, v)
     }
@@ -1236,13 +1240,14 @@ fn line_of_double(vm: mut Vm, this: Ref, v: f64) -> Line ! Thrown {
 }
 
 fn line_of_long(vm: mut Vm, this: Ref, v: i64) -> Line ! Thrown {
-    try vm.not_null(this)
-    let n = BigInt.from(v) * vm.peek_i(this, MULTIPLIER)
-    return try write_number(mut vm, this, figures_of_whole(n, 0))
+    return try line_of_decimal(mut vm, this, Decimal { n: BigInt.from(v), scale: 0 })
 }
 
 fn line_of_decimal(vm: mut Vm, this: Ref, d: Decimal) -> Line ! Thrown {
     try vm.not_null(this)
+    if vm.is_a(this, COMPACT_NUMBER_FORMAT) {
+        return try compact(mut vm, this, d)
+    }
     let n = d.n * vm.peek_i(this, MULTIPLIER)
     return try write_number(mut vm, this, figures_of_whole(n, d.scale))
 }
@@ -1262,16 +1267,7 @@ fn number_in(vm: mut Vm, number: Ref) -> Found ! Thrown {
 
 // The line for any `Number`.
 fn line_of(vm: mut Vm, this: Ref, number: Ref) -> Line ! Thrown {
-    let v = try number_in(mut vm, number)
-    if vm.is_a(this, COMPACT_NUMBER_FORMAT) {
-        let text = match v {
-            Whole(n) => try compact(mut vm, this, Decimal { n: BigInt.from(n), scale: 0 }),
-            Real(d) => try compact_double(mut vm, this, d),
-            Exact(d) => try compact(mut vm, this, d),
-        }
-        return Line { text: text, whole_end: 0, start: 0, end: 0 }
-    }
-    return match v {
+    return match try number_in(mut vm, number) {
         Whole(n) => try line_of_long(mut vm, this, n),
         Real(d) => try line_of_double(mut vm, this, d),
         Exact(d) => try line_of_decimal(mut vm, this, d),
@@ -1418,8 +1414,9 @@ enum Found {
     Exact(Decimal)
 }
 
-// Reads a number from the place `from`, and gives where it ends, or where it went wrong.
-fn read_number(vm: mut Vm, this: Ref, rs: List<rune>, from: usize) -> (Found?, usize) ! Thrown {
+// Reads a number from the place `from`, and gives where it ends, or where it went wrong. Without `powers`
+// it ends before an `E`.
+fn read_number(vm: mut Vm, this: Ref, rs: List<rune>, from: usize, powers: bool) -> (Found?, usize) ! Thrown {
     let signs = try signs_of(vm, this)
     if starts_at(rs, from, signs.not_a_number) != none {
         return (some(Found.Real(0.0 / 0.0)), from + rune_count(signs.not_a_number))
@@ -1481,7 +1478,7 @@ fn read_number(vm: mut Vm, this: Ref, rs: List<rune>, from: usize) -> (Found?, u
                 at += 1
                 continue
             }
-            if not digits.is_empty() {
+            if powers and not digits.is_empty() {
                 if let after = starts_at(rs, at, signs.power) {
                     let (e, end) = read_exponent(rs, after, signs)
                     if end > after {
@@ -1633,7 +1630,7 @@ fn give_found(vm: mut Vm, found: Found) -> Ref {
 /// What's read from `text`, from the unit `at` on, and the unit where it ends or goes wrong.
 pub fn read_at(vm: mut Vm, this: Ref, text: String, at: i32) -> (Ref, i32) ! Thrown {
     let (rs, from) = spread(text, at)
-    let (found, end) = try read_number(mut vm, this, rs, from)
+    let (found, end) = if vm.is_a(this, COMPACT_NUMBER_FORMAT) { try read_compact(mut vm, this, rs, from) } else { try read_number(mut vm, this, rs, from, true) }
     let unit_end = units_before(rs, end)
     let v = found else return (NULL, unit_end)
     return (give_found(mut vm, v), unit_end)
@@ -1705,8 +1702,13 @@ pub fn compact_instance_in(vm: mut Vm, locale: Ref, as_style: Ref) -> Ref ! Thro
     return o
 }
 
+// The letter or word for each thousandfold.
+fn step_names(vm: Vm, this: Ref) -> [str; 5] {
+    return if vm.peek_i(this, IS_LONG) != 0 { ["", " thousand", " million", " billion", " trillion"] } else { ["", "K", "M", "B", "T"] }
+}
+
 // `d` with the letter or word for its thousands.
-fn compact(vm: mut Vm, this: Ref, d: Decimal) -> String ! Thrown {
+fn compact(vm: mut Vm, this: Ref, d: Decimal) -> Line ! Thrown {
     let mode = vm.peek_i(this, MODE)
     let most = vm.peek_i(this, MOST_PLACES)
     // Which one it gets goes by the number rounded to the places it's shown with.
@@ -1718,19 +1720,37 @@ fn compact(vm: mut Vm, this: Ref, d: Decimal) -> String ! Thrown {
         let v = vm.peek_l(this, at)
         vm.put_l(inside, at, v)
     }
-    let line = try line_of_decimal(mut vm, inside, Decimal { n: d.n.copy(), scale: d.scale.saturating_add(step * 3) })
-    let names: [str; 5] = if vm.peek_i(this, IS_LONG) != 0 { ["", " thousand", " million", " billion", " trillion"] } else { ["", "K", "M", "B", "T"] }
-    return "{line.text}{names[usize.wrap(step)]}"
+    var line = try line_of_decimal(mut vm, inside, Decimal { n: d.n.copy(), scale: d.scale.saturating_add(step * 3) })
+    line.text.push_str(step_names(vm, this)[usize.wrap(step)])
+    return line
 }
 
-fn compact_double(vm: mut Vm, this: Ref, v: f64) -> String ! Thrown {
-    if v.is_nan() {
-        return "NaN"
+// Reads a short form: `1.5K` is 1500, and what has no such letter or word is itself.
+fn read_compact(vm: mut Vm, this: Ref, rs: List<rune>, from: usize) -> (Found?, usize) ! Thrown {
+    let inside = vm.peek_r(this, INSIDE)
+    let grouped = vm.peek_i(this, GROUPED)
+    vm.put_i(inside, GROUPED, grouped)
+    vm.put_i(inside, AS_DECIMAL, 1)
+    let (found, number_end) = try read_number(mut vm, inside, rs, from, false)
+    let read = found else return (none, number_end)
+    let Exact(d) = read else return (some(read), number_end)
+    let minus = (try signs_of(vm, inside)).minus
+    if d.n.is_zero() and starts_at(rs, from, minus) != none {
+        return (some(Found.Real(-0.0)), number_end)
     }
-    if not v.is_finite() {
-        return if v < 0.0 { "-∞" } else { "∞" }
+    // Reading whole ones only, what's after the point is passed over.
+    let of = if vm.peek_i(this, WHOLE_ONLY) != 0 { try d.with_scale(mut vm, 0, DOWN) } else { d }
+    var end = number_end
+    var step = 0
+    // The first is nothing, which every text goes on with.
+    for (i, name) in step_names(vm, this).enumerate() {
+        if let after = starts_at(rs, number_end, name) {
+            step = i32.wrap(i)
+            end = after
+        }
     }
-    return try compact(mut vm, this, as_shown(v))
+    let value = Decimal { n: of.n.copy(), scale: of.scale.saturating_sub(step * 3) }
+    return (some(if let v = whole_of(value) { Found.Whole(v) } else { Found.Real(value.to_double()) }), end)
 }
 
 // A `double` by the digits it shows.
@@ -1747,15 +1767,15 @@ fn as_shown(v: f64) -> Decimal {
 //@ java/text/CompactNumberFormat.format(D)Ljava/lang/String;
 pub fn compact_format_double(vm: mut Vm, this: Ref, v: f64) -> Ref ! Thrown {
     try vm.not_null(this)
-    let text = try compact_double(mut vm, this, v)
-    return vm.new_text(text)
+    let line = try line_of_double(mut vm, this, v)
+    return vm.new_text(line.text)
 }
 
 //@ java/text/CompactNumberFormat.format(J)Ljava/lang/String;
 pub fn compact_format_long(vm: mut Vm, this: Ref, v: i64) -> Ref ! Thrown {
     try vm.not_null(this)
-    let text = try compact(mut vm, this, Decimal { n: BigInt.from(v), scale: 0 })
-    return vm.new_text(text)
+    let line = try line_of_long(mut vm, this, v)
+    return vm.new_text(line.text)
 }
 
 /// Any `Number` as a double.

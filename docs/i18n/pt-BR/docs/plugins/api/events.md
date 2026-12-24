@@ -2485,6 +2485,18 @@ Um mundo foi fechado enquanto o servidor funciona e não existe mais. O evento d
 | `name` | `str` | não | O ID dele. |
 | `plugin` | `str` | não | O ID do plugin que o fechou. |
 
+## terrain_wanted
+
+Chunks de mundos que um plugin abriu com `made` esperam por ele. O plugin os pega com `terrain_next` e responde a cada um com `terrain_make`. Dispara entre os ticks, e no meio de um quando o servidor não pode continuar sem o chunk. Um plugin que deixa chunks esperando recebe o pedido de novo um segundo depois.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | O ID do plugin por quem esperam. |
+
 ## lectern_take
 
 Um jogador está tirando o livro de um atril. Cancelar o deixa lá.
