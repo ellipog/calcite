@@ -214,7 +214,7 @@ A client completes and checks a command by the tree of commands the server sends
 
 | Key | Holds |
 | --- | --- |
-| `commands` | A list of the handles `command_register` returned for the commands. |
+| `commands` | A list of the handles `command_register` returned for the commands. A tree whose nodes have `names` needs none. |
 | `nodes` | A list of the tree's nodes, the command itself first. If it's empty, the player isn't shown the command. |
 
 A node is a compound:
@@ -228,6 +228,8 @@ A node is a compound:
 | `restricted` | The byte 1 if some players may not use it. The client then asks before a click in chat runs it. |
 | `children` | The indexes in `nodes` of the nodes that can follow. |
 | `redirect` | The index of the node whose children follow this one, or -1 for all the commands there are, as after `execute run`. |
+| `names` | The names of the commands that a word is shown as, as they are in the event's `commands`. They can be anyone's. A name that nobody has is shown too, but can't be run. |
+| `adds` | The byte 1 to put the node's `children` beside what those commands already have, not in place of it. |
 
 The server still reads the command as it was registered, so this doesn't decide who can run it. A tree that no client could use, such as one that goes in a circle or has a parser there isn't, is left out with a warning in the log. The player then sees the arguments the command was registered with. All the trees for one player can have 8,192 nodes together.
 

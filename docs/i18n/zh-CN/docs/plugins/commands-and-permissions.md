@@ -214,7 +214,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 | 键 | 内容 |
 | --- | --- |
-| `commands` | `command_register` 为这些命令返回的句柄列表。 |
+| `commands` | `command_register` 为这些命令返回的句柄列表。节点带有 `names` 的树不需要它。 |
 | `nodes` | 命令树的节点列表，第一个是命令本身。列表为空时，不向玩家显示该命令。 |
 
 节点是一个复合标签：
@@ -228,6 +228,8 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 | `restricted` | 有些玩家不能使用时为 byte 1。此时在聊天中点击运行之前，客户端会先询问。 |
 | `children` | 可以跟在后面的节点在 `nodes` 中的索引。 |
 | `redirect` | 某个节点的索引，由它的子节点跟在本节点之后；-1 表示所有命令，如 `execute run` 之后。 |
+| `names` | 单词要显示为哪些命令，用事件的 `commands` 中的名称表示。可以是任何人的命令。没有人注册的名称也会显示，但无法运行。 |
+| `adds` | 为 byte 1 时，把节点的 `children` 加在这些命令已有的内容旁边，而不是取代它们。 |
 
 服务器仍按注册时的方式读取命令，因此这并不决定谁能运行它。客户端无法使用的树，例如成环的树或含有不存在的解析器的树，会被略去，并在日志中给出警告。这时玩家看到的是命令注册时的参数。同一玩家的所有树合计最多 8,192 个节点。
 

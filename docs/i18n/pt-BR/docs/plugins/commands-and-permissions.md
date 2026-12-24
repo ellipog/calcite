@@ -214,7 +214,7 @@ Um cliente completa e confere um comando pela árvore de comandos que o servidor
 
 | Chave | Contém |
 | --- | --- |
-| `commands` | Uma lista dos handles que `command_register` retornou para os comandos. |
+| `commands` | Uma lista dos handles que `command_register` retornou para os comandos. Uma árvore cujos nós têm `names` não precisa dela. |
 | `nodes` | Uma lista dos nós da árvore, o próprio comando primeiro. Se estiver vazia, o comando não é mostrado ao jogador. |
 
 Um nó é um compound:
@@ -228,6 +228,8 @@ Um nó é um compound:
 | `restricted` | O byte 1 se alguns jogadores não podem usá-lo. O cliente então pergunta antes que um clique no chat o execute. |
 | `children` | Os índices em `nodes` dos nós que podem vir depois. |
 | `redirect` | O índice do nó cujos filhos vêm depois deste, ou -1 para todos os comandos que existem, como depois de `execute run`. |
+| `names` | Os nomes dos comandos como os quais uma palavra é mostrada, como estão no `commands` do evento. Podem ser de qualquer um. Um nome que ninguém tem também é mostrado, mas não pode ser executado. |
+| `adds` | O byte 1 para pôr os `children` do nó ao lado do que esses comandos já têm, e não no lugar. |
 
 O servidor continua lendo o comando como ele foi registrado, então isto não decide quem pode executá-lo. Uma árvore que nenhum cliente poderia usar, como uma que anda em círculo ou tem um parser que não existe, fica de fora com um aviso no log. O jogador vê então os argumentos com que o comando foi registrado. Todas as árvores de um jogador podem ter 8.192 nós juntas.
 
