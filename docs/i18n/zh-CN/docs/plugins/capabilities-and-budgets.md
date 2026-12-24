@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 默认情况下（`require-trusted-plugins=false`），`plugin.toml` 中列出的所有已知能力都会自动授予，除非在 `plugins/capabilities.toml` 的 `deny` 中被拒绝。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，31 项能力中有 9 项申请即授予，其余 22 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，32 项能力中有 9 项申请即授予，其余 23 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,23 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。
 
 申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
+
+### 插件可以打开哪些端口 {#which-ports-a-plugin-may-open}
+
+拥有 `tcp_listen` 的插件可以打开 1024 及以上的 TCP 端口，用于自己的网页或 API。控制台会列出它打开的每个端口、所在地址，以及其他机器能否访问。`plugins/capabilities.toml` 中的 `listen` 可以把插件限制在你指定的端口上：
+
+```toml
+[plugins.map]
+grant = ["tcp_listen"]
+listen = ["127.0.0.1:8100"]
+```
+
+每一项是一个地址和一个端口。`127.0.0.1:8100` 只允许同一台机器上的程序连接。`*:8100` 在所有地址上打开该端口，除非被防火墙阻止，否则其他机器也可以访问。`listen = []` 不允许任何端口。低于 1024 的端口必须列出。
+
+`listen` 并不授予能力本身：设为 `require-trusted-plugins=true` 时，插件还需要 `grant` 中的 `tcp_listen`。插件请求不允许打开的端口时，调用以 `denied` 失败，控制台会说明添加什么才能允许。
 
 ## 预算 {#budgets}
 

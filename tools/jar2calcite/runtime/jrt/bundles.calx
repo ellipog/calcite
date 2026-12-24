@@ -12,7 +12,7 @@ import jrt.members.{construct_now, method_info, own_constructors}
 import jrt.mirrors.{ABSTRACT, PUBLIC, class_flags, member_type}
 import jrt.object.{new_table, table_entries, table_get, table_put}
 import jrt.properties.{read_properties}
-import jrt.sources.{callers, class_seen, jars_seen, number_of_loader}
+import jrt.sources.{callers, class_seen, number_of_loader}
 import jrt.streams_io.{drain, read_text}
 import jrt.throwable.{init_cause, init_message}
 import jrt.vm.{Vm}
@@ -270,21 +270,36 @@ fn from_class(vm: mut Vm, from: i32, name: String) -> Ref ! Thrown {
     return NULL
 }
 
-// From the first jar that the loader numbered `from` finds it in, which is a library's own where that asks.
-fn text_of_file(vm: Vm, from: i32, name: String) -> List<u16>? {
-    for source in jars_seen(vm, from) {
-        if let found = vm.file_in(source, file_name(name, "properties")) {
-            return some(file_units(found))
-        }
-    }
-    return none
+fn text_of_file(vm: Vm, name: String) -> List<u16>? {
+    let found = vm.resources.find(file_name(name, "properties")) else return none
+    return some(file_units(found))
 }
 
-// The bundle a properties file in a jar has, or null.
-fn from_file(vm: mut Vm, from: i32, name: String) -> Ref ! Thrown {
-    let text = text_of_file(vm, from, name) else return NULL
+// What a loader finds by a name. The one of the class that asks is asked through that class: a program that never
+// names a loader itself has no other way to ask one.
+fn stream_from(vm: mut Vm, loader: Ref, path: own String) -> Ref ! Thrown {
+    if vm.caller >= 0 {
+        let caller = vm.caller
+        let class = vm.class_object(caller)
+        if (try (vm.hooks.class_loader)(mut vm, class)) == loader {
+            let from_the_top = vm.new_text("/{path}")
+            return try (vm.hooks.class_stream)(mut vm, class, from_the_top)
+        }
+    }
+    let wanted = vm.new_text(path)
+    return try (vm.hooks.resource_stream)(mut vm, loader, wanted)
+}
+
+// The bundle a properties file has that a loader finds, or null. Without a loader it's in the plugin's jar.
+fn from_file(vm: mut Vm, loader: Ref, name: String) -> Ref ! Thrown {
+    var text = text_of_file(vm, name)
+    if loader != NULL {
+        let stream = try stream_from(mut vm, loader, file_name(name, "properties"))
+        text = if stream == NULL { none } else { some(file_units((try drain(mut vm, stream)).map(|b| u8.wrap(b)))) }
+    }
+    let units = text else return NULL
     let made = vm.new_object(PROPERTY_RESOURCE_BUNDLE)
-    try fill(mut vm, made, text)
+    try fill(mut vm, made, units)
     return made
 }
 
@@ -311,7 +326,7 @@ fn chain(vm: mut Vm, base: Ref, locale: Ref, from: i32, loader: Ref, control: Re
                 let called = try bundle_name(vm, name, at)
                 bundle = try from_class(mut vm, from, called)
                 if bundle == NULL {
-                    bundle = try from_file(mut vm, from, called)
+                    bundle = try from_file(mut vm, loader, called)
                 }
             } else {
                 match (vm.hooks.new_bundle)(mut vm, control, base, at, format, loader, 0) {
@@ -348,8 +363,15 @@ fn collected(vm: mut Vm, list: Ref) -> List<Ref> ! Thrown {
     return out
 }
 
-fn find_bundle(vm: mut Vm, base: Ref, given: Ref, loader: Ref, control: Ref) -> Ref ! Thrown {
+fn find_bundle(vm: mut Vm, base: Ref, given: Ref, given_loader: Ref, control: Ref) -> Ref ! Thrown {
     try vm.not_null(base)
+    // It's the loader of whose code asks, if that doesn't say which.
+    var loader = given_loader
+    if loader == NULL and vm.caller >= 0 {
+        let class = vm.caller
+        let whose = vm.class_object(class)
+        loader = try (vm.hooks.class_loader)(mut vm, whose)
+    }
     let locale = if given == NULL { try default_locale(mut vm) } else { given }
     let name = try vm.text(base)
     let wanted = try locale_text(vm, locale)
@@ -543,13 +565,13 @@ pub fn get_fallback(vm: mut Vm, this: Ref, base: Ref, locale: Ref) -> Ref ! Thro
 pub fn new_bundle(vm: mut Vm, this: Ref, base: Ref, locale: Ref, format: Ref, loader: Ref, _reload: bool) -> Ref ! Thrown {
     let name = try vm.text(try to_bundle_name(mut vm, this, base, locale))
     let kind = try vm.text(format)
-    let from = if loader == NULL { callers(vm) } else { number_of_loader(vm, loader) }
     if kind == "java.properties" {
-        return try from_file(mut vm, from, name)
+        return try from_file(mut vm, loader, name)
     }
     if kind != "java.class" {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "unknown format: {kind}")
     }
+    let from = if loader == NULL { callers(vm) } else { number_of_loader(vm, loader) }
     if let class = class_seen(mut vm, from, name.replace(".", "/")) {
         if not vm.extends(class, RESOURCE_BUNDLE) {
             fail Thrown.BadCast(class, RESOURCE_BUNDLE)

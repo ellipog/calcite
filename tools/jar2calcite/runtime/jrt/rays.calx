@@ -2,16 +2,18 @@ module jrt.rays
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.bounds.{face_ref, new_box, new_ray_hit, ray_trace}
-import jrt.classes.{BLOCK_ITERATOR, ILLEGAL_ARGUMENT_EXCEPTION, NO_SUCH_ELEMENT_EXCEPTION}
+import jrt.block_data.{block_table}
+import jrt.classes.{BLOCK_ITERATOR, ILLEGAL_ARGUMENT_EXCEPTION, LOCATION, NO_SUCH_ELEMENT_EXCEPTION}
 import jrt.entity_host.{entities_in, ray}
 import jrt.enums_bukkit.{constant_name, is_air}
 import jrt.game.{need}
 import jrt.locations.{get_direction, new_vector, spot, world_of}
 import jrt.outside.{Uuid}
 import jrt.players.{get_eye_location, uuid_of}
+import jrt.positions.{x_of, y_of, z_of}
 import jrt.vm.{Vm}
 import jrt.world_entities.{ref_seen}
-import jrt.worlds.{block_type, id_of, new_block}
+import jrt.worlds.{block_type, id_of, new_block, state_in}
 
 // Lines through a world: what someone looks at, and what's in the way. The server says which block a
 // line meets, by the shape of each, and which entities are near it. `getTargetBlock` and
@@ -42,12 +44,12 @@ struct Line {
 fn line_of(vm: mut Vm, world: Ref, start: Ref, direction: Ref) -> Line ! Thrown {
     try vm.not_null(world)
     try need(mut vm, start, "Location start cannot be null")
-    let there = vm.peek_r(start, 0)
-    if there != world {
+    let is_place = vm.is_a(start, LOCATION)
+    if is_place and vm.peek_r(start, 0) != world {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Location start cannot be in a different world")
     }
     try need(mut vm, direction, "Vector direction cannot be null")
-    let from = try spot(vm, start)
+    let from = if is_place { try spot(vm, start) } else { (try x_of(vm, start), try y_of(vm, start), try z_of(vm, start)) }
     let d = try spot(vm, direction)
     let squared = d.0 * d.0 + d.1 * d.1 + d.2 * d.2
     if squared <= 0.0 {
@@ -72,6 +74,95 @@ fn block_hit(vm: mut Vm, l: Line, far: f64, solid: bool, fluids: i32) -> Ref {
     let block = new_block(mut vm, l.world, hit.block.0, hit.block.1, hit.block.2)
     let face = face_ref(mut vm, hit.face)
     return new_ray_hit(mut vm, at, block, face, NULL)
+}
+
+/// What a line is to meet, how far it goes and how wide it is for entities.
+pub struct Sight {
+    pub far: f64
+    pub wider: f64 = 0.0
+    /// A `FluidCollisionMode`.
+    pub mode: Ref
+    /// A `BlockCollisionMode`'s name: `OUTLINE`, `COLLIDER` or `VISUAL`.
+    pub shape: String = "OUTLINE"
+    pub blocks: bool = true
+    pub entities: bool = true
+    /// Which of either count, or null for all of them.
+    pub keeps_block: Ref = NULL
+    pub keeps_entity: Ref = NULL
+}
+
+// How far past the end of a block a line goes on to be in the next.
+const PAST: f64 = 1.0e-7
+
+// Whether one sees through a whole block, as its visual shape has it.
+fn is_clear(name: String) -> bool {
+    return ["glass", "glass_pane", "_bars", "copper_grate"].any(|end| name.ends_with(end))
+}
+
+// The first block a line meets that counts. Past one that doesn't, it goes on from where it leaves that
+// block's place.
+fn block_kept(vm: mut Vm, l: Line, s: Sight, fluids: i32) -> Ref ! Thrown {
+    if s.far < 0.0 {
+        return NULL
+    }
+    if s.keeps_block == NULL and s.shape != "VISUAL" {
+        return block_hit(mut vm, l, s.far, s.shape != "OUTLINE", fluids)
+    }
+    var from = l.from
+    var left = s.far
+    while left > 0.0 {
+        let hit = ray(vm.host, l.id, from, l.toward, left, s.shape != "OUTLINE", fluids) else return NULL
+        let block = new_block(mut vm, l.world, hit.block.0, hit.block.1, hit.block.2)
+        var counts = true
+        if s.shape == "VISUAL" {
+            let state = try state_in(mut vm, l.world, hit.block)
+            counts = not is_clear(block_table(mut vm).value.name_of(state).copy())
+        }
+        if counts and s.keeps_block != NULL {
+            counts = (try (vm.hooks.test_one)(mut vm, s.keeps_block, block)) != 0
+        }
+        if counts {
+            let at = new_vector(mut vm, hit.at)
+            let face = face_ref(mut vm, hit.face)
+            return new_ray_hit(mut vm, at, block, face, NULL)
+        }
+        let there = (hit.at.0 + l.toward.0 * PAST, hit.at.1 + l.toward.1 * PAST, hit.at.2 + l.toward.2 * PAST)
+        let more = far_from(there, from) + way_out(there, l.toward) + PAST
+        from = (from.0 + l.toward.0 * more, from.1 + l.toward.1 * more, from.2 + l.toward.2 * more)
+        left -= more
+    }
+    return NULL
+}
+
+// How far it is from a place to where a line leaves the block it's in.
+fn way_out(at: (f64, f64, f64), toward: (f64, f64, f64)) -> f64 {
+    var least = 2.0
+    for (p, d) in [(at.0, toward.0), (at.1, toward.1), (at.2, toward.2)] {
+        if d.abs() < 1.0e-12 {
+            continue
+        }
+        let edge = if d > 0.0 { p.floor() + 1.0 } else { p.floor() }
+        least = least.min(((edge - p) / d).max(0.0))
+    }
+    return least
+}
+
+/// What a line through a world meets first of what it's to meet. `start` can be a location or a position.
+pub fn trace(vm: mut Vm, world: Ref, start: Ref, direction: Ref, s: Sight) -> Ref ! Thrown {
+    let l = try line_of(mut vm, world, start, direction)
+    let fluids = try fluids_of(mut vm, s.mode)
+    let block = if s.blocks { try block_kept(mut vm, l, s, fluids) } else { NULL }
+    if not s.entities {
+        return block
+    }
+    // An entity behind the block isn't met.
+    var left = s.far
+    if block != NULL {
+        let at = vm.peek_r(block, 0)
+        left = far_from(try spot(vm, at), l.from)
+    }
+    let entity = try entity_hit(mut vm, l, left, s.wider, s.keeps_entity, none)
+    return if entity == NULL { block } else { entity }
 }
 
 // The entity a line meets first whose box is `wider` to each side than it is, and that `keep` takes if
@@ -149,6 +240,17 @@ pub fn trace_entities_if(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far:
     return try trace_entities_kept(mut vm, this, start, direction, far, 0.0, keep)
 }
 
+//@ org/bukkit/World.rayTraceBlocks(Lio/papermc/paper/math/Position;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;ZLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_blocks_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool, keep: Ref) -> Ref ! Thrown {
+    return try trace(mut vm, this, start, direction, Sight { far: far, mode: mode, shape: String(if solid { "COLLIDER" } else { "OUTLINE" }), entities: false, keeps_block: keep })
+}
+
+//@ org/bukkit/World.rayTrace(Lio/papermc/paper/math/Position;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;ZDLjava/util/function/Predicate;Ljava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
+pub fn trace_both_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool, wider: f64, keep: Ref, keep_block: Ref) -> Ref ! Thrown {
+    return try trace(mut vm, this, start, direction, Sight { far: far, wider: wider, mode: mode, shape: String(if solid { "COLLIDER" } else { "OUTLINE" }), keeps_block: keep_block, keeps_entity: keep })
+}
+
+//@ org/bukkit/World.rayTraceEntities(Lio/papermc/paper/math/Position;Lorg/bukkit/util/Vector;DDLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
 //@ org/bukkit/World.rayTraceEntities(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DDLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
 pub fn trace_entities_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, wider: f64, keep: Ref) -> Ref ! Thrown {
     let l = try line_of(mut vm, this, start, direction)
@@ -157,17 +259,7 @@ pub fn trace_entities_kept(vm: mut Vm, this: Ref, start: Ref, direction: Ref, fa
 
 //@ org/bukkit/World.rayTrace(Lorg/bukkit/Location;Lorg/bukkit/util/Vector;DLorg/bukkit/FluidCollisionMode;ZDLjava/util/function/Predicate;)Lorg/bukkit/util/RayTraceResult;
 pub fn trace_both(vm: mut Vm, this: Ref, start: Ref, direction: Ref, far: f64, mode: Ref, solid: bool, wider: f64, keep: Ref) -> Ref ! Thrown {
-    let l = try line_of(mut vm, this, start, direction)
-    let fluids = try fluids_of(mut vm, mode)
-    let block = block_hit(mut vm, l, far, solid, fluids)
-    // An entity behind the block isn't met.
-    var left = far
-    if block != NULL {
-        let at = vm.peek_r(block, 0)
-        left = far_from(try spot(vm, at), l.from)
-    }
-    let entity = try entity_hit(mut vm, l, left, wider, keep, none)
-    return if entity == NULL { block } else { entity }
+    return try trace_both_kept(mut vm, this, start, direction, far, mode, solid, wider, keep, NULL)
 }
 
 // Of someone's eyes.

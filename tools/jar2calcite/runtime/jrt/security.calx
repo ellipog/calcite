@@ -7,18 +7,20 @@ import jrt.big_integer.{held, new_big, random_prime}
 import jrt.charsets.{byte_array, new_byte_array, signed, unsigned}
 import jrt.chars.{chars_at, from_units}
 import jrt.classes.{AEADBAD_TAG_EXCEPTION, BAD_PADDING_EXCEPTION, CHAR_ARRAY, CIPHER, CODE_SOURCE, DESEDE_KEY_SPEC, DESKEY_SPEC, GCMPARAMETER_SPEC, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_BLOCK_SIZE_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INVALID_ALGORITHM_PARAMETER_EXCEPTION, BAD_KEY_EXCEPTION, INVALID_KEY_SPEC_EXCEPTION, INVALID_PARAMETER_EXCEPTION, IV_PARAMETER_SPEC, KEY, KEY_FACTORY, KEY_GENERATOR, KEY_PAIR, KEY_PAIR_GENERATOR, MAC, MESSAGE_DIGEST, NO_SUCH_ALGORITHM_EXCEPTION, NO_SUCH_METHOD_ERROR, NO_SUCH_PROVIDER_EXCEPTION, NULL_POINTER_EXCEPTION, OTHER_PUBLIC_KEY, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, PROTECTION_DOMAIN, PROVIDER, PROVIDER_ARRAY, RSAPRIVATE_CRT_KEY_IMPL, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_IMPL, RSAPUBLIC_KEY_SPEC, SECRET_KEY_FACTORY, SECRET_KEY_SPEC, SECURE_RANDOM, SEEDED_RANDOM, SHORT_BUFFER_EXCEPTION, SIGNATURE, SIGNATURE_EXCEPTION, X509_ENCODED_KEY_SPEC}
+import jrt.curve_keys
 import jrt.data.{Data}
 import jrt.hashes.{HashKind, hash_named}
 
 import jrt.object.{new_table, table_put}
 import jrt.rsa
+import jrt.seeds
 import jrt.x509.{key_kind}
 import jrt.vm.{MESSAGE, Vm}
 import std.bigint.{BigInt}
 
-// `java.security` and `javax.crypto`: hashes, HMACs, AES, RSA and the keys for them. What Java has and
-// this hasn't, such as elliptic curves, is a `NoSuchMethodError` that says so, not Java's own exception for
-// something that doesn't exist, which a plugin could take as an answer.
+// `java.security` and `javax.crypto`: hashes, HMACs, AES, RSA and the keys for them. `curve_keys` has the ones on
+// elliptic curves. What Java has and this hasn't, such as Ed25519, is a `NoSuchMethodError` that says so, not
+// Java's own exception for something that doesn't exist, which a plugin could take as an answer.
 
 fn no_algorithm(vm: mut Vm, why: String) -> Thrown {
     return vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, why)
@@ -464,7 +466,7 @@ pub fn random_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     let text = try name_given(mut vm, name)
     return match text.to_upper_root() {
         // The one whose numbers a seed decides.
-        "SHA1PRNG" => vm.new_object(SEEDED_RANDOM),
+        "SHA1PRNG" => seeds.new_random(mut vm),
         "NATIVEPRNG" | "NATIVEPRNGBLOCKING" | "NATIVEPRNGNONBLOCKING" | "DRBG" => vm.new_object(SECURE_RANDOM),
         _ => fail no_algorithm(mut vm, "{text} SecureRandom not available"),
     }
@@ -494,6 +496,28 @@ pub fn random_add_seed(vm: Vm, this: Ref, seed: Ref) ! Thrown {
     try random_init_seed(vm, this, seed)
 }
 
+//@ calcite/SeededRandom.setSeed([B)V
+pub fn random_set_seed(vm: mut Vm, this: Ref, seed: Ref) ! Thrown {
+    try vm.not_null(this)
+    let bytes = try byte_array(vm, seed)
+    seeds.add(mut vm, this, bytes)
+}
+
+//@ calcite/SeededRandom.setSeed(J)V
+pub fn random_set_seed_long(vm: mut Vm, this: Ref, seed: i64) ! Thrown {
+    try vm.not_null(this)
+    // Java takes a nought for none.
+    if seed == 0 {
+        return
+    }
+    // The lowest byte first.
+    var bytes: List<u8> = []
+    for i in 0..8u32 {
+        bytes.push(u8.wrap(seed >> i * 8))
+    }
+    seeds.add(mut vm, this, bytes)
+}
+
 //@ java/security/SecureRandom.generateSeed(I)[B
 pub fn random_seed_bytes(vm: mut Vm, this: Ref, n: i32) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -518,9 +542,7 @@ pub fn random_algorithm(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/security/SecureRandom.toString()Ljava/lang/String;
 pub fn random_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    try vm.not_null(this)
-    let is_seeded = vm.is_a(this, SEEDED_RANDOM)
-    return vm.new_text(if is_seeded { "SecureRandom" } else { "NativePRNG" })
+    return try random_algorithm(mut vm, this)
 }
 
 // `KeyGenerator` and `SecretKeyFactory`.
@@ -574,13 +596,20 @@ pub fn generator_init(vm: mut Vm, this: Ref, bits: i32) ! Thrown {
 }
 
 //@ javax/crypto/KeyGenerator.init(ILjava/security/SecureRandom;)V
-pub fn generator_init_random(vm: mut Vm, this: Ref, bits: i32, _random: Ref) ! Thrown {
+pub fn generator_init_random(vm: mut Vm, this: Ref, bits: i32, random: Ref) ! Thrown {
     try generator_init(mut vm, this, bits)
+    vm.put_r(this, 1, random)
 }
 
 //@ javax/crypto/KeyGenerator.init(Ljava/security/SecureRandom;)V
-pub fn generator_init_only_random(vm: Vm, this: Ref, _random: Ref) ! Thrown {
-    try vm.not_null(this)
+pub fn generator_init_only_random(vm: mut Vm, this: Ref, random: Ref) ! Thrown {
+    try vm.set_r(this, 1, random)
+}
+
+// The bytes for a key, from the random numbers it was given if they follow a seed: plugins make a key from
+// a password that way.
+fn key_bytes(vm: mut Vm, random: Ref, n: usize) -> List<u8> {
+    return if random != NULL and vm.is_a(random, SEEDED_RANDOM) { seeds.draw(mut vm, random, n) } else { random_bytes(mut vm, n) }
 }
 
 //@ javax/crypto/KeyGenerator.generateKey()Ljavax/crypto/SecretKey;
@@ -588,8 +617,9 @@ pub fn generator_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let name = try vm.text(try vm.get_r(this, 0))
     let bits = vm.peek_i(this, 0)
     let family = family_of(name) ?? AES
+    let random = vm.peek_r(this, 1)
     if family == DES or family == TRIPLE_DES {
-        var bytes = with_parity(random_bytes(mut vm, if bits == 56 { 8 } else if bits == 112 { 16 } else { 24 }))
+        var bytes = with_parity(key_bytes(mut vm, random, if bits == 56 { 8 } else if bits == 112 { 16 } else { 24 }))
         if bits == 112 {
             // The third key is the first again.
             let first = bytes[..8].copy()
@@ -597,7 +627,7 @@ pub fn generator_key(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         }
         return new_secret(mut vm, name, bytes)
     }
-    let bytes = random_bytes(mut vm, usize.wrap((bits + 7) / 8))
+    let bytes = key_bytes(mut vm, random, usize.wrap((bits + 7) / 8))
     return new_secret(mut vm, name, bytes)
 }
 
@@ -792,13 +822,13 @@ pub fn rsa_private_exponent(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, 2)
 }
 
-// Curves and the rest are in Java but not here.
-fn rsa_only(vm: mut Vm, name: Ref, what: str) ! Thrown {
+// Whether it's for elliptic curves rather than RSA. The rest are in Java but not here.
+fn for_curves(vm: mut Vm, name: Ref, what: str) -> bool ! Thrown {
     let text = try name_given(mut vm, name)
-    if text.to_upper_root() == "RSA" {
-        return
+    if text.to_upper_root() == "RSA" or text.to_upper_root() == "EC" {
+        return text.len() == 2
     }
-    if ["EC", "ED25519", "ED448", "EDDSA", "X25519", "X448", "XDH", "DSA", "DH", "DIFFIEHELLMAN", "RSASSA-PSS"].any(|k| text.to_upper_root() == k) {
+    if ["ED25519", "ED448", "EDDSA", "X25519", "X448", "XDH", "DSA", "DH", "DIFFIEHELLMAN", "RSASSA-PSS"].any(|k| text.to_upper_root() == k) {
         fail not_here(mut vm, "java.security.{what} of {text}")
     }
     fail no_algorithm(mut vm, "{text} {what} not available")
@@ -806,7 +836,9 @@ fn rsa_only(vm: mut Vm, name: Ref, what: str) ! Thrown {
 
 //@ java/security/KeyPairGenerator.getInstance(Ljava/lang/String;)Ljava/security/KeyPairGenerator;
 pub fn pairs_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    try rsa_only(mut vm, name, "KeyPairGenerator")
+    if try for_curves(mut vm, name, "KeyPairGenerator") {
+        return curve_keys.new_generator(mut vm, name)
+    }
     let o = vm.new_object(KEY_PAIR_GENERATOR)
     vm.put_r(o, 0, name)
     vm.put_i(o, 0, 3072)
@@ -877,7 +909,9 @@ pub fn pair_private(vm: Vm, this: Ref) -> Ref ! Thrown {
 
 //@ java/security/KeyFactory.getInstance(Ljava/lang/String;)Ljava/security/KeyFactory;
 pub fn keys_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
-    try rsa_only(mut vm, name, "KeyFactory")
+    if try for_curves(mut vm, name, "KeyFactory") {
+        return curve_keys.new_factory(mut vm, name)
+    }
     let o = vm.new_object(KEY_FACTORY)
     vm.put_r(o, 0, name)
     return o
@@ -954,6 +988,10 @@ fn signature_hash(name: String) -> HashKind? {
 pub fn signature_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
     let text = try name_given(mut vm, name)
     if signature_hash(text) == none {
+        let on_curve = try curve_keys.new_signature(mut vm, name)
+        if on_curve != NULL {
+            return on_curve
+        }
         let upper = text.to_upper_root()
         if upper.contains("ECDSA") or upper.contains("DSA") or upper.contains("ED25519") or upper.contains("PSS") or upper.contains("NONEWITHRSA") {
             fail not_here(mut vm, "java.security.Signature of {text}")
@@ -1623,12 +1661,18 @@ pub fn cipher_unwrap(vm: mut Vm, this: Ref, bytes: Ref, name: Ref, kind: i32) ->
         },
     }
     if kind == PUBLIC {
-        try rsa_only(mut vm, name, "KeyFactory")
+        if try for_curves(mut vm, name, "KeyFactory") {
+            let found = curve_keys.public_from(mut vm, out) else fail vm.raise(BAD_KEY_EXCEPTION, "Unable to decode key")
+            return found
+        }
         let key = rsa.read_public(out) else fail vm.raise(BAD_KEY_EXCEPTION, "invalid key format")
         return new_public(mut vm, key)
     }
     if kind == PRIVATE {
-        try rsa_only(mut vm, name, "KeyFactory")
+        if try for_curves(mut vm, name, "KeyFactory") {
+            let found = curve_keys.private_from(mut vm, out) else fail vm.raise(BAD_KEY_EXCEPTION, "Unable to decode key")
+            return found
+        }
         let key = rsa.read_private(out) else fail vm.raise(BAD_KEY_EXCEPTION, "invalid key format")
         return new_private(mut vm, key)
     }

@@ -1,7 +1,8 @@
 module jrt.sources
 
 import jrt.base.{NULL, Ref}
-import jrt.vm.{Vm}
+import jrt.classes.{APP_CLASS_LOADER, PLATFORM_CLASS_LOADER}
+import jrt.vm.{Loading, Vm}
 
 // Which jar's code sees which classes and files, as Java's class loaders decide it. Paper has one for
 // the server with its libraries, and two for each plugin: one for its own jar, and one for the
@@ -11,14 +12,29 @@ import jrt.vm.{Vm}
 // plugins it depends on, and in all the others. A library's finds the server's and what's in the same
 // plugin's libraries. Two plugins can each have an `a/B`: the machine calls the second `a/B.2`.
 //
-// `Vm.owners`, `Vm.libraries` and `Vm.sees` are from the converter, and are empty for one plugin
-// without libraries, which sees everything there is.
+// A jar that a plugin opens itself as it runs has a number too, after all of those, in the order of
+// `Vm.held`. Which loader has it is only known once one opens it: `jrt.url_loaders`.
+//
+// `Vm.owners`, `Vm.libraries`, `Vm.sees` and `Vm.held` are from the converter, and are empty for one
+// plugin without libraries, which sees everything there is.
 
 /// The server's loader, which has Paper's libraries too.
 pub const SERVERS: i32 = -1
 
-fn plugin_count(vm: Vm) -> i32 {
+pub fn plugin_count(vm: Vm) -> i32 {
     return i32.wrap(vm.sees.len()).max(1)
+}
+
+// The place in `Vm.held` of the library at `at` in `Vm.libraries`, or none if it's there from the start or `at` is
+// below 0, as it is for a plugin's own jar.
+fn held_place(vm: Vm, at: i32) -> usize? {
+    return if at < 0 { none } else { vm.held.position(|h| h.library == at) }
+}
+
+/// The place in `Vm.held` of the jar that the loader numbered `loader` stands for, or none.
+pub fn held_by(vm: Vm, loader: i32) -> usize? {
+    let first = plugin_count(vm) * 2
+    return if loader >= first { some(usize.wrap(loader - first)) } else { none }
 }
 
 /// The number of the loader a class is from.
@@ -37,6 +53,9 @@ pub fn loader_number(vm: Vm, class: i32) -> i32 {
     if source < count {
         return if source < 0 { SERVERS } else { source * 2 }
     }
+    if let at = held_place(vm, source - count) {
+        return count * 2 + i32.wrap(at)
+    }
     let (_, plugin) = vm.libraries[usize.wrap(source - count)]
     return if plugin < 0 { SERVERS } else { plugin * 2 + 1 }
 }
@@ -50,6 +69,18 @@ pub fn callers(vm: Vm) -> i32 {
 fn order_of(vm: Vm, loader: i32) -> List<i32> {
     if loader < 0 {
         return []
+    }
+    if let at = held_by(vm, loader) {
+        // Its plugin's, then its own, then the other jars the plugin opens.
+        let plugin = vm.held[at].plugin
+        var all = order_of(vm, plugin * 2)
+        all.push(loader)
+        for (i, h) in vm.held.enumerate() {
+            if i != at and h.plugin == plugin {
+                all.push(plugin_count(vm) * 2 + i32.wrap(i))
+            }
+        }
+        return all
     }
     if loader % 2 == 1 {
         return [loader]
@@ -66,29 +97,84 @@ fn order_of(vm: Vm, loader: i32) -> List<i32> {
     return out
 }
 
-/// Whether a loader finds a class that's from `other`.
-pub fn sees_loader(vm: Vm, loader: i32, other: i32) -> bool {
-    return other == SERVERS or other == loader or order_of(vm, loader).contains(other)
+/// Whether a `ClassLoader` finds this very class.
+pub fn finds(vm: mut Vm, loader: Ref, class: i32) -> bool {
+    let from = loader_number(vm, class)
+    if from != SERVERS {
+        if let l = own_rules(vm, loader) {
+            let name = plain_name(vm.classes[usize.wrap(class)].name)
+            return (l.find)(mut vm, loader, name) == some(class)
+        }
+    }
+    let number = number_of_loader(vm, loader)
+    if from == SERVERS or from == number or order_of(vm, number).contains(from) {
+        return true
+    }
+    let name = plain_name(vm.classes[usize.wrap(class)].name)
+    return held_by(vm, from) != none and class_seen(mut vm, number, name) == some(class)
 }
 
-/// The class a loader finds by `name`, as bytecode has it, or none.
-pub fn class_seen(vm: mut Vm, loader: i32, name: String) -> i32? {
+/// A class's name as its class file has it: the machine calls the second `a/B` there is `a/B.2`.
+pub fn plain_name(name: String) -> String {
+    return name[..name.find(".") ?? name.len()].copy()
+}
+
+/// How a loader that the plugin made finds things, or none for the ones that are there without it.
+pub fn own_rules(vm: Vm, loader: Ref) -> Loading? {
+    if loader == NULL or vm.peek_i(loader, NUMBER) > 0 or vm.class_at(loader) == APP_CLASS_LOADER or vm.class_at(loader) == PLATFORM_CLASS_LOADER {
+        return none
+    }
+    return vm.loading
+}
+
+/// The class called `name` that's from the loader numbered `loader` itself, or none.
+pub fn class_from(vm: mut Vm, loader: i32, name: String) -> i32? {
+    for c in classes_called(mut vm, name) {
+        if c.0 == loader {
+            return some(c.1)
+        }
+    }
+    return none
+}
+
+// Every class of that name, each with the number of the loader it's from.
+fn classes_called(vm: mut Vm, name: String) -> List<(i32, i32)> {
     var all: List<(i32, i32)> = []
     if let first = vm.find_class(name) {
         if vm.classes[usize.wrap(first)].is_known {
             all.push((loader_number(vm, first), first))
         }
     }
-    for k in 2..=plugin_count(vm) * 2 {
+    for k in 2..=plugin_count(vm) * 2 + i32.wrap(vm.held.len()) {
         if let other = vm.find_class("{name}.{k}") {
             all.push((loader_number(vm, other), other))
         }
     }
+    return all
+}
+
+/// The class a loader finds by `name`, as bytecode has it, or none.
+pub fn class_seen(vm: mut Vm, loader: i32, name: String) -> i32? {
+    let loading = vm.loading
+    if held_by(vm, loader) != none {
+        if let l = loading {
+            return (l.seen)(mut vm, loader, name)
+        }
+    }
+    let all = classes_called(mut vm, name)
     var order = [SERVERS].to_list()
     order.extend(order_of(vm, loader))
     for from in order {
         if let had = all.find(|c| c.0 == from) {
             return some(had.1)
+        }
+        // A plugin can give its own loader more jars.
+        if from >= 0 and from % 2 == 0 and held_by(vm, from) == none {
+            if let l = loading {
+                if let found = (l.added)(mut vm, from, name) {
+                    return some(found)
+                }
+            }
         }
     }
     return none
@@ -101,6 +187,9 @@ pub fn jars_seen(vm: Vm, loader: i32) -> List<i32> {
     var its_own: List<i32> = []
     for (i, l) in vm.libraries.enumerate() {
         let source = plugin_count(vm) + i32.wrap(i)
+        if held_place(vm, i32.wrap(i)) != none {
+            continue
+        }
         if l.1 < 0 {
             papers.push(source)
         } else if loader >= 0 and l.1 == loader / 2 {
@@ -126,9 +215,20 @@ pub fn jars_seen(vm: Vm, loader: i32) -> List<i32> {
 pub fn jar_path(vm: Vm, source: i32) -> String {
     let count = plugin_count(vm)
     if source >= count {
+        if let at = held_place(vm, source - count) {
+            if not vm.held[at].path.is_empty() {
+                return vm.held[at].path.copy()
+            }
+        }
         return "libraries/{vm.libraries[usize.wrap(source - count)].0}.jar"
     }
     return "plugins/{plugin_name(vm, source)}.jar"
+}
+
+/// The address of the jar numbered `source`, such as `file:/server/plugins/Name.jar`.
+pub fn jar_address(vm: Vm, source: i32) -> String {
+    let path = jar_path(vm, source)
+    return if path.starts_with("/") { "file:{path}" } else { "file:{vm.host.server_folder().trim_suffix("/")}/{path}" }
 }
 
 // The server knows a plugin's jar only by the plugin's name, which its description starts a line with.
@@ -159,7 +259,8 @@ pub fn file_at(vm: Vm, address: String) -> (i32, String)? {
 /// The number of the jar that's at `path` from the server's folder.
 pub fn jar_at(vm: Vm, path: String) -> i32? {
     for source in 0..plugin_count(vm) + i32.wrap(vm.libraries.len()) {
-        if jar_path(vm, source) == path {
+        // One that a plugin opened is on the disk.
+        if held_place(vm, source - plugin_count(vm)) == none and jar_path(vm, source) == path {
             return some(source)
         }
     }
