@@ -62,7 +62,7 @@ int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* 
 | --- | --- | --- |
 | `database` | `u32` | 数据库。 |
 | `sql` | `bytes` | UTF-8 编码的语句。 |
-| `later` | `bool` | 耗时较长时（例如等待磁盘的提交）是否可以在 tick 之外继续。这时回复带有标志 4 和供 `database_result` 使用的编号（`u32`），对该数据库的其他调用会等它完成。 |
+| `later` | `bool` | 耗时较长时（例如等待磁盘的提交）是否可以在 tick 之外继续。这时回复带有标志 4 和供 `database_result` 使用的编号（`u32`），对该数据库的其他调用会等它完成。原生插件的调用从不这样做。 |
 
 结果： `bytes`. 包含文本中已处理字节数（`u32`）的回复；如果有语句失败，则到该语句之前为止。
 
@@ -103,7 +103,7 @@ int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t star
 | `start` | `bool` | 是否使用 `values` 中的值重新开始。否则从停下的地方继续。 |
 | `values` | `bytes` | 每个参数一个值：先用一个字节说明类型，然后是值。0 是 null，1 是整数（`i64`），2 是小数（`f64`），3 是文本，4 是 blob，后两者先写长度（`u32`）。 |
 | `most` | `u32` | 行的总字节数超过此值后，在该行之后停下，因此 0 表示一行。 |
-| `later` | `bool` | 耗时较长时（例如等待磁盘的提交）是否可以在 tick 之外继续。这时回复带有标志 4 和供 `database_result` 使用的编号（`u32`），对该数据库的其他调用会等它完成。 |
+| `later` | `bool` | 耗时较长时（例如等待磁盘的提交）是否可以在 tick 之外继续。这时回复带有标志 4 和供 `database_result` 使用的编号（`u32`），对该数据库的其他调用会等它完成。原生插件的调用从不这样做。 |
 
 结果： `bytes`. 回复，包含行的列数和行数（各为 `u32`），然后是每行的值，格式与 `values` 相同。小数后面是 SQLite 对它的文本表示，前面有其长度（`u32`）。
 
