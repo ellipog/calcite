@@ -1,0 +1,318 @@
+import code.{start}
+import jrt.agreements
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{held, new_big}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{DHPARAMETER_SPEC, DHPRIVATE_KEY_SPEC, DHPUBLIC_KEY_SPEC, ECFIELD_FP, ECGEN_PARAMETER_SPEC, ECPARAMETER_SPEC, ECPOINT, ECPRIVATE_KEY_SPEC, ECPUBLIC_KEY_SPEC, ELLIPTIC_CURVE, IV_PARAMETER_SPEC, PKCS8_ENCODED_KEY_SPEC, SECRET_KEY_SPEC, X509_ENCODED_KEY_SPEC}
+import jrt.curve_keys
+import jrt.curve_specs
+import jrt.parameters
+import jrt.security
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+import std.bytes.{from_hex, hex}
+
+// `KeyAgreement`, with the numbers RFC 5903 works out for each curve, Diffie-Hellman with RFC 7919's primes, and what both
+// are made of.
+
+fn main() {
+    over_curves()
+    curve_parts()
+    diffie_hellman()
+    known_primes()
+    ciphers_parameters()
+    println("agreements: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn number(vm: mut Vm, text: str) -> Ref {
+    return new_big(mut vm, BigInt.parse_radix(text, 16)!)
+}
+
+fn threw(vm: mut Vm, e: Thrown, wants: str) {
+    let o = vm.caught(e)
+    let text = text_of(mut vm, o)!
+    assert(text.starts_with(wants), "{text}, and not {wants}")
+}
+
+fn factory(vm: mut Vm, name: str) -> Ref {
+    let its = t(mut vm, name)
+    return security.keys_named(mut vm, its)!
+}
+
+// The keys of one side: its number and the point that goes with it.
+fn side(vm: mut Vm, curve: str, secret: str, x: str, y: str) -> (Ref, Ref) {
+    let name = t(mut vm, curve)
+    let by_name = vm.new_object(ECGEN_PARAMETER_SPEC)
+    curve_keys.spec_init(mut vm, by_name, name)!
+    let ec = t(mut vm, "EC")
+    let asked = parameters.named(mut vm, ec)!
+    parameters.init(mut vm, asked, by_name)!
+    let kind = vm.class_object(ECPARAMETER_SPEC)
+    let params = parameters.get_spec(mut vm, asked, kind)!
+    let made = factory(mut vm, "EC")
+    let (a, b) = (number(mut vm, x), number(mut vm, y))
+    let at = vm.new_object(ECPOINT)
+    curve_keys.point_init(mut vm, at, a, b)!
+    let open = vm.new_object(ECPUBLIC_KEY_SPEC)
+    curve_specs.public_init(mut vm, open, at, params)!
+    let mine = vm.new_object(ECPRIVATE_KEY_SPEC)
+    let n = number(mut vm, secret)
+    curve_specs.private_init(mut vm, mine, n, params)!
+    return (curve_keys.factory_private(mut vm, made, mine)!, curve_keys.factory_public(mut vm, made, open)!)
+}
+
+fn agree(vm: mut Vm, name: str, mine: Ref, other: Ref) -> String {
+    let its = t(mut vm, name)
+    let two = agreements.agreement_named(mut vm, its)!
+    agreements.agreement_init(mut vm, two, mine)!
+    assert(agreements.agreement_phase(mut vm, two, other, true)! == NULL)
+    let secret = agreements.agreement_secret(mut vm, two)!
+    // It can be used again, with the same key of its own.
+    if let err(e) = agreements.agreement_secret(mut vm, two) { threw(mut vm, e, "java.lang.IllegalStateException") } else { panic("nothing thrown") }
+    assert(agreements.agreement_phase(mut vm, two, other, true)! == NULL)
+    let room = new_byte_array(mut vm, [0u8; 300].to_list())
+    let n = agreements.agreement_secret_into(mut vm, two, room, 3)!
+    let bytes = byte_array(vm, secret)!
+    assert(usize.wrap(n) == bytes.len() and byte_array(vm, room)![3..3 + bytes.len()] == bytes[..], "the same into an array")
+    return hex(bytes)
+}
+
+fn over_curves() {
+    var vm = start()
+    let (a, open_a) = side(mut vm, "secp256r1", "C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433",
+        "DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180", "5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3")
+    let (b, open_b) = side(mut vm, "NIST P-256", "C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53",
+        "D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63", "56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB")
+    let want = "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
+    for (mine, other) in [(a, open_b), (b, open_a)] {
+        let got = agree(mut vm, "ECDH", mine, other)
+        assert(got == want, "RFC 5903: {got}")
+    }
+
+    // Two keys made here, on each curve.
+    for (bits, len) in [(256, 32usize), (384, 48usize), (521, 66usize)] {
+        let ec = t(mut vm, "EC")
+        let pairs = security.pairs_named(mut vm, ec)!
+        curve_keys.generator_init(mut vm, pairs, bits)!
+        let one = curve_keys.generate(mut vm, pairs)!
+        // The second by the first one's parameters, as whoever answers does it.
+        let first = vm.peek_r(one, 0)
+        let its = curve_keys.key_params(mut vm, first)!
+        let more = security.pairs_named(mut vm, ec)!
+        curve_keys.generator_init_spec(mut vm, more, its)!
+        let two = curve_keys.generate(mut vm, more)!
+        let (own1, own2) = (vm.peek_r(one, 1), vm.peek_r(two, 1))
+        let (open1, open2) = (vm.peek_r(one, 0), vm.peek_r(two, 0))
+        let got = agree(mut vm, "ecdh", own1, open2)
+        assert(got.len() == len * 2 and got == agree(mut vm, "ECDH", own2, open1), "both have the same of {bits} bits: {got}")
+        let kind = vm.class_object(ECPRIVATE_KEY_SPEC)
+        let made = factory(mut vm, "EC")
+        let spec = curve_keys.factory_spec(mut vm, made, own1, kind)!
+        let again = curve_keys.factory_private(mut vm, made, spec)!
+        assert(curve_keys.equals(vm, own1, again)!, "a key by its spec and back")
+    }
+
+    // What isn't right.
+    let name = t(mut vm, "ECDH")
+    let two = agreements.agreement_named(mut vm, name)!
+    if let err(e) = agreements.agreement_phase(mut vm, two, open_b, true) { threw(mut vm, e, "java.lang.IllegalStateException") } else { panic("nothing thrown") }
+    match agreements.agreement_init(mut vm, two, open_a) {
+        ok => panic("a public key as one's mine"),
+        err(e) => _ = vm.caught(e),
+    }
+    agreements.agreement_init(mut vm, two, a)!
+    if let err(e) = agreements.agreement_phase(mut vm, two, open_b, false) { threw(mut vm, e, "java.lang.IllegalStateException: Only two party agreement supported") } else { panic("nothing thrown") }
+    if let err(e) = agreements.agreement_phase(mut vm, two, a, true) { threw(mut vm, e, "java.security.InvalidKeyException") } else { panic("nothing thrown") }
+    if let err(e) = agreements.agreement_phase(mut vm, two, NULL, true) { threw(mut vm, e, "java.security.InvalidKeyException") } else { panic("nothing thrown") }
+    let odd = t(mut vm, "ECDX")
+    if let err(e) = agreements.agreement_named(mut vm, odd) { threw(mut vm, e, "java.security.NoSuchAlgorithmException: Algorithm ECDX not available") } else { panic("nothing thrown") }
+    if let err(e) = agreements.agreement_named(mut vm, NULL) { threw(mut vm, e, "java.lang.NullPointerException") } else { panic("nothing thrown") }
+    // A point beside the curve would give the key away bit by bit, so it never becomes a key.
+    let (x, y) = (number(mut vm, "5"), number(mut vm, "7"))
+    let beside = vm.new_object(ECPOINT)
+    curve_keys.point_init(mut vm, beside, x, y)!
+    let its = curve_keys.key_params(mut vm, open_a)!
+    let spec = vm.new_object(ECPUBLIC_KEY_SPEC)
+    curve_specs.public_init(mut vm, spec, beside, its)!
+    let made = factory(mut vm, "EC")
+    if let err(e) = curve_keys.factory_public(mut vm, made, spec) { threw(mut vm, e, "java.security.spec.InvalidKeySpecException") } else { panic("nothing thrown") }
+}
+
+// The numbers of a curve, as SSH's clients check a point with them.
+fn curve_parts() {
+    var vm = start()
+    let name = t(mut vm, "secp384r1")
+    let by_name = vm.new_object(ECGEN_PARAMETER_SPEC)
+    curve_keys.spec_init(mut vm, by_name, name)!
+    let ec = t(mut vm, "EC")
+    let asked = parameters.named(mut vm, ec)!
+    let kind = vm.class_object(ECPARAMETER_SPEC)
+    if let err(e) = parameters.get_spec(mut vm, asked, kind) { threw(mut vm, e, "java.security.spec.InvalidParameterSpecException") } else { panic("nothing thrown") }
+    parameters.init(mut vm, asked, by_name)!
+    match parameters.init(mut vm, asked, by_name) {
+        ok => panic("twice"),
+        err(e) => _ = vm.caught(e),
+    }
+    let params = parameters.get_spec(mut vm, asked, kind)!
+    let curve = vm.peek_r(params, 0)
+    let field = vm.peek_r(curve, 0)
+    assert(curve_specs.field_size(vm, field)! == 384 and curve_specs.cofactor(vm, params)! == 1)
+    let p = held(vm, vm.peek_r(field, 0))!
+    let (a, b) = (held(vm, vm.peek_r(curve, 1))!, held(vm, vm.peek_r(curve, 2))!)
+    let from = vm.peek_r(params, 1)
+    let (x, y) = (held(vm, vm.peek_r(from, 0))!, held(vm, vm.peek_r(from, 1))!)
+    assert((y * y - x * x * x - a * x - b).floor_mod(p).is_zero() and a == p - 3, "the point it starts from is on it")
+    // Its bytes are its name, and back.
+    let bytes = parameters.encoded(mut vm, asked)!
+    assert(hex(byte_array(vm, bytes)!) == "06052b81040022")
+    let back = parameters.named(mut vm, ec)!
+    parameters.init_bytes(mut vm, back, bytes)!
+    let as_name = vm.class_object(ECGEN_PARAMETER_SPEC)
+    let named = parameters.get_spec(mut vm, back, as_name)!
+    assert(vm.text(vm.peek_r(named, 0))! == "secp384r1")
+    // One that's made of the same numbers is the same one.
+    let again = vm.new_object(ELLIPTIC_CURVE)
+    let same_field = vm.new_object(ECFIELD_FP)
+    let (n1, n2, n3) = (new_big(mut vm, p), new_big(mut vm, a), new_big(mut vm, b))
+    curve_specs.field_init(mut vm, same_field, n1)!
+    curve_specs.curve_init(mut vm, again, same_field, n2, n3)!
+    assert(curve_specs.curve_equals(vm, curve, again)! and curve_specs.curve_hash(vm, curve)! == curve_specs.curve_hash(vm, again)!)
+    let whole = vm.new_object(ECPARAMETER_SPEC)
+    let order = vm.peek_r(params, 2)
+    curve_specs.params_init(mut vm, whole, again, from, order, 1)!
+    let pairs = security.pairs_named(mut vm, ec)!
+    curve_keys.generator_init_spec(mut vm, pairs, whole)!
+    let made = curve_keys.generate(mut vm, pairs)!
+    assert(vm.peek_i(vm.peek_r(made, 0), 0) == 384)
+    // Another curve is no curve of Java's.
+    let zero = number(mut vm, "0")
+    let seven = number(mut vm, "7")
+    let theirs = vm.new_object(ELLIPTIC_CURVE)
+    curve_specs.curve_init(mut vm, theirs, same_field, zero, seven)!
+    let odd = vm.new_object(ECPARAMETER_SPEC)
+    curve_specs.params_init(mut vm, odd, theirs, from, order, 1)!
+    match curve_keys.generator_init_spec(mut vm, pairs, odd) {
+        ok => panic("a curve Java hasn't"),
+        err(e) => _ = vm.caught(e),
+    }
+}
+
+fn dh_pair(vm: mut Vm, params: Ref) -> (Ref, Ref) {
+    let dh = t(mut vm, "DH")
+    let pairs = security.pairs_named(mut vm, dh)!
+    if params == NULL { agreements.generator_init(mut vm, pairs, 2048)! } else { agreements.generator_init_spec(mut vm, pairs, params)! }
+    let made = agreements.generate(mut vm, pairs)!
+    return (vm.peek_r(made, 1), vm.peek_r(made, 0))
+}
+
+fn diffie_hellman() {
+    var vm = start()
+    // As SSH does it: a group the two know, and only the number of the other one.
+    let prime = agreements.known_prime(2048)!
+    let (p, g) = (new_big(mut vm, prime), number(mut vm, "2"))
+    let params = vm.new_object(DHPARAMETER_SPEC)
+    agreements.params_init(mut vm, params, p, g)!
+    let (mine, open) = dh_pair(mut vm, params)
+    let (other, other_open) = dh_pair(mut vm, NULL)
+    let sent = agreements.number(vm, open)!
+    let spec = vm.new_object(DHPUBLIC_KEY_SPEC)
+    agreements.key_spec_init(mut vm, spec, sent, p, g)!
+    let made = factory(mut vm, "DH")
+    let theirs = agreements.factory_public(mut vm, made, spec)!
+    assert(agreements.equals(vm, theirs, open)!, "the key by its number")
+    let got = agree(mut vm, "DH", mine, other_open)
+    assert(got.len() == 512 and got == agree(mut vm, "DiffieHellman", other, theirs), "both have the same: {got}")
+
+    // Its bytes, and back.
+    for (key, class, is_public) in [(mine, PKCS8_ENCODED_KEY_SPEC, false), (open, X509_ENCODED_KEY_SPEC, true)] {
+        let kind = vm.class_object(class)
+        let bytes = agreements.factory_spec(mut vm, made, key, kind)!
+        let back = if is_public { agreements.factory_public(mut vm, made, bytes)! } else { agreements.factory_private(mut vm, made, bytes)! }
+        assert(agreements.equals(vm, back, key)!, "a key by its bytes")
+    }
+    for bytes in ["", "30", "3003020100", "300b300906072a8648ce3d0201"] {
+        let raw = new_byte_array(mut vm, from_hex(bytes)!)
+        let spoilt = vm.new_object(X509_ENCODED_KEY_SPEC)
+        security.encoded_init(mut vm, spoilt, raw)!
+        if let err(e) = agreements.factory_public(mut vm, made, spoilt) { threw(mut vm, e, "java.security.spec.InvalidKeySpecException") } else { panic("nothing thrown") }
+    }
+
+    // With numbers small enough to follow, and zeros in front of the secret: 5 to the 6 and to the 15 modulo 23 is 2. The
+    // numbers at the ends, 1 and the one below the prime, are refused.
+    let two = t(mut vm, "DH")
+    let name = agreements.agreement_named(mut vm, two)!
+    agreements.agreement_init(mut vm, name, mine)!
+    for bad in [BigInt.from(0), BigInt.from(1), prime - 1, prime.copy()] {
+        let n = new_big(mut vm, bad)
+        let at = vm.new_object(DHPUBLIC_KEY_SPEC)
+        agreements.key_spec_init(mut vm, at, n, p, g)!
+        let key = agreements.factory_public(mut vm, made, at)!
+        if let err(e) = agreements.agreement_phase(mut vm, name, key, true) { threw(mut vm, e, "java.security.InvalidKeyException: Diffie-Hellman public key is too") } else { panic("nothing thrown") }
+    }
+    // The number 2 to the power of an own key can't be short, so a short secret comes from a key of one's own: 2 is y, and
+    // the own number 3, which gives 8.
+    let (three, y) = (number(mut vm, "3"), number(mut vm, "2"))
+    let private_spec = vm.new_object(DHPRIVATE_KEY_SPEC)
+    agreements.key_spec_init(mut vm, private_spec, three, p, g)!
+    let small = agreements.factory_private(mut vm, made, private_spec)!
+    let at = vm.new_object(DHPUBLIC_KEY_SPEC)
+    agreements.key_spec_init(mut vm, at, y, p, g)!
+    let key = agreements.factory_public(mut vm, made, at)!
+    let short = agree(mut vm, "DH", small, key)
+    assert(short.len() == 512 and short.ends_with("08") and short[..510].to_bytes().all(|b| b == b'0'), "as long as the prime: {short}")
+
+    // Three of them, each handing on what it has.
+    let (third, third_open) = dh_pair(mut vm, params)
+    let round = agreements.agreement_named(mut vm, two)!
+    agreements.agreement_init(mut vm, round, mine)!
+    let so_far = agreements.agreement_phase(mut vm, round, other_open, false)!
+    let last = agreements.agreement_named(mut vm, two)!
+    agreements.agreement_init(mut vm, last, third)!
+    _ = agreements.agreement_phase(mut vm, last, so_far, true)!
+    let one = agreements.agreement_secret(mut vm, last)!
+    let again = agreements.agreement_named(mut vm, two)!
+    agreements.agreement_init(mut vm, again, mine)!
+    let from_third = agreements.agreement_phase(mut vm, again, third_open, false)!
+    let end = agreements.agreement_named(mut vm, two)!
+    agreements.agreement_init(mut vm, end, other)!
+    _ = agreements.agreement_phase(mut vm, end, from_third, true)!
+    let same = agreements.agreement_secret(mut vm, end)!
+    assert(byte_array(vm, one)! == byte_array(vm, same)!, "three agree")
+}
+
+// RFC 7919 gives them in hex, which begins with 64 ones and then the number e, and ends with 64 ones.
+fn known_primes() {
+    for (bits, last) in [(2048, "886b423861285c97ffffffffffffffff"), (3072, "25e41d2b66c62e37ffffffffffffffff"), (4096, "5e655f6affffffffffffffff")] {
+        let p = agreements.known_prime(bits)!
+        let text = p.to_radix(16)
+        assert(text.starts_with("ffffffffffffffffadf85458a2bb4a9aafdc5620273d3cf1") and text.ends_with(last) and p.bit_len() == u64.wrap(bits), "the prime with {bits} bits: {text}")
+        // The number 2 to the power of half of it comes to 1, as the RFC's are safe primes.
+        assert(BigInt.from(2).mod_pow((p - 1).shr(1), p) == BigInt.from(1), "{bits} isn't a prime")
+    }
+    assert(agreements.known_prime(1024) == none)
+}
+
+// What a cipher went by, which is how one that made its own first bytes tells of them.
+fn ciphers_parameters() {
+    var vm = start()
+    let how = t(mut vm, "AES/CBC/PKCS5Padding")
+    let cipher = security.cipher_named(mut vm, how)!
+    let secret = new_byte_array(mut vm, "sixteen of these".to_bytes())
+    let aes = t(mut vm, "AES")
+    let key = vm.new_object(SECRET_KEY_SPEC)
+    security.secret_init(mut vm, key, secret, aes)!
+    security.cipher_init(mut vm, cipher, 1, key)!
+    let params = security.cipher_parameters(mut vm, cipher)!
+    let kind = vm.class_object(IV_PARAMETER_SPEC)
+    let spec = parameters.get_spec(mut vm, params, kind)!
+    let iv = security.iv_get(mut vm, spec)!
+    let its = security.cipher_iv(mut vm, cipher)!
+    assert(byte_array(vm, iv)! == byte_array(vm, its)! and byte_array(vm, iv)!.len() == 16)
+    let bytes = parameters.encoded(mut vm, params)!
+    assert(hex(byte_array(vm, bytes)!) == "0410{hex(byte_array(vm, iv)!)}")
+}
