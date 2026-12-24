@@ -1460,6 +1460,11 @@ pub const EVENT_WORLD_LOAD: u32 = 170
 /// The `world_unload` event. A world was closed while the server runs, and is gone. It fires once
 /// the call that closed it is over, also for the plugin that did.
 pub const EVENT_WORLD_UNLOAD: u32 = 171
+/// The `terrain_wanted` event. Chunks of worlds that a plugin opened with `made` wait for it. The
+/// plugin takes them with `terrain_next` and answers each with `terrain_make`. It fires between
+/// ticks, and in the middle of one where the server can't go on without the chunk. A plugin that
+/// leaves chunks waiting is asked for them again a second later.
+pub const EVENT_TERRAIN_WANTED: u32 = 172
 /// The `lectern_take` event. A player is taking the book out of a lectern. Cancelling leaves it
 /// there.
 pub const EVENT_LECTERN_TAKE: u32 = 180
@@ -2501,6 +2506,10 @@ pub const FN_BLOCK_OUTLINE: u32 = 390
 pub const FN_WORLD_OPEN: u32 = 391
 /// The `world_close` function's ID.
 pub const FN_WORLD_CLOSE: u32 = 392
+/// The `terrain_next` function's ID.
+pub const FN_TERRAIN_NEXT: u32 = 393
+/// The `terrain_make` function's ID.
+pub const FN_TERRAIN_MAKE: u32 = 394
 /// The `database_open` function's ID.
 pub const FN_DATABASE_OPEN: u32 = 400
 /// The `database_close` function's ID.
@@ -6342,6 +6351,8 @@ pub fn fn_info(id: u32) -> FnInfo? {
         390 => some(FnInfo { id: 390, name: "block_outline", group: "block", scopes: 32, load_only: false, feature: 0, capability: -1, since_minor: 21, protocol: false, arity: 5, wire: "u64 u32 i32 i32 mptr len" }),
         391 => some(FnInfo { id: 391, name: "world_open", group: "world", scopes: 32, load_only: false, feature: 2, capability: 11, since_minor: 21, protocol: false, arity: 5, wire: "u64 cptr len cptr len out_u64" }),
         392 => some(FnInfo { id: 392, name: "world_close", group: "world", scopes: 32, load_only: false, feature: 2, capability: 11, since_minor: 21, protocol: false, arity: 2, wire: "u64 u64 u32" }),
+        393 => some(FnInfo { id: 393, name: "terrain_next", group: "world", scopes: 35, load_only: false, feature: 2, capability: 11, since_minor: 21, protocol: false, arity: 2, wire: "u64 mptr len" }),
+        394 => some(FnInfo { id: 394, name: "terrain_make", group: "world", scopes: 35, load_only: false, feature: 2, capability: 11, since_minor: 21, protocol: false, arity: 6, wire: "u64 u64 cptr len cptr len u32" }),
         400 => some(FnInfo { id: 400, name: "database_open", group: "database", scopes: 43, load_only: false, feature: 13, capability: 29, since_minor: 21, protocol: false, arity: 5, wire: "u64 cptr len u32 mptr len" }),
         401 => some(FnInfo { id: 401, name: "database_close", group: "database", scopes: 43, load_only: false, feature: 13, capability: 29, since_minor: 21, protocol: false, arity: 3, wire: "u64 u32 mptr len" }),
         402 => some(FnInfo { id: 402, name: "database_run", group: "database", scopes: 43, load_only: false, feature: 13, capability: 29, since_minor: 21, protocol: false, arity: 6, wire: "u64 u32 cptr len u32 mptr len" }),
@@ -6728,6 +6739,8 @@ pub fn fn_by_name(name: String) -> u32? {
         "block_outline" => some(390),
         "world_open" => some(391),
         "world_close" => some(392),
+        "terrain_next" => some(393),
+        "terrain_make" => some(394),
         "database_open" => some(400),
         "database_close" => some(401),
         "database_run" => some(402),
@@ -6919,6 +6932,7 @@ pub fn event_info(id: u32) -> EventInfo? {
         169 => some(EventInfo { id: 169, name: "fluid_change", scopes: 1, cancellable: true, feature: 0, since_minor: 21 }),
         170 => some(EventInfo { id: 170, name: "world_load", scopes: 2, cancellable: false, feature: 0, since_minor: 21 }),
         171 => some(EventInfo { id: 171, name: "world_unload", scopes: 2, cancellable: false, feature: 0, since_minor: 21 }),
+        172 => some(EventInfo { id: 172, name: "terrain_wanted", scopes: 2, cancellable: false, feature: 0, since_minor: 21 }),
         180 => some(EventInfo { id: 180, name: "lectern_take", scopes: 1, cancellable: true, feature: 0, since_minor: 21 }),
         181 => some(EventInfo { id: 181, name: "book_edit", scopes: 1, cancellable: true, feature: 0, since_minor: 21 }),
         182 => some(EventInfo { id: 182, name: "player_game_mode", scopes: 1, cancellable: true, feature: 0, since_minor: 21 }),
@@ -8183,6 +8197,10 @@ pub fn event_field(id: u32, name: String) -> EventFieldInfo? {
         171 => match name {
             "world" => some(EventFieldInfo { ty: "handle:world", mutable: false, optional: false }),
             "name" => some(EventFieldInfo { ty: "str", mutable: false, optional: false }),
+            "plugin" => some(EventFieldInfo { ty: "str", mutable: false, optional: false }),
+            _ => none,
+        },
+        172 => match name {
             "plugin" => some(EventFieldInfo { ty: "str", mutable: false, optional: false }),
             _ => none,
         },
@@ -11121,6 +11139,22 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
+    /// The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker
+    /// waits with it until `terrain_make` gives its answer. Returns `not_found` where none waits.
+    /// The event `terrain_wanted` says when one does. `chunk_load` can't wait for such a chunk and
+    /// returns 0: the plugin makes what waits then, and loads it again. Native plugins get
+    /// `unsupported`: a `worldgen` provider makes terrain for those.
+    fn terrain_next(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
+    /// Gives a chunk that `terrain_next` gave its blocks and biomes, and lets its generation go on.
+    /// Returns `not_found` where the chunk doesn't wait any more, and `bad_argument` for blocks or
+    /// biomes that aren't a chunk's of this world, which leaves it waiting.
+    fn terrain_make(mut self, ctx: CtxToken, id: u64, blocks: List<u8>, biomes: List<u8>, again: bool) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
     /// Opens a database, or makes it. The folder it's in must be there. A plugin can have 64 open,
     /// and they close with it.
     fn database_open(mut self, ctx: CtxToken, path: String, flags: u32, out: mut List<u8>) -> i32 {
@@ -11638,6 +11672,8 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         390 => call_block_outline(mut host, mut mem, ctx, args),
         391 => call_world_open(mut host, mut mem, ctx, args),
         392 => call_world_close(mut host, ctx, args),
+        393 => call_terrain_next(mut host, mut mem, ctx, args),
+        394 => call_terrain_make(mut host, mem, ctx, args),
         400 => call_database_open(mut host, mut mem, ctx, args),
         401 => call_database_close(mut host, mut mem, ctx, args),
         402 => call_database_run(mut host, mut mem, ctx, args),
@@ -16350,6 +16386,23 @@ fn call_world_close(host: mut dyn HostV1, ctx: CtxToken, args: List<u64>) -> i32
     }
     let save = wire_bool(args[1]) else return STATUS_BAD_ARGUMENT
     return host.world_close(ctx, world, save)
+}
+
+fn call_terrain_next(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    if not mem.fits(args[0], args[1]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: List<u8> = []
+    let status = host.terrain_next(ctx, mut out)
+    return give(mut host, mut mem, ctx, status, args[0], args[1], out)
+}
+
+fn call_terrain_make(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let id = args[0]
+    let blocks = mem.read(args[1], args[2]) else return STATUS_BAD_ARGUMENT
+    let biomes = mem.read(args[3], args[4]) else return STATUS_BAD_ARGUMENT
+    let again = wire_bool(args[5]) else return STATUS_BAD_ARGUMENT
+    return host.terrain_make(ctx, id, blocks, biomes, again)
 }
 
 fn call_database_open(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {

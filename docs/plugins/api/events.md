@@ -2485,6 +2485,18 @@ A world was closed while the server runs, and is gone. It fires once the call th
 | `name` | `str` | no | Its ID. |
 | `plugin` | `str` | no | The ID of the plugin that closed it. |
 
+## terrain_wanted
+
+Chunks of worlds that a plugin opened with `made` wait for it. The plugin takes them with `terrain_next` and answers each with `terrain_make`. It fires between ticks, and in the middle of one where the server can't go on without the chunk. A plugin that leaves chunks waiting is asked for them again a second later.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | The ID of the plugin they wait for. |
+
 ## lectern_take
 
 A player is taking the book out of a lectern. Cancelling leaves it there.
