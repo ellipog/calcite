@@ -3,15 +3,20 @@
 /// `JavaPlugin.registerCommand`. Brigadier is Mojang's own library, translated with the plugin, and comes
 /// from the vanilla server's jar here, which has the very file Paper has. What a listener of Paper's event does
 /// to the nodes a client is about to be sent is told to the server too. It runs on the converter's stand-in for
-/// a server, natively and as WebAssembly.
+/// a server, natively and as WebAssembly, and on a live server for what a client is sent.
 module test.plugin_java_brigadier
 
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundCommands, NodeKind}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
 import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, Output}
 import std.zip.{Zip}
 import test.support.java_class.{jar_of}
 import test.support.java_probes.{build_converter}
+import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 import test.support.wasm_program.{HOOKS, Runner}
 
@@ -464,6 +469,53 @@ fn compare(got: String, how: str) {
     }
 }
 
+/// What follows the command `name` in `tree`, by the names of the nodes, or none where it isn't there.
+fn after(tree: ClientboundCommands, name: str) -> String? {
+    for c in tree.nodes[usize.wrap(tree.root)].children {
+        let n = tree.nodes[usize.wrap(c)].copy()
+        let NodeKind.Literal(word) = n.kind else continue
+        if word != name {
+            continue
+        }
+        let shown = if let to = n.redirect { tree.nodes[usize.wrap(to)].children.copy() } else { n.children.copy() }
+        return some(shown.map(|k| match tree.nodes[usize.wrap(k)].kind {
+            NodeKind.Literal(w) => w.copy(),
+            NodeKind.Argument { name: called, .. } => "<{called}>",
+            NodeKind.Root => String("everything"),
+        }).join(" "))
+    }
+    return none
+}
+
+/// The commands that Ann's client gets on a live server, as the plugin's listener changed them.
+fn on_a_server(calx: String, dir: String, jar: String) {
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    _ = convert(calx, [jar.copy()], join(plugins, "kits.calcite"), repository: join(dir.copy(), "repository"))
+    var s = Server.start(dir)
+    let ann = s.rig.join(String("Ann"))
+    s.rig.clients[ann].play_bytes = some([])
+    s.rig.console("op Ann")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var last: List<u8>? = none
+    for _ in 0..20 {
+        s.rig.tick()
+        let sent: List<(i32, List<u8>)> = s.rig.clients[ann].play_bytes.take() ?? []
+        s.rig.clients[ann].play_bytes = some([])
+        for (id, body) in sent {
+            if names[usize.wrap(id)] == "commands" {
+                last = some(body.copy())
+            }
+        }
+    }
+    s.listen()
+    var r = Reader.new(last ?? panic("Ann was sent no commands: {s.log}"))
+    let tree = ClientboundCommands.read(mut r)!
+    let shown = ["kit", "basic", "b", "later", "gamemode"].map(|name| "{name}: {after(tree, name) ?? "not there"}")
+    assert(shown == ["kit: <count>", "basic: <who>", "b: <who>", "later: not there", "gamemode: fast <gamemode>"], "Ann is shown {shown}: {s.log}")
+    s.stop()
+}
+
 pub fn main() {
     let calx = test_calx() else {
         println("ok")
@@ -480,18 +532,19 @@ pub fn main() {
     write(library, server.read_named("META-INF/libraries/{name}")!)!
 
     let out = join(dir.copy(), "out")
-    let shown = check(Command.new(converter).args(["--calx", jar, out.copy()]).env("JAR2CALCITE_CACHE", join(dir.copy(), "cache")).env("JAR2CALCITE_REPOSITORY", join(dir.copy(), "repository")).output()!, "it isn't converted")
+    let shown = check(Command.new(converter).args(["--calx", jar.copy(), out.copy()]).env("JAR2CALCITE_CACHE", join(dir.copy(), "cache")).env("JAR2CALCITE_REPOSITORY", join(dir.copy(), "repository")).output()!, "it isn't converted")
     assert(shown.contains("0 missing calls"), "{shown}")
     write_text(join(out.copy(), "drive.calx"), DRIVER)!
     write_text(join(out.copy(), "drive_wasm.calx"), "{DRIVER}{HOOKS}")!
     compare(check(Command.new(calx.copy()).arg("drive.calx").dir(out.copy()).output()!, "it doesn't run"), "natively")
     if has_wasm_ld() {
-        _ = check(Command.new(calx).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!, "it doesn't build for wasm32")
+        _ = check(Command.new(calx.copy()).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!, "it doesn't build for wasm32")
         let runner = Runner.open()
         let ran = runner.run(read(join(out, "drive.wasm"))!, ["main"])
         assert(ran[0].ok, "as WebAssembly it stopped: {ran[0].text}")
         compare(ran[0].text, "as WebAssembly")
         runner.close()
+        on_a_server(calx, dir.copy(), jar)
     }
     remove_dir_all(dir)!
     println("ok")
