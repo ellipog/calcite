@@ -2,7 +2,7 @@ module jrt.permissions
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{bool_value}
-import jrt.classes.{ATTACHMENTS, CRAFT_PLAYER, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, LINKED_HASH_SET, PERMISSION, PERMISSION_ATTACHMENT, PERMISSION_ATTACHMENT_INFO, PERMISSION_DEFAULT, REMOVE_ATTACHMENT, TERMINAL_CONSOLE_COMMAND_SENDER}
+import jrt.classes.{ATTACHMENTS, CRAFT_PLAYER, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_MAP, LINKED_HASH_SET, PERMISSIBLE_BASE, PERMISSION, PERMISSION_ATTACHMENT, PERMISSION_ATTACHMENT_INFO, PERMISSION_DEFAULT, REMOVE_ATTACHMENT, TERMINAL_CONSOLE_COMMAND_SENDER}
 import jrt.enums_bukkit.{PLACE, default_for, known}
 import jrt.events.{full_name}
 import jrt.game.{PERMISSIONS, add_to, list_in, listed, log_thrown, need, set_listed}
@@ -59,21 +59,33 @@ fn asked(vm: mut Vm, who: Ref, what: PermissionAsk) -> Ref? ! Thrown {
     return try stand_in(mut vm, who, what)
 }
 
-// Whether somebody is an operator, a plugin's own sender too.
+// The places in a `PermissibleBase`: what says whether it's an operator, or null, and whom its
+// attachments are said to be on. Its number says whether what was worked out for it is cleared.
+pub const OPERATOR: usize = 0
+pub const PARENT: usize = 1
+pub const CLEARED: usize = 0
+
+fn is_cleared(vm: Vm, who: Ref) -> bool {
+    return vm.is_a(who, PERMISSIBLE_BASE) and vm.peek_i(who, CLEARED) != 0
+}
+
+// Whether it's a `PermissibleBase`, or a sender of a plugin's own, which only one that uses those makes.
+fn is_others(vm: Vm, who: Ref) -> bool {
+    let class = vm.class_at(who)
+    return vm.is_a(who, PERMISSIBLE_BASE) or (vm.has_bases and class != CRAFT_PLAYER and class != TERMINAL_CONSOLE_COMMAND_SENDER)
+}
+
+// Whether somebody is an operator, whom a plugin's own object can be asked for.
 fn op_of(vm: mut Vm, who: Ref) -> bool ! Thrown {
-    if let others_op = vm.others_op {
-        if vm.class_at(who) != CRAFT_PLAYER and vm.class_at(who) != TERMINAL_CONSOLE_COMMAND_SENDER {
-            return try others_op(mut vm, who)
-        }
+    if is_others(vm, who) {
+        return (try (vm.hooks.is_operator)(mut vm, who)) != 0
     }
     return try is_op(vm, who)
 }
 
 // Whether whoever this is has a permission itself.
 fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
-    let class = try vm.class_of(who)
-    let is_others = class != CRAFT_PLAYER and vm.others_op != none
-    if class == TERMINAL_CONSOLE_COMMAND_SENDER or is_others or is_command_block(vm, who) {
+    if (try vm.class_of(who)) == TERMINAL_CONSOLE_COMMAND_SENDER or is_others(vm, who) or is_command_block(vm, who) {
         let made = find_permission(mut vm, name)
         let op = try op_of(mut vm, who)
         return if made == NULL { op } else { try default_for(vm, vm.peek_r(made, FALLBACK), op) }
@@ -87,7 +99,7 @@ fn holds(vm: mut Vm, who: Ref, name: String) -> bool ! Thrown {
 
 fn holds_somehow(vm: mut Vm, who: Ref, name: String, depth: i32) -> bool ! Thrown {
     var has = try holds(mut vm, who, name)
-    if depth > 8 {
+    if depth > 8 or is_cleared(vm, who) {
         return has
     }
     let all = list_in(mut vm, PERMISSIONS)
@@ -163,7 +175,10 @@ pub fn has_object_itself(vm: mut Vm, this: Ref, permission: Ref) -> bool ! Throw
 }
 
 // Whether something says it's theirs or not: an attachment, or a permission they have.
-fn is_set(vm: mut Vm, who: Ref, node: String) -> bool ! Thrown {
+pub fn is_set(vm: mut Vm, who: Ref, node: String) -> bool ! Thrown {
+    if is_cleared(vm, who) {
+        return false
+    }
     if has_attachments(vm) and (try attached(mut vm, who)).contains(node) {
         return true
     }
@@ -380,12 +395,6 @@ pub fn add_parent_named(vm: mut Vm, this: Ref, name: Ref, has: bool) -> Ref ! Th
     return parent
 }
 
-//@ org/bukkit/permissions/Permission.getPermissibles()Ljava/util/Set;
-pub fn permissibles(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let name = try vm.get_r(this, NAME)
-    return try subscriptions(mut vm, NULL, name)
-}
-
 // `PluginManager`'s.
 
 //@ org/bukkit/plugin/PluginManager.getPermission(Ljava/lang/String;)Lorg/bukkit/permissions/Permission;
@@ -450,19 +459,6 @@ pub fn recalculate_defaults(vm: mut Vm, _this: Ref, permission: Ref) ! Thrown {
     try recalculate(mut vm, permission)
 }
 
-/// Those here who have a permission set to something.
-//@ org/bukkit/plugin/PluginManager.getPermissionSubscriptions(Ljava/lang/String;)Ljava/util/Set;
-pub fn subscriptions(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
-    let node = (try vm.text(name)).to_lower_root()
-    let out = new_table(mut vm, HASH_SET, false)
-    for p in everyone(mut vm) {
-        if try is_set(mut vm, p, node) {
-            _ = try table_put(mut vm, out, p, NULL)
-        }
-    }
-    return out
-}
-
 // Attachments: what a plugin gives or takes from one sender, for as long as they're here.
 
 const GIVEN: usize = 0
@@ -524,6 +520,9 @@ fn leave(vm: mut Vm, plugin: Ref) {
 // last one said counts.
 fn attached(vm: mut Vm, who: Ref) -> LinkedMap<String, bool> ! Thrown {
     var out = LinkedMap<String, bool>()
+    if is_cleared(vm, who) {
+        return out
+    }
     for a in on(mut vm, who) {
         for (name, has) in try given_by(mut vm, a) {
             try say(mut vm, mut out, name, has, 0)
@@ -558,10 +557,12 @@ pub fn tell_answers(vm: mut Vm, who: Ref) ! Thrown {
 
 // Tells the server what the attachments on a player come to.
 fn tell(vm: mut Vm, who: Ref) ! Thrown {
-    if (try vm.class_of(who)) != CRAFT_PLAYER {
-        return
+    if is_cleared(vm, who) {
+        vm.put_i(who, CLEARED, 0)
     }
-    if (try asked(mut vm, who, PermissionAsk.Tell)) != none {
+    // One that a plugin put in a player's place says what the player has.
+    let whom = if vm.is_a(who, PERMISSIBLE_BASE) { vm.peek_r(who, PARENT) } else { who }
+    if (try vm.class_of(whom)) != CRAFT_PLAYER or (try asked(mut vm, whom, PermissionAsk.Tell)) != none or whom != who {
         return
     }
     var nodes: List<(String, bool)> = []
@@ -725,6 +726,12 @@ pub fn detach_itself(vm: mut Vm, this: Ref, a: Ref) ! Thrown {
     }
 }
 
+//@ org/bukkit/permissions/PermissionAttachment.getPermissible()Lorg/bukkit/permissions/Permissible;
+pub fn attachment_on(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let who = try vm.get_r(this, ON)
+    return if vm.is_a(who, PERMISSIBLE_BASE) { vm.peek_r(who, PARENT) } else { who }
+}
+
 //@ org/bukkit/permissions/PermissionAttachment.remove()Z
 pub fn attachment_remove(vm: mut Vm, this: Ref) -> bool ! Thrown {
     try vm.not_null(this)
@@ -781,7 +788,7 @@ pub fn recalculate_for(vm: mut Vm, this: Ref) ! Thrown {
 }
 
 pub fn recalculate_itself(vm: mut Vm, this: Ref) ! Thrown {
-    if has_attachments(vm) {
+    if has_attachments(vm) or is_cleared(vm, this) {
         try tell(mut vm, this)
     }
 }
@@ -798,6 +805,9 @@ pub fn effective(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 pub fn effective_itself(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     var all = LinkedMap<String, (bool, Ref)>()
+    if is_cleared(vm, this) {
+        return new_table(mut vm, HASH_SET, false)
+    }
     let list = list_in(mut vm, PERMISSIONS)
     for p in listed(vm, list) {
         let name = (try vm.text(vm.peek_r(p, NAME))).to_lower_root()
