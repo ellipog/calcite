@@ -44,7 +44,7 @@ import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
 import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
-import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
+import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIND_BYTES, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
 import plugin.text.{component_bytes}
@@ -3530,6 +3530,15 @@ fn a_plugin_far_behind_on_messages_is_told_of_its_faults() {
     host.new_tick()
     host.global_services(3, 3, 0, Snapshot {})
     assert(all_got(mut rx).len() == 1 and host.plugins[0].guard.faults == 1, "one a tick once it catches up")
+    // A few large ones take the same room.
+    host.drop_services(String("mail"))
+    for channel in 0u32..4 { host.mail.push_last(letter(channel, MAX_RETAINED_BYTES / 4)) }
+    host.new_tick()
+    host.global_services(4, 4, 0, Snapshot {})
+    assert(host.late.len() == 3 and host.plugins[0].guard.faults == 1, "{host.late.len()} large ones wait")
+    host.new_tick()
+    host.global_services(5, 5, 0, Snapshot {})
+    assert(host.plugins[0].guard.faults == 2, "{host.plugins[0].guard.faults} faults with too many bytes waiting")
 }
 
 @test
@@ -4200,6 +4209,8 @@ pub struct PluginHost {
     late: List<Delivery> = []
     late_bytes: usize = 0
     late_full: bool = false
+    // Whether half of the room for them was taken as this tick began.
+    late_crowded: bool = false
     // The players whose plugin data is loaded, as of the last tick.
     present: Map<Uuid, u64> = Map<Uuid, u64>()
     dimensions: List<(u64, String)> = []
@@ -7492,9 +7503,10 @@ impl PluginHost {
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
         if self.late.is_empty() { self.late_full = false }
+        self.late_crowded = self.late.len() >= MAX_BEHIND or self.late_bytes >= MAX_BEHIND_BYTES
         // They go ahead of what was sent since, so each sender's messages stay in order.
         while let d = self.late.pop() {
-            if let i = self.find(d.message.plugin) { self.plugins[i].guard.behind += 1 }
+            if let i = self.find(d.message.plugin) { self.plugins[i].guard.behind = true }
             self.mail.push_first(d)
         }
         self.late_bytes = 0
@@ -8840,14 +8852,15 @@ impl PluginHost {
         let scope = if d.message.target == Target.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
         // Many small messages in a tick aren't one slow handler: after the tick's first, the rest
         // wait once a tenth of the budget is left, before one of them takes the plugin over it. The
-        // call's record has it as one skipped, so a replay skips the same. Not for a plugin so far behind
-        // that it doesn't keep up: what waits would only grow until messages are dropped, also those of
-        // others, so it's told of its faults.
-        let waited = self.plugins[i].guard.waits
-        let keeps_up = self.plugins[i].guard.behind < MAX_BEHIND
-        if keeps_up and self.plugins[i].guard.mailed and not self.plugins[i].guard.tick_below_percent(90) { self.plugins[i].guard.waits = true }
+        // call's record has it as one skipped, so a replay skips the same. Not for a plugin that's behind
+        // while half the room is taken: what waits would only grow until messages are dropped, also those
+        // of others, so it's told of its faults.
+        let keeps_up = not (self.late_crowded and self.plugins[i].guard.behind)
+        let puts_off = keeps_up and self.plugins[i].guard.mailed and not self.plugins[i].guard.waits and not self.plugins[i].guard.tick_below_percent(90)
+        if puts_off { self.plugins[i].guard.waits = true }
         let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
-        self.plugins[i].guard.waits = waited
+        // Only what was set here, as the call itself can use up the time for holding the tick.
+        if puts_off { self.plugins[i].guard.waits = false }
         if out.ran { self.plugins[i].guard.mailed = true }
         self.clear_region()
         if self.out_of_time(i, out) { self.hold(d) }
