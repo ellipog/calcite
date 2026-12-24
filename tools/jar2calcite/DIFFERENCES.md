@@ -22,6 +22,13 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | With no command running, as in a handler of a click or a scheduled task, `dispatchCommand` and `performCommand` run a command before they return. | They do too, but not always. If a plugin listens to something the command sets off, such as `PlayerTeleportEvent` for `/tp`, or intercepts packets, or the command belongs to a plugin outside the bundle, it runs once the plugin's call is over. So it does in the handlers of damage, healing, effects and experience, and as a player leaves. The answer is the same, and the log says at debug level which command waited and why, once for each. | Letting the server call plugins while a call waits, the calling one too (D2905). |
 | Events about an advancement or a recipe a plugin gives or takes come while the plugin's call runs. This is assumed, not recorded yet. | The change is made once the call is over, so `PlayerAdvancementDoneEvent`, `PlayerRecipeDiscoverEvent` and the like come after it. What the call answers is the same. | Letting the server ask plugins in the middle of a call of one of them. |
 
+## Worlds
+
+| On Paper | In a converted plugin | What the same would take |
+| --- | --- | --- |
+| `createWorld` throws an `IllegalStateException`, "Cannot create additional worlds on STARTUP", as the server starts, and an `IllegalArgumentException`, "Cannot create a world with key … and name … one (or both) already match a world that exists", for a name that's taken. | Both are the same. The one while worlds are ticked, "Cannot create a world while worlds are being ticked", is assumed, not recorded yet. Where Calcite itself can't make or read the world, it throws an `IllegalStateException`, "Cannot create the world NAME: " and why. That's so with `record-inputs=true`, in a replay, for a world that a storage provider kept, and for files it can't read. | Opening worlds in a recording, and a recording of what Paper says of files it can't read. |
+| A world that's closed and opened again is another `World`, and one a plugin kept from before counts as closed. | It's the same `World`, which works again. | Nothing: it only keeps a plugin from an error. |
+
 ## Databases
 
 | On Paper | In a converted plugin | What the same would take |
