@@ -1,0 +1,840 @@
+module jrt.map_views
+
+import jrt.awt_color.{new_color}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_ARRAY, CRAFT_MAP_CANVAS, CRAFT_MAP_RENDERER, CRAFT_MAP_VIEW, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, MAP_CURSOR, MAP_CURSOR_COLLECTION, MAP_INITIALIZE_EVENT, MAP_SCALE, MAP_VIEWS, SENT_MAP}
+import jrt.data.{Data}
+import jrt.entity_host.{act}
+import jrt.enums_bukkit.{constant_at}
+import jrt.events.{new_event}
+import jrt.game.{listed, log_thrown, name_in, named_in, need, set_listed}
+import jrt.happenings.{Happening}
+import jrt.images.{height, width}
+import jrt.item_meta.{put_part}
+import jrt.items.{component_tag, tag_component, tag_text, text_tag}
+import jrt.locations.{block_spot}
+import jrt.map_colors.{SIDE, colors_of, get_shade, match_color}
+import jrt.map_fonts.{COLOR, COLOR_END, LINE, codes, font_height, get_char, has_dot, is_valid, sprite_height, sprite_width}
+import jrt.object.{new_table, table_entries, table_remove}
+import jrt.outside.{Uuid}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref, uuid_of}
+import jrt.registry_things.{map_mark_by_value, map_mark_value}
+import jrt.slots.{stack_of}
+import jrt.stack.{listed_tags}
+import jrt.vm.{Vm}
+import jrt.world_state.{get_spawn}
+import jrt.worlds.{id_of, world_ref}
+import std.nbt.{Tag}
+
+// `org.bukkit.map`: maps a plugin reads, makes and draws on. The server has the maps themselves. Which
+// renderers one has, and what each of them drew, is each plugin's own. A map with only the game's renderer
+// is the server's to send, and for any other it asks the plugin whenever somebody has it (`map_wanted`).
+
+// What a view has.
+const RENDERERS: usize = 0
+const CANVASES: usize = 1
+const MAP: usize = 0
+const DRAWN: usize = 1
+
+// What a renderer has.
+const CONTEXTUAL: usize = 0
+const ITS_MAP: usize = 1
+
+// What a canvas has.
+const VIEW: usize = 0
+const CURSORS: usize = 1
+const PIXELS: usize = 2
+const BELOW: usize = 3
+
+// What a cursor has.
+const TYPE: usize = 0
+const CAPTION: usize = 1
+const X: usize = 0
+const Y: usize = 1
+const DIRECTION: usize = 2
+const SEEN: usize = 3
+
+// What the one `MapViews` has.
+const VIEWS: usize = 0
+const SENT: usize = 1
+
+/// How many pixels a map has.
+const SIZE: usize = 16384
+
+/// A pixel nobody drew.
+const CLEAR: i8 = -1
+
+// Views.
+
+fn kept_in(vm: mut Vm, what: usize) -> Ref {
+    let all = vm.single(MAP_VIEWS)
+    let had = vm.peek_r(all, what)
+    if had != NULL { return had }
+    let made = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(all, what, made)
+    return made
+}
+
+/// The plugin's one view of a map.
+pub fn view_of(vm: mut Vm, map: i32) -> Ref {
+    let all = kept_in(mut vm, VIEWS)
+    let had = named_in(vm, all, "{map}")
+    if had != NULL { return had }
+    let first = vm.new_object(CRAFT_MAP_RENDERER)
+    vm.put_i(first, ITS_MAP, map)
+    let o = vm.new_object(CRAFT_MAP_VIEW)
+    let renderers = vm.new_list([first])
+    vm.put_r(o, RENDERERS, renderers)
+    let canvases = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(o, CANVASES, canvases)
+    vm.put_i(o, MAP, map)
+    name_in(mut vm, all, "{map}", o)
+    return o
+}
+
+/// Null for a map there isn't.
+//@ org/bukkit/Server.getMap(I)Lorg/bukkit/map/MapView;
+pub fn get_map(vm: mut Vm, _this: Ref, map: i32) -> Ref {
+    if map < 0 or vm.host.map_look(map, "view") == none { return NULL }
+    return view_of(mut vm, map)
+}
+
+/// About the world's spawn, as large as a map a player makes and zooms out three times.
+//@ org/bukkit/Server.createMap(Lorg/bukkit/World;)Lorg/bukkit/map/MapView;
+pub fn create_map(vm: mut Vm, _this: Ref, world: Ref) -> Ref ! Thrown {
+    try need(mut vm, world, "World cannot be null")
+    let at = try get_spawn(mut vm, world)
+    let (x, _, z) = try block_spot(vm, at)
+    var made: LinkedMap<String, Tag> = LinkedMap()
+    made.insert("act", Tag.String("make"))
+    made.insert("world", Tag.String(try id_of(vm, world)))
+    made.insert("x", Tag.Int(x))
+    made.insert("z", Tag.Int(z))
+    made.insert("scale", Tag.Int(3))
+    let map = vm.host.map_change(Tag.Compound(made)) else fail vm.raise(ILLEGAL_STATE_EXCEPTION, "The map couldn't be made")
+    return view_of(mut vm, map)
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.getId()I
+pub fn get_id(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, MAP)
+}
+
+fn says(vm: Vm, this: Ref, what: str) -> Tag ! Thrown {
+    let map = try get_id(vm, this)
+    let all = vm.host.map_look(map, "view") ?? Tag.End
+    return all.get(what) ?? Tag.End
+}
+
+fn change(vm: mut Vm, this: Ref, act_name: str, what: str, to: Tag) ! Thrown {
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    all.insert("act", Tag.String(String(act_name)))
+    all.insert("map", Tag.Int(try get_id(vm, this)))
+    all.insert(String(what), to.copy())
+    _ = vm.host.map_change(Tag.Compound(all))
+}
+
+/// Whether the plugin's renderer is the first, or there's none.
+//@ org/bukkit/craftbukkit/map/CraftMapView.isVirtual()Z
+pub fn is_virtual(vm: Vm, this: Ref) -> bool ! Thrown {
+    let all = listed(vm, try vm.get_r(this, RENDERERS))
+    return not all.is_empty() and vm.class_at(all[0]) != CRAFT_MAP_RENDERER
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.getScale()Lorg/bukkit/map/MapView$Scale;
+pub fn get_scale(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = (try says(vm, this, "scale")).as_int() ?? 0
+    return constant_at(mut vm, MAP_SCALE, i32.wrap(n))
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.setScale(Lorg/bukkit/map/MapView$Scale;)V
+pub fn set_scale(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let n = try vm.get_i(to, 0)
+    try change(mut vm, this, "set", "scale", Tag.Int(n))
+}
+
+//@ org/bukkit/map/MapView$Scale.getValue()B
+pub fn scale_value(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try vm.get_i(this, 0))
+}
+
+//@ org/bukkit/map/MapView$Scale.valueOf(B)Lorg/bukkit/map/MapView$Scale;
+pub fn scale_of(vm: mut Vm, n: i8) -> Ref {
+    return if n < 0 or n > 4 { NULL } else { constant_at(mut vm, MAP_SCALE, i32(n)) }
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.getCenterX()I = x
+//@ org/bukkit/craftbukkit/map/CraftMapView.getCenterZ()I = z
+pub fn get_center(vm: Vm, which: str, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try says(vm, this, which)).as_int() ?? 0)
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.setCenterX(I)V = x
+//@ org/bukkit/craftbukkit/map/CraftMapView.setCenterZ(I)V = z
+pub fn set_center(vm: mut Vm, which: str, this: Ref, to: i32) ! Thrown {
+    try change(mut vm, this, "set", which, Tag.Int(to))
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.isTrackingPosition()Z = tracking
+//@ org/bukkit/craftbukkit/map/CraftMapView.isUnlimitedTracking()Z = unlimited
+//@ org/bukkit/craftbukkit/map/CraftMapView.isLocked()Z = locked
+pub fn is_so(vm: Vm, which: str, this: Ref) -> bool ! Thrown {
+    return ((try says(vm, this, which)).as_int() ?? 0) != 0
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.setTrackingPosition(Z)V = tracking
+//@ org/bukkit/craftbukkit/map/CraftMapView.setUnlimitedTracking(Z)V = unlimited
+//@ org/bukkit/craftbukkit/map/CraftMapView.setLocked(Z)V = locked
+pub fn set_so(vm: mut Vm, which: str, this: Ref, yes: bool) ! Thrown {
+    try change(mut vm, this, "set", which, Tag.Byte(if yes { 1 } else { 0 }))
+}
+
+/// Null for a world that isn't open.
+//@ org/bukkit/craftbukkit/map/CraftMapView.getWorld()Lorg/bukkit/World;
+pub fn get_world(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = (try says(vm, this, "dimension")).as_str() ?? ""
+    if not vm.host.loaded_worlds().any(|w| w.id == id) { return NULL }
+    return world_ref(mut vm, id)
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.setWorld(Lorg/bukkit/World;)V
+pub fn set_world(vm: mut Vm, this: Ref, world: Ref) ! Thrown {
+    let id = try id_of(vm, world)
+    try change(mut vm, this, "set", "world", Tag.String(id))
+}
+
+// Renderers.
+
+//@ org/bukkit/map/MapRenderer.<init>()V
+pub fn init_renderer(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ org/bukkit/map/MapRenderer.<init>(Z)V
+pub fn init_contextual(vm: mut Vm, this: Ref, contextual: bool) ! Thrown {
+    try vm.set_i(this, CONTEXTUAL, if contextual { 1 } else { 0 })
+}
+
+//@ org/bukkit/map/MapRenderer.isContextual()Z
+pub fn is_contextual(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, CONTEXTUAL)) != 0
+}
+
+//@ org/bukkit/map/MapRenderer.allowsMapUnload()Z
+pub fn allows_unload(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ org/bukkit/map/MapRenderer.initialize(Lorg/bukkit/map/MapView;)V
+pub fn starts(_this: Ref, _view: Ref) {
+}
+
+/// A list of its own.
+//@ org/bukkit/craftbukkit/map/CraftMapView.getRenderers()Ljava/util/List;
+pub fn get_renderers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, RENDERERS))
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapView.addRenderer(Lorg/bukkit/map/MapRenderer;)V
+pub fn add_renderer(vm: mut Vm, this: Ref, renderer: Ref) ! Thrown {
+    let list = try vm.get_r(this, RENDERERS)
+    var all = listed(vm, list)
+    if all.contains(renderer) { return }
+    try vm.not_null(renderer)
+    all.push(renderer)
+    set_listed(mut vm, list, all)
+    try (vm.hooks.start_renderer)(mut vm, renderer, this)
+    try say_who_draws(mut vm, this)
+}
+
+/// What it drew goes with it.
+//@ org/bukkit/craftbukkit/map/CraftMapView.removeRenderer(Lorg/bukkit/map/MapRenderer;)Z
+pub fn remove_renderer(vm: mut Vm, this: Ref, renderer: Ref) -> bool ! Thrown {
+    let list = try vm.get_r(this, RENDERERS)
+    let all = listed(vm, list)
+    if not all.contains(renderer) { return false }
+    set_listed(mut vm, list, all.filter(|r| r != renderer))
+    let canvases = vm.peek_r(this, CANVASES)
+    let its = "{renderer.id} "
+    for (key, _) in try table_entries(vm, canvases) {
+        if (try vm.text(key)).starts_with(its) { _ = try table_remove(mut vm, canvases, key) }
+    }
+    try say_who_draws(mut vm, this)
+    return true
+}
+
+// Tells the server once the plugin draws a map, and once only the game does again.
+fn say_who_draws(vm: mut Vm, view: Ref) ! Thrown {
+    let all = listed(vm, vm.peek_r(view, RENDERERS))
+    let drawn = if all.len() == 1 and vm.class_at(all[0]) == CRAFT_MAP_RENDERER { 0 } else { 1 }
+    if vm.peek_i(view, DRAWN) == drawn { return }
+    vm.put_i(view, DRAWN, drawn)
+    try change(mut vm, view, "draw", "drawn", Tag.Byte(i8.wrap(drawn)))
+}
+
+/// What the server drew, with its cursors.
+//@ org/bukkit/craftbukkit/map/CraftMapRenderer.render(Lorg/bukkit/map/MapView;Lorg/bukkit/map/MapCanvas;Lorg/bukkit/entity/Player;)V
+pub fn render_own(vm: mut Vm, this: Ref, _view: Ref, canvas: Ref, _player: Ref) ! Thrown {
+    let said = vm.host.map_look(try vm.get_i(this, ITS_MAP), "picture") else return
+    if let ByteArray(colors) = said.get("colors") ?? Tag.End {
+        let pixels = vm.peek_r(canvas, PIXELS)
+        if colors.len() == SIZE { vm.set_data(pixels, Data.Bytes(colors.copy())) }
+    }
+    var all: List<Ref> = []
+    for icon in listed_tags(said.get("icons")) {
+        let kind = map_mark_by_value(mut vm, i8.wrap(number(icon, "type")))
+        if kind == NULL { continue }
+        let caption = tag_component(mut vm, icon.get("name"))
+        all.push(new_cursor(mut vm, (number(icon, "x"), number(icon, "y"), number(icon, "rotation") & 15), kind, true, caption))
+    }
+    let cursors = new_cursors(mut vm, all)
+    try vm.set_r(canvas, CURSORS, cursors)
+}
+
+fn number(t: Tag, name: str) -> i32 {
+    return i32.wrap((t.get(name) ?? Tag.End).as_int() ?? 0)
+}
+
+// Drawing.
+
+/// What a renderer draws on: one canvas for everybody, or one for each player.
+pub fn canvas_of(vm: mut Vm, view: Ref, renderer: Ref, who: Uuid) -> Ref {
+    let all = vm.peek_r(view, CANVASES)
+    let key = if vm.peek_i(renderer, CONTEXTUAL) != 0 { "{renderer.id} {who.text()}" } else { "{renderer.id} " }
+    let had = named_in(vm, all, key)
+    if had != NULL { return had }
+    let o = vm.new_object(CRAFT_MAP_CANVAS)
+    vm.put_r(o, VIEW, view)
+    let cursors = new_cursors(mut vm, [])
+    vm.put_r(o, CURSORS, cursors)
+    let pixels = pixels_like(mut vm, CLEAR)
+    vm.put_r(o, PIXELS, pixels)
+    let below = pixels_like(mut vm, CLEAR)
+    vm.put_r(o, BELOW, below)
+    name_in(mut vm, all, key, o)
+    return o
+}
+
+fn pixels_like(vm: mut Vm, color: i8) -> Ref {
+    var all: List<i8> = []
+    for _ in 0..SIZE { all.push(color) }
+    return vm.new_with(BYTE_ARRAY, Data.Bytes(all))
+}
+
+fn bytes_in(vm: Vm, array: Ref) -> List<i8> {
+    if let Bytes(xs) = vm.objects[array.page()].value[array.slot()].data { return xs.copy() }
+    return []
+}
+
+// What a player sees on a map: its colors, and its cursors as `show_map` wants them.
+fn drawn_for(vm: mut Vm, view: Ref, player: Ref, who: Uuid) -> (List<i8>, List<Tag>) ! Thrown {
+    var out: List<i8> = []
+    for _ in 0..SIZE { out.push(0) }
+    var icons: List<Tag> = []
+    for renderer in listed(vm, vm.peek_r(view, RENDERERS)) {
+        let canvas = canvas_of(mut vm, view, renderer, who)
+        let below = vm.peek_r(canvas, BELOW)
+        vm.set_data(below, Data.Bytes(out.copy()))
+        if let err(e) = (vm.hooks.render_map)(mut vm, renderer, view, canvas, player) {
+            let class = vm.class_name(vm.class_at(renderer))
+            log_thrown(mut vm, "ERROR", "Could not render map using renderer {class}", e)
+        }
+        let its = vm.peek_r(canvas, PIXELS)
+        if let Bytes(xs) = vm.objects[its.page()].value[its.slot()].data {
+            for (i, c) in xs.enumerate() {
+                if c != CLEAR { out[i] = c }
+            }
+        }
+        let cursors = vm.peek_r(canvas, CURSORS)
+        if cursors == NULL { continue }
+        for c in listed(vm, vm.peek_r(cursors, 0)) {
+            if vm.peek_i(c, SEEN) == 0 { continue }
+            var icon: LinkedMap<String, Tag> = LinkedMap()
+            icon.insert("type", Tag.Int(i32(try map_mark_value(vm, vm.peek_r(c, TYPE)))))
+            icon.insert("x", Tag.Byte(i8.wrap(vm.peek_i(c, X))))
+            icon.insert("y", Tag.Byte(i8.wrap(vm.peek_i(c, Y))))
+            icon.insert("rotation", Tag.Byte(i8.wrap(vm.peek_i(c, DIRECTION))))
+            if let name = try component_tag(vm, vm.peek_r(c, CAPTION)) { icon.insert("name", name) }
+            icons.push(Tag.Compound(icon))
+        }
+    }
+    return (out, icons)
+}
+
+// The part of the colors that isn't as it was: its corner, and how wide and high it is.
+fn changed(was: List<i8>, now: List<i8>) -> (i32, i32, i32, i32)? {
+    var (left, top, right, bottom) = (SIDE, SIDE, -1, -1)
+    if was.len() != now.len() { return some((0, 0, SIDE, SIDE)) }
+    for i in 0..now.len() {
+        if was[i] == now[i] { continue }
+        let (x, y) = (i32.wrap(i) & 127, i32.wrap(i) >> 7)
+        left = left.min(x)
+        right = right.max(x)
+        top = top.min(y)
+        bottom = y
+    }
+    return if right < 0 { none } else { some((left, top, right - left + 1, bottom - top + 1)) }
+}
+
+// Has a player see a map as it's drawn now: all of it, or what isn't as they saw it last.
+fn show(vm: mut Vm, view: Ref, player: Ref, who: Uuid, whole: bool) ! Thrown {
+    let map = vm.peek_i(view, MAP)
+    let (colors, icons) = try drawn_for(mut vm, view, player, who)
+    let facts = vm.host.map_look(map, "view") else return
+    let all = kept_in(mut vm, SENT)
+    if whole { try forget_the_gone(mut vm, all) }
+    let key = "{map} {who.text()}"
+    var last = named_in(vm, all, key)
+    let icons_text = Tag.List(icons.copy()).to_snbt()
+    var part = some((0, 0, SIDE, SIDE))
+    var same_icons = false
+    if last == NULL {
+        last = vm.new_object(SENT_MAP)
+        name_in(mut vm, all, key, last)
+    } else if not whole {
+        part = changed(bytes_in(vm, vm.peek_r(last, 0)), colors)
+        same_icons = (try vm.text(vm.peek_r(last, 1))) == icons_text
+        if part == none and same_icons { return }
+    }
+    var fields: List<(str, Tag)> = [("map", Tag.Int(map)), ("scale", Tag.Int(number(facts, "scale"))), ("locked", Tag.Byte(i8.wrap(number(facts, "locked"))))]
+    if not same_icons { fields.push(("icons", Tag.List(icons))) }
+    if let (x, y, w, h) = part {
+        var some_of_it: List<i8> = []
+        for row in y..y + h {
+            let at = usize.wrap(row * SIDE + x)
+            some_of_it.extend(colors[at..at + usize.wrap(w)])
+        }
+        for (name, n) in [("x", x), ("y", y), ("width", w), ("height", h)] { fields.push((name, Tag.Int(n))) }
+        fields.push(("colors", Tag.ByteArray(some_of_it)))
+    }
+    _ = act(mut vm.host, who, "show_map", fields)
+    let held = vm.new_with(BYTE_ARRAY, Data.Bytes(colors))
+    vm.put_r(last, 0, held)
+    let words = vm.new_text(icons_text)
+    vm.put_r(last, 1, words)
+}
+
+// Lets go of what those were sent who left since.
+fn forget_the_gone(vm: mut Vm, all: Ref) ! Thrown {
+    let here = vm.host.online_players().map(|who| who.text())
+    for (key, _) in try table_entries(vm, all) {
+        let (_, id) = (try vm.text(key)).split_once(" ") else continue
+        if not here.contains(id) { _ = try table_remove(mut vm, all, key) }
+    }
+}
+
+/// Somebody has a map the plugin draws.
+//@on map_wanted +org/bukkit/map/MapRenderer +addRenderer +removeRenderer
+pub fn wanted(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let map = e.int("map") else return
+    let whole = e.flag("whole")
+    if not whole and not e.flag("due") { return }
+    let view = view_of(mut vm, map)
+    let player = player_ref(mut vm, who)
+    if let err(why) = show(mut vm, view, player, who, whole) { log_thrown(mut vm, "ERROR", "Could not draw a map", why) }
+}
+
+/// The whole map at once, whether they have it or not.
+//@ org/bukkit/entity/Player.sendMap(Lorg/bukkit/map/MapView;)V
+pub fn send_map(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
+    let who = try uuid_of(vm, this)
+    try vm.not_null(view)
+    try show(mut vm, view, this, who, true)
+}
+
+//@on map_ready org/bukkit/event/server/MapInitializeEvent
+pub fn ready(vm: mut Vm, e: Happening) {
+    let map = e.int("map") else return
+    let view = view_of(mut vm, map)
+    let event = new_event(mut vm, MAP_INITIALIZE_EVENT, NULL)
+    vm.put_r(event, 2, view)
+    _ = tell(mut vm, event)
+}
+
+// Canvases.
+
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.getMapView()Lorg/bukkit/map/MapView;
+pub fn canvas_view(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VIEW)
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.getCursors()Lorg/bukkit/map/MapCursorCollection;
+pub fn get_cursors(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CURSORS)
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.setCursors(Lorg/bukkit/map/MapCursorCollection;)V
+pub fn set_cursors(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, CURSORS, to)
+}
+
+fn is_on(x: i32, y: i32) -> bool {
+    return x >= 0 and y >= 0 and x < SIDE and y < SIDE
+}
+
+/// Nothing happens outside of the map.
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.setPixel(IIB)V
+pub fn set_pixel(vm: mut Vm, this: Ref, x: i32, y: i32, color: i8) ! Thrown {
+    let pixels = try vm.get_r(this, PIXELS)
+    if is_on(x, y) { try vm.store_b(pixels, y * SIDE + x, i32(color)) }
+}
+
+/// -1 where nothing is drawn, and 0 outside of the map.
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.getPixel(II)B
+pub fn get_pixel(vm: Vm, this: Ref, x: i32, y: i32) -> i8 ! Thrown {
+    let pixels = try vm.get_r(this, PIXELS)
+    return if is_on(x, y) { i8.wrap(try vm.load_b(pixels, y * SIDE + x)) } else { 0 }
+}
+
+/// What the renderers before this one drew.
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.getBasePixel(II)B
+pub fn get_base_pixel(vm: Vm, this: Ref, x: i32, y: i32) -> i8 ! Thrown {
+    let pixels = try vm.get_r(this, BELOW)
+    return if is_on(x, y) { i8.wrap(try vm.load_b(pixels, y * SIDE + x)) } else { 0 }
+}
+
+/// Null takes a pixel away again.
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.setPixelColor(IILjava/awt/Color;)V
+pub fn set_pixel_color(vm: mut Vm, this: Ref, x: i32, y: i32, color: Ref) ! Thrown {
+    let n = if color == NULL { CLEAR } else { try match_color(vm, color) }
+    try set_pixel(mut vm, this, x, y, n)
+}
+
+/// Null where nothing is drawn.
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.getPixelColor(II)Ljava/awt/Color;
+pub fn get_pixel_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> Ref ! Thrown {
+    let n = try get_pixel(vm, this, x, y)
+    return if n == CLEAR { NULL } else { try get_shade(mut vm, n) }
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.getBasePixelColor(II)Ljava/awt/Color;
+pub fn get_base_pixel_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> Ref ! Thrown {
+    let n = try get_base_pixel(vm, this, x, y)
+    return if n == CLEAR { new_color(mut vm, 0) } else { try get_shade(mut vm, n) }
+}
+
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.drawImage(IILjava/awt/Image;)V
+pub fn draw_image(vm: mut Vm, this: Ref, x: i32, y: i32, image: Ref) ! Thrown {
+    try vm.not_null(this)
+    let colors = try colors_of(mut vm, image)
+    let (w, h) = (try width(vm, image), try height(vm, image))
+    for row in 0..h {
+        for column in 0..w {
+            try set_pixel(mut vm, this, x + column, y + row, colors[usize.wrap(row * w + column)])
+        }
+    }
+}
+
+/// The color a text starts with, `MapPalette.DARK_GRAY`.
+const INK: i8 = 44
+
+/// Draws a text. `§12;` in it changes the color to that number of the palette's.
+//@ org/bukkit/craftbukkit/map/CraftMapCanvas.drawText(IILorg/bukkit/map/MapFont;Ljava/lang/String;)V
+pub fn draw_text(vm: mut Vm, this: Ref, x: i32, y: i32, font: Ref, text: Ref) ! Thrown {
+    try vm.not_null(this)
+    let wrong = "text contains invalid characters"
+    if not (try is_valid(mut vm, font, text)) { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, wrong) }
+    let all = try codes(vm, text)
+    var (at_x, at_y) = (x, y)
+    var ink = INK
+    var i = 0usize
+    while i < all.len() {
+        let c = all[i]
+        i += 1
+        if c == LINE {
+            at_x = x
+            at_y += (try font_height(vm, font)) + 1
+            continue
+        }
+        if c == COLOR {
+            let from = i
+            while i < all.len() and all[i] != COLOR_END { i += 1 }
+            let named = if i < all.len() { byte_in(all[from..i].copy()) } else { none }
+            let n = named else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Text contains unterminated color string")
+            ink = n
+            i += 1
+            continue
+        }
+        let sprite = try get_char(mut vm, font, c)
+        let (w, h) = (try sprite_width(vm, sprite), try sprite_height(vm, sprite))
+        for row in 0..h {
+            for column in 0..w {
+                if try has_dot(vm, sprite, row, column) { try set_pixel(mut vm, this, at_x + column, at_y + row, ink) }
+            }
+        }
+        at_x += w + 1
+    }
+}
+
+// The byte some characters write, or `none`.
+fn byte_in(all: List<u16>) -> i8? {
+    let below = not all.is_empty() and all[0] == MINUS
+    var n = 0
+    for c in all[if below { 1 } else { 0 }..] {
+        if c < ZERO or c > ZERO + 9 or n > 128 { return none }
+        n = n * 10 + i32(c - ZERO)
+    }
+    if all.len() < (if below { 2 } else { 1 }) or n > (if below { 128 } else { 127 }) { return none }
+    return some(i8.wrap(if below { -n } else { n }))
+}
+
+const ZERO: u16 = 48
+const MINUS: u16 = 45
+
+// Cursors.
+
+fn new_cursor(vm: mut Vm, at: (i32, i32, i32), kind: Ref, seen: bool, caption: Ref) -> Ref {
+    let o = vm.new_object(MAP_CURSOR)
+    vm.put_i(o, X, at.0)
+    vm.put_i(o, Y, at.1)
+    vm.put_i(o, DIRECTION, at.2)
+    vm.put_i(o, SEEN, if seen { 1 } else { 0 })
+    vm.put_r(o, TYPE, kind)
+    vm.put_r(o, CAPTION, caption)
+    return o
+}
+
+fn fill_cursor(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, kind: Ref, seen: bool, caption: Ref) ! Thrown {
+    try vm.set_i(this, X, i32(x))
+    vm.put_i(this, Y, i32(y))
+    try set_direction(mut vm, this, direction)
+    try set_type(mut vm, this, kind)
+    vm.put_i(this, SEEN, if seen { 1 } else { 0 })
+    vm.put_r(this, CAPTION, caption)
+}
+
+// A caption that comes as a text with codes, or null.
+fn caption_of(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    let t = try text_tag(mut vm, text)
+    return tag_component(mut vm, t)
+}
+
+fn kind_of(vm: mut Vm, n: i8) -> Ref ! Thrown {
+    let kind = map_mark_by_value(mut vm, n)
+    if kind == NULL { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown type by id {n}") }
+    return kind
+}
+
+//@ org/bukkit/map/MapCursor.<init>(BBBBZ)V
+pub fn init_cursor(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, n: i8, seen: bool) ! Thrown {
+    let kind = try kind_of(mut vm, n)
+    try fill_cursor(mut vm, this, x, y, direction, kind, seen, NULL)
+}
+
+//@ org/bukkit/map/MapCursor.<init>(BBBLorg/bukkit/map/MapCursor$Type;Z)V
+pub fn init_typed(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, kind: Ref, seen: bool) ! Thrown {
+    try fill_cursor(mut vm, this, x, y, direction, kind, seen, NULL)
+}
+
+//@ org/bukkit/map/MapCursor.<init>(BBBBZLjava/lang/String;)V
+pub fn init_named(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, n: i8, seen: bool, name: Ref) ! Thrown {
+    let kind = try kind_of(mut vm, n)
+    try init_typed_named(mut vm, this, x, y, direction, kind, seen, name)
+}
+
+//@ org/bukkit/map/MapCursor.<init>(BBBBZLnet/kyori/adventure/text/Component;)V
+pub fn init_titled(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, n: i8, seen: bool, title: Ref) ! Thrown {
+    let kind = try kind_of(mut vm, n)
+    try fill_cursor(mut vm, this, x, y, direction, kind, seen, title)
+}
+
+//@ org/bukkit/map/MapCursor.<init>(BBBLorg/bukkit/map/MapCursor$Type;ZLjava/lang/String;)V
+pub fn init_typed_named(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, kind: Ref, seen: bool, name: Ref) ! Thrown {
+    let caption = try caption_of(mut vm, name)
+    try fill_cursor(mut vm, this, x, y, direction, kind, seen, caption)
+}
+
+//@ org/bukkit/map/MapCursor.<init>(BBBLorg/bukkit/map/MapCursor$Type;ZLnet/kyori/adventure/text/Component;)V
+pub fn init_typed_titled(vm: mut Vm, this: Ref, x: i8, y: i8, direction: i8, kind: Ref, seen: bool, title: Ref) ! Thrown {
+    try fill_cursor(mut vm, this, x, y, direction, kind, seen, title)
+}
+
+//@ org/bukkit/map/MapCursor.getX()B
+pub fn get_x(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try vm.get_i(this, X))
+}
+
+//@ org/bukkit/map/MapCursor.getY()B
+pub fn get_y(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try vm.get_i(this, Y))
+}
+
+//@ org/bukkit/map/MapCursor.getDirection()B
+pub fn get_direction(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return i8.wrap(try vm.get_i(this, DIRECTION))
+}
+
+//@ org/bukkit/map/MapCursor.getType()Lorg/bukkit/map/MapCursor$Type;
+pub fn get_type(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, TYPE)
+}
+
+//@ org/bukkit/map/MapCursor.getRawType()B
+pub fn get_raw_type(vm: Vm, this: Ref) -> i8 ! Thrown {
+    return try map_mark_value(vm, try vm.get_r(this, TYPE))
+}
+
+//@ org/bukkit/map/MapCursor.isVisible()Z
+pub fn is_seen(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, SEEN)) != 0
+}
+
+//@ org/bukkit/map/MapCursor.setX(B)V
+pub fn set_x(vm: mut Vm, this: Ref, to: i8) ! Thrown {
+    try vm.set_i(this, X, i32(to))
+}
+
+//@ org/bukkit/map/MapCursor.setY(B)V
+pub fn set_y(vm: mut Vm, this: Ref, to: i8) ! Thrown {
+    try vm.set_i(this, Y, i32(to))
+}
+
+//@ org/bukkit/map/MapCursor.setDirection(B)V
+pub fn set_direction(vm: mut Vm, this: Ref, to: i8) ! Thrown {
+    if to < 0 or to > 15 { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "direction must be in the range 0-15") }
+    try vm.set_i(this, DIRECTION, i32(to))
+}
+
+//@ org/bukkit/map/MapCursor.setType(Lorg/bukkit/map/MapCursor$Type;)V
+pub fn set_type(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "type cannot be null")
+    try vm.set_r(this, TYPE, to)
+}
+
+//@ org/bukkit/map/MapCursor.setRawType(B)V
+pub fn set_raw_type(vm: mut Vm, this: Ref, to: i8) ! Thrown {
+    let kind = try kind_of(mut vm, to)
+    try vm.set_r(this, TYPE, kind)
+}
+
+//@ org/bukkit/map/MapCursor.setVisible(Z)V
+pub fn set_seen(vm: mut Vm, this: Ref, yes: bool) ! Thrown {
+    try vm.set_i(this, SEEN, if yes { 1 } else { 0 })
+}
+
+//@ org/bukkit/map/MapCursor.caption()Lnet/kyori/adventure/text/Component;
+pub fn get_title(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CAPTION)
+}
+
+//@ org/bukkit/map/MapCursor.caption(Lnet/kyori/adventure/text/Component;)V
+pub fn set_title(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, CAPTION, to)
+}
+
+//@ org/bukkit/map/MapCursor.getCaption()Ljava/lang/String;
+pub fn get_caption(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try component_tag(vm, try vm.get_r(this, CAPTION))) else return NULL
+    return vm.new_text(tag_text(t))
+}
+
+//@ org/bukkit/map/MapCursor.setCaption(Ljava/lang/String;)V
+pub fn set_caption(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let caption = try caption_of(mut vm, to)
+    try vm.set_r(this, CAPTION, caption)
+}
+
+// Collections of them.
+
+fn new_cursors(vm: mut Vm, all: List<Ref>) -> Ref {
+    let o = vm.new_object(MAP_CURSOR_COLLECTION)
+    let list = vm.new_list(all.copy())
+    vm.put_r(o, 0, list)
+    return o
+}
+
+//@ org/bukkit/map/MapCursorCollection.<init>()V
+pub fn init_cursors(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    let list = vm.new_list([])
+    vm.put_r(this, 0, list)
+}
+
+//@ org/bukkit/map/MapCursorCollection.size()I
+pub fn cursor_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(listed(vm, try vm.get_r(this, 0)).len())
+}
+
+//@ org/bukkit/map/MapCursorCollection.getCursor(I)Lorg/bukkit/map/MapCursor;
+pub fn cursor_at(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
+    let all = listed(vm, try vm.get_r(this, 0))
+    if i < 0 or i >= i32.wrap(all.len()) {
+        fail vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {i} out of bounds for length {all.len()}")
+    }
+    return all[usize.wrap(i)]
+}
+
+//@ org/bukkit/map/MapCursorCollection.removeCursor(Lorg/bukkit/map/MapCursor;)Z
+pub fn remove_cursor(vm: mut Vm, this: Ref, cursor: Ref) -> bool ! Thrown {
+    let list = try vm.get_r(this, 0)
+    var all = listed(vm, list)
+    for i in 0..all.len() {
+        if all[i] == cursor {
+            _ = all.remove(i)
+            set_listed(mut vm, list, all)
+            return true
+        }
+    }
+    return false
+}
+
+//@ org/bukkit/map/MapCursorCollection.addCursor(Lorg/bukkit/map/MapCursor;)Lorg/bukkit/map/MapCursor;
+pub fn add_cursor(vm: mut Vm, this: Ref, cursor: Ref) -> Ref ! Thrown {
+    let list = try vm.get_r(this, 0)
+    var all = listed(vm, list)
+    all.push(cursor)
+    set_listed(mut vm, list, all)
+    return cursor
+}
+
+fn add_new(vm: mut Vm, this: Ref, x: i32, y: i32, direction: i8, n: i8, seen: bool, caption: Ref) -> Ref ! Thrown {
+    let o = vm.new_object(MAP_CURSOR)
+    let kind = try kind_of(mut vm, n)
+    try fill_cursor(mut vm, o, i8.wrap(x), i8.wrap(y), direction, kind, seen, caption)
+    return try add_cursor(mut vm, this, o)
+}
+
+//@ org/bukkit/map/MapCursorCollection.addCursor(IIB)Lorg/bukkit/map/MapCursor;
+pub fn add_plain(vm: mut Vm, this: Ref, x: i32, y: i32, direction: i8) -> Ref ! Thrown {
+    return try add_new(mut vm, this, x, y, direction, 0, true, NULL)
+}
+
+//@ org/bukkit/map/MapCursorCollection.addCursor(IIBB)Lorg/bukkit/map/MapCursor;
+pub fn add_typed(vm: mut Vm, this: Ref, x: i32, y: i32, direction: i8, n: i8) -> Ref ! Thrown {
+    return try add_new(mut vm, this, x, y, direction, n, true, NULL)
+}
+
+//@ org/bukkit/map/MapCursorCollection.addCursor(IIBBZ)Lorg/bukkit/map/MapCursor;
+pub fn add_hidden(vm: mut Vm, this: Ref, x: i32, y: i32, direction: i8, n: i8, seen: bool) -> Ref ! Thrown {
+    return try add_new(mut vm, this, x, y, direction, n, seen, NULL)
+}
+
+//@ org/bukkit/map/MapCursorCollection.addCursor(IIBBZLjava/lang/String;)Lorg/bukkit/map/MapCursor;
+pub fn add_named(vm: mut Vm, this: Ref, x: i32, y: i32, direction: i8, n: i8, seen: bool, name: Ref) -> Ref ! Thrown {
+    let caption = try caption_of(mut vm, name)
+    return try add_new(mut vm, this, x, y, direction, n, seen, caption)
+}
+
+//@ org/bukkit/map/MapCursorCollection.addCursor(IIBBZLnet/kyori/adventure/text/Component;)Lorg/bukkit/map/MapCursor;
+pub fn add_titled(vm: mut Vm, this: Ref, x: i32, y: i32, direction: i8, n: i8, seen: bool, title: Ref) -> Ref ! Thrown {
+    return try add_new(mut vm, this, x, y, direction, n, seen, title)
+}
+
+// Items.
+
+/// Null for a map item without a map, and for one the server doesn't have.
+//@ org/bukkit/inventory/meta/MapMeta.getMapView()Lorg/bukkit/map/MapView;
+pub fn meta_view(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let map = (try stack_of(vm, this)).int_part("map_id") else return NULL
+    return get_map(mut vm, NULL, map)
+}
+
+//@ org/bukkit/inventory/meta/MapMeta.setMapView(Lorg/bukkit/map/MapView;)V
+pub fn set_meta_view(vm: mut Vm, this: Ref, view: Ref) ! Thrown {
+    let map: Tag? = if view == NULL { none } else { some(Tag.Int(try get_id(vm, view))) }
+    try put_part(mut vm, this, "map_id", map)
+}
