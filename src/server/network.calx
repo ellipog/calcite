@@ -487,7 +487,7 @@ import world.natural.{SpawnChooser, SpawnReadResult, max_per_chunk, spawn_for_ch
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
-import world.maps.{Carrier, DECORATION_TYPES, MapData, MapLoan, collect_map_ids, decoration_type, tracks as decoration_counts, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
+import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapLoan, MapSent, collect_map_ids, decoration_type, tracks as decoration_counts, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_enabled, rule_is_number, rule_range}
@@ -98139,16 +98139,29 @@ impl Network {
         self.ready_map(id)
         let time = self.levels[d].time_now()
         let frame = (h.body.id, h.at, data_2d(h.dir) * 90)
-        for slot in self.level_slots(d) {
+        let slots = self.level_slots(d)
+        if slots.is_empty() or not self.world.maps.has(id) {
+            return
+        }
+        // Everyone in play as the map sees them, once for all it's ticked by.
+        let players = self.map_carriers(none)
+        var settled = false
+        for slot in slots {
             var con = self.take_conn(slot) else continue
             if let lent = self.world.maps.lend(id) {
                 var data = lent
                 self.marks_follow(mut data)
-                let me = self.map_carrier(con)
-                let players = self.map_carriers(con)
-                data.tick_carried_by(me, stack.copy(), id, players, time, some(frame))
+                let (entity, serial) = (con.player.entity_id, con.player.serial)
+                if let me = players.players.find((entity, serial)) {
+                    settled = data.tick_carried_by(me, stack, id, players, time, some(frame), settled)
+                } else {
+                    settled = data.tick_carried_by(self.map_carrier(con), stack, id, players, time, some(frame), settled)
+                }
+                let sent = data.update_for(entity, serial)
                 self.world.maps.give_back(id, data)
-                self.map_update_to(mut con, id)
+                if let m = sent {
+                    self.send_map(mut con, id, m)
+                }
             }
             self.put_conn(slot, con)
         }
@@ -110581,10 +110594,10 @@ impl Network {
         var data = self.world.maps.lend(id) else return
         self.marks_follow(mut data)
         let me = self.map_carrier(con)
-        let players = self.map_carriers(con)
+        let players = self.map_carriers(some(data.carried_by()))
         let d = con.player.dim
         let time = self.levels[d].time_now()
-        data.tick_carried_by(me.copy(), s, id, players, time, none)
+        _ = data.tick_carried_by(me, s, id, players, time, none)
         if not data.locked and hand {
             let ceiling = self.world.dims[d].ceiling
             var needed = List<(i32, i32)>()
@@ -110701,18 +110714,23 @@ impl Network {
         return Carrier { entity: con.player.entity_id, serial: con.player.serial, name: name, dimension: dimension, x: con.player.x, z: con.player.z, y_rot: con.player.y_rot, maps: maps, hidden: hidden }
     }
 
-    // The players in play as maps see them: `con`, out of the connections as it ticks, and the
-    // rest.
-    fn map_carriers(mut self, con: Connection) -> List<Carrier> {
+    // The players in play as maps see them, but one that's out of the connections as it ticks: only
+    // those of `carrying`, where it's given, as a map looks for no others.
+    fn map_carriers(mut self, carrying: Set<(i32, i64)>?) -> Carriers {
         _ = self.items_ready()
-        var out: List<Carrier> = [self.map_carrier_with(con)]
+        var out = Carriers()
         for slot in 0..self.connections.len() {
             if let cx_cb_87313 = self.connections[slot] {
                 let c = cx_cb_87313.value else panic("empty conn")
-                if not in_world(c) or c.player.removed or c.player.entity_id == con.player.entity_id {
+                if not in_world(c) or c.player.removed {
                     continue
                 }
-                out.push(self.map_carrier_with(c))
+                if let them = carrying {
+                    if not them.contains((c.player.entity_id, c.player.serial)) {
+                        continue
+                    }
+                }
+                out.add(self.map_carrier_with(c))
             }
         }
         return out
@@ -110756,7 +110774,13 @@ impl Network {
         var data = self.world.maps.lend(id) else return
         let sent = data.update_for(con.player.entity_id, con.player.serial)
         self.world.maps.give_back(id, data)
-        let m = sent else return
+        if let m = sent {
+            self.send_map(mut con, id, m)
+        }
+    }
+
+    // What the player `con` is sent of the map `id`, `m`.
+    fn send_map(mut self, con: mut Connection, id: i32, m: MapSent) {
         var decorations = MapDecorationsShown()
         if let shown = m.decorations {
             var out = List<MapDecorationShown>()

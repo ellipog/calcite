@@ -24,7 +24,7 @@ import world.block_facts.{state_map_colors}
 import world.block_level.{BlockLevel, legacy_block}
 import math.mth.{SinTable}
 import world.crafting.{dye_name}
-import world.placing.{component_of, stack_item}
+import world.placing.{component_of}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts, UP, FULL}
 import worldgen.interval.{Thrown}
@@ -153,6 +153,55 @@ pub struct Carrier {
     pub y_rot: f32
     pub maps: List<(String, i32)>
     pub hidden: bool
+}
+
+/// Players in play as maps see them, each found by their entity's ID and life.
+pub struct Carriers {
+    pub players: Map<(i32, i64), Carrier> = Map<(i32, i64), Carrier>()
+}
+
+impl Carriers {
+    /// Those of `players`.
+    pub fn of(players: List<Carrier>) -> Carriers {
+        var out = Carriers()
+        for p in players {
+            out.add(p.copy())
+        }
+        return out
+    }
+
+    /// With `p` too.
+    pub fn add(mut self, p: own Carrier) {
+        self.players.insert((p.entity, p.serial), p)
+    }
+
+    // What a map sees of the player `entity`'s life `serial`, `Carrier.seen`, where they're one of
+    // them.
+    fn seen(self, entity: i32, serial: i64, item: String, map: i32, dimension: String) -> Seen? {
+        if let p = self.players.find((entity, serial)) {
+            return some(p.seen(item, map, dimension))
+        }
+        return none
+    }
+}
+
+// What a map sees of a player who carries it: whether they wear what hides them from maps, whether
+// it's in their inventory, whether they're in its level, and where they are.
+struct Seen {
+    hidden: bool
+    has_it: bool
+    here: bool
+    x: f64
+    z: f64
+    y_rot: f32
+}
+
+impl Carrier {
+    // What the map `map` of the level `dimension`, a stack of the item `item`, sees of them.
+    fn seen(self, item: String, map: i32, dimension: String) -> Seen {
+        let has_it = self.maps.any(|m| m.1 == map and m.0 == item)
+        return Seen { hidden: self.hidden, has_it: has_it, here: self.dimension == dimension, x: self.x, z: self.z, y_rot: self.y_rot }
+    }
 }
 
 /// What a player's sent of a map, `ClientboundMapItemDataPacket`: its scale, whether it's locked,
@@ -464,8 +513,18 @@ impl MapData {
         return Tag.Compound(by_plugin)
     }
 
+    /// The players kept among those who carry it, each by their entity's ID and life.
+    pub fn carried_by(self) -> Set<(i32, i64)> {
+        var out = Set<(i32, i64)>()
+        for h in self.carried {
+            out.insert((h.entity, h.serial))
+        }
+        return out
+    }
+
     /// `tickCarriedBy` of the map `stack` by the player `ticking`, in no frame, with `players`
-    /// those in play and `time` the game time: the player kept among those who carry it; each of
+    /// the others in play, of whom only those who carry it are looked for, and `time` the game
+    /// time: the player kept among those who carry it; each of
     /// those, in turn, shown where they are where they're still in play, carry it and are in its
     /// level, and it tracks them, else let go, which skips the next as vanilla's loop does, and
     /// hidden from it where they wear what hides them and aren't `ticking`; then the
@@ -474,34 +533,48 @@ impl MapData {
     /// kept but not shown, and where it tracks, the frame's marker is: one of another frame on the
     /// same block gone, its own decoration, `frame-id`, and the frame kept, changed where it's
     /// different.
-    pub fn tick_carried_by(mut self, ticking: Carrier, stack: Tag, map: i32, players: List<Carrier>, time: i64, frame: (i32, (i32, i32, i32), i32)?) {
+    ///
+    /// A frame's is ticked by one player after another, with the same `players`. Gives whether every
+    /// one who carries it is one of them and none is hidden, `settled` for the next: to look for
+    /// them again would change nothing.
+    pub fn tick_carried_by(mut self, ticking: Carrier, stack: Tag, map: i32, players: Carriers, time: i64, frame: (i32, (i32, i32, i32), i32)?, settled: bool = false) -> bool {
         _ = self.holding(ticking)
-        let item = stack_item(some(stack.copy()))
-        if not ticking.maps.contains((item.copy(), map)) {
+        let item = item_of(stack)
+        let me = ticking.seen(item, map, self.dimension)
+        if not me.has_it {
             self.remove_decoration(ticking.name)
         }
-        var i: usize = 0
+        // One who's ticked by it but isn't in play, as the dead are, is let go by the next.
+        var still = not me.hidden and players.players.contains((ticking.entity, ticking.serial))
+        var i = if settled and frame != none { self.carried.len() } else { 0 }
         while i < self.carried.len() {
-            let h = self.carried[i].copy()
-            let found = carrier_of(players, h.entity, h.serial)
-            var hidden = h.hidden
+            let (entity, serial) = (self.carried[i].entity, self.carried[i].serial)
+            let is_ticking = entity == ticking.entity and serial == ticking.serial
+            var hidden = self.carried[i].hidden
             var gone = true
-            if let c = found {
+            if let c = if is_ticking { some(me) } else { players.seen(entity, serial, item, map, self.dimension) } {
                 hidden = c.hidden
                 self.carried[i].hidden = c.hidden
-                if frame != none or c.maps.contains((item.copy(), map)) {
+                if frame != none or c.has_it {
                     gone = false
-                    if frame == none and c.dimension == self.dimension and self.tracking {
-                        self.add_decoration(PLAYER, true, time, h.name, c.x, c.z, f64(c.y_rot), none)
+                    if frame == none and c.here and self.tracking {
+                        let name = self.carried[i].name.copy()
+                        self.add_decoration(PLAYER, true, time, name, c.x, c.z, f64(c.y_rot), none)
                     }
                 }
             }
-            if gone {
-                _ = self.carried.remove(i)
-                self.remove_decoration(h.name)
+            if gone or hidden {
+                still = false
             }
-            if not (h.entity == ticking.entity and h.serial == ticking.serial) and hidden {
-                self.remove_decoration(h.name)
+            if gone or (hidden and not is_ticking) {
+                let name = self.carried[i].name.copy()
+                if gone {
+                    _ = self.carried.remove(i)
+                    self.remove_decoration(name.copy())
+                }
+                if hidden and not is_ticking {
+                    self.remove_decoration(name)
+                }
             }
             i += 1
         }
@@ -529,7 +602,21 @@ impl MapData {
             }
         }
         // The decorations the stack names, `MapDecorations`, those it hasn't added in their order.
-        let Tag.Compound(named) = component_of(some(stack.copy()), "minecraft:map_decorations") ?? Tag.End else return
+        self.add_named(stack, time)
+        return still
+    }
+
+    // The decorations `map_decorations` of `stack` names that it hasn't, added.
+    fn add_named(mut self, stack: Tag, time: i64) {
+        let Tag.Compound(m) = stack else return
+        if not m.contains("components") {
+            return
+        }
+        let Tag.Compound(components) = m["components"] else return
+        if not components.contains("minecraft:map_decorations") {
+            return
+        }
+        let Tag.Compound(named) = components["minecraft:map_decorations"] else return
         var all = true
         for (key, _) in named {
             if not self.has_decoration(key) {
@@ -1278,6 +1365,11 @@ impl Maps {
         self.maps.insert(id, d)
     }
 
+    /// Whether there's data for the map `id`, to lend.
+    pub fn has(self, id: i32) -> bool {
+        return self.maps.contains(id)
+    }
+
     /// The map `id`, where there's one, lent: it's to be given back with `give_back`.
     pub fn lend(mut self, id: i32) -> MapData? {
         return self.maps.remove(id)
@@ -1742,13 +1834,14 @@ fn same_name(a: Tag?, b: Tag?) -> bool {
 }
 
 // The player `entity`'s life `serial` among those in play, if they are.
-fn carrier_of(players: List<Carrier>, entity: i32, serial: i64) -> Carrier? {
-    for p in players {
-        if p.entity == entity and p.serial == serial {
-            return some(p.copy())
-        }
+// The item `stack` is of, or nothing where it names none.
+fn item_of(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String()
+    if not m.contains("id") {
+        return String()
     }
-    return none
+    let Tag.Str(id) = m["id"] else return String()
+    return id.copy()
 }
 
 // The type of a `map_decorations` entry, by its ID in `map_decoration_type`.
