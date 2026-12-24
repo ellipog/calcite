@@ -554,6 +554,7 @@ calcite --check-world <folder>
 - **必须关闭 RCON、Query 和管理服务器**，因为休眠期间无人应答。只要启用了其中一项，服务端就会保持运行，并在日志中说明。
 - **需要由守护进程托管连接**：Linux 或 macOS，启用 `crash-guard` 和 `crash-keep-players`，并关闭 `record-inputs`。否则服务端会保持运行，并在日志中说明。
 - 在服务端为休眠而存盘时输入的命令会丢失，但 `stop` 不会。
+- 服务端在检查或下载更新时不会进入休眠。如果开始停止 10 分钟后仍未结束，监督进程会将其终止并重新启动，与[崩溃](#when-the-server-crashes)后相同。`crash-hang-seconds=0` 可关闭此限制。
 
 两项设置都位于 calcite.properties，在服务端启动时读取：
 

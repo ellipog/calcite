@@ -554,6 +554,7 @@ Innan du slår på det:
 - **RCON, query och hanteringsservern måste vara av**, eftersom inget skulle svara dem. Är någon av dem på håller servern sig vaken och säger till i loggen.
 - **Supervisorn måste hålla anslutningarna**: Linux eller macOS, med `crash-guard` och `crash-keep-players` på och `record-inputs` av. Annars håller servern sig vaken och säger till i loggen.
 - Ett kommando som skrivs medan servern sparar för att gå i viloläge går förlorat. Det gör inte `stop`.
+- Servern går inte in i viloläge medan den letar efter eller laddar ner en uppdatering. Om den fortfarande håller på att stoppa 10 minuter efter att den började avslutar supervisorn den och startar den igen, som efter en [krasch](#when-the-server-crashes). `crash-hang-seconds=0` stänger av den gränsen.
 
 Båda inställningarna finns i calcite.properties och läses när servern startar:
 

@@ -614,10 +614,10 @@ pub struct Inbound {
     /// be shown while no server's up.
     pub translated: bool = false
     started: bool = false
-    /// What came that the gate answers or watches for: status requests and pings, and keep-alive
-    /// answers in configuration.
+    /// What came that the gate answers or watches for: status requests and the first ping, after
+    /// which a connection's closed, and keep-alive answers in configuration.
     pub status_requests: u32 = 0
-    pub pings: List<i64> = List<i64>()
+    pub ping: i64? = none
     pub keep_alives: List<i64> = List<i64>()
 }
 
@@ -737,10 +737,12 @@ impl Inbound {
                 if id == ServerboundStatusRequest.id(State.Status) {
                     self.status_requests += 1
                 } else if id == ServerboundPingRequest.id(State.Status) {
-                    self.pings.push(match r.i64() {
-                        ok(v) => v,
-                        err(_) => 0,
-                    })
+                    if self.ping == none {
+                        self.ping = some(match r.i64() {
+                            ok(v) => v,
+                            err(_) => 0,
+                        })
+                    }
                 }
             },
             State.Login => {
@@ -890,6 +892,8 @@ pub struct Gated {
     feed: Feed? = none
     /// Whether the server said, as it closed it, to wait for the client to close.
     pub linger: bool = false
+    /// Whether the gate has answered it the server list's status, which it does once.
+    pub listed: bool = false
     /// How many times it was held, and offered to a server since it was last bound.
     pub tries: u32 = 0
     pub resumes: u32 = 0
@@ -1051,8 +1055,8 @@ impl Proxy {
 
     /// Takes on a client's connection from the process that waited: one that hasn't said what it came
     /// for, or came to play, as if it had just connected, all it sent still there to read, or one that
-    /// asked for the server list, which has had its handshake read.
-    pub fn take_on(mut self, socket: i64, listing: bool) {
+    /// asked for the server list, which has had its handshake read, and with `listed` the status too.
+    pub fn take_on(mut self, socket: i64, listing: bool, listed: bool) {
         let c = match self.net.adopt(socket) {
             ok(c) => c,
             err(_) => {
@@ -1065,6 +1069,7 @@ impl Proxy {
             if let g = mut self.gated[c.slot()] {
                 g.inbound.state = State.Status
                 g.stage = Stage.Answering
+                g.listed = listed
             }
         }
     }
@@ -1275,28 +1280,36 @@ impl Proxy {
                 self.end_client(g.client)
                 g.stage = Stage.Closing
             } else {
-                while g.inbound.status_requests > 0 {
-                    g.inbound.status_requests -= 1
+                // One answer for each connection, as the server gives it: one that asks again, while it
+                // waited too, is closed, so what's queued for it stays small however much it asks.
+                let asked = g.inbound.status_requests
+                var ends = asked > 1 or (asked > 0 and g.listed)
+                g.inbound.status_requests = 0
+                if asked > 0 and not g.listed {
                     match self.status.copy() {
-                        some(json) => self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status)),
-                        none => {
-                            self.end_client(g.client)
-                            g.stage = Stage.Closing
+                        some(json) => {
+                            self.write_packet(mut g, packet_bytes(ClientboundStatusResponse { json: json }, State.Status))
+                            g.listed = true
                         },
+                        none => ends = true,
                     }
                 }
-                let pings = g.inbound.pings.copy()
-                for p in pings {
-                    self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
+                if not ends {
+                    if let p = g.inbound.ping {
+                        self.write_packet(mut g, packet_bytes(ClientboundPongResponse { time: p }, State.Status))
+                        ends = true
+                    }
+                }
+                g.inbound.ping = none
+                if ends {
                     self.end_client(g.client)
                     g.stage = Stage.Closing
                 }
-                g.inbound.pings.clear()
             }
         } else if g.stage != Stage.Waiting {
             // One that waits is answered here after all where the server goes before it takes it.
             g.inbound.status_requests = 0
-            g.inbound.pings.clear()
+            g.inbound.ping = none
         }
         if g.stage == Stage.Acking and g.inbound.state == State.Configuration {
             g.stage = Stage.Held

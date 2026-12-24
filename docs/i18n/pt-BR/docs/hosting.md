@@ -554,6 +554,7 @@ Antes de ativar:
 - **O RCON, o query e o servidor de gerenciamento precisam estar desativados**, pois nada responderia a eles. Com um deles ativado, o servidor continua acordado e avisa no log.
 - **O supervisor precisa segurar as conexões**: Linux ou macOS, com `crash-guard` e `crash-keep-players` ativados e `record-inputs` desativado. Fora disso, o servidor continua acordado e avisa no log.
 - Um comando digitado enquanto o servidor salva para dormir se perde. O `stop` não.
+- O servidor não dorme enquanto procura ou baixa uma atualização. Se 10 minutos depois de começar a parar ele ainda não tiver terminado, o supervisor o encerra à força e o inicia de novo, como depois de um [crash](#when-the-server-crashes). `crash-hang-seconds=0` desativa esse limite.
 
 As duas configurações ficam no calcite.properties e são lidas quando o servidor inicia:
 

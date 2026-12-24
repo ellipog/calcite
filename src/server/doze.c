@@ -1,4 +1,4 @@
-// What stands in for a server that sleeps, in as little memory as a process can have (D2662,
+// What stands in for a server that sleeps, in as little memory as a process can have (D2663,
 // `server.doze`). The supervisor's own is some 11 MB, most of it the program's pages and what the
 // loader wrote into them as it started, which a process can't give back and go on using. So the
 // supervisor puts itself in its own place with `execveat`, and before this new start of it does
@@ -12,13 +12,14 @@
 // and no table of jumps. So it's compiled as it's written (`optnone`), sets no structure in one go,
 // and makes its own system calls.
 //
-// Linux only, on x86-64 and arm64. Elsewhere the supervisor waits as it is.
+// Linux only, on x86-64 and arm64, and built by Clang, which Calx brings: another compiler may not
+// heed `optnone`. Elsewhere the supervisor waits as it is.
 #if defined(__linux__)
 #define _GNU_SOURCE
 #endif
 #include <stdint.h>
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__linux__) && defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -308,8 +309,8 @@ DOZE int serve(Doze *d, uint32_t at) {
             break;
         }
         if (got == REQUEST) {
-            if (d->passed.status_len == 0) break;
-            c->sent = 0;
+            // Answered once, as the server answers it: one that asks again is closed.
+            if (d->passed.status_len == 0 || c->sent > 0) break;
             c->stage = SENDING;
             continue;
         }
@@ -612,8 +613,8 @@ void calcite_doze_stage(void) {
 }
 
 // Where this start of the program is the one after it waited: why it woke, the listening socket, and
-// the connections it had, each socket's number and whether it had asked for the server list, `room`
-// at most. How long the status and what was kept are, for `calcite_doze_kept`. 0 where it isn't.
+// the connections it had, `room` at most: each socket's number, and 0, or 1 where it came for the
+// server list, or 2 where it's been answered it. How long the status and what was kept are, for `calcite_doze_kept`. 0 where it isn't.
 static int woken_state = -1;
 static Passed woken;
 
@@ -629,7 +630,7 @@ int32_t calcite_doze_woken(int32_t *why, int64_t *listener, int64_t *sockets, ui
     for (int i = 0; i < MOST; i++) {
         if (woken.client[i].fd < 0 || *clients >= room) continue;
         sockets[*clients] = woken.client[i].fd;
-        listing[*clients] = woken.client[i].stage != NEW;
+        listing[*clients] = woken.client[i].stage == NEW ? 0 : woken.client[i].sent == 0 ? 1 : 2;
         *clients += 1;
     }
     *status_len = woken.status_len;

@@ -554,6 +554,7 @@ Before you turn it on:
 - **RCON, the query and the management server must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log.
 - **It needs the supervisor to hold the connections**: Linux or macOS, with `crash-guard` and `crash-keep-players` on and `record-inputs` off. Elsewhere the server stays awake and says so in the log.
 - A command typed while the server is saving to go to sleep is lost. `stop` isn't.
+- The server doesn't go to sleep while it checks for an update or downloads one. If it's still stopping 10 minutes after it began to, the supervisor kills it and starts it again, as after a [crash](#when-the-server-crashes). `crash-hang-seconds=0` turns that limit off.
 
 Both settings are in calcite.properties and are read when the server starts:
 

@@ -1719,6 +1719,8 @@ struct UpdaterWorker {
     out: Sender<UpdateEvent>
     permit: Receiver<bool>
     release: Sender<bool>
+    // Told 1 as a check of its own begins, and -1 as anything's done, after what came of it was sent.
+    work: Sender<i32>
     staged_tag: String = String()
     staged_commit: String = String()
     plugin_client: u64 = 0
@@ -2742,7 +2744,9 @@ impl Task for UpdaterWorker {
             let msg: UpdateMsg? = if auto_enabled {
                 let now = unsafe { Timestamp.now() }.unix_ms
                 if now >= next_auto_ms {
+                    me.work.send(1)
                     me.run_auto_tick()
+                    me.work.send(-1)
                     next_auto_ms = unsafe { Timestamp.now() }.unix_ms + i64.wrap(me.setup.check_interval_ms)
                     me.inbox.next()
                 } else {
@@ -2758,10 +2762,12 @@ impl Task for UpdaterWorker {
                 // The message it's for was sent with it, so it's there now, and no auto tick
                 // comes between: only what that message logs goes to the player who asked.
                 UpdateMsg.ReplyTo(client) => {
+                    me.work.send(-1)
                     let asked = me.inbox.wait() else return
                     me.plugin_client = client
                     let go_on = me.serve(asked)
                     me.plugin_client = 0
+                    me.work.send(-1)
                     if not go_on {
                         return
                     }
@@ -2770,6 +2776,7 @@ impl Task for UpdaterWorker {
                     if not me.serve(other) {
                         return
                     }
+                    me.work.send(-1)
                 },
             }
         }
@@ -2813,6 +2820,9 @@ pub struct Updater {
     release: Sender<bool>
     restarting: bool
     pending: UpdateEvent? = none
+    // What it was asked and what it began by itself, less what's done.
+    work: Receiver<i32>
+    working: i32 = 0
 }
 
 impl Updater {
@@ -2853,8 +2863,9 @@ impl Updater {
         let permit = Receiver<bool>()
         var release = permit.sender()
         if not restarting { release.send(true) }
-        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, permit: permit.share(), release: release.share() }) }
-        return Updater { to: to, from: from, worker: worker, permit: permit, release: release, restarting: restarting }
+        let work = Receiver<i32>()
+        let worker = unsafe { Thread.spawn(UpdaterWorker { setup: setup, inbox: inbox, out: out, permit: permit.share(), release: release.share(), work: work.sender() }) }
+        return Updater { to: to, from: from, worker: worker, permit: permit, release: release, restarting: restarting, work: work }
     }
 
     /// Holds the swap permit until the child is done starting or the server takes back.
@@ -2879,7 +2890,24 @@ impl Updater {
 
     /// Queues a command for the background updater thread.
     pub fn send(mut self, msg: own UpdateMsg) {
+        self.working += 1
         self.to.send(msg)
+    }
+
+    /// Whether it's checking, downloading or changing anything, or has done something that
+    /// `next_event` hasn't given yet.
+    pub fn busy(mut self) -> bool {
+        while let n = self.work.next() {
+            self.working += n
+        }
+        if self.working > 0 {
+            return true
+        }
+        // What came of it was sent before it was done, so it's here by now.
+        if self.pending == none {
+            self.pending = self.from.next()
+        }
+        return self.pending != none
     }
 
     /// Takes the next completed event without blocking.

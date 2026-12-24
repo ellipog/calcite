@@ -4242,6 +4242,38 @@ pub fn ping(ctx: NetCtx, e: Event) ! AbiError {
 }
 "#
 
+// Holds the server up as it stops, for as long as there's a hold.txt.
+const HOLD_PLUGIN: str = #"
+import calcite.{GlobalCtx, LOG_LEVEL_INFO}
+import std.fs.{is_file, write_text}
+import std.thread.{sleep}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = token
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    GlobalCtx { token: token }.log(LOG_LEVEL_INFO, "holding the server up")!
+    write_text(String("held.txt"), "")!
+    while is_file(String("hold.txt")) {
+        unsafe { sleep(10000000) }
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = token
+    _ = kind
+    _ = target
+    _ = len
+    return 0
+}
+"#
+
 // Waits till the server's asleep, having said so since its line `from`: its process has ended, the
 // supervisor's the only one left, and the server list is answered as before with nobody on. Asking
 // for that, or only connecting, doesn't wake it. On Linux the supervisor has next to no memory then.
@@ -4309,7 +4341,7 @@ fn proc_number(file: String, name: str) -> i64 {
     return i64.MAX
 }
 
-// `deep-sleep` (D2662): the server's process ends once nobody's been on for `deep-sleep-after-seconds`,
+// `deep-sleep` (D2663): the server's process ends once nobody's been on for `deep-sleep-after-seconds`,
 // and not before, while the supervisor answers the server list. A player who joins starts it and
 // gets in, with what the world had, as does a command typed, which runs, and SIGUSR2. A player's
 // back where they left. SIGTERM ends it asleep with status 0, and so does a `stop` typed. What a
@@ -4334,10 +4366,28 @@ fn sleep_server(program: String, dir: String) {
         if not plugged {
             let ada = check.connect("Ada", false)
             check.expect_since(0, "Ada joined the game")
-            check.enter(String("time set 5000"))
-            check.pump(3500)
+            // A floor in the air, of a block that isn't there by itself, where Ada walks a bit.
+            let teleports = check.players[ada].teleports
+            check.enter(String("tp Ada 1.5 121 1.5"))
+            while check.players[ada].teleports == teleports or not check.players[ada].placed {
+                if check.now() > WAIT_MS {
+                    check.abort("Ada was never teleported")
+                }
+                check.pump(20)
+            }
+            check.enter(String("fill 0 120 0 9 120 3 minecraft:gold_block"))
+            check.expect_since(0, "Successfully filled 40 block(s)")
+            check.players[ada].walking = true
+            check.pump(1500)
+            check.players[ada].walking = false
+            check.pump(2500)
             if check.count("going to sleep") != 0 {
                 check.abort("it went to sleep with Ada on")
+            }
+            let floor = check.players[ada].block(9, 120, 3)
+            let stood = (check.players[ada].x, check.players[ada].y, check.players[ada].z)
+            if floor == none or stood.0 < 2.5 or stood.1 != 121.0 {
+                check.abort("Ada stands at {stood} by {floor}")
             }
             var from = check.lines.len()
             check.net.close(check.players[ada].conn)
@@ -4350,10 +4400,25 @@ fn sleep_server(program: String, dir: String) {
             if check.count("A player is joining, so the server wakes up") != 1 {
                 check.abort("Bea joined, and the supervisor never said it woke the server")
             }
+            // Ada's back where they stood, on the floor that was put there.
+            let back = check.connect("Ada", false)
+            let since = check.now()
+            while not check.players[back].placed or check.players[back].block(9, 120, 3) == none {
+                if check.now() - since > WAIT_MS {
+                    check.abort("Ada wasn't back in the world")
+                }
+                check.pump(20)
+            }
+            let stands = (check.players[back].x, check.players[back].y, check.players[back].z)
+            if stands != stood or check.players[back].block(9, 120, 3) != floor {
+                check.abort("Ada stood at {stood} by {floor}, and is back at {stands} by {check.players[back].block(9, 120, 3)}")
+            }
             from = check.lines.len()
-            check.net.close(check.players[bea].conn)
-            check.players[bea].gone = true
-            from = slept_since(mut check, from, "Bea left")
+            for i in [bea, back] {
+                check.net.close(check.players[i].conn)
+                check.players[i].gone = true
+            }
+            from = slept_since(mut check, from, "Bea and Ada left")
             check.enter(String("say Awake again"))
             check.expect_since(from, "[Server] Awake again")
             from = slept_since(mut check, from, "a command was typed")
@@ -4397,7 +4462,106 @@ fn sleep_server(program: String, dir: String) {
         }
     }
     remove_dir_all(world)!
+    sleep_cut_short(program.copy(), dir.copy())
+    sleep_and_updates(program, dir)
     println("sleep: the server's process ended while nobody was on, the server list was answered, and a player, a command and SIGUSR2 each started it again")
+}
+
+// What can happen between the server saying it goes to sleep and its process being gone, held up there
+// by a plugin: somebody joins, who's let in once it's started again; it's killed, which is a crash like
+// any other; and SIGTERM, or a `stop` typed, which ends it all with status 0.
+fn sleep_cut_short(program: String, dir: String) {
+    let world = path.join(dir, "sleep-cut-{hex(random_bytes(6))}")
+    let port = crash_port()
+    prepare(world.copy(), Props { port: port, online_mode: false })
+    crash_settings(world.copy(), "auto-update=off\ntrusted-plugins=holder\ndeep-sleep=true\ndeep-sleep-after-seconds=2\n")
+    assert(build_plugin(world.copy(), "holder", String(HOLD_PLUGIN), "\"events\"", own_unsafe: true), "the sleep rig needs calx")
+    let (hold, held) = (path.join(world.copy(), "hold.txt"), path.join(world.copy(), "held.txt"))
+    for ending in ["SIGTERM", "stop"] {
+        put(hold.copy(), String())
+        let server = Command.new(program.copy()).dir(world.copy()).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+        var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+        check.expect_since(0, "Loaded plugin holder")
+        var from: usize = 0
+        for case in ["a login", "kill -9", ending] {
+            // What it logged since it began to stop comes once the plugin lets it go on.
+            let began = check.now()
+            while not exists(held.copy()) {
+                if check.now() - began > WAIT_MS or check.server.ended() {
+                    check.abort("{case}: the plugin was never unloaded")
+                }
+                check.pump(10)
+            }
+            if check.count("The server is asleep") != (if case == "a login" { 0 } else { 1 }) {
+                check.abort("{case}: it was asleep before its process had ended")
+            }
+            from = check.lines.len()
+            if case == "a login" {
+                let dee = check.connect("Dee", false)
+                check.pump(300)
+                remove_file(held.copy())!
+                remove_file(hold.copy())!
+                check.expect_since(from, "A player is joining, so the server wakes up")
+                check.expect_since(from, "Dee joined the game")
+                put(hold.copy(), String())
+                from = check.lines.len()
+                check.net.close(check.players[dee].conn)
+                check.players[dee].gone = true
+                continue
+            }
+            if case == "kill -9" {
+                let pid = first_child(check.server.id()) ?? check.abort("{case}: there's no server")
+                Command.new(String("kill")).args([String("-9"), "{pid}"]).run()!
+                remove_file(held.copy())!
+                check.expect_since(from, "The server crashed (killed by SIGKILL (9))")
+                check.expect_since(from, "Starting the server again")
+                continue
+            }
+            if case == "stop" {
+                check.enter(String("stop"))
+            } else {
+                Command.new(String("kill")).args([String("-TERM"), "{check.server.id()}"]).run()!
+            }
+            check.pump(300)
+            if check.server.ended() {
+                check.abort("{case}: the supervisor ended before the server")
+            }
+            remove_file(held.copy())!
+            remove_file(hold.copy())!
+        }
+        let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("{ending}: the supervisor did not end")
+        if not ended.success() or check.count("The server is asleep") != 1 {
+            check.abort("{ending}: the supervisor ended with {ended}")
+        }
+    }
+    remove_dir_all(world)!
+}
+
+// A server with nobody on stays awake while its updater waits for an answer, and sleeps once it has it.
+fn sleep_and_updates(program: String, dir: String) {
+    let world = path.join(dir, "sleep-updates-{hex(random_bytes(6))}")
+    let port = crash_port()
+    prepare(world.copy(), Props { port: port, online_mode: false })
+    crash_settings(world.copy(), "auto-update=off\ndeep-sleep=true\ndeep-sleep-after-seconds=2\n")
+    var web = Server.listen(0)!
+    let server = Command.new(program).args(["--hot-test", "files"]).dir(world.copy()).env("CALCITE_UPDATER_TEST_PORT", "{web.port}").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+    var check = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: server, start: unsafe { Instant.now() } }
+    check.expect_since(0, "Done (")
+    check.enter(String("update check"))
+    let asked = web.next(i64.wrap(WAIT_MS)) ?? check.abort("the updater never asked for the releases")
+    check.pump(4500)
+    if check.count("going to sleep") != 0 {
+        check.abort("it went to sleep while it checked for an update")
+    }
+    web.respond(asked, Response.text(String("not found"), 404))
+    check.expect_since(0, "The server is asleep")
+    check.enter(String("stop"))
+    let ended = check.server.wait_timeout(WAIT_MS) ?? check.abort("the supervisor did not end")
+    if not ended.success() {
+        check.abort("the supervisor ended with {ended}")
+    }
+    web.shutdown(1000)
+    remove_dir_all(world)!
 }
 
 // The server list's status of what listens on `port`, as a client asks for it: its JSON.

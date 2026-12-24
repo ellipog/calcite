@@ -12,6 +12,7 @@ import java.uuid.{Uuid}
 import protocol.codec.{Codec, Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundKeepAlive, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundFinishConfiguration, ServerboundFinishConfiguration}
+import protocol.frame.{frame}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION}
 import protocol.login.{ClientboundLoginFinished, ClientboundSetupCompression, FLAG_COMPRESSION, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
@@ -956,21 +957,23 @@ fn opening(intention: ClientIntent, then: own List<u8>) -> List<u8> {
     return wire
 }
 
-// The gate of a server that sleeps (D2662): it answers the server list with the status the server
-// left, or closes the connection where it left none, and only a client that comes to play is one
-// that wakes the server, which is then offered it with all it sent. An old ping, or bytes no client
+// The gate of a server that sleeps (D2663): it answers the server list with the status the server
+// left, or closes the connection where it left none, and once each connection: one that asks again is
+// closed, however often it asked and whether it did before the server slept. Only a client that comes
+// to play is one that wakes the server, which is then offered it with all it sent. An old ping, or bytes no client
 // sends, are closed at once, as nothing's there to answer them.
 fn asleep() {
     let request = packet_bytes(ServerboundStatusRequest {}, State.Status)
     let hello = packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login)
     let older: List<u8> = [0xfe, 1]
     let broken: List<u8> = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
-    for case in ["status", "no status", "asked before", "older ping", "broken", "silent", "login", "transfer"] {
+    for case in ["status", "no status", "asked before", "asked twice", "asked twice before", "asked again", "older ping", "broken", "silent", "login", "transfer"] {
         var gate = Proxy.open(Net.new()!, String("127.0.0.1"), 0)!
         gate.up = true
         let other = Net.new()!
         let left: String? = if case == "no status" { none } else { some(String("\{\"text\":\"asleep\"\}")) }
-        let before = case == "asked before"
+        let before = case == "asked before" or case == "asked twice before"
+        let again = case == "asked twice" or case == "asked twice before" or case == "asked again"
         if not before {
             gate.server_asleep(left.copy())
         }
@@ -984,6 +987,11 @@ fn asleep() {
             "transfer" => other.write(client, opening(ClientIntent.Transfer, hello.copy())),
             _ => other.write(client, opening(ClientIntent.Status, request.copy())),
         }
+        if again and case != "asked again" {
+            for _ in 0..500 {
+                other.write(client, frame(request.copy())!)
+            }
+        }
         if before {
             // It asked while the server was still stopping, which never took it.
             _ = run.wait_offer(String("asked before: the gate offered no client"))
@@ -993,17 +1001,24 @@ fn asleep() {
             run.gate.server_asleep(left.copy())
         }
         let plays = case == "login" or case == "transfer"
-        if case == "status" or before {
+        if case == "status" or before or again {
             run.wait_got(1, "{case}: the status")
             var r = Reader.new(run.got_bodies[0].copy())
             check("{r.varint()!} {ClientboundStatusResponse.read(mut r)!.json}", "0 \{\"text\":\"asleep\"\}", "{case}: the status")
+            if case == "asked again" {
+                other.write(client, frame(request.copy())!)
+            }
+            if again {
+                run.wait_closed("{case}: the client is still there")
+                check("{run.got_bodies.len()}", "1", "{case}: how often it's answered")
+            }
         } else if not plays and case != "silent" {
             run.wait_closed("{case}: the client is still there")
         }
         for _ in 0..20 {
             run.step(2)
         }
-        check("{run.gate.joining()} {run.closed} {run.gate.lines.len()}", if plays or case == "silent" or case == "status" or before { "{plays} false 0" } else { String("false true 0") }, "{case}: whether it wakes the server, is closed, and what a server's told")
+        check("{run.gate.joining()} {run.closed} {run.gate.lines.len()}", if plays or case == "silent" or case == "status" or case == "asked before" { "{plays} false 0" } else { String("false true 0") }, "{case}: whether it wakes the server, is closed, and what a server's told")
         check(run.said(), String(), "{case}: what the gate says")
         if plays {
             run.gate.server_up()
