@@ -103,7 +103,8 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `MinecraftFont` writes on maps with Minecraft's own letters. | It has letters drawn for Calcite, as wide as Minecraft's, so a text takes the same room and looks a little different. | Nothing: Minecraft's are Mojang's, so they aren't here (D30). |
 | Bold and italic text of a font without a file for them is thickened and slanted. | It's drawn as the plain one. | Doing the same to the outlines, by a recording of how much. |
 | Small text is fitted to the pixels where the font says how. | Letters are drawn by their outlines, smooth if `RenderingHints` ask for it. | An interpreter for the programs in TrueType fonts. |
-| Which pixels an oval, a curve or a wide line covers, how dark a smooth edge is and how two see-through colors round are Java's own. | They're worked out from what Java's documentation says and haven't been held against its pixels, so one at an edge can be another, or a shade off. | A recording of Java's pixels for each. |
+| Which pixels an oval, a curve or a wide line covers, and how dark a smooth edge is, are Java's own. | Without smoothing an oval is up to a pixel off at its edge, and a round corner, a polygon or a wide line at a few places. With it, filled shapes and lines are within 3 of 255, and up to 16 off at a few round corners and ends, but an oval's outline differs at most of its pixels. Straight lines without smoothing and see-through colors are the same. | Java's way of choosing pixels, worked out from the recording there is now. |
+| `Graphics.fillArc` and the metadata of `ImageIO` are there. | They aren't, so the converter lists them. | Writing them. |
 | `ImageIO` reads and writes PNG, JPEG, GIF, BMP and WBMP. | It reads and writes PNG, and says so of any other. | Readers for them that run in WebAssembly, which Calx's `std.image` doesn't have yet. |
 
 ## Requests to the web
@@ -127,7 +128,9 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | A client that has closed its half of a connection still gets its answer. | It doesn't: the connection counts as closed. Browsers, game clients and `curl` don't do that. | A half-closed connection in Calx's `std.net`. |
 | `ServerSocket` throws as soon as a port is taken. | The same, but while a plugin is reloaded or after a hot restart the server only opens the port once the new version has taken over. Then the first `accept` throws, and an `HttpServer` says so in the log. | Knowing sooner whether the port will be free. |
 | `HttpsServer` serves HTTPS. | `HttpsServer.create` throws an `IOException` that says so. A plain `HttpServer` works, and a proxy in front of it can have the certificate. | A plugin's certificate handed to the server, whose TLS then has it. |
-| The attributes of an `HttpExchange`, the exact texts of an `HttpServer`'s refusals and the order of its headers are Java's own. | They're as its documentation says, or as clients see them. Where that says nothing they haven't been held against Java. | A recording of Java's answers. |
+| `HttpServer` closes the connection when a body in chunks has an extension behind a chunk's size or a header after the last chunk. Which of the two it is hasn't been recorded. | It takes both. For all else that was asked, about 60 requests, the answers were the same as Java's to the byte. | A recording with each by itself. |
+| `HttpServer` keeps the start of an answer until there's enough of it, and one that breaks off before that is never seen. | The same, with 8 KiB for enough. How much Java keeps hasn't been recorded. | A recording of answers of several sizes. |
+| `supportedOptions()` of a channel has 14 options on Linux, among them how often the system asks whether the other side is still there. | It has eight, and three for a `ServerSocketChannel`. | The rest, which the server would have to set. |
 
 ## Arguments of commands
 
