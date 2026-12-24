@@ -258,6 +258,7 @@ Um jogador está colocando um bloco. Dispara antes de o servidor gravar o bloco 
 | `state` | `u32` | sim | Seu ID de estado de bloco em tempo de execução. |
 | `against` | `block_pos` | não | O bloco contra o qual foi colocado. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura o bloco. Desde a 1.21. |
+| `data` | `nbt` | sim | O que a entidade de bloco dele vai ter, como o item dá e como `block_entity_nbt_read` mostraria. Falta em um bloco sem uma. O que um manipulador define é dado a ela quando o bloco está colocado. O `id`, `x`, `y` e `z` dela não podem ser mudados. Desde a 1.21. Opcional. |
 
 ## item_drop
 

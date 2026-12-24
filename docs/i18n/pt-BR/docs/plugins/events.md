@@ -322,7 +322,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"player_break_check"` | sim | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
 | `"block_break"` | sim | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | não | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
-| `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand` |
+| `"block_place"` | sim | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | sim | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | sim | `player`, `entity`, `item` |
 | `"arrow_pickup"` | sim | `player`, `entity`, `item` |
@@ -458,7 +458,7 @@ Feche o menu com `inventory_close_virtual(player, view)`. Descarte a referência
 
 Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Também não pode ser cancelado um cuja quebra atualiza um bloco que um plugin reivindica com `"block_rules"`, porque o servidor não pode consultar esse plugin antes da quebra. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha. `ctx.event_flags()` avisa o handler com antecedência.
 
-`"block_place"` é disparado após as verificações de interação e colocação, antes de gravar o bloco ou consumir o item. `pos` é o destino e `against` é o bloco que o jogador clicou ou mirou na água. Cancelar impede que a colocação altere o mundo ou o item na mão. Um `state` de substituição válido é usado no lugar do estado do item; estados inválidos e alterações em colocações de vários blocos, como camas e portas, mantêm o estado original.
+`"block_place"` é disparado após as verificações de interação e colocação, antes de gravar o bloco ou consumir o item. `pos` é o destino e `against` é o bloco que o jogador clicou ou mirou na água. Cancelar impede que a colocação altere o mundo ou o item na mão. Um `state` de substituição válido é usado no lugar do estado do item; estados inválidos e alterações em colocações de vários blocos, como camas e portas, mantêm o estado original. Em um bloco com entidade de bloco, `data` é o que ela vai ter, como o item dá. Um manipulador pode mudar isso, e o bloco recebe quando está colocado.
 
 `"item_drop"` dispara antes de o jogador jogar fora uma pilha da mão, de uma trouxa, do cursor ou de um espaço do menu, inclusive no modo criativo. Em um clique, só dispara depois que `"inventory_click"` permite a ação. Cancelar mantém os itens na origem e reenvia o menu. Se o item seria criado no modo criativo, cancelar não adiciona nada ao inventário. Editar `item` muda o que cai no chão. A quantidade retirada da origem continua a mesma. Os itens que caem ao morrer e os devolvidos ao fechar um menu são tratados separadamente. O servidor rejeita o descarte pendente se um manipulador reescrever o slot de origem, mesmo com um item idêntico. Para um clique no menu, isso inclui todos os slots do jogador que seriam regravados.
 

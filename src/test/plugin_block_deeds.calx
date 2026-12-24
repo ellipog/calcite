@@ -15,7 +15,7 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -54,6 +54,7 @@ pub struct Mason {
     seek: Seek
     store: Store
     mined: Mined
+    placing: Placing
 }
 
 fn code(e: AbiError) -> Text {
@@ -188,6 +189,35 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let w = try whole.world_by_name("minecraft:overworld")
     let ok(inside) = inside_of(whole, w, BlockPos { x: pos[0], y: pos[1], z: pos[2] }) else fail AbiError { code: -1 }
     try whole.inventory_set(inside, 0, [])
+}
+
+// Gives what's placed in one column another name, a second item where it holds some and a mob where it's a
+// spawner, before it's there. In another it gives what it was to have a type that it hasn't.
+@on("block_place")
+pub fn placing(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    let given = e.fields.find("data") else return
+    let Tag.Compound(had) = given else return
+    var all = had.copy()
+    if pos[0] == -3 {
+        all.insert("id", Tag.String("minecraft:furnace"))
+        all.insert("CustomName", Tag.String("Wrong"))
+    } else if pos[0] == -2 {
+        all.insert("CustomName", Tag.String("Placed"))
+        if let Tag.List(items) = had.find("Items") {
+            var more: List<Tag> = items.copy()
+            let ok(bread) = parse_snbt("\{Slot:1b,id:\"minecraft:bread\",count:1\}") else return
+            more.push(bread)
+            all.insert("Items", Tag.List(more))
+        }
+        if had["id"] == Tag.String("minecraft:mob_spawner") {
+            let ok(pig) = parse_snbt("\{entity:\{id:\"minecraft:pig\"\}\}") else return
+            all.insert("SpawnData", pig)
+        }
+    } else {
+        return
+    }
+    try ctx.event_set_field("data", written(Tag.Compound(all)))
 }
 
 fn tag_of(bytes: List<u8>) -> Tag {
@@ -430,6 +460,32 @@ fn stores(rig: mut Rig, steve: usize) {
     rig.console(String("kill @e[type=item]"))
 }
 
+// Steve puts `item` on the ground at x, in creative mode, and the block entity that's there then.
+fn placed_at(rig: mut Rig, at: usize, item: String, x: i32) -> String {
+    rig.console("item replace entity Steve weapon.mainhand with {item}")
+    rig.tick_n(2)
+    rig.send(at, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: -61, z: -3 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 7 }, State.Play))
+    rig.tick_n(3)
+    let there = answer(mut rig, "data get block {x} -60 -3")
+    rig.console("setblock {x} -60 -3 minecraft:air")
+    rig.console(String("kill @e[type=item]"))
+    rig.tick_n(2)
+    return there
+}
+
+// What a block's data will be as it's placed, a handler changes before it's there (D2973).
+fn placed_with(rig: mut Rig, steve: usize) {
+    let chest = "chest[custom_name=\"Mine\",container=[\{slot:0,item:\{id:\"minecraft:apple\",count:3\}\}]]"
+    let plain = placed_at(mut rig, steve, String(chest), 2)
+    check(plain.contains("apple") and plain.contains("Mine") and not plain.contains("bread"), "a chest nobody changed: {plain}")
+    let changed = placed_at(mut rig, steve, String(chest), -2)
+    check(changed.contains("apple") and changed.contains("bread") and changed.contains("Placed") and not changed.contains("Mine"), "a chest named and filled as it's placed: {changed}")
+    let spawner = placed_at(mut rig, steve, String("spawner"), -2)
+    check(spawner.contains("minecraft:pig"), "a spawner that was given a mob: {spawner}")
+    let other = placed_at(mut rig, steve, String(chest), -3)
+    check(other.contains("apple") and other.contains("Mine") and not other.contains("Wrong"), "a chest given a furnace's data: {other}")
+}
+
 fn exercise(dir: String, runtime: String) {
     var rig = started(dir, runtime == "wasm")
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set noon"] { rig.console(String(c)) }
@@ -539,6 +595,7 @@ fn exercise(dir: String, runtime: String) {
     expect(mut rig, steve, String("mason:act 2 -60 2 \"\{\}\""), String("refused "))
 
     stores(mut rig, steve)
+    placed_with(mut rig, steve)
     works(mut rig, steve)
 
     rig.console(String("kill @e[type=item]"))

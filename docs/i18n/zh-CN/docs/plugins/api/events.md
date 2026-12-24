@@ -258,6 +258,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `state` | `u32` | 是 | 其运行时方块状态 ID。 |
 | `against` | `block_pos` | 否 | 放置时所依附的方块。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 拿着方块的那只手。自 1.21 起。 |
+| `data` | `nbt` | 是 | 其方块实体将拥有的数据，由物品给出，形式与 `block_entity_nbt_read` 所示相同。没有方块实体的方块没有这一项。处理函数设置的内容会在方块放置后交给它。其中的 `id`、`x`、`y` 和 `z` 不能更改。自 1.21 起。 可选。 |
 
 ## item_drop
 

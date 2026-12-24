@@ -322,7 +322,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"player_break_check"` | yes | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
 | `"block_break"` | yes | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`? |
 | `"player_mined"` | no | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
-| `"block_place"` | yes | `player`, `pos`, `state`*, `against`, `hand` |
+| `"block_place"` | yes | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | yes | `player`, `item`*, `uuid`?, `nbt`*?, `spawns`*? |
 | `"item_pickup"` | yes | `player`, `entity`, `item` |
 | `"arrow_pickup"` | yes | `player`, `entity`, `item` |
@@ -458,7 +458,7 @@ Use `inventory_close_virtual(player, view)` to close the menu. Forget the view o
 
 A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Nor can one whose break updates a block a plugin claims with `"block_rules"`, since the server can't ask that plugin ahead of the break. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP. `ctx.event_flags()` tells the handler beforehand.
 
-`"block_place"` fires after interaction and placement checks, before the server writes the block or consumes the item. `pos` is the destination and `against` is the block the player clicked or targeted on water. Cancelling leaves the world and the held stack unchanged by the placement. A valid replacement `state` is placed instead of the item's state; invalid states and edits to multi-block placements such as beds and doors leave the original state in place.
+`"block_place"` fires after interaction and placement checks, before the server writes the block or consumes the item. `pos` is the destination and `against` is the block the player clicked or targeted on water. Cancelling leaves the world and the held stack unchanged by the placement. A valid replacement `state` is placed instead of the item's state; invalid states and edits to multi-block placements such as beds and doors leave the original state in place. For a block with a block entity, `data` is what that will have, as the item gives it. A handler can change it, and the block gets it once it's placed.
 
 `"item_drop"` runs before a player throws a stack from a hand, bundle, cursor or menu slot, including creative drops. For clicks it runs after `"inventory_click"` allows the click. Cancelling keeps the source intact and resends the menu. A creative drop creates an item, so cancelling it adds nothing to the inventory. Editing `item` changes what lands on the ground. The original quantity still leaves the source. Death drops and items returned when a menu closes use separate paths. The server rejects a stale drop if a handler rewrites the source slot, even with an identical item. For a menu click, this includes every player slot that the click would write back.
 

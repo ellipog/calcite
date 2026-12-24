@@ -258,6 +258,7 @@ En spiller er i ferd med å plassere en blokk. Hendelsen utløses før serveren 
 | `state` | `u32` | ja | Blokktilstandens kjøretids-ID. |
 | `against` | `block_pos` | nei | Blokken den ble plassert mot. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder blokken. Siden 1.21. |
+| `data` | `nbt` | ja | Det blokkentiteten kommer til å ha, slik gjenstanden gir den det og slik `block_entity_nbt_read` ville vist det. Mangler for en blokk uten en. Det en behandler setter, får den når blokken er plassert. `id`, `x`, `y` og `z` kan ikke endres. Siden 1.21. Valgfritt. |
 
 ## item_drop
 
