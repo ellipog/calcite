@@ -169,7 +169,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `net_http` | 13 | nej | Göra HTTP- och HTTPS-förfrågningar till andra värdar. |
 | `sockets` | 14 | nej | Öppna TCP-, UDP- och WebSocket-anslutningar. |
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
-| `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör. |
+| `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör, eller släppa in en spelare med ett annat namn eller UUID. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
 | `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
