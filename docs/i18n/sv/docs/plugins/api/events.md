@@ -3805,7 +3805,7 @@ Sprickorna i ett block som någon hugger på, eller i en dörr som en zombie har
 
 ## spawn_change
 
-En världs startpunkt har flyttats.
+En världs startpunkt har flyttats, eller så satte en plugin den där den redan var.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

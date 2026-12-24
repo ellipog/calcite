@@ -3805,7 +3805,7 @@ As rachaduras de um bloco que alguém minera, ou de uma porta que um zumbi quebr
 
 ## spawn_change
 
-O ponto de surgimento de um mundo mudou de lugar.
+O ponto de surgimento de um mundo mudou de lugar, ou um plugin o colocou onde já estava.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

@@ -3805,7 +3805,7 @@ Cambian las grietas de un bloque que alguien pica, o de una puerta que rompe un 
 
 ## spawn_change
 
-El punto de aparición de un mundo se ha movido.
+El punto de aparición de un mundo se ha movido, o un plugin lo ha puesto donde ya estaba.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
