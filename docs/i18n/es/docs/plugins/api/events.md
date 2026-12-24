@@ -2485,6 +2485,18 @@ Se cerró un mundo mientras el servidor funciona, y ya no existe. Se dispara cua
 | `name` | `str` | no | Su ID. |
 | `plugin` | `str` | no | El ID del plugin que lo cerró. |
 
+## terrain_wanted
+
+Hay chunks de mundos que un plugin abrió con `made` esperándolo. El plugin los toma con `terrain_next` y responde a cada uno con `terrain_make`. Se dispara entre ticks, y en medio de uno cuando el servidor no puede seguir sin el chunk. A un plugin que deja chunks esperando se le vuelven a pedir un segundo después.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | El ID del plugin al que esperan. |
+
 ## lectern_take
 
 Un jugador está sacando el libro de un atril. Si se cancela, se queda ahí.
@@ -2761,3 +2773,39 @@ Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual s
 | `old` | `item` | no | Lo que contenía. Se omite si estaba vacía. Opcional. |
 | `item` | `item` | no | Lo que contiene ahora. Se omite si está vacía. Opcional. |
 | `triggers` | `bool` | sí | Si los progresos que miran el inventario se enteran. |
+
+## player_join_place
+
+Dónde entra en el juego un jugador que se está conectando, antes de que se carguen los chunks de ese lugar. Todavía no está en línea, pero su identificador ya da su nombre y su UUID. No se dispara para un jugador que se conservó en un reinicio en caliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que entra. |
+| `at` | `vec3` | sí | En qué lugar de él. Uno fuera de los límites del mundo no cambia nada. |
+| `yaw` | `f32` | sí | Hacia dónde mirará. |
+| `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo. |
+| `first` | `bool` | no | Si no tiene datos guardados aquí, por lo que es un lugar junto al punto de aparición del mundo. |
+
+## login_profile
+
+Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de autenticación, un proxy o, sin conexión, su propio nombre, y no se ha comprobado nada más. Si se cancela, se rechaza con el motivo. El perfil se puede cambiar, y entonces las expulsiones permanentes, la lista blanca, el espacio, la lista de operadores, el archivo del jugador y `player_login` se guían por el nuevo. También se rechaza a un cliente si un controlador falla o deja un nombre o UUID que ningún jugador puede tener.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | La conexión. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. El identificador da el nombre y el UUID con los que llegó. |
+| `address` | `str` | no | La dirección del cliente, o la reenviada detrás de un proxy. |
+| `transferred` | `bool` | no | Si llegó por una transferencia. |
+| `name` | `str` | sí | El nombre, de 1 a 16 caracteres ASCII imprimibles sin espacios. Solo un plugin con `auth` puede cambiarlo. |
+| `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
+| `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
+| `reason` | `text` | sí | Por qué se rechaza, si se cancela. |

@@ -185,7 +185,7 @@ Estas são para qualquer entidade:
 | `kill` | Mata a entidade. | `type`. |
 | `effect`, `remove_effect` | Aplica um efeito ou remove um. Responde `changed`. | `id`, `duration` em ticks, `amplifier` e `flags`, como em `entity_add_effect`. `remove_effect` sem `id` remove todos. |
 | `ride` | Monta a entidade em algo ou a desmonta. Retorna `conflict` onde não dá. | `on`, ou nada para desmontar. |
-| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, e `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`. |
+| `state` | Muda o que ela está fazendo. | `sneaking`, `sprinting`, `gliding`, `swimming`, `jumping`, `glowing`, `invisible` e `visual_only` de um raio, 0 ou 1, `no_physics` para atravessar blocos, um jogador até o seu próximo tick, e `no_damage_ticks`, `last_damage`, `attack_ticks`, `arrows` e `stingers`. |
 | `swing` | Balança uma mão. | `hand`. |
 | `event`, `animate`, `hurt_look` | Mostra a quem a vê um evento de entidade, uma animação ou o tranco vermelho do dano. | `event`, `action` ou `yaw`. |
 | `by_default` | Se ela é vista pelos jogadores a quem nenhum plugin a mostrou nem escondeu. | `on`, 0 ou 1. |
@@ -246,6 +246,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | Consulta | O que responde | O que aceita |
 | --- | --- | --- |
 | `get_data` | Os dados salvos da entidade. | `keys`, uma lista, para receber só essas. |
+| `get_synced` | `values`, um array de bytes para cada valor que os clientes têm dela: o ID, 1 se não for o valor padrão ou 0, e depois o ID do serializador e o valor como vão em `set_entity_data`. | |
 | `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
 | `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |

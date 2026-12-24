@@ -68,7 +68,7 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | `storage` | Opcional. `anvil`, el valor por defecto, o el nombre de la [reclamación de almacenamiento](../../../../../docs/plugins/STORAGE.md) de un plugin. |
 | `source` | Opcional, solo con `anvil`. El nombre de una plantilla que copiar cuando el mundo aún no existe. |
 
-`world_open` es para código que necesita el mundo en la misma llamada, como un plugin convertido desde Java, y mientras tanto detiene el tick. No acepta `storage` ni `source`, un mundo ya guardado conserva sus ajustes sin importar los que se den, y conoce dos claves más. Con `minecraft:flat` como `generator`, el compuesto `flat` contiene lo mismo que `generator_settings` en `server.properties`. `structures` es un byte, 0 para un mundo sin estructuras.
+`world_open` es para código que necesita el mundo en la misma llamada, como un plugin convertido desde Java, y mientras tanto detiene el tick. No acepta `storage` ni `source`, un mundo ya guardado conserva sus ajustes sin importar los que se den, y conoce cuatro claves más. Con `minecraft:flat` como `generator`, el compuesto `flat` contiene lo mismo que `generator_settings` en `server.properties`. `structures` es un byte, 0 para un mundo sin estructuras. `made` y `without` son para un mundo cuyo terreno [genera el propio plugin](worldgen.md#in-the-running-plugin).
 
 Un mundo que ya está guardado solo se abre con los `dimension_type`, `generator`, `seed` y `storage` con los que se creó. Los jugadores y el terreno de un mundo creado funcionan como en cualquier otro. Tras un reinicio, el mundo desaparece de la lista hasta que el plugin lo crea otra vez, con sus chunks guardados.
 

@@ -2485,6 +2485,18 @@ A world was closed while the server runs, and is gone. It fires once the call th
 | `name` | `str` | no | Its ID. |
 | `plugin` | `str` | no | The ID of the plugin that closed it. |
 
+## terrain_wanted
+
+Chunks of worlds that a plugin opened with `made` wait for it. The plugin takes them with `terrain_next` and answers each with `terrain_make`. It fires between ticks, and in the middle of one where the server can't go on without the chunk. A plugin that leaves chunks waiting is asked for them again a second later.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 172 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | The ID of the plugin they wait for. |
+
 ## lectern_take
 
 A player is taking the book out of a lectern. Cancelling leaves it there.
@@ -2761,3 +2773,39 @@ What a slot of a player's own inventory holds changed, whatever changed it. The 
 | `old` | `item` | no | What it held. Left out if it was empty. Optional. |
 | `item` | `item` | no | What it holds now. Left out if it's empty. Optional. |
 | `triggers` | `bool` | yes | Whether advancements that look at the inventory hear of it. |
+
+## player_join_place
+
+Where a player who's joining comes into the game, before the chunks there are loaded. They aren't online yet, but their handle gives their name and UUID meanwhile. It isn't fired for a player a hot restart carried over.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 240 | 1.21 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | yes | The world they come into. |
+| `at` | `vec3` | yes | Where in it. One outside the world's bounds changes nothing. |
+| `yaw` | `f32` | yes | Which way they'll face. |
+| `pitch` | `f32` | yes | How far up or down. |
+| `first` | `bool` | no | Whether they have no saved data here, so it's a place at the world's spawn. |
+
+## login_profile
+
+It's settled who a client is, by the session server, the authentication provider, a proxy or, in offline mode, its own name, and nothing else has been checked. Cancelling turns it away with the reason. The profile can be changed, and the bans, the whitelist, the room, the operators' list, the player's file and `player_login` then go by the new one. A client is also turned away if a handler fails, or leaves a name or a UUID no player can have.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 241 | 1.21 | net | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | no | The connection. |
+| `player` | [`handle:player`](README.md#handles) | no | The player. The handle gives the name and UUID they came with. |
+| `address` | `str` | no | The client's address, or the forwarded one behind a proxy. |
+| `transferred` | `bool` | no | Whether it came by a transfer. |
+| `name` | `str` | yes | The name, 1 to 16 printable ASCII characters without a space. Only a plugin with `auth` can change it. |
+| `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
+| `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
+| `reason` | `text` | yes | Why it's turned away, if cancelled. |

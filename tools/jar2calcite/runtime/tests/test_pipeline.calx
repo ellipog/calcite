@@ -1,0 +1,475 @@
+// A plugin's handlers in a player's Netty pipeline, against the stand-in host. Their Java is these functions
+// in the machine's hooks, and what a handler does with a packet is in its name.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BYTE_BUF, CLIENTBOUND_BUNDLE_PACKET, CLIENTBOUND_CLEAR_TITLES_PACKET, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, SERVER_HANDLER}
+import jrt.minecraft_handles as handles
+import jrt.minecraft_network as network
+import jrt.minecraft_packets.{Body, bundled, bytes_of, fill, new_bundle}
+import jrt.minecraft_shown as shown
+import jrt.netty
+import jrt.netty_channels as channels
+import jrt.netty_futures as futures
+import jrt.object.{text_of}
+import jrt.outside.{Uuid}
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.vm.{MESSAGE, Vm}
+
+const PLUGIN_YML: str = ##"
+    name: Pipes
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    var failed: usize = 0
+    // One run tells of all that's wrong in any of them.
+    let parts: List<(str, fn(mut List<String>))> = [
+        ("what_is_in_one", what_is_in_one),
+        ("what_the_server_sends", what_the_server_sends),
+        ("what_a_player_sends", what_a_player_sends),
+        ("nearer_the_network", nearer_the_network),
+        ("what_a_plugin_sends", what_a_plugin_sends),
+        ("a_bundle", a_bundle),
+        ("an_exception_disconnects", an_exception_disconnects),
+        ("the_end_of_one", the_end_of_one),
+    ]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            println("{name}: {f}")
+        }
+        failed += faults.len()
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("pipeline: all passed")
+}
+
+// One player, their pipeline, and handlers that say what they hear.
+struct Pipe {
+    vm: Vm
+    ann: Uuid
+    connection: Ref
+    channel: Ref
+    pipeline: Ref
+}
+
+fn set_up() -> Pipe {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.hooks.handler_added = added
+    vm.hooks.handler_removed = removed
+    vm.hooks.channel_caught = caught
+    vm.hooks.channel_inactive = inactive
+    vm.hooks.channel_unregistered = unregistered
+    vm.hooks.handler_read = reads
+    vm.hooks.channel_read_done = read_done
+    vm.hooks.handler_write = writes
+    vm.hooks.channel_flush = flushes
+    vm.hooks.channel_close = closes
+    let player = player_ref(mut vm, ann)
+    let handle = handles.get_handle(mut vm, player)!
+    let listener = handles.connection(mut vm, handle)!
+    let connection = network.network(mut vm, listener)!
+    let channel = network.its_channel(mut vm, connection)!
+    let pipeline = channels.its_pipeline(vm, channel)!
+    vm.host.done.clear()
+    return Pipe { vm: vm, ann: ann, connection: connection, channel: channel, pipeline: pipeline }
+}
+
+fn name_of(vm: Vm, handler: Ref) -> String {
+    return vm.text(vm.peek_r(handler, 0))!
+}
+
+fn say(vm: mut Vm, handler: Ref, what: str) {
+    let is_there = futures.is_in_loop(mut vm)
+    vm.host.done.push("{name_of(vm, handler)} {what}{if is_there { "" } else { " on another thread" }}")
+}
+
+fn added(vm: mut Vm, this: Ref, _context: Ref) ! Thrown {
+    say(mut vm, this, "added")
+    if name_of(vm, this) == "refuses" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "no")
+    }
+}
+
+fn removed(vm: mut Vm, this: Ref, _context: Ref) ! Thrown {
+    say(mut vm, this, "removed")
+}
+
+fn inactive(vm: mut Vm, this: Ref, context: Ref) ! Thrown {
+    say(mut vm, this, "inactive")
+    _ = try channels.fire(mut vm, "inactive", context)
+}
+
+fn unregistered(vm: mut Vm, _this: Ref, context: Ref) ! Thrown {
+    _ = try channels.fire(mut vm, "unregistered", context)
+}
+
+fn caught(vm: mut Vm, this: Ref, context: Ref, error: Ref) ! Thrown {
+    let what = try text_of(mut vm, error)
+    vm.host.done.push("{name_of(vm, this)} caught {what}")
+    if name_of(vm, this) != "calm" {
+        _ = try channels.fire_error(mut vm, context, error)
+    }
+}
+
+fn read_done(vm: mut Vm, _this: Ref, context: Ref) ! Thrown {
+    _ = try channels.fire(mut vm, "read done", context)
+}
+
+fn flushes(vm: mut Vm, _this: Ref, context: Ref) ! Thrown {
+    _ = try channels.ask(mut vm, "flush", context)
+}
+
+fn closes(vm: mut Vm, this: Ref, context: Ref, promise: Ref) ! Thrown {
+    say(mut vm, this, "closes")
+    _ = try channels.end(mut vm, "close", context, promise)
+}
+
+fn hex(bytes: List<u8>) -> String {
+    return bytes.map(|b| "{b:02x}").join("")
+}
+
+// What a handler makes of a packet, or null to let it go no further.
+fn made_of(vm: mut Vm, this: Ref, msg: Ref) -> Ref ! Thrown {
+    let name = name_of(vm, this)
+    if vm.is_a(msg, BYTE_BUF) {
+        let whole = try netty.hex_dump(mut vm, msg)
+        vm.host.done.push("{name} buffer {try vm.text(whole)}")
+        return msg
+    }
+    if try vm.class_of(msg) == CLIENTBOUND_BUNDLE_PACKET {
+        let all = try bundled(mut vm, msg)
+        vm.host.done.push("{name} a bundle of {all.len()}")
+        return msg
+    }
+    let (id, body) = try bytes_of(mut vm, msg)
+    vm.host.done.push("{name} {id} {hex(body)}")
+    if name == "fails" {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "on purpose")
+    }
+    if name == "drops" {
+        return NULL
+    }
+    if name == "changes" {
+        var two = Body {}
+        two.boolean(true)
+        two.boolean(true)
+        fill(mut vm, msg, id, two)
+    }
+    return msg
+}
+
+// The packet that takes a title away, which is 15 and one byte.
+fn away(vm: mut Vm) -> Ref {
+    let made = vm.new_object(CLIENTBOUND_CLEAR_TITLES_PACKET)
+    shown.new_clear_titles(mut vm, made, true)
+    return made
+}
+
+fn writes(vm: mut Vm, this: Ref, context: Ref, msg: Ref, promise: Ref) ! Thrown {
+    let on = try made_of(mut vm, this, msg)
+    if on == NULL {
+        return
+    }
+    if name_of(vm, this) == "adds" {
+        let before = away(mut vm)
+        let theirs = try channels.new_promise(mut vm, context)
+        _ = try channels.write(mut vm, context, before, theirs)
+    }
+    _ = try channels.write(mut vm, context, on, promise)
+}
+
+fn reads(vm: mut Vm, this: Ref, context: Ref, msg: Ref) ! Thrown {
+    let on = try made_of(mut vm, this, msg)
+    if on != NULL {
+        _ = try channels.fire_read(mut vm, context, on)
+    }
+}
+
+impl Pipe {
+    // Puts a handler with this name before one that's there.
+    fn put(mut self, before: str, name: str) -> Ref {
+        let pipeline = self.pipeline
+        let handler = self.vm.new_object(SERVER_HANDLER)
+        let text = self.vm.new_text(String(name))
+        self.vm.put_r(handler, 0, text)
+        let base = self.vm.new_text(String(before))
+        _ = channels.add_before(mut self.vm, pipeline, base, text, handler)!
+        return handler
+    }
+
+    fn take_away(mut self, name: str) {
+        let pipeline = self.pipeline
+        let text = self.vm.new_text(String(name))
+        _ = channels.remove_named(mut self.vm, pipeline, text)!
+    }
+
+    // Has the server show the plugin a packet, and says what came of it.
+    fn show(mut self, is_theirs: bool, id: i32, body: List<u8>) -> String {
+        self.vm.host.done.clear()
+        self.vm.host.packets.sent.clear()
+        self.vm.host.packets.replaced = none
+        self.vm.host.packets.is_dropped = false
+        let take = self.vm.take_packet else panic("nothing takes packets")
+        let who = self.ann
+        take(mut self.vm, who, is_theirs, id, body)
+        return self.became()
+    }
+
+    fn became(self) -> String {
+        var out: List<String> = []
+        if self.vm.host.packets.is_dropped {
+            out.push("dropped")
+        }
+        if let to = self.vm.host.packets.replaced {
+            out.push("now {hex(to)}")
+        }
+        for (who, id, body) in self.vm.host.packets.sent {
+            assert(who == self.ann, "to them")
+            out.push("sent {id} {hex(body)}")
+        }
+        return out.join(", ")
+    }
+
+    fn names(mut self) -> List<String> {
+        let pipeline = self.pipeline
+        let all = channels.names(mut self.vm, pipeline)!
+        let text = text_of(mut self.vm, all)!
+        return text[1..text.len() - 1].split(", ")
+    }
+
+    // What was done since the last time, without what's in the log.
+    fn done(mut self) -> List<String> {
+        let had = self.vm.host.done.filter(|d| not d.starts_with("log "))
+        self.vm.host.done.clear()
+        return had
+    }
+
+    // The first line of each thing in the log since then.
+    fn logged(self) -> List<String> {
+        return self.vm.host.done.filter(|d| d.starts_with("log ")).map(|d| d.split("\n")[0].copy())
+    }
+}
+
+// What an exception says, with its class.
+fn why(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    return "{vm.class_name(vm.class_of(o)!)}: {vm.text(vm.peek_r(o, MESSAGE))!}"
+}
+
+fn what_is_in_one(faults: mut List<String>) {
+    var s = set_up()
+    let pipeline = s.pipeline
+    // As on Paper 26.4.1, from the network to the server.
+    let theirs = "FlushConsolidationHandler#0, timeout, splitter, decompress, FlowControlHandler#0, decoder, prepender, compress, encoder, unbundler, hackfix"
+    want(mut faults, s.names().join(", ") == "{theirs}, packet_handler, DefaultChannelPipeline$TailContext#0", "{s.names()}")
+    want(mut faults, s.vm.host.packets.watched.is_empty(), "nobody looks at their packets")
+    let mine = s.put("packet_handler", "mine")
+    want(mut faults, s.done() == ["mine added"] and s.vm.host.packets.watched == [s.ann], "it's told, and the server shows its packets")
+    want(mut faults, s.names().join(", ") == "{theirs}, mine, packet_handler, DefaultChannelPipeline$TailContext#0", "{s.names()}")
+    let name = s.vm.new_text("mine")
+    want(mut faults, channels.get_named(s.vm, s.pipeline, name)! == mine, "it's there by its name")
+    let context = channels.context_of(s.vm, s.pipeline, mine)!
+    want(mut faults, channels.its_channel(s.vm, context)! == s.channel and not channels.is_removed(s.vm, context)!, "and has a context")
+    let text = channels.context_text(mut s.vm, context)!
+    let said = s.vm.text(text)!
+    want(mut faults, said.starts_with("ChannelHandlerContext(mine, [id: 0x"), said)
+    let last = s.vm.new_text("packet_handler")
+    want(mut faults, channels.get_named(s.vm, s.pipeline, last)! == s.connection, "Minecraft's connection is the last")
+
+    if let err(e) = channels.add_last(mut s.vm, pipeline, name, mine) {
+        want(mut faults, why(mut s.vm, e) == "java.lang.IllegalArgumentException: Duplicate handler name: mine", "one name once")
+    } else {
+        panic("two of one name")
+    }
+    let other = s.vm.new_text("other")
+    if let err(e) = channels.add_before(mut s.vm, pipeline, other, other, mine) {
+        want(mut faults, why(mut s.vm, e) == "java.util.NoSuchElementException: other", "only before one that's there")
+    } else {
+        panic("it went before nothing")
+    }
+    if let ok(_) = channels.remove_named(mut s.vm, pipeline, last) { faults.push("the server's own is gone") }
+
+    s.take_away("mine")
+    want(mut faults, s.done() == ["mine removed"] and s.vm.host.packets.watched.is_empty() and channels.is_removed(s.vm, context)!, "and out again")
+    want(mut faults, s.names().join(", ") == "{theirs}, packet_handler, DefaultChannelPipeline$TailContext#0", "{s.names()}")
+}
+
+fn what_the_server_sends(faults: mut List<String>) {
+    var s = set_up()
+    _ = s.put("packet_handler", "looks")
+    let before = s.show(false, 40, [1, 2])
+    want(mut faults, before == "" and s.done() == ["looks 40 0102"], "one that's only looked at stays: {before}")
+    // The one put in last is nearer the server, so it gets the packet first.
+    _ = s.put("packet_handler", "changes")
+    let changed = s.show(false, 40, [1, 2])
+    want(mut faults, changed == "now 0101" and s.done() == ["changes 40 0102", "looks 40 0101"], "changed: {changed}")
+    s.take_away("changes")
+    _ = s.put("looks", "drops")
+    let dropped = s.show(false, 40, [1, 2])
+    want(mut faults, dropped == "dropped" and s.done() == ["looks 40 0102", "drops 40 0102"], "dropped: {dropped}")
+    s.vm.host.packets.keeps_it = true
+    let kept = s.show(false, 40, [1, 2])
+    want(mut faults, kept == "" and s.vm.host.packets.said == ["A plugin held back the packet 40, which the server doesn't allow, so it went on"], "kept: {s.vm.host.packets.said}")
+    s.vm.host.packets.keeps_it = false
+    s.take_away("drops")
+
+    _ = s.put("packet_handler", "adds")
+    let two = s.show(false, 40, [1, 2])
+    want(mut faults, two == "dropped, sent 15 01, sent 40 0102", "another before it: {two}")
+    want(mut faults, s.done() == ["adds 40 0102", "looks 15 01", "looks 40 0102"], "each through what's after it")
+}
+
+fn what_a_player_sends(faults: mut List<String>) {
+    var s = set_up()
+    _ = s.put("packet_handler", "changes")
+    _ = s.put("packet_handler", "looks")
+    let changed = s.show(true, 7, [1])
+    want(mut faults, changed == "now 0101" and s.done() == ["changes 7 01", "looks 7 0101"], "from the network on: {changed}")
+    s.take_away("changes")
+    _ = s.put("packet_handler", "drops")
+    let dropped = s.show(true, 7, [1])
+    want(mut faults, dropped == "dropped" and s.done() == ["looks 7 01", "drops 7 01"], "dropped: {dropped}")
+}
+
+// Between the network and the encoder or the decoder a packet is a buffer with its ID first.
+fn nearer_the_network(faults: mut List<String>) {
+    var s = set_up()
+    _ = s.put("encoder", "near")
+    let out = s.show(false, 200, [1, 2])
+    want(mut faults, out == "" and s.done() == ["near buffer c8010102"], "out: {out}")
+    s.take_away("near")
+    _ = s.put("decoder", "near")
+    let theirs = s.show(true, 7, [1])
+    want(mut faults, theirs == "" and s.done() == ["near buffer 0701"], "in: {theirs}")
+    _ = s.put("packet_handler", "changes")
+    let changed = s.show(true, 7, [1])
+    want(mut faults, changed == "now 0101" and s.done() == ["near buffer 0701", "changes 7 01"], "and a packet after the decoder: {changed}")
+}
+
+fn what_a_plugin_sends(faults: mut List<String>) {
+    var s = set_up()
+    let connection = s.connection
+    let packet = away(mut s.vm)
+    network.send_on(mut s.vm, connection, packet)!
+    want(mut faults, s.became() == "sent 15 01", "straight to the player: {s.became()}")
+    s.vm.host.packets.sent.clear()
+    _ = s.put("packet_handler", "changes")
+    _ = s.done()
+    network.send_on(mut s.vm, connection, packet)!
+    want(mut faults, s.became() == "sent 15 0101" and s.done() == ["changes 15 01"], "through the handlers: {s.became()}")
+    s.vm.host.packets.sent.clear()
+
+    // From a context on, it's only for what comes after it.
+    let name = s.vm.new_text("changes")
+    let context = channels.context_named(s.vm, s.pipeline, name)!
+    let promise = channels.new_promise(mut s.vm, context)!
+    let other = away(mut s.vm)
+    _ = channels.write_out(mut s.vm, context, other, promise)!
+    want(mut faults, s.became() == "sent 15 01" and s.done().is_empty() and futures.is_success(s.vm, promise)!, "past it: {s.became()}")
+
+    // What it writes itself fails only for it.
+    let nothing = s.vm.new_text("a text")
+    let failing = channels.new_promise(mut s.vm, context)!
+    _ = channels.write(mut s.vm, context, nothing, failing)!
+    let reason = futures.cause(s.vm, failing)!
+    let said = text_of(mut s.vm, reason)!
+    want(mut faults, said == "java.lang.UnsupportedOperationException: unsupported message type: String (expected: ByteBuf, FileRegion)" and s.done().is_empty(), said)
+}
+
+const KICK: str = "kick Ann \{\"translate\":\"disconnect.genericReason\",\"with\":[\"Internal Exception: java.lang.IllegalStateException: on purpose\"]\}"
+
+// Before `packet_handler` it's one thing, and past `unbundler` each packet by itself, as on Paper.
+fn a_bundle(faults: mut List<String>) {
+    var s = set_up()
+    _ = s.put("packet_handler", "whole")
+    _ = s.put("unbundler", "changes")
+    _ = s.put("encoder", "near")
+    _ = s.done()
+    let one = away(mut s.vm)
+    let two = s.vm.new_object(CLIENTBOUND_CLEAR_TITLES_PACKET)
+    shown.new_clear_titles(mut s.vm, two, false)
+    let list = s.vm.new_list([one, two])
+    let bundle = s.vm.new_object(CLIENTBOUND_BUNDLE_PACKET)
+    new_bundle(mut s.vm, bundle, list)
+    let connection = s.connection
+    network.send_on(mut s.vm, connection, bundle)!
+    let done = s.done()
+    want(mut faults, done == ["whole a bundle of 2", "changes 15 01", "near buffer 0f0101", "changes 15 00", "near buffer 0f0101"], "{done}")
+    want(mut faults, s.became() == "sent 15 0101, sent 15 0101", "each goes to the player: {s.became()}")
+    s.vm.host.packets.sent.clear()
+
+    // One with nothing in it is done at once.
+    let none_there = s.vm.new_list([])
+    let empty = s.vm.new_object(CLIENTBOUND_BUNDLE_PACKET)
+    new_bundle(mut s.vm, empty, none_there)
+    network.send_on(mut s.vm, connection, empty)!
+    want(mut faults, s.done() == ["whole a bundle of 0"] and s.became() == "", "nothing: {s.became()}")
+}
+
+fn an_exception_disconnects(faults: mut List<String>) {
+    for is_theirs in [false, true] {
+        var s = set_up()
+        _ = s.put("packet_handler", "fails")
+        let first = s.show(is_theirs, 40, [1])
+        want(mut faults, s.logged() == ["log ERROR A handler in Ann's Netty pipeline failed"], "it's in the log: {s.vm.host.done}")
+        let done = s.done()
+        want(mut faults, first == "dropped" and done == ["fails 40 01", "fails caught java.lang.IllegalStateException: on purpose", KICK], "it isn't sent: {first}, {done}")
+        let second = s.show(is_theirs, 40, [1])
+        want(mut faults, second == "dropped" and s.done().len() == 2, "and they're disconnected once")
+    }
+    // One that keeps the exception to itself.
+    var s = set_up()
+    _ = s.put("packet_handler", "fails")
+    let calm = s.put("packet_handler", "calm")
+    _ = s.show(true, 40, [1])
+    want(mut faults, s.logged().is_empty(), "nothing in the log: {s.vm.host.done}")
+    want(mut faults, s.done() == ["fails 40 01", "fails caught java.lang.IllegalStateException: on purpose", "calm caught java.lang.IllegalStateException: on purpose"], "nobody hears of it")
+    want(mut faults, channels.context_of(s.vm, s.pipeline, calm)! != NULL, "check 6 of it")
+    // One that fails as it's put in is out again.
+    let had = s.names().len()
+    _ = s.put("calm", "refuses")
+    want(mut faults, s.names().len() == had and s.done() == ["refuses added", "refuses removed", "fails caught io.netty.channel.ChannelPipelineException: calcite.ServerHandler.handlerAdded() has thrown an exception; removed.", "calm caught io.netty.channel.ChannelPipelineException: calcite.ServerHandler.handlerAdded() has thrown an exception; removed."], "and out: {s.vm.host.done}")
+}
+
+fn the_end_of_one(faults: mut List<String>) {
+    var s = set_up()
+    let (pipeline, connection) = (s.pipeline, s.connection)
+    _ = s.put("packet_handler", "one")
+    _ = s.put("packet_handler", "two")
+    _ = s.done()
+    let promise = channels.new_promise(mut s.vm, pipeline)!
+    _ = channels.end_all(mut s.vm, "close", s.pipeline, promise)!
+    let done = s.done()
+    want(mut faults, done == ["two closes", "one closes", "kick Ann \{\"translate\":\"multiplayer.disconnect.generic\"\}", "one inactive", "two inactive", "two removed", "one removed"], "{done}")
+    want(mut faults, futures.is_success(s.vm, promise)! and not channels.is_open(s.vm, s.channel)! and s.vm.host.packets.watched.is_empty(), "it's closed")
+    let new = network.its_channel(mut s.vm, connection)!
+    want(mut faults, new != s.channel and channels.is_open(s.vm, new)!, "and there's a new one if they come back")
+
+    // Whoever leaves has theirs closed as well.
+    var other = set_up()
+    _ = other.put("packet_handler", "one")
+    _ = other.done()
+    let closed = channels.close_future(other.vm, other.channel)!
+    other.vm.host.players[0].online = false
+    plugins.tick(mut other.vm)
+    let after = other.done()
+    want(mut faults, after == ["one inactive", "one removed"] and futures.is_success(other.vm, closed)!, "{after}")
+}
+
+/// Writes down what's said if it isn't so.
+fn want(faults: mut List<String>, is_so: bool, said: String) {
+    if not is_so {
+        faults.push(said.copy())
+    }
+}

@@ -1,0 +1,228 @@
+module jrt.minecraft_player_info
+
+import jrt.authlib.{game_profile, properties_in}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CHAT_SESSION_DATA, CRAFT_PLAYER, MINECRAFT_GAME_TYPE, PLAYER_INFO_ACTION, PLAYER_INFO_ENTRY, REMOTE_CHAT_SESSION}
+import jrt.component.{each}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_at, game_mode_number}
+import jrt.minecraft_handles.{OF}
+import jrt.minecraft_packets.{Body, fill}
+import jrt.minecraft_text.{minecraft_text, text_tag}
+import jrt.packet_ids as packets
+import jrt.player_client.{known_of, list_name, list_order}
+import jrt.players.{get_game_mode, get_name, get_ping, get_unique_id, uuid_of}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The list of players, in which a client also looks up who someone it sees is: their name, their skin and
+// their game mode. A plugin puts an NPC in it before the client can show one.
+
+// An entry's places.
+const ID: usize = 0
+const PROFILE: usize = 1
+const MODE: usize = 2
+const SHOWN_NAME: usize = 3
+const SESSION: usize = 4
+const LISTED: usize = 0
+const LATENCY: usize = 1
+const HAT: usize = 2
+const ORDER: usize = 3
+
+// What a packet says of each, by the action's place.
+const ADD_PLAYER: i32 = 0
+const INITIALIZE_CHAT: i32 = 1
+const UPDATE_GAME_MODE: i32 = 2
+const UPDATE_LISTED: i32 = 3
+const UPDATE_LATENCY: i32 = 4
+const UPDATE_DISPLAY_NAME: i32 = 5
+const UPDATE_LIST_ORDER: i32 = 6
+const UPDATE_HAT: i32 = 7
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry.<init>(Ljava/util/UUID;Lcom/mojang/authlib/GameProfile;ZILnet/minecraft/world/level/GameType;Lnet/minecraft/network/chat/Component;ZILnet/minecraft/network/chat/RemoteChatSession$Data;)V
+pub fn new_entry(vm: mut Vm, this: Ref, id: Ref, profile: Ref, listed: bool, latency: i32, mode: Ref, shown_name: Ref, hat: bool, order: i32, session: Ref) {
+    for (place, part) in [(ID, id), (PROFILE, profile), (MODE, mode), (SHOWN_NAME, shown_name), (SESSION, session)] {
+        vm.put_r(this, place, part)
+    }
+    vm.put_i(this, LISTED, if listed { 1 } else { 0 })
+    vm.put_i(this, LATENCY, latency)
+    vm.put_i(this, HAT, if hat { 1 } else { 0 })
+    vm.put_i(this, ORDER, order)
+}
+
+fn write_id(vm: Vm, body: mut Body, id: Ref) ! Thrown {
+    for half in 0usize..2 {
+        body.long(u64.wrap(try vm.get_l(id, half)))
+    }
+}
+
+fn write_entry(vm: mut Vm, body: mut Body, entry: Ref, actions: List<i32>) ! Thrown {
+    try write_id(vm, mut body, try vm.get_r(entry, ID))
+    for action in actions {
+        match action {
+            ADD_PLAYER => {
+                let profile = vm.peek_r(entry, PROFILE)
+                body.text(try vm.text(try vm.get_r(profile, 1)))
+                let properties = try properties_in(mut vm, profile)
+                body.varint(i32.wrap(properties.len()))
+                for (name, value, signature) in properties {
+                    body.text(name.copy())
+                    body.text(value.copy())
+                    body.boolean(signature != none)
+                    if let signed = signature {
+                        body.text(signed.copy())
+                    }
+                }
+            },
+            INITIALIZE_CHAT => {
+                let session = vm.peek_r(entry, SESSION)
+                body.boolean(session != NULL)
+                if session != NULL {
+                    if let Bytes(b) = vm.objects[session.page()].value[session.slot()].data {
+                        body.raw(b)
+                    }
+                }
+            },
+            UPDATE_GAME_MODE => body.varint(try vm.get_i(vm.peek_r(entry, MODE), 0)),
+            UPDATE_LISTED => body.boolean(vm.peek_i(entry, LISTED) != 0),
+            UPDATE_LATENCY => body.varint(vm.peek_i(entry, LATENCY)),
+            UPDATE_DISPLAY_NAME => {
+                let name = vm.peek_r(entry, SHOWN_NAME)
+                body.boolean(name != NULL)
+                if name != NULL {
+                    body.tag(try text_tag(vm, name))
+                }
+            },
+            UPDATE_LIST_ORDER => body.varint(vm.peek_i(entry, ORDER)),
+            _ => body.boolean(vm.peek_i(entry, HAT) != 0),
+        }
+    }
+}
+
+fn fill_update(vm: mut Vm, this: Ref, actions: Ref, entries: List<Ref>) ! Thrown {
+    try vm.not_null(actions)
+    var bits = 0
+    for one in try each(mut vm, actions) {
+        bits |= 1i32 << u32.wrap(vm.peek_i(try vm.cast(one, PLAYER_INFO_ACTION), 0))
+    }
+    var body = Body {}
+    body.byte(bits)
+    body.varint(i32.wrap(entries.len()))
+    let which = [ADD_PLAYER, INITIALIZE_CHAT, UPDATE_GAME_MODE, UPDATE_LISTED, UPDATE_LATENCY, UPDATE_DISPLAY_NAME, UPDATE_LIST_ORDER, UPDATE_HAT].filter(|n| bits & (1i32 << u32.wrap(n)) != 0)
+    for entry in entries {
+        try vm.not_null(entry)
+        _ = try vm.cast(entry, PLAYER_INFO_ENTRY)
+        try write_entry(mut vm, mut body, entry, which)
+    }
+    fill(mut vm, this, packets.CLIENTBOUND_PLAYER_INFO_UPDATE, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.<init>(Ljava/util/EnumSet;Lnet/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Entry;)V
+pub fn new_update(vm: mut Vm, this: Ref, actions: Ref, entry: Ref) ! Thrown {
+    try fill_update(mut vm, this, actions, [entry])
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.<init>(Ljava/util/EnumSet;Ljava/util/List;)V
+pub fn new_updates(vm: mut Vm, this: Ref, actions: Ref, entries: Ref) ! Thrown {
+    try vm.not_null(entries)
+    let all = try each(mut vm, entries)
+    try fill_update(mut vm, this, actions, all)
+}
+
+/// One thing of a player who's on the server, as they are.
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket.<init>(Lnet/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket$Action;Lnet/minecraft/server/level/ServerPlayer;)V
+pub fn new_update_of(vm: mut Vm, this: Ref, action: Ref, player: Ref) ! Thrown {
+    let craft = try vm.get_r(player, OF)
+    let id = try get_unique_id(mut vm, craft)
+    let profile = try get_game_profile(mut vm, player)
+    let mode = try get_game_type(mut vm, player)
+    let shown_name = try get_list_name(mut vm, player)
+    let session = try get_chat_session(mut vm, player)
+    let data = if session == NULL { NULL } else { vm.peek_r(session, 0) }
+    let entry = vm.new_object(PLAYER_INFO_ENTRY)
+    let ping = try get_ping(vm, craft)
+    let order = try list_order(vm, craft)
+    new_entry(mut vm, entry, id, profile, true, ping, mode, shown_name, true, order, data)
+    let only = vm.new_list([action])
+    try fill_update(mut vm, this, only, [entry])
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundPlayerInfoRemovePacket.<init>(Ljava/util/List;)V
+pub fn new_remove(vm: mut Vm, this: Ref, ids: Ref) ! Thrown {
+    try vm.not_null(ids)
+    let all = try each(mut vm, ids)
+    var body = Body {}
+    body.varint(i32.wrap(all.len()))
+    for id in all {
+        try write_id(vm, mut body, id)
+    }
+    fill(mut vm, this, packets.CLIENTBOUND_PLAYER_INFO_REMOVE, body)
+}
+
+// What a player has there.
+
+//@ net/minecraft/world/entity/player/Player.getGameProfile()Lcom/mojang/authlib/GameProfile;
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.getProfile()Lcom/mojang/authlib/GameProfile;
+pub fn get_game_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let craft = if vm.is_a(this, CRAFT_PLAYER) { this } else { vm.peek_r(this, OF) }
+    let id = try get_unique_id(mut vm, craft)
+    let name = try get_name(mut vm, craft)
+    let skin = vm.host.bags.skin(try uuid_of(vm, craft))
+    return try game_profile(mut vm, id, name, skin)
+}
+
+/// The name another plugin or this one gave them in the list, or null for none.
+//@ net/minecraft/server/level/ServerPlayer.getTabListDisplayName()Lnet/minecraft/network/chat/Component;
+pub fn get_list_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    if (try known_of(vm, craft, "tab_name")) == Tag.End {
+        return NULL
+    }
+    let name = try list_name(mut vm, craft)
+    return minecraft_text(mut vm, name)
+}
+
+fn get_game_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try vm.get_r(this, OF)
+    let mode = try get_game_mode(mut vm, craft)
+    let number = try game_mode_number(vm, mode)
+    return constant_at(mut vm, MINECRAFT_GAME_TYPE, number)
+}
+
+//@ net/minecraft/world/level/GameType.getId()I
+pub fn game_type_id(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+/// The one with that number, or survival.
+//@ net/minecraft/world/level/GameType.byId(I)Lnet/minecraft/world/level/GameType;
+pub fn game_type_by_id(vm: mut Vm, n: i32) -> Ref {
+    return constant_at(mut vm, MINECRAFT_GAME_TYPE, if n < 0 or n > 3 { 0 } else { n })
+}
+
+/// What they sign their chat with, or null while they don't.
+//@ net/minecraft/server/level/ServerPlayer.getChatSession()Lnet/minecraft/network/chat/RemoteChatSession;
+pub fn get_chat_session(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = try known_of(vm, try vm.get_r(this, OF), "chat_session")
+    let ByteArray(bytes) = said else return NULL
+    let data = vm.new_object(CHAT_SESSION_DATA)
+    vm.set_data(data, Data.Bytes(bytes.copy()))
+    let made = vm.new_object(REMOTE_CHAT_SESSION)
+    vm.put_r(made, 0, data)
+    return made
+}
+
+//@ net/minecraft/network/chat/RemoteChatSession.asData()Lnet/minecraft/network/chat/RemoteChatSession$Data;
+pub fn session_data(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// What a function makes of an object, or null for null.
+//@ net/minecraft/Optionull.map(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+pub fn map_or_null(vm: mut Vm, o: Ref, with: Ref) -> Ref ! Thrown {
+    if o == NULL {
+        return NULL
+    }
+    return try (vm.hooks.apply)(mut vm, with, o)
+}
