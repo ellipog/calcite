@@ -53,6 +53,14 @@ const LOGS_FOLDER: str = "logs"
 const BESIDE: str = ".plugins"
 /// The same place, for a system that takes small letters and capitals for the same.
 const BESIDE_IN_CAPITALS: str = ".PLUGINS"
+/// Where it has what it keeps right in the server's folder, such as WorldEdit's `wepif.yml` (D2925).
+const IN_SERVER: str = ".server"
+/// What a server has there itself. A plugin is refused these and all in them.
+const SERVERS_OWN: [str; 24] = [
+    "banned-ips.json", "banned-players.json", "bukkit.yml", "cache", "calcite.toml", "commands.yml", "config", "crash-reports", "eula.txt",
+    "help.yml", "libraries", "logs", "ops.json", "paper-global.yml", "paper.yml", "permissions.yml", "plugins", "server.properties",
+    "spigot.yml", "usercache.json", "usernamecache.json", "version_history.json", "versions", "whitelist.json",
+]
 /// Where a server looks for new versions of its plugins. One put there would only be a jar for Java.
 const UPDATE_FOLDER: str = "update"
 
@@ -77,6 +85,10 @@ fn settings_off(path: String) -> str? {
     }
 }
 
+fn is_right_in_plugins(path: String) -> bool {
+    return path.starts_with("plugins/") and not path["plugins/".len()..].contains("/")
+}
+
 /// A teleport the plugin asked for and the server hasn't made yet.
 struct Going {
     who: Uuid
@@ -95,6 +107,8 @@ pub struct Host {
     /// The names of the folders in `plugins/` the plugins in this one have. The server gives the paths in
     /// the only one as they are, and where there are more, each after its folder's name.
     pub folders: List<String> = []
+    // Those of them the plugin made since it started, as the server has them.
+    made_folders: List<String> = []
     /// Where the server's folder is, to the plugin. It's a made-up place, as Calcite doesn't say where
     /// it runs, but a path in it is the same one the plugin's data folder has.
     root: String = "/server"
@@ -289,6 +303,11 @@ impl Host {
     /// A player is logging in, who has the permissions they'll have.
     pub fn greet(mut self, who: Uuid, raw: u64) {
         self.arriving = some((who, raw))
+    }
+
+    /// Whoever was logging in has joined.
+    pub fn has_arrived(mut self) {
+        self.arriving = none
     }
 
     pub fn is_arriving(self, who: Uuid) -> bool {
@@ -739,12 +758,20 @@ impl Host {
     fn inside(self, path: String) -> String? {
         let below = path.trim_prefix("plugins/")
         if below.len() == path.len() {
-            return none
+            return if self.is_in_server(path) { some("{self.beside(IN_SERVER)}/{path}") } else { none }
         }
         let name = below[..below.find("/") ?? below.len()].copy()
         let folder = self.own_folder(name) else return if name.is_empty() or name.to_lower_root() == UPDATE_FOLDER { none } else { some("{self.beside(BESIDE)}/{below}") }
         let rest = below[name.len()..]
         return some(if self.folders.len() > 1 { "{folder}{rest}" } else { rest.trim_prefix("/").copy() })
+    }
+
+    // Whether a path is one in the server's folder that neither the server nor a world has.
+    fn is_in_server(self, path: String) -> bool {
+        let first = path[..path.find("/") ?? path.len()].copy()
+        let small = first.to_lower_root()
+        if first.is_empty() or first == ".." or first.contains(":") or small.ends_with(".jar") { return false }
+        return not SERVERS_OWN.any(|n| n == small) and small != self.level_name().to_lower_root()
     }
 
     // Which of the plugin's folders goes by a name, with small letters and capitals as the system has them.
@@ -776,7 +803,19 @@ impl Host {
 
     // The same for a file to write. One right in `plugins/` would be a plugin's jar.
     fn inside_to_write(self, path: String) -> String? {
-        return if path.trim_prefix("plugins/").contains("/") { self.inside(path) } else { none }
+        // The server makes no folder for a file that's written.
+        if self.is_in_server(path) { _ = abi.data_folder_make(self.token, self.beside(IN_SERVER)) }
+        return if is_right_in_plugins(path) { none } else { self.inside(path) }
+    }
+
+    // Whether `path`, which the server has as `at`, is the plugin's own folder and only there for what the plugin
+    // keeps elsewhere. For the plugin it isn't there then: many write their settings when it's missing.
+    fn is_only_for_others(self, path: String, at: String) -> bool {
+        if not is_right_in_plugins(path) or self.made_folders.contains(at) {
+            return false
+        }
+        let names = self.names_in(at) else return false
+        return not names.is_empty() and names.all(|n| n == BESIDE or n == IN_SERVER)
     }
 
     fn outside(self) -> FileError {
@@ -838,6 +877,7 @@ impl Host {
         }
         let at = self.inside(path) else return none
         let ok(s) = self.ctx().data_folder_stat(at) else return none
+        if self.is_only_for_others(path, at) { return none }
         return some(FileInfo { is_folder: s.kind == 1, size: i64.wrap(s.size), modified: s.modified })
     }
 
@@ -854,7 +894,7 @@ impl Host {
     /// for the server's folder and all in it.
     pub fn disk_space(self, path: String) -> (i64, i64, i64)? {
         let its_own = if self.folders.len() > 1 { self.folders[0].copy() } else { String() }
-        let at = if let p = self.inside(path) { if p.starts_with(self.beside(BESIDE)) { its_own } else { p } } else { its_own }
+        let at = if let p = self.inside(path) { if p.starts_with(self.beside(BESIDE)) or p.starts_with(self.beside(IN_SERVER)) { its_own } else { p } } else { its_own }
         let ok(s) = self.ctx().data_folder_space(at) else return none
         let most = 9223372036854775807u64
         return some((i64.wrap(s.total.min(most)), i64.wrap(s.free.min(most)), i64.wrap(s.usable.min(most))))
@@ -862,7 +902,9 @@ impl Host {
 
     pub fn list_folder(self, path: String) -> List<String>? {
         if path.is_empty() {
-            return some(["plugins", self.level_name()])
+            var all: List<String> = [String("plugins"), self.level_name()]
+            if let others = self.names_in(self.beside(IN_SERVER)) { all.extend(others) }
+            return some(all)
         }
         if path == "plugins" {
             var all = self.folders.copy()
@@ -877,8 +919,9 @@ impl Host {
         }
         let at = self.inside(path) else return none
         let names = self.names_in(at) else return none
+        if self.is_only_for_others(path, at) { return none }
         // The plugin's own folder doesn't have the others in it.
-        return some(if path.trim_prefix("plugins/").contains("/") { names } else { names.filter(|n| n != BESIDE) })
+        return some(if path.trim_prefix("plugins/").contains("/") { names } else { names.filter(|n| n != BESIDE and n != IN_SERVER) })
     }
 
     fn names_in(self, at: String) -> List<String>? {
@@ -893,9 +936,14 @@ impl Host {
         if not (self.file_info(above)?.is_folder ?? false) {
             return false
         }
+        if self.is_only_for_others(path, at) {
+            self.made_folders.push(at)
+            return true
+        }
         if abi.data_folder_make(self.token, at) != 1 {
             return false
         }
+        if is_right_in_plugins(path) { self.made_folders.push(at) }
         self.made += 1
         return true
     }
@@ -905,6 +953,7 @@ impl Host {
         if let err(_) = self.ctx().data_folder_remove(at) {
             return false
         }
+        self.made_folders.retain(|f| f != at)
         self.made += 1
         return true
     }
