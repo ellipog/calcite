@@ -2642,3 +2642,20 @@ Un jugador está a punto de recibir en su libro de recetas una receta que no ten
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `recipe` | `str` | no | El ID de la receta. |
 | `notify` | `bool` | sí | Si el cliente se lo muestra al jugador. |
+
+## inventory_slot_change
+
+Ha cambiado lo que contiene una casilla del inventario de un jugador, sea cual sea la causa. El servidor se da cuenta al poner al día el cliente del jugador, así que una casilla que cambia dos veces antes de eso llega una sola vez.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La casilla, tal como las cuentan las llamadas de inventario. |
+| `raw_slot` | `i32` | no | La casilla en el menú que tiene abierto, o en el de su propio inventario. |
+| `old` | `item` | no | Lo que contenía. Se omite si estaba vacía. Opcional. |
+| `item` | `item` | no | Lo que contiene ahora. Se omite si está vacía. Opcional. |
+| `triggers` | `bool` | sí | Si los progresos que miran el inventario se enteran. |

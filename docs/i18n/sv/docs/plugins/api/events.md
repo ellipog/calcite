@@ -2642,3 +2642,20 @@ En spelare är på väg att få ett recept i receptboken som de inte hade. Avbry
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `recipe` | `str` | nej | Receptets id. |
 | `notify` | `bool` | ja | Om klienten visar det för spelaren. |
+
+## inventory_slot_change
+
+Det som en plats i en spelares inventarium innehåller har ändrats, oavsett vad som ändrade det. Servern märker det när den uppdaterar spelarens klient, så en plats som ändras två gånger innan dess kommer en gång.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Platsen, så som inventarieanropen räknar dem. |
+| `raw_slot` | `i32` | nej | Platsen i menyn som spelaren har öppen, eller i menyn för det egna inventariet. |
+| `old` | `item` | nej | Det platsen innehöll. Utelämnas om den var tom. Valfritt. |
+| `item` | `item` | nej | Det platsen innehåller nu. Utelämnas om den är tom. Valfritt. |
+| `triggers` | `bool` | ja | Om framsteg som tittar på inventariet får veta det. |

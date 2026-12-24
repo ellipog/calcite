@@ -2642,3 +2642,20 @@ En spiller er i ferd med å få en oppskrift i oppskriftsboka som de ikke hadde.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `recipe` | `str` | nei | ID-en til oppskriften. |
 | `notify` | `bool` | ja | Om klienten viser det til spilleren. |
+
+## inventory_slot_change
+
+Det en plass i inventaret til en spiller holder, har endret seg, uansett hva som endret det. Serveren merker det når den oppdaterer klienten til spilleren, så en plass som endres to ganger før det, kommer én gang.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Plassen, slik inventarkallene teller dem. |
+| `raw_slot` | `i32` | nei | Plassen i menyen spilleren har åpen, eller i menyen til sitt eget inventar. |
+| `old` | `item` | nei | Det plassen holdt. Utelates hvis den var tom. Valgfritt. |
+| `item` | `item` | nei | Det plassen holder nå. Utelates hvis den er tom. Valgfritt. |
+| `triggers` | `bool` | ja | Om advancements som ser på inventaret, får vite om det. |

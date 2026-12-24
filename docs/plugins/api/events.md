@@ -2642,3 +2642,20 @@ A player is about to get a recipe in their recipe book that they didn't have. Ca
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `recipe` | `str` | no | The recipe's ID. |
 | `notify` | `bool` | yes | Whether their client shows them. |
+
+## inventory_slot_change
+
+What a slot of a player's own inventory holds changed, whatever changed it. The server notices as it brings the player's client up to date, so a slot that changes twice before that comes once.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The slot, as the inventory calls count them. |
+| `raw_slot` | `i32` | no | The slot in the menu they have open, or in their own inventory's menu. |
+| `old` | `item` | no | What it held. Left out if it was empty. Optional. |
+| `item` | `item` | no | What it holds now. Left out if it's empty. Optional. |
+| `triggers` | `bool` | yes | Whether advancements that look at the inventory hear of it. |

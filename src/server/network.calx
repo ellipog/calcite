@@ -86,7 +86,7 @@ import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAY
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
 import plugin.abi_v1.{EVENT_VIRTUAL_INTERACT, VIRTUAL_INTERACT_ACTION_ATTACK, VIRTUAL_INTERACT_ACTION_INTERACT}
-import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
+import plugin.abi_v1.{EVENT_ADVANCEMENT_CRITERION, EVENT_ADVANCEMENT_DONE, EVENT_BLOCK_HARVEST, EVENT_BOOK_EDIT, EVENT_BUCKET_ENTITY, EVENT_DEEP_SLEEP, EVENT_EGG_THROW, EVENT_ELYTRA_BOOST, EVENT_FALLING_BLOCK_LAND, EVENT_FLOWER_POT, EVENT_INVENTORY_SLOT_CHANGE, EVENT_LECTERN_TAKE, EVENT_MOVE_FAILED, EVENT_PLAYER_GAME_MODE, EVENT_PLAYER_DIG_ABORT, EVENT_PLAYER_JUMP, EVENT_PLAYER_RIPTIDE, EVENT_PLAYER_VELOCITY, EVENT_RECIPE_DISCOVER, EVENT_SIGN_OPEN, EVENT_PLAYER_HIT_BLOCK, EVENT_PLAYER_RELEASE_ITEM, EVENT_PLAYER_STEP, EVENT_PLAYER_ITEM_WEAR, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING, EVENT_RESOURCE_PACK_STATUS, HAND_MAIN, RESOURCE_PACK_ACTION_ACCEPTED, RESOURCE_PACK_ACTION_DECLINED, RESOURCE_PACK_ACTION_DISCARDED, RESOURCE_PACK_ACTION_DOWNLOADED, RESOURCE_PACK_ACTION_FAILED_DOWNLOAD, RESOURCE_PACK_ACTION_FAILED_RELOAD, RESOURCE_PACK_ACTION_INVALID_URL, RESOURCE_PACK_ACTION_SUCCESSFULLY_LOADED}
 import plugin.loader.{AheadAsk, EventOutcome}
 import plugin.escape.{escaped as escape_log_text}
 import plugin.packs.{Pack as PublishedPack}
@@ -50301,6 +50301,7 @@ impl Network {
         if con.player.inventory.all_empty_fast() and con.player.menu.all_unchanged_empty() {
             return
         }
+        let asks = self.dry == none and self.plugins_listen(EVENT_INVENTORY_SLOT_CHANGE)
         var held = self.items.take()
         var all_skipped = con.player.inventory.all_empty_fast()
         for n in 0..MENU_SLOTS {
@@ -50312,11 +50313,12 @@ impl Network {
                 continue
             }
             let current = con.player.inventory.menu_slot(n)
+            let was = if asks { con.player.menu.last_seen(n) } else { none }
             if con.player.menu.listen(n, current) and n >= 5 {
                 if let h = held.take() {
                     self.items = some(h)
                 }
-                self.inventory_changed(mut con, current)
+                if not asks or self.slot_told(mut con, n, n, was, current) { self.inventory_changed(mut con, current) }
                 held = self.items.take()
             }
             let taken = held.take() else return
@@ -50365,12 +50367,30 @@ impl Network {
         if not self.items_ready() {
             return
         }
+        let asks = self.dry == none and self.plugins_listen(EVENT_INVENTORY_SLOT_CHANGE)
         for n in 0..MENU_SLOTS {
             let current = con.player.inventory.menu_slot(n)
-            if con.player.menu.listen(n, current) and n >= 5 {
+            let was = if asks { con.player.menu.last_seen(n) } else { none }
+            if con.player.menu.listen(n, current) and n >= 5 and (not asks or self.slot_told(mut con, n, n, was, current)) {
                 self.inventory_changed(mut con, current)
             }
         }
+    }
+
+    // Tells plugins that the slot `n` of the player's inventory menu, `raw` in the menu they have open, came
+    // to hold `now` where it held `was`, `inventory_slot_change` (CAL-2835). Whether `INVENTORY_CHANGED`
+    // still hears of it.
+    fn slot_told(mut self, con: mut Connection, n: usize, raw: usize, was: Tag?, now: Tag?) -> bool {
+        let slot = plugin_slot_of(n)
+        if slot < 0 { return true }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("slot"), Tag.Int(slot))
+        fields.insert(String("raw_slot"), Tag.Int(i32.wrap(raw)))
+        if let s = was { fields.insert(String("old"), bundle_unmarked(s.copy()).0) }
+        if let s = now { fields.insert(String("item"), bundle_unmarked(s.copy()).0) }
+        fields.insert(String("triggers"), Tag.Byte(1))
+        let outcome = self.client_player_event(mut con, EVENT_INVENTORY_SLOT_CHANGE, fields)
+        return (outcome.field("triggers") ?? Tag.Byte(1)) != Tag.Byte(0)
     }
 
     // `CriteriaTriggers.INVENTORY_CHANGED.trigger` for the player, one of whose inventory's slots
@@ -56449,17 +56469,30 @@ impl Network {
             some(open) => open.opening.kind == CRAFTER_MENU,
             none => false,
         }
+        let asks = self.dry == none and self.plugins_listen(EVENT_INVENTORY_SLOT_CHANGE)
+        // Where the player's own slots begin among the menu's.
+        var first: usize? = none
         var seen: Slots? = none
         for n in 0..size {
             let (current, mine) = self.live_menu_slot(con, mut seen, n) else return
+            if mine and first == none { first = some(n) }
             var open = con.player.container.take() else return
+            let was = if asks and mine { open.menu.last_seen(n) } else { none }
             let heard = open.menu.listen(n, current)
+            let menu = open.id
             con.player.container = some(open)
             // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
             if heard {
                 self.crafter_refreshed(con)
             }
-            let awarded = player and heard and mine and self.inventory_awarded(mut con, current)
+            var counts = true
+            if asks and player and heard and mine {
+                counts = self.slot_told(mut con, n - (first ?? n) + 9, n, was, current)
+                // A plugin can have changed what's there, or closed it.
+                seen = none
+                if not open_as(con, menu) { return }
+            }
+            let awarded = player and heard and mine and counts and self.inventory_awarded(mut con, current)
             if awarded or (heard and crafter) {
                 seen = none
             }
@@ -56623,17 +56656,30 @@ impl Network {
             some(open) => open.opening.kind == CRAFTER_MENU,
             none => false,
         }
+        let asks = self.dry == none and self.plugins_listen(EVENT_INVENTORY_SLOT_CHANGE)
+        // Where the player's own slots begin among the menu's.
+        var first: usize? = none
         var seen: Slots? = none
         for n in 0..(if gone or not self.container_still(con) { size } else { 0 }) {
             let (current, mine) = self.live_menu_slot(con, mut seen, n, gone, parts_emptied) else continue
+            if mine and first == none { first = some(n) }
             var open = con.player.container.take() else return
+            let was = if asks and mine { open.menu.last_seen(n) } else { none }
             let heard = open.menu.listen(n, current)
+            let menu = open.id
             con.player.container = some(open)
             // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
             if heard {
                 self.crafter_refreshed(con)
             }
-            let awarded = heard and mine and self.inventory_awarded(mut con, current)
+            var counts = true
+            if asks and heard and mine {
+                counts = self.slot_told(mut con, n - (first ?? n) + 9, n, was, current)
+                // A plugin can have changed what's there, or closed it.
+                seen = none
+                if not open_as(con, menu) { return }
+            }
+            let awarded = heard and mine and counts and self.inventory_awarded(mut con, current)
             if awarded or (heard and crafter) {
                 seen = none
             }
@@ -177107,6 +177153,11 @@ fn taken_recipe(fx: List<Effect>) -> (usize, String)? {
         if let Effect.Crafted(used, _) = fx[i] { return some((i, used.id.copy())) }
     }
     return none
+}
+
+// Whether the menu the player has open is still the one with this ID.
+fn open_as(con: Connection, id: i32) -> bool {
+    return if let open = con.player.container { open.id == id } else { false }
 }
 
 // The slot of a player's inventory, as plugins number it, that a menu's slot of it is, or -1 for the

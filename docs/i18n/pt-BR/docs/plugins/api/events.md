@@ -2642,3 +2642,20 @@ Um jogador está prestes a receber no livro de receitas uma receita que não tin
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `recipe` | `str` | não | O ID da receita. |
 | `notify` | `bool` | sim | Se o cliente mostra isso ao jogador. |
+
+## inventory_slot_change
+
+Mudou o que um espaço do inventário de um jogador contém, seja qual for a causa. O servidor percebe ao atualizar o cliente do jogador, então um espaço que muda duas vezes antes disso chega uma só vez.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 197 | 1.21 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O espaço, como as chamadas de inventário os contam. |
+| `raw_slot` | `i32` | não | O espaço no menu que o jogador tem aberto, ou no do próprio inventário. |
+| `old` | `item` | não | O que continha. Omitido se estava vazio. Opcional. |
+| `item` | `item` | não | O que contém agora. Omitido se está vazio. Opcional. |
+| `triggers` | `bool` | sim | Se os progressos que olham o inventário ficam sabendo. |
