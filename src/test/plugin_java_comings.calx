@@ -1,0 +1,157 @@
+/// `EntityAddToWorldEvent` and `EntityRemoveFromWorldEvent` of a player, in Paper's order with the events of a join,
+/// a trip to another world, a death, a respawn and a quit; and each of them once for a player and for a mob
+/// (CAL-2835), as a running Paper 26.4.1 had it.
+module test.plugin_java_comings
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{chunks_received, named, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import protocol.wire.{Writer}
+
+const PLUGIN: str = #"
+on EntityAddToWorldEvent
+  Entity x = e.getEntity()
+  if Player.class.isInstance(x)
+    log "in", x.getName(), e.getWorld().getName(), x.isValid(), x.isInWorld(), (x as Player).isOnline()
+  end
+  if Cow.class.isInstance(x)
+    log "in", x.getName()
+  end
+on EntityRemoveFromWorldEvent
+  Entity x = e.getEntity()
+  if Player.class.isInstance(x)
+    log "out", x.getName(), e.getWorld().getName(), x.isValid(), x.isDead(), x.isInWorld(), (x as Player).isOnline()
+  end
+  if Cow.class.isInstance(x)
+    log "out", x.getName()
+  end
+on EntityRemoveEvent
+  if Player.class.isInstance(e.getEntity())
+    log "removed", e.getEntity().getName()
+  end
+on PlayerJoinEvent
+  log "joins", e.getPlayer().isValid()
+on PlayerQuitEvent
+  log "quits", e.getPlayer().isValid(), e.getPlayer().isOnline()
+on PlayerTeleportEvent
+  log "teleports", e.getPlayer().isValid()
+on PlayerChangedWorldEvent
+  log "changed", e.getFrom().getName(), e.getPlayer().isValid()
+on PlayerDeathEvent
+  log "dies", e.getEntity().isValid()
+on PlayerRespawnEvent
+  log "respawns", e.getPlayer().isValid()
+on PlayerPostRespawnEvent
+  log "back", e.getPlayer().isValid()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    // What the plugin has said since the last time.
+    fn said(mut self) -> List<String> {
+        self.s.listen()
+        let out = self.s.log.filter(|l| l.starts_with("[comings] ")).map(|l| l.trim_prefix("[comings] ").copy())
+        self.s.log.clear()
+        return out
+    }
+
+    // Runs `line`, lets `ticks` go by, and wants just `wanted` said.
+    fn does(mut self, line: String, ticks: i32, wanted: List<String>) {
+        _ = self.said()
+        self.s.rig.console(line.copy())
+        self.s.rig.tick_n(ticks)
+        let all = self.said()
+        self.s.want(all == wanted, "{line}: {all}, and not {wanted}")
+    }
+
+    // Ann's client takes where they were put, and says that it has the chunks.
+    fn settle(mut self) {
+        let at = self.ann
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(at)
+        self.s.rig.send(at, named("player_loaded", Writer.new()))
+        for _ in 0..3 {
+            self.s.rig.send(at, chunks_received())
+            self.s.rig.tick()
+        }
+    }
+
+    fn respawn(mut self, wanted: List<String>, why: str) {
+        _ = self.said()
+        self.s.rig.send(self.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        self.settle()
+        let all = self.said()
+        self.s.want(all == wanted, "{why}: {all}, and not {wanted}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Comings.jar")
+    write(jar, plugin_jar("Comings", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "comings.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy(), 1)
+    s.rig.console("execute in minecraft:the_nether run forceload add 0 0 15 15")
+    s.rig.tick_n(20)
+    var h = Scene { s: s, ann: 0 }
+    _ = h.said()
+    h.ann = h.s.join("Ann")
+    let came: List<String> = ["in Ann world true true true", "joins true"]
+    let joined = h.said().filter(|l| not l.starts_with("teleports"))
+    h.s.want(joined == came, "a join: {joined}, and not {came}")
+    h.settle()
+    for line in ["gamerule spawn_mobs false", "gamemode survival Ann", "gamerule immediate_respawn false", "fill -4 99 -4 12 99 12 stone", "fill -4 100 -4 12 104 12 air", "execute in minecraft:the_nether run fill 0 99 0 8 99 8 stone", "execute in minecraft:the_nether run fill 0 100 0 8 104 8 air"] {
+        h.s.rig.console(line)
+    }
+    h.s.rig.tick_n(2)
+
+    // Inside one world it's a teleport alone.
+    h.does("tp Ann 0.5 100 0.5", 2, ["teleports true"])
+    h.settle()
+    h.does("execute in minecraft:the_nether run tp Ann 4.5 100 4.5", 3, ["teleports true", "out Ann world false true true true", "in Ann world_nether true true true", "changed world true"])
+    h.settle()
+    h.does("execute in minecraft:overworld run tp Ann 0.5 100 0.5", 3, ["teleports true", "out Ann world_nether false true true true", "in Ann world true true true", "changed world_nether true"])
+    h.settle()
+
+    // A mob's are told once, though the plugin hears of players by other events of the server's.
+    h.does("summon cow 4 100 4 \{NoAI:1b,CustomName:'Bess'\}", 3, ["in Bess"])
+    h.does("kill @e[type=cow]", 25, ["out Bess"])
+
+    // They go out 20 ticks after they died, before they respawn.
+    h.does("damage Ann 1000", 18, ["dies false"])
+    h.does("time query day", 5, ["out Ann world false true true true"])
+    h.does("time query day", 20, [])
+    h.respawn(["respawns false", "in Ann world true true true", "back true"], "a respawn")
+    // One who's back sooner goes out as they respawn.
+    h.does("damage Ann 1000", 3, ["dies false"])
+    h.respawn(["respawns false", "out Ann world false true true true", "in Ann world true true true", "back true"], "an early respawn")
+    h.does("time query day", 30, [])
+
+    _ = h.said()
+    h.s.rig.clients[h.ann].closed = true
+    h.s.rig.settle()
+    h.s.rig.tick_n(3)
+    let left = h.said()
+    h.s.want(left == [String("quits true true"), String("out Ann world false true true true")], "a quit: {left}")
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
