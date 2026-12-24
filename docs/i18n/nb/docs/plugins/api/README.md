@@ -160,7 +160,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `events` | 0 | ja | Abonnere på hendelser og endre utfallet. |
 | `commands` | 1 | ja | Registrere kommandoer og svare avsenderne. |
 | `world_write` | 2 | ja | Endre blokker, blokkentiteter, entiteter og inventarer. |
-| `player_admin` | 3 | ja | Kicke og overføre spillere, endre spillmodus eller evner og gi dem tillatelser, også til alle Minecrafts kommandoer, for eksempel `/op`. |
+| `player_admin` | 3 | ja | Kicke og overføre spillere, endre spillmodus eller evner og gi dem tillatelser, også til alle Minecrafts kommandoer, for eksempel `/op`. Med `require-trusted-plugins=true` gjelder en node for en av Minecrafts kommandoer som er satt til true, bare når den kommer fra en plugin som også har `session_op`. |
 | `persistence` | 4 | ja | Lagre varige data og øktdata ved siden av verdenen (D36). |
 | `messaging` | 5 | ja | Sende meldinger til andre plugins, definere pluginhendelser og eksportere og kalle tjenester. |
 | `virtual` | 6 | ja | Vise spillere virtuelle beholdere og objekter som bare finnes som pakker. |
@@ -175,7 +175,7 @@ En plugin ber om rettigheter i `plugin.toml`. Som standard får den alle, unntat
 | `raw_packets` | 15 | nei | Lese, endre og avbryte råpakker til og fra klienter, sende råpakker og endre håndtrykk. |
 | `auth` | 16 | nei | Avgjøre hvem som får logge inn, i rollen som autentiseringsleverandør, eller slippe inn en spiller med et annet navn eller en annen UUID. |
 | `modded_clients` | 17 | nei | Registrere egendefinerte datakanaler og konfigurasjonsoppgaver, sende egendefinerte nyttelaster og omtilordne register-ID-er per tilkobling. Registrere items uten `base` som bare moddede klienter viser, blokker som en vanilla-klient ville vist annerledes enn de er på serveren, og entiteter med andre mål enn i vanillas `template`. |
-| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Trengs også for å gi spillere kommandoene for operatører på nivå 3 og 4 med `player_set_permissions` der `require-trusted-plugins=true`. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
+| `session_op` | 18 | nei | Overstyre op-nivået til påloggede spillere til de kobler fra. Trengs også for å gi spillere Minecrafts kommandoer med `player_set_permissions` der `require-trusted-plugins=true`. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |
 | `management_rpc` | 19 | nei | Registrere metoder i administrasjonsserverens JSON-RPC-API, som klientene kaller med den delte administrasjonshemmeligheten. |
 | `moderation` | 20 | nei | Lese, opprette og på visse vilkår oppheve en ban. |
 | `mine_as_player` | 21 | nei | Be om mer gruvedrift i survival etter at en spiller har utvunnet en blokk. Med `require-trusted-plugins=true` må rettigheten gis eksplisitt, også til klarerte plugins. |

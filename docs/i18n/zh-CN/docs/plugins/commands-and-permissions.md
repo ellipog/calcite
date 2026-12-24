@@ -254,7 +254,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 ### Minecraft 的命令 {#minecrafts-commands}
 
-拥有 `player_admin` 的插件还可以用 `player_set_permissions` 把 Minecraft 自己的命令给予玩家，或收回所有人都有的命令。这些节点采用 Paper 的名称：`minecraft.command.` 加上命令名，例如 `minecraft.command.time`。其中也包括 `minecraft.command.op`：得到它的人可以运行 `/op`，从而让自己成为管理员。请只把 `player_admin` 授予你信得过的插件。默认情况下，与 Paper 一样，`player_admin` 足以给予任何命令。设为 `require-trusted-plugins=true` 时，3 级和 4 级管理员的命令（例如 `/op`、`/ban` 和 `/stop`）只有在插件同时拥有 `session_op` 时才有效：没有它，玩家无法运行这些命令，查询该节点的插件仍会得到它，日志会说明一次涉及哪些节点。
+拥有 `player_admin` 的插件还可以用 `player_set_permissions` 把 Minecraft 自己的命令给予玩家，或收回所有人都有的命令。这些节点采用 Paper 的名称：`minecraft.command.` 加上命令名，例如 `minecraft.command.time`。其中也包括 `minecraft.command.op`：得到它的人可以运行 `/op`，从而让自己成为管理员。请只把 `player_admin` 授予你信得过的插件。默认情况下，与 Paper 一样，`player_admin` 足以给予任何命令。设为 `require-trusted-plugins=true` 时，设为 true 的 Minecraft 命令节点只有来自同时拥有 `session_op` 的插件时才有效。收回命令时仍只需要 `player_admin`，日志会说明一次哪个插件需要授权。
 
 - 需要管理员等级的命令，有该等级或有该节点的玩家都能使用。收回节点不会让管理员失去任何东西。
 - `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help` 和 `/list` 不需要等级。一旦有插件说明了它们的节点，就只看节点，对管理员也是如此。`/tell` 和 `/w` 使用 `minecraft.command.msg`，`/help` 使用 `bukkit.command.help`。

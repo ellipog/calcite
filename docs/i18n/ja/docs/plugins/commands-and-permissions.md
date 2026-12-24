@@ -254,7 +254,7 @@ pub fn players_at(ctx: ServerCtx, who: Entity, line: String, at: i32) -> List<En
 
 ### Minecraft のコマンド {#minecrafts-commands}
 
-`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、`/op`、`/ban`、`/stop` のようなレベル 3 と 4 のオペレーター用コマンドは、プラグインに `session_op` もあるときだけ有効です。ない場合、プレイヤーはそのコマンドを実行できませんが、ノードを調べるプラグインには与えられたものとして見え、どのノードだったかがログに一度だけ出ます。
+`player_admin` を持つプラグインは、`player_set_permissions` で Minecraft 自身のコマンドをプレイヤーに与えることも、全員が使えるコマンドを取り上げることもできます。ノードの名前は Paper と同じで、`minecraft.command.time` のように `minecraft.command.` の後にコマンド名が続きます。`minecraft.command.op` も含まれます。これを与えられた人は `/op` を実行でき、自分を OP にすることもできます。`player_admin` は、そこまで任せられるプラグインにだけ与えてください。デフォルトでは、Paper と同じく `player_admin` だけですべてのコマンドに足ります。`require-trusted-plugins=true` の場合、Minecraft のコマンドのノードを true にしても、有効なのは `session_op` もあるプラグインが設定したときだけです。コマンドを取り上げるのは、その場合も `player_admin` だけでできます。付与が必要なプラグインは、ログに一度だけ出ます。
 
 - OP レベルが必要なコマンドは、そのレベルかノードのどちらかを持つプレイヤーが使えます。ノードを取り上げても、OP は何も失いません。
 - `/me`、`/msg`、`/teammsg`、`/random`、`/trigger`、`/help`、`/list` にレベルは必要ありません。プラグインがそのノードについて何か指定すると、OP に対してもノードだけで決まります。`/tell` と `/w` は `minecraft.command.msg`、`/help` は `bukkit.command.help` に従います。

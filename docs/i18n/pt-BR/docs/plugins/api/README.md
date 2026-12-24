@@ -160,7 +160,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `events` | 0 | sim | Inscreve-se em eventos e altera seus resultados. |
 | `commands` | 1 | sim | Registra comandos e responde a quem os envia. |
 | `world_write` | 2 | sim | Altera blocos, entidades de bloco, entidades e inventários. |
-| `player_admin` | 3 | sim | Expulsa e transfere jogadores, altera seu modo de jogo ou suas habilidades e dá permissões a eles, inclusive as de todos os comandos do Minecraft, como `/op`. |
+| `player_admin` | 3 | sim | Expulsa e transfere jogadores, altera seu modo de jogo ou suas habilidades e dá permissões a eles, inclusive as de todos os comandos do Minecraft, como `/op`. Com `require-trusted-plugins=true`, um nó de um comando do Minecraft definido como true só conta se vier de um plugin que também tenha `session_op`. |
 | `persistence` | 4 | sim | Armazena dados persistentes e de sessão ao lado do mundo (D36). |
 | `messaging` | 5 | sim | Envia mensagens a outros plugins, define eventos de plugin e exporta e chama serviços. |
 | `virtual` | 6 | sim | Mostra aos jogadores objetos que só existem em pacotes e contêineres virtuais. |
@@ -175,7 +175,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `raw_packets` | 15 | não | Lê, altera e cancela os pacotes brutos enviados e recebidos pelos clientes, envia pacotes brutos e altera os handshakes. |
 | `auth` | 16 | não | Decide o login como provedor de autenticação, ou deixa um jogador entrar com outro nome ou UUID. |
 | `modded_clients` | 17 | não | Registra canais de payload personalizado e tarefas de configuração, envia payloads personalizados, remapeia IDs de registros por conexão, registra itens sem `base` que só clientes com mods exibem, registra blocos que aparecem de outra forma para clientes vanilla e registra entidades cujas dimensões diferem das do seu `template` vanilla. |
-| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Um plugin também precisa dela para dar aos jogadores os comandos de operadores de nível 3 e 4 com `player_set_permissions` onde `require-trusted-plugins=true`. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
+| `session_op` | 18 | não | Sobrescreve os níveis de operador dos jogadores conectados até a desconexão. Um plugin também precisa dela para dar aos jogadores os comandos do Minecraft com `player_set_permissions` onde `require-trusted-plugins=true`. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
 | `management_rpc` | 19 | não | Registra métodos na API JSON-RPC do servidor de gerenciamento. Os clientes os chamam com o segredo de gerenciamento. |
 | `moderation` | 20 | não | Lê, cria e remove condicionalmente banimentos de jogadores. |
 | `mine_as_player` | 21 | não | Solicita outras ações de mineração no modo sobrevivência depois que o jogador minera um bloco. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |

@@ -160,7 +160,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `events` | 0 | ja | Prenumerera på händelser och ändra deras utfall. |
 | `commands` | 1 | ja | Registrera kommandon och svara deras avsändare. |
 | `world_write` | 2 | ja | Ändra block, blockentiteter, entiteter och inventarier. |
-| `player_admin` | 3 | ja | Sparka ut och överföra spelare, ändra deras spelläge eller förmågor och ge dem behörigheter, även till alla Minecrafts kommandon, till exempel `/op`. |
+| `player_admin` | 3 | ja | Sparka ut och överföra spelare, ändra deras spelläge eller förmågor och ge dem behörigheter, även till alla Minecrafts kommandon, till exempel `/op`. Med `require-trusted-plugins=true` räknas en nod för ett av Minecrafts kommandon som satts till true bara om den kommer från en plugin som också har `session_op`. |
 | `persistence` | 4 | ja | Spara sparad data och sessionsdata bredvid världen (D36). |
 | `messaging` | 5 | ja | Skicka meddelanden till andra pluginer, definiera pluginhändelser, och exportera och anropa tjänster. |
 | `virtual` | 6 | ja | Visa objekt som bara finns i paket och virtuella behållare för spelare. |
@@ -175,7 +175,7 @@ En plugin begär behörigheter i `plugin.toml`. Som standard får den alla, utom
 | `raw_packets` | 15 | nej | Läsa, ändra och avbryta de råa paket som klienter skickar och får, skicka råa paket och ändra handskakningar. |
 | `auth` | 16 | nej | Avgöra inloggningar som autentiseringsleverantör, eller släppa in en spelare med ett annat namn eller UUID. |
 | `modded_clients` | 17 | nej | Registrera egna payload-kanaler och konfigurationsuppgifter, skicka egna payloads, mappa om register-id:n per anslutning, registrera föremål utan `base`, som bara en moddad klient visar, registrera block som en vanilla-klient skulle visas på ett annat sätt än servern har dem, och registrera entiteter vars mått skiljer sig från deras vanilla-`template`. |
-| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Behövs också för att ge spelare kommandona för operatörer på nivå 3 och 4 med `player_set_permissions` där `require-trusted-plugins=true`. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
+| `session_op` | 18 | nej | Åsidosätta inloggade spelares operatörsnivåer tills de kopplar från. Behövs också för att ge spelare Minecrafts kommandon med `player_set_permissions` där `require-trusted-plugins=true`. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
 | `management_rpc` | 19 | nej | Registrera metoder i hanteringsserverns JSON-RPC-API, som dess klienter anropar med hanteringshemligheten. |
 | `moderation` | 20 | nej | Läsa, skapa och villkorligt ta bort bannlysningar av spelare. |
 | `mine_as_player` | 21 | nej | Begära ytterligare brytningsåtgärder i överlevnad efter att en spelare brutit ett block. Med `require-trusted-plugins=true` krävs en uttrycklig tilldelning, även för betrodda pluginer. |
