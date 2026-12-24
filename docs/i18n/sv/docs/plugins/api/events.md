@@ -1409,7 +1409,7 @@ En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har
 
 ## entity_combust
 
-En mobb eller en spelare har fattat eld, innan det börjar brinna. Att avbryta ger tillbaka elden som fanns innan, oftast ingen.
+En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat eld, innan det börjar brinna. Att avbryta ger tillbaka elden som fanns innan, oftast ingen.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3369,7 +3369,7 @@ En mobb håller på att dö, om inte en Totem of Undying räddar den. Händelsen
 
 ## object_damage
 
-En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula eller en ändkristall, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar, rustningsställ och spelare utlöser `entity_damage`. Avbryts den skadas den inte.
+En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula, en ändkristall eller en shulkerprojektil, ska just skadas. Båtar och gruvvagnar utlöser `vehicle_damage`, det som hänger utlöser `hanging_break`, och mobbar och spelare utlöser `entity_damage`. Skada på ett rustningsställ utlöser inget av dem. Avbryts den skadas den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3381,7 +3381,7 @@ En entitet som inte lever, till exempel ett tappat föremål, en erfarenhetskula
 | `source` | [`handle:registry_entry`](README.md#handles) | nej | Skadetypen. |
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den som gjorde det. Valfritt. |
 | `direct` | [`handle:entity`](README.md#handles) | nej | Det som träffade, när det inte är `attacker`, till exempel pilen. Valfritt. |
-| `amount` | `f32` | ja | Skadan. En ändkristall försvinner hur stor den än är. |
+| `amount` | `f32` | ja | Skadan. En ändkristall eller en shulkerprojektil försvinner hur stor den än är. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## slime_pieces
@@ -3730,6 +3730,22 @@ Drakägget är på väg att dyka upp, när den första draken dör.
 | `pos` | `block_pos` | nej | Platsen. |
 | `was` | `u32` | nej | Blocktillstånds-ID:t vid körning som det har nu. |
 | `state` | `u32` | ja | Blocktillstånds-ID:t vid körning som det får. |
+
+## block_break_block
+
+Vatten som rinner in eller en kolv har sönder ett block, och det som blocket släpper är på väg att komma ut.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 294 | 1.23 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket som går sönder. |
+| `state` | `u32` | nej | Dess blocktillstånds-ID vid körning. |
+| `from` | `block_pos` | nej | Vattnet eller kolven som har sönder det. |
+| `items` | `list:item` | ja | Det som det släpper. |
 
 ## brew_mix
 

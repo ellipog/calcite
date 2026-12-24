@@ -880,6 +880,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_HEARS 291u
 #define CALCITE_V1_EVENT_LOCK_CHECK 292u
 #define CALCITE_V1_EVENT_EGG_FORM 293u
+#define CALCITE_V1_EVENT_BLOCK_BREAK_BLOCK 294u
 #define CALCITE_V1_EVENT_BREW_MIX 300u
 #define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
 #define CALCITE_V1_EVENT_BUNDLE_SELECT 320u
@@ -4831,15 +4832,19 @@ CALCITE_V1_IMPORT("chunk_layer") int32_t calcite_v1_chunk_layer(uint64_t ctx, ui
 CALCITE_V1_IMPORT("block_outline") int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Opens a world while the call waits, and makes it where there's none of that name. It's there for
  * the rest of the call. One that was opened before keeps the settings it was made with, whatever
- * is given now. Returns `conflict` where a world of that name is open, `io_error` where it can't
- * be made or read, with the reason in the log, and `wrong_phase` in the middle of other work with
- * the worlds, as in an event about a block that changes by itself. Native plugins, recordings and
- * replays get `unsupported`: `world_create` opens a world for those. (ID 591)
+ * is given now. A new one gets its spawn where vanilla would put a new world's, unless the plugin
+ * makes some of its terrain. Returns `conflict` where a world of that name is open, `io_error`
+ * where it can't be made or read, with the reason in the log, and `wrong_phase` in the middle of
+ * other work with the worlds, as in an event about a block that changes by itself. Native plugins,
+ * recordings and replays get `unsupported`: `world_create` opens a world for those. (ID 591)
  */
 CALCITE_V1_IMPORT("world_open") int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
-/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that.
- * Returns `conflict` where a player is in it, `denied` for a world of the server's own, `io_error`
- * where it can't be saved, and otherwise what `world_open` does. (ID 592)
+/* Closes a world that a plugin opened, while the call waits. Its handle is gone after that. What
+ * the call did before it goes first: players it sent to another world are out of it, and with
+ * `save` what it changed in there is saved too. Plugins hear of those players'
+ * `player_change_world` once the call is over. Returns `conflict` where a player is in it,
+ * `denied` for a world of the server's own, `io_error` where it can't be saved, and otherwise what
+ * `world_open` does. (ID 592)
  */
 CALCITE_V1_IMPORT("world_close") int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
 /* The next chunk that waits for this plugin, of a world it opened with `made`. A chunk worker

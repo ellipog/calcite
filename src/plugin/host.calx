@@ -989,14 +989,27 @@ pub interface LentChunks {
         return none
     }
     /// Opens the world `name` as `world_open` says, for the plugin `by`, and lends it to the call whose
-    /// bindings are `b`.
-    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings) -> AbiHandle ! i32 {
+    /// bindings are `b`. `why` gets the reason where it can't, for `last_error`.
+    fn open_world(self, name: Identifier, settings: List<u8>, by: String, b: mut Bindings, why: mut String) -> AbiHandle ! i32 {
         fail STATUS_UNSUPPORTED
     }
     /// Closes `world` as `world_close` says, for the plugin `by`, and takes it from the bindings `b`.
-    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings) -> i32 {
+    /// What the call did `before` it goes first.
+    fn close_world(self, world: AbiHandle, save: bool, by: String, b: mut Bindings, before: mut BeforeClosing) -> i32 {
         return STATUS_UNSUPPORTED
     }
+}
+
+/// What a call did before it closes a world that the server would only do as the call ends, though it has
+/// to go before that (CAL-2839): whom it sent elsewhere, what it asked of entities, and where the world is
+/// saved, what it set in there.
+pub struct BeforeClosing {
+    pub players: List<PlayerChange> = []
+    pub orders: List<EntityOrder> = []
+    pub blocks: List<BlockWrite> = []
+    pub worlds: List<WorldChange> = []
+    /// Whether the server did it, so nothing of it waits any more.
+    pub done: bool = false
 }
 
 /// What came of something a call in the server scope asked of the world as it is (CAL-2835).
@@ -4169,6 +4182,26 @@ impl CoreHost {
         return (lent, frame, by)
     }
 
+    // Why this server opens no worlds for this plugin's calls.
+    fn why_no_worlds(self) -> String {
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        let provided = if let b = s.value.bindings { b.world_opens != none } else { false }
+        unsafe { _ = s.into_ptr() }
+        if native { return String("a native plugin opens worlds with world_create") }
+        return String(if provided { "a storage provider keeps this server's worlds" } else { "this server has no world folder" })
+    }
+
+    // Gives `last_error` the reason `why` for the status this call returns, where there's one.
+    fn say_why(self, why: String) {
+        if why.is_empty() { return }
+        var s = unsafe { state_at(self.state) }
+        s.value.error.clear()
+        s.value.error.extend(why.to_bytes())
+        s.value.said = true
+        unsafe { _ = s.into_ptr() }
+    }
+
     // Gives the call the bindings `b`, which the server changed while it waited, and takes the wait,
     // from `wall` and `cpu` on, off its budgets.
     fn world_changed(self, b: Bindings, wall: u64, cpu: u64) {
@@ -4181,6 +4214,40 @@ impl CoreHost {
         }
         unsafe { _ = s.into_ptr() }
         self.kept_off(wall, cpu)
+    }
+
+    // What the call did that goes before it closes `world`. What it did to players only goes where nothing of
+    // it has to wait, as before an act.
+    fn before_closing(self, world: AbiHandle, save: bool, waits: bool) -> BeforeClosing {
+        var before = BeforeClosing {}
+        var s = unsafe { state_at(self.state) }
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            if not waits and e.value.service_players.is_empty() and e.value.players.all(|c| c.goes_early()) { before.players = e.value.players.copy() }
+            before.orders = e.value.entity_orders.filter(|o| not o.after)
+            if save {
+                before.blocks = e.value.blocks.filter(|w| w.world == world.raw)
+                for (raw, change) in e.value.world_changes { if raw == world.raw { before.worlds.push(change.copy()) } }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return before
+    }
+
+    // The server did what's in `before`, so it isn't done once more as the call ends.
+    fn went_before_closing(self, world: AbiHandle, before: BeforeClosing, online: Shared<List<OnlinePlayer>>?) {
+        var s = unsafe { state_at(self.state) }
+        if s.value.effects != 0 {
+            var e = s.value.changes()
+            if not before.players.is_empty() { e.value.players.clear() }
+            e.value.entity_orders.retain(|o| o.after)
+            e.value.blocks.retain(|w| w.world != world.raw)
+            e.value.world_changes.retain(|c| c.0 != world.raw)
+            if online != none { e.value.players_now = online.copy() }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
     }
 
     fn world_lifecycle_call(self, ctx: CtxToken, world: AbiHandle, op: u8) -> i32 {
@@ -5301,17 +5368,20 @@ impl CoreHost {
     }
 
     fn live_read(self, entity: u64, what: String, with: Tag, out: mut List<u8>) -> i32 {
-        let live = self.live() else return live_answer(self.look_mid_step(entity, what, with), mut out)
+        let seen = self.look_mid_step(entity, what, with)
+        if let LiveAnswer.Later = seen {} else { return live_answer(seen, mut out) }
+        let live = self.live() else return STATUS_WRONG_PHASE
         return live_answer(live.read(entity, what, with), mut out)
     }
 
-    // What `live_read` reads in a handler that a mob's turn or a hit asks, from the entities lent to it.
+    // What `live_read` reads in a handler that a mob's turn or a hit asks, from the entities lent to it: the
+    // world as it is has neither the mob nor its level's others then. `Later` in any other call.
     fn look_mid_step(self, entity: u64, what: String, with: Tag) -> LiveAnswer {
         let s = unsafe { state_at(self.state) }
         var lent: dyn LentRegionEntities? = none
         if not s.value.native {
             if let b = s.value.bindings {
-                if b.whole and b.subject == none and not b.serving and b.mob == none { lent = b.region_entities.copy() }
+                if b.in_level and b.whole and b.subject == none and not b.serving and b.mob == none { lent = b.region_entities.copy() }
             }
         }
         unsafe { _ = s.into_ptr() }
@@ -5330,13 +5400,12 @@ impl CoreHost {
             let native = unsafe { state_at(self.state) }
             let is_let = if let b = native.value.bindings { native.value.native and b.now != none and b.whole and b.subject == none and not b.serving and b.mob == none } else { false }
             unsafe { _ = native.into_ptr() }
-            if act.starts_with("get_") { return live_answer(self.look_mid_step(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
-            if not is_let { return STATUS_WRONG_PHASE }
+            if not is_let or act.starts_with("get_") { return STATUS_WRONG_PHASE }
             var asks_later = act == "explode"
             if let Tag.Compound(m) = with { if m.contains("after") { asks_later = true } }
             return self.act_waits(entity, dim, act, with, size, asks_later, mut out)
         }
-        if act.starts_with("get_") { return live_answer(live.read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with), mut out) }
+        if act.starts_with("get_") { return self.live_read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with, mut out) }
         var s = unsafe { state_at(self.state) }
         var draws: EntityDraws? = none
         var is_free = false
@@ -10468,6 +10537,11 @@ impl HostV1 for CoreHost {
             let Tag.Str(generator) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
             let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
             if fields.contains("flat") != (generator == "minecraft:flat") { return STATUS_BAD_ARGUMENT }
+            if fields.contains("biome") and (generator == "minecraft:flat" or generator == "minecraft:debug") { return STATUS_BAD_ARGUMENT }
+        }
+        if let given = fields.find(String("biome")) {
+            let Tag.Str(_) = given else return STATUS_BAD_ARGUMENT
+            if fields.contains("like") { return STATUS_BAD_ARGUMENT }
         }
         if let given = fields.find(String("flat")) { let Tag.Compound(_) = given else return STATUS_BAD_ARGUMENT }
         if let given = fields.find(String("structures")) { let Tag.Byte(_) = given else return STATUS_BAD_ARGUMENT }
@@ -10478,16 +10552,24 @@ impl HostV1 for CoreHost {
                 if u32.wrap(mask) & ~all != 0 { return STATUS_BAD_ARGUMENT }
             }
         }
-        let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
+        let (lent, frame, by) = match self.world_lent() {
+            ok(l) => l,
+            err(e) => {
+                if e == STATUS_UNSUPPORTED { self.say_why(self.why_no_worlds()) }
+                return e
+            },
+        }
         var held = frame
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
         var status = STATUS_OK
-        match lent.open_world(id, settings, by, mut held) {
+        var why = String()
+        match lent.open_world(id, settings, by, mut held, mut why) {
             ok(world) => out = world,
-            err(why) => status = why,
+            err(code) => status = code,
         }
         self.world_changed(held, wall, cpu)
+        if status != STATUS_OK { self.say_why(why) }
         return status
     }
 
@@ -10500,11 +10582,15 @@ impl HostV1 for CoreHost {
             return if world_slot(worlds.value, world) != none { STATUS_DENIED } else { status }
         }
         let (lent, frame, by) = match self.world_lent() { ok(l) => l, err(e) => return e }
+        var before = self.before_closing(world, save, frame.waiting_players != none)
         var held = frame
         let wall = call_begins_ns()
         let cpu = unsafe { cx_clock_thread_cpu_ns() }
-        let closed = lent.close_world(world, save, by, mut held)
+        let closed = lent.close_world(world, save, by, mut held, mut before)
+        let moved = before.done and not before.players.is_empty()
+        if moved { if let live = held.now.copy() { held.online = some(live.players()) } }
         self.world_changed(held, wall, cpu)
+        if before.done { self.went_before_closing(world, before, if moved { held.online.copy() } else { none }) }
         return closed
     }
 
