@@ -184,6 +184,7 @@ O plugin solicita capacidades em `plugin.toml`. Por padrão, recebe todas elas, 
 | `whole_world` | 28 | não | Alcança todos os jogadores, blocos e entidades do servidor a partir de qualquer chamada. Os eventos, comandos, tarefas, mensagens e resultados assíncronos do plugin rodam no escopo `server`, em uma única thread enquanto nenhuma região é processada. |
 | `hold_tick` | 30 | não | Levar até 5 segundos em um tick, como código escrito para o Paper pode, onde outro plugin seria interrompido no orçamento de tick. O servidor espera por ele, e o log diz quando isso aconteceu. Com `require-trusted-plugins=true`, precisa da concessão do operador ou de um plugin confiável. |
 | `data_folder` | 29 | não | Lê e grava a pasta que `data_folder` indica em `plugin.toml`, `plugins/<data_folder>/`, com chamadas que respondem na hora. Com `require-trusted-plugins=true`, precisa da autorização do operador ou de um plugin confiável. |
+| `tcp_listen` | 31 | não | Abrir portas TCP e aceitar as conexões que chegam, no que `listen` em `plugins/capabilities.toml` permite. Com `require-trusted-plugins=true`, requer concessão explícita, mesmo para plugins confiáveis. |
 
 ### Importações por capacidade {#imports-by-capability}
 
@@ -220,6 +221,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `whole_world` | `argument_look` |
 | `hold_tick` | `async_wait` |
 | `data_folder` | `data_folder_read`, `data_folder_write`, `data_folder_append`, `data_folder_stat`, `data_folder_list`, `data_folder_make`, `data_folder_remove`, `data_folder_rename`, `database_open`, `database_close`, `database_run`, `database_prepare`, `database_step`, `database_reset`, `database_set`, `database_columns`, `database_copy`, `database_result`, `data_folder_space`, `data_folder_set_modified` |
+| `tcp_listen` | `async_tcp_listen` |
 
 ## Exportações {#exports}
 

@@ -7,10 +7,15 @@ import jrt.big_integer.{held}
 import jrt.buffers
 import jrt.charsets.{byte_array, new_byte_array}
 import jrt.chars.{char_array}
-import jrt.classes.{DESKEY_SPEC, GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
+import jrt.classes.{DESKEY_SPEC, ECGEN_PARAMETER_SPEC, GCMPARAMETER_SPEC, IV_PARAMETER_SPEC, PBEKEY_SPEC, PKCS8_ENCODED_KEY_SPEC, RSAPRIVATE_KEY_SPEC, RSAPUBLIC_KEY_SPEC, SECRET_KEY_SPEC, SECURE_RANDOM, X509_ENCODED_KEY_SPEC}
+import jrt.curve_keys
+import jrt.curves
+import jrt.curves.{Curve}
 import jrt.hashes.{hash_named}
-import jrt.ids.{next_int_below}
+import jrt.ids
+import jrt.ids.{next_bytes, next_int_below}
 import jrt.security
+import jrt.tls
 import jrt.security_more
 import jrt.vm.{MESSAGE, Vm}
 import std.bigint.{BigInt}
@@ -29,7 +34,11 @@ fn main() {
     cipher_mistakes(mut vm)
     keys_from_passwords(mut vm)
     pairs(mut vm)
+    curve_numbers()
+    curve_pairs(mut vm)
+    encrypted_connections(mut vm)
     randoms(mut vm)
+    seeds_followed(mut vm)
     in_buffers(mut vm)!
     inside_keys(mut vm)!
     println("security: all passed")
@@ -143,6 +152,107 @@ fn told(vm: mut Vm, e: Thrown) -> String {
 
 fn t(vm: mut Vm, text: str) -> Ref {
     return vm.new_text(String(text))
+}
+
+fn number(text: str) -> BigInt {
+    return BigInt.parse_radix(text, 16)!
+}
+
+// The curves' own numbers, and RFC 6979's signatures of `sample`.
+fn curve_numbers() {
+    for (curve, order) in [
+        (Curve.P256, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+        (Curve.P384, "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+        (Curve.P521, "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"),
+    ] {
+        let n = number(order)
+        assert(curves.public_key(curve, n) == none, "as many steps as there are points lead nowhere")
+        // One step less is the start's other side, so the two are on the curve and have the same x.
+        let first = curves.public_key(curve, BigInt.from(1))!
+        let last = curves.public_key(curve, n - 1)!
+        assert(first.x == last.x and first.y != last.y, "and one less back to the start")
+        let written = curves.write_public(curve, last)
+        assert(curves.read_public(written) != none, "it's on the curve")
+    }
+    let key = number("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    let at = curves.public_key(Curve.P256, key)!
+    is(hex(at.x.to_bytes_be()), "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6", "the key's x")
+    is(hex(at.y.to_bytes_be()), "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", "and its y")
+    let once = number("a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60")
+    let sha = hash_named("SHA-256")!
+    let (r, s) = curves.sign(Curve.P256, key, sha, "sample".to_bytes(), once)!
+    is(hex(r.to_bytes_be()), "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", "r")
+    is(hex(s.to_bytes_be()), "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8", "s")
+    assert(curves.verify(Curve.P256, at, sha, "sample".to_bytes(), r, s), "it's good")
+    assert(not curves.verify(Curve.P256, at, sha, "sampler".to_bytes(), r, s), "not for something else")
+}
+
+fn curve_pairs(vm: mut Vm) {
+    let ec = t(mut vm, "EC")
+    let pairs_of = security.pairs_named(mut vm, ec)!
+    let spec = vm.new_object(ECGEN_PARAMETER_SPEC)
+    let odd = t(mut vm, "secp160r1")
+    curve_keys.spec_init(mut vm, spec, odd)!
+    let err(e) = curve_keys.generator_init_spec(mut vm, pairs_of, spec) else panic("Java has no such curve")
+    is(told(mut vm, e), "java.security.InvalidAlgorithmParameterException: Unknown curve name: secp160r1", "thrown")
+    let name = t(mut vm, "secp256r1")
+    curve_keys.spec_init(mut vm, spec, name)!
+    curve_keys.generator_init_spec(mut vm, pairs_of, spec)!
+    let pair = curve_keys.generate(mut vm, pairs_of)!
+    let (open_key, own_key) = (vm.peek_r(pair, 0), vm.peek_r(pair, 1))
+
+    // Both come back from their bytes.
+    let keys = security.keys_named(mut vm, ec)!
+    let open_spec = vm.new_object(X509_ENCODED_KEY_SPEC)
+    let open_bytes = curve_keys.get_encoded(mut vm, open_key)!
+    assert(byte_array(vm, open_bytes)!.len() == 91, "as long as Java's")
+    security.encoded_init(mut vm, open_spec, open_bytes)!
+    let same_open = curve_keys.factory_public(mut vm, keys, open_spec)!
+    assert(same_open != open_key and curve_keys.equals(vm, same_open, open_key)!, "the public key")
+    let secret_spec = vm.new_object(PKCS8_ENCODED_KEY_SPEC)
+    let secret_bytes = curve_keys.get_encoded(mut vm, own_key)!
+    security.encoded_init(mut vm, secret_spec, secret_bytes)!
+    let same_secret = curve_keys.factory_private(mut vm, keys, secret_spec)!
+    assert(curve_keys.equals(vm, same_secret, own_key)! and not curve_keys.equals(vm, own_key, open_key)!, "and the private one")
+
+    for (algorithm, len) in [("SHA256withECDSA", 0usize), ("SHA256withECDSAinP1363Format", 64), ("SHA512withECDSA", 0)] {
+        let asked = t(mut vm, algorithm)
+        let signer = security.signature_named(mut vm, asked)!
+        curve_keys.init_sign(mut vm, signer, same_secret)!
+        let message = new_byte_array(mut vm, "over there".to_bytes())
+        security.signature_update(mut vm, signer, message)!
+        let signature = curve_keys.sign(mut vm, signer)!
+        assert(len == 0 or byte_array(vm, signature)!.len() == len, "its two numbers")
+        curve_keys.init_verify(mut vm, signer, same_open)!
+        security.signature_update(mut vm, signer, message)!
+        assert(curve_keys.verify(mut vm, signer, signature)!, "{algorithm} is good")
+        security.signature_update(mut vm, signer, signature)!
+        assert(not curve_keys.verify(mut vm, signer, signature)!, "and not for something else")
+    }
+}
+
+// What an HTTP library sets up before it knows what it connects to.
+fn encrypted_connections(vm: mut Vm) {
+    let algorithm = tls.trust_algorithm(mut vm)
+    is(vm.text(algorithm)!, "PKIX", "Java's own")
+    let factory = tls.trust_factory(mut vm, algorithm)!
+    let err(early) = tls.trust_managers(mut vm, factory) else panic("it isn't set up")
+    is(told(mut vm, early), "java.lang.IllegalStateException: TrustManagerFactory is not initialized", "thrown")
+    tls.trust_init(mut vm, factory, NULL)!
+    let managers = tls.trust_managers(mut vm, factory)!
+    assert(vm.array_length(managers)! == 1, "one")
+    let name = t(mut vm, "TLS")
+    let context = tls.context(mut vm, name)!
+    tls.context_init(mut vm, context, NULL, managers, NULL)!
+    let sockets = tls.context_factory(mut vm, context)!
+    assert(sockets != NULL, "and what makes sockets")
+    let odd = t(mut vm, "ROT13")
+    let err(no_such) = tls.context(mut vm, odd) else panic("there's none")
+    is(told(mut vm, no_such), "java.security.NoSuchAlgorithmException: ROT13 SSLContext not available", "thrown")
+    let own_one = t(mut vm, "Default")
+    let ready = tls.context(mut vm, own_one)!
+    let err(late) = tls.context_init(mut vm, ready, NULL, NULL, NULL) else panic("it's set up")
+    is(told(mut vm, late), "java.security.KeyManagementException: Default SSLContext is initialized automatically", "thrown")
 }
 
 fn hashes_and_macs() {
@@ -517,4 +627,60 @@ fn randoms(vm: mut Vm) {
             assert(v >= 0 and v < bound, "nextInt({bound}) gave {v}")
         }
     }
+}
+
+fn seeded(vm: mut Vm, seeds: List<List<u8>>) -> Ref {
+    let name = t(mut vm, "SHA1PRNG")
+    let r = security.random_named(mut vm, name)!
+    for s in seeds {
+        let bytes = new_byte_array(mut vm, s)
+        security.random_set_seed(mut vm, r, bytes)!
+    }
+    return r
+}
+
+fn next_hex(vm: mut Vm, r: Ref, n: usize) -> String {
+    var empty: List<u8> = []
+    for _ in 0..n {
+        empty.push(0)
+    }
+    let out = new_byte_array(mut vm, empty)
+    next_bytes(mut vm, r, out)!
+    return hex(byte_array(vm, out)!)
+}
+
+/// The numbers that follow a seed. What each gives is from a running Java 25.
+fn seeds_followed(vm: mut Vm) {
+    let r = seeded(mut vm, [[1, 2, 3]])
+    is(next_hex(mut vm, r, 40), "3be22d31a643a2784ae78c537de15876c3d3e2979eca625fa1abdc035ff947e618aaae1fc12fd8b0", "40 bytes")
+    is(next_hex(mut vm, r, 5), "9a9b1862e0", "5 more")
+    is(next_hex(mut vm, r, 30), "bba5bda58d77f1453927d09730c6da75a2c2973bc031172e24afc2a47810", "30 more")
+    let more = new_byte_array(mut vm, [4, 5])
+    security.random_set_seed(mut vm, r, more)!
+    is(next_hex(mut vm, r, 30), "c38b923795de9462e60c50345ebcc33190c3b8008307078f055f8a537cd9", "with another seed added")
+    let two = seeded(mut vm, [[1, 2, 3], [4, 5]])
+    is(next_hex(mut vm, two, 30), "ec4fda56a042f118da3b86c993f853446cf70fc653ff57c4471783e9e8b4", "two seeds")
+    let empty = seeded(mut vm, [[]])
+    is(next_hex(mut vm, empty, 30), "be1bdec0aa74b4dcb079943e70528096cca985f80a0e17bb3ba928a79edc", "a seed of nothing")
+    let n = seeded(mut vm, [])
+    security.random_set_seed_long(mut vm, n, 42)!
+    assert(ids.next_int(mut vm, n)! == -720715128, "nextInt")
+    assert(ids.next_long(mut vm, n)! == -5111904237045218761, "nextLong")
+    assert(next_int_below(mut vm, n, 100)! == 20, "nextInt(100)")
+    assert(not ids.next_bool(mut vm, n)!, "nextBoolean")
+    assert(ids.next_double(mut vm, n)! == 0.7115807250411439, "nextDouble")
+    assert(ids.next_float(mut vm, n)! == 0.11912185f32, "nextFloat")
+    assert(ids.next_gaussian(mut vm, n)! == 1.1253400954795085, "nextGaussian")
+    assert(ids.next_int(mut vm, n)! == 300014565, "nextInt again")
+    // A key from a password.
+    let by = seeded(mut vm, ["pass".to_bytes()])
+    let aes = t(mut vm, "AES")
+    let generator = security.generator_named(mut vm, aes)!
+    security.generator_init_random(mut vm, generator, 128, by)!
+    let key = security.generator_key(mut vm, generator)!
+    is(hex(byte_array(vm, vm.peek_r(key, 1))!), "196bdede2ae4f84ca44c47d54d78478c", "an AES key")
+    is(next_hex(mut vm, by, 8), "7e2bd7b74d66a7a6", "and what comes after")
+    // Without a seed it has one of its own.
+    let (a, b) = (seeded(mut vm, []), seeded(mut vm, []))
+    assert(next_hex(mut vm, a, 20) != next_hex(mut vm, b, 20), "two without a seed")
 }

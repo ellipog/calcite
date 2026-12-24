@@ -258,7 +258,7 @@ Returns 0 on success.
 
 ## server_settings
 
-The settings the server runs with now, by their names in `server.properties`. A command or the management API may have changed one since the server started.
+The settings the server runs with now, by their names in `server.properties`. A command or the management API may have changed one since the server started. It has every setting vanilla knows but passwords, keys and the like.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

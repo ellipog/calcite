@@ -2,9 +2,10 @@ module tools.jar2calcite.flow
 
 import std.fs.{read}
 import std.zip.{Zip}
-import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, Element, Member, names_in, signature}
+import tools.jar2calcite.classfile.{ACC_ENUM, Annotation, ClassFile, Element, Member, names_in, signature}
 import tools.jar2calcite.ir.{CallKind, Kind, Op, Stmt, Val, kind_of, val_kind}
 import tools.jar2calcite.loaders.{shown_class}
+import tools.jar2calcite.made_names.{made_names}
 import tools.jar2calcite.program.{Program}
 
 // Which classes and texts get to where the plugin reflects. A plugin asks for a class or a method by
@@ -70,6 +71,8 @@ const MOST_BEHIND: usize = 8
 /// The most classes a name with something unknown in it can find, and how many are looked at for that.
 const MOST_BETWEEN: usize = 40
 const MOST_LIKE: usize = 400
+/// The most that a name nothing is known of can be, of those that are of the type it's looked for as.
+const MOST_OF_TYPE: usize = 200
 
 /// Where a node's values are from, if that's not one other node: nowhere yet, or more than one place.
 const NOTHING: i32 = -1
@@ -84,10 +87,14 @@ pub enum Asks {
     Beans
     /// Gson makes an object of the class from a text, or writes one.
     Reads, Writes
+    /// Jackson does either.
+    Mapped
     /// An object stream writes an object of the class.
     Saves
     /// All of an enum's constants, and one by its name.
     Constants, Constant
+    /// Bukkit registers a listener for an event by its class.
+    Hears
 }
 
 /// The calls of `Gson` and what goes with it.
@@ -95,6 +102,10 @@ pub const GSON: str = "com/google/gson/Gson"
 const TOKEN: str = "com/google/gson/reflect/TypeToken"
 /// Guava has one of its own, which works the same.
 const GUAVA_TOKEN: str = "com/google/common/reflect/TypeToken"
+
+/// Jackson's classes that are given what's read or written. Plugins bring it along and give it a name of their own, so
+/// it's known by how that ends.
+const MAPPERS: [str; 4] = ["/databind/ObjectMapper", "/databind/ObjectReader", "/databind/ObjectWriter", "/databind/type/TypeFactory"]
 
 /// Whether a class is a `TypeToken` or extends one.
 pub fn is_token(p: Program, class: i32) -> bool {
@@ -118,6 +129,25 @@ struct Asker {
     file: usize
     /// Whether it's only looked for where the code's own class finds it, and not by a loader it's given.
     by_itself: bool
+    /// The function that does, if it's one of the plugin's.
+    function: usize?
+}
+
+/// The classes in the packages that some code knows of which goes over its jar.
+struct Walked {
+    loader: i32
+    /// The class files with that code, and those that call it.
+    who: Set<usize>
+    packages: Set<String> = Set()
+    classes: List<i32> = []
+}
+
+/// A name that can be that of any class something found in a jar, and where that class goes.
+struct Wanted {
+    who: String
+    name: Value
+    to: usize
+    asker: Asker
 }
 
 enum Piece {
@@ -285,6 +315,8 @@ pub struct Flow {
     /// plugin's own classes of them.
     held: usize = 0
     tokens: usize = 0
+    /// The classes that are one of `MAPPERS`.
+    mappers: List<i32> = []
     /// The objects of Minecraft's that a method or a field by its name can give.
     got: usize = 0
     pub sites: List<Site> = []
@@ -296,13 +328,19 @@ pub struct Flow {
     asked_at: Map<usize, Asker> = Map()
     /// `classes_behind`'s answers, by its class.
     behind: Map<i32, List<i32>> = Map()
-    /// The class file whose code is being read.
+    /// The class file whose code is being read, and which function of it.
     file: usize = 0
+    function: usize? = none
     /// The classes whose names are texts in the code, once something looks for one by a name that isn't
     /// known, by the loader that looks.
     named: Map<i32, List<i32>> = Map()
-    /// Whether something goes over what's in a jar, as a plugin does that finds its own classes that way.
-    goes_over_jars: bool = false
+    /// The class files with code that goes over what's in a jar, as a plugin does that finds its own classes that
+    /// way. Then what each of those that look for such classes finds, what they look for, and which classes each file
+    /// names.
+    walkers: Set<usize> = Set()
+    walked: SortedMap<String, Walked> = SortedMap()
+    wanted_from_jars: List<Wanted> = []
+    names_of: List<Set<String>> = []
     /// Where that is, and whether that's in a library. Then the names that can't be told to be there or
     /// not, with where they're looked for.
     pub by_unknown_name: SortedMap<String, bool> = SortedMap()
@@ -490,6 +528,11 @@ pub fn follow(p: mut Program, server: Names) -> Flow {
     f.held = f.node()
     f.tokens = f.node()
     f.got = f.node()
+    for (name, id) in p.class_ids {
+        if name.contains("/databind/") and MAPPERS.any(|m| name.ends_with(m)) {
+            f.mappers.push(id)
+        }
+    }
     f.read_kept(p)
     f.read_tokens(p)
     for i in 0..p.functions.len() {
@@ -1022,6 +1065,7 @@ impl Flow {
         let file = p.functions[i].class
         let method = p.functions[i].method
         self.file = file
+        self.function = some(i)
         let where_at = "{p.files[file].name}.{p.files[file].methods[method].name}"
         let gives = result_of(p.files[file].methods[method].desc)
         for (b, block) in p.functions[i].body.blocks.enumerate() {
@@ -1081,6 +1125,12 @@ impl Flow {
             ClassOf(of) => {
                 if let id = p.class_ids.get(of) {
                     self.add(to, Value.Class(id))
+                }
+            },
+            // One made of characters or bytes, such as those of a file. Of another text it's as good as unknown too.
+            New(of) => {
+                if of == "java/lang/String" {
+                    self.add(to, Value.AnyText)
                 }
             },
             NewArray(of, count) => {
@@ -1333,6 +1383,7 @@ impl Flow {
             }
             given.push(at)
         }
+        self.read_mapped(p, i, m, args, given, where_at)
         if self.read_saved(p, i, m, args, given, where_at) or self.read_gson(p, i, m, args, given, to, where_at) or self.read_known(p, m, given, to, where_at) or not self.link_call(p, how, m, given, to) {
             return
         }
@@ -1435,6 +1486,37 @@ impl Flow {
         return made
     }
 
+    // Jackson, which goes over the properties of the classes it's given and of what's in them.
+    fn read_mapped(mut self, p: Program, i: usize, m: Member, args: List<Val>, given: List<usize?>, where_at: String) {
+        if self.mappers.is_empty() or p.files[self.file].name.contains("/databind/") {
+            return
+        }
+        let owner = p.class_ids.get(m.owner) else return
+        let ok(sig) = signature(m.desc) else return
+        if not self.mappers.any(|c| p.is_a(owner, c)) {
+            return
+        }
+        let extra = args.len() - sig.params.len()
+        for (n, t) in sig.params.enumerate() {
+            let v = args[n + extra]
+            var at = given[n + extra]
+            if t == "Ljava/lang/Object;" {
+                at = some(self.written_there(p, i, v, given[n + extra]))
+            } else if t.ends_with("/type/TypeReference;") {
+                let made = self.node()
+                for one in self.object_values(p, i, v) {
+                    if let Exact(c) = one {
+                        self.add(made, Value.Class(c))
+                    }
+                }
+                at = some(made)
+            } else if holds(t) != Holds.Classes {
+                continue
+            }
+            self.site(Asks.Mapped, at, none, none, where_at)
+        }
+    }
+
     // Gson, which goes over the fields of the classes it's given and of what's in them. What isn't
     // known here is left to `read_known`.
     fn read_gson(mut self, p: Program, i: usize, m: Member, args: List<Val>, given: List<usize?>, to: usize, where_at: String) -> bool {
@@ -1476,19 +1558,26 @@ impl Flow {
         return false
     }
 
-    // The place of the class that a `MethodType` the function made gives, or none for another object.
+    // The place of the class that a `MethodType` gives, which the function made or found in a field that a
+    // class puts one in as it's made ready. None for any other object.
     fn type_given(mut self, p: Program, i: usize, v: Val) -> usize? {
         var at = v
+        var here = i
         for _ in 0..8 {
             if let Local(_, _) = at {
-                let from = only_value(p, i, at) else return none
+                let from = only_value(p, here, at) else return none
                 at = from
             } else if let Temp(t, _) = at {
-                let op = self.defs[usize.wrap(t)].copy() else return none
+                let op = op_giving(p, here, t) else return none
                 match op {
                     Copy(x) => at = x,
+                    GetStatic(m) => {
+                        let (from, value) = only_put(p, m) else return none
+                        here = from
+                        at = value
+                    },
                     Call(_, m, args) => {
-                        return if m.owner == "java/lang/invoke/MethodType" and m.name == "methodType" { self.place(p, i, args[0]) } else { none }
+                        return if m.owner == "java/lang/invoke/MethodType" and m.name == "methodType" { self.place(p, here, args[0]) } else { none }
                     },
                     _ => return none,
                 }
@@ -1750,6 +1839,7 @@ impl Flow {
             if let Plugin(file) = p.classes[maker].origin {
                 self.file = file
             }
+            self.function = none
             let to = self.node()
             let held = self.held
             self.edge_for(to, library, Lets.NoTexts)
@@ -1790,11 +1880,17 @@ impl Flow {
             self.calls.insert("Field.set")
         }
         if (m.owner.starts_with("java/util/zip/") or m.owner.starts_with("java/util/jar/")) and (m.name == "entries" or m.name == "stream" or m.name == "getNextEntry" or m.name == "getNextJarEntry") {
-            self.goes_over_jars = true
+            self.walkers.insert(self.file)
         }
-        if (m.name == "loadClass" or m.name == "findClass") and m.desc.starts_with("(Ljava/lang/String;") and m.desc.ends_with(")Ljava/lang/Class;") and not p.is_plugin(m.owner) {
-            self.asks_name(second, to, where_at, false)
-            return true
+        if (m.name == "loadClass" or m.name == "findClass") and m.desc.starts_with("(Ljava/lang/String;") and m.desc.ends_with(")Ljava/lang/Class;") {
+            if not p.is_plugin(m.owner) {
+                self.asks_name(second, to, where_at, false)
+                return true
+            }
+            // A loader of the plugin's own. Its method may do something first, so that's followed too.
+            if p.is_loader(m.owner) {
+                self.asks_name(second, to, where_at, false)
+            }
         }
         if reflects and (m.name == "getDeclaringClass" or m.name == "getDeclaringRecord" or m.name == "getGenericDeclaration") {
             let owners = self.owners
@@ -1888,6 +1984,11 @@ impl Flow {
                     self.site(Asks.Constant, first, none, none, where_at)
                 }
             },
+            "org/bukkit/plugin/PluginManager" => {
+                if m.name == "registerEvent" {
+                    self.site(Asks.Hears, second, none, none, where_at)
+                }
+            },
             "java/beans/Introspector" => {
                 if m.name == "getBeanInfo" {
                     self.site(Asks.Beans, first, none, none, where_at)
@@ -1965,7 +2066,7 @@ impl Flow {
         // The step has no place for where it is, so a node between has it.
         let made = self.node()
         self.edge(at, made)
-        self.asked_at.insert(made, Asker { where_at: where_at.copy(), file: self.file, by_itself: by_itself })
+        self.asked_at.insert(made, Asker { where_at: where_at.copy(), file: self.file, by_itself: by_itself, function: self.function })
         self.step(Does.ToClass, [made], to)
     }
 
@@ -2069,7 +2170,7 @@ impl Flow {
     }
 
     // Marks the nodes that matter: what gets to where the plugin reflects or finds a class.
-    fn find_needs(mut self) {
+    fn find_needs(mut self, p: Program) {
         var needs: List<u8> = [0; self.set_of.len()]
         // The edges into each node, one after the other.
         var into: List<i32> = [-1; self.set_of.len()]
@@ -2123,6 +2224,17 @@ impl Flow {
         // Finding a class sets it up, whatever's done with it.
         for (n, _) in self.asked_at {
             waiting.push((n, FOR_TEXTS))
+        }
+        // What goes over a jar can be given the package to look for, by code that got it from somewhere else.
+        for (i, f) in p.functions.enumerate() {
+            if not self.walkers.contains(f.class) {
+                continue
+            }
+            for n in 0..f.body.params.len() {
+                if let at = self.param(p, i, n) {
+                    waiting.push((at, FOR_TEXTS))
+                }
+            }
         }
         while let (n, bits) = waiting.pop() {
             let fresh = bits & ~needs[n]
@@ -2310,7 +2422,7 @@ impl Flow {
     }
 
     fn run(mut self, p: mut Program, server: Names) {
-        self.find_needs()
+        self.find_needs(p)
         self.join_nodes()
         loop {
             if let rank = self.waiting.pop() {
@@ -2319,7 +2431,7 @@ impl Flow {
             } else if let s = self.joins_waiting.pop() {
                 self.is_join_waiting.remove(s)
                 self.put_together(s)
-            } else {
+            } else if not self.look_again(mut p) {
                 break
             }
         }
@@ -2755,17 +2867,22 @@ impl Flow {
                     }
                     return
                 }
-                // Too many to have them all, so it's those that are in the code by name.
-                for id in self.classes_in_texts(mut p, loader) {
-                    let name = shown_class(p.classes[usize.wrap(id)].name)
-                    if name.len() >= a.len() + b.len() and name.starts_with(a) and name.ends_with(b) {
-                        self.found(mut p, id, to, asker)
+                if let made = made_names(p, asker.file) {
+                    for name in made {
+                        if let id = p.class_for(loader, name) {
+                            self.found(mut p, id, to, asker)
+                        }
                     }
+                    return
                 }
+                // Too many to have them all, so it's those that are in the code by name.
+                self.find_in_texts(mut p, loader, Value.Between(a, b), to, asker)
             },
             AnyText => {
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
-                for id in self.classes_in_texts(mut p, loader) {
+                self.find_in_texts(mut p, loader, Value.AnyText, to, asker)
+                for id in made_as(p, asker) {
+                    p.reflected.written.insert(id, true)
                     self.found(mut p, id, to, asker)
                 }
             },
@@ -2798,8 +2915,62 @@ impl Flow {
     }
 
     // A name that isn't known can be any text in the code that's a class of the plugins' or of the
-    // libraries they came with.
-    fn classes_in_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
+    // libraries they came with, or one that the code asking found in a jar.
+    fn find_in_texts(mut self, p: mut Program, loader: i32, name: Value, to: usize, asker: Asker) {
+        let by_texts = self.classes_by_texts(mut p, loader)
+        self.find_each(mut p, by_texts, name, to, asker)
+        if self.walkers.is_empty() {
+            return
+        }
+        let who = "{loader} {outermost(p.files[asker.file].name)}"
+        if not self.walked.contains(who) {
+            self.walked.insert(who.copy(), Walked { loader: loader, who: self.goes_over_with(p, asker.file) })
+            _ = self.walk(mut p, who)
+        }
+        let in_jars = self.walked[who].classes.copy()
+        self.find_each(mut p, in_jars, name, to, asker)
+        self.wanted_from_jars.push(Wanted { who: who, name: name.copy(), to: to, asker: asker.copy() })
+    }
+
+    // Those of `all` that a name can be.
+    fn find_each(mut self, p: mut Program, all: List<i32>, name: Value, to: usize, asker: Asker) {
+        for id in all {
+            if let Between(a, b) = name {
+                let shown = shown_class(p.classes[usize.wrap(id)].name)
+                if shown.len() < a.len() + b.len() or not shown.starts_with(a) or not shown.ends_with(b) {
+                    continue
+                }
+            }
+            self.found(mut p, id, to, asker)
+        }
+    }
+
+    // Once every value is where it goes: whether the code that goes over a jar turned out to know of more packages
+    // than when something first asked, with more classes in them.
+    fn look_again(mut self, p: mut Program) -> bool {
+        var all: List<String> = []
+        for (who, _) in self.walked {
+            all.push(who.copy())
+        }
+        var more = Map<String, List<i32>>()
+        for who in all {
+            let new = self.walk(mut p, who)
+            if not new.is_empty() {
+                more.insert(who.copy(), new)
+            }
+        }
+        if more.is_empty() {
+            return false
+        }
+        for w in self.wanted_from_jars.copy() {
+            if let new = more.find(w.who) {
+                self.find_each(mut p, new.copy(), w.name, w.to, w.asker)
+            }
+        }
+        return true
+    }
+
+    fn classes_by_texts(mut self, p: mut Program, loader: i32) -> List<i32> {
         if let had = self.named.find(loader) {
             return had.copy()
         }
@@ -2825,40 +2996,85 @@ impl Flow {
                 out.push(id)
             }
         }
-        if self.goes_over_jars {
-            for id in self.classes_in_packages(mut p, loader) {
-                if not out.contains(id) {
-                    out.push(id)
-                }
-            }
-        }
         self.named.insert(loader, out.copy())
         return out
     }
 
     // The plugins' own classes in the packages that are in the code by name, and in those below them: what a
-    // plugin finds that goes over its jar for the commands or the listeners in one, and then looks for each.
-    fn classes_in_packages(self, p: mut Program, loader: i32) -> List<i32> {
+    // plugin finds that goes over its jar for the commands or the listeners in one, and then looks for each. That
+    // code is what has to know of the package, or what calls it: many plugins have a library in them that goes over
+    // some jar, and another that looks for a class by a name of its own.
+    //
+    // Gives those that `who` didn't have yet.
+    fn walk(mut self, p: mut Program, who: String) -> List<i32> {
+        var out: List<i32> = []
+        let files = self.walked[who].who.copy()
+        if files.is_empty() {
+            return out
+        }
         var packages = Set<String>()
-        for text in self.texts {
-            if let name = as_package(text) {
-                packages.insert(name)
+        for (i, f) in p.functions.enumerate() {
+            if not files.contains(f.class) {
+                continue
+            }
+            // Such as that of `getClass().getPackage()`, or one it's given.
+            for n in self.base[i]..self.results[i] + 1 {
+                for v in self.at(n) {
+                    if let Text(text) = v {
+                        if let name = as_package(text) {
+                            packages.insert(name)
+                        }
+                    }
+                }
             }
         }
-        // Such as that of `getClass().getPackage()`.
-        for v in self.values {
-            if let Text(text) = v {
+        for k in files {
+            for c in p.files[k].consts.value {
+                let Text(at) = c else continue
+                let Utf8(text) = p.files[k].consts.value[at] else continue
                 if let name = as_package(text) {
                     packages.insert(name)
                 }
             }
         }
-        var out: List<i32> = []
+        if packages.len() == self.walked[who].packages.len() {
+            return out
+        }
         for name in p.world.names_in(packages) {
-            let id = p.class_for(loader, name) else continue
+            let id = p.class_for(self.walked[who].loader, name) else continue
             let Plugin(k) = p.classes[usize.wrap(id)].origin else continue
-            if not p.is_librarys(k) {
+            if not p.is_librarys(k) and not self.walked[who].classes.contains(id) {
                 out.push(id)
+            }
+        }
+        self.walked[who].packages = packages
+        self.walked[who].classes.extend(out.copy())
+        return out
+    }
+
+    // The class files that have to do with it if the code in `file` looks for the classes something found in a jar:
+    // that and what goes over the jar, and those that call either. The two are one class, or in one package, or one
+    // calls the other, or something calls both. Nothing if it's none of these.
+    fn goes_over_with(mut self, p: Program, file: usize) -> Set<usize> {
+        if self.names_of.is_empty() {
+            self.names_of = p.files.map(|f| classes_named(f))
+        }
+        let asks = outermost(p.files[file].name)
+        var both: List<String> = []
+        for w in self.walkers {
+            let walks = outermost(p.files[w].name)
+            let is_one = walks == asks or package_of(walks) == package_of(asks) or self.names_of[w].contains(asks) or self.names_of[file].contains(walks)
+            if is_one or self.names_of.any(|n| n.contains(asks) and n.contains(walks)) {
+                both.extend([asks.copy(), walks])
+            }
+        }
+        var out = Set<usize>()
+        if both.is_empty() {
+            return out
+        }
+        for (k, named) in self.names_of.enumerate() {
+            if both.contains(outermost(p.files[k].name)) or both.any(|n| named.contains(n)) {
+                out.insert(k)
             }
         }
         return out
@@ -2985,6 +3201,39 @@ fn add_type(name: String, inside: usize, out: mut List<String>) {
 }
 
 // The library's classes that are behind one of its interfaces, or none if that isn't known.
+// The classes a name can be of that was written down as the plugin ran, such as in a file it keeps, and is read
+// again: those it makes objects of, of the types that the method that looks for it takes them as.
+fn made_as(p: Program, asker: Asker) -> List<i32> {
+    let i = asker.function else return []
+    var types: List<i32> = []
+    for b in p.functions[i].body.blocks {
+        for s in b.stmts {
+            let name = match s.op {
+                Cast(t, _) => t.copy(),
+                IsA(t, _) => t.copy(),
+                _ => continue,
+            }
+            if p.is_plugin(name) {
+                if let t = p.class_ids.get(name) {
+                    types.push(t)
+                }
+            }
+        }
+    }
+    var out: List<i32> = []
+    if types.is_empty() {
+        return out
+    }
+    for (c, class) in p.classes.enumerate() {
+        if class.made and types.any(|t| class.above.contains(t)) {
+            if let Plugin(_) = class.origin {
+                out.push(i32.wrap(c))
+            }
+        }
+    }
+    return if out.len() > MOST_OF_TYPE { [] } else { out }
+}
+
 fn classes_behind(p: Program, c: i32) -> List<i32> {
     var all: List<i32> = []
     for (i, x) in p.classes.enumerate() {
@@ -3040,6 +3289,42 @@ fn class_in(desc: String) -> String {
     return if kind_of(desc) == Kind.R { desc.copy() } else { "java/lang/Object" }
 }
 
+// What gives a function's value `t`.
+fn op_giving(p: Program, i: usize, t: i32) -> Op? {
+    for b in p.functions[i].body.blocks {
+        for s in b.stmts {
+            if s.dst == t {
+                return some(s.op.copy())
+            }
+        }
+    }
+    return none
+}
+
+// The one value a static field is given as its class is made ready, with the function that gives it, or none
+// if there's none or more than one.
+fn only_put(p: Program, m: Member) -> (usize, Val)? {
+    var found: (usize, Val)? = none
+    for (i, f) in p.functions.enumerate() {
+        if p.files[f.class].name != m.owner or p.files[f.class].methods[f.method].name != "<clinit>" {
+            continue
+        }
+        for b in f.body.blocks {
+            for s in b.stmts {
+                if let PutStatic(to, v) = s.op {
+                    if to.name == m.name and to.owner == m.owner {
+                        if found != none {
+                            return none
+                        }
+                        found = some((i, v))
+                    }
+                }
+            }
+        }
+    }
+    return found
+}
+
 // The one value a local is given, or none if it's a parameter or has more than one.
 fn only_value(p: Program, i: usize, v: Val) -> Val? {
     let Local(n, _) = v else return none
@@ -3060,6 +3345,27 @@ fn only_value(p: Program, i: usize, v: Val) -> Val? {
         }
     }
     return found
+}
+
+// The class at the top of a file, which others are in.
+fn outermost(name: String) -> String {
+    let at = (name.find_last("/") ?? 0) + 1
+    return if let end = name[at..].find("$") { name[..at + end].copy() } else { name.copy() }
+}
+
+fn package_of(name: String) -> String {
+    return name[..name.find_last("/") ?? 0].copy()
+}
+
+// The classes whose names are in a class's file, by those at the top of their own.
+fn classes_named(f: ClassFile) -> Set<String> {
+    var out = Set<String>()
+    for c in f.consts.value {
+        let Class(at) = c else continue
+        let Utf8(name) = f.consts.value[at] else continue
+        out.insert(outermost(name))
+    }
+    return out
 }
 
 // The package a text can be, `my.plugin.commands` or `my/plugin/commands/`, as Java has it. One without
