@@ -1454,6 +1454,7 @@ En spelare ska just klippa en mobb. Att avbryta låter mobben och saxen vara som
 | `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
 | `item` | `item` | nej | Saxen. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller den. |
+| `items` | `list:item` | ja | Det som klipps av. |
 
 ## player_bed
 
@@ -3744,7 +3745,7 @@ Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fic
 | `pos` | `block_pos` | nej | Bryggstället. |
 | `mix` | `str` | nej | Blandningens ID. Låt andra plugins blandningar vara. |
 | `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
-| `item` | `item` | nej | Stapeln. |
+| `item` | `item` | nej | Stapeln. Den saknas för en plats utan flaska, som en bryggning som blir klar också fyller om blandningen tar den. Valfritt. |
 | `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |
 
 ## custom_click
@@ -3979,7 +3980,7 @@ En spelare öppnade eller stängde en receptbok, eller ändrade om den bara visa
 
 ## compost
 
-Ett föremål är på väg in i en kompost, från en spelare, en bybo eller en tratt. Att avbryta låter föremålet och komposten vara. Det som kommer från en tratt kan inte avbrytas, för då har föremålet redan lämnat den.
+Ett föremål är på väg in i en kompost, från en spelare eller en tratt. Att avbryta låter föremålet och komposten vara. Det som kommer från en tratt kan inte avbrytas, för då har föremålet redan lämnat den. Det en bonde lägger i meddelas inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3991,5 +3992,20 @@ Ett föremål är på väg in i en kompost, från en spelare, en bybo eller en t
 | `pos` | `block_pos` | nej | Komposten. |
 | `item` | `item` | nej | Föremålet. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren det kommer från. Valfritt. |
-| `entity` | [`handle:entity`](README.md#handles) | nej | Bybon det kommer från. Valfritt. |
 | `levels` | `i32` | ja | Hur många lager det lägger till. Med 0 försvinner föremålet, och komposten förblir som den är. |
+
+## dispenser_shear
+
+En dispenser ska just klippa en mobb framför sig. Att avbryta låter mobben och saxen vara som de är.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 335 | 1.23 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Dispensern. |
+| `item` | `item` | nej | Saxen. |
+| `items` | `list:item` | ja | Det som klipps av. |
