@@ -118,3 +118,17 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 | `line` | `str` | コマンド。先頭の `/` は含みません。 |
 
 成功時は 0 を返します。
+
+## command_names
+
+サーバー自身のものとプラグインのもの、すべてのコマンドの名前。プラグインのコマンドは、`shop:balance` のように名前空間を付けた形でも含まれます。この呼び出しで追加したコマンドも含まれます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.21 | region, global, net, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 文字列の NBT リスト。`/` は付きません。

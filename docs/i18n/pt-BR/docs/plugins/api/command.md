@@ -118,3 +118,17 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 | `line` | `str` | O comando, sem a `/`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## command_names
+
+Os nomes de todos os comandos que existem, os do servidor e os dos plugins. Os de um plugin aparecem também depois do seu namespace, como `shop:balance`. Um comando que esta chamada adicionou está entre eles.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.21 | region, global, net, server | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Uma lista NBT de strings, sem `/`.

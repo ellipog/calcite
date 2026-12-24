@@ -11715,6 +11715,8 @@ pub struct Network {
     // What `publish_facts` last told of (CAL-2839).
     facts_told: (u64, u64, bool, i32, (usize, usize))? = none
     settings_told: ([i32; 11], u32, u64)? = none
+    // What the server's own commands are called, once plugins have been told.
+    names_told: Shared<List<String>>? = none
     // The players' lists as plugins read them, and the lists' revision they were written at.
     lists_told: List<Shared<List<u8>>> = List<Shared<List<u8>>>()
     lists_revision: u64 = 0
@@ -16546,11 +16548,24 @@ impl Network {
         self.flush_effect_writes()
     }
 
+    // The commands plugins asked for till now, run before `leaving` is saved and gone, as a handler of
+    // `player_quit` may run one that's about them, `clear` or a ban (CAL-2835).
+    fn run_quit_commands(mut self, leaving: u64) {
+        let between = not self.in_tick_now() and not self.in_task_now()
+        let commands = if let d = mut self.driver.value { d.host.take_console_commands() } else { [] }
+        if between and not commands.is_empty() { self.task_begun() }
+        for line in commands { self.run_console_input(line.copy()) }
+        if between and not commands.is_empty() { self.task_ended() }
+        let typed = if let d = mut self.driver.value { d.host.take_typed_commands() } else { [] }
+        for t in typed { self.run_as_player(t, some(leaving)) }
+        self.flush_effect_writes()
+    }
+
     // A command a plugin runs as a player (`player_run_command`), unless they're gone by now. They have
     // what they had as the plugin asked: one that gives a player a permission or an operator's rights for
     // one command has taken them back by now (D2592).
-    fn run_as_player(mut self, typed: TypedLine) {
-        let slot = self.plugin_slot(typed.player) else return
+    fn run_as_player(mut self, typed: TypedLine, leaving: u64? = none) {
+        let slot = self.plugin_slot(typed.player, leaving) else return
         let input = if typed.line.starts_with("/") { typed.line[1..].copy() } else { typed.line.copy() }
         self.task_begun()
         // What they may run is worked out from these, so they come before anything looks at the line.
@@ -35987,6 +36002,8 @@ impl Network {
         fields.insert(String("address"), Tag.Str(con.ip.copy()))
         fields.insert(String("transferred"), Tag.Byte(if con.transferred { 1i8 } else { 0i8 }))
         fields.insert(String("reason"), given.to_nbt())
+        // Whether they're an operator may have changed since plugins were last told.
+        self.publish_facts()
         // They aren't online yet, but their handle gives their name and UUID meanwhile.
         if let d = mut self.driver.value {
             let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
@@ -38330,7 +38347,9 @@ impl Network {
         for d in 0..self.world.dims.len() {
             if not self.world.dims[d].inactive { worlds.push(self.own_world(d)) }
         }
-        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy() }
+        let names = self.names_told.copy() ?? Shared(root_names(full_tree_for(self.world_features())))
+        self.names_told = some(names.copy())
+        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), commands: names, ops: self.access.op_levels(), worlds: worlds, settings: shown, lists: self.lists_told.copy() }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 
@@ -40933,9 +40952,19 @@ impl Network {
         }
         self.give_back_draws(drawn)
         if event == EVENT_PLAYER_QUIT {
+            // A command a handler ran finds what the handlers did before it, and the player still
+            // here, for the plugins too (CAL-2835).
+            let commands = if let d = self.driver.value { d.host.commands_waiting() } else { false }
+            if commands {
+                self.queue_plugin_writes()
+                self.apply_player_changes(pending, slots, some(leaving))
+                self.drain_between()
+                pending.clear()
+                self.run_quit_commands(leaving)
+            }
             if let d = mut self.driver.value {
                 let writes = d.host.finish_quit(view, id, leaving)
-                changed = writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
+                changed = commands or writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
             }
         } else {
             // Hide the handle again, retaining its records until the actual quit.
@@ -168571,7 +168600,6 @@ impl Network {
         }
         let p = profile else return fresh
         _ = self.choices.remove(p.id.to_string())
-        let d = con.player.dim
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
         let board_before = self.world.scoreboard.stamp()
@@ -168591,6 +168619,8 @@ impl Network {
             self.stop_sleep_in_bed(mut con, true, false)
             fresh = false
         }
+        // A plugin or its command may just have sent them to another world.
+        let d = con.player.dim
         // Then their `LEAVE_GAME`, and they're saved, as `PlayerList.remove` saves them; where the
         // server's stopping, which saved them as it told them, their statistics again, which then
         // hold it, as vanilla saves them a second time as each player it told goes (CAL-164).
@@ -175193,6 +175223,11 @@ fn plugin_slot_of(n: usize) -> i32 {
     if n >= 9 and n < 36 { return i32.wrap(n) }
     if n >= 5 and n <= 8 { return 44 - i32.wrap(n) }
     return if n == 45 { 40 } else { -1 }
+}
+
+// What the commands of `all` are called.
+fn root_names(all: Tree) -> List<String> {
+    return all.nodes[0].children.map(|c| all.nodes[c].name.copy())
 }
 
 // What an item entity saves but for its stack.

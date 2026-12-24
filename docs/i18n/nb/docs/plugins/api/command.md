@@ -118,3 +118,17 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 | `line` | `str` | Kommandoen uten `/`. |
 
 Returnerer 0 når kallet lykkes.
+
+## command_names
+
+Navnene på alle kommandoer som finnes, serverens egne og pluginenes. En plugins kommando er også med etter navnerommet sitt, som `shop:balance`. En kommando dette kallet har lagt til, er med.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 317 | 1.21 | region, global, net, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-liste med strenger, uten `/`.
