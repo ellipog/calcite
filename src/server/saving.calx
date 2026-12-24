@@ -142,7 +142,8 @@ impl TakesChunks for SaverChunks {
 // What the saver's handed: a start's `level.dat`; a save, with the tick it was handed on; the journal to open; a
 // snapshot for the journal alone, of a tick; a full save that's to reach the disk, after which
 // the journal starts again, with its number among them (CAL-1976); and a clean stop's end, after
-// which it's removed, unless `true` says it's to stay.
+// which it's removed, unless `true` says it's to stay, with a last `level.dat` for once that saved data is
+// on the disk.
 enum Ask {
     First(FirstLevel)
     Live(Save, u64)
@@ -150,7 +151,7 @@ enum Ask {
     Snapshot(u64, u64, List<Save>, List<Save>, u64?)
     Base(u64)
     StopGate(u64)
-    Clean(bool)
+    Clean(bool, (Tag, List<Identifier>)?)
     // Nothing to save: `true` sent back once what came before is written, the journal's batch
     // and the files, for the crash keeper, which waits for it (CAL-1044). It isn't counted among
     // the saves handed over.
@@ -206,6 +207,9 @@ enum Ask {
     // For tests: how many of the journal's batches can't be synced, after how many that can, and the
     // most bytes that may wait for it, where that's another.
     FailJournalSyncs(u32, u32, u64?)
+    // Whether what's saved for any of these still waits, as the disk refused it. Not counted among the
+    // saves handed over.
+    AnyWaits(List<Identifier>, Sender<bool>)
     // For tests: what the disk refused and the saver keeps.
     Kept(Sender<Kept>)
     // For tests: what the next full save's files wait for, where they're written beside the journal.
@@ -795,6 +799,11 @@ impl Saver {
         }
     }
 
+    // Whether what's saved for any of `ids` in the world's own folder waits, as the disk refused it.
+    fn any_waits(self, ids: List<Identifier>) -> bool {
+        return ids.any(|id| self.owed.files.contains("data {id.to_string()}"))
+    }
+
     // Whether the journal and the files have all they were handed.
     fn has_all(self) -> bool {
         return not self.owed.journal and not self.owed.files_wait()
@@ -1217,6 +1226,10 @@ impl Saver {
                     reply.send(why)
                 },
                 Ask.Hold | Ask.Release => {},
+                Ask.AnyWaits(ids, to) => {
+                    var reply = to
+                    reply.send(self.any_waits(ids))
+                },
                 Ask.Kept(to) => {
                     var bytes = self.owed.bytes
                     for (_, waits) in self.owed.files { bytes += u64(waits.bytes.value.len()) }
@@ -1252,7 +1265,7 @@ impl Saver {
                     }
                     self.reply([])
                 },
-                Ask.Clean(keep) => {
+                Ask.Clean(keep, last) => {
                     _ = self.flush(tick, first_tick, entity_seq, first_entity_seq, entries, held, now: true)
                     self.land()
                     entries = []
@@ -1279,6 +1292,16 @@ impl Saver {
                     if self.owed.journal {
                         self.pass_journal(mut lines)
                         self.write_owed(mut lines)
+                    }
+                    if let (level, ids) = last {
+                        if not self.any_waits(ids) {
+                            var logged: List<List<Entry>?> = [none]
+                            var refused: List<List<u8>?> = [none]
+                            var saves = Deque<(usize, Save, List<u8>?, bool)>()
+                            saves.push_last((0usize, Save.Level(level), none, false))
+                            write_all(self.players, self.world, self.locale, saves, mut logged, mut refused)
+                            lines.extend(logged[0].take() ?? List<Entry>())
+                        }
                     }
                     if not keep and not self.owed.files_wait() and not waiting {
                         if let j = self.journal.take() {
@@ -2416,13 +2439,18 @@ fn grouped(group: mut Deque<Ask>, ask: own Ask, held: mut bool) -> bool {
             held = false
             return true
         },
+        Ask.AnyWaits(ids, to) => {
+            group.push_last(Ask.AnyWaits(ids, to))
+            held = false
+            return true
+        },
         Ask.CatchUp(to) => {
             group.push_last(Ask.CatchUp(to))
             held = false
             return true
         },
-        Ask.Clean(keep) => {
-            group.push_last(Ask.Clean(keep))
+        Ask.Clean(keep, last) => {
+            group.push_last(Ask.Clean(keep, last))
             held = false
             return true
         },
@@ -3067,11 +3095,14 @@ impl Saving {
 
     /// A clean stop handed over its saves: once they're written, the journal's removed, or, with
     /// `keep`, left for the next start, as a store lacks something of it.
-    pub fn clean(mut self, keep: bool = false) {
+    pub fn clean(mut self, keep: bool = false) { self.clean_with(keep, none) }
+
+    /// As `clean`, and with `last`, that `level.dat` is written once the saved data it names is on the disk.
+    pub fn clean_with(mut self, keep: bool, last: own (Tag, List<Identifier>)?) {
         if not self.journaling {
             return
         }
-        self.to.send(Ask.Clean(keep))
+        self.to.send(Ask.Clean(keep, last))
         self.issued += 1
         self.pending += 1
     }
@@ -3211,6 +3242,16 @@ impl Saving {
     /// more than `most` bytes waiting for it.
     pub fn fail_journal_syncs(mut self, count: u32, works: u32 = 0, most: u64? = none) {
         self.to.send(Ask.FailJournalSyncs(count, works, most))
+    }
+
+    /// Whether the world's saved data `ids`, as last handed over, is on the disk: what the disk refused is
+    /// tried once more first.
+    pub fn wrote(mut self, ids: own List<Identifier>) -> bool {
+        self.wait()
+        let (journal_ok, _) = self.flush_status()
+        var reply = Receiver<bool>()
+        self.to.send(Ask.AnyWaits(ids, reply.sender()))
+        return journal_ok and not (reply.wait() ?? true)
     }
 
     /// For a test: what the saver keeps of what the disk refused, once what was handed over before is

@@ -23,6 +23,8 @@ Como o rig funciona e como rodá-lo está no [README dele](../../../../../rig/RE
 
 Os mundos vão e voltam: o Calcite lê e escreve o formato do vanilla, com os arquivos de região, o `level.dat`, os dados dos jogadores e o resto, então um mundo pode ir do vanilla para o Calcite e voltar. Mantenha um backup mesmo assim: o Calcite ainda não tem versão final.
 
+Um mundo do Paper 26.4.1 abre como está. O Paper guarda a semente, as regras do jogo, o clima, o horário, o vendedor ambulante e as funções agendadas na pasta de cada dimensão, e o Calcite usa os do Overworld para o mundo inteiro. Os arquivos do Paper ficam como estão.
+
 O Calcite atualiza um mundo de uma versão mais antiga como o vanilla atualiza, com as correções do vanilla a partir da 1.9; como o vanilla, ele lê qualquer coisa mais antiga como se fosse da 1.9. Um mundo ainda no formato McRegion, de antes da 1.2, não é aberto.
 
 ## Datapacks {#data-packs}
