@@ -1,6 +1,6 @@
 ---
 title: Mapas de mundos e geradores
-description: Desenhe um mundo salvo ou o terreno de um gerador em um PNG, confira se um gerador cria os mesmos chunks todas as vezes e compare as imagens no CI.
+description: Desenhe um mundo salvo ou o terreno de um gerador em um PNG, visto de cima, em corte ou em 3D, confira se um gerador cria os mesmos chunks todas as vezes e compare as imagens no CI.
 ---
 
 # Mapas de mundos e geradores
@@ -67,7 +67,10 @@ Os chunks são criados como o `/pregen` os cria, em uma pasta temporária que é
 | `--view heights` | A altura do chão: azul até o nível do mar e depois verde, amarelo, marrom e branco. | |
 | `--area X1,Z1,X2,Z2` | Os blocos de dois cantos opostos. | Tudo o que está salvo ou, em um gerador, 512 × 512 blocos ao redor de 0, 0 |
 | `--slice X1,Z1,X2,Z2` | Corta o chão ao longo de uma linha e o mostra de lado. | Um mapa visto de cima |
-| `--y LOW,HIGH` | O bloco mais baixo e o mais alto de um corte. | Toda a altura da dimensão |
+| `--look YAW,PITCH` | Mostra os blocos em 3D, vistos de qualquer lado. Aceita [mais opções](#look-at-it-in-3d). | Um mapa visto de cima |
+| `--y LOW,HIGH` | O bloco mais baixo e o mais alto de um corte ou de uma imagem em 3D. | Toda a altura da dimensão |
+| `--only BLOCKS` | Mostra só [estes blocos](#show-only-some-blocks). | Todos os blocos |
+| `--without BLOCKS` | Deixa estes blocos de fora. | Todos os blocos |
 | `--dimension ID` | A dimensão, como `minecraft:the_nether`. | `minecraft:overworld` |
 | `--scale N` | Um pixel para cada N × N blocos, até 1024. | 1 |
 | `--out FILE.png` | O arquivo da imagem. Se já existir, é substituído. | Um nome novo, como `world-the_nether-biomes.png` |
@@ -111,6 +114,52 @@ Os valores vão de -0.45833334 a 0.43309215: azul abaixo de 0, marrom acima de 0
 ```
 
 As cores são mais fortes no valor da imagem mais distante de 0, então duas imagens podem parecer iguais com valores diferentes. A última linha mostra a diferença.
+
+## Ver em 3D {#look-at-it-in-3d}
+
+`--look` mostra os blocos com a forma real. Ele recebe a rotação e a inclinação em graus, os dois números depois de "Facing" na tela F3 do jogo: uma rotação de 0 olha para o sul, 90 para o oeste, 180 para o norte e -90 para o leste, e uma inclinação de 90 olha direto para baixo.
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area -128,-128,127,127 --look 45,30
+```
+
+![256 × 256 blocos de terreno vanilla em 3D, com cavernas e lagos nos lados onde ele foi cortado](../../../../guide/images/3d.png)
+
+Sozinho, ele dá uma imagem isométrica com a área toda. Estas opções acompanham:
+
+| Opção | O que faz | Sem ela |
+| --- | --- | --- |
+| `--fov DEGREES` | Desenha em perspectiva, com esta quantidade de graus de cima a baixo, de 1 a 170. | Isométrica, ou 70 com `--from` |
+| `--from X,Y,Z` | Onde a câmera está. | Onde cabe tudo |
+| `--size W,H` | A largura e a altura da imagem em pixels. | 1280,960 |
+| `--structures` | Desenha uma caixa em volta de cada estrutura e outra em volta de cada uma das peças. | Sem caixas |
+| `--structure ID` | Mostra uma estrutura e nada em volta dela. | A área toda |
+
+- **Cada bloco tem uma só cor,** a mesma de um mapa, mais clara em cima do que nos lados. Não há texturas, luz nem sombras, nem mobs ou outras entidades.
+- **Água, vidro, gelo e slime são translúcidos,** tanto onde são grossos quanto onde são finos.
+- **Para ver o que há no chão,** tire a parte de cima com `--y`, como `--y -64,30`.
+- **Para chegar mais perto,** desenhe primeiro com `--fov`. Ele informa onde a câmera está, e `--from` recebe um ponto mais próximo.
+- **Outras visões:** `--view biomes` e `--view heights` colorem as mesmas formas. `--view density`, `--slice` e `--scale` não podem ser usados com `--look`.
+
+`--structure` procura a estrutura na área e, se houver várias, pega a mais próxima do centro:
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area 0,512,511,1023 --look 45,30 --structure minecraft:village_plains
+```
+
+![Uma vila de planície sozinha em 3D, com casas, caminhos e plantações](../../../../guide/images/village.png)
+
+Se não houver nenhuma, ele lista as estruturas que estão lá.
+
+## Mostrar só alguns blocos {#show-only-some-blocks}
+
+`--only` e `--without` recebem blocos e tags de blocos separados por vírgulas, em um mapa, em um corte e em 3D. Uma tag começa com `#` e precisa de aspas, porque a maioria dos shells trata o resto da linha como comentário. Isto mostra onde estão os diamantes:
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area -64,-64,63,63 --look 45,30 --only "#minecraft:diamond_ores"
+```
+
+Em um mundo salvo, as tags precisam dos dados do jogo, que vêm do mesmo lugar que para um gerador. As tags que os datapacks do mundo adicionam não são conhecidas.
 
 ## Conferir um gerador {#check-a-generator}
 
@@ -159,13 +208,14 @@ O script para no primeiro comando que falhar, e o `git diff` falha quando uma im
 - Uma versão mais nova do Calcite ou do Minecraft também pode mudar uma imagem. Desenhe as imagens de novo quando trocar de versão.
 - Para ver onde duas imagens são diferentes, use o [ImageMagick](https://imagemagick.org): `compare before.png after.png difference.png`.
 
-Uma imagem mostra a superfície do chão ou um único corte. `--check-generator` compara todos os blocos, mas só entre as próprias rodadas, não entre duas versões do plugin.
+Uma imagem mostra só o que aparece nela. `--check-generator` compara todos os blocos, mas só entre as próprias rodadas, não entre duas versões do plugin.
 
 ## Limites {#limits}
 
-- **Tamanho:** 67.108.864 pixels, como 8.192 × 8.192. Uma imagem maior é recusada antes de desenhar qualquer coisa, e a mensagem diz qual é o menor `--scale` em que ela cabe.
+- **Tamanho:** 67.108.864 pixels, como 8.192 × 8.192. Uma imagem maior é recusada antes de desenhar qualquer coisa. Em um mapa ou um corte, a mensagem diz qual é o menor `--scale` em que ela cabe, e em 3D basta um `--size` menor.
 - **Chunks que um gerador cria:** 262.144, quantos há em 8.192 × 8.192 blocos.
 - **Memória:** um mundo salvo desenhado no tamanho máximo usa cerca de 700 MB. Um gerador usa cerca de 600 MB para 1.024 chunks e cerca de 1,1 GB para 16.384.
 - **Tempo:** em um Intel Core i9-13900K com 32 threads, um mapa de 1.024 chunks de um gerador leva menos de um segundo, um de 16.384 chunks leva 4,5 segundos, e a conferência de 1.024 chunks leva cerca de 6 segundos.
+- **Em 3D:** 4.096 chunks, quantos há em 1.024 × 1.024 blocos, em uma imagem de no máximo 16.384 pixels de cada lado. No mesmo processador, 1.024 chunks usam cerca de 600 MB e levam 1,3 segundo, e 4.096 usam cerca de 900 MB e levam 2,5 segundos, ou 1 GB e 10 segundos na maior imagem.
 
 Um comando que não consegue fazer o que foi pedido diz por quê e termina com status 1. Ctrl+C o interrompe, e ele apaga o que tinha criado.

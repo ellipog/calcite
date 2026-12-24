@@ -1,0 +1,149 @@
+// Commands that aren't the plugin's, as anybody who can run one, and a sender that hears them, against the
+// stand-in host.
+import code.{start}
+import jrt.base.{Ref, Thrown}
+import jrt.bukkit
+import jrt.classes.{COMMAND_EXCEPTION, CRAFT_BLOCK_COMMAND_SENDER, ILLEGAL_STATE_EXCEPTION, LISTENING_SENDER, OBJECT}
+import jrt.commands
+import jrt.game.{json_of}
+import jrt.permissions.{allowed}
+import jrt.players.{SENDER_BLOCK, console, exactly_named, is_op, name_text, send_message}
+import jrt.vm.{CAUSE, MESSAGE, Vm}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+const WORLD: str = "minecraft:overworld"
+
+fn main() {
+    as_anybody()
+    listens()
+    waits()
+    println("dispatch: all passed")
+}
+
+fn server() -> (Vm, Ref) {
+    var vm = start()
+    vm.host.add_world(WORLD, -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let ann = exactly_named(mut vm, "Ann")
+    return (vm, ann)
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn runs(vm: mut Vm, who: Ref, line: str) -> bool {
+    let text = vm.new_text(String(line))
+    return bukkit.dispatch_command(mut vm, who, text)!
+}
+
+fn as_anybody() {
+    let (made, ann) = server()
+    var vm = made
+    let its = console(mut vm)
+    assert(runs(mut vm, its, "/say hi") and runs(mut vm, ann, "say hi"), "each is one the server has")
+    let world = world_ref(mut vm, WORLD)
+    let block = new_block(mut vm, world, 2, 100, -3)
+    let by = vm.new_object(CRAFT_BLOCK_COMMAND_SENDER)
+    vm.put_r(by, SENDER_BLOCK, block)
+    assert(runs(mut vm, by, "say hi"), "as a command block")
+    let all = done(mut vm)
+    assert(all == ["run say hi", "run as Ann say hi", "run as the block at 2 100 -3 in minecraft:overworld say hi"], "{all}")
+    vm.host.no_commands.insert("nothere")
+    assert(not runs(mut vm, its, "nothere a") and not runs(mut vm, ann, "nothere a") and done(mut vm).is_empty(), "one there isn't")
+    // One that can't be read is thrown back, as recorded, also where one would wait.
+    vm.host.command_faults.insert("minecraft:give Ann nothing_like_it", "Unknown item 'minecraft:nothing_like_it' at position 19: ...:give Ann <--[HERE]")
+    for (is_queued, line) in [(false, "/minecraft:give Ann nothing_like_it"), (true, "minecraft:give Ann nothing_like_it")] {
+        vm.host.command_runs = is_queued
+        let given = vm.new_text(String(line))
+        let s = if is_queued { vm.new_object(LISTENING_SENDER) } else { its }
+        match bukkit.dispatch_command(mut vm, s, given) {
+            ok(_) => panic("it was run"),
+            err(e) => {
+                let Thrown.Ex(why) = e else { panic("no exception") }
+                let said = vm.text(vm.peek_r(why, MESSAGE))!
+                let cause = vm.peek_r(why, CAUSE)
+                let because = vm.text(vm.peek_r(cause, MESSAGE))!
+                assert(vm.class_at(why) == COMMAND_EXCEPTION and said == "Unhandled exception executing 'minecraft:give Ann nothing_like_it' in org.bukkit.craftbukkit.command.VanillaCommandWrapper(minecraft:give)", said)
+                assert(vm.class_name(vm.class_at(cause)) == "com.mojang.brigadier.exceptions.CommandSyntaxException" and because.starts_with("Unknown item"), because)
+            },
+        }
+        assert(done(mut vm).is_empty(), "nothing's run")
+    }
+    vm.host.command_runs = false
+    // Off the main thread it's refused, as recorded.
+    vm.is_aside = true
+    let text = vm.new_text("say hi")
+    match bukkit.dispatch_command(mut vm, its, text) {
+        ok(_) => panic("it ran off the main thread"),
+        err(e) => {
+            let Thrown.Ex(why) = e else { panic("no exception") }
+            let said = vm.text(vm.peek_r(why, MESSAGE))!
+            assert(vm.class_at(why) == ILLEGAL_STATE_EXCEPTION and said == "Asynchronous Command Dispatched Async: say hi!", said)
+            let logged = done(mut vm)
+            assert(logged.len() == 1 and logged[0].starts_with("log ERROR Thread ") and logged[0].ends_with(" failed main thread check: Command Dispatched Async: say hi"), "{logged}")
+        },
+    }
+}
+
+fn heard(vm: mut Vm, _listener: Ref, told: Ref) ! Thrown {
+    vm.host.done.push("heard {(try json_of(vm, told)) ?? "nothing"}")
+}
+
+fn listens() {
+    let (made, _) = server()
+    var vm = made
+    vm.hooks.accept = heard
+    let listener = vm.new_object(OBJECT)
+    let s = commands.create_sender(mut vm, listener)
+    vm.host.commands_say = [Tag.String("one"), Tag.String("two")]
+    assert(runs(mut vm, s, "list"), "it's run")
+    let hello = vm.new_text("hello")
+    send_message(mut vm, s, hello)!
+    let all = done(mut vm)
+    assert(all.len() == 4 and all[..3] == ["run list", "heard \"one\"", "heard \"two\""] and all[3].contains("\"hello\""), "what it hears: {all}")
+    assert(is_op(vm, s)! and allowed(mut vm, s, "anything.at.all")! and name_text(mut vm, s)! == "FeedbackForwardingSender", "it may do what the console may")
+    // While a command runs it's the queue's as well, and what it says is heard in its turn.
+    vm.host.command_runs = true
+    assert(runs(mut vm, s, "list"), "it's known")
+    let turn = done(mut vm)
+    assert(turn.len() == 1 and turn[0].starts_with("turn "), "it waits: {turn}")
+    _ = commands.take_turn(mut vm, i64.parse(turn[0].trim_prefix("turn "))!, "outer")!
+    let later = done(mut vm)
+    assert(later == ["run list", "heard \"one\"", "heard \"two\""], "then it's heard: {later}")
+    vm.host.command_runs = false
+    // Nobody else hears what's said to the listener.
+    let its = console(mut vm)
+    assert(runs(mut vm, its, "list") and done(mut vm) == ["run list"], "the console's own")
+}
+
+fn waits() {
+    let (made, _) = server()
+    var vm = made
+    let its = console(mut vm)
+    vm.host.commands_wait = some("heard")
+    assert(runs(mut vm, its, "tp Ann 0 0 0") and runs(mut vm, its, "tp Ann 1 0 0") and runs(mut vm, its, "kill Ann"), "they're commands all the same")
+    let logs = done(mut vm).filter(|l| l.contains("DEBUG"))
+    assert(logs.len() == 2 and logs[0].contains("/tp runs once this call of the plugin is over") and logs[1].contains("/kill runs"), "said once for each: {logs}")
+    vm.host.commands_wait = some("busy")
+    assert(runs(mut vm, its, "tp Ann 0 0 0"), "for another reason")
+    let more = done(mut vm).filter(|l| l.contains("DEBUG"))
+    assert(more.len() == 1 and more[0].contains("in the middle of something"), "and once for that: {more}")
+    commands.say_waits(mut vm)
+    assert(done(mut vm).is_empty(), "nothing's counted or said")
+    // One converted to find out says how often, and leaves out what waits on Paper too.
+    vm.shows_calls = true
+    for (why, line) in [("heard", "tp Ann 0 0 0"), ("heard", "tp Ann 1 0 0"), ("before", "clear Ann"), ("command", "give Ann stone")] {
+        vm.host.commands_wait = some(String(why))
+        assert(runs(mut vm, its, line), line)
+    }
+    vm.host.commands_wait = none
+    assert(runs(mut vm, its, "say hi"), "one at once")
+    _ = done(mut vm)
+    commands.say_waits(mut vm)
+    let counted = done(mut vm)
+    assert(counted.len() == 1 and counted[0].ends_with("Commands that waited: 3 of 4; before /clear 1; heard /tp 2"), "{counted}")
+}

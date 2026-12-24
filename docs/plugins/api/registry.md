@@ -205,3 +205,54 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 | `items` | `bytes` | An NBT compound with the item stacks by slot, counted from 0 row by row. Leave empty slots out. |
 
 Result: `bytes`. An NBT compound with `recipe`, its ID, `result`, the item stack it makes, and `remaining`, the stacks left in the grid by slot, such as empty buckets.
+
+## brew_mix_add
+
+Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns each bottle it takes into the result. Mixes come before recipes, in the order they were added, and aren't in the list of recipes. It's there until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix with its ID, and `bad_argument` if it isn't a mix.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The mix's ID, in any namespace. |
+| `mix` | `bytes` | An NBT compound with `input`, what goes in the bottle slots, `ingredient`, and `result`, a whole item stack with any components. The first two are an ingredient as `recipe_add` takes one, or `calcite:asks` to be asked about each stack by the `brew_mix` event. |
+
+Returns 0 on success.
+
+## brew_mix_remove
+
+Takes a mix away again. `not_found` if there's no such mix.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The mix's ID. |
+
+Returns 0 on success.
+
+## brew_mix_reset
+
+Takes away every mix plugins added.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.21 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Returns 0 on success.

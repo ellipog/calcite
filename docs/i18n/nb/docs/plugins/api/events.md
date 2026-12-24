@@ -3141,6 +3141,23 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
 
+## brew_mix
+
+Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
+| `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
+| `item` | `item` | nei | Stabelen. |
+| `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |
+
 ## custom_click
 
 En klient i spill klikket på en tekst eller en knapp i en dialog med et klikk av typen `custom`. Klienten sender ID-en og innholdet selv, så ingen av dem beviser hva spilleren ble vist. Klikk i virtuelle dialoger meldes ikke, og heller ikke dem en klient sender mens den konfigureres, før spilleren kommer inn.

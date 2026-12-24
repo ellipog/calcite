@@ -1,6 +1,6 @@
 ---
 title: Maps of worlds and generators
-description: Draw a saved world or a generator's terrain as a PNG, check that a generator makes the same chunks every time, and compare the pictures in CI.
+description: Draw a saved world or a generator's terrain as a PNG, from above, cut through or in 3D, check that a generator makes the same chunks every time, and compare the pictures in CI.
 ---
 
 # Maps of worlds and generators
@@ -67,7 +67,10 @@ The chunks are made as `/pregen` makes them, in a temporary folder that's remove
 | `--view heights` | The height of the ground: blue up to sea level, then green, yellow, brown and white. | |
 | `--area X1,Z1,X2,Z2` | The blocks at two opposite corners. | Everything saved, or for a generator 512 × 512 blocks around 0, 0 |
 | `--slice X1,Z1,X2,Z2` | Cuts through the ground along a line and shows it from the side. | A map from above |
-| `--y LOW,HIGH` | The lowest and highest block of a slice. | All of the dimension's height |
+| `--look YAW,PITCH` | Shows the blocks in 3D, seen from any side. [More options](#look-at-it-in-3d) go with it. | A map from above |
+| `--y LOW,HIGH` | The lowest and highest block of a slice or a 3D picture. | All of the dimension's height |
+| `--only BLOCKS` | Shows only [these blocks](#show-only-some-blocks). | Every block |
+| `--without BLOCKS` | Leaves these blocks out. | Every block |
 | `--dimension ID` | The dimension, such as `minecraft:the_nether`. | `minecraft:overworld` |
 | `--scale N` | One pixel for each N × N blocks, up to 1024. | 1 |
 | `--out FILE.png` | The picture's file. One that's there is replaced. | A new name, such as `world-the_nether-biomes.png` |
@@ -111,6 +114,52 @@ Its values go from -0.45833334 to 0.43309215: blue below 0, brown above 0, and w
 ```
 
 The colors are strongest at the value farthest from 0 in the picture, so two pictures can look the same with different values. The last line tells them apart.
+
+## Look at it in 3D
+
+`--look` shows the blocks in their real shapes. It takes a yaw and a pitch in degrees, the two numbers after "Facing" on the game's F3 screen: a yaw of 0 looks south, 90 west, 180 north and -90 east, and a pitch of 90 looks straight down.
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area -128,-128,127,127 --look 45,30
+```
+
+![256 × 256 blocks of vanilla terrain in 3D, with caves and lakes in the sides where it's cut](images/3d.png)
+
+On its own it gives an isometric picture with the whole area in it. These options go with it:
+
+| Option | What it does | Without it |
+| --- | --- | --- |
+| `--fov DEGREES` | Draws it in perspective, with this many degrees from top to bottom, 1 to 170. | Isometric, or 70 with `--from` |
+| `--from X,Y,Z` | Where the camera is. | Where everything fits |
+| `--size W,H` | The picture's width and height in pixels. | 1280,960 |
+| `--structures` | Draws a box around each structure, and one around each of its pieces. | No boxes |
+| `--structure ID` | Shows one structure and nothing around it. | The whole area |
+
+- **Each block has one color,** the one it has on a map, lighter on top than on its sides. There are no textures, light or shadows, and no mobs or other entities.
+- **Water, glass, ice and slime are see-through,** as much where they're thick as where they're thin.
+- **To see what's in the ground,** take the top off with `--y`, such as `--y -64,30`.
+- **To move closer,** draw it with `--fov` first. That prints where the camera is, and `--from` takes a place from there on.
+- **Other views:** `--view biomes` and `--view heights` color the same shapes. `--view density`, `--slice` and `--scale` don't go with `--look`.
+
+`--structure` looks for the structure in the area, and takes the one nearest to the middle where there are several:
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area 0,512,511,1023 --look 45,30 --structure minecraft:village_plains
+```
+
+![A plains village on its own in 3D, with its houses, paths and farms](images/village.png)
+
+If there's none, it lists the structures that are there.
+
+## Show only some blocks
+
+`--only` and `--without` take blocks and block tags, with commas between them, on a map, in a slice and in 3D. A tag starts with `#`, and needs quotes, as most shells take the rest of the line for a comment. This shows where the diamonds are:
+
+```sh
+./calcite --render-generator vanilla --seed 5 --area -64,-64,63,63 --look 45,30 --only "#minecraft:diamond_ores"
+```
+
+For a saved world, tags need the game's data, which comes from the same place as for a generator. Tags that a world's data packs add aren't known.
 
 ## Check a generator
 
@@ -159,13 +208,14 @@ It stops at the first command that fails, and `git diff` fails when a picture ha
 - A newer Calcite or Minecraft version can change a picture too. Draw the pictures again when you move to one.
 - To see where two pictures differ, use [ImageMagick](https://imagemagick.org): `compare before.png after.png difference.png`.
 
-A picture shows the top of the ground or one slice. `--check-generator` compares every block, but only between its own runs, not between two versions of the plugin.
+A picture shows only what's in sight in it. `--check-generator` compares every block, but only between its own runs, not between two versions of the plugin.
 
 ## Limits
 
-- **Size:** 67,108,864 pixels, such as 8,192 × 8,192. A larger one is refused before anything is drawn, and the message names the smallest `--scale` that fits.
+- **Size:** 67,108,864 pixels, such as 8,192 × 8,192. A larger one is refused before anything is drawn. For a map or a slice the message names the smallest `--scale` that fits. In 3D, make `--size` smaller.
 - **Chunks a generator makes:** 262,144, as many as 8,192 × 8,192 blocks have.
 - **Memory:** a saved world drawn at the largest size takes about 700 MB. A generator takes about 600 MB for 1,024 chunks and about 1.1 GB for 16,384.
 - **Time:** on an Intel Core i9-13900K with 32 threads, a map of a generator's 1,024 chunks takes under a second, one of 16,384 chunks 4.5 seconds, and the check of 1,024 chunks about 6 seconds.
+- **In 3D:** 4,096 chunks, as many as 1,024 × 1,024 blocks have, in a picture of at most 16,384 pixels each way. On the same processor, 1,024 chunks take about 600 MB and 1.3 seconds, and 4,096 take about 900 MB and 2.5 seconds, or 1 GB and 10 seconds in the largest picture.
 
 A command that can't do what it's asked says why and ends with status 1. Ctrl+C stops it, and it removes what it made.
