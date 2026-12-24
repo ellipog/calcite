@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | 无 | `core` | 不绑定协议版本 |
+| 282 | 1.20 | net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | 无 | `core` | 不绑定协议版本 |
+| 296 | 1.20 | region, global, net, server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);

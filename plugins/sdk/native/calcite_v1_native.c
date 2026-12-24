@@ -2576,6 +2576,14 @@ int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text
     return t->item_parse(t->host, ctx, text_ptr, text_len, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 317u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_names) + sizeof(t->command_names) || t->command_names == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->command_names(t->host, ctx, out_ptr, out_cap);
+}
+
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 325u || (size_t)t->struct_size < offsetof(CalciteHostV1, menu_info) + sizeof(t->menu_info) || t->menu_info == NULL) {

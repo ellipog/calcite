@@ -1163,7 +1163,7 @@ Om en spelare har varit på den här servern förut, online eller inte: spelaren
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ingen | `core` | versionstålig |
+| 282 | 1.20 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ En spelares operatörsnivå, online eller inte.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server | ingen | `core` | versionstålig |
+| 296 | 1.20 | region, global, net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
