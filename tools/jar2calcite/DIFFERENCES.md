@@ -89,7 +89,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 
 | On Paper | In a converted plugin | What the same would take |
 | --- | --- | --- |
-| A thread that was started has begun by the time its starter has done some milliseconds of work, and waits where it waits. | It hasn't begun until its starter waits or is done. If the starter closes what the thread is to wait for in the same call, the thread finds it closed. WorldEdit does that as it starts, with the `WatchService` for its schematics, and a `ClosedWatchServiceException` is logged once. | Knowing how much time has passed in the middle of a call, which a plugin can't, since a recording has to replay the same (D2961). |
+| A thread that was started has begun by the time its starter has done some milliseconds of work, and waits where it waits. | It hasn't begun until its starter waits or is done. If the starter closes what the thread is to wait for in the same call, the thread finds it closed. Only a `WatchService` without a folder waits for threads that were started a lot of work before, as WorldEdit's do. | Knowing how much time has passed in the middle of a call, which a plugin can't, since a recording has to replay the same (D2961). |
 
 ## Files
 
