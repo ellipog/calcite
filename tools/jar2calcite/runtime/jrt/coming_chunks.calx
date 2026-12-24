@@ -1,0 +1,152 @@
+module jrt.coming_chunks
+
+import jrt.bags.{Keeper}
+import jrt.block_data.{block_table}
+
+import jrt.stack.{compound, int_in, listed_tags, tag_in, text_in}
+import jrt.vm.{Coming, Vm}
+import std.nbt.{Tag}
+
+// What a populator sets in chunks around its own that aren't made yet, such as the other half of a tree. It
+// waits for them in the plugin's records of the world, one for each chunk, which are saved with the world. So
+// a restart doesn't lose it. Between the populator and the record it's in `vm.coming`.
+//
+// A record has the world's UUID, as another world can be made under the same name, the states by their text,
+// as their numbers are only this version's, and each block as one number: which of the states it is, over its
+// place in the chunk (D2971).
+
+const LOWEST: i32 = -2048
+const PLACE_BITS: i64 = 20
+const PLACE: i64 = 1048575
+
+fn place_of(at: (i32, i32, i32)) -> i32 {
+    return ((at.1 - LOWEST) << 8) | ((at.2 & 15) << 4) | (at.0 & 15)
+}
+
+fn spot_of(one: Coming, place: i32) -> (i32, i32, i32) {
+    return (one.x * 16 + (place & 15), (place >> 8) + LOWEST, one.z * 16 + ((place >> 4) & 15))
+}
+
+// The record of a chunk to come, read back. None where there's none, or where it's another world's.
+fn read(vm: mut Vm, id: String, x: i32, z: i32) -> Coming? {
+    let all = vm.host.bags.kept(Keeper.Coming(id.copy(), x, z))
+    let whose = text_in(all, "world") else return none
+    if whose != vm.host.world_uuid(id).text() { return none }
+    var one = Coming { world: id.copy(), x: x, z: z, blocks: LinkedMap(), tiles: LinkedMap(), changed: false }
+    var states: List<i32?> = []
+    for t in listed_tags(tag_in(all, "states")) {
+        let Tag.String(text) = t else { states.push(none); continue }
+        states.push(block_table(mut vm).value.parse(text))
+    }
+    if let Tag.LongArray(blocks) = tag_in(all, "blocks") ?? Tag.End {
+        for n in blocks {
+            // One that this version has no block for is left out.
+            let which = usize.wrap(n >> PLACE_BITS)
+            if which < states.len() {
+                if let state = states[which] { one.blocks.insert(i32.wrap(n & PLACE), state) }
+            }
+        }
+    }
+    for t in listed_tags(tag_in(all, "tiles")) {
+        let tile = compound(some(t.copy()))
+        let place = int_in(tile, "at", 0)
+        if one.blocks.contains(place) { one.tiles.insert(place, compound(tag_in(tile, "data"))) }
+    }
+    return some(one)
+}
+
+fn write(vm: mut Vm, one: Coming) {
+    var states: List<Tag> = []
+    var at: Map<i32, i64> = Map()
+    var blocks: List<i64> = []
+    for (place, state) in one.blocks {
+        let which = if let had = at.get(state) { had } else {
+            let next = i64.wrap(states.len())
+            states.push(Tag.String(block_table(mut vm).value.text(state)))
+            at.insert(state, next)
+            next
+        }
+        blocks.push((which << PLACE_BITS) | i64(place))
+    }
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("world", Tag.String(vm.host.world_uuid(one.world).text()))
+    out.insert("states", Tag.List(states))
+    out.insert("blocks", Tag.LongArray(blocks))
+    if not one.tiles.is_empty() {
+        var tiles: List<Tag> = []
+        for (place, data) in one.tiles {
+            var tile: LinkedMap<String, Tag> = LinkedMap()
+            tile.insert("at", Tag.Int(place))
+            tile.insert("data", Tag.Compound(data.copy()))
+            tiles.push(Tag.Compound(tile))
+        }
+        out.insert("tiles", Tag.List(tiles))
+    }
+    vm.host.bags.keep(Keeper.Coming(one.world.copy(), one.x, one.z), out)
+}
+
+// Where a chunk to come is in `vm.coming`, read from its record where it has one.
+fn find(vm: mut Vm, id: String, x: i32, z: i32) -> usize? {
+    if let at = vm.coming.position(|c| c.x == x and c.z == z and c.world == id) { return some(at) }
+    let one = read(mut vm, id, x, z) else return none
+    vm.coming.push(one)
+    return some(vm.coming.len() - 1)
+}
+
+fn find_or_begin(vm: mut Vm, id: String, x: i32, z: i32) -> usize {
+    if let at = find(mut vm, id, x, z) { return at }
+    vm.coming.push(Coming { world: id.copy(), x: x, z: z, blocks: LinkedMap(), tiles: LinkedMap(), changed: true })
+    return vm.coming.len() - 1
+}
+
+/// Keeps a block for its chunk, in place of what was kept there.
+pub fn keep(vm: mut Vm, id: String, at: (i32, i32, i32), state: i32) {
+    let i = find_or_begin(mut vm, id, at.0 >> 4, at.2 >> 4)
+    let place = place_of(at)
+    vm.coming[i].blocks.insert(place, state)
+    _ = vm.coming[i].tiles.remove(place)
+    vm.coming[i].changed = true
+}
+
+/// Keeps what the block entity of a block that's kept is to have.
+pub fn keep_tile(vm: mut Vm, id: String, at: (i32, i32, i32), data: own LinkedMap<String, Tag>) {
+    let i = find_or_begin(mut vm, id, at.0 >> 4, at.2 >> 4)
+    vm.coming[i].tiles.insert(place_of(at), data)
+    vm.coming[i].changed = true
+}
+
+/// Where each block kept for a chunk goes, and its state.
+pub fn blocks_for(vm: mut Vm, id: String, x: i32, z: i32) -> List<(i32, i32, i32, i32)> {
+    let i = find(mut vm, id, x, z) else return []
+    var out: List<(i32, i32, i32, i32)> = []
+    for (place, state) in vm.coming[i].blocks {
+        let (bx, by, bz) = spot_of(vm.coming[i], place)
+        out.push((bx, by, bz, state))
+    }
+    return out
+}
+
+/// What was kept for a chunk that's made now, which nothing keeps any longer: the blocks, and which of them
+/// have what in their block entities.
+pub fn take(vm: mut Vm, id: String, x: i32, z: i32) -> (List<(i32, i32, i32, i32)>, List<((i32, i32, i32, i32), LinkedMap<String, Tag>)>) {
+    let blocks = blocks_for(mut vm, id, x, z)
+    let i = find(mut vm, id, x, z) else return ([], [])
+    let one = vm.coming.remove(i)
+    vm.host.bags.keep(Keeper.Coming(id.copy(), x, z), LinkedMap())
+    var tiles: List<((i32, i32, i32, i32), LinkedMap<String, Tag>)> = []
+    for (place, data) in one.tiles {
+        let state = one.blocks.get(place) else continue
+        let (bx, by, bz) = spot_of(one, place)
+        tiles.push(((bx, by, bz, state), data.copy()))
+    }
+    return (blocks, tiles)
+}
+
+/// Writes down what changed.
+pub fn save(vm: mut Vm) {
+    let all = vm.coming.copy()
+    vm.coming.clear()
+    for one in all {
+        if one.changed { write(mut vm, one) }
+    }
+}

@@ -24,7 +24,7 @@ import nbt.tag.{merge_compound, Accounter, MAX_DEPTH, Tag, read_any}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{CAP_VIRTUAL, CAP_WHOLE_WORLD, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINARY}
-import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
+import plugin.abi_v1.{CAP_MINE_AS_PLAYER, CAP_PLAYER_ADMIN, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, event_field}
@@ -64,14 +64,14 @@ import plugin.abi_v1.{FEATURE_LIVE, FEATURE_PLUGIN_EVENTS, FN_LIVE_EVENT, FN_HAS
 import plugin.abi_v1.{DATA_OWNER_ENTITY, DATA_OWNER_PLAYER, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_PLAYER, TASK_OWNER_ENTITY, TASK_OWNER_PLAYER}
 import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT}
 import plugin.abi_v1.{EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_CLOSING, EVENT_CONTAINER_OPEN, EVENT_PLAYER_EXPERIENCE_GAIN, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
-import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ModListPayload, ParticleStatus}
 import plugin.net_hooks.{Declarations, FRAME_DIRECTION_CLOSED, FrameOp, MAX_CONN_STATE, MAX_FRAME_BODY, MAX_PAYLOAD, NetActions, NetHooks, OutSetting, packet_bytes, sendable, valid_folder}
 import plugin.abi_v1.{PROTOCOL_STATE_PLAY}
 import plugin.abi_v1.{PATH_TYPE_AVOID_IN_AIR, PATH_TYPE_BIG_MOBS_CLOSE_TO_DANGER, PATH_TYPE_BLOCKED, PATH_TYPE_DAMAGE_CAUTIOUS, PATH_TYPE_DAMAGING, PATH_TYPE_DOOR_IRON_CLOSED, PATH_TYPE_DOOR_OPEN, PATH_TYPE_DOOR_WOOD_CLOSED, PATH_TYPE_DROP_DOWN, PATH_TYPE_FENCE, PATH_TYPE_FIRE, PATH_TYPE_LAVA, PATH_TYPE_LEAVES, PATH_TYPE_OPEN, PATH_TYPE_POWDER_SNOW, PATH_TYPE_RAIL, PATH_TYPE_STICKY, PATH_TYPE_WATER}
 import plugin.permissions.{Answer, PermissionProvider, valid_node}
 import plugin.abi_v1.{SCOPE_STORAGE}
 import plugin.abi_v1.{DataFolderSpace, DataFolderStat, PERMISSION_DEFAULT_NOT_OP, SOUND_CATEGORY_MASTER, SOUND_CATEGORY_UI}
-import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget, space_of}
+import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, off_budget, off_so_far, space_of}
 import plugin.sql_engine.{SqlAsk}
 import plugin.thread_clock.{call_begins_ns, call_time_since}
 import plugin.storage_files.{StorageFiles}
@@ -399,6 +399,10 @@ pub struct ConnSnapshot {
     pub channels: List<String> = List<String>()
     /// Its options, what the server assumes until it says.
     pub information: ClientInformation? = none
+    /// Whether another server sent it here, what it calls itself, and the mods it says it has.
+    pub transferred: bool = false
+    pub brand: String? = none
+    pub mods: List<Shared<ModListPayload>> = List<Shared<ModListPayload>>()
 }
 
 /// A client's options as plugins read them.
@@ -437,8 +441,33 @@ impl ConnSnapshot {
         fields.insert(String("peer_port"), Tag.Int(i32(self.peer_port)))
         fields.insert(String("channels"), Tag.List(self.channels.map(|c| Tag.Str(c.copy()))))
         if let i = self.information { fields.insert(String("options"), options_tag(i)) }
+        fields.insert(String("transferred"), Tag.Byte(if self.transferred { 1i8 } else { 0i8 }))
+        if let b = self.brand { fields.insert(String("brand"), Tag.Str(b.copy())) }
         var out = List<u8>()
         if let err(_) = Tag.Compound(fields).write_any(mut out) { fail STATUS_INTERNAL }
+        return out
+    }
+
+    /// The client's mods as `connection_mods` gives them, each once, with all it said of them.
+    pub fn mods_nbt_bytes(self) -> List<u8> ! i32 {
+        var all = LinkedMap<String, JavaHashMap<String, Tag>>()
+        for part in self.mods {
+            for m in part.value.entries {
+                let id = m.id.to_string()
+                var known = if let had = all.find(id) { had.copy() } else { JavaHashMap<String, Tag>() }
+                for p in m.properties { known.insert(p.key.to_string(), Tag.Str(p.value.copy())) }
+                all.insert(id, known)
+            }
+        }
+        var list = List<Tag>()
+        for (id, properties) in all {
+            var one = JavaHashMap<String, Tag>()
+            one.insert(String("id"), Tag.Str(id.copy()))
+            one.insert(String("properties"), Tag.Compound(properties.copy()))
+            list.push(Tag.Compound(one))
+        }
+        var out = List<u8>()
+        if let err(_) = Tag.List(list).write_any(mut out) { fail STATUS_INTERNAL }
         return out
     }
 }
@@ -962,9 +991,14 @@ pub interface LentChunks {
     fn outline(self, state: u32, x: i32, z: i32) -> List<f64>? {
         return none
     }
-    /// Whether a feature would be placed at `pos`, and the blocks it would set. `none` for a feature
+    /// What placing a feature at `pos` would come to, as `feature_look` has it. `none` for a feature
     /// there isn't.
-    fn feature(self, dim: usize, pos: BlockPos, feature: String) -> (bool, List<(BlockPos, u32)>)? {
+    fn feature(self, dim: usize, pos: BlockPos, feature: String, is_placed: bool) -> JavaHashMap<String, Tag>? {
+        return none
+    }
+    /// What placing a structure made at `pos` would come to in a chunk, as `structure_look` has it.
+    /// `none` for a structure there isn't.
+    fn structure(self, dim: usize, pos: BlockPos, structure: String, chunk_x: i32, chunk_z: i32) -> JavaHashMap<String, Tag>? {
         return none
     }
     /// The structure template `name` as `template_read` has it. `none` for one there isn't.
@@ -1651,6 +1685,19 @@ pub enum Post {
     Channel(u32, String, bool)
     // `player_send_payload`: the plugin, the player, the channel and the payload.
     Message(u32, u64, String, List<u8>)
+    // `connection_go_on` and `connection_act`: the plugin, the connection, the act and what it takes.
+    GoOn(u32, u64)
+    Act(u32, u64, String, Shared<Tag>)
+}
+
+// Whether `act` is one of `connection_act`'s, and the capability it needs beyond the function's own, if any.
+fn connection_act_needs(act: String) -> (bool, u32?) {
+    return match act {
+        "show_dialog" | "store_cookie" | "ask_cookie" | "show_links" | "report_details" | "reset_chat" | "add_pack" | "remove_pack" => (true, none),
+        "transfer" | "disconnect" => (true, some(CAP_PLAYER_ADMIN)),
+        "payload" => (true, some(CAP_MODDED_CLIENTS)),
+        _ => (false, none),
+    }
 }
 
 /// The entity IDs and random seeds a call that may spawn entities draws from (CAL-1592): its
@@ -3302,6 +3349,19 @@ pub struct CoreState {
     load_states: (usize, StateCodec)? = none
     // Whether a call running ahead on a worker asked for what only its turn has (CAL-1801).
     reached: bool = false
+    // Whether the call under way loaded a chunk last that didn't come, as one that waits for this plugin
+    // doesn't, and the one of those it's making (CAL-2839).
+    lacks_chunk: bool = false
+    making: Making? = none
+}
+
+// A chunk that waits for a plugin whose call itself waits for it: its ID, the time and the thread's CPU time
+// as the plugin was given it, and what the call's clock held then of what's off its budget.
+struct Making {
+    id: u64
+    wall: u64
+    cpu: u64
+    off: (u64, u64)
 }
 
 pub struct NativeDeadline {
@@ -3422,6 +3482,8 @@ impl CoreState {
         self.log_bytes = 0
         self.log_lines = 0
         self.reached = false
+        self.lacks_chunk = false
+        self.making = none
         // A `mob_ai` call draws from its own stream, apart from every vanilla one (CAL-1568).
         var seed: u64? = none
         if let b = self.bindings {
@@ -3910,6 +3972,9 @@ fn weigh(r: Routed) -> usize {
             Post.LoginComplete(_, _, profile) => profile.len(),
             Post.Channel(_, channel, _) => channel.len(),
             Post.Message(_, _, channel, payload) => channel.len() + payload.len(),
+            Post.GoOn(_, _) => 0,
+            // What it took is in what the call reserved.
+            Post.Act(_, _, act, _) => act.len(),
         }
     }
     if r.effects.invalidate { bytes += EFFECT_OVERHEAD }
@@ -5523,6 +5588,42 @@ impl CoreHost {
         if not clocks.is_empty() { off_budget(clocks, call_time_since(wall), unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(cpu)) }
     }
 
+    // The plugin was given the chunk `id` to make, at `wall` and `cpu`. Where its call waits for that chunk
+    // itself, the time it takes is part of the wait, `made_own`.
+    fn makes_own(self, id: u64, wall: u64, cpu: u64) {
+        var s = unsafe { state_at(self.state) }
+        let clock = if let b = s.value.bindings { b.folder_clock } else { 0u64 }
+        s.value.making = if s.value.lacks_chunk and clock != 0 { some(Making { id: id, wall: wall, cpu: cpu, off: off_so_far(clock) }) } else { none }
+        unsafe { _ = s.into_ptr() }
+    }
+
+    // The plugin made the chunk `id`. What that took is kept off its call's budget and counts as time the
+    // tick waited, as if the server had made the chunk, as long as the tick may wait at all. Until it's made
+    // it's the call's own time, so one chunk can take no longer than a call.
+    fn made_own(self, id: u64) {
+        var s = unsafe { state_at(self.state) }
+        let making = s.value.making.take()
+        let clock = if let b = s.value.bindings { b.folder_clock } else { 0u64 }
+        unsafe { _ = s.into_ptr() }
+        let one = making else return
+        if one.id != id or clock == 0 { return }
+        let (at, _) = self.services() else return
+        // What it waited for meanwhile is off already.
+        let (wall_off, cpu_off) = off_so_far(clock)
+        let took = call_time_since(one.wall).saturating_sub(wall_off - one.off.0)
+        let worked = unsafe { cx_clock_thread_cpu_ns() }.saturating_sub(one.cpu).saturating_sub(cpu_off - one.off.1)
+        var h = unsafe { services_at(at) }
+        let given = took.min(h.value.folders.chunk_wait_ns())
+        h.value.folders.waited_for_chunk(given)
+        unsafe { _ = h.into_ptr() }
+        if given == 0 { return }
+        var clocks: List<u64> = [clock]
+        let t = unsafe { state_at(self.state) }
+        if let b = t.value.bindings { if b.service_clock != 0 { clocks.push(b.service_clock) } }
+        unsafe { _ = t.into_ptr() }
+        off_budget(clocks, given, worked.min(given))
+    }
+
     // Has `ask` run as a player, with what the plugin says of their permissions by now.
     fn runs_as(self, ask: mut LiveCommand, at: u64, token: CtxToken, p: AbiHandle) {
         ask.player = p.raw
@@ -7104,7 +7205,12 @@ impl HostV1 for CoreHost {
     // off the plugin's budgets, as a data folder call's is.
     fn chunk_load(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
         let there = self.chunk_loaded(ctx, world, chunk_x, chunk_z)
-        if there != 0 { return there }
+        if there != 0 {
+            var came = unsafe { state_at(self.state) }
+            came.value.lacks_chunk = false
+            unsafe { _ = came.into_ptr() }
+            return there
+        }
         // The world ends 30,000,000 blocks out, as for `terrain_request`.
         if chunk_x < -1875000 or chunk_x >= 1875000 or chunk_z < -1875000 or chunk_z >= 1875000 { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
@@ -7131,6 +7237,7 @@ impl HostV1 for CoreHost {
             if e.value.draws != none { e.value.draws = draws }
             unsafe { _ = e.into_ptr() }
         }
+        drawn.value.lacks_chunk = not full
         unsafe { _ = drawn.into_ptr() }
         self.kept_off(wall, cpu)
         return if full { 1 } else { 0 }
@@ -10317,7 +10424,24 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
-    fn feature_look(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, feature: String, out: mut List<u8>) -> i32 {
+    fn structure_look(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, structure: String, chunk_x: i32, chunk_z: i32, out: mut List<u8>) -> i32 {
+        let (lent, dim) = match self.lent_world(world) {
+            ok(found) => found,
+            err(why) => return why,
+        }
+        let s = unsafe { state_at(self.state) }
+        let native = s.value.native
+        unsafe { _ = s.into_ptr() }
+        if native { return STATUS_UNSUPPORTED }
+        // A world ends 30,000,000 blocks out.
+        let edges = [chunk_x / 16, chunk_z / 16, pos.x / 256, pos.z / 256]
+        if edges.any(|n| n < -117188 or n > 117188) { return STATUS_BAD_ARGUMENT }
+        let ok(id) = Identifier.parse(structure) else return STATUS_BAD_ARGUMENT
+        let found = lent.structure(dim, pos, id.to_string(), chunk_x, chunk_z) else return STATUS_NOT_FOUND
+        return written_nbt(found, mut out)
+    }
+
+    fn feature_look(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, feature: String, is_placed: bool, out: mut List<u8>) -> i32 {
         let s = unsafe { state_at(self.state) }
         let b = s.value.bindings.copy()
         let native = s.value.native
@@ -10332,13 +10456,8 @@ impl HostV1 for CoreHost {
             err(why) => return why,
         }
         let ok(id) = Identifier.parse(feature) else return STATUS_BAD_ARGUMENT
-        let (placed, sets) = lent.feature(dim, pos, id.to_string()) else return STATUS_NOT_FOUND
-        var blocks = List<i32>()
-        for (at, state) in sets { blocks.extend([at.x, at.y, at.z, i32.wrap(state)]) }
-        var fields = JavaHashMap<String, Tag>()
-        put_flag(mut fields, "placed", some(placed))
-        fields.insert(String("blocks"), Tag.IntArray(blocks))
-        return written_nbt(fields, mut out)
+        let found = lent.feature(dim, pos, id.to_string(), is_placed) else return STATUS_NOT_FOUND
+        return written_nbt(found, mut out)
     }
 
     fn map_look(mut self, ctx: CtxToken, map: i32, part: String, out: mut List<u8>) -> i32 {
@@ -10596,9 +10715,12 @@ impl HostV1 for CoreHost {
 
     fn terrain_next(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let wall = call_begins_ns()
+        let cpu = unsafe { cx_clock_thread_cpu_ns() }
         let (desk, by) = match self.terrain_desk() { ok(d) => d, err(e) => return e }
         let (id, ask) = desk.next(by) else return STATUS_NOT_FOUND
         out = ask.written(id)
+        self.makes_own(id, wall, cpu)
         return STATUS_OK
     }
 
@@ -10611,7 +10733,9 @@ impl HostV1 for CoreHost {
             made = chunk_of(ask, blocks, biomes)
             if made == none { return STATUS_BAD_ARGUMENT }
         }
-        return if desk.answer(id, made, again) { STATUS_OK } else { STATUS_NOT_FOUND }
+        if not desk.answer(id, made, again) { return STATUS_NOT_FOUND }
+        self.made_own(id)
+        return STATUS_OK
     }
 
     fn world_open_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut u32) -> i32 {
@@ -11474,6 +11598,43 @@ impl HostV1 for CoreHost {
             e.value.posts.push(Post.Message(plugin, player.raw, name, payload.copy()))
         }
         return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_go_on(mut self, ctx: CtxToken, connection: AbiHandle) -> i32 {
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.GoOn(s.value.bindings!.plugin, live))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_act(mut self, ctx: CtxToken, connection: AbiHandle, act: String, with: List<u8>) -> i32 {
+        if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+        let (is_act, needs) = connection_act_needs(act)
+        if not is_act { return STATUS_BAD_ARGUMENT }
+        if let cap = needs { if (self.granted >> u64(cap)) & 1 == 0 { return STATUS_DENIED } }
+        let given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        let (status, _, live) = self.resolve_conn_snapshot(ctx, connection, false)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(act.len() + with.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.posts.push(Post.Act(s.value.bindings!.plugin, live, act.copy(), Shared(Tag.Compound(given))))
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn connection_mods(mut self, ctx: CtxToken, connection: AbiHandle, out: mut List<u8>) -> i32 {
+        let (status, snap, _) = self.resolve_conn_snapshot(ctx, connection, true)
+        if status != STATUS_OK { return status }
+        return match snap!.mods_nbt_bytes() {
+            ok(bytes) => {
+                out = bytes
+                STATUS_OK
+            },
+            err(e) => e,
+        }
     }
 
     // A player's connection handle has the slot and generation of their player handle, as both

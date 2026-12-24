@@ -1,104 +1,279 @@
 module jrt.brigadier_events
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ASYNC_PLAYER_SEND_COMMANDS_EVENT}
-import jrt.command_checks.{is_of, node_of}
-import jrt.command_map.{wanted}
-import jrt.command_trees.{ARGUMENT, Sent, tree_of_all}
-import jrt.events.{ASYNC}
+import jrt.brigadier.{SENDER, new_source}
+import jrt.classes.{ASYNC_PLAYER_SEND_COMMANDS_EVENT, COMMAND_SOURCE, PAPER_COMMANDS, PLAIN_LINE}
+import jrt.command_checks.{is_of}
+import jrt.command_trees.{ARGUMENT, ROOT, Sent, tree_of, tree_of_all}
+import jrt.commands.{complete_line, dispatch}
+import jrt.events.{ASYNC, is_heard, new_event}
 import jrt.game.{elements, log_thrown}
 import jrt.happenings.{Happening, Reply}
-import jrt.player_events.{about, tell}
-import jrt.vm.{Vm}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.tree_names.{new_names, without}
+import jrt.vm.{Vm, int}
 import std.nbt.{Tag}
 
 // Paper's event for a player whose client is about to be sent the commands, with the nodes it's to show.
 // Commodore puts what a plugin's commands take there, for one, as LuckPerms has it do.
 //
-// The commands that aren't Brigadier's or aren't the plugin's are nodes with nothing after them, as the
-// server only tells their names. What a listener does with a node is told to the server by the command's name:
-// one that's another now is shown as that one is, and what's added to one comes beside what it has.
+// A plugin has its own Brigadier commands there with all their nodes, and of any other command, the game's and other
+// plugins', its name and the one argument a plain command has, as the server only tells the names. What a listener
+// does with a node is told to the server by the command's name: one that's another now is shown as that one is, and
+// what's added to a plain one comes beside what it has. The server goes on reading its commands as they were.
 //
 // It comes before Bukkit's event with only the names, `jrt.client_events`, and `jrt.command_trees` leaves what
 // it changed as it is. The files' own names see to that, as what listens goes by them.
 
-const ROOT: usize = 2
-const FIRED: usize = 2
+/// The places of the tree and of whether this is the second time it's told.
+const TREE: usize = 2
+const IS_SECOND: usize = 2
 
-// The plugin's own Brigadier commands by the names they have.
-fn own_nodes(vm: mut Vm) -> Map<String, Ref> ! Thrown {
-    var out: Map<String, Ref> = Map()
-    for (_, command) in wanted(mut vm) {
-        let node = node_of(vm, command)
-        if node != NULL {
-            let name = try (vm.hooks.node_name)(mut vm, node)
-            out.insert(try vm.text(name), node)
-        }
-    }
-    return out
+// A copy of the nodes a player may use. Those of another command that a node leads to are in it too.
+struct Copied {
+    source: Ref
+    made: Map<u32, Ref> = Map()
+    /// Each copy with what the node it's of leads to.
+    leads: List<(Ref, Ref)> = []
 }
 
-fn bring(vm: mut Vm, e: Happening, event: Ref, reply: mut Reply) ! Thrown {
-    let names = e.texts("commands")
-    let dispatcher = try (vm.hooks.new_dispatcher)(mut vm)
-    let root = try (vm.hooks.dispatcher_root)(mut vm, dispatcher)
-    let known = try own_nodes(mut vm)
-    // Each name's node, and whether it's one with nothing after it.
-    var given: Map<String, (Ref, bool)> = Map()
-    for name in names {
-        var node = NULL
-        if let had = known.get(name) {
-            node = had
-        } else {
-            let word = vm.new_text(name.copy())
-            let builder = try (vm.hooks.new_literal)(mut vm, word)
-            node = try (vm.hooks.literal_build)(mut vm, builder)
-        }
-        given.insert(name.copy(), (node, not known.contains(name)))
-        try (vm.hooks.node_add)(mut vm, root, node)
+// A command as it was before anybody saw it.
+struct Given {
+    node: Ref
+    /// The one argument of a plain command, or null for one of the plugin's own.
+    rest: Ref
+    /// What a client is shown of one of the plugin's own, or `none` for one it can't be.
+    was: List<Tag>?
+}
+
+//@on commands_sent com/destroystokyo/paper/event/brigadier/AsyncPlayerSendCommandsEvent
+pub fn nodes_sent(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    if not is_heard(mut vm, ASYNC_PLAYER_SEND_COMMANDS_EVENT) {
+        return
     }
-    vm.put_r(event, ROOT, root)
-    for turn in 0i32..2 {
-        vm.put_i(event, ASYNC, 1 - turn)
-        vm.put_i(event, FIRED, turn)
+    let player = player_ref(mut vm, who)
+    let names = e.texts("commands")
+    let trees = if let List(had) = reply.now(e, "trees") ?? Tag.End { had } else { [] }
+    // Those a plugin before this one put there.
+    let added = new_names(trees, names)
+    var every = names.copy()
+    every.extend(added.copy())
+    match changed(mut vm, player, every) {
+        ok((left, sent)) => {
+            let still = left.filter(|n| names.contains(n))
+            if still != names {
+                reply.set("commands", Tag.List(still.map(|n| Tag.String(n.copy()))))
+            }
+            let gone = added.filter(|n| not left.contains(n))
+            if gone.is_empty() and sent == none {
+                return
+            }
+            var now = without(trees, gone)
+            if let tree = sent {
+                now.push(tree.copy())
+            }
+            reply.set("trees", Tag.List(now))
+        },
+        // They're shown as they were then.
+        err(why) => log_thrown(mut vm, "ERROR", "Could not show a player the commands as a plugin changed them", why),
+    }
+}
+
+// What a client is shown of a command, or `none` and what's wrong with it.
+fn seen(vm: mut Vm, node: Ref) -> (List<Tag>?, Thrown?) ! Thrown {
+    match tree_of(mut vm, node, NULL) {
+        ok(nodes) => return (some(nodes), none),
+        err(why) => {
+            if why.passes() {
+                fail why
+            }
+            return (none, some(why))
+        },
+    }
+}
+
+// Tells the event, and gives the names of the commands that are left and a tree of those that aren't as they were.
+fn changed(vm: mut Vm, player: Ref, names: List<String>) -> (List<String>, Tag?) ! Thrown {
+    let source = try new_source(mut vm, player)
+    let root = try (vm.hooks.new_root)(mut vm)
+    let commands = vm.single(PAPER_COMMANDS)
+    let dispatcher = vm.peek_r(commands, 0)
+    let own_ones = if dispatcher == NULL { NULL } else { try (vm.hooks.dispatcher_root)(mut vm, dispatcher) }
+    var copied = Copied { source: source }
+    var given = Map<String, Given>()
+    for name in names {
+        let word = vm.new_text(name.copy())
+        var node = if own_ones == NULL { NULL } else { try (vm.hooks.node_child)(mut vm, own_ones, word) }
+        if node != NULL and (try (vm.hooks.node_can_use)(mut vm, node, source)) == 0 {
+            node = NULL
+        }
+        let one = if node == NULL { try plain(mut vm, word) } else { Given { node: try copy_of(mut vm, mut copied, node), rest: NULL, was: none } }
+        try (vm.hooks.node_add)(mut vm, root, one.node)
+        given.insert(name.copy(), one)
+    }
+    // What one leads to can lead further.
+    var at: usize = 0
+    while at < copied.leads.len() {
+        let (node, to) = copied.leads[at]
+        at += 1
+        let there = if is_of(mut vm, to, ROOT) { root } else { try copy_of(mut vm, mut copied, to) }
+        try (vm.hooks.set_node_redirect)(mut vm, node, there)
+    }
+    for name in names {
+        if let one = mut given.find(name) {
+            if one.rest == NULL {
+                one.was = (try seen(mut vm, one.node)).0
+            }
+        }
+    }
+    // The server's thread builds it on Paper once more, after another did.
+    for second in [false, true] {
+        let event = new_event(mut vm, ASYNC_PLAYER_SEND_COMMANDS_EVENT, player)
+        vm.put_r(event, TREE, root)
+        vm.put_i(event, IS_SECOND, int(second))
+        vm.put_i(event, ASYNC, int(not second))
         _ = tell(mut vm, event)
     }
     var left: List<String> = []
     var sent: List<Sent> = []
-    let all = try (vm.hooks.node_children)(mut vm, root)
-    for node in try elements(mut vm, all) {
+    let children = try (vm.hooks.node_children)(mut vm, root)
+    for node in try elements(mut vm, children) {
         if is_of(mut vm, node, ARGUMENT) {
             continue
         }
         let word = try (vm.hooks.node_name)(mut vm, node)
         let name = try vm.text(word)
         left.push(name.copy())
-        if let (before, is_bare) = given.get(name) {
-            if before == node {
-                let under = try (vm.hooks.node_children)(mut vm, node)
-                if is_bare and not (try elements(mut vm, under)).is_empty() {
-                    sent.push(Sent { node: node, name: name, adds: true })
+        var beside = NULL
+        var was: List<Tag>? = none
+        var is_told = false
+        if let one = given.find(name) {
+            if one.node == node {
+                if one.rest != NULL {
+                    if try is_plain(mut vm, node, one.rest) {
+                        continue
+                    }
+                    let under = try (vm.hooks.node_children)(mut vm, node)
+                    let after = try (vm.hooks.node_children)(mut vm, one.rest)
+                    if (try elements(mut vm, under)).contains(one.rest) and (try elements(mut vm, after)).is_empty() {
+                        beside = one.rest
+                    }
                 }
-                continue
+                was = one.was.copy()
+                // `jrt.command_trees` tells what's wrong with one of the plugin's own.
+                is_told = one.rest == NULL and was == none
             }
         }
-        sent.push(Sent { node: node, name: name, adds: false })
+        let (now, wrong) = try seen(mut vm, node)
+        if let why = wrong {
+            if not is_told {
+                log_thrown(mut vm, "ERROR", "Could not show a player the arguments a plugin gave /{name}", why)
+            }
+        } else if now != was {
+            sent.push(Sent { node: node, name: name, beside: beside })
+        }
     }
-    if left != names {
-        reply.set("commands", Tag.List(left.map(|n| Tag.String(n.copy()))))
-    }
-    if not sent.is_empty() {
-        var trees: List<Tag> = if let List(had) = e.tag("trees") ?? Tag.End { had } else { [] }
-        trees.push(try tree_of_all(mut vm, sent))
-        reply.set("trees", Tag.List(trees))
-    }
+    return (left, if sent.is_empty() { none } else { some(try tree_of_all(mut vm, sent)) })
 }
 
-//@on commands_sent com/destroystokyo/paper/event/brigadier/AsyncPlayerSendCommandsEvent
-pub fn nodes_sent(vm: mut Vm, e: Happening, reply: mut Reply) {
-    let event = about(mut vm, e, ASYNC_PLAYER_SEND_COMMANDS_EVENT) else return
-    if let err(why) = bring(mut vm, e, event, mut reply) {
-        // They're shown as they were then.
-        log_thrown(mut vm, "ERROR", "Could not show a player the commands as a plugin changed them", why)
+// A command the plugin has no nodes of.
+fn plain(vm: mut Vm, name: Ref) -> Given ! Thrown {
+    let line = vm.single(PLAIN_LINE)
+    let node = try (vm.hooks.new_literal_node)(mut vm, name, line, NULL, NULL, NULL, 0)
+    let kind = try (vm.hooks.greedy_string)(mut vm)
+    let word = vm.new_text("args")
+    let rest = try (vm.hooks.new_argument_node)(mut vm, word, kind, line, NULL, NULL, NULL, 0, line)
+    try (vm.hooks.node_add)(mut vm, node, rest)
+    return Given { node: node, rest: rest, was: none }
+}
+
+// Whether nobody has done anything to one of those, whose argument is `rest`.
+fn is_plain(vm: mut Vm, node: Ref, rest: Ref) -> bool ! Thrown {
+    let line = vm.single(PLAIN_LINE)
+    let under = try (vm.hooks.node_children)(mut vm, node)
+    if (try elements(mut vm, under)) != [rest] or (try (vm.hooks.node_command)(mut vm, node)) != line or (try (vm.hooks.node_redirect)(mut vm, node)) != NULL {
+        return false
     }
+    let after = try (vm.hooks.node_children)(mut vm, rest)
+    return (try elements(mut vm, after)).is_empty()
+}
+
+fn copy_of(vm: mut Vm, copied: mut Copied, node: Ref) -> Ref ! Thrown {
+    if let had = copied.made.get(node.id) {
+        return had
+    }
+    let name = try (vm.hooks.node_name)(mut vm, node)
+    let runs = try (vm.hooks.node_command)(mut vm, node)
+    let check = try (vm.hooks.node_requirement)(mut vm, node)
+    let modifier = try (vm.hooks.node_modifier)(mut vm, node)
+    let forks = try (vm.hooks.node_forks)(mut vm, node)
+    var made = NULL
+    if is_of(mut vm, node, ARGUMENT) {
+        let kind = try (vm.hooks.node_type)(mut vm, node)
+        let completes = try (vm.hooks.node_suggestions)(mut vm, node)
+        made = try (vm.hooks.new_argument_node)(mut vm, name, kind, runs, check, NULL, modifier, forks, completes)
+    } else {
+        made = try (vm.hooks.new_literal_node)(mut vm, name, runs, check, NULL, modifier, forks)
+    }
+    copied.made.insert(node.id, made)
+    let to = try (vm.hooks.node_redirect)(mut vm, node)
+    if to != NULL and (is_of(mut vm, to, ROOT) or (try (vm.hooks.node_can_use)(mut vm, to, copied.source)) != 0) {
+        copied.leads.push((made, to))
+    }
+    let under = try (vm.hooks.node_children)(mut vm, node)
+    for c in try elements(mut vm, under) {
+        if (try (vm.hooks.node_can_use)(mut vm, c, copied.source)) != 0 {
+            let child = try copy_of(mut vm, mut copied, c)
+            try (vm.hooks.node_add)(mut vm, made, child)
+        }
+    }
+    return made
+}
+
+//@ com/destroystokyo/paper/event/brigadier/AsyncPlayerSendCommandsEvent.<init>(Lorg/bukkit/entity/Player;Lcom/mojang/brigadier/tree/RootCommandNode;Z)V
+pub fn init_sending(vm: mut Vm, this: Ref, player: Ref, root: Ref, is_second: bool) ! Thrown {
+    try vm.not_null(this)
+    vm.put_r(this, 1, player)
+    vm.put_r(this, TREE, root)
+    vm.put_i(this, IS_SECOND, int(is_second))
+    vm.put_i(this, ASYNC, int(not is_second))
+}
+
+// A plugin may run and complete one it has no nodes of itself.
+
+fn sender_of(vm: mut Vm, context: Ref) -> Ref ! Thrown {
+    let source = try (vm.hooks.context_source)(mut vm, context)
+    return if vm.is_a(source, COMMAND_SOURCE) { vm.peek_r(source, SENDER) } else { NULL }
+}
+
+//@ calcite/PlainLine.run(Lcom/mojang/brigadier/context/CommandContext;)I
+pub fn run_line(vm: mut Vm, this: Ref, context: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(context)
+    let who = try sender_of(mut vm, context)
+    let held = try (vm.hooks.context_input)(mut vm, context)
+    let line = try vm.text(held)
+    return int(try dispatch(mut vm, who, line.trim_prefix("/")))
+}
+
+//@ calcite/PlainLine.getSuggestions(Lcom/mojang/brigadier/context/CommandContext;Lcom/mojang/brigadier/suggestion/SuggestionsBuilder;)Ljava/util/concurrent/CompletableFuture;
+pub fn complete_rest(vm: mut Vm, this: Ref, context: Ref, builder: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(context)
+    try vm.not_null(builder)
+    let who = try sender_of(mut vm, context)
+    let held = try (vm.hooks.builder_text)(mut vm, builder)
+    let line = try vm.text(held)
+    let typed = line.trim_prefix("/")
+    // Each takes the last word's place.
+    let word = if let at = line.find_last(" ") { at + 1 } else { line.len() }
+    let found = try complete_line(mut vm, who, typed)
+    let from = try (vm.hooks.builder_from)(mut vm, builder, i32.wrap(line[..word].utf16_len()))
+    for one in found {
+        let text = vm.new_text(one.copy())
+        _ = try (vm.hooks.suggest_text)(mut vm, from, text)
+    }
+    return try (vm.hooks.builder_done)(mut vm, from)
 }

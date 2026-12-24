@@ -69,6 +69,8 @@ Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y simila
 | `dimension <dimension> [<player>]` | Lleva a un jugador a otra dimensión, para pruebas |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv]` | Muestra o cambia el idioma de los comandos y avisos de Calcite (desde la consola también cambia la interfaz de consola y los registros de Calcite) |
 
+Un plugin hecho para Paper puede tomar el nombre de uno de estos, como `/health`, igual que allí. El registro lo dice una vez cuando el plugin arranca. El de Calcite pasa a ser `/calcite:health`. Ese nombre funciona siempre, así que úsalo en los scripts.
+
 ## Registros {#logs}
 
 Cada línea va a la consola y a `logs/latest.log`, con el formato de Mojang, `[12:04:31] [Server thread/INFO]: ...`, y el archivo rota igual que en vanilla: al arrancar y en la primera línea de cada día, hacia `logs/<day>-<N>.log.gz`, hasta siete por día. El archivo se escribe, rota y comprime fuera del hilo del servidor, de modo que un disco lento nunca retrasa un tick.

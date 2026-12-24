@@ -734,6 +734,9 @@ pub struct DistanceManager {
     ticking_gen: u64 = 1
     main: Deque<MainTask> = Deque<MainTask>()
     simulation_range: i32 = 10
+    // The simulation distance of each player whom a plugin gave one of their own, by their entity ID
+    // (CAL-2839).
+    own_ranges: Map<i32, i32> = Map()
     // The chunks whose holders' levels changed since the world last asked, in the order they
     // were updated.
     changes: List<i64> = List<i64>()
@@ -968,15 +971,20 @@ impl DistanceManager {
     }
 
     /// Adds `player` in `chunk`, as `addPlayer` does: the trackers are told, and the chunk gets a
-    /// player simulation ticket, at 31 less the simulation distance.
+    /// player simulation ticket, at 31 less the simulation distance, or less the furthest of its
+    /// players' own.
     pub fn add_player(mut self, chunk: i64, player: i32) {
+        let before = self.ticket_level_at(chunk)
         if not self.players.at.contains(chunk) {
             self.players.at.insert(chunk, Set<i32>())
         }
         self.players.at[chunk].insert(player)
         self.spawn.update(chunk, 0, true, self.spawn_levels)
         self.player.update(chunk, 0, true, self.player_levels)
-        let level = self.player_ticket_level()
+        let level = self.ticket_level_at(chunk) ?? self.player_ticket_level()
+        if let was = before {
+            if was != level { _ = self.remove_ticket(chunk, Ticket.new(TicketType.PlayerSimulation, was)) }
+        }
         _ = self.add_ticket(chunk, Ticket.new(TicketType.PlayerSimulation, level))
     }
 
@@ -987,13 +995,51 @@ impl DistanceManager {
         if not self.players.at.contains(chunk) {
             panic("NullPointerException: no player was added in the chunk a player is taken out of")
         }
+        let before = self.ticket_level_at(chunk)
         self.players.at[chunk].remove(player)
         if self.players.at[chunk].is_empty() {
             _ = self.players.at.remove(chunk)
             self.spawn.update(chunk, i32.MAX, false, self.spawn_levels)
             self.player.update(chunk, i32.MAX, false, self.player_levels)
-            let level = self.player_ticket_level()
+            let level = before ?? self.player_ticket_level()
             _ = self.remove_ticket(chunk, Ticket.new(TicketType.PlayerSimulation, level))
+        } else {
+            self.change_level(chunk, before)
+        }
+    }
+
+    /// Gives `player` a simulation distance of their own in this dimension, or with 0 the dimension's
+    /// (CAL-2839). It stays while they move, until it's changed.
+    pub fn set_own_range(mut self, player: i32, range: i32) {
+        if (self.own_ranges.get(player) ?? 0) == range.max(0) { return }
+        var chunk: i64? = none
+        for (k, all) in self.players.at {
+            if all.contains(player) { chunk = some(k) }
+        }
+        let before = if let k = chunk { self.ticket_level_at(k) } else { none }
+        if range > 0 { self.own_ranges.insert(player, range) } else { _ = self.own_ranges.remove(player) }
+        if let k = chunk { self.change_level(k, before) }
+    }
+
+    // The level of the player simulation ticket of `chunk`, or nothing where it has no players.
+    fn ticket_level_at(self, chunk: i64) -> i32? {
+        let all = self.players.at.find(chunk) else return none
+        let usual = self.player_ticket_level()
+        if self.own_ranges.is_empty() { return some(usual) }
+        var level = PLAYER_TICKET_LEVEL
+        for player in all {
+            level = level.min(if let own_one = self.own_ranges.get(player) { (PLAYER_TICKET_LEVEL - own_one).max(0) } else { usual })
+        }
+        return some(level)
+    }
+
+    // The player simulation ticket of `chunk`, which was at `before`, moved to where it belongs now.
+    fn change_level(mut self, chunk: i64, before: i32?) {
+        let was = before else return
+        let level = self.ticket_level_at(chunk) else return
+        if was != level {
+            _ = self.remove_ticket(chunk, Ticket.new(TicketType.PlayerSimulation, was))
+            _ = self.add_ticket(chunk, Ticket.new(TicketType.PlayerSimulation, level))
         }
     }
 
@@ -1017,13 +1063,19 @@ impl DistanceManager {
     }
 
     /// Sets the simulation distance, as `updateSimulationDistance` does: every player simulation
-    /// ticket moves to 31 less it.
+    /// ticket moves to 31 less it. Players with a distance of their own keep it.
     pub fn update_simulation_distance(mut self, distance: i32) {
-        if distance != self.simulation_range {
+        if distance == self.simulation_range { return }
+        if self.own_ranges.is_empty() {
             self.simulation_range = distance
             let level = self.player_ticket_level()
             self.tickets.replace_level_of_type(level, TicketType.PlayerSimulation, mut self.trackers)
+            return
         }
+        var levels = List<(i64, i32?)>()
+        for (chunk, _) in self.players.at { levels.push((chunk, self.ticket_level_at(chunk))) }
+        self.simulation_range = distance
+        for (chunk, before) in levels { self.change_level(chunk, before) }
     }
 
     /// The view distance the player tickets reach.

@@ -883,6 +883,13 @@ extern "C" {
 #define CALCITE_V1_EVENT_BLOCK_BREAK_BLOCK 294u
 #define CALCITE_V1_EVENT_BREW_MIX 300u
 #define CALCITE_V1_EVENT_CUSTOM_CLICK 310u
+#define CALCITE_V1_EVENT_WHITELIST_TOGGLED 311u
+#define CALCITE_V1_EVENT_WHITELIST_CHANGE 312u
+#define CALCITE_V1_EVENT_QUERY 313u
+#define CALCITE_V1_EVENT_CONNECTION_CONFIGURED 314u
+#define CALCITE_V1_EVENT_CONFIGURATION_CLICK 315u
+#define CALCITE_V1_EVENT_COOKIE_ANSWER 316u
+#define CALCITE_V1_EVENT_CODE_OF_CONDUCT 317u
 #define CALCITE_V1_EVENT_BUNDLE_SELECT 320u
 #define CALCITE_V1_EVENT_TRADE_RESULT 321u
 #define CALCITE_V1_EVENT_HOPPER_TRANSFER 322u
@@ -2537,7 +2544,7 @@ typedef struct CalciteHostV1 {
     int32_t (*block_drops)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_change)(void* host, uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
-    int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*feature_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_look)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_layer)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_outline)(void* host, uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -2570,12 +2577,15 @@ typedef struct CalciteHostV1 {
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*block_update)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
-    void* reserved_624[1];
+    int32_t (*structure_look)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*data_upgrade)(void* host, uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
     void* reserved_626[14];
     int32_t (*argument_look)(void* host, uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_data_packs)(void* host, uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_642[18];
+    int32_t (*connection_go_on)(void* host, uint64_t ctx, uint64_t connection);
+    int32_t (*connection_act)(void* host, uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+    int32_t (*connection_mods)(void* host, uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+    void* reserved_645[15];
     int32_t (*command_turn)(void* host, uint64_t ctx, int64_t number, uint32_t* out);
     int32_t (*command_check)(void* host, uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
     void* reserved_662[8];
@@ -3410,18 +3420,18 @@ CALCITE_V1_IMPORT("world_set_weather") int32_t calcite_v1_world_set_weather(uint
  */
 CALCITE_V1_IMPORT("player_selected_slot") int32_t calcite_v1_player_selected_slot(uint64_t ctx, uint64_t player, uint32_t* out);
 /* Unloads an empty dynamic Anvil world with a durable save and replaces its single snapshot
- * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. Returns
- * `unsupported` while `rescue-journal` is on, which is the default. (ID 199)
+ * off-tick. Poll the same call after `pending`. Reopen the world by name after completion. (ID
+ * 199)
  */
 CALCITE_V1_IMPORT("world_snapshot") int32_t calcite_v1_world_snapshot(uint64_t ctx, uint64_t world);
 /* Unloads an empty dynamic Anvil world and restores its snapshot off-tick. Poll the same call
- * after `pending`. Reopen the world by name after completion. Returns `unsupported` while
- * `rescue-journal` is on, which is the default. (ID 200)
+ * after `pending`. Reopen the world by name after completion. After `io_error` its files are as
+ * they were. (ID 200)
  */
 CALCITE_V1_IMPORT("world_rollback") int32_t calcite_v1_world_rollback(uint64_t ctx, uint64_t world);
 /* Unloads and deletes an empty dynamic Anvil world and its snapshot off-tick. Poll the same call
- * after `pending`. The template is unchanged. Returns `unsupported` while `rescue-journal` is on,
- * which is the default. (ID 201)
+ * after `pending`. The template is unchanged. After `io_error` its files are as they were. (ID
+ * 201)
  */
 CALCITE_V1_IMPORT("world_delete") int32_t calcite_v1_world_delete(uint64_t ctx, uint64_t world);
 /* Creates a player ban after a successful global command or scheduled callback, and disconnects
@@ -3501,12 +3511,13 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where
  * the client connected), `typed_host` (String, what the player typed, which differs from `host`
  * when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`),
- * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.21, `channels` (List of
- * String), the custom payload channels the client announced, and `options` (Compound), the
- * client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`,
- * `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand`
- * (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles`
- * (String: `all`, `decreased` or `minimal`). (ID 212)
+ * `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.23, `transferred` (Byte),
+ * whether another server sent the client here, `brand` (String), what the client calls itself,
+ * missing until it says so, `channels` (List of String), the custom payload channels the client
+ * announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int),
+ * `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts`
+ * (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte),
+ * `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`). (ID 212)
  */
 CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet
@@ -4811,7 +4822,7 @@ CALCITE_V1_IMPORT("world_change") int32_t calcite_v1_world_change(uint64_t ctx, 
  * with more blocks than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`.
  * (ID 587)
  */
-CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("feature_look") int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
 /* Reads one part of what a chunk is like as it stands, without loading it. `state` has `loaded`,
  * `generated`, `forced`, `inhabited`, the ticks players have been near it, `ticking`, how much of
  * it ticks: 0 nothing, 1 its blocks, 2 its entities too, and `tickets`, the IDs of the plugins
@@ -4967,6 +4978,14 @@ CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint
  * `block_set` does. (ID 623)
  */
 CALCITE_V1_IMPORT("block_update") int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+/* What a structure made at a place would set in one chunk, without setting it. The structure is
+ * the one the world's seed gives that place, in any biome. Asked for its chunks one after another
+ * within a tick, it stays the same one, whose parts keep the height that the first chunk gave
+ * them. Chunks that aren't loaded count as air. Returns `not_found` for a structure there isn't,
+ * `bad_argument` for a place outside the world, and `budget_exceeded` for a chunk with more blocks
+ * than fit. Only WebAssembly plugins can ask: a native plugin gets `unsupported`. (ID 624)
+ */
+CALCITE_V1_IMPORT("structure_look") int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* A piece of a world that an older version of Minecraft saved, as this one saves it. `kind` is
  * `block_state`, `block_entity`, `entity`, `chunk`, `player` or `structure`, or `item_name` or
  * `biome`, which have their ID in `id`. A chunk can have its `dimension` in `__context`, as
@@ -4997,6 +5016,34 @@ CALCITE_V1_IMPORT("argument_look") int32_t calcite_v1_argument_look(uint64_t ctx
  * `command_run_console`. (ID 641)
  */
 CALCITE_V1_IMPORT("server_data_packs") int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+/* Lets go of a connection this plugin holds since `connection_configured`, as the next tick
+ * starts. The client goes on once no other plugin holds it. Does nothing to a connection this
+ * plugin doesn't hold. (ID 642)
+ */
+CALCITE_V1_IMPORT("connection_go_on") int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+/* Does something to a connection in configuration or play, as the next tick starts, in the order
+ * of the calls. `show_dialog` takes `dialog`, the ID of one the server has or a whole one, and
+ * closes the open one without it. `store_cookie` takes `key` and `value`, a byte array of up to
+ * 5120. `ask_cookie` takes `key`, and the answer comes as `cookie_answer`. `show_links` takes
+ * `links`, each with a `type` from 0 to 9 or a `name`, and a `url`. `report_details` takes
+ * `details`, up to 32 texts by their titles, for the client's crash reports. `transfer` takes
+ * `host` and `port`, and fires no `player_transfer`. `disconnect` takes `reason`, a text
+ * component, and fires no `player_kick`. `payload` takes `channel`, which the plugin has opened
+ * with `channel_open`, and `payload`, a byte array, and is dropped if the client hasn't announced
+ * the channel. `reset_chat` makes a client in configuration forget its signed chat. `add_pack`
+ * takes a resource pack's `id`, a UUID as four integers, its `url`, and optionally its `hash`,
+ * `required` and a `prompt`, and what the client does with it comes as `resource_pack_status`.
+ * `remove_pack` takes an `id`, and takes every pack away without it. `transfer` and `disconnect`
+ * also need `player_admin`, and `payload` needs `modded_clients`. An act that can't be done after
+ * all, such as with a dialog the server doesn't have, is logged. (ID 643)
+ */
+CALCITE_V1_IMPORT("connection_act") int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+/* Returns the mods the client on `connection` says it has, as an unnamed binary NBT list of
+ * compounds with `id` (String) and `properties` (Compound), each a String by its ID. Clients since
+ * 26.4 send them as configuration starts. The list is empty for a client that sent none, which
+ * doesn't mean it has none. (ID 644)
+ */
+CALCITE_V1_IMPORT("connection_mods") int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* While a command runs, has its queue call the plugin back once it comes to that, after what was
  * given before: a call for a command whose input has `turn`, the number, and an empty `command`.
  * So a plugin that runs a command of its own keeps to the game's order. False if no command runs,
