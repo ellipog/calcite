@@ -58,7 +58,7 @@ The work is done off the tick, and the [`@io`](async-io.md) callback runs once t
 
 - The name is the plugin's own: 1 to 64 of `a` to `z`, `0` to `9`, `_`, `-` and `.`. Two plugins can use the same name.
 - Publishing a name again replaces its pack once the new one is ready. If the new one fails, the old one stays up.
-- A pack can be 64 MiB. A plugin can have 128 packs, 512 MiB together.
+- A pack can be 250 MiB. A plugin can have 128 packs, 1 GiB together.
 - A browser saves the pack as `<name>.zip`. Give `file_name` to pick another name.
 - A plugin reload and a hot restart keep the packs. After an ordinary start, publish them again.
 

@@ -31,5 +31,6 @@ Linux と macOS では、新しいビルドへの再起動中でもプレイヤ�
 9. [プラグインのインストール](installing-plugins.md)
 10. [録画とリプレイ](recording.md)
 11. [ワールドとバニラ互換性](vanilla.md)
-12. [プロファイリング](profiling.md)
-13. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)
+12. [ワールドとジェネレーターの地図](maps.md)
+13. [プロファイリング](profiling.md)
+14. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)

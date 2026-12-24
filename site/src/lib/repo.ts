@@ -24,6 +24,19 @@ export function localizedPath(path: string, locale: Locale = DEFAULT_LOCALE): st
 
 export const readLocalized = (path: string, locale: Locale = DEFAULT_LOCALE) => read(localizedPath(path, locale));
 
+/** The guide's pictures, each a PNG, served at `/docs-media/<name>`. */
+const PICTURES = 'docs/guide/images';
+export const pictureNames = () => readdirSync(join(ROOT, PICTURES)).filter((f) => f.endsWith('.png'));
+export const readPicture = (name: string) => readFileSync(join(ROOT, PICTURES, name));
+
+/** The address of the picture at `path` in the repo, and its size in pixels, from the PNG's header. */
+export function pictureAt(path: string): { src: string; width: number; height: number } {
+	const name = posix.basename(path);
+	if (posix.dirname(path) !== PICTURES || !pictureNames().includes(name)) throw new Error(`${path}: the guide's pictures are PNG files in ${PICTURES}/`);
+	const png = readPicture(name);
+	return { src: `/docs-media/${name}`, width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+}
+
 export interface Doc {
 	slug: string;
 	/** Canonical repo path (used for link resolution and git metadata). */
