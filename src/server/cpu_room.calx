@@ -27,11 +27,15 @@ pub const MOST_WAIT: u64 = 4
 
 // The places in `CpuRoom.cells`, which any thread reads and writes: when the next look is due, in
 // nanoseconds from `began`; whether the last one found the group near its limit, 1 or 0; how many
-// things now go before the tick's room; and the nanoseconds the workers have waited so far.
+// `Rush`es are held now; and the nanoseconds the workers have waited so far.
 const NEXT: usize = 0
 const FULL: usize = 1
-const HURRIED: usize = 2
+const RUSHES: usize = 2
 const WAITED: usize = 3
+
+fn add(cells: Shared<List<i64>>, i: usize, by: i64) {
+    _ = unsafe { cells.value.as_ptr().addr().to_ptr<i64>().add(i).atomic_fetch_add_acq_rel(by) }
+}
 
 /// What the group may use, and what it had used at each of the last looks: when, in nanoseconds from
 /// `began`, and how many nanoseconds of processor time.
@@ -83,6 +87,18 @@ impl Meter {
     }
 }
 
+/// Has the workers go on without waiting, whatever is used, for as long as something holds it: while
+/// the tick thread waits for something they make, or nothing ticks. It ends as its holder does, so no
+/// way out of a wait can leave it behind.
+@handle
+pub struct Rush {
+    cells: Shared<List<i64>>
+}
+
+impl Rush {
+    fn drop(mut self) { add(self.cells, RUSHES, -1) }
+}
+
 /// The room, which every generator's workers and the tick thread share.
 pub struct CpuRoom {
     began: Instant
@@ -124,25 +140,21 @@ impl CpuRoom {
         unsafe { self.cells.value.as_ptr().addr().to_ptr<i64>().add(i).atomic_store_release(to) }
     }
 
-    /// Has the workers go on without waiting, whatever is used, while the tick thread waits for
-    /// something they make or nothing ticks. Each `hurry` is ended by a `calm`.
-    pub fn hurry(self) {
-        _ = unsafe { self.cells.value.as_ptr().addr().to_ptr<i64>().add(HURRIED).atomic_fetch_add_acq_rel(1) }
+    /// A `Rush`, held till what's given back ends.
+    pub fn rush(self) -> Rush {
+        add(self.cells, RUSHES, 1)
+        return Rush { cells: self.cells.copy() }
     }
 
-    /// Ends one `hurry`.
-    pub fn calm(self) {
-        _ = unsafe { self.cells.value.as_ptr().addr().to_ptr<i64>().add(HURRIED).atomic_fetch_add_acq_rel(-1) }
+    /// How many `Rush`es are held now. One that nothing would end keeps the workers from ever waiting
+    /// again.
+    pub fn rushes(self) -> i64 {
+        return self.cell(RUSHES)
     }
 
-    /// Whether anything goes before the tick's room now.
-    pub fn hurried(self) -> bool {
-        return self.cell(HURRIED) > 0
-    }
-
-    /// Whether the group is near its limit, and nothing goes before the tick's room.
+    /// Whether the group is near its limit, and no `Rush` is held.
     pub fn full(mut self) -> bool {
-        if self.hurried() { return false }
+        if self.rushes() > 0 { return false }
         let now = unsafe { Instant.now() }.nanos_since(self.began)
         if i64.wrap(now) >= self.cell(NEXT) {
             if let taken = self.meter.next() {
@@ -159,8 +171,8 @@ impl CpuRoom {
         return self.cell(FULL) != 0
     }
 
-    /// Waits till the group isn't near its limit, or something goes before the tick's room, but at
-    /// most `MOST_WAIT` times `last_ns`, what the worker's last job took.
+    /// Waits till the group isn't near its limit, or a `Rush` is held, but at most `MOST_WAIT` times
+    /// `last_ns`, what the worker's last job took.
     pub fn wait(mut self, last_ns: u64) {
         let most = last_ns * MOST_WAIT
         let start = unsafe { Instant.now() }
@@ -169,11 +181,18 @@ impl CpuRoom {
             unsafe { thread.sleep(NAP_NS.min(most - waited)) }
             waited = unsafe { Instant.now() }.nanos_since(start)
         }
-        _ = unsafe { self.cells.value.as_ptr().addr().to_ptr<i64>().add(WAITED).atomic_fetch_add_relaxed(i64.wrap(waited)) }
+        add(self.cells, WAITED, i64.wrap(waited))
     }
 
     /// How many nanoseconds the workers have waited so far, added up over them.
     pub fn waited_ns(self) -> u64 {
         return u64.wrap(self.cell(WAITED))
+    }
+
+    /// What `/diag`'s file says of it, in English, under a limit of `cores` processors, 0 for none.
+    pub fn told(self, cores: f64) -> String {
+        let limit = if cores > 0.0 { "the limit of {"{(cores * 100.0 + 0.5).floor() / 100.0}".trim_suffix(".0")} processors" } else { "no processor limit" }
+        let tenths = self.waited_ns() / 100000000
+        return "World generation under {limit}: its threads waited {tenths / 10}.{tenths % 10} s in all for the ticks, and {self.rushes()} things now have them not wait"
     }
 }

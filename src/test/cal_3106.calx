@@ -8,17 +8,25 @@ module test.cal_3106
 // - a worker's wait: no longer than its last job allows, over as the group has room again, and over at
 //   once where something goes first;
 // - a server whose group is always at its limit: its generator waits and every chunk still comes, but it
-//   doesn't wait while the levels are prepared, while a command waits for a search, or once the server
-//   stops.
+//   doesn't wait while the levels are prepared, while a command waits for a search, in a pregeneration, or
+//   once the server stops;
+// - what has it not wait lets go each time, or it would never wait again: a search that finds something and
+//   one that finds nothing, a wait for a chunk that's given up on, a pregeneration that's paused, canceled
+//   or still on as the server stops, and a stop while the levels are prepared;
+// - `/diag` tells of it, and with `leave-cpu-for-ticks` off there's nothing to tell.
 
-import server.cpu_room.{CpuRoom, LIMIT_NS, LOOK_NS, MOST_WAIT, Meter, NAP_NS}
+import server.access.{Access}
+import server.cpu_probe.{probes}
+import server.cpu_room.{CpuRoom, LIMIT_NS, LOOK_NS, MOST_WAIT, Meter, NAP_NS, Rush}
 import server.link.{Link}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import server.log.{Entry}
+import std.fs.{glob, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.thread
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
-import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server_on, stopped}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server_on, stopped}
+import world.pos.{ChunkPos}
 
 const NETHER: usize = 1
 const MS: u64 = 1000000
@@ -130,14 +138,24 @@ fn fills(room: mut CpuRoom) {
 
 struct Hurry {
     room: CpuRoom
+    over: Receiver<bool>
 }
 
 impl Task for Hurry {
     fn run(own self) {
         pause(20 * NAP_NS)
-        self.room.hurry()
+        let _rush = self.room.rush()
+        var over = self.over
+        _ = over.wait()
     }
 }
+
+// How many things have the workers of `room` not wait now is `want`, as it's `way`.
+fn rushed(room: CpuRoom, want: i64, way: str) {
+    check(room.rushes() == want, "{way}: {room.rushes()} things have the workers not wait, expected {want}")
+}
+
+fn drop_rush(_held: own Rush?) {}
 
 // How long it says it waited.
 fn waited_in(room: mut CpuRoom, last: u64) -> u64 {
@@ -153,17 +171,27 @@ fn waits(base: String) {
     check(waited_in(mut room, 0) == 0, "waited before its first job")
 
     // Something goes first: not full, and a wait that has begun is over.
-    room.hurry()
-    room.hurry()
-    room.calm()
-    check(room.hurried() and not room.full() and waited_in(mut room, 1000 * MS) == 0, "waited though something goes first")
-    room.calm()
-    check(not room.hurried(), "still hurried")
+    var first = some(room.rush())
+    let second = some(room.rush())
+    first = none
+    check(first == none and second != none, "neither is held")
+    rushed(room, 1, "one of two let go")
+    check(not room.full() and waited_in(mut room, 1000 * MS) == 0, "waited though something goes first")
+    drop_rush(second)
+    rushed(room, 0, "both let go")
     fills(mut room)
-    let other = unsafe { Thread.spawn(Hurry { room: room.share() }) }
+    let over = Receiver<bool>()
+    var ends = over.sender()
+    let other = unsafe { Thread.spawn(Hurry { room: room.share(), over: over }) }
     let cut = waited_in(mut room, 60000 * MS)
+    rushed(room, 1, "it's still held")
+    ends.send(true)
     other.join()
+    rushed(room, 0, "its holder's gone")
     check(cut > 0 and cut < 60000 * MS, "waited {cut} though something came first")
+    let told = room.told(2.5)
+    check(told.contains("under the limit of 2.5 processors") and told.contains("and 0 things"), told)
+    check(room.told(4.0).contains("the limit of 4 processors") and room.told(0.0).contains("no processor limit"), room.told(4.0))
 
     // The group has room again.
     let dir = "{base}/again"
@@ -202,15 +230,34 @@ fn full_in(rig: Rig, side: i32) -> bool {
     return true
 }
 
-fn on_a_server(v: Vanilla, base: String) {
+fn opened(v: Vanilla) -> Rig {
     let net = Net.new()!
     let server = open_server_on(v, Link.live(net), "{WORLDS}/cal3106", true)
-    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    return Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+}
+
+// Ticks till `want` things have the workers not wait.
+fn till_rushed(rig: mut Rig, room: CpuRoom, want: i64, way: str) {
+    let start = unsafe { Instant.now() }
+    while room.rushes() != want {
+        check(unsafe { Instant.now() }.secs_since(start) < 60.0, "{way}: {room.rushes()} things have the workers not wait, never {want}")
+        rig.tick()
+    }
+}
+
+fn says(rig: mut Rig, command: str, what: str) {
+    let said = answer(mut rig, String(command))
+    check(said.contains(what), "{command}: {said}")
+}
+
+// The room of a server that ran and stopped, whose levels were waited for in every way.
+fn on_a_server(v: Vanilla, base: String) -> CpuRoom {
+    var rig = opened(v)
     let room = starved(base)
     rig.server.share_room_for_test(room.share())
-    check(room.hurried(), "the workers wait while the levels are prepared")
+    rushed(room, 1, "the levels are being prepared")
     while not rig.server.ready() { rig.tick() }
-    check(not room.hurried(), "the workers don't wait once they're prepared")
+    rushed(room, 0, "the levels are prepared")
 
     // Chunks come though the group is always at its limit, the generator waiting before its jobs.
     rig.server.command("execute in minecraft:the_nether run forceload add 0 0 63 63")
@@ -226,19 +273,94 @@ fn on_a_server(v: Vanilla, base: String) {
     rig.server.command("scoreboard objectives add far dummy")
     rig.server.command("execute store result score #far far in minecraft:the_nether run locate structure minecraft:fortress")
     hears(mut rig, "The nearest minecraft:fortress")
-    check(not room.hurried(), "still hurried after a search")
+    rushed(room, 0, "a search found something")
+    says(mut rig, "execute in minecraft:the_nether run locate structure minecraft:monument", "Could not find")
+    rushed(room, 0, "a search found nothing")
 
+    // A chunk the server's thread waits for, and one it gives up on at once.
+    check(rig.server.read_chunk_now(NETHER, ChunkPos { x: 40, z: 40 }), "the chunk never came")
+    rushed(room, 0, "a chunk came")
+    rig.server.passes_give_up_for_test(some(0))
+    check(not rig.server.read_chunk_now(NETHER, ChunkPos { x: 80, z: 80 }), "it wasn't given up on")
+    rushed(room, 0, "a chunk was given up on")
+    rig.server.passes_give_up_for_test(none)
+
+    // A pregeneration with nobody on the server, paused, going on and canceled.
+    says(mut rig, "pregen dimension minecraft:the_nether", "the_nether")
+    says(mut rig, "pregen center 5000 5000", "5000")
+    says(mut rig, "pregen radius 2000", "2000")
+    says(mut rig, "pregen start", "Pregenerating")
+    till_rushed(mut rig, room, 1, "a pregeneration is on")
+    says(mut rig, "pregen pause", "")
+    rushed(room, 0, "a pregeneration is paused")
+    says(mut rig, "pregen continue", "")
+    till_rushed(mut rig, room, 1, "a pregeneration goes on")
+    says(mut rig, "pregen cancel", "")
+    rushed(room, 0, "a pregeneration is canceled")
+
+    diagnosed(mut rig, base)
+
+    // One that's still on as the server stops goes with its level.
+    says(mut rig, "pregen start", "Pregenerating")
+    till_rushed(mut rig, room, 1, "a pregeneration is on again")
     rig.server.halt()
-    check(room.hurried(), "the workers wait as the server stops")
+    check(room.rushes() >= 1, "the workers wait as the server stops")
     stopped(mut rig)
+    rushed(room, 1, "the server stopped")
     println("ok server")
+    return room
+}
+
+// `/diag`'s file tells of the room. It's written at once while a profile runs.
+fn diagnosed(rig: mut Rig, base: String) {
+    let folder = "{base}/diag"
+    make_dir_all(folder.copy())!
+    var lines = List<Entry>()
+    rig.server.set_access(Access.load(folder.copy(), false, mut lines))
+    says(mut rig, "profile start", "Profile")
+    _ = answer(mut rig, String("diag"))
+    hears(mut rig, "debug/diag/diag-")
+    says(mut rig, "profile cancel", "")
+    let found = glob("{folder}/debug/diag/*.txt")!
+    check(found.len() == 1, "{found}")
+    let text = read_text(found[0].copy())!!
+    check(text.contains("\nWorld generation under ") and text.contains(" and 0 things now have them not wait\n"), text)
+}
+
+// Stopped while its levels are prepared.
+fn stopped_early(v: Vanilla, base: String) -> CpuRoom {
+    var rig = opened(v)
+    let room = starved(base)
+    rig.server.share_room_for_test(room.share())
+    check(not rig.server.ready(), "the levels are prepared already")
+    rig.server.halt()
+    stopped(mut rig)
+    rushed(room, 1, "the server stopped as its levels were prepared")
+    println("ok stopped early")
+    return room
+}
+
+// The levels have a room where the system has such limits, and none with the setting off.
+fn settings(v: Vanilla) {
+    for on in [true, false] {
+        var given = v.copy()
+        given.world.settings.leave_cpu_for_ticks = on
+        var rig = opened(given)
+        check((rig.server.cpu_room_for_test() != none) == (on and probes()), "leave-cpu-for-ticks={on} has the wrong room")
+        stopped(mut rig)
+    }
+    println("ok settings")
 }
 
 pub fn main() {
     let base = "{temp_dir()!}/calcite-cal3106-{unsafe { Timestamp.now() }.unix_ms}"
     looks(base)
     waits(base)
-    on_a_server(load_vanilla_data(), base)
+    let v = load_vanilla_data()
+    // Nothing of a server that's gone is left holding on.
+    rushed(on_a_server(v, base), 0, "the server's gone")
+    rushed(stopped_early(v, base), 0, "the server that stopped early is gone")
+    settings(v)
     remove_dir_all(base)!
     println("ok")
 }

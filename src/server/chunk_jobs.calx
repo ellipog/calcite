@@ -46,7 +46,7 @@ import pack.data.{Data}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import server.contain.{Budget, ContainTest, Site, contained_report}
-import server.cpu_room.{CpuRoom}
+import server.cpu_room.{CpuRoom, Rush}
 import server.crash.{Category, ContainedReport, ContainedTarget, CrashReport, ReportKind, chunk_file, sanitize_name}
 import server.i18n.{Locale, ParkEvent, ParkFailure, ParkLine}
 import server.log.{Entry, Look}
@@ -10881,8 +10881,8 @@ pub struct ChunkJobs {
     room: CpuRoom? = none
     // Whether idle bulk pregeneration is active (CAL-1512).
     bulk: bool = false
-    // Whether it has the workers leave no `room`.
-    bulk_hurries: bool = false
+    // Held while it is, as nobody plays then, so no worker leaves the tick thread `room`.
+    bulk_rush: Rush? = none
     gen_init_rx: Receiver<bool>
     gen_init_count: usize = 0
     gen_dispatch_tx: Sender<u8>? = none
@@ -11119,7 +11119,7 @@ impl ChunkJobs {
     pub fn locate(mut self, sought: own Wanted, x: i32, y: i32, z: i32, reach: Reach, known: own LevelStarts) -> Nearest {
         let more = reads_after(sought, reach)
         var back = self.locate_later(sought, x, y, z, reach, known) else return Nearest.nothing()
-        self.hurry(true)
+        let _rush = self.rush()
         var found = back.wait() ?? Nearest.nothing()
         // With the chunks vanilla's `locate` reads, which come after the answer (CAL-831), and
         // what it read of their saved starts (CAL-1190).
@@ -11131,7 +11131,6 @@ impl ChunkJobs {
                 }
             }
         }
-        self.hurry(false)
         return found
     }
 
@@ -11247,7 +11246,7 @@ impl ChunkJobs {
             return
         }
         self.bulk = active
-        self.hurry_bulk(active)
+        self.bulk_rush = if active and not self.close_requested { self.rush() } else { none }
         if self.storage == none {
             self.to_asks.send(Ask.Bulk(active))
         }
@@ -11338,10 +11337,8 @@ impl ChunkJobs {
         var back = Receiver<PlaceBack>()
         g.send(GenIn.Place(PlaceAsk { job: job, reply: back.sender() }))
         self.to_gen = some(g)
-        self.hurry(true)
-        let placed = back.wait()
-        self.hurry(false)
-        return placed
+        let _rush = self.rush()
+        return back.wait()
     }
 
     /// The biome source's biomes at the quarts `quarts`, by a worker, waited for (CAL-167); -1
@@ -11358,10 +11355,8 @@ impl ChunkJobs {
         var back = Receiver<List<i32>>()
         g.send(GenIn.Sample(SampleAsk { quarts: quarts.copy(), reply: back.sender() }))
         self.to_gen = some(g)
-        self.hurry(true)
-        let got = back.wait() ?? none_there
-        self.hurry(false)
-        return got
+        let _rush = self.rush()
+        return back.wait() ?? none_there
     }
 
     /// Asks which chunks `region`'s file has.
@@ -11433,10 +11428,8 @@ impl ChunkJobs {
         }
         var reply = Receiver<Proto>()
         self.to_asks.send(Ask.ProtoNow(pos, reply.sender()))
-        self.hurry(true)
-        let got = reply.wait() ?? Proto { started: true }
-        self.hurry(false)
-        return got
+        let _rush = self.rush()
+        return reply.wait() ?? Proto { started: true }
     }
 
     /// Reads the chunk at `pos` synchronously for `STRUCTURE_STARTS` when the IO thread and at
@@ -11448,10 +11441,8 @@ impl ChunkJobs {
         var reply = Receiver<Proto>()
         var asks = self.to_asks.share()
         asks.send(Ask.ProtoNow(pos, reply.sender()))
-        self.hurry(true)
-        let got = reply.wait() ?? Proto { started: true }
-        self.hurry(false)
-        return some(got)
+        let _rush = self.rush()
+        return some(reply.wait() ?? Proto { started: true })
     }
 
     /// Ensures the IO thread and at least one chunk worker are running so synchronous
@@ -11677,18 +11668,9 @@ impl ChunkJobs {
         self.room = some(room)
     }
 
-    // While a pregeneration's on, `bulk_on`, nobody plays, so no worker leaves the tick thread room.
-    fn hurry_bulk(mut self, bulk_on: bool) {
-        if self.bulk_hurries == bulk_on { return }
-        self.bulk_hurries = bulk_on
-        self.hurry(bulk_on)
-    }
-
-    // While the server's thread waits for what a worker makes, `waits`, none of them leaves it room.
-    fn hurry(self, waits: bool) {
-        if let r = self.room {
-            if waits { r.hurry() } else { r.calm() }
-        }
+    // What's held as the server's thread waits for what a worker makes, so none of them leaves it room.
+    fn rush(self) -> Rush? {
+        return if let r = self.room { some(r.rush()) } else { none }
     }
 
     /// Tells the generator what the server wants of the chunk at `pos` short of full, `what`, as
@@ -11872,7 +11854,7 @@ impl ChunkJobs {
         }
         self.close_requested = true
         // A level closed as it pregenerates doesn't go before the others' ticks for good.
-        self.hurry_bulk(false)
+        self.bulk_rush = none
         self.turn = none
         if self.storage != none {
             let release = self.release_on_close
