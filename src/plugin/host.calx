@@ -32,7 +32,7 @@ import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPO
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
-import plugin.abi_v1.{WorldBorderState}
+import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
@@ -902,6 +902,9 @@ pub enum PlayerChange {
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
+    // How far they're moved in their own world, and where that took them when it was asked for.
+    MoveBy(u64, Vec3, Location)
+    HandoffBy(u64, Vec3, Location)
     // A positive fare and submitting reload epoch travel with the request until the move succeeds.
     TeleportCost(u64, Location, u64, Fare)
     HandoffCost(u64, Location, u64, Fare)
@@ -1073,6 +1076,8 @@ fn inventory_grant(player: u64, sequence: i64, payload: List<u8>, selected: u32,
 
 /// A menu is bound to one session and one loaded instance. Only display
 /// slots are editable. Neither the cursor nor the player's bag is part of it.
+/// `put` and `take` have a bit for each slot players may put items into and
+/// take them out of. With neither, it's a menu of buttons.
 pub struct VirtualMenu {
     pub owner: u32
     pub epoch: u64
@@ -1081,6 +1086,15 @@ pub struct VirtualMenu {
     pub uuid: ProfileId
     pub size: i32
     pub revision: u64 = 0
+    pub put: u64 = 0
+    pub take: u64 = 0
+}
+
+impl VirtualMenu {
+    /// Whether players can move items in it.
+    pub fn interactive(self) -> bool {
+        return (self.put | self.take) != 0
+    }
 }
 
 pub enum VirtualMenuOp {
@@ -1372,6 +1386,42 @@ impl WorldChange {
             },
             _ => {},
         }
+    }
+
+    fn project_state(self, row: mut WorldRow) {
+        match self {
+            WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
+            WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
+            WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
+            WorldChange.Time(ticks) => row.time = i64(ticks),
+            WorldChange.Weather(kind, _) => {
+                row.set(WORLD_FLAG_RAINING, kind != 0)
+                row.set(WORLD_FLAG_THUNDERING, kind == 2)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A world's state as `world_state` gives it: `flags` are `WorldFlag`'s, `time` and `day_length`
+/// its default clock's, 0 where it has none, and `world` its handle, 0 for one that's gone.
+pub struct WorldRow {
+    pub world: u64 = 0
+    pub time: i64 = 0
+    pub day_length: u32 = 0
+    pub type_id: u32 = 0
+    pub moon_phase: u32 = 0
+    pub difficulty: u32 = 0
+    pub flags: u32 = 0
+}
+
+impl WorldRow {
+    pub fn has(self, flag: u32) -> bool {
+        return self.flags & flag != 0
+    }
+
+    pub fn set(mut self, flag: u32, on: bool) {
+        self.flags = if on { self.flags | flag } else { self.flags & ~flag }
     }
 }
 
@@ -1892,6 +1942,10 @@ pub struct Bindings {
     pub world_clocks: Shared<Map<u64, bool>>? = none
     pub world_weather: Shared<Map<u64, bool>>? = none
     pub world_borders_read_only: bool = false
+    /// Each world's state, by its place among the dimensions, and each game rule's value by its
+    /// name: replaced whenever either changes, so every call sees them as they are.
+    pub world_rows: Shared<List<WorldRow>>? = none
+    pub game_rules: Shared<Map<String, String>>? = none
     pub world_opens: Shared<WorldOpens>? = none
     pub world_unloads: Shared<Map<u64, i32>>? = none
     pub world_lifecycle: Shared<Map<u64, (u8, i32)>>? = none
@@ -2189,6 +2243,8 @@ impl Bindings {
             PlayerChange.Visibility(id, _, _, _, _) => id,
             PlayerChange.Teleport(id, _) => id,
             PlayerChange.Handoff(id, _) => if self.whole { id } else { return },
+            PlayerChange.MoveBy(id, _, _) => id,
+            PlayerChange.HandoffBy(id, _, _) => if self.whole { id } else { return },
             PlayerChange.SetExperience(id, _) => if self.whole { id } else { return },
             PlayerChange.Mode(id, _) => id,
             PlayerChange.Abilities(id, _) => id,
@@ -2236,9 +2292,11 @@ impl Bindings {
                 p.experience = some(status)
                 break
             }
-            let to = match change {
-                PlayerChange.Teleport(_, at) => at,
-                PlayerChange.Handoff(_, at) => at,
+            let (to, stops) = match change {
+                PlayerChange.Teleport(_, at) => (at, true),
+                PlayerChange.Handoff(_, at) => (at, true),
+                PlayerChange.MoveBy(_, _, at) => (at, false),
+                PlayerChange.HandoffBy(_, _, at) => (at, false),
                 _ => return,
             }
             if self.whole {
@@ -2256,9 +2314,11 @@ impl Bindings {
             p.snapshot.yaw = p.yaw
             p.snapshot.pitch = p.pitch
             // An absolute teleport clears motion but only settles non-gliding players.
-            p.snapshot.vx = 0.0
-            p.snapshot.vy = 0.0
-            p.snapshot.vz = 0.0
+            if stops {
+                p.snapshot.vx = 0.0
+                p.snapshot.vy = 0.0
+                p.snapshot.vz = 0.0
+            }
             if not p.gliding { p.snapshot.flags |= 1 }
             break
         }
@@ -3331,6 +3391,44 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         let border = view else fail status
         return border
+    }
+
+    // `world`'s state, with this call's own changes of it that wait to be applied. What a plugin
+    // reads of it is refused as `world_name` refuses it, and while a plugin loads, when the
+    // server's worlds may not be read yet.
+    fn world_row(self, ctx: CtxToken, world: AbiHandle) -> WorldRow ! i32 {
+        if ctx.in_load() { fail STATUS_WRONG_PHASE }
+        if not world.is(HANDLE_WORLD) { fail STATUS_BAD_HANDLE }
+        if let p = self.permission_subject() {
+            if p.location.world != world.raw { fail STATUS_STALE_HANDLE }
+        }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { fail status }
+        }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var found: WorldRow? = none
+        if let b = s.value.bindings {
+            if let rows = b.world_rows {
+                status = STATUS_STALE_HANDLE
+                for row in rows.value {
+                    if row.world == world.raw { found = some(row) }
+                }
+            }
+        }
+        if s.value.effects != 0 {
+            if let row = mut found {
+                let e = s.value.changes()
+                for (raw, change) in e.value.world_changes {
+                    if raw == world.raw { change.project_state(mut row) }
+                }
+                unsafe { _ = e.into_ptr() }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let row = found else fail status
+        return row
     }
 
     fn keep_world_change(self, world: AbiHandle, change: WorldChange) -> i32 {
@@ -4938,8 +5036,19 @@ fn too_many_blocks(st: mut Box<CoreState>, routed: Routed) -> bool {
 }
 
 impl CoreHost {
-    // Moves the player to `to`, `player_teleport`'s, for `fare` where there's one above 0.
-    fn travel(self, player: AbiHandle, to: Location, fare: Fare?) -> i32 {
+    // Moves the player by `by` in the world they're in, `player_move_by`'s, as `travel` moves them
+    // to where that is now.
+    fn move_by(self, player: AbiHandle, by: Vec3) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if not (by.x.is_finite() and by.y.is_finite() and by.z.is_finite()) { return STATUS_BAD_ARGUMENT }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        let to = Location { world: p.info.world, x: p.info.x + by.x, y: p.info.y + by.y, z: p.info.z + by.z, yaw: p.yaw, pitch: p.pitch }
+        return self.travel(player, to, none, some(by))
+    }
+
+    // Moves the player to `to`, `player_teleport`'s, for `fare` where there's one above 0, or by
+    // `by`, which is where `to` came from.
+    fn travel(self, player: AbiHandle, to: Location, fare: Fare?, by: Vec3? = none) -> i32 {
         let world = AbiHandle { raw: to.world }
         if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
         let price = match fare {
@@ -4993,11 +5102,11 @@ impl CoreHost {
                 e.value.players.push(PlayerChange.HandoffCost(player.raw, to, epoch, fare!))
             }
         } else if local {
-            let change = PlayerChange.Teleport(player.raw, to)
+            let change = if let d = by { PlayerChange.MoveBy(player.raw, d, to) } else { PlayerChange.Teleport(player.raw, to) }
             if let current = mut s.value.bindings { current.project_player(change) }
             e.value.players.push(change)
         } else {
-            let change = PlayerChange.Handoff(player.raw, to)
+            let change = if let d = by { PlayerChange.HandoffBy(player.raw, d, to) } else { PlayerChange.Handoff(player.raw, to) }
             if let current = mut s.value.bindings { current.project_player(change) }
             e.value.players.push(change)
         }
@@ -5650,6 +5759,27 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    fn inventory_set_virtual_interactive(mut self, ctx: CtxToken, inventory: AbiHandle, put: u64, take: u64) -> i32 {
+        let (owner, epoch, _) = self.menu_grant() else return STATUS_DENIED
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        for i in 0..e.value.virtual_inventories.len() {
+            if e.value.virtual_inventories[i].handle != inventory { continue }
+            if e.value.virtual_inventories[i].op != VirtualMenuOp.Open or e.value.virtual_inventories[i].creator != some((owner, epoch)) {
+                return leave(s, e, STATUS_DENIED)
+            }
+            var tracked = e.value.virtual_inventories[i].tracked else return leave(s, e, STATUS_CONFLICT)
+            // An anvil's own rules make its result and charge for it.
+            if e.value.virtual_inventories[i].menu == "minecraft:anvil" { return leave(s, e, STATUS_UNSUPPORTED) }
+            if (put | take) >> u64(e.value.virtual_inventories[i].slots.len()) != 0 { return leave(s, e, STATUS_BAD_ARGUMENT) }
+            tracked.put = put
+            tracked.take = take
+            e.value.virtual_inventories[i].tracked = some(tracked)
+            return leave(s, e, STATUS_OK)
+        }
+        return leave(s, e, STATUS_STALE_HANDLE)
+    }
+
     fn inventory_close_virtual(mut self, ctx: CtxToken, player: AbiHandle, view: i64) -> i32 {
         var unused = AbiHandle { raw: 0 }
         return self.queue_menu_change(player, view, VirtualMenuOp.Close, mut unused)
@@ -5728,6 +5858,10 @@ impl HostV1 for CoreHost {
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
         return self.travel(player, to, none)
+    }
+
+    fn player_move_by(mut self, ctx: CtxToken, player: AbiHandle, by: Vec3) -> i32 {
+        return self.move_by(player, by)
     }
 
     fn player_teleport_cost(mut self, ctx: CtxToken, player: AbiHandle, to: Location, levels: i32) -> i32 {
@@ -7604,6 +7738,48 @@ impl HostV1 for CoreHost {
             ok(border) => out = border,
             err(status) => return status,
         }
+        return STATUS_OK
+    }
+
+    fn world_state(mut self, ctx: CtxToken, world: AbiHandle, out: mut WorldState) -> i32 {
+        match self.world_row(ctx, world) {
+            ok(row) => out = WorldState {
+                time: row.time,
+                day: if row.day_length == 0 { 0 } else { row.time.floor_div(i64(row.day_length)) },
+                dimension_type: entry_handle(REGISTRY_DIMENSION_TYPE, row.type_id).raw,
+                day_length: row.day_length,
+                moon_phase: row.moon_phase,
+                difficulty: row.difficulty,
+                flags: row.flags,
+            },
+            err(status) => return status,
+        }
+        return STATUS_OK
+    }
+
+    fn world_game_rule(mut self, ctx: CtxToken, world: AbiHandle, rule: String, out: mut String) -> i32 {
+        let row = match self.world_row(ctx, world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let ok(id) = Identifier.parse(rule) else return STATUS_NOT_FOUND
+        if id.namespace != "minecraft" { return STATUS_NOT_FOUND }
+        let name = id.path
+        // A world has its own of these two where a plugin set it.
+        if name == "pvp" or name == "spawn_mobs" {
+            out = String(if row.has(if name == "pvp" { WORLD_FLAG_PVP } else { WORLD_FLAG_SPAWNING }) { "true" } else { "false" })
+            return STATUS_OK
+        }
+        let s = unsafe { state_at(self.state) }
+        var value: String? = none
+        if let b = s.value.bindings {
+            if let rules = b.game_rules {
+                if let text = rules.value.find(name) { value = some(text.copy()) }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        let known = value else return STATUS_NOT_FOUND
+        out = known
         return STATUS_OK
     }
 
@@ -10012,6 +10188,14 @@ impl HostBox {
     /// invocation: called twice, it's as it was (CAL-2676).
     pub fn swap_lent(mut self, bindings: mut Bindings) {
         if let there = mut self.state.value.bindings { swap_bindings(mut there, mut bindings) }
+    }
+
+    /// Has what's left of the invocation under way read `rows` and `rules`.
+    pub fn show_worlds(mut self, rows: Shared<List<WorldRow>>?, rules: Shared<Map<String, String>>?) {
+        if let there = mut self.state.value.bindings {
+            there.world_rows = rows.copy()
+            there.game_rules = rules.copy()
+        }
     }
 
     pub fn wasm_host(self) -> dyn HostV1 {

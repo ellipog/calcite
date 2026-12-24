@@ -99,6 +99,8 @@ pub struct RegionStorage {
     // Single shared staging buffer loaned to each region file during a write batch so open
     // regions do not retain up to KEPT * 2 MiB of idle buffers.
     staging: List<u8>? = none
+    // What it waits for before it writes, `write_after`.
+    first: Receiver<bool>? = none
 }
 
 /// A chunk's NBT as `RegionStorage.write` takes it: `root`, a compound, written as `NbtIo.write`
@@ -122,6 +124,20 @@ impl RegionStorage {
     /// `sync`, `sync-chunk-writes`, each write is on the disk before it returns.
     pub fn new(folder: String, sync: bool) -> RegionStorage {
         return RegionStorage { folder: folder.copy(), sync: sync, kept: LinkedMap<i64, Kept>() }
+    }
+
+    /// Has it write nothing till a `wait` on `first` ends, as a start's `level.dat` comes before
+    /// everything else of the world (CAL-3152).
+    pub fn write_after(mut self, first: own Receiver<bool>) {
+        self.first = some(first)
+    }
+
+    /// Waits till it may write, as each of its writes does.
+    pub fn may_write(mut self) {
+        if let first = self.first.take() {
+            var f = first
+            _ = f.wait()
+        }
     }
 
     /// The chunk's NBT, a compound, as `read` reads it: none if its region file or the chunk
@@ -200,6 +216,7 @@ impl RegionStorage {
     /// `RegionFile.write` takes them (D166). A chunk whose bytes can't be written still reads as it
     /// was saved before, whatever's written to its region after, as vanilla's does (CAL-2963).
     pub fn write(mut self, chunks: List<(ChunkPos, List<u8>?)>, now: i32, lines: mut List<Entry>) ! FsError {
+        self.may_write()
         var regions = LinkedMap<i64, List<usize>>()
         for i in 0..chunks.len() {
             let key = region_of(chunks[i].0).pack()
@@ -231,6 +248,7 @@ impl RegionStorage {
         if chunks.is_empty() {
             return
         }
+        self.may_write()
         var regions = LinkedMap<i64, List<(ChunkPos, List<u8>?)>>()
         for i in 0..chunks.len() {
             let pos = chunks[i].0
@@ -341,6 +359,7 @@ impl RegionStorage {
     /// that fails is what fails it, after the rest are closed. Where that works, something written
     /// before may still be lost, `why_lost`.
     pub fn close(mut self) ! FsError {
+        self.may_write()
         var failed: FsError? = none
         loop {
             let entry = self.kept.pop_first() else break
@@ -475,6 +494,7 @@ impl RegionStorage {
         let (key, kept) = entry
         match kept {
             Kept.Open(f) => {
+                self.may_write()
                 var file = f
                 match file.close() {
                     ok => {},

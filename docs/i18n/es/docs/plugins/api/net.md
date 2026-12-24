@@ -612,7 +612,7 @@ Vuelve a enviar a un cliente traducido un solo chunk que ya tiene, para uno al q
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.22 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
 
 ```c
 int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);

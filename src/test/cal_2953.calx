@@ -1,0 +1,347 @@
+/// Checks what a start after a crash does with what the rescue journal has and the world seems to have too, and
+/// with a chunk that's too large to read (CAL-2953, CAL-2959, D2667).
+///
+/// - `matched`: files that read as the journal has them are written again, as the system goes on showing what a
+///   failed sync never put on the disk. The log still says that nothing was lost. Where one can't be written, the
+///   journal waits.
+/// - `cleared`: so is the header that says an entity chunk is gone, also where the journal has nothing else for
+///   that region file.
+/// - `newer`: so is what the world has newer, as it was written past the journal, and what the journal left to
+///   the world's own saves: files, chunks and one in a file of its own. Nothing changes, not even when a chunk was
+///   saved. One that's too large in the journal alone isn't missed.
+/// - `goes_on`: a start that goes on with one that was cut off writes again what that one wrote, chunks too, and
+///   keeps no copy of it as of something it replaced.
+/// - `too_large`: a chunk with more than 32 MiB in it is left out and named. It's as its newest record that can
+///   be read has it, or as it was saved, which the log says, and everything else comes back. A newer record that
+///   can be read takes its place, whichever journal has it and whichever is read first.
+/// - `only_too_large`: a journal with nothing else to put back is kept, and nobody's told that nothing was lost.
+module test.cal_2953
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_matched, log_rescue_too_large, log_rescue_too_large_older}
+import server.log.{Entry}
+import std.env.{os}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, metadata, read, remove_dir_all, set_mode, set_modified, temp_dir, walk, write}
+import std.time.{Timestamp}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, RecoveryStores, StoreFor, journal_files, mark_past, recover_through, spatial_key}
+import storage.store.{RecordKind}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const LEVEL: str = "level.dat"
+const PLAYER: str = "players/data/069a79f4-44e9-4726-a5be-fca90e38aaf5.dat"
+const SCORES: str = "data/minecraft/scoreboard.dat"
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+const STAMP: str = "2026-12-24_10-00-00"
+const REPORT: str = "crash-reports/crash.txt"
+// More than is read of a chunk, 32 MiB.
+const TOO_MUCH: usize = 33600000
+const LONG_AGO: i64 = 1000000000000
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+// The file `key` of the world with the number `n` in it.
+fn file_bytes(key: str, n: i32) -> List<u8> {
+    let version = Tag.Int(DATA_VERSION)
+    if key == LEVEL { return gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", version), ("Time", Tag.Long(i64(n)))]))])) }
+    if key == SCORES { return gzipped(compound([("data", compound([("score", Tag.Int(n))])), ("DataVersion", version)])) }
+    let id = Uuid.parse(String(PLAYER["players/data/".len()..PLAYER.len() - 4])) ?? panic("cal_2953: whose is {PLAYER}?")
+    return gzipped(compound([("UUID", Tag.IntArray(id.ints())), ("DataVersion", version), ("XpTotal", Tag.Int(n))]))
+}
+
+fn at(x: i32) -> ChunkPos { return ChunkPos { x: x, z: 0 } }
+
+// The chunk at `x` with the number `n` and `size` bytes more in it, with `noise` such as don't compress.
+fn chunk_bytes(x: i32, n: i32, size: usize = 100, noise: bool = false) -> List<u8> {
+    var filler: List<i8> = [i8.wrap(n); size]
+    if noise {
+        var seed: u32 = 1
+        for i in 0..size {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            filler[i] = i8.wrap(seed >> 24)
+        }
+    }
+    return encode_tag(compound([("xPos", Tag.Int(x)), ("zPos", Tag.Int(0)), ("LastUpdate", Tag.Long(i64(n))), ("DataVersion", Tag.Int(DATA_VERSION)), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(filler))]), Compression.Deflate)
+}
+
+fn entities_bytes(x: i32, n: i32, size: usize = 100) -> List<u8> {
+    let spot: List<i32> = [x, 0]
+    let filler: List<i8> = [i8.wrap(n); size]
+    return encode_tag(compound([("Position", Tag.IntArray(spot)), ("DataVersion", Tag.Int(DATA_VERSION)), ("Entities", Tag.List([])), ("n", Tag.Int(n)), ("pad", Tag.ByteArray(filler))]), Compression.Deflate)
+}
+
+fn save(folder: String, chunks: List<(ChunkPos, List<u8>?)>, time: i32 = 100) {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    store.write(chunks, time, mut lines)!
+    store.close()!
+}
+
+// The number in the chunk at `x` of the region files in `folder`, -1 where there's none.
+fn number_at(folder: String, x: i32) -> i32 {
+    var store = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = store.read(at(x), mut lines)!
+    store.close()!
+    let t = found else return -1
+    let Tag.Compound(m) = t else panic("cal_2953: chunk {x} isn't a compound")
+    let Tag.Int(n) = m["n"] else panic("cal_2953: chunk {x} has no number")
+    return n
+}
+
+// The world in `case`, all of it at 0: files, chunks from 0 to 3 and entity chunks 0 and 1.
+fn world(case: String) {
+    let w = "{case}/world"
+    for dir in ["players/data", "data/minecraft", REGION, ENTITIES] { make_dir_all("{w}/{dir}")! }
+    for key in [LEVEL, PLAYER, SCORES] { write("{w}/{key}", file_bytes(key, 0))! }
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 0))), (at(1), some(chunk_bytes(1, 0))), (at(2), some(chunk_bytes(2, 0))), (at(3), some(chunk_bytes(3, 0)))])
+    save("{w}/{ENTITIES}", [(at(0), some(entities_bytes(0, 0))), (at(1), some(entities_bytes(1, 0)))])
+}
+
+// A journal in `case`, the saver's or with `log` the entity thread's, of `batches`: each one's tick and records.
+fn journal(case: String, batches: List<(u64, List<(String, List<u8>)>)>, log: bool = false) {
+    var lines = List<Entry>()
+    let setup = JournalSetup { folder: "{case}/rescue", level: String("world"), max_bytes: 1000000000, id: String(if log { "66" } else { "0011" }), started_ms: 5, prefix: String(if log { "entities-minecraft_overworld" } else { "journal" }), merge_from: 0 }
+    var j = Journal.open(setup, if log { String() } else { "{case}/world" }, mut lines)
+    for (tick, records) in batches {
+        var entries = List<(String, u64, List<u8>)>()
+        for (key, bytes) in records { entries.push((key.copy(), tick, bytes.copy())) }
+        j.add(tick, entries, mut lines)
+    }
+    j.close()
+    assert(lines.is_empty(), "cal_2953: {case}: the journal logged {lines}")
+}
+
+fn chunk_key(x: i32) -> String { return spatial_key(String(REGION), at(x)) }
+
+fn entities_key(x: i32) -> String { return spatial_key(String(ENTITIES), at(x)) }
+
+// A start's stores: the world's own region files. It tries once, and before each change it makes the folder `from`
+// is copied into `to`, if there's one, by the change's number.
+struct Start {
+    from: String = String()
+    to: String? = none
+    steps: i32 = 0
+}
+
+impl RecoveryStores for Start {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String { return StoreFor.Anvil }
+
+    fn before_change(mut self) {
+        self.steps += 1
+        if let to = self.to { copy_dir_all(self.from.copy(), "{to}/{self.steps}")! }
+    }
+
+    fn patience(self, held: bool) -> u64 { return 0 }
+
+    fn tell(mut self, line: Entry) {}
+
+    fn finish(mut self, lines: mut List<Entry>) -> String? { return none }
+}
+
+fn start(case: String, stores: mut Start, lines: mut List<Entry>) -> Recovery {
+    return recover_through("{case}/rescue", "{case}/world", String("world"), String("world"), String(STAMP), some(String(REPORT)), Locale.En, mut stores, mut lines)
+}
+
+fn age(file: String) { set_modified(file, Timestamp { unix_ms: LONG_AGO })! }
+
+// Whether the file was changed since `age`.
+fn is_new(file: String) -> bool { return metadata(file)!.modified.unix_ms > LONG_AGO + 100000000 }
+
+fn matched(dir: String) {
+    world(dir)
+    let w = "{dir}/world"
+    let had: List<str> = [LEVEL, PLAYER]
+    var records = List<(String, List<u8>)>()
+    for key in had { records.push((String(key), file_bytes(key, 0))) }
+    journal(dir, [(20, records)])
+    for key in [LEVEL, PLAYER, SCORES] { age("{w}/{key}") }
+
+    // The player's folder takes no new file, so there it can't be written again.
+    if os() != "windows" {
+        let folder = "{w}/players/data"
+        set_mode(folder.copy(), 0o555u32)!
+        // Someone who may write anywhere, as root may, does all the same.
+        let anywhere = match write("{folder}/probe", "".to_bytes()) {
+            ok => true,
+            err(_) => false,
+        }
+        if not anywhere {
+            var stores = Start {}
+            var lines = List<Entry>()
+            let r = start(dir, mut stores, mut lines)
+            set_mode(folder, 0o755u32)!
+            let Recovery.Retry(why) = r else panic("cal_2953: matched: a file that can't be written again: {lines}")
+            assert(why.contains("{PLAYER} can't be written"), "cal_2953: matched: it says {why}")
+
+            assert(journal_files("{dir}/rescue", String("journal")).len() == 1, "cal_2953: matched: the journal is gone")
+            age("{w}/{LEVEL}")
+        }
+        set_mode("{w}/players/data", 0o755u32)!
+    }
+
+    var stores = Start {}
+    var lines = List<Entry>()
+    let r = start(dir, mut stores, mut lines)
+    assert(r == Recovery.Matched, "cal_2953: matched: {lines}")
+    assert(lines.len() == 1 and lines[0].message == log_rescue_matched(Locale.En, String(REPORT)), "cal_2953: matched: it logs {lines}")
+    for key in had {
+        assert(is_new("{w}/{key}"), "cal_2953: matched: {key} isn't written again")
+        assert(read("{w}/{key}")! == file_bytes(key, 0), "cal_2953: matched: {key} holds something else")
+    }
+    assert(not is_new("{w}/{SCORES}"), "cal_2953: matched: a file that the journal doesn't have is written")
+    assert(list("{dir}/rescue")!.is_empty(), "cal_2953: matched: the rescue folder has {list("{dir}/rescue")!}")
+}
+
+fn cleared(dir: String) {
+    world(dir)
+    let w = "{dir}/world"
+    // It's gone from the world already, as far as the system shows.
+    save("{w}/{ENTITIES}", [(at(1), none)])
+    journal(dir, [(20, [(entities_key(1), List<u8>())])])
+    let file = "{w}/{ENTITIES}/r.0.0.mca"
+    let before = read(file)!
+    age(file)
+    var stores = Start {}
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(dir, mut stores, mut lines) else panic("cal_2953: cleared: {lines}")
+    assert(is_new(file), "cal_2953: cleared: the header isn't written again")
+    assert(read(file)! == before, "cal_2953: cleared: the region file holds something else")
+}
+
+fn newer(dir: String) {
+    world(dir)
+    let w = "{dir}/world"
+    // Chunks 40 and 41 are left to their saves, in a region file of their own, and 41 has a file beside that.
+    let left: List<u8> = []
+    save("{w}/{REGION}", [(at(40), some(chunk_bytes(40, 0))), (at(41), some(chunk_bytes(41, 0, 1500000, noise: true)))])
+    journal(dir, [(20, [(String(LEVEL), file_bytes(LEVEL, 1)), (String(PLAYER), file_bytes(PLAYER, 1)), (chunk_key(0), chunk_bytes(0, 1)), (chunk_key(1), chunk_bytes(1, 1, TOO_MUCH)), (chunk_key(40), left.copy()), (chunk_key(41), left.copy()), (entities_key(0), entities_bytes(0, 1))])])
+    mark_past(w.copy(), String("0011"))!
+    let now = unsafe { Timestamp.now() }.unix_ms
+    let time = i32.wrap(now / 1000)
+    save("{w}/{REGION}", [(at(0), some(chunk_bytes(0, 2))), (at(1), some(chunk_bytes(1, 2)))], time)
+    save("{w}/{ENTITIES}", [(at(0), some(entities_bytes(0, 2)))], time)
+    let ahead = Timestamp { unix_ms: now / 1000 * 1000 + 3600000 }
+    for key in [LEVEL, PLAYER] {
+        write("{w}/{key}", file_bytes(key, 2))!
+        set_modified("{w}/{key}", ahead)!
+    }
+    let places: List<String> = ["{REGION}/r.0.0.mca", "{REGION}/r.1.0.mca", "{REGION}/c.41.0.mcc", "{ENTITIES}/r.0.0.mca"]
+    var held = List<List<u8>>()
+    for rel in places {
+        held.push(read("{w}/{rel}")!)
+        age("{w}/{rel}")
+    }
+    var stores = Start {}
+    var lines = List<Entry>()
+    let r = start(dir, mut stores, mut lines)
+    assert(r == Recovery.Matched, "cal_2953: newer: {lines}")
+    assert(lines.len() == 1 and lines[0].message == log_rescue_matched(Locale.En, String(REPORT)), "cal_2953: newer: it logs {lines}")
+    for key in [LEVEL, PLAYER] {
+        assert(metadata("{w}/{key}")!.modified != ahead, "cal_2953: newer: {key} isn't written again")
+        assert(read("{w}/{key}")! == file_bytes(key, 2), "cal_2953: newer: {key} holds something else")
+    }
+    for i in 0..places.len() {
+        assert(is_new("{w}/{places[i]}"), "cal_2953: newer: {places[i]} isn't written again")
+        assert(read("{w}/{places[i]}")! == held[i], "cal_2953: newer: {places[i]} holds something else")
+    }
+    assert(list("{dir}/rescue")!.is_empty(), "cal_2953: newer: the rescue folder has {list("{dir}/rescue")!}")
+}
+
+// Everything in the world is as the journal of `goes_on` has it.
+fn all_there(case: String) -> bool {
+    let w = "{case}/world"
+    for key in [LEVEL, PLAYER] { if read("{w}/{key}")! != file_bytes(key, 1) { return false } }
+    return number_at("{w}/{REGION}", 0) == 1 and number_at("{w}/{ENTITIES}", 0) == 1 and number_at("{w}/{ENTITIES}", 40) == -1
+}
+
+fn goes_on(dir: String) {
+    let case = "{dir}/case"
+    world(case)
+    // Entity chunk 40 is the only one in its region file, and it's cleared.
+    save("{case}/world/{ENTITIES}", [(at(40), some(entities_bytes(40, 0)))])
+    journal(case, [(20, [(String(LEVEL), file_bytes(LEVEL, 1)), (String(PLAYER), file_bytes(PLAYER, 1)), (chunk_key(0), chunk_bytes(0, 1)), (entities_key(0), entities_bytes(0, 1)), (entities_key(40), List<u8>())])])
+    var first = Start { from: case.copy(), to: some("{dir}/cut") }
+    var lines = List<Entry>()
+    let Recovery.Done(_) = start(case, mut first, mut lines) else panic("cal_2953: goes on: {lines}")
+    // Cut off once all was written, and before the folder of the attempt had another name.
+    var cut = String()
+    for i in 1..first.steps + 1 {
+        let name = "{dir}/cut/{i}"
+        let begun = list("{name}/rescue")!.any(|n| n.starts_with("recovering-") and not n.ends_with(".part"))
+        if begun and journal_files("{name}/rescue", String("journal")).len() == 1 and all_there(name) { cut = name }
+    }
+    assert(not cut.is_empty(), "cal_2953: goes on: no cut has it all written")
+    let w = "{cut}/world"
+    let places: List<String> = [String(LEVEL), String(PLAYER), "{REGION}/r.0.0.mca", "{ENTITIES}/r.0.0.mca", "{ENTITIES}/r.1.0.mca"]
+    var held = List<List<u8>>()
+    for rel in places {
+        held.push(read("{w}/{rel}")!)
+        age("{w}/{rel}")
+    }
+    var stores = Start {}
+    lines.clear()
+    let Recovery.Done(_) = start(cut, mut stores, mut lines) else panic("cal_2953: goes on: the next start: {lines}")
+    for i in 0..places.len() {
+        assert(is_new("{w}/{places[i]}"), "cal_2953: goes on: {places[i]} isn't written again")
+        assert(read("{w}/{places[i]}")! == held[i], "cal_2953: goes on: {places[i]} holds something else")
+    }
+    // What it held before the first start is in the region files that one copied.
+    for e in walk("{cut}/rescue")! { assert(not e.path.ends_with(".nbt"), "cal_2953: goes on: a copy of what nothing replaced: {e.path}") }
+}
+
+fn too_large(dir: String) {
+    world(dir)
+    let w = "{dir}/world"
+    // Chunk 0 grows too large after a record that can be read, 1 with none before it, and 2 only for a while.
+    // Entity chunk 0 does in the entity thread's journal after the saver's, 1 before it, and 2 in the saver's
+    // before the entity thread's, which is read first.
+    journal(dir, [
+        (20, [(chunk_key(0), chunk_bytes(0, 1)), (String(PLAYER), file_bytes(PLAYER, 1))]),
+        (40, [(chunk_key(0), chunk_bytes(0, 2, TOO_MUCH)), (chunk_key(1), chunk_bytes(1, 2, TOO_MUCH)), (chunk_key(2), chunk_bytes(2, 2, TOO_MUCH)), (entities_key(0), entities_bytes(0, 1)), (entities_key(1), entities_bytes(1, 1)), (entities_key(2), entities_bytes(2, 2, TOO_MUCH))]),
+        (60, [(chunk_key(0), chunk_bytes(0, 3, TOO_MUCH)), (chunk_key(2), chunk_bytes(2, 3)), (chunk_key(3), chunk_bytes(3, 3)), (String(SCORES), file_bytes(SCORES, 1))]),
+    ])
+    journal(dir, [(30, [(entities_key(1), entities_bytes(1, 2, TOO_MUCH))]), (50, [(entities_key(0), entities_bytes(0, 2, TOO_MUCH)), (entities_key(2), entities_bytes(2, 1))])], log: true)
+    var stores = Start {}
+    var lines = List<Entry>()
+    let Recovery.Done(done) = start(dir, mut stores, mut lines) else panic("cal_2953: too large: {lines}")
+    for (x, n) in [(0i32, 1i32), (1, 0), (2, 3), (3, 3)] { assert(number_at("{w}/{REGION}", x) == n, "cal_2953: too large: chunk {x} is at {number_at("{w}/{REGION}", x)}, not {n}") }
+    for x in [0i32, 1, 2] { assert(number_at("{w}/{ENTITIES}", x) == 1, "cal_2953: too large: entity chunk {x} is at {number_at("{w}/{ENTITIES}", x)}") }
+    for key in [PLAYER, SCORES] { assert(read("{w}/{key}")! == file_bytes(key, 1), "cal_2953: too large: {key} isn't put back") }
+    assert(done.chunks == 3 and done.entities == 3 and done.players == 1 and done.saved == 1, "cal_2953: too large: {lines}")
+    let left: List<String> = [log_rescue_too_large_older(Locale.En, chunk_key(0)), log_rescue_too_large(Locale.En, chunk_key(1)), log_rescue_too_large_older(Locale.En, entities_key(0))]
+    for message in left { assert(lines.any(|l| l.message == message), "cal_2953: too large: it doesn't say {message}: {lines}") }
+    assert(lines.len() == left.len() + 1, "cal_2953: too large: it logs {lines}")
+}
+
+fn only_too_large(dir: String) {
+    world(dir)
+    journal(dir, [(20, [(chunk_key(0), chunk_bytes(0, 1, TOO_MUCH)), (String(LEVEL), file_bytes(LEVEL, 0))])])
+    var stores = Start {}
+    var lines = List<Entry>()
+    assert(start(dir, mut stores, mut lines) == Recovery.Matched, "cal_2953: only too large: {lines}")
+    assert(lines.len() == 1 and lines[0].message == log_rescue_too_large(Locale.En, chunk_key(0)), "cal_2953: only too large: it logs {lines}")
+    assert(number_at("{dir}/world/{REGION}", 0) == 0, "cal_2953: only too large: the chunk isn't as it was saved")
+    assert(exists("{dir}/rescue/applied-{STAMP}/journal-1.bin"), "cal_2953: only too large: the journal is gone")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    matched("{dir}/matched")
+    cleared("{dir}/cleared")
+    newer("{dir}/newer")
+    goes_on("{dir}/goes-on")
+    too_large("{dir}/too-large")
+    only_too_large("{dir}/only-too-large")
+    remove_dir_all(dir)!
+    println("ok")
+}

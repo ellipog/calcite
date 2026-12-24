@@ -612,7 +612,7 @@ Skickar en översatt klient en enda chunk den har en gång till, för en som är
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.22 | net | `raw_packets` | `raw_packets` | protokollbunden |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | protokollbunden |
 
 ```c
 int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);

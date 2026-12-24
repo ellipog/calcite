@@ -612,7 +612,7 @@ Sender en oversatt klient én chunk den har, én gang til, for en som er bedre t
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 422 | 1.22 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 426 | 1.26 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z);

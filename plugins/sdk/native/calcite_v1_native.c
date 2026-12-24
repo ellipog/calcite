@@ -3416,9 +3416,41 @@ int32_t calcite_v1_live_guarded(uint64_t ctx, uint64_t world, int32_t x, int32_t
     return t->live_guarded(t->host, ctx, world, x, y, z, out);
 }
 
+int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 422u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_state) + sizeof(t->world_state) || t->world_state == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_state(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 423u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_game_rule) + sizeof(t->world_game_rule) || t->world_game_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_game_rule(t->host, ctx, world, rule_ptr, rule_len, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 424u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_move_by) + sizeof(t->player_move_by) || t->player_move_by == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_move_by(t->host, ctx, player, by_ptr, by_len);
+}
+
+int32_t calcite_v1_inventory_set_virtual_interactive(uint64_t ctx, uint64_t inventory, uint64_t put, uint64_t take) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 425u || (size_t)t->struct_size < offsetof(CalciteHostV1, inventory_set_virtual_interactive) + sizeof(t->inventory_set_virtual_interactive) || t->inventory_set_virtual_interactive == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->inventory_set_virtual_interactive(t->host, ctx, inventory, put, take);
+}
+
 int32_t calcite_v1_connection_resend_chunk(uint64_t ctx, uint64_t connection, int32_t chunk_x, int32_t chunk_z) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 422u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_resend_chunk) + sizeof(t->connection_resend_chunk) || t->connection_resend_chunk == NULL) {
+    if (t == NULL || t->fn_count <= 426u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_resend_chunk) + sizeof(t->connection_resend_chunk) || t->connection_resend_chunk == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
     return t->connection_resend_chunk(t->host, ctx, connection, chunk_x, chunk_z);
