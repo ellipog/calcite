@@ -5821,11 +5821,12 @@ struct Crossing {
 
 // The chunks about where a nether portal aims that were kept as the way of the entity `id` of
 // the level at `d` through it began to be read, as `nether_read_now` finds them for
-// `createPortal` (D578).
+// `createPortal` (D578). `plan` is where a plugin has it go (CAL-2835).
 struct PortalKnown {
     d: usize
     id: i32
     known: (usize, Set<i64>)
+    plan: PortalPlan? = none
 }
 
 // The columns `createPortal`'s building at `site` sets blocks in, along `x` where `along_x` and
@@ -42194,15 +42195,17 @@ impl Network {
     // refused reads and builds nothing where it leads. Where it can't go through, as its world has
     // no such way, its rules don't allow it or the End keeps it, none is asked. What they ask for
     // as they hear of it waits for the step to be done, an arrow's hit in it too, `hit_orders`
-    // (CAL-2763).
-    fn trip_allowed(mut self, d: usize, id: i32, p: PortalProcess) -> bool {
+    // (CAL-2763). With it, where a nether portal takes it if they had it go elsewhere, which its own
+    // level can't be (CAL-2835).
+    fn trip_allowed(mut self, d: usize, id: i32, trip: PortalDue) -> (bool, PortalPlan?) {
+        let p = trip.portal
         var target: usize? = none
         var at = (0.0, 0.0, 0.0)
         var sent = 0usize
         if let cx_bx = self.entities[d] {
             let es = cx_bx.value else panic("empty es")
             sent = es.list.mail_sent() ?? 0
-            if es.list.frozen and not es.list.carries_a_player(id) { return true }
+            if es.list.frozen and not es.list.carries_a_player(id) { return (true, none) }
             at = es.list.place(id) ?? at
             if p.gateway {
                 if not self.levels[d].portals_closed {
@@ -42215,15 +42218,32 @@ impl Network {
                 if target != some(d) and (not es.list.end_portal_open or es.list.kept_in_end(id)) { target = none }
             }
         }
-        let to = target else return true
+        let to = target else return (true, none)
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
         fields.insert(String("from"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
         fields.insert(String("to"), Tag.Long(i64.wrap(self.plugin_world_handle(to))))
+        fields.insert(String("kind"), Tag.Str(String(if p.gateway { "gateway" } else if p.end { "end" } else { "nether" })))
+        var way: PortalPlan? = none
+        if p.end {
+            let there = if self.dim_is(d, "the_end") { self.effective_respawn.pos } else { BlockPos { x: END_SPAWN_X, y: END_SPAWN_Y, z: END_SPAWN_Z } }
+            fields.insert(String("at"), spot_tag((f64(there.x) + 0.5, f64(there.y), f64(there.z) + 0.5)))
+        } else if not p.gateway {
+            let aim = self.portal_aim(traveller_due(d, trip), to)
+            let has = PortalPlan { to: to, aim: aim, radius: self.portal_radius(to), creates: true, reach: 16 }
+            fields.insert(String("at"), spot_tag((f64(aim.x), f64(aim.y), f64(aim.z))))
+            fields.insert(String("search_radius"), Tag.Int(has.radius))
+            fields.insert(String("creates"), Tag.Byte(1i8))
+            fields.insert(String("creation_radius"), Tag.Int(has.reach))
+            way = some(has)
+        }
         let queued = self.levels[d].queue.len()
         let outcome = self.located_region_event(d, EVENT_PORTAL_USE, fields, mth_floor(at.0), mth_floor(at.2), none, 0, [(mth_floor(at.0) >> 4, mth_floor(at.2) >> 4)])
         self.keep_orders(d, queued, sent)
-        return not outcome.cancelled
+        if outcome.cancelled { return (false, none) }
+        let had = way else return (true, none)
+        let now = self.portal_changed(had, outcome)
+        return (now.to != d, if now == had { none } else { some(now) })
     }
 
     // Those of the chunks `lend`, the first the event's, that no region owns have one for the event,
@@ -109049,6 +109069,7 @@ impl Network {
             return
         }
         var asks = false
+        var plan: PortalPlan? = none
         var due = List<PortalDue>()
         if let cx_eb_80357 = self.entities[d] {
             let es = cx_eb_80357.value else panic("empty es")
@@ -109071,7 +109092,9 @@ impl Network {
                 if let es = mut cx_bx.value { es.list.restore_view(view) }
             }
             let trip = coming else return
-            if not self.trip_allowed(d, id, trip.portal) {
+            let (goes, elsewhere) = self.trip_allowed(d, id, trip)
+            plan = elsewhere
+            if not goes {
                 var es = self.take_entities(d)
                 es.list.refuse_portal(id)
                 self.put_entities(d, es)
@@ -109095,7 +109118,8 @@ impl Network {
                 self.gateway_way_read(d, (p.portal.x, p.portal.y, p.portal.z))
                 continue
             }
-            let t = Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: false, walks_on_snow: p.walks_on_snow, falling_block: p.falling_block, stands_on_lava: p.stands_on_lava }
+            var t = traveller_due(d, p)
+            if not t.end { t.plan = plan }
             let kind = if t.end { "an end" } else { "a nether" }
             var known: (usize, Set<i64>)? = none
             if not self.portal_ready_now_for(t, mut known) {
@@ -109110,7 +109134,7 @@ impl Network {
             }
             if not t.end {
                 if let k = known {
-                    self.portal_known_of.push(PortalKnown { d: d, id: id, known: k.copy() })
+                    self.portal_known_of.push(PortalKnown { d: d, id: id, known: k.copy(), plan: plan })
                 }
                 self.way_out_for(d, id, t, known)
             }
@@ -109591,18 +109615,17 @@ impl Network {
     // has no such level, it does, as its portals don't open, `portal_open`. Read as its way
     // reads it, building nothing.
     fn nether_way_out(mut self, t: Traveller, known: (usize, Set<i64>)?) -> bool {
-        let to = self.portal_target(t.from) else return true
+        let (to, aim, radius) = self.portal_way(t) else return true
         let shared = self.levels[to].shared_env() else return true
         let Env { facts: f, .. } = shared.value
-        let aim = self.portal_aim(t, to)
-        let radius = self.portal_radius(to)
         if let (_, _) = self.closest_portal(to, f, aim, radius) {
             return true
         }
+        if not builds(t) { return false }
         let (px, py, pz) = t.entry
         let went = self.block_at(t.from, f, px, py, pz) ?? f.ids.air_state
         let along_x = if f.is_a(f.block(went), String("NetherPortalBlock")) { portal_along_x(f, went) } else { true }
-        return self.build_site(to, f, aim, radius, along_x, known) != none
+        return self.build_site(to, f, aim, radius, along_x, known, if let p = t.plan { p.reach } else { 16 }) != none
     }
 
     // Whether the entity of the ID `id` of the level `d`, which the nether portal `t` is to take
@@ -110202,16 +110225,19 @@ impl Network {
     // again there (CAL-492).
     fn entity_travel(mut self, d: usize, id: i32, way: PortalWay) {
         var known: (usize, Set<i64>)? = none
+        var plan: PortalPlan? = none
         var rest = List<PortalKnown>()
         for k in self.portal_known_of {
             if k.d == d and k.id == id {
                 known = some(k.known.copy())
+                plan = k.plan
             } else {
                 rest.push(k.copy())
             }
         }
         self.portal_known_of = rest
-        let t = traveller_of_way(d, way)
+        var t = traveller_of_way(d, way)
+        if not t.end { t.plan = plan }
         let kind = if t.end { "an end" } else { "a nether" }
         if not self.portal_ready_now_for(t, mut known) {
             self.levels[d].unimplemented("An entity's {kind} portal way read before its chunks were loaded")
@@ -174691,6 +174717,11 @@ fn crossing_way(c: Crossing, e: (f64, f64, f64, f32, f32), m: (f64, f64, f64)) -
     let way = PortalWay { portal: PortalProcess { x: 0, y: 0, z: 0 }, x: ex, y: ey, z: ez, width: 0.0f32, height: 0.0f32, fall: 0.0, y_rot: y_rot, x_rot: x_rot, vx: vx, vy: vy, vz: vz, goes: true, saved: Tag.End }
     let exit = PortalExit { to: c.to, x: x, y: y, z: z, y_rot: y_rot, found: c.found, x_rot: 0.0f32, absolute: true }
     return (way, exit)
+}
+
+// What the portal takes `p` through is to take in its step, from the level at `d`.
+fn traveller_due(d: usize, p: PortalDue) -> Traveller {
+    return Traveller { from: d, x: p.x, y: p.y, z: p.z, width: p.width, height: p.height, fall: p.fall, descending: false, spectator: false, entry: (p.portal.x, p.portal.y, p.portal.z), end: p.portal.end, gateway: false, walks_on_snow: p.walks_on_snow, falling_block: p.falling_block, stands_on_lava: p.stands_on_lava }
 }
 
 // What's taken through a nether portal, `way`, as the portal reads it, from the level at `d`

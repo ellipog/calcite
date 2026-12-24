@@ -557,9 +557,9 @@ A player or another entity is about to go through a portal, before the way out i
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
-| `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. |
-| `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Only for a player, since 1.21. Optional. |
-| `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal. Only for a player, since 1.21. Optional. |
+| `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. Only a player can be led within the world they're in: another entity stays where it is. |
+| `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Hosts from 1.21 on send it. Optional. |
+| `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal. Hosts from 1.21 on send it. Optional. |
 | `search_radius` | `i32` | yes | How far it looks for a portal there, in blocks, 256 at most. Only for a Nether portal, since 1.21. Optional. |
 | `creates` | `bool` | yes | Whether a portal is built where there's none. Without one they go nowhere. Only for a Nether portal, since 1.21. Optional. |
 | `creation_radius` | `i32` | yes | How far it looks for room to build one, 64 at most. Only for a Nether portal, since 1.21. Optional. |

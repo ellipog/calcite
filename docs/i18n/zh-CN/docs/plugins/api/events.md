@@ -557,9 +557,9 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
-| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。 |
-| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。仅用于玩家，自 1.21 起。 可选。 |
-| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改。仅用于玩家，自 1.21 起。 可选。 |
+| `to` | [`handle:world`](README.md#handles) | 是 | 实体前往的世界。只有玩家能在所在的世界内被带往别处：其他实体会留在原地。 |
+| `kind` | `str` | 否 | 类型：`nether`、`end` 或 `gateway`。1.21 起的宿主会发送。 可选。 |
+| `at` | `vec3` | 是 | 在那里寻找出口之前的目的地。下界传送门可以修改。1.21 起的宿主会发送。 可选。 |
 | `search_radius` | `i32` | 是 | 在那里寻找传送门的范围，以方块计，最大 256。仅用于下界传送门，自 1.21 起。 可选。 |
 | `creates` | `bool` | 是 | 找不到传送门时是否建造一个。不建造则玩家哪里也不去。仅用于下界传送门，自 1.21 起。 可选。 |
 | `creation_radius` | `i32` | 是 | 寻找建造位置的范围，最大 64。仅用于下界传送门，自 1.21 起。 可选。 |
