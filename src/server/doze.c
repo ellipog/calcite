@@ -40,7 +40,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DOZE __attribute__((section("calcite_doze"), noinline, optnone, no_stack_protector)) static
+// `no_instrument_function`, as a build with hooks in each function, such as tools/stack_depth.calx makes,
+// would call them where they're unmapped.
+#define DOZE __attribute__((section("calcite_doze"), noinline, optnone, no_stack_protector, no_instrument_function)) static
 
 extern char **environ;
 
