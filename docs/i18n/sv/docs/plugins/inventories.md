@@ -301,6 +301,7 @@ Den begär `commands`, `world_write` och `whole_world`. Det som ligger i den är
 | Anrop | Vad det gör |
 | --- | --- |
 | `menu_open`, `menu_close` | Öppnar en meny när anropet är klart, och stänger den som spelaren har. Ett städ, en arbetsbänk och andra menyer som fungerar av sig själva behöver inte vara över något, och en köpmans meny tar `offers`. |
+| `menu_leave` | Stänger en meny utan att säga till klienten, som visar den tills nästa öppnas. Muspekaren stannar där den är. |
 | `menu_info` | Menyn som en spelare har öppen. |
 | `menu_set_title`, `menu_refresh` | Ändrar titeln, och skickar allt i menyn till spelaren igen. |
 | `menu_property`, `menu_set_property` | Ett tal den visar, till exempel vad ett städ kostar. |

@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 21u
 #define CALCITE_V1_ABI_VERSION 0x10015u
-#define CALCITE_V1_FN_COUNT 422u
+#define CALCITE_V1_FN_COUNT 423u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -555,6 +555,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENTITY_MOUNT 91u
 #define CALCITE_V1_EVENT_VEHICLE_DAMAGE 92u
 #define CALCITE_V1_EVENT_HANGING_BREAK 94u
+#define CALCITE_V1_EVENT_ENTITY_AIR 95u
 #define CALCITE_V1_EVENT_ENTITY_LEASH 96u
 #define CALCITE_V1_EVENT_ENTITY_TAME 97u
 #define CALCITE_V1_EVENT_CREEPER_CHARGE 98u
@@ -576,6 +577,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_TOTEM 116u
 #define CALCITE_V1_EVENT_SLIME_SPLIT 117u
 #define CALCITE_V1_EVENT_STAND_SWAP 118u
+#define CALCITE_V1_EVENT_VEHICLE_MOVE 119u
 #define CALCITE_V1_EVENT_MENU_DRAG 120u
 #define CALCITE_V1_EVENT_CREATIVE_SLOT 121u
 #define CALCITE_V1_EVENT_INVENTORY_CLOSE 122u
@@ -594,6 +596,16 @@ extern "C" {
 #define CALCITE_V1_EVENT_ENCHANT_OFFERS 135u
 #define CALCITE_V1_EVENT_ENCHANT_ITEM 136u
 #define CALCITE_V1_EVENT_TRADE_SELECT 137u
+#define CALCITE_V1_EVENT_ENTITY_ADD 140u
+#define CALCITE_V1_EVENT_MERCHANT_OFFER 141u
+#define CALCITE_V1_EVENT_XP_BOTTLE 142u
+#define CALCITE_V1_EVENT_ITEM_MERGE 143u
+#define CALCITE_V1_EVENT_CLOUD_APPLY 144u
+#define CALCITE_V1_EVENT_ENTITY_MOVED 145u
+#define CALCITE_V1_EVENT_PORTAL_TOUCH 146u
+#define CALCITE_V1_EVENT_ARROW_PICKUP 147u
+#define CALCITE_V1_EVENT_PLAYER_EXHAUSTION 148u
+#define CALCITE_V1_EVENT_ORB_PICKUP 149u
 #define CALCITE_V1_EVENT_BLOCK_IGNITE 150u
 #define CALCITE_V1_EVENT_BLOCK_BURN 151u
 #define CALCITE_V1_EVENT_BLOCK_SPREAD 152u
@@ -1375,6 +1387,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, op) == 0, "CalciteV1AsyncW
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, waited_ms) == 8, "CalciteV1AsyncWait.waited_ms is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1AsyncWait, end) == 12, "CalciteV1AsyncWait.end is at 12");
 
+/* What `data_folder_space` found, each in bytes. */
+typedef struct CalciteV1DataFolderSpace {
+    uint64_t total;
+    uint64_t free;
+    uint64_t usable;
+} CalciteV1DataFolderSpace;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1DataFolderSpace) == 24, "CalciteV1DataFolderSpace is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, total) == 0, "CalciteV1DataFolderSpace.total is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, free) == 8, "CalciteV1DataFolderSpace.free is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, usable) == 16, "CalciteV1DataFolderSpace.usable is at 16");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -1768,9 +1791,12 @@ typedef struct CalciteHostV1 {
     int32_t (*database_copy)(void* host, uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
     int32_t (*database_result)(void* host, uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
     int32_t (*async_wait)(void* host, uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_411[9];
+    int32_t (*data_folder_space)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*data_folder_set_modified)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+    void* reserved_413[7];
     int32_t (*item_to_packet)(void* host, uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_from_packet)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*menu_leave)(void* host, uint64_t ctx, uint64_t player);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3559,6 +3585,16 @@ CALCITE_V1_IMPORT("database_result") int32_t calcite_v1_database_result(uint64_t
  * plugin has a minute. A native plugin gets `unsupported`. (ID 410)
  */
 CALCITE_V1_IMPORT("async_wait") int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
+/* Says how big the disk is that a file or folder is on, and how much of it is free. The data
+ * folder itself has an answer before it's there, and any other path returns `not_found` when
+ * nothing is at it. (ID 411)
+ */
+CALCITE_V1_IMPORT("data_folder_space") int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+/* Sets when a file or folder was last changed, without changing what it holds. The paths are those
+ * `data_folder_write` takes. Returns `not_found` when nothing is there, and `denied` for a
+ * read-only file. (ID 412)
+ */
+CALCITE_V1_IMPORT("data_folder_set_modified") int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
 /* An item stack as a packet to a client has it, for one that a plugin writes: how many, and unless
  * that's 0 the item's number and what it has besides. `bad_argument` for one that can't be read.
  * (ID 420)
@@ -3568,6 +3604,11 @@ CALCITE_V1_IMPORT("item_to_packet") int32_t calcite_v1_item_to_packet(uint64_t c
  * 421)
  */
 CALCITE_V1_IMPORT("item_from_packet") int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+/* Closes the menu a player has open when the call returns, without telling their client. It goes
+ * on showing the menu until another one opens in its place, so the mouse pointer stays where it
+ * is, or until `menu_close`. (ID 422)
+ */
+CALCITE_V1_IMPORT("menu_leave") int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

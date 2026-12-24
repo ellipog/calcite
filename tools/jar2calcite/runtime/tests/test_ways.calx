@@ -1,0 +1,374 @@
+// What comes and goes, moves, breathes and picks up: the server's events against the stand-in host, with the
+// fields the server gives.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{
+    AREA_EFFECT_CLOUD_APPLY_EVENT, ASYNC_PLAYER_SPAWN_LOCATION_EVENT, ENTITY, ENTITY_ADD_TO_WORLD_EVENT, ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT,
+    ENTITY_REMOVE_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT, ENTITY_TELEPORT_EVENT, EVENT_PRIORITY, EXP_BOTTLE_EVENT, ITEM_MERGE_EVENT, JAVA_PLUGIN, LOCATION, MERCHANT_RECIPE, OBJECT,
+    PLAYER_LAUNCH_PROJECTILE_EVENT, PLAYER_PICKUP_ARROW_EVENT, PLAYER_PICKUP_EXPERIENCE_EVENT, PRE_CREATURE_SPAWN_EVENT, PRE_SPAWNER_SPAWN_EVENT, SPAWNER_SPAWN_EVENT,
+    VEHICLE_MOVE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT,
+}
+import jrt.comings
+import jrt.early_spawns
+import jrt.entities
+import jrt.entity_host.{body, spawn}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.first_places
+import jrt.game.{listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.merchants
+import jrt.object.{text_of}
+import jrt.outside.{Place}
+import jrt.players
+import jrt.plugins
+import jrt.takings
+import jrt.vm.{Vm}
+import jrt.ways
+import jrt.worlds
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Ways
+    version: '1.0'
+    main: a.Main
+    "##
+
+fn main() {
+    goings()
+    ways_told()
+    ways_changed()
+    taken()
+    taken_changed()
+    spawns()
+    first_place_told()
+    println("ways: all passed")
+}
+
+/// A machine with a plugin that's enabled, two worlds, Ann, and a pig, so that nothing else has Ann's number.
+fn server(classes: List<i32>, does: fn(mut Vm, Ref, Ref, Ref) ! Thrown) -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    vm.host.add_world("minecraft:the_nether", 0, 256)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+        let name = vm.new_text("Ways")
+        let plugin = plugins.plugin_named(mut vm, NULL, name)!
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+    vm.hooks.execute_event = does
+    _ = born(mut vm, "pig")
+    return vm
+}
+
+/// The handle of a new entity.
+fn born(vm: mut Vm, kind: str) -> i32 {
+    let at = Place { world: "minecraft:overworld", x: 4.5, y: 65.0, z: 4.5, yaw: 90.0, pitch: 0.0 }
+    let who = spawn(mut vm.host, "minecraft:{kind}", at, Tag.Compound(LinkedMap())) else panic("not there")
+    vm.host.done.clear()
+    let has = body(vm.host, who) else panic("no body")
+    return has.number
+}
+
+/// What an event with these fields, written as SNBT, is told back.
+fn ask(vm: mut Vm, run: fn(mut Vm, Happening, mut Reply), fields: String) -> String {
+    let Tag.Compound(all) = parse_snbt(fields)! else panic("no fields")
+    var reply = Reply()
+    run(mut vm, Happening { fields: all }, mut reply)
+    let changes = reply.changes.map(|c| "{c.0}={c.1}").join(" ")
+    return if reply.cancelled ?? false { "cancelled {changes}" } else { changes }
+}
+
+/// One that can't be changed.
+fn hear(vm: mut Vm, run: fn(mut Vm, Happening), fields: String) {
+    let Tag.Compound(all) = parse_snbt(fields)! else panic("no fields")
+    run(mut vm, Happening { fields: all })
+}
+
+fn saw(vm: mut Vm) -> String {
+    let all = vm.host.done.join("\n")
+    vm.host.done.clear()
+    return all
+}
+
+fn same(is: String, should: String) {
+    assert(is == should, "\nis:     {is}\nshould: {should}")
+}
+
+fn short(name: String) -> String {
+    return if let at = name.find_last(".") { name[at + 1..].copy() } else { name.copy() }
+}
+
+fn say(vm: mut Vm, o: Ref) -> String {
+    if o == NULL {
+        return "null"
+    }
+    if vm.is_a(o, ENTITY) {
+        let name = vm.class_name(vm.class_of(o)!)
+        return short(name)
+    }
+    if vm.is_a(o, LOCATION) {
+        let at = worlds.place_at(mut vm, o)!
+        return "{at.world.trim_prefix("minecraft:")}({at.x} {at.y} {at.z} {at.yaw} {at.pitch})"
+    }
+    if vm.is_a(o, MERCHANT_RECIPE) {
+        return "{merchants.offer_of(mut vm, o)!}"
+    }
+    let class = vm.class_name(vm.class_of(o)!)
+    if class.contains("List") {
+        var out: List<String> = []
+        for one in listed(vm, o) {
+            out.push(say(mut vm, one))
+        }
+        return "[{out.join(" ")}]"
+    }
+    if class.contains("Connection") {
+        return short(class)
+    }
+    let text = text_of(mut vm, o)!
+    return if class.ends_with("CraftCreatureSpawner") { String("a spawner") } else { text }
+}
+
+// How many refs and whole numbers an event has of its own.
+fn shape(vm: Vm, event: Ref) -> (usize, usize) {
+    for (class, refs, ints) in [
+        (ENTITY_REMOVE_EVENT, 2usize, 0usize), (ENTITY_PORTAL_EVENT, 4, 3), (ENTITY_TELEPORT_EVENT, 3, 0), (ENTITY_PORTAL_ENTER_EVENT, 3, 0), (VEHICLE_MOVE_EVENT, 3, 0), (ENTITY_AIR_CHANGE_EVENT, 1, 1),
+        (EXP_BOTTLE_EVENT, 4, 2), (PLAYER_PICKUP_ARROW_EVENT, 3, 2), (PLAYER_LAUNCH_PROJECTILE_EVENT, 3, 1), (PRE_SPAWNER_SPAWN_EVENT, 4, 1), (PRE_CREATURE_SPAWN_EVENT, 3, 1),
+        (ASYNC_PLAYER_SPAWN_LOCATION_EVENT, 2, 1),
+    ] {
+        if vm.is_a(event, class) {
+            return (refs, ints)
+        }
+    }
+    return (2, 0)
+}
+
+fn seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(vm.class_of(event)!)
+    var line: List<String> = [short(class)]
+    let (refs, ints) = shape(vm, event)
+    for at in 1..=refs {
+        let o = vm.peek_r(event, at)
+        line.push(say(mut vm, o))
+    }
+    for i in 0..ints {
+        line.push("{vm.peek_i(event, i + 2)}")
+    }
+    if vm.is_a(event, ENTITY_EXHAUSTION_EVENT) {
+        line.push("{vm.peek_f(event, 2)}")
+    }
+    if vm.is_a(event, ENTITY_REMOVE_EVENT) or vm.is_a(event, ENTITY_REMOVE_FROM_WORLD_EVENT) {
+        let who = vm.peek_r(event, 1)
+        line.push("valid {entities.is_valid(mut vm, who)!} dead {entities.is_dead(mut vm, who)!} in {entities.is_in_world(mut vm, who)!} number {entities.get_entity_id(mut vm, who)!}")
+    }
+    vm.host.done.push(line.join(" "))
+}
+
+fn cancels(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+// Paper's answers: what's killed isn't valid as it goes, and what's taken away still is.
+fn goings() {
+    var vm = server([ENTITY_ADD_TO_WORLD_EVENT, ENTITY_REMOVE_EVENT, ENTITY_REMOVE_FROM_WORLD_EVENT], seen)
+    let cow = born(mut vm, "cow")
+    hear(mut vm, comings.came, "\{entity:{cow}L,world:1L\}")
+    same(saw(mut vm), "EntityAddToWorldEvent CraftCow CraftWorld\{key=minecraft:overworld\}")
+    let who = vm.host.uuid_of_entity(u64.wrap(cow))!
+    let held = players.entity_ref(mut vm, who)
+    let id = "[I;{i32.wrap(who.most >> 32)},{i32.wrap(who.most)},{i32.wrap(who.least >> 32)},{i32.wrap(who.least)}]"
+    let at = vm.host.bodies.at(who)!
+    _ = vm.host.bodies.all.remove(at)
+    // The same object as before, though the server has it no more.
+    let killed = "\{entity:{cow}L,reason:\"killed\",why:\"death\",world:1L,at:[1.0d,2.0d,3.0d],body:\{id:\"minecraft:cow\",UUID:{id},Pos:[1.0d,2.0d,3.0d],Health:0.0f\}\}"
+    hear(mut vm, comings.went, killed)
+    same(saw(mut vm), "EntityRemoveEvent CraftCow DEATH valid false dead true in true number {cow}\nEntityRemoveFromWorldEvent CraftCow CraftWorld\{key=minecraft:overworld\} valid false dead true in true number {cow}")
+    assert(not entities.is_in_world(mut vm, held)! and entities.is_dead(mut vm, held)!, "it's gone afterwards")
+    let last = entities.last_place(mut vm, held)
+    same(say(mut vm, last), "overworld(1.0 2.0 3.0 0.0 0.0)")
+    assert(vm.host.unborn.is_empty(), "nothing's left over")
+    let arrow = killed.replace("\"death\"", "\"hit\"").replace("minecraft:cow", "minecraft:arrow").replace(",Health:0.0f", "")
+    hear(mut vm, comings.went, arrow)
+    assert(saw(mut vm).starts_with("EntityRemoveEvent CraftArrow HIT valid true dead false in true"), "an arrow is still valid")
+    // One that goes to another world isn't removed to Bukkit.
+    hear(mut vm, comings.went, killed.replace("\"death\"", "\"world\""))
+    assert(saw(mut vm).starts_with("EntityRemoveFromWorldEvent CraftCow"), "only Paper's own")
+    hear(mut vm, comings.crossed, "\{player:1L,from:2L,to:1L\}")
+    assert(saw(mut vm).lines().map(|l| l.split(" ")[..3].join(" ")).join("; ") == "EntityRemoveFromWorldEvent CraftPlayer CraftWorld\{key=minecraft:the_nether\}; EntityAddToWorldEvent CraftPlayer CraftWorld\{key=minecraft:overworld\}", "a player's trip")
+}
+
+fn ways_told() {
+    var vm = server([VEHICLE_MOVE_EVENT, ENTITY_TELEPORT_EVENT, ENTITY_PORTAL_ENTER_EVENT, ENTITY_PORTAL_EVENT], seen)
+    let boat = born(mut vm, "oak_boat")
+    hear(mut vm, ways.drove, "\{entity:{boat}L,world:1L,from:[1.0d,2.0d,3.0d],to:[1.5d,2.0d,3.0d],from_yaw:10.0f,from_pitch:0.0f,yaw:20.0f,pitch:5.0f\}")
+    same(saw(mut vm), "VehicleMoveEvent CraftOakBoat overworld(1.0 2.0 3.0 10.0 0.0) overworld(1.5 2.0 3.0 20.0 5.0)")
+    let man = born(mut vm, "enderman")
+    let jump = "\{entity:{man}L,world:1L,from:[4.5d,65.0d,4.5d],to_world:1L,to:[9.5d,65.0d,4.5d]\}"
+    same(ask(mut vm, ways.jumped, jump), "")
+    same(saw(mut vm), "EntityTeleportEvent CraftEnderman overworld(4.5 65.0 4.5 90.0 0.0) overworld(9.5 65.0 4.5 90.0 0.0)")
+    same(ask(mut vm, ways.touched, "\{entity:{man}L,world:1L,pos:[I;4,65,4],kind:\"end\"\}"), "")
+    same(ask(mut vm, ways.touched, "\{entity:1L,world:1L,pos:[I;4,65,4],kind:\"gateway\"\}"), "")
+    same(saw(mut vm), "EntityPortalEnterEvent CraftEnderman overworld(4.0 65.0 4.0 0.0 0.0) ENDER\nEntityPortalEnterEvent CraftPlayer overworld(4.0 65.0 4.0 0.0 0.0) END_GATEWAY")
+    let trip = "\{entity:{man}L,from:1L,to:2L,kind:\"nether\",at:[0.0d,65.0d,0.0d],search_radius:16,creates:1b,creation_radius:16\}"
+    same(ask(mut vm, ways.portals, trip), "")
+    same(saw(mut vm), "EntityPortalEvent CraftEnderman overworld(4.5 65.0 4.5 90.0 0.0) the_nether(0.0 65.0 0.0 90.0 0.0) NETHER 16 1 16")
+    same(ask(mut vm, ways.portals, trip.replace("entity:{man}L", "entity:1L")), "")
+    same(saw(mut vm), "")
+    vm.hooks.execute_event = cancels
+    same(ask(mut vm, ways.jumped, jump), "cancelled ")
+    same(ask(mut vm, ways.portals, trip), "cancelled ")
+    same(ask(mut vm, ways.touched, "\{entity:{man}L,world:1L,pos:[I;4,65,4],kind:\"end\"\}"), "cancelled ")
+}
+
+// Leads what goes anywhere to the same place in the Nether.
+fn leads(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let there = worlds.location_at(mut vm, Place { world: "minecraft:the_nether", x: 7.5, y: 70.0, z: 8.5, yaw: 0.0, pitch: 0.0 })
+    vm.put_r(event, 3, there)
+    if vm.is_a(event, ENTITY_PORTAL_EVENT) {
+        vm.put_i(event, 2, 50)
+        vm.put_i(event, 3, 0)
+        vm.put_i(event, 4, 5)
+    }
+}
+
+fn ways_changed() {
+    var vm = server([ENTITY_TELEPORT_EVENT, ENTITY_PORTAL_EVENT], leads)
+    let man = born(mut vm, "enderman")
+    same(ask(mut vm, ways.jumped, "\{entity:{man}L,world:1L,from:[4.5d,65.0d,4.5d],to_world:1L,to:[9.5d,65.0d,4.5d]\}"), "to_world=2L to=[7.5d,70.0d,8.5d]")
+    let trip = "\{entity:{man}L,from:1L,to:2L,kind:\"nether\",at:[0.0d,65.0d,0.0d],search_radius:16,creates:1b,creation_radius:16\}"
+    same(ask(mut vm, ways.portals, trip), "at=[7.5d,70.0d,8.5d] search_radius=50 creates=0b creation_radius=5")
+    vm.host.done.clear()
+    // A gateway has no portal to look for, so they go there at once.
+    same(ask(mut vm, ways.portals, trip.replace("nether", "gateway").replace("to:2L", "to:1L")), "cancelled ")
+    assert(saw(mut vm).starts_with("teleport "), "the entity is put there")
+}
+
+fn taken() {
+    var vm = server([ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, PLAYER_PICKUP_ARROW_EVENT, PLAYER_PICKUP_EXPERIENCE_EVENT, ITEM_MERGE_EVENT, AREA_EFFECT_CLOUD_APPLY_EVENT, EXP_BOTTLE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT], seen)
+    let cow = born(mut vm, "cow")
+    same(ask(mut vm, takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), "")
+    same(saw(mut vm), "EntityAirChangeEvent CraftCow 299")
+    same(ask(mut vm, takings.tired, "\{player:1L,why:\"sprint_jump\",amount:0.2f\}"), "")
+    same(ask(mut vm, takings.tired, "\{player:1L,why:\"something\",amount:1.0f\}"), "")
+    same(saw(mut vm), "EntityExhaustionEvent CraftPlayer JUMP_SPRINT 0.2\nEntityExhaustionEvent CraftPlayer UNKNOWN 1.0")
+    let arrow = born(mut vm, "arrow")
+    same(ask(mut vm, takings.took_arrow, "\{player:1L,entity:{arrow}L,item:\{id:\"minecraft:arrow\",count:1\}\}"), "")
+    same(saw(mut vm), "PlayerPickupArrowEvent CraftPlayer CraftItem CraftArrow 0 1")
+    assert(vm.host.unborn.is_empty(), "the item is nowhere afterwards")
+    let orb = born(mut vm, "experience_orb")
+    same(ask(mut vm, takings.took_orb, "\{player:1L,entity:{orb}L\}"), "")
+    same(saw(mut vm), "PlayerPickupExperienceEvent CraftPlayer CraftExperienceOrb")
+    let (one, two) = (born(mut vm, "item"), born(mut vm, "item"))
+    same(ask(mut vm, takings.joined, "\{entity:{one}L,target:{two}L\}"), "")
+    same(saw(mut vm), "ItemMergeEvent CraftItem CraftItem")
+    let cloud = born(mut vm, "area_effect_cloud")
+    let gives = "\{entity:{cloud}L,targets:[{cow}L,1L]\}"
+    same(ask(mut vm, takings.applied, gives), "")
+    same(saw(mut vm), "AreaEffectCloudApplyEvent CraftAreaEffectCloud [CraftCow CraftPlayer]")
+    let bottle = born(mut vm, "experience_bottle")
+    same(ask(mut vm, takings.broke, "\{entity:{bottle}L,hit:{cow}L,xp:7,shows:1b\}"), "")
+    same(saw(mut vm), "ExpBottleEvent CraftThrownExpBottle CraftCow null null 1 7")
+    let villager = born(mut vm, "villager")
+    let sells = "\{entity:{villager}L,offer:\{buy:\{id:\"minecraft:emerald\",count:1\},sell:\{id:\"minecraft:bread\",count:6\},uses:0,maxUses:16,rewardExp:1b,xp:1,priceMultiplier:0.05f,specialPrice:0,demand:0\}\}"
+    same(ask(mut vm, takings.learned, sells), "")
+    same(saw(mut vm), "VillagerAcquireTradeEvent CraftVillager \{buy:\{count:1,id:\"minecraft:emerald\"\},demand:0,maxUses:16,priceMultiplier:0.05f,rewardExp:1b,sell:\{count:6,id:\"minecraft:bread\"\},specialPrice:0,uses:0,xp:1\}")
+    vm.hooks.execute_event = cancels
+    for (run, fields) in [
+        (takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), (takings.tired, "\{player:1L,why:\"walk\",amount:0.2f\}"), (takings.took_arrow, "\{player:1L,entity:{arrow}L,item:\{id:\"minecraft:arrow\",count:1\}\}"),
+        (takings.took_orb, "\{player:1L,entity:{orb}L\}"), (takings.joined, "\{entity:{one}L,target:{two}L\}"), (takings.applied, gives), (takings.learned, sells),
+    ] {
+        same(ask(mut vm, run, fields), "cancelled ")
+    }
+}
+
+// Twice the air, half the strength, only the first gets anything from a cloud, a silent bottle with three.
+fn alters(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ENTITY_AIR_CHANGE_EVENT) {
+        vm.put_i(event, 2, 20)
+    } else if vm.is_a(event, ENTITY_EXHAUSTION_EVENT) {
+        vm.put_f(event, 2, 0.5)
+    } else if vm.is_a(event, AREA_EFFECT_CLOUD_APPLY_EVENT) {
+        let first = listed(vm, vm.peek_r(event, 2))[0]
+        let left = vm.new_list([first])
+        vm.put_r(event, 2, left)
+    } else if vm.is_a(event, EXP_BOTTLE_EVENT) {
+        vm.put_i(event, 2, 0)
+        vm.put_i(event, 3, -4)
+    } else {
+        let recipe = vm.peek_r(event, 2)
+        vm.put_i(recipe, 0, 3)
+    }
+}
+
+fn taken_changed() {
+    var vm = server([ENTITY_AIR_CHANGE_EVENT, ENTITY_EXHAUSTION_EVENT, AREA_EFFECT_CLOUD_APPLY_EVENT, EXP_BOTTLE_EVENT, VILLAGER_ACQUIRE_TRADE_EVENT], alters)
+    let cow = born(mut vm, "cow")
+    same(ask(mut vm, takings.breathed, "\{entity:{cow}L,had:300,air:299\}"), "air=20")
+    same(ask(mut vm, takings.tired, "\{player:1L,why:\"walk\",amount:1.0f\}"), "amount=0.5f")
+    let cloud = born(mut vm, "area_effect_cloud")
+    same(ask(mut vm, takings.applied, "\{entity:{cloud}L,targets:[{cow}L,1L]\}"), "targets=[{cow}L]")
+    let bottle = born(mut vm, "experience_bottle")
+    same(ask(mut vm, takings.broke, "\{entity:{bottle}L,xp:7,shows:1b\}"), "xp=0 shows=0b")
+    let villager = born(mut vm, "villager")
+    let changed = ask(mut vm, takings.learned, "\{entity:{villager}L,offer:\{buy:\{id:\"minecraft:emerald\",count:1\},sell:\{id:\"minecraft:bread\",count:6\},maxUses:16,xp:1\}\}")
+    assert(changed.starts_with("offer=\{") and changed.contains("uses:3"), changed)
+}
+
+fn not_spent(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_i(event, 2, 0)
+}
+
+fn spawns() {
+    var vm = server([PRE_CREATURE_SPAWN_EVENT, SPAWNER_SPAWN_EVENT, PLAYER_LAUNCH_PROJECTILE_EVENT], seen)
+    _ = vm.host.set_block("minecraft:overworld", 4, 60, 4, "minecraft:spawner", false)
+    vm.host.done.clear()
+    let cow = born(mut vm, "cow")
+    let natural = "\{entity:{cow}L,why:\"natural\",world:1L,at:[4.5d,65.0d,4.5d]\}"
+    same(ask(mut vm, early_spawns.about_to, natural), "")
+    same(ask(mut vm, early_spawns.from_spawner, natural), "")
+    same(saw(mut vm), "PreCreatureSpawnEvent overworld(4.5 65.0 4.5 90.0 0.0) COW NATURAL 0")
+    let caged = "\{entity:{cow}L,why:\"spawner\",world:1L,at:[4.5d,65.0d,4.5d],spawner:[I;4,60,4]\}"
+    same(ask(mut vm, early_spawns.about_to, caged), "")
+    same(ask(mut vm, early_spawns.from_spawner, caged), "")
+    same(saw(mut vm), "PreSpawnerSpawnEvent overworld(4.5 65.0 4.5 90.0 0.0) COW SPAWNER overworld(4.0 60.0 4.0 0.0 0.0) 0\nSpawnerSpawnEvent CraftCow a spawner")
+    let ball = born(mut vm, "snowball")
+    let throws = "\{entity:{ball}L,why:\"default\",world:1L,at:[4.5d,65.0d,4.5d],thrower:1L,hand:0,stack:\{id:\"minecraft:snowball\",count:4\},spends:1b\}"
+    same(ask(mut vm, early_spawns.thrown, throws), "")
+    same(ask(mut vm, early_spawns.thrown, natural), "")
+    same(saw(mut vm), "PlayerLaunchProjectileEvent CraftPlayer CraftSnowball ItemStack\{SNOWBALL x 4\} 1")
+    vm.hooks.execute_event = not_spent
+    same(ask(mut vm, early_spawns.thrown, throws), "spends=0b")
+    vm.hooks.execute_event = cancels
+    for (run, fields) in [(early_spawns.about_to, natural), (early_spawns.from_spawner, caged), (early_spawns.thrown, throws)] {
+        same(ask(mut vm, run, fields), "cancelled ")
+    }
+}
+
+// Paper's event first, then Spigot's with what the first left.
+fn elsewhere(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try seen(mut vm, executor, listener, event)
+    let there = worlds.location_at(mut vm, Place { world: "minecraft:the_nether", x: 7.5, y: 70.0, z: 8.5, yaw: 5.0, pitch: 0.0 })
+    vm.put_r(event, 2, there)
+}
+
+fn first_place_told() {
+    var vm = server([ASYNC_PLAYER_SPAWN_LOCATION_EVENT], seen)
+    let comes = "\{connection:9L,player:1L,world:1L,at:[1.5d,64.0d,2.5d],yaw:3.0f,pitch:4.0f,first:1b\}"
+    same(ask(mut vm, first_places.first_place, comes), "")
+    same(saw(mut vm), "AsyncPlayerSpawnLocationEvent PaperPlayerConfigurationConnection overworld(1.5 64.0 2.5 3.0 4.0) 1")
+    vm.hooks.execute_event = elsewhere
+    same(ask(mut vm, first_places.first_place, comes), "world=2L at=[7.5d,70.0d,8.5d] yaw=5.0f pitch=0.0f")
+    let connection = vm.new_object(ASYNC_PLAYER_SPAWN_LOCATION_EVENT)
+    if let ok = first_places.cannot_leave(mut vm, connection, NULL) {
+        panic("they can't be disconnected")
+    }
+}

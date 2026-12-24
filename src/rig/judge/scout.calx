@@ -1,0 +1,1664 @@
+module rig.judge.scout
+
+// Plays a plugin nobody has told it anything about. It reads the plugin's own description and the
+// commands the server offers, tries what those lead to, and decides each step from what the last
+// ones gave: what a completion offers, what a usage text says may follow, what a menu shows. Each
+// step goes into the plan as it's done, so the next server is put through the same ones.
+//
+// The plan is JSON lines: first what it's a plan for, then each step, as `Step.to_json` has it.
+
+import rig.judge.decode.{Line, clicks, plain}
+import rig.judge.jar.{About}
+import rig.judge.server.{WORLD}
+import rig.judge.settings.{changes}
+import rig.judge.stage.{Stage, Step}
+import std.fs
+import std.json.{Json}
+import std.regex.{Regex}
+
+const SECOND: u64 = 1000000000
+
+// How much of each it does at most.
+const MOST_TRIES: i32 = 600
+const MOST_CLICKS: i32 = 260
+const MOST_MENUS: i32 = 24
+const MOST_PROMPTS: i32 = 12
+const MOST_REPLIES: i32 = 40
+const MOST_ITEMS: i32 = 6
+const MOST_MOBS: i32 = 5
+const MOST_TOOLS: usize = 4
+const MOST_POINTED: i32 = 8
+const MOST_CHANGES: usize = 40
+
+// Of a command's offers, how many are tried at most, and from how many on they're a list of
+// values, such as every item, of which a few will do.
+const MOST_OFFERS: usize = 48
+const VALUES: usize = 60
+
+// Words of a command that take something away or turn the plugin off, tried once the rest is done.
+const LAST: [str; 34] = ["delete", "del", "remove", "rem", "clear", "reset", "purge", "wipe", "prune", "unload", "unregister", "destroy", "import", "export", "convert", "migrate", "backup", "restore", "rollback", "regen", "regenerate", "update", "upgrade", "download", "reload", "rl", "restart", "stop", "shutdown", "disable", "deactivate", "uninstall", "end", "endtimer"]
+
+// Words of a command that make something the others need, such as a region or a home.
+const MAKES: [str; 9] = ["create", "define", "claim", "new", "add", "set", "make", "select", "join"]
+
+// What the name of a command that takes something away has in it. Those are tried after the ones
+// that make something.
+const AWAY: [str; 10] = ["del", "rem", "clear", "reset", "purge", "unclaim", "abandon", "destroy", "cancel", "unset"]
+
+fn takes_away(root: String) -> bool {
+    for w in AWAY {
+        if root.contains(w) {
+            return true
+        }
+    }
+    return false
+}
+
+// Words that go together: once the first has been tried, the other is tried right after a little
+// play, so what the first did doesn't stay.
+const PAIRS: [(str, str); 14] = [("on", "off"), ("enable", "disable"), ("start", "stop"), ("lock", "unlock"), ("freeze", "unfreeze"), ("hide", "show"), ("mute", "unmute"), ("ban", "unban"), ("close", "open"), ("pause", "resume"), ("vanish", "vanish"), ("fly", "fly"), ("god", "god"), ("true", "false")]
+
+// Words that end a usage text's command and begin its explanation.
+const PROSE: [str; 26] = ["to", "for", "and", "or", "the", "a", "an", "in", "with", "is", "your", "you", "when", "if", "will", "can", "who", "that", "from", "by", "of", "this", "command", "commands", "again", "instead"]
+
+// Something to try: a command by Ann, Bob or the console, or what may follow the text.
+struct Try {
+    who: String
+    text: String
+    complete: bool = false
+    depth: i32 = 0
+    rank: i32 = 0
+}
+
+pub struct Scout {
+    pub stage: Stage
+    plan: String
+    plugins: List<About>
+    // The words that are a plugin's command, with their aliases after them.
+    roots: List<String> = []
+    aliases: List<String> = []
+    // The commands of plugins that are only there because another needs them.
+    others: List<String> = []
+    queue: List<Try> = []
+    last: List<Try> = []
+    tried: Map<String, bool> = Map<String, bool>()
+    // What may follow each text, as far as it's been asked.
+    offers: Map<String, List<String>> = Map<String, List<String>>()
+    // Words of commands that came from the server and may differ each time it runs.
+    codes: Map<String, bool> = Map<String, bool>()
+    // The commands that did something worth doing again after the restart.
+    again: List<Try> = []
+    menus: Map<String, bool> = Map<String, bool>()
+    tries_left: i32 = MOST_TRIES
+    clicks_left: i32 = MOST_CLICKS
+    menus_left: i32 = MOST_MENUS
+    prompts_left: i32 = MOST_PROMPTS
+    replies_left: i32 = MOST_REPLIES
+    items_left: i32 = MOST_ITEMS
+    mobs_left: i32 = MOST_MOBS
+    // The items that marked an area for a plugin.
+    markers: List<String> = []
+    pointed_left: i32 = MOST_POINTED
+    // What Ann carries and which entities she has seen, so what's new is noticed.
+    carried: Map<String, bool> = Map<String, bool>()
+    met: List<String> = []
+    // When to stop looking for more.
+    enough: u64
+    usage: Regex
+    prompt: Regex
+    config: Regex
+    setting: Regex
+    confirm: Regex
+    pointing: Regex
+    quoted: Regex
+    // Whether the server should be running, and how often it was started again when it wasn't.
+    on: bool = false
+    revived: i32 = 0
+    /// Why a plugin didn't start, if one didn't.
+    pub refused: String? = none
+}
+
+// The place in front of where Ann stands.
+const SPOT: (i32, i32, i32) = (8, -60, 11)
+
+// Two ranks for LuckPerms, of which Ann has one and Bob the other, with what plugins ask it for.
+const RANKS: [str; 7] = ["lp group default setweight 1", "lp group default meta setprefix 1 \"&7[Member] \"", "lp creategroup admin", "lp group admin setweight 10", "lp group admin meta setprefix 10 \"&c[Admin] \"", "lp group admin meta setsuffix 10 \" &e*\"", "lp user Ann parent add admin"]
+
+// The same words, with those that make something in front.
+fn makers_first(words: List<String>) -> List<String> {
+    var out = words.filter(|w| MAKES.any(|m| w.to_lower_root() == m))
+    out.extend(words.filter(|w| not MAKES.any(|m| w.to_lower_root() == m)))
+    return out
+}
+
+// How often a server that ends by itself is started again.
+const REVIVALS: i32 = 3
+
+// Two corners of an area with both players' places in it.
+const CORNERS: [(i32, i32, i32); 2] = [(6, -61, 7), (14, -61, 14)]
+
+// Gives Ann something to hold.
+fn holds(item: String) -> List<String> {
+    return ["console", "item replace entity Ann weapon.mainhand with {item}"]
+}
+
+// What a word in a usage text stands for, as something to type: `<player>`, `[amount]`, `on|off`,
+// of which it takes `most`.
+fn fill(word: String, most: usize = 4) -> List<String> {
+    let bare = word.replace("<", "").replace(">", "").replace("[", "").replace("]", "").replace("(", "").replace(")", "").replace("\{", "").replace("\}", "").replace("...", "").replace("*", "")
+    let open = word.starts_with("<") or word.starts_with("[") or word.starts_with("(") or word.starts_with("\{") or in_capitals(word)
+    if bare.contains("|") or (open and bare.contains("/")) {
+        var out = List<String>()
+        for part in bare.replace("/", "|").split("|") {
+            if out.len() < most and not part.is_empty() {
+                out.push(part.copy())
+            }
+        }
+        return out
+    }
+    if not open {
+        return [word.copy()]
+    }
+    let w = bare.to_lower_root()
+    for name in ["player", "target", "user", "who", "nick", "owner", "victim"] {
+        if w.contains(name) {
+            return ["Bob"]
+        }
+    }
+    for name in ["amount", "number", "count", "page", "radius", "size", "time", "second", "minute", "hour", "level", "price", "int", "blocks", "slot", "duration", "limit", "money", "chance", "percent", "distance", "delay", "id"] {
+        if w.contains(name) {
+            return ["5"]
+        }
+    }
+    if w.len() == 1 or w == "yaw" or w == "pitch" {
+        return ["5"]
+    }
+    for (name, with) in [("world", "world"), ("colo", "red"), ("material", "stone"), ("block", "stone"), ("item", "stone"), ("mode", "survival"), ("env", "normal"), ("bool", "true"), ("reason", "some words"), ("message", "some words"), ("text", "some words"), ("motd", "some words"), ("permission", "judge.test"), ("command", "help")] {
+        if w.contains(name) {
+            return [String(with)]
+        }
+    }
+    return ["word"]
+}
+
+// What follows a command in a text, by its words, with a place left open as one: `<time in
+// minutes>`.
+fn tokens(text: String) -> List<String> {
+    var out = List<String>()
+    var open = String()
+    for w in text.split(" ") {
+        if w.is_empty() {
+            continue
+        }
+        if not open.is_empty() {
+            open.push_str(" {w}")
+            if closes(open) {
+                out.push(open)
+                open = String()
+            }
+        } else if closes(w.copy()) {
+            out.push(w.copy())
+        } else {
+            open = w.copy()
+        }
+    }
+    // One that's never closed is only words.
+    for w in open.split(" ") {
+        if not w.is_empty() {
+            out.push(w.copy())
+        }
+    }
+    return out
+}
+
+// Whether a value goes on right behind a text.
+fn is_key(text: String) -> bool {
+    return text.len() > 1 and (text.ends_with(":") or text.ends_with("="))
+}
+
+// Whether the bracket a word begins with, if it does, is closed in it.
+fn closes(w: String) -> bool {
+    for (from, to) in [("<", ">"), ("[", "]"), ("(", ")"), ("\{", "\}")] {
+        if w.starts_with(from) {
+            return w.contains(to)
+        }
+    }
+    return true
+}
+
+// Whether a word ends a command and begins its explanation.
+fn is_prose(w: String) -> bool {
+    let low = w.to_lower_root()
+    if low == "-" or low == "=" or low == "–" or low == ":" or low.starts_with("/") or PROSE.any(|p| low == p) {
+        return true
+    }
+    if w.starts_with("(") and w.contains(" ") {
+        return true
+    }
+    let first = w.trim_prefix("(")
+    for r in first.runes() {
+        return first != "Ann" and first != "Bob" and r >= 'A' and r <= 'Z' and not in_capitals(first)
+    }
+    return false
+}
+
+// Whether a word is all in capitals, as a place left open may be: `PLAYER`.
+fn in_capitals(w: String) -> bool {
+    var letters = 0
+    for r in w.runes() {
+        if r >= 'a' and r <= 'z' {
+            return false
+        }
+        if r >= 'A' and r <= 'Z' {
+            letters += 1
+        }
+    }
+    return letters > 2
+}
+
+fn is_last(text: String) -> bool {
+    for w in text.split(" ")[1..] {
+        for l in LAST {
+            if w.to_lower_root() == l {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+impl Scout {
+    /// A scout that writes its plan to `plan` and looks for more for `seconds`.
+    pub fn new(stage: own Stage, plan: String, plugins: own List<About>, seconds: u64) -> Scout {
+        let first = stage.now()
+        return Scout { stage: stage, plan: plan.copy(), plugins: plugins, enough: first + seconds * SECOND, usage: Regex.new(#"(?:^|[\s"'`(\[«>:|])/([A-Za-z][\w:.-]*)((?: +[^\s,;!?"'`«»]+)*)"#)!, prompt: Regex.new(#"(?i)\b(?:type|enter|write|input|send|provide|specify|say)\b.{0,60}\b(?:chat|name|message|value|number|amount|text|word|title|below|here|new)\b|\bin (?:the |your )?chat\b|\btype ['"]?cancel"#)!, config: Regex.new(#"(?m)^\s*(?:open[_-]?)?commands?['"]?:\s*\[?\s*['"]?/?([a-z][\w-]{1,30})['"]?\]?\s*$"#)!, setting: Regex.new(#"(?im)^\s*(?:- )?["']?([\w .-]*)["']?\s*[:=]\s*["']?(?:minecraft:)?([a-z]+(?:_[a-z]+)*)["']?\s*,?\s*$"#)!, pointing: Regex.new(#"(?i)\b(?:right|left)[ -]?click|\bclick(?:ing)? (?:a|an|the|on|with|two)\b|\bpunch|\b(?:use|with) (?:your|the|a) \w*(?:shovel|axe|wand|tool|stick)"#)!, quoted: Regex.new(#"\b(?i:type|enter|write|say|send)(?: (?i:the word|in (?:the )?chat))?:? (?:['"“«`‘]([\w-]{2,20})['"”»`’]|([A-Z]{3,20})\b)"#)!, confirm: Regex.new(#"(?i)\bconfirm|\bcancel|\bagain\b|\bapprove|\baccept|\bwithin\b"#)! }
+    }
+
+    /// Plays everything. The stage's `gone` says why it stopped, if it had to.
+    pub fn play(mut self) {
+        var head = Line()
+        var list = List<Json>()
+        for p in self.plugins {
+            list.push(p.to_json())
+        }
+        head.insert("plan", Json.Int(1))
+        head.insert("plugins", Json.Array(list))
+        if let err(e) = fs.write_text(self.plan, "{Json.Object(head)}\n") {
+            self.stage.gone = some("writing {self.plan}: {e}")
+            return
+        }
+        self.stage.scouting = true
+        self.opening()
+        if self.stopped() or self.refused != none {
+            return
+        }
+        self.ordinary()
+        self.tools()
+        self.commands()
+        self.ordinary_again()
+        self.last_commands()
+        self.once_more()
+        self.restart()
+    }
+
+    fn stopped(self) -> bool {
+        return self.stage.gone != none
+    }
+
+    // Does a step and puts it in the plan.
+    fn step(mut self, key: String, acts: own List<List<String>>, quiet: i64 = 10, least: i64 = 0) {
+        if self.stopped() {
+            return
+        }
+        let s = self.stage.run(Step { key: key.copy(), acts: acts, quiet: quiet, least: least })
+        if let err(e) = fs.append_text(self.plan, "{s.to_json()}\n") {
+            self.stage.gone = some("writing {self.plan}: {e}")
+        }
+        if self.on and not self.stage.running() and not self.stopped() {
+            // A command stopped it, or a plugin broke it.
+            self.revived += 1
+            if self.revived > REVIVALS {
+                self.stage.gone = some("the server ended by itself {self.revived} times")
+                return
+            }
+            self.on = false
+            self.step("the server ended, so it starts again", [["start"], ["join", "Ann"], ["join", "Bob"]], 40)
+            self.on = true
+        }
+    }
+
+    // Why a plugin isn't running, from what the server said as it started.
+    fn refusal(self) -> String? {
+        for l in self.stage.lines {
+            let text = l_get(l, "log").as_str() ?? String()
+            if text.contains("Error occurred while enabling") or text.contains("Error occurred while loading") or text.contains("Could not load") {
+                return some(text)
+            }
+            for p in self.plugins {
+                if text.contains("Disabling {p.name}") {
+                    return some(text)
+                }
+            }
+        }
+        return none
+    }
+
+    // A step that starts with both players where they belong.
+    fn fresh(mut self, key: String, acts: List<List<String>>, quiet: i64 = 10, least: i64 = 0) {
+        var all: List<List<String>> = [["rest", "Ann"], ["rest", "Bob"]]
+        all.extend(acts)
+        self.step(key, all, quiet, least)
+    }
+
+    // The first start, the world as the plan wants it, and both players in it.
+    fn opening(mut self) {
+        self.step("the server starts", [["start"]], 40)
+        self.refused = self.refusal()
+        if self.refused != none {
+            self.step("the server stops", [["stop"]], 1)
+            return
+        }
+        self.on = true
+        self.step("the first files", [["files", "first"]], 1)
+        var world = List<List<String>>()
+        for c in WORLD {
+            world.push(["console", String(c)])
+        }
+        self.step("the world is set up", world)
+        self.step("Ann joins", [["join", "Ann"]], 20)
+        self.step("Ann becomes an operator", [["console", "op Ann"]])
+        self.step("Bob joins", [["join", "Bob"]], 20)
+        self.fresh("both go to their places", [])
+        if self.plugins.is_empty() {
+            self.nobodys()
+        }
+        self.has("LuckPerms", RANKS)
+        self.mark_area()
+        self.find_commands()
+        self.note_all()
+    }
+
+    // Gives a plugin that's needed what the one that needs it reads from it.
+    fn has(mut self, plugin: str, lines: [str; 7]) {
+        if not self.plugins.any(|p| p.needed and p.name == plugin) {
+            return
+        }
+        var acts = List<List<String>>()
+        for l in lines {
+            acts.push(["console", String(l)])
+            acts.push(["wait", "10"])
+        }
+        self.fresh("{plugin} is given something to say", acts, 20)
+    }
+
+    // Marks the area both players stand in, for plugins that take it from WorldEdit.
+    fn mark_area(mut self) {
+        if not self.plugins.any(|p| p.needed and p.name == "WorldEdit") {
+            return
+        }
+        let (x, y, z) = CORNERS[0]
+        let (to_x, _, to_z) = CORNERS[1]
+        self.fresh("Ann marks an area with WorldEdit", [["command", "Ann", "/pos1 {x},{y},{z}"], ["wait", "4"], ["command", "Ann", "/pos2 {to_x},{y + 10},{to_z}"]])
+    }
+
+    // Commands no plugin has, which show how a server words what it says itself.
+    fn nobodys(mut self) {
+        for text in ["nosuchcommand", "nosuchcommand with some words", "nosuch:command"] {
+            for name in ["Ann", "Bob"] {
+                self.fresh("{name} types /{text}", [["command", String(name), String(text)]])
+            }
+            self.step("the console types {text}", [["console", String(text)]])
+        }
+        for text in ["/nosuchcommand ", "/no", "/gamemode ", "/tp A"] {
+            self.step("Ann asks what follows {text}", [["complete", "Ann", String(text)]], 4)
+            self.step("Bob asks what follows {text}", [["complete", "Bob", String(text)]], 4)
+        }
+        for text in ["gamemode", "gamemode nothing", "gamemode creative", "me waves", "tell Bob hello"] {
+            for name in ["Ann", "Bob"] {
+                self.fresh("{name} types /{text}", [["command", String(name), String(text)]])
+            }
+        }
+    }
+
+    // The commands the plugins say they have, and those the server's list has from a plugin.
+    fn find_commands(mut self) {
+        var known = List<String>()
+        for p in self.plugins.copy() {
+            if p.needed {
+                for c in p.commands {
+                    self.others.push(c.name.to_lower_root())
+                    for a in c.aliases {
+                        self.others.push(a.to_lower_root())
+                    }
+                }
+                let more = if let bot = self.stage.bots[0] { bot.commands_of(p.name) } else { List<String>() }
+                self.others.extend(more)
+                continue
+            }
+            for c in p.commands {
+                self.has_root(c.name.to_lower_root())
+                known.push(c.name.to_lower_root())
+                for a in c.aliases {
+                    if not self.aliases.contains(a.to_lower_root()) {
+                        self.aliases.push(a.to_lower_root())
+                    }
+                    known.push(a.to_lower_root())
+                }
+                for line in c.usage.replace("<command>", c.name).lines() {
+                    self.mine("Ann", line, 5)
+                }
+            }
+        }
+        var listed = List<String>()
+        if let bot = self.stage.bots[0] {
+            listed = bot.plugin_commands()
+        }
+        for name in listed {
+            if not known.contains(name) and not self.others.contains(name) {
+                self.has_root(name.copy())
+            }
+        }
+        // A command its configuration names, which may be one it watches for in what's typed.
+        for (word, _) in self.stage.found_in_files("first", mut self.config) {
+            if not self.roots.contains(word) and not self.aliases.contains(word) and not self.others.contains(word) and self.roots.len() < 60 {
+                self.add(Try { who: "Ann", text: word.copy(), rank: 6 })
+            }
+        }
+        for name in self.roots.copy() {
+            let late = if takes_away(name) { 4 } else { 0 }
+            self.add(Try { who: "Ann", text: name.copy(), rank: late })
+            self.add(Try { who: "Ann", text: "{name} help", depth: 1, rank: late + 1 })
+            self.add(Try { who: "Ann", text: name.copy(), complete: true, rank: late + 1 })
+            self.add(Try { who: "Bob", text: name.copy(), rank: late + 2 })
+            self.add(Try { who: "console", text: name.copy(), rank: late + 2 })
+            for with in ["Bob", "5", "word"] {
+                self.add(Try { who: "Ann", text: "{name} {with}", depth: 1, rank: late + 3 })
+            }
+            self.add(Try { who: "Ann", text: "{name} one two three four five six seven eight", depth: 8, rank: 4 })
+            self.add(Try { who: "Bob", text: "{name} Ann", depth: 1, rank: late + 5 })
+            self.add(Try { who: "console", text: "{name} Ann", depth: 1, rank: 5 })
+            self.add(Try { who: "console", text: "{name} help", depth: 1, rank: 5 })
+            self.add(Try { who: "Bob", text: "{name} help", depth: 1, rank: 5 })
+        }
+        for name in self.aliases.copy() {
+            self.add(Try { who: "Ann", text: name.copy(), rank: 6 })
+        }
+    }
+
+    fn has_root(mut self, name: String) {
+        if not self.roots.contains(name) {
+            self.roots.push(name.copy())
+        }
+    }
+
+    // Puts something on the list, unless it's been there.
+    fn add(mut self, t: own Try) {
+        let key = "{t.who} {t.complete} {t.text}"
+        if self.tried.contains(key) or t.text.len() > 200 {
+            return
+        }
+        self.tried.insert(key, true)
+        if is_last(t.text) and not t.complete {
+            self.last.push(t)
+        } else if self.queue.len() < 2000 {
+            self.queue.push(t)
+        }
+    }
+
+    // The first of the lowest rank.
+    fn next(mut self) -> Try? {
+        var best = 0usize
+        for i in 0..self.queue.len() {
+            if self.queue[i].rank < self.queue[best].rank {
+                best = i
+            }
+        }
+        return if self.queue.is_empty() { none } else { some(self.queue.remove(best)) }
+    }
+
+    fn commands(mut self) {
+        while self.tries_left > 0 and not self.stopped() and self.stage.now() < self.enough {
+            let t = self.next() else {
+                return
+            }
+            self.tries_left -= 1
+            self.attempt(t)
+        }
+    }
+
+    // What takes things away, reloads and turns off, in that order.
+    fn last_commands(mut self) {
+        var left = 40
+        for word in LAST {
+            for t in self.last.copy() {
+                if left > 0 and not self.stopped() and t.text.to_lower_root().split(" ")[1..].contains(String(word)) and not self.tried.contains("last {t.who} {t.text}") {
+                    self.tried.insert("last {t.who} {t.text}", true)
+                    left -= 1
+                    self.attempt(t)
+                }
+            }
+        }
+    }
+
+    // Notes which words of a command the server gave may have been made up as it ran.
+    fn heard(mut self, text: String) {
+        for w in text.split(" ") {
+            if made_up(w.copy()) {
+                self.codes.insert(w.copy(), true)
+            }
+        }
+    }
+
+    // Someone typing a command, or asking what follows it, with the words that may differ behind.
+    fn types(self, verb: str, by: String, text: String) -> List<String> {
+        var act: List<String> = if by == "console" { ["console", text.copy()] } else { [String(verb), by.copy(), text.copy()] }
+        for w in text.split(" ")[1..] {
+            if self.codes.contains(w) and not act[2..].contains(w) {
+                act.push(w.copy())
+            }
+        }
+        return act
+    }
+
+    // Has someone type a command.
+    fn typed(mut self, by: String, text: String, note: str = "") -> List<String> {
+        let act = self.types("command", by, text)
+        self.fresh(if by == "console" { "the console types {text}{note}" } else { "{by} types /{text}{note}" }, [act.copy()])
+        return act
+    }
+
+    // The commands the last step told a player to answer with: any the other one was told of, as
+    // with a request, and those the one who typed is to confirm with.
+    fn told(mut self, by: String) -> List<(String, String)> {
+        var out = List<(String, String)>()
+        for l in self.stage.lines {
+            let bot = l_get(l, "bot").as_str() ?? String()
+            if bot.is_empty() or not l.contains("packet") {
+                continue
+            }
+            let j = l_get(l, "text")
+            let text = plain(j)
+            if text.is_empty() or (bot == by and not self.confirm.is_match(text)) {
+                continue
+            }
+            var offered = List<String>()
+            clicks(j, mut offered)
+            for c in offered {
+                let bare = c.trim_prefix("/").trim().copy()
+                if self.is_ours(bare) and not out.any(|o| o.0 == bot and o.1 == bare) {
+                    out.push((bot.copy(), bare))
+                }
+            }
+            for line in text.lines() {
+                for c in self.written(line) {
+                    if not out.any(|o| o.0 == bot and o.1 == c) {
+                        out.push((bot.copy(), c.copy()))
+                    }
+                }
+            }
+        }
+        for (_, text) in out {
+            self.heard(text)
+        }
+        return out
+    }
+
+    // Answers a request or a question at once, while it's open: each answer once for each command
+    // that asks, and the first of them when all have been given.
+    fn reply(mut self, t: Try) {
+        let root = t.text.split(" ")[0].copy()
+        for round in 0..4 {
+            var offers = self.told(t.who)
+            if offers.is_empty() or self.replies_left == 0 or self.stopped() {
+                return
+            }
+            // Who asked another player for something may take it back.
+            if offers.any(|o| o.0 != t.who) and t.who != "console" {
+                for name in self.roots {
+                    if name.contains("cancel") {
+                        offers.push((t.who.copy(), name.copy()))
+                    }
+                }
+            }
+            var untried = List<usize>()
+            for (i, (bot, text)) in offers.enumerate() {
+                if not self.tried.contains("reply {root} {bot} {text}") {
+                    untried.push(i)
+                }
+            }
+            if untried.is_empty() and round > 0 {
+                return
+            }
+            // One that hasn't been given to any command yet, if there is one: a plugin may make
+            // her wait before she can ask again.
+            var pick = if untried.is_empty() { 0usize } else { untried[0] }
+            for i in untried {
+                if not self.tried.contains("reply {offers[i].1.split(" ")[0]}") {
+                    pick = i
+                    break
+                }
+            }
+            let (bot, text) = offers[pick].copy()
+            self.tried.insert("reply {text.split(" ")[0]}", true)
+            self.tried.insert("reply {root} {bot} {text}", true)
+            self.replies_left -= 1
+            // What an answer sets off, such as a teleport, may wait for the plugin's next look.
+            let act = self.types("command", bot, text)
+            self.step("{bot} answers /{text}", [act.copy()], 25)
+            self.learn(bot, 4)
+            self.follow([act.copy()], bot, 1)
+            if untried.len() < 2 {
+                return
+            }
+            // The question once more, for its other answers.
+            _ = self.typed(t.who, t.text)
+        }
+    }
+
+    // What the commands are for is done once more, so there's something of it when the server
+    // stops: each command alone and with a word or a player, but for those that take things away.
+    fn once_more(mut self) {
+        for item in self.markers.copy() {
+            _ = self.mark([holds(item)], "her {item}, once more")
+        }
+        if not self.markers.is_empty() {
+            self.fresh("Ann holds nothing again", [["console", "clear Ann"]])
+        }
+        var left = 90
+        for with in ["", " word", " Bob"] {
+            for root in self.roots.copy() {
+                if left == 0 or self.stopped() or takes_away(root) {
+                    continue
+                }
+                let text = "{root}{with}"
+                if self.tried.contains("Ann false {text}") {
+                    left -= 1
+                    if with == " Bob" {
+                        // From somewhere else, so where a home is and which way it looks counts.
+                        let act = self.types("command", "Ann", text)
+                        self.fresh("Ann types /{text} elsewhere", [["console", "tp Ann 16.5 -60 24.5 90 10"], ["wait", "5"], act])
+                    } else {
+                        _ = self.typed("Ann", text, ", once more")
+                    }
+                    let t = Try { who: "Ann", text: text }
+                    self.reply(t)
+                    if self.menu_open("Ann") {
+                        self.step("Ann closes the menu", [["close", "Ann"]])
+                    }
+                }
+            }
+        }
+    }
+
+    fn attempt(mut self, t: Try) {
+        if t.complete {
+            self.complete(t)
+            return
+        }
+        let revived = self.revived
+        let act = self.typed(t.who, t.text)
+        if self.revived > revived {
+            // It ends the server, whoever types it.
+            self.queue.retain(|q| q.text != t.text and not q.text.starts_with("{t.text} "))
+            self.last.retain(|q| q.text != t.text and not q.text.starts_with("{t.text} "))
+            return
+        }
+        let answered = self.stage.lines.any(|l| l.contains("packet") or l.contains("see"))
+        if answered and t.depth <= 1 and t.who != "console" and not t.text.ends_with(" help") and self.again.len() < 120 {
+            self.again.push(Try { who: t.who.copy(), text: t.text.copy(), depth: t.depth })
+        }
+        self.learn(t.who, t.rank)
+        self.reply(t)
+        let points = t.who == "Ann" and self.told_to_click()
+        self.follow([act.copy()], t.who, 0)
+        if points {
+            self.point(act)
+        }
+        // What was turned on is turned off again, after a little play.
+        for (first, second) in PAIRS {
+            if t.text.ends_with(" {first}") and not self.stopped() {
+                self.fresh("Bob says something, after /{t.text}", [["chat", "Bob", "hello again"], ["walk", "Bob", "2", "0", "0.2"], ["leave", "Bob"], ["join", "Bob"]])
+                let undo = "{t.text[..t.text.len() - first.len()]}{second}"
+                self.tried.insert("{t.who} false {undo}", true)
+                _ = self.typed(t.who, undo)
+                self.learn(t.who, t.rank)
+            }
+        }
+    }
+
+    // Whether the last step told Ann that a click comes next.
+    fn told_to_click(mut self) -> bool {
+        for l in self.stage.lines {
+            if (l_get(l, "bot").as_str() ?? String()) == "Ann" and l.contains("packet") and self.pointing.is_match(plain(l_get(l, "text"))) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Clicks after a command that says so: with what marks an area for the plugin, or with an
+    // empty hand on the ground and on Bob.
+    fn point(mut self, act: List<String>) {
+        let root = word_of(act).split(" ")[0].copy()
+        if self.pointed_left == 0 or self.stopped() or self.tried.contains("click {root}") {
+            return
+        }
+        self.tried.insert("click {root}", true)
+        self.pointed_left -= 1
+        if self.markers.is_empty() {
+            _ = self.mark([act.copy()], "her hand after /{word_of(act)}")
+            self.fresh("Ann uses her hand on Bob after /{word_of(act)}", [["console", "tp Bob 8.5 -60 10.5 180 0"], ["wait", "5"], act.copy(), ["interact", "Ann", "Bob"]])
+            return
+        }
+        for item in self.markers.copy() {
+            _ = self.mark([act.copy(), holds(item)], "her {item} after /{word_of(act)}")
+        }
+        self.fresh("Ann holds nothing", [["console", "clear Ann"]])
+    }
+
+    // Asks what may follow, and tries that.
+    fn complete(mut self, t: Try) {
+        // After `name:` what follows is its value, and else another word.
+        let value = is_key(t.text)
+        let act = self.types("complete", t.who, if value { "/{t.text}" } else { "/{t.text} " })
+        self.step("{t.who} asks what follows /{t.text}", [act.copy()], 4)
+        var words = List<String>()
+        for l in self.stage.lines {
+            if let Json.Array(list) = l_get(l, "suggestions") {
+                for s in list {
+                    words.push(s.as_str() ?? ((s.get("complete") ?? Json.Null).as_str() ?? String()))
+                }
+            }
+        }
+        for w in words {
+            self.heard(w)
+        }
+        if value {
+            self.values(t, words)
+            return
+        }
+        let depth = t.depth + 1
+        // The same offers as a word earlier say nothing of what follows this one.
+        let before = if let at = t.text.find_last(" ") { t.text[..at] } else { String() }
+        self.offers.insert(t.text.copy(), words.copy())
+        var same = false
+        if let earlier = self.offers.find(before) {
+            same = not words.is_empty() and words.all(|w| earlier.contains(w))
+        }
+        if same {
+            self.add(Try { who: "Ann", text: "{t.text} {words[0]}", depth: depth, rank: depth * 3 })
+            return
+        }
+        self.keyed(t, words, depth)
+        // Bukkit offers the players' names after anything, however far in.
+        let players = not words.is_empty() and words.all(|w| w == "Ann" or w == "Bob")
+        if depth > 2 and players and (t.text.ends_with(" Bob") or t.text.ends_with(" Ann")) {
+            return
+        }
+        let most = if depth == 1 and words.len() <= VALUES { MOST_OFFERS } else if depth <= 2 { 6usize } else { 3 }
+        var used = 0usize
+        var player = false
+        for w in words {
+            if used >= most or w.is_empty() or (is_key(w) and used > 0) {
+                continue
+            }
+            if w == "Ann" or w == "Bob" {
+                // One player stands for both.
+                if player {
+                    continue
+                }
+                player = true
+            }
+            used += 1
+            for with in fill(if w == "Ann" { String("Bob") } else { w.copy() }) {
+                let text = "{t.text} {with}"
+                self.add(Try { who: "Ann", text: text.copy(), depth: depth, rank: depth * 3 })
+                if depth < 4 {
+                    self.add(Try { who: "Ann", text: text.copy(), complete: true, depth: depth, rank: depth * 3 + 1 })
+                }
+                if depth == 1 {
+                    self.add(Try { who: "Bob", text: text.copy(), depth: depth, rank: 5 })
+                    self.add(Try { who: "console", text: text.copy(), depth: depth, rank: 6 })
+                }
+            }
+        }
+        if words.is_empty() and depth == 2 {
+            // It says nothing of what follows, but something may.
+            self.add(Try { who: "Ann", text: "{t.text} word", depth: depth, rank: depth * 3 + 2 })
+            self.add(Try { who: "Ann", text: "{t.text} word", complete: true, depth: depth, rank: depth * 3 + 3 })
+        }
+    }
+
+    // Tries offers of the form `name:` or `size=`: each with a value, beside a name where one can
+    // be given, and all of them at once.
+    fn keyed(mut self, t: Try, words: List<String>, depth: i32) {
+        let keys = words.filter(|w| is_key(w))
+        if keys.len() < 2 {
+            return
+        }
+        var pairs = List<String>()
+        var name: String? = none
+        for k in keys[..keys.len().min(16)] {
+            let what = k[..k.len() - 1]
+            let with = fill("<{what}>")[0].split(" ")[0].copy()
+            pairs.push("{k}{with}")
+            if name == none and what.to_lower_root().contains("name") {
+                name = some(k.copy())
+            }
+        }
+        for (i, pair) in pairs.enumerate() {
+            if i >= 10 {
+                break
+            }
+            var text = "{t.text} {pair}"
+            if let n = name {
+                if not pair.starts_with(n) {
+                    text = "{t.text} {n}word{i} {pair}"
+                }
+            }
+            self.add(Try { who: "Ann", text: text, depth: depth, rank: depth * 3 - 1 })
+            if i < 6 {
+                self.add(Try { who: "Ann", text: "{t.text} {keys[i]}", complete: true, depth: depth, rank: depth * 3 })
+            }
+        }
+        self.add(Try { who: "Ann", text: "{t.text} {pairs.join(" ")}", depth: depth, rank: depth * 3 })
+        self.add(Try { who: "Bob", text: "{t.text} {pairs[0]}", depth: depth, rank: 5 })
+    }
+
+    // Tries the values offered for a key, which come alone or with the key in front.
+    fn values(mut self, t: Try, words: List<String>) {
+        let at = if let space = t.text.find_last(" ") { space + 1 } else { 0usize }
+        let key = t.text[at..]
+        for w in words[..words.len().min(3)] {
+            if not w.is_empty() and w != key {
+                self.add(Try { who: "Ann", text: "{t.text[..at]}{if w.starts_with(key) { String() } else { key.copy() }}{w}", depth: t.depth, rank: t.depth * 3 + 1 })
+            }
+        }
+    }
+
+    // Finds commands to try in what was said: a usage text's, and what a click on it runs.
+    fn learn(mut self, by: String, rank: i32) {
+        var texts = List<String>()
+        var offered = List<String>()
+        for l in self.stage.lines {
+            for key in ["text", "now", "log", "title"] {
+                let j = l_get(l, key)
+                if j.is_null() or l.contains("do") {
+                    continue
+                }
+                texts.push(plain(j))
+                clicks(j, mut offered)
+            }
+        }
+        for c in offered {
+            let bare = c.trim_prefix("/").trim().copy()
+            if self.is_ours(bare) {
+                self.heard(bare)
+                self.add(Try { who: "Ann", text: bare.copy(), depth: 2, rank: (rank + 1).max(3) })
+            }
+        }
+        for text in texts {
+            for line in text.lines() {
+                self.mine(if by == "console" { String("console") } else { String("Ann") }, line, (rank + 1).max(4))
+            }
+        }
+    }
+
+    // Whether a command is one of the plugins'.
+    fn is_ours(self, text: String) -> bool {
+        let word = (if let (first, _) = text.split_once(" ") { first } else { text.copy() }).to_lower_root()
+        let bare = if let (_, after) = word.split_once(":") { after } else { word.copy() }
+        return self.roots.contains(bare) or self.aliases.contains(bare)
+    }
+
+    // The commands a line writes out in full.
+    fn written(self, line: String) -> List<String> {
+        var out = List<String>()
+        var usage = self.usage.copy()
+        for c in usage.captures_all(line) {
+            let root = c.get(1) ?? String()
+            if not self.is_ours(root) {
+                continue
+            }
+            var text = root.copy()
+            for w in tokens(c.get(2) ?? String()) {
+                let low = w.trim_suffix(".").trim_suffix(":").to_lower_root()
+                if low.is_empty() {
+                    continue
+                }
+                if is_prose(w) or low.starts_with("<") or low.starts_with("[") or low.starts_with("(") or low.starts_with("/") or low.starts_with("-") {
+                    break
+                }
+                text.push_str(" {w.trim_suffix(".").trim_suffix(":")}")
+            }
+            out.push(text)
+        }
+        return out
+    }
+
+    // The commands a line writes out, with something in each place it leaves open.
+    fn mine(mut self, by: String, line: String, rank: i32) {
+        for c in self.usage.captures_all(line) {
+            let root = c.get(1) ?? String()
+            if not self.is_ours(root) {
+                continue
+            }
+            var texts: List<String> = [root.copy()]
+            var words = 0
+            for w in tokens(c.get(2) ?? String()) {
+                if words >= 6 or is_prose(w) {
+                    break
+                }
+                // Letters that change what a command does, all of which may be left out: `[-ng]`.
+                if w.starts_with("[-") and w.ends_with("]") {
+                    continue
+                }
+                words += 1
+                var longer = List<String>()
+                let bare = w.trim_suffix(".").trim_suffix(":").copy()
+                self.heard(bare)
+                // What stands right behind a command are its own commands, each of them something
+                // else, and those that make something come first.
+                let choices = if words == 1 { makers_first(fill(bare, MOST_OFFERS)) } else { fill(bare) }
+                let most = if words == 1 { MOST_OFFERS } else { texts.len().max(6) }
+                for with in choices {
+                    for t in texts {
+                        if longer.len() < most {
+                            longer.push("{t} {with}")
+                        }
+                    }
+                }
+                texts = longer
+                // Each of its beginnings is a command too, if what's left out may be.
+                if w.starts_with("[") {
+                    for t in texts {
+                        self.add(Try { who: by.copy(), text: t.copy(), depth: words, rank: rank + words })
+                    }
+                }
+            }
+            for t in texts {
+                self.add(Try { who: by.copy(), text: t.copy(), depth: words, rank: rank + words })
+            }
+        }
+    }
+
+    // What a step led to beside words: a menu, a question, an item or a creature.
+    fn follow(mut self, path: List<List<String>>, who: String, depth: i32) {
+        if self.stopped() {
+            return
+        }
+        self.answer(path)
+        if self.menu_open("Bob") and who == "Bob" {
+            self.step("Bob clicks what's in the menu", [["click", "Bob", "0", "left"], ["wait", "4"], ["close", "Bob"]], 5)
+        }
+        if self.menu_open("Ann") {
+            self.explore(path, depth)
+        }
+        self.new_items()
+        self.new_mobs()
+    }
+
+    fn menu_open(self, who: String) -> bool {
+        if let b = self.stage.bots[if who == "Bob" { 1usize } else { 0usize }] {
+            return b.menu != none
+        }
+        return false
+    }
+
+    // Answers when something is asked for in chat: a word, then a number, then that it's off.
+    fn answer(mut self, path: List<List<String>>) {
+        var answers = self.wanted()
+        answers.extend(["word", "5", "cancel"])
+        for with in answers {
+            if self.prompts_left == 0 or self.stopped() or not self.asked() {
+                return
+            }
+            self.prompts_left -= 1
+            self.step("Ann answers {with}", [["chat", "Ann", with.copy()]])
+            self.learn("Ann", 4)
+            if self.menu_open("Ann") {
+                var on = path.copy()
+                on.push(["wait", "6"])
+                on.push(["chat", "Ann", with.copy()])
+                self.explore(on, 1)
+                return
+            }
+        }
+    }
+
+    // Whether Ann was just asked to type something.
+    fn asked(mut self) -> bool {
+        for text in self.told_ann() {
+            if self.prompt.is_match(text) or self.quoted.is_match(text) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // The words Ann was just asked to type, as in `type 'yes'`.
+    fn wanted(mut self) -> List<String> {
+        var out = List<String>()
+        for text in self.told_ann() {
+            for c in self.quoted.captures_all(text) {
+                let w = c.get(1) ?? (c.get(2) ?? String())
+                if not w.is_empty() and w.to_lower_root() != "cancel" and not out.contains(w) {
+                    out.push(w)
+                }
+            }
+        }
+        return out
+    }
+
+    // The texts the last step had for Ann.
+    fn told_ann(self) -> List<String> {
+        var out = List<String>()
+        for l in self.stage.lines {
+            if (l_get(l, "bot").as_str() ?? String()) == "Ann" and l.contains("packet") {
+                for key in ["text", "title"] {
+                    let text = plain(l_get(l, key))
+                    if not text.is_empty() {
+                        out.push(text)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // What tells one menu from another: its kind, its title and what's in it, but for the numbers
+    // in a text, which may count something or be the time.
+    fn signature(self) -> String {
+        if let b = self.stage.bots[0] {
+            if let m = b.menu {
+                var s = "{m.kind} {without_digits(plain(m.title))} {m.size}"
+                for (slot, item) in b.slots() {
+                    s.push_str(" {slot} {item.get("item") ?? Json.Null}")
+                    if let c = item.get("components") {
+                        s.push_str(" {without_digits("{c.get("minecraft:custom_name") ?? Json.Null}")}")
+                    }
+                }
+                return s
+            }
+        }
+        return String()
+    }
+
+    // The slots worth clicking: of three or more that look the same, the first and the last.
+    fn worth(self) -> List<i32> {
+        var out = List<i32>()
+        if let b = self.stage.bots[0] {
+            let slots = b.slots()
+            for (i, (slot, item)) in slots.enumerate() {
+                let same = slots.count(|s| s.1 == item)
+                let before = slots[..i].count(|s| s.1 == item)
+                if same < 3 or before == 0 or before == same - 1 {
+                    out.push(slot)
+                }
+            }
+        }
+        return out
+    }
+
+    // Clicks everything in the open menu, left, right and with shift, and goes on into the menus
+    // that opens. `path` is how to get back here.
+    fn explore(mut self, path: List<List<String>>, depth: i32) {
+        let here = self.signature()
+        if self.menus_left == 0 or depth > 3 or self.menus.contains(here) {
+            return
+        }
+        self.menus.insert(here.copy(), true)
+        self.menus_left -= 1
+        let slots = self.worth()
+        let title = if let b = self.stage.bots[0] { if let m = b.menu { plain(m.title) } else { String() } } else { String() }
+        var lost = 0
+        for how in ["left", "right", "shift"] {
+            for slot in slots {
+                if self.clicks_left == 0 or self.stopped() or self.stage.now() > self.enough {
+                    return
+                }
+                if self.signature() != here {
+                    if lost >= 6 {
+                        return
+                    }
+                    var back: List<List<String>> = path.copy()
+                    back.push(["menu", "Ann"])
+                    self.fresh("Ann opens {title} again", back, 5)
+                    if not self.menu_open("Ann") {
+                        return
+                    }
+                    if self.signature() != here {
+                        // It isn't the same twice. Its places are, as far as anyone can tell.
+                        lost += 1
+                    }
+                }
+                self.clicks_left -= 1
+                let click: List<String> = ["click", "Ann", "{slot}", String(how)]
+                self.step("Ann clicks slot {slot} of {title} ({how})", [click.copy()], 5)
+                self.learn("Ann", 5)
+                self.answer(path)
+                if self.carrying() {
+                    self.step("Ann puts back what she took", [["click", "Ann", "{slot}", "left"]], 5)
+                }
+                if self.menu_open("Ann") and self.signature() != here and depth < 3 {
+                    var on = path.copy()
+                    on.push(["menu", "Ann"])
+                    on.push(click)
+                    on.push(["wait", "6"])
+                    self.explore(on, depth + 1)
+                }
+            }
+        }
+    }
+
+    // Whether something hangs on Ann's cursor.
+    fn carrying(self) -> bool {
+        if let b = self.stage.bots[0] {
+            return b.menu != none and not b.seen("cursor").is_null()
+        }
+        return false
+    }
+
+    // What Ann carries in her hotbar, by the slots' numbers in it.
+    fn hotbar(self) -> List<(i32, String)> {
+        var out = List<(i32, String)>()
+        if let b = self.stage.bots[0] {
+            for slot in 0..9 {
+                let item = b.seen("inventory {slot + 36}")
+                if not item.is_null() {
+                    out.push((slot, "{item}"))
+                }
+            }
+        }
+        return out
+    }
+
+    // Takes what Ann carries and who's about as nothing new.
+    fn note_all(mut self) {
+        for (_, item) in self.hotbar() {
+            self.carried.insert(item.copy(), true)
+        }
+        var near = List<String>()
+        if let b = self.stage.bots[0] {
+            near = b.kinds_near()
+        }
+        for k in near {
+            if not self.met.contains(k) {
+                self.met.push(k.copy())
+            }
+        }
+    }
+
+    // Uses each item a plugin gave: in the air, on a block, on what's hit, and thrown away.
+    fn new_items(mut self) {
+        for (slot, item) in self.hotbar() {
+            if self.carried.contains(item) or self.items_left == 0 or self.stopped() {
+                continue
+            }
+            self.carried.insert(item.copy(), true)
+            self.items_left -= 1
+            let hold: List<List<String>> = [["hand", "Ann", "{slot}"]]
+            self.uses(hold, "what she got")
+            _ = self.mark(hold, "what she got")
+            self.fresh("Ann throws away what she got", [["hand", "Ann", "{slot}"], ["drop", "Ann", "one"]])
+            self.fresh("Ann holds nothing", [["hand", "Ann", "8"], ["console", "kill @e[type=item]"]])
+        }
+    }
+
+    // Uses what `hold` has her hold in the air and swings it.
+    fn uses(mut self, hold: List<List<String>>, what: String) {
+        var up = hold.copy()
+        up.push(["turn", "Ann", "0", "-60"])
+        up.push(["use", "Ann"])
+        self.fresh("Ann uses {what} in the air", up)
+        self.follow(up, "Ann", 1)
+        var swing = hold.copy()
+        swing.push(["turn", "Ann", "0", "-60"])
+        swing.push(["swing", "Ann"])
+        self.fresh("Ann swings {what} in the air", swing)
+        self.follow(swing, "Ann", 1)
+    }
+
+    // Marks an area as plugins have it done: what she holds is used on the ground in one corner
+    // and in the other, and then the same with a hit in the first. Whether anything came of it.
+    fn mark(mut self, hold: List<List<String>>, what: String) -> bool {
+        var came = false
+        for (first, how) in [("hit", "a hit and a use"), ("use_on", "two uses")] {
+            let (ax, ay, az) = CORNERS[0]
+            let (bx, by, bz) = CORNERS[1]
+            var acts = hold.copy()
+            acts.push(["wait", "3"])
+            acts.push(["turn", "Ann", "0", "60"])
+            acts.push([String(first), "Ann", "{ax}", "{ay}", "{az}", "1"])
+            acts.push(["wait", "5"])
+            let one = acts.copy()
+            acts.push(["walk", "Ann", "4", "4", "0.2"])
+            acts.push(["wait", "3"])
+            acts.push(["use_on", "Ann", "{bx}", "{by}", "{bz}", "1"])
+            self.fresh("Ann marks an area with {what}, {how}", acts)
+            came = came or self.stage.lines.any(|l| (l_get(l, "packet").as_str() ?? String()) == "system_chat" or (l_get(l, "packet").as_str() ?? String()) == "set_action_bar_text")
+            self.follow(one, "Ann", 1)
+        }
+        let (ax, ay, az) = CORNERS[0]
+        let (bx, by, bz) = CORNERS[1]
+        self.fresh("the corners are as they were", [["console", "setblock {ax} {ay} {az} grass_block"], ["console", "setblock {ax} {ay + 1} {az} air"], ["console", "setblock {bx} {by} {bz} grass_block"], ["console", "setblock {bx} {by + 1} {bz} air"]])
+        return came
+    }
+
+    // Uses the things the plugins' settings name, which are often what they're worked with: those
+    // that aren't blocks, and whatever is said to be a tool.
+    fn tools(mut self) {
+        var names = List<String>()
+        for sure in [true, false] {
+            for (key, item) in self.stage.found_in_files("first", mut self.setting) {
+                let tool = ["tool", "wand", "select", "marker"].any(|w| key.contains(w))
+                let thing = ["item", "material"].any(|w| key.contains(w)) and not self.stage.is_block(item)
+                if (if sure { tool } else { thing }) and self.stage.is_item(item) and item != "air" and not names.contains(item) and names.len() < MOST_TOOLS {
+                    names.push(item.copy())
+                }
+            }
+        }
+        for item in names {
+            self.fresh("Ann takes a {item}", [["hand", "Ann", "8"], holds(item)])
+            self.note_all()
+            self.uses([holds(item)], "her {item}")
+            if self.mark([holds(item)], "her {item}") {
+                self.markers.push(item.copy())
+            }
+        }
+        if not names.is_empty() {
+            self.fresh("Ann holds nothing", [["console", "clear Ann"]])
+            self.fresh("Bob digs in the area", [["dig", "Bob", "12", "-61", "10", "20"]])
+            self.fresh("the area is mended", [["console", "setblock 12 -61 10 grass_block"], ["console", "kill @e[type=item]"], ["console", "clear Bob"]])
+            self.note_all()
+        }
+    }
+
+    // Greets each kind of creature that has turned up beside Ann.
+    fn new_mobs(mut self) {
+        var kinds = List<String>()
+        if let b = self.stage.bots[0] {
+            kinds = b.kinds_near()
+        }
+        for k in kinds {
+            if self.met.contains(k) or self.mobs_left == 0 or k == "item" or k == "player" or k == "experience_orb" or self.stopped() {
+                continue
+            }
+            self.met.push(k.copy())
+            self.mobs_left -= 1
+            let ask: List<List<String>> = [["interact", "Ann", k.copy()]]
+            self.step("Ann uses her hand on the {k}", ask.copy())
+            self.follow(ask, "Ann", 1)
+            self.step("Ann hits the {k}", [["attack", "Ann", k.copy()]])
+            self.follow([["attack", "Ann", k.copy()]], "Ann", 1)
+        }
+    }
+
+    fn breaks(mut self, block: str, tool: str) {
+        let (x, y, z) = SPOT
+        // What falls lands anywhere, so it's put at her feet.
+        self.fresh("Ann digs {block}", [["console", "setblock {x} {y} {z} {block}"], holds(tool), ["wait", "5"], ["dig", "Ann", "{x}", "{y}", "{z}", "16"], ["wait", "3"], ["console", "tp @e[type=item] Ann"], ["wait", "12"]])
+    }
+
+    // Puts what Ann holds on the ground in front of her, and takes it away again.
+    fn places(mut self, item: str, then: List<List<String>>) {
+        let (x, y, z) = SPOT
+        var acts: List<List<String>> = [holds(item), ["wait", "3"], ["use_on", "Ann", "{x}", "{y - 1}", "{z}", "1"]]
+        acts.extend(then)
+        self.fresh("Ann places {item}", acts)
+        self.fresh("the {item} is taken away", [["console", "fill {x - 1} {y} {z} {x + 1} {y + 1} {z + 2} air"], ["wait", "2"], ["console", "kill @e[type=item]"], ["console", "clear Ann"]])
+    }
+
+    // What any player does in a day, so whatever a plugin listens to happens.
+    fn ordinary(mut self) {
+        let (x, y, z) = SPOT
+        self.fresh("Ann walks", [["walk", "Ann", "3", "0", "0.2"]])
+        self.fresh("Ann jumps", [["jump", "Ann"]])
+        self.fresh("Ann sneaks", [["keys", "Ann", "32", "on"], ["wait", "4"], ["keys", "Ann", "32", "off"]])
+        self.fresh("Ann runs", [["keys", "Ann", "64", "on"], ["walk", "Ann", "0", "-5", "0.28"], ["keys", "Ann", "64", "off"]])
+        self.fresh("Ann chats", [["chat", "Ann", "hello everyone"]])
+        self.answer([])
+        self.fresh("Bob chats", [["chat", "Bob", "hello Ann, 100% &afine"]])
+        // What a plugin for the chat may look for: the same twice, an address, capitals and a name.
+        self.fresh("Bob says the same twice", [["chat", "Bob", "the same words"], ["wait", "5"], ["chat", "Bob", "the same words"]])
+        self.fresh("Bob says an address", [["chat", "Bob", "look at https://example.com or 192.0.2.7:25565"]])
+        self.fresh("Bob shouts", [["chat", "Bob", "THIS IS VERY LOUD, @Ann!!!!!!"]])
+        self.fresh("Bob tells Ann something", [["command", "Bob", "tell Ann hello"]])
+        self.fresh("Bob types something wrong", [["command", "Bob", "nosuchcommand with words"]])
+        self.breaks("grass_block", "diamond_shovel")
+        self.breaks("stone", "diamond_pickaxe")
+        self.breaks("oak_log", "diamond_axe")
+        self.breaks("glass", "diamond_pickaxe")
+        self.breaks("iron_ore", "diamond_pickaxe")
+        self.fresh("Bob digs the ground", [["dig", "Bob", "12", "-61", "10", "20"]])
+        self.fresh("the ground is mended", [["console", "setblock 12 -61 10 grass_block"], ["console", "kill @e[type=item]"], ["console", "clear Ann"], ["console", "clear Bob"]])
+        self.places("stone", [])
+        self.places("oak_planks", [])
+        self.places("torch", [])
+        self.places("crafting_table", [["wait", "3"], ["use_on", "Ann", "{x}", "{y}", "{z}", "2"], ["menu", "Ann"], ["close", "Ann"]])
+        self.places("chest", [["wait", "3"], ["use_on", "Ann", "{x}", "{y}", "{z}", "2"], ["menu", "Ann"], ["close", "Ann"]])
+        self.places("oak_sign", [["wait", "6"], ["sign", "Ann", "a first line"]])
+        self.places("red_bed", [])
+        self.places("water_bucket", [["turn", "Ann", "0", "40"], ["use", "Ann"], ["wait", "10"], ["use", "Ann"]])
+        self.places("minecart", [])
+        self.chest()
+        self.craft()
+        self.fresh("Ann drops one and picks it up", [holds("stone 3"), ["wait", "3"], ["turn", "Ann", "0", "60"], ["drop", "Ann", "one"], ["wait", "42"], ["console", "tp @e[type=item] Ann"], ["wait", "5"]])
+        self.fresh("Ann drops all and picks it up", [holds("dirt 3"), ["wait", "3"], ["turn", "Ann", "0", "60"], ["drop", "Ann", "all"], ["wait", "42"], ["console", "tp @e[type=item] Ann"], ["wait", "5"]])
+        self.fresh("nothing lies about", [["console", "kill @e[type=item]"], ["console", "clear Ann"]])
+        self.fresh("Ann eats", [holds("golden_apple"), ["wait", "3"], ["use", "Ann"], ["wait", "40"]])
+        self.fresh("Ann is as she was", [["console", "effect clear Ann"], ["console", "clear Ann"]])
+        self.fresh("Ann uses a stick in the air", [holds("stick"), ["wait", "3"], ["turn", "Ann", "0", "-60"], ["use", "Ann"], ["swing", "Ann"]])
+        self.fresh("Ann uses a stick on the ground", [["use_on", "Ann", "8", "-61", "10", "1"]])
+        self.fresh("Ann holds something else", [["hand", "Ann", "3"], ["wait", "3"], ["hand", "Ann", "0"], ["wait", "3"], ["swap", "Ann"], ["wait", "3"], ["swap", "Ann"]])
+        self.fresh("Ann opens a door", [["console", "clear Ann"], ["console", "setblock {x} {y} {z} oak_door[half=lower]"], ["console", "setblock {x} {y + 1} {z} oak_door[half=upper]"], ["wait", "3"], ["use_on", "Ann", "{x}", "{y}", "{z}", "2"], ["wait", "5"], ["use_on", "Ann", "{x}", "{y}", "{z}", "2"]])
+        self.fresh("Ann pulls a lever", [["console", "fill {x} {y} {z} {x} {y + 1} {z} air"], ["console", "setblock {x} {y} {z} lever[face=floor]"], ["wait", "3"], ["use_on", "Ann", "{x}", "{y}", "{z}", "1"]])
+        self.fresh("Ann steps on a plate", [["console", "setblock {x} {y} {z} stone_pressure_plate"], ["wait", "3"], ["walk", "Ann", "0", "2.5", "0.25"], ["wait", "30"], ["walk", "Ann", "0", "-2.5", "0.25"]], 25)
+        self.fresh("the plate is taken away", [["console", "setblock {x} {y} {z} air"]])
+        self.anvil()
+        self.sleep()
+        self.fight()
+        self.fresh("Ann uses her hand on Bob", [["console", "tp Bob 8.5 -60 10.5 180 0"], ["wait", "12"], ["interact", "Ann", "Bob"]])
+        self.fresh("Ann uses her hand on Bob as she sneaks", [["console", "tp Bob 8.5 -60 10.5 180 0"], ["keys", "Ann", "32", "on"], ["wait", "12"], ["interact", "Ann", "Bob"], ["wait", "4"], ["swap", "Ann"], ["wait", "4"], ["keys", "Ann", "32", "off"]])
+        self.fall()
+        self.die()
+        self.creatures()
+        self.modes()
+        self.journeys()
+        self.fresh("Ann gets experience", [["console", "experience add Ann 10 levels"], ["wait", "5"], ["console", "experience set Ann 0 levels"], ["console", "experience set Ann 0 points"]])
+        self.fresh("Ann gets an effect", [["console", "effect give Ann speed 5 1"], ["wait", "20"], ["console", "effect clear Ann"]])
+        self.fresh("it rains", [["console", "weather rain"], ["wait", "20"], ["console", "weather clear"]])
+        self.fresh("night comes and goes", [["console", "time set 18000"], ["wait", "30"], ["console", "time set 6000"]])
+        self.fresh("time passes", [["wait", "120"]])
+        self.fight_as_players()
+        self.goes_and_comes()
+        self.note_all()
+    }
+
+    fn chest(mut self) {
+        self.fresh("a chest with things in it", [["console", "setblock 10 -60 11 chest[facing=north]\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:5\},\{Slot:4b,id:\"minecraft:bread\",count:2\},\{Slot:13b,id:\"minecraft:stone\",count:64\}]\}"], ["console", "clear Ann"], ["console", "clear Bob"]])
+        for name in ["Ann", "Bob"] {
+            self.fresh("{name} opens the chest", [["use_on", String(name), "10", "-60", "11", "2"], ["menu", String(name)]])
+            self.step("{name} takes from the chest", [["click", String(name), "0", "shift"], ["wait", "3"], ["click", String(name), "4", "right"], ["wait", "3"], ["click", String(name), "5", "left"]])
+            self.step("{name} closes the chest", [["close", String(name)]])
+        }
+        self.fresh("the chest is taken away", [["console", "setblock 10 -60 11 air"], ["console", "kill @e[type=item]"], ["console", "clear Ann"], ["console", "clear Bob"]])
+    }
+
+    fn craft(mut self) {
+        self.fresh("Ann gets a log", [["hand", "Ann", "0"], ["console", "item replace entity Ann hotbar.0 with oak_log 2"]])
+        self.step("Ann makes planks", [["pick", "Ann", "36", "left"], ["wait", "3"], ["pick", "Ann", "1", "left"], ["wait", "3"], ["pick", "Ann", "0", "shift"]])
+        self.fresh("Ann closes her inventory", [["close", "Ann"], ["console", "clear Ann"]])
+    }
+
+    // Gives a sword a name with a colour, as plugins have it written. In creative, as else one anvil
+    // in eight or so breaks a little.
+    fn anvil(mut self) {
+        let (x, y, z) = SPOT
+        self.fresh("Ann opens an anvil", [["console", "setblock {x} {y} {z} anvil"], ["console", "clear Ann"], ["console", "gamemode creative Ann"], ["hand", "Ann", "0"], ["console", "item replace entity Ann hotbar.0 with iron_sword"], ["wait", "3"], ["use_on", "Ann", "{x}", "{y}", "{z}", "1"], ["menu", "Ann"]])
+        self.step("Ann names her sword", [["click", "Ann", "30", "shift"], ["wait", "3"], ["rename", "Ann", "&cBlade of Ann"], ["wait", "3"], ["click", "Ann", "2", "shift"]])
+        self.fresh("the anvil is taken away", [["console", "setblock {x} {y} {z} air"], ["console", "kill @e[type=item]"], ["console", "clear Ann"]])
+    }
+
+    fn sleep(mut self) {
+        let (x, y, z) = SPOT
+        self.fresh("Ann goes to bed", [["console", "time set 18000"], ["console", "setblock {x} {y} {z} red_bed[facing=south,part=foot]"], ["console", "setblock {x} {y} {z + 1} red_bed[facing=south,part=head]"], ["wait", "5"], ["use_on", "Ann", "{x}", "{y}", "{z}", "1"], ["wait", "20"]])
+        self.step("Ann gets up", [["leave_bed", "Ann"]])
+        self.fresh("the bed is taken away", [["console", "setblock {x} {y} {z} air"], ["console", "setblock {x} {y} {z + 1} air"], ["console", "time set 6000"], ["console", "kill @e[type=item]"], ["console", "spawnpoint Ann 0 -60 0"]])
+    }
+
+    fn fight(mut self) {
+        self.fresh("Bob hits Ann", [["console", "tp Bob 8.5 -60 10.5 180 0"], ["wait", "12"], ["attack", "Bob", "Ann"]])
+        self.fresh("Ann hits Bob with a sword", [holds("iron_sword"), ["console", "tp Bob 8.5 -60 10.5 180 0"], ["wait", "15"], ["attack", "Ann", "Bob"]])
+        self.fresh("both are well again", [["console", "effect give @a instant_health 1 5"], ["console", "clear Ann"]])
+    }
+
+    // The same between two players nobody made an operator, as plugins let those off much. One is
+    // told something, leaves in the middle of it and comes back, and it's over after a while.
+    fn fight_as_players(mut self) {
+        self.fresh("Ann is an operator no more", [["console", "deop Ann"]])
+        self.fresh("Bob hits Ann, a player like him", [["console", "tp Bob 8.5 -60 10.5 180 0"], ["wait", "12"], ["attack", "Bob", "Ann"]])
+        self.step("Ann hits back", [holds("iron_sword"), ["wait", "15"], ["attack", "Ann", "Bob"]])
+        self.step("Bob tells Ann something in the fight", [["command", "Bob", "tell Ann stop"], ["wait", "5"], ["chat", "Ann", "never"]])
+        self.step("Ann runs from the fight", [["keys", "Ann", "64", "on"], ["walk", "Ann", "0", "-5", "0.28"], ["keys", "Ann", "64", "off"]])
+        self.step("Bob leaves in the fight", [["leave", "Bob"]], 20)
+        self.step("Bob is back from the fight", [["join", "Bob"]], 20)
+        self.fresh("Bob hits Ann once more", [["console", "tp Bob 8.5 -60 10.5 180 0"], ["wait", "12"], ["attack", "Bob", "Ann"]])
+        self.fresh("the fight is over", [["wait", "340"]])
+        self.fresh("Bob kills Ann, a player like him", [holds("stone 5"), ["hand", "Ann", "4"], ["wait", "3"], ["console", "damage Ann 100 minecraft:player_attack by Bob"], ["wait", "22"]])
+        self.step("Ann comes back as a player", [["console", "kill @e[type=item]"], ["respawn", "Ann"], ["wait", "10"], ["land", "Ann"]], 20)
+        self.fresh("Ann is an operator again", [["console", "op Ann"], ["hand", "Ann", "0"], ["console", "effect give @a instant_health 1 5"], ["console", "clear Ann"], ["console", "kill @e[type=experience_orb]"]])
+    }
+
+    fn fall(mut self) {
+        self.fresh("Ann falls", [["console", "tp Ann 8.5 -50 8.5 0 0"], ["wait", "5"], ["fall", "Ann", "-60"]])
+        self.fresh("Ann is well again", [["console", "effect give Ann instant_health 1 5"]])
+    }
+
+    fn die(mut self) {
+        // Her body is there for a second, and after two Bob could pick up what she dropped.
+        self.fresh("Ann dies", [["hand", "Ann", "0"], holds("stone 5"), ["wait", "3"], ["console", "kill Ann"], ["wait", "22"]])
+        self.step("Ann comes back", [["console", "kill @e[type=item]"], ["respawn", "Ann"], ["wait", "10"], ["land", "Ann"]], 20)
+        self.fresh("Bob kills Ann", [["console", "damage Ann 100 minecraft:player_attack by Bob"], ["wait", "22"]])
+        self.step("Ann comes back again", [["console", "kill @e[type=item]"], ["respawn", "Ann"], ["wait", "10"], ["land", "Ann"]], 20)
+        self.fresh("what Ann had is gone", [["console", "kill @e[type=item]"], ["console", "kill @e[type=experience_orb]"], ["console", "clear Ann"]])
+    }
+
+    fn creatures(mut self) {
+        let (x, y, z) = SPOT
+        self.fresh("a husk comes", [["console", "summon husk {x}.5 {y} {z}.5 \{Silent:1b,NoAI:1b,PersistenceRequired:1b,DeathLootTable:\"minecraft:empty\"\}"]])
+        self.fresh("the husk hurts Ann", [["console", "damage Ann 2 minecraft:mob_attack by @e[type=husk,limit=1]"]])
+        self.fresh("Ann kills the husk", [holds("diamond_sword"), ["wait", "15"], ["attack", "Ann", "husk"], ["wait", "20"], ["attack", "Ann", "husk"], ["wait", "20"], ["attack", "Ann", "husk"], ["wait", "80"], ["console", "experience set Ann 0 levels"], ["console", "experience set Ann 0 points"], ["console", "effect give Ann instant_health 1 5"]])
+        self.fresh("Ann hatches a mooshroom", [["console", "clear Ann"], holds("mooshroom_spawn_egg[entity_data=\{id:\"minecraft:mooshroom\",Rotation:[0f,0f],Silent:1b,NoAI:1b,DeathLootTable:\"minecraft:empty\"\}]"), ["wait", "3"], ["use_on", "Ann", "{x}", "{y - 1}", "{z}", "1"]])
+        self.fresh("Ann milks the mooshroom", [holds("bucket"), ["wait", "3"], ["interact", "Ann", "mooshroom"]])
+        self.fresh("the mooshroom dies", [["console", "kill @e[type=mooshroom]"], ["console", "clear Ann"]], 25)
+        self.fresh("a stand comes", [["console", "summon armor_stand {x}.5 {y} {z}.5"], holds("iron_helmet"), ["wait", "5"], ["interact", "Ann", "armor_stand"], ["wait", "5"], ["attack", "Ann", "armor_stand"]])
+        self.fresh("the stand is taken away", [["console", "kill @e[type=armor_stand]"], ["console", "kill @e[type=item]"], ["console", "clear Ann"]])
+        self.fresh("Ann rides a boat", [["console", "summon oak_boat {x}.5 {y} {z}.5"], ["wait", "5"], ["interact", "Ann", "oak_boat"], ["wait", "10"], ["keys", "Ann", "32", "on"], ["wait", "5"], ["keys", "Ann", "32", "off"]])
+        self.fresh("the boat is taken away", [["console", "kill @e[type=oak_boat]"], ["console", "kill @e[type=item]"]])
+    }
+
+    fn modes(mut self) {
+        let (x, y, z) = SPOT
+        self.fresh("Ann builds in creative", [["console", "gamemode creative Ann"], holds("stone"), ["wait", "5"], ["use_on", "Ann", "{x}", "{y - 1}", "{z}", "1"], ["wait", "5"], ["dig", "Ann", "{x}", "{y}", "{z}", "0"]])
+        // Bob is shown her again once she says where she is, which she does each second. Paper
+        // doesn't wait for that.
+        self.fresh("Ann looks on", [["console", "clear Ann"], ["console", "gamemode spectator Ann"], ["wait", "10"], ["console", "gamemode adventure Ann"], ["wait", "22"]])
+    }
+
+    fn journeys(mut self) {
+        self.fresh("Ann is sent away", [["console", "tp Ann 200.5 -60 8.5 0 0"]], 20)
+        self.fresh("Ann goes to the Nether", [["console", "execute in minecraft:the_nether run tp Ann 8.5 4 8.5 0 0"]], 30)
+        self.step("Ann walks in the Nether", [["walk", "Ann", "2", "0", "0.2"], ["chat", "Ann", "hello from here"]])
+        self.fresh("Ann comes back from the Nether", [], 20)
+        self.fresh("Ann goes to the End", [["console", "execute in minecraft:the_end run tp Ann 8.5 4 8.5 0 0"]], 30)
+        self.fresh("Ann comes back from the End", [], 20)
+    }
+
+    fn goes_and_comes(mut self) {
+        self.step("Bob leaves", [["leave", "Bob"]], 20)
+        self.step("Bob returns", [["join", "Bob"]], 20)
+        self.step("Ann leaves", [["leave", "Ann"]], 20)
+        self.step("Ann returns", [["join", "Ann"]], 20)
+    }
+
+    // The same in short, for what the commands may have changed.
+    fn ordinary_again(mut self) {
+        let (x, y, z) = SPOT
+        self.fresh("Ann walks once more", [["walk", "Ann", "3", "0", "0.2"], ["jump", "Ann"]])
+        self.fresh("Ann chats once more", [["chat", "Ann", "hello once more"]])
+        self.fresh("Bob chats once more", [["chat", "Bob", "hello once more"]])
+        self.breaks("stone", "diamond_pickaxe")
+        self.breaks("oak_log", "diamond_axe")
+        self.fresh("Bob digs once more", [["dig", "Bob", "12", "-61", "10", "20"]])
+        self.fresh("the ground is mended again", [["console", "setblock 12 -61 10 grass_block"], ["console", "kill @e[type=item]"], ["console", "clear Bob"]])
+        self.places("stone", [])
+        self.fresh("Bob places something", [["console", "item replace entity Bob weapon.mainhand with oak_planks"], ["wait", "3"], ["use_on", "Bob", "12", "-61", "10", "1"]])
+        self.fresh("what Bob placed is taken away", [["console", "setblock 12 -60 10 air"], ["console", "clear Bob"]])
+        self.places("oak_sign", [["wait", "6"], ["sign", "Ann", "[Test]"]])
+        self.chest()
+        self.fight()
+        self.fresh("a husk comes again", [["console", "summon husk {x}.5 {y} {z}.5 \{Silent:1b,NoAI:1b,PersistenceRequired:1b,DeathLootTable:\"minecraft:empty\"\}"], ["wait", "5"], ["attack", "Ann", "husk"], ["wait", "15"], ["console", "kill @e[type=husk]"]], 25)
+        self.fall()
+        self.die()
+        self.journeys()
+        self.goes_and_comes()
+        self.fresh("both are back", [])
+    }
+
+    // The server stops and starts, and the commands that did something are tried in short.
+    fn restart(mut self) {
+        self.on = false
+        self.step("the server stops", [["stop"]], 1)
+        self.step("the files between", [["files", "between"]], 1)
+        self.step("the server starts again", [["start"]], 40)
+        self.on = true
+        self.step("Ann joins again", [["join", "Ann"]], 20)
+        self.step("Bob joins again", [["join", "Bob"]], 20)
+        self.fresh("both go to their places again", [])
+        self.mark_area()
+        self.scout_again(" after the restart")
+        self.fresh("Ann chats at the end", [["chat", "Ann", "goodbye"]])
+        self.breaks("stone", "diamond_pickaxe")
+        self.fresh("Bob digs at the end", [["dig", "Bob", "12", "-61", "10", "20"]])
+        self.other_settings()
+        self.step("Bob leaves at the end", [["leave", "Bob"]])
+        self.on = false
+        self.step("the server stops at the end", [["stop"]], 1)
+        self.step("the last files", [["files", "last"]], 1)
+    }
+
+    // Starts once more with what the plugins' settings leave off turned on, and with the examples in
+    // them, and tries what's new and what did something before. Only the files a plugin wrote as it
+    // first started are settings: what came later is what it keeps.
+    fn other_settings(mut self) {
+        var by_file = List<List<List<String>>>()
+        for (path, text) in self.stage.settings() {
+            if self.plugins.any(|p| p.needed and path.starts_with("plugins/{p.name}/")) {
+                continue
+            }
+            var in_it = List<List<String>>()
+            for c in changes(text) {
+                in_it.push(["edit", path.copy(), c.line.copy(), c.now.copy(), "{c.nth}"])
+            }
+            by_file.push(in_it)
+        }
+        // A file with a list of a hundred things alike comes after those with a few settings.
+        by_file.sort_by_key(|l| l.len())
+        var acts = List<List<String>>()
+        for in_it in by_file {
+            for act in in_it {
+                if acts.len() < MOST_CHANGES {
+                    acts.push(act.copy())
+                }
+            }
+        }
+        if acts.is_empty() or self.stopped() {
+            return
+        }
+        self.on = false
+        self.step("the server stops for other settings", [["stop"]], 1)
+        self.step("the settings are changed", acts, 1)
+        self.step("the server starts with other settings", [["start"]], 40)
+        self.on = true
+        self.step("Ann joins with other settings", [["join", "Ann"]], 20)
+        self.step("Bob joins with other settings", [["join", "Bob"]], 20)
+        self.fresh("both go to their places with other settings", [])
+        self.mark_area()
+        // What wasn't there before may be a command now.
+        self.queue.clear()
+        self.find_commands()
+        self.tries_left = 60
+        self.enough = self.enough.max(self.stage.now() + 180 * SECOND)
+        self.commands()
+        self.scout_again(" with other settings")
+        self.fresh("Ann chats with other settings", [["chat", "Ann", "hello once more"]])
+        self.fresh("Bob shouts with other settings", [["chat", "Bob", "THIS IS LOUD, look at https://example.com"]])
+        self.breaks("stone", "diamond_pickaxe")
+        self.breaks("oak_log", "diamond_axe")
+        // How much experience diamond ore gives is chance, and it would be there until the end.
+        self.breaks("iron_ore", "diamond_pickaxe")
+        self.fresh("Bob digs with other settings", [["dig", "Bob", "12", "-61", "10", "20"]])
+        self.fresh("the ground is mended with other settings", [["console", "setblock 12 -61 10 grass_block"], ["console", "kill @e[type=item]"], ["console", "clear Bob"]])
+        self.places("stone", [])
+        self.chest()
+        self.fight_as_players()
+        self.fall()
+        self.goes_and_comes()
+    }
+
+    fn scout_again(mut self, note: str) {
+        // By turns, so that of many commands each is tried once before one is twice.
+        var done = 0
+        for depth in 0..2 {
+            for t in self.again.copy() {
+                if t.depth == depth and done < 40 and not self.stopped() {
+                    done += 1
+                    _ = self.typed(t.who, t.text, note)
+                    self.reply(t)
+                }
+            }
+        }
+    }
+}
+
+// The command an act types.
+fn word_of(act: List<String>) -> String {
+    return act[if act[0] == "console" { 1usize } else { 2usize }].copy()
+}
+
+// Whether a word may have been made up as the server ran: a number, a random ID or a code.
+fn made_up(w: String) -> bool {
+    var digits = 0
+    var rest = 0
+    var mixed = false
+    var small = false
+    for r in w.runes() {
+        if r >= '0' and r <= '9' {
+            digits += 1
+        } else {
+            rest += 1
+        }
+        mixed = mixed or (small and r >= 'A' and r <= 'Z')
+        small = r >= 'a' and r <= 'z'
+    }
+    return digits > 2 or (digits > 0 and rest > 0) or mixed
+}
+
+@test
+fn a_code_is_made_up() {
+    for w in ["293", "a8Xk", "797bad90-405a-3b0c-bc6e-c386fcab7958", "kXwQ", "claim7"] {
+        assert(made_up(w))
+    }
+    for w in ["5", "10", "world", "Bob", "PLAYER", "minecraft:stone"] {
+        assert(not made_up(w))
+    }
+}
+
+@test
+fn a_place_left_open_is_one_word() {
+    assert(tokens("start <time in minutes> [world]") == ["start", "<time in minutes>", "[world]"])
+    assert(tokens("a <b c") == ["a", "<b", "c"])
+    assert(is_prose("(Shows all players)") and is_prose("Shows") and is_prose("-"))
+    assert(fill("PLAYER") == ["Bob"] and fill("[on|off]") == ["on", "off"] and not is_prose("PLAYER"))
+    let all = "<select|flag|save|list|remove|info|define>"
+    assert(fill(all).len() == 4 and makers_first(fill(all, 48)) == ["select", "define", "flag", "save", "list", "remove", "info"])
+    assert(not is_prose("Bob") and not is_prose("(on|off)") and not is_prose("<time in minutes>") and not is_prose("set"))
+}
+
+fn without_digits(text: String) -> String {
+    var out = String()
+    for r in text.runes() {
+        if r < '0' or r > '9' {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+fn l_get(l: Line, key: str) -> Json {
+    if let v = l.find(key) {
+        return v.copy()
+    }
+    return Json.Null
+}

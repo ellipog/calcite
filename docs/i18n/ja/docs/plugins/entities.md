@@ -179,13 +179,13 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | アクション | 内容 | 受け取るもの |
 | --- | --- | --- |
-| `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、取り除くキーのリスト `remove`。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
+| `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。 |
 | `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。 |
 | `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。 |
 | `kill` | 倒します。 | `type`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。 |
-| `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。そして `no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。 |
+| `state` | していることを変更します。 | 0 か 1 の `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible`、雷の `visual_only`。ブロックを通り抜けさせる `no_physics` (プレイヤーでは次のティックまで)。`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows`、`stingers`。そして[状態の語](#states)にある語。 |
 | `swing` | 手を振ります。 | `hand`。 |
 | `event`、`animate`、`hurt_look` | 見ている人に、エンティティイベント、アニメーション、またはダメージを受けたときの赤い揺れを見せます。 | `event`、`action`、または `yaw`。 |
 | `by_default` | どのプラグインも表示や非表示を決めていないプレイヤーに見えるかどうか。 | 0 か 1 の `on`。 |
@@ -246,6 +246,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | 参照 | 答え | 受け取るもの |
 | --- | --- | --- |
 | `get_data` | エンティティの保存データ。 | 一部だけ必要なら、リスト `keys`。 |
+| `get_state` | [状態の語](#states)のうち、それが持つもの。 | 語のリスト `of`。 |
 | `get_synced` | クライアントが持つ値ごとのバイト配列 `values`。順に、値の ID、既定値と違えば 1、同じなら 0、続いて `set_entity_data` と同じ形のシリアライザーの ID と値。 | |
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
 | `get_guards` | あるダメージを各種の防御がどれだけ減らすかを示す `guards`。 | `type` と `amount`。 |
@@ -261,6 +262,61 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_ray` | 線が最初に当たるブロック。`at`、`block`、`face`。 | `from`、`to`、1 なら移動を妨げるものだけの `solid`、1 なら水源など源だけ、2 ならすべての液体の `fluids`。 |
 | `get_near` | 箱の中にあるもののハンドル `entities` と、それぞれ 6 つの double の `boxes`。 | 6 つの double の `box`。 |
 | `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
+
+### 状態の語 {#states}
+
+アクション `state` はこれらの語を変更し、参照 `get_state` は読み取ります。保存はされません。エンティティが持たない語は無視され、参照では省かれます。
+
+はいといいえは 1 と 0 です。別のエンティティは、アクションではハンドル、なしなら 0、参照では UUID で、いなければその語は省かれます。
+
+| 対象 | 語 |
+| --- | --- |
+| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。 |
+| プレイヤー、モブ、防具立て | `collides` を 0 にすると他のものに押されません。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。 |
+| プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。 |
+| モブ、防具立て | `most_air` は息を止めていられるティック数。`arrow_ticks` と `stinger_ticks` は次の 1 本が抜け落ちるまでの時間。`body_yaw` は体の向き。`uses_portals` を 0 にするとポータルに入りません。読み取り専用は、進もうとする向きの `forwards`、`sideways`、`upwards`。 |
+| モブ | `aware` を 0 にすると自分からは何もしませんが、落下はし、押されもします。`aggressive` は攻撃の構えかどうか。`idle_ticks` は近くにプレイヤーがいない時間で、長くなるとデスポーンできます。`burns_in_day` は日光で燃えるかどうか。`raid_ticks_outside` は襲撃から離れている時間。読み取り専用は `stays_in_peaceful`。 |
+| ウマの仲間 | `rearing`。 |
+| ラマ | ついて行く相手 `caravan_head` と、ついて来る相手 `caravan_tail`。 |
+| ブタ、ストライダー | `boost_ticks` は加速が続く時間、`boosted_ticks` はそのうち過ぎた分。ストライダーには `shivering` もあります。 |
+| オオカミ | `interested` は首をかしげているかどうか。読み取り専用は `wet`。 |
+| キツネ | `interested`、`pouncing`、`faceplanted`、`defending`。 |
+| ネコ | `lying` と `head_up`。 |
+| パンダ | `sitting`、`on_back`、`rolling`、`sneezing`。ティック数の `unhappy`、`sneeze`、`eating`。読み取り専用は、嵐におびえているかどうかの `thunder`。 |
+| 村人、行商人 | `unhappy` は首を振るティック数。 |
+| アレイ | `dancing` と `can_duplicate`。 |
+| アルマジロ | `pose`: 0 通常、1 丸まる途中、2 おびえている、3 戻る途中。 |
+| スニッファー | `pose`: 0 通常、1 ごきげん、2 においを感じる、3 においをかぐ、4 探す、5 掘る、6 起き上がる。 |
+| 銅のゴーレム | `pose`: 0 通常、1 アイテムを取る、2 見つからない、3 アイテムを置く、4 置けない。 |
+| ウーパールーパー | `playing_dead`。 |
+| コウモリ | 3 つの int の配列 `flies_to`。 |
+| ミツバチ | `rolling` と、刺してからの時間 `sting_ticks`。 |
+| ラクダ | `dashing`。 |
+| イルカ | 3 つの int の配列 `treasure`。 |
+| カエル | 舌で狙う相手 `tongue_target`。 |
+| オウム | 読み取り専用は、肩から離れている時間 `ride_ticks`。 |
+| シロクマ | `standing`。 |
+| カメ | `laying`。読み取り専用は `going_home`。 |
+| クリーキング | `active`。 |
+| クリーパー | `swell` は爆発までの進み具合で、0 が始まる前、30 が爆発。 |
+| エンダーマン | `screaming` と `stared_at`。 |
+| ガスト、ヴェックス | `charging`。 |
+| ガーディアン | `moving` と、ビームの相手 `beam_target`。 |
+| ピグリン | `charging_crossbow` と `dancing`。 |
+| ゾンビ | `drowning` は、ドラウンドになる途中で震えているかどうか。 |
+| 襲撃者 | `celebrating`。 |
+| エヴォーカー、イリュージョナー | `spell`: 0 なし、1 ヴェックス、2 牙、3 wololo、4 姿を消す、5 盲目。エヴォーカーには、赤くしようとするヒツジ `wololo` もあります。 |
+| ウィッチ | `drinking` と、ポーションを飲み終えるまでの時間 `using_ticks`。 |
+| ウィザー | それぞれの頭が狙う相手 `head_0`、`head_1`、`head_2`。最初が中央の頭です。 |
+| 防具立て | `moves` を 0 にするとその場にとどまります。`ticks_itself` を 0 にすると何も起こりません。 |
+| アイテム | `mob_pickup` を 0 にするとモブに拾われません。 |
+| トロッコ | `damage` は壊れるまでの進み具合。`max_speed` は 1 ティックあたりのブロック数。`slows_empty` は誰も乗っていないときに減速するかどうか。`in_air` と `derailed` は、空中とレールの外で毎ティック速度に掛けられる 3 つの double。 |
+| ボート | 読み取り専用は `status`: 0 水上、1 水中、2 流れる水の中、3 陸上、4 空中。 |
+| 釣り針 | `hooked` は掛かった相手。`wait_ticks` は魚が来るまで、`bite_ticks` は食いつくまでの時間。`least_wait`、`most_wait`、`least_bite`、`most_bite` はそれらを決める範囲。`least_angle` と `most_angle` は魚が来る方向。`lures`、`sky`、`rain` を 0 にすると、入れ食い、空が覆われていること、雨が待ち時間に影響しません。読み取り専用は、0 飛行中、1 掛かった、2 浮いているの `hook_state` と、`bites`、`open_water`。 |
+| ロケット花火 | 引っ張る相手 `attached`。 |
+| 雷 | `visual_only`。`flashes` は残りの回数、`bolt_ticks` は今回が続く時間、`cause` は呼び寄せたプレイヤー。 |
+| エンダーアイ | `eye_ticks` は飛んでいる時間。`drops_item` はアイテムとして落ちるかどうか。`target_at` は飛ぶ先を表す 3 つの double。 |
+| トライデント | `loyalty` と `glint`。 |
 
 ## カスタムのエンティティタイプ {#custom-entity-types}
 

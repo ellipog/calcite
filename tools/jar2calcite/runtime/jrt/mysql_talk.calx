@@ -11,7 +11,8 @@ import std.text.utf8.{decode_lossy}
 // it's done. `jrt.mysql` has the driver on top of it.
 //
 // It speaks the text protocol, as the driver Paper has does with its own settings: a prepared statement's
-// parameters are written into the statement. TLS isn't here.
+// parameters are written into the statement. Those that the settings have the server prepare go by number, with
+// their values and rows as `jrt.mysql_binary` has them. TLS isn't here.
 
 // What the two sides can do. The client asks for those it uses, and only gets what the server has too.
 const FOUND_ROWS: u32 = 0x2
@@ -37,6 +38,8 @@ const QUIT: u8 = 1
 const CHANGE_DATABASE: u8 = 2
 const QUERY: u8 = 3
 const PING: u8 = 14
+const PREPARE: u8 = 0x16
+const CLOSE_PREPARED: u8 = 0x19
 
 const OK_START: u8 = 0x00
 const MORE_START: u8 = 0x01
@@ -83,6 +86,11 @@ pub struct Ways {
     pub sends_time_fractions: bool = true
     /// Whether a batch of new rows goes to the server as one statement with all of them.
     pub joins_rows: bool = false
+    /// Whether the server prepares statements, how many of those that are closed stay ready for the same text, and
+    /// how long one of those can be.
+    pub prepares: bool = false
+    pub keeps: usize = 0
+    pub keeps_below: usize = 256
     pub kinds: Kinds = Kinds {}
 }
 
@@ -99,6 +107,8 @@ pub struct Column {
     pub flags: u16
     pub decimals: u8
     pub kinds: Kinds = Kinds {}
+    /// Whether its values came as they are, and not as text.
+    pub is_binary: bool = false
 }
 
 // Column types, by the protocol's numbers.
@@ -259,11 +269,13 @@ impl Column {
     }
 }
 
-/// A query's result. Each row is as it came: `cells` finds the values in one.
+/// A query's result. Each row is as it came: `cells` finds the values in one, unless they're of the binary protocol.
 pub struct Rows {
     pub columns: List<Column>
     pub rows: List<List<u8>> = []
     pub ways: Ways = Ways {}
+    pub is_binary: bool = false
+    pub warnings: u16 = 0
 }
 
 pub struct Outcome {
@@ -280,10 +292,24 @@ pub struct Failure {
     pub words: String
 }
 
+/// A statement the server has prepared: its number there, and the columns it will give.
+pub struct Ready {
+    pub id: u32
+    pub columns: List<Column> = []
+}
+
+/// What a server that has prepared a statement calls it, on which of its connections, and the columns it will give.
+pub struct Served {
+    pub id: u32
+    pub line: u32
+    pub columns: List<Column>
+}
+
 pub enum Answer {
     Done(Outcome)
     Failed(Failure)
     Rows(Rows)
+    Ready(Ready)
 }
 
 /// What to do next.
@@ -305,6 +331,10 @@ enum Stage {
     Asked
     Columns
     Rows
+    /// A statement was sent to be prepared, its parameters come, and then the columns it will give.
+    Preparing
+    Parameters
+    Heads
 }
 
 /// What the settings say of encryption, which this can't do yet.
@@ -373,6 +403,16 @@ pub struct Talk {
     /// Nobody waits for those or hears of them.
     pub ahead: List<String> = []
     unheard: usize = 0
+    /// The prepared statements that aren't needed any more. The server hears of them ahead of the next question,
+    /// and says nothing to that.
+    pub unneeded: List<u32> = []
+    /// Those that are closed and stay ready, the oldest first, by their text.
+    pub kept: List<(String, Served)> = []
+    /// Whether what's asked now is prepared, so its rows come as they are and not as text.
+    is_binary: bool = false
+    /// Whether it's to be prepared, and whether the columns it will give are still to come.
+    is_preparing: bool = false
+    has_heads: bool = false
     /// Why there's no going on, if the server said something nobody understands.
     pub broken: String = ""
 }
@@ -568,7 +608,37 @@ impl Talk {
         self.waiting = all.len() - 1
     }
 
+    /// Runs prepared statements, one after another, by the packets of `run_packet`.
+    pub fn run_all(mut self, all: List<List<u8>>) {
+        self.send_ahead()
+        for packet in all {
+            self.count = 0
+            self.put(packet)
+        }
+        self.is_binary = true
+        self.answers.clear()
+        self.ends.clear()
+        self.stage = Stage.Asked
+        self.waiting = all.len().saturating_sub(1)
+    }
+
+    /// Has the server prepare a statement, with its `?`s.
+    pub fn prepare(mut self, sql: String) {
+        self.command(PREPARE, sql.to_bytes())
+        self.stage = if self.unheard > 0 { Stage.Asked } else { Stage.Preparing }
+        self.is_preparing = true
+    }
+
     fn send_ahead(mut self) {
+        self.is_binary = false
+        self.is_preparing = false
+        for id in self.unneeded.copy() {
+            self.count = 0
+            var body: List<u8> = [CLOSE_PREPARED]
+            put_u32_le(mut body, id)
+            self.put(body)
+        }
+        self.unneeded.clear()
         for sql in self.ahead.copy() {
             self.count = 0
             self.put(joined([QUERY], sql.to_bytes()))
@@ -589,6 +659,7 @@ impl Talk {
                     Done(o) => count = count ?? some(o.count),
                     Failed(f) => if why == none { why = some(f.copy()) },
                     Rows(_) => count = count ?? some(-1),
+                    Ready(_) => {},
                 }
             }
             if let Failed(_) = self.answers[end - 1] {
@@ -684,12 +755,39 @@ impl Talk {
                 if first == END_START and packet.len() < 9 {
                     self.stage = Stage.Rows
                 } else if let Rows(r) = mut self.answers[self.answers.len() - 1] {
-                    r.columns.push(column_in(packet, r.ways.kinds))
+                    var column = column_in(packet, r.ways.kinds)
+                    column.is_binary = self.is_binary
+                    r.columns.push(column)
+                }
+            },
+            Preparing => {
+                var s = Scan { bytes: packet, at: 1 }
+                let id = s.word()
+                let columns = s.short()
+                let parameters = s.short()
+                self.answers.push(Answer.Ready(Ready { id: id }))
+                self.has_heads = columns > 0
+                self.stage = Stage.Parameters
+                if parameters == 0 {
+                    self.after_parameters()
+                }
+            },
+            Parameters => if first == END_START and packet.len() < 9 {
+                self.after_parameters()
+            },
+            Heads => {
+                if first == END_START and packet.len() < 9 {
+                    self.over()
+                } else if let Ready(r) = mut self.answers[self.answers.len() - 1] {
+                    r.columns.push(column_in(packet, self.ways.kinds))
                 }
             },
             Rows => {
                 if first == END_START and packet.len() < 9 {
                     self.status = if packet.len() >= 5 { u16_le(packet, 3) } else { 0 }
+                    if let Rows(r) = mut self.answers[self.answers.len() - 1] {
+                        r.warnings = if packet.len() >= 5 { u16_le(packet, 1) } else { 0 }
+                    }
                     self.ended()
                 } else if let Rows(r) = mut self.answers[self.answers.len() - 1] {
                     r.rows.push(packet)
@@ -708,12 +806,21 @@ impl Talk {
         }
     }
 
+    // The parameters of what's prepared have been said, and nothing is known of them.
+    fn after_parameters(mut self) {
+        if self.has_heads {
+            self.stage = Stage.Heads
+        } else {
+            self.over()
+        }
+    }
+
     // One question is answered.
     fn over(mut self) {
         if self.unheard > 0 {
             self.unheard -= 1
             self.answers.clear()
-            self.stage = Stage.Asked
+            self.stage = if self.unheard == 0 and self.is_preparing { Stage.Preparing } else { Stage.Asked }
             return
         }
         self.ends.push(self.answers.len())
@@ -738,7 +845,7 @@ impl Talk {
             // says how that went.
             FILE_START => self.put([]),
             _ => {
-                self.answers.push(Answer.Rows(Rows { columns: [], ways: self.ways.copy() }))
+                self.answers.push(Answer.Rows(Rows { columns: [], ways: self.ways.copy(), is_binary: self.is_binary }))
                 self.stage = Stage.Columns
             },
         }
