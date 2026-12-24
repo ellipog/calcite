@@ -3,7 +3,8 @@ module test.sleep_stop
 // The supervisor of a server that goes to sleep (`server.sleep`, D2663), with a server played here, so
 // what happens on the way there can be told exactly when to: somebody joins, `stop` is typed, SIGTERM
 // comes or it crashes, each after it said it's `sleeping` and before it's `asleep`; it ends badly, its
-// process stays, or it never gets there. No server is started before the last one's process is gone.
+// process stays, or it never gets there. No server is started before the last one's process is gone, or
+// with a signal held back from its supervisor. Somebody who joins once it's asleep starts one too.
 // Once it's asleep, a connection is answered the server list once and closed as it asks again, and one
 // that says nothing is closed after 30 seconds, both by the loop in `doze.c` and by the gate where that
 // can't be. Skipped on Windows, which has no supervisor.
@@ -38,7 +39,10 @@ const LATE_MS: u64 = 1000
 
 const STATUS: str = "\{\"description\":\"Asleep\"\}"
 
-const CASES: [str; 11] = ["login", "stop", "SIGTERM", "crash", "bad end", "late end", "no end", "hang", "a stop after all", "asked and silent", "asked and silent, at the gate"]
+const CASES: [str; 12] = ["login", "login asleep", "stop", "SIGTERM", "crash", "bad end", "late end", "no end", "hang", "a stop after all", "asked and silent", "asked and silent, at the gate"]
+
+// The most memory a supervisor has that waits in `doze.c`, in kB. The whole program has some 11000.
+const DOZE_KB: i64 = 2000
 
 fn ms_since(t: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(t) / 1000000
@@ -66,6 +70,33 @@ fn runs(pid: String) -> bool {
     }
 }
 
+// The line of `/proc/PID/status` that begins with `name`, without that, or none where there is none.
+fn status_line(pid: String, name: str) -> String? {
+    if let ok(some(text)) = read_text("/proc/{pid}/status") {
+        for line in text.lines() {
+            if line.starts_with(name) {
+                return some(line[name.len()..].trim())
+            }
+        }
+    }
+    return none
+}
+
+// Whether the process `pid` holds a signal back. It does for a moment as it starts another.
+fn holds_back(pid: String) -> bool {
+    let began = unsafe { Instant.now() }
+    while let held = status_line(pid.copy(), "SigBlk:") {
+        if held.replace("0", "").is_empty() {
+            return false
+        }
+        if ms_since(began) > 1000 {
+            return true
+        }
+        rest(5)
+    }
+    return false
+}
+
 fn say(net: Net, control: Conn, line: String) {
     net.write(control, "{line}\n".to_bytes())
     _ = net.drain(1000)
@@ -82,7 +113,14 @@ fn play(case: String, channel: i64, console: i64) -> never {
     say(net, control, "beat {me} 0")
     if is_file(String("first.txt")) {
         let first = read_text(String("first.txt"))! ?? String()
-        write_text(String("second.txt"), if runs(first) { "started beside it" } else { "alone" })!
+        let found = if runs(first) {
+            "started beside it"
+        } else if holds_back("{unsafe { getppid() }}") {
+            "alone, with a signal held back from its supervisor"
+        } else {
+            "alone"
+        }
+        write_text(String("second.txt"), found)!
         say(net, control, String("stopping"))
         say(net, control, String("exit 0"))
         exit(0)
@@ -127,6 +165,7 @@ fn play(case: String, channel: i64, console: i64) -> never {
 extern "C" {
     fn signal(number: i32, how: usize) -> usize
     fn getpid() -> i32
+    fn getppid() -> i32
     fn close(descriptor: i32) -> i32
 }
 
@@ -197,6 +236,20 @@ impl Going {
         while not self.said().contains(text) {
             if ms_since(began) > WAIT_MS {
                 self.fail_with("never said {text}")
+            }
+            rest(5)
+        }
+    }
+
+    // Till the supervisor waits in `doze.c`, where it can.
+    fn until_dozes(self) {
+        if os() != "linux" {
+            return
+        }
+        let began = unsafe { Instant.now() }
+        while (i64.parse((status_line("{self.supervisor.id()}", "VmRSS:") ?? String()).replace("kB", "").trim()) ?? i64.MAX) > DOZE_KB {
+            if ms_since(began) > WAIT_MS {
+                self.fail_with(String("the supervisor never dozed"))
             }
             rest(5)
         }
@@ -302,6 +355,14 @@ impl Task for Checked {
             "login" => {
                 _ = g.connect(opening(ClientIntent.Login))
                 g.go_on()
+                g.ends(alone)
+                g.until_said("A player is joining, so the server wakes up")
+            },
+            "login asleep" => {
+                g.go_on()
+                g.until_said("The server is asleep")
+                g.until_dozes()
+                _ = g.connect(opening(ClientIntent.Login))
                 g.ends(alone)
                 g.until_said("A player is joining, so the server wakes up")
             },

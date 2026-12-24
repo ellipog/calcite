@@ -623,6 +623,11 @@ int32_t calcite_doze_woken(int32_t *why, int64_t *listener, int64_t *sockets, ui
     unsetenv(STAGE);
     if (woken_state < 0) return 0;
     fcntl(woken_state, F_SETFD, FD_CLOEXEC);
+    // The rest are let through once the program handles them, which this one never is.
+    sigset_t ended;
+    sigemptyset(&ended);
+    sigaddset(&ended, SIGCHLD);
+    sigprocmask(SIG_UNBLOCK, &ended, NULL);
     prctl(PR_SET_NAME, woken.name);
     *why = woken.why;
     *listener = woken.listener;
