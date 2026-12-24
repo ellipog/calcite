@@ -1,0 +1,358 @@
+module jrt.flattener
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chat.{Contents, Node, Style}
+import jrt.classes.{COMPONENT_FLATTENER_IMPL, COMPONENT_FLATTENER_IMPL_BUILDER_IMPL, COMPONENT_FLATTENER_IMPL_NESTED, COMPONENT_FLATTENER_IMPL_RUNS, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, KEYBIND_COMPONENT, OBJECT_ARRAY, OBJECT_COMPONENT, SELECTOR_COMPONENT, STYLE_IMPL, TEXT_COMPONENT, TRANSLATABLE_COMPONENT}
+import jrt.component.{new_component, new_styled, node_of}
+import jrt.data.{Data}
+import jrt.game.{need}
+import jrt.game_words.{pieces, words_under}
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+
+// What a component says, as Adventure's serializers and a plugin's own `ComponentFlattener` have it. It follows
+// adventure-api 5.2.0 (MIT, see licences/kyori.txt). Paper gives the serializers a flattener of its own, which
+// has the server's words for a translation.
+
+fn has_translation(n: Node) -> bool {
+    if let Translatable(_) = n.contents {
+        return true
+    }
+    return n.extra.any(|e| has_translation(e))
+}
+
+/// A component with its words in place of each translation, as Paper's flattener has it. For a key the server
+/// doesn't have that's its fallback or the key itself, and what goes in at `%s` goes in there too.
+pub fn with_words(vm: mut Vm, n: Node) -> Node {
+    if not has_translation(n) {
+        return n.copy()
+    }
+    var out = Node { contents: n.contents.copy(), style: n.style.copy() }
+    if let Translatable(t) = n.contents {
+        out.contents = Contents.Text("")
+        let words = words_under(mut vm, t.key) ?? t.fallback.copy() ?? t.key.copy()
+        for piece in pieces(words, true) {
+            match piece {
+                Text(said) => out.extra.push(Node.text(said)),
+                Given(i) => if i < t.args.len() {
+                    out.extra.push(with_words(mut vm, t.args[i]))
+                },
+            }
+        }
+    }
+    for e in n.extra {
+        out.extra.push(with_words(mut vm, e))
+    }
+    return out
+}
+
+// The places of a flattener's and its builder's parts. Its mappers are an array with three for each: the
+// class, a function that gives a text, and one that gives components, of which one is null.
+const MAPPERS: usize = 0
+const UNKNOWN: usize = 1
+// The one that knows only text, kept by the one that knows all kinds.
+const OTHER: usize = 2
+const KNOWS: usize = 0
+const LIMIT: usize = 1
+
+// The kinds of component a flattener knows by itself.
+const TEXTS: i32 = 1
+const TRANSLATIONS: i32 = 2
+const KEYBINDS: i32 = 4
+const SELECTORS: i32 = 8
+const PICTURES: i32 = 16
+
+const KINDS: [(i32, i32); 5] = [
+    (TEXTS, TEXT_COMPONENT), (TRANSLATIONS, TRANSLATABLE_COMPONENT), (KEYBINDS, KEYBIND_COMPONENT), (SELECTORS, SELECTOR_COMPONENT),
+    (PICTURES, OBJECT_COMPONENT),
+]
+
+const DEEPEST: i32 = 512
+
+fn new_flattener(vm: mut Vm, class: i32, knows: i32) -> Ref {
+    let made = vm.new_object(class)
+    vm.put_i(made, KNOWS, knows)
+    vm.put_i(made, LIMIT, -1)
+    return made
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener.basic()Lnet/kyori/adventure/text/flattener/ComponentFlattener;
+pub fn basic(vm: mut Vm) -> Ref {
+    let made = vm.single(COMPONENT_FLATTENER_IMPL)
+    vm.put_i(made, KNOWS, TEXTS | TRANSLATIONS | KEYBINDS | SELECTORS | PICTURES)
+    vm.put_i(made, LIMIT, -1)
+    return made
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener.textOnly()Lnet/kyori/adventure/text/flattener/ComponentFlattener;
+pub fn text_only(vm: mut Vm) -> Ref {
+    let keeper = basic(mut vm)
+    if vm.peek_r(keeper, OTHER) == NULL {
+        let made = new_flattener(mut vm, COMPONENT_FLATTENER_IMPL, TEXTS)
+        vm.put_r(keeper, OTHER, made)
+    }
+    return vm.peek_r(keeper, OTHER)
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener.NO_NESTING_LIMIT:I
+pub fn no_nesting_limit(_vm: Vm) -> i32 {
+    return -1
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener.builder()Lnet/kyori/adventure/text/flattener/ComponentFlattener$Builder;
+pub fn flattener_builder(vm: mut Vm) -> Ref {
+    return new_flattener(mut vm, COMPONENT_FLATTENER_IMPL_BUILDER_IMPL, 0)
+}
+
+fn flattener_copy(vm: mut Vm, this: Ref, class: i32) -> Ref ! Thrown {
+    let knows = try vm.get_i(this, KNOWS)
+    let made = new_flattener(mut vm, class, knows)
+    let limit = vm.peek_i(this, LIMIT)
+    vm.put_i(made, LIMIT, limit)
+    for i in [MAPPERS, UNKNOWN] {
+        let v = vm.peek_r(this, i)
+        vm.put_r(made, i, v)
+    }
+    return made
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener.toBuilder()Lnet/kyori/adventure/text/flattener/ComponentFlattener$Builder;
+pub fn flattener_to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try flattener_copy(mut vm, this, COMPONENT_FLATTENER_IMPL_BUILDER_IMPL)
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener$Builder.build()Ljava/lang/Object;
+pub fn flattener_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try flattener_copy(mut vm, this, COMPONENT_FLATTENER_IMPL)
+}
+
+fn mappers(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    let had = vm.peek_r(this, MAPPERS)
+    if had != NULL {
+        for i in 0..try vm.array_length(had) {
+            out.push(try vm.load_r(had, i))
+        }
+    }
+    return out
+}
+
+// Two classes of which one is under the other can't both have a mapper, and a second one for the same class
+// takes the place of the first.
+fn put_mapper(vm: mut Vm, this: Ref, class: Ref, text: Ref, parts: Ref) -> Ref ! Thrown {
+    let id = try vm.get_i(class, 0)
+    var knows = try vm.get_i(this, KNOWS)
+    for (kind, known) in KINDS {
+        if knows & kind != 0 {
+            if id == known {
+                knows = knows & ~kind
+            } else {
+                let had = vm.class_object(known)
+                try apart(mut vm, had, class)
+            }
+        }
+    }
+    let all = try mappers(vm, this)
+    var next: List<Ref> = []
+    var is_in = false
+    var i: usize = 0
+    while i < all.len() {
+        if all[i] == class {
+            next.extend([class, text, parts])
+            is_in = true
+        } else {
+            try apart(mut vm, all[i], class)
+            next.extend([all[i], all[i + 1], all[i + 2]])
+        }
+        i += 3
+    }
+    if not is_in {
+        next.extend([class, text, parts])
+    }
+    try need(mut vm, if text == NULL { parts } else { text }, "value")
+    vm.put_i(this, KNOWS, knows)
+    let kept = vm.new_array_of(OBJECT_ARRAY, next)
+    vm.put_r(this, MAPPERS, kept)
+    return this
+}
+
+fn apart(vm: mut Vm, had: Ref, class: Ref) ! Thrown {
+    let a = try vm.get_i(had, 0)
+    let b = try vm.get_i(class, 0)
+    if vm.extends(a, b) or vm.extends(b, a) {
+        let first = try text_of(mut vm, had)
+        let second = try text_of(mut vm, class)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Conflict detected between already registered type {first} and newly registered type {second}! Types in a strict inheritance-aware map must not share a common hierarchy!")
+    }
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener$Builder.mapper(Ljava/lang/Class;Ljava/util/function/Function;)Lnet/kyori/adventure/text/flattener/ComponentFlattener$Builder;
+pub fn map_text(vm: mut Vm, this: Ref, class: Ref, mapper: Ref) -> Ref ! Thrown {
+    return try put_mapper(mut vm, this, class, mapper, NULL)
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener$Builder.complexMapper(Ljava/lang/Class;Ljava/util/function/BiConsumer;)Lnet/kyori/adventure/text/flattener/ComponentFlattener$Builder;
+pub fn map_parts(vm: mut Vm, this: Ref, class: Ref, mapper: Ref) -> Ref ! Thrown {
+    return try put_mapper(mut vm, this, class, NULL, mapper)
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener$Builder.unknownMapper(Ljava/util/function/Function;)Lnet/kyori/adventure/text/flattener/ComponentFlattener$Builder;
+pub fn map_unknown(vm: mut Vm, this: Ref, mapper: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, UNKNOWN, mapper)
+    return this
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener$Builder.nestingLimit(I)Lnet/kyori/adventure/text/flattener/ComponentFlattener$Builder;
+pub fn nesting_limit(vm: mut Vm, this: Ref, limit: i32) -> Ref ! Thrown {
+    if limit != -1 and limit < 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "limit must be positive or ComponentFlattener.NO_NESTING_LIMIT")
+    }
+    try vm.set_i(this, LIMIT, limit)
+    return this
+}
+
+// Where what's said goes: a plugin's `FlattenerListener`, or an object of the library's that keeps each text with
+// the style it's shown in.
+
+fn opens(vm: mut Vm, to: Ref, style: Style) ! Thrown {
+    if vm.class_at(to) != COMPONENT_FLATTENER_IMPL_RUNS {
+        let given = new_styled(mut vm, STYLE_IMPL, style.copy())
+        try (vm.hooks.push_style)(mut vm, to, given)
+    }
+}
+
+fn closes(vm: mut Vm, to: Ref, style: Style) ! Thrown {
+    if vm.class_at(to) != COMPONENT_FLATTENER_IMPL_RUNS {
+        let given = new_styled(mut vm, STYLE_IMPL, style.copy())
+        try (vm.hooks.pop_style)(mut vm, to, given)
+    }
+}
+
+fn says(vm: mut Vm, to: Ref, text: Ref, whole: Style) ! Thrown {
+    if vm.class_at(to) != COMPONENT_FLATTENER_IMPL_RUNS {
+        try (vm.hooks.flat_text)(mut vm, to, text)
+        return
+    }
+    var all = try node_of(vm, to)
+    let said = if text == NULL { String("null") } else { try vm.text(text) }
+    all.extra.push(Node { contents: Contents.Text(said), style: whole.copy() })
+    vm.set_data(to, Data.Chat(Box(all)))
+}
+
+fn walk(vm: mut Vm, this: Ref, n: Node, to: Ref, around: Style, depth: i32, nested: i32) ! Thrown {
+    if depth > DEEPEST {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Exceeded maximum depth of 512 while attempting to flatten components!")
+    }
+    let whole = n.style.over(around)
+    try opens(mut vm, to, n.style)
+    try say_own(mut vm, this, n, to, whole, depth, nested)
+    if not n.extra.is_empty() and (vm.class_at(to) == COMPONENT_FLATTENER_IMPL_RUNS or (try (vm.hooks.goes_on)(mut vm, to)) != 0) {
+        for e in n.extra {
+            try walk(mut vm, this, e, to, whole, depth + 1, nested)
+        }
+    }
+    try closes(mut vm, to, n.style)
+}
+
+fn say_own(vm: mut Vm, this: Ref, n: Node, to: Ref, whole: Style, depth: i32, nested: i32) ! Thrown {
+    let kind = match n.contents {
+        Text(_) | Virtual(_) | Rendered(_) | Literal(_) => TEXTS,
+        Translatable(_) => TRANSLATIONS,
+        Keybind(_) => KEYBINDS,
+        Selector(_, _) => SELECTORS,
+        Object(_) => PICTURES,
+        Score(_, _, _) | Nbt(_) => 0,
+    }
+    if vm.peek_i(this, KNOWS) & kind != 0 {
+        let text = vm.new_text(n.own_text())
+        try says(mut vm, to, text, whole)
+        return
+    }
+    let all = try mappers(vm, this)
+    let unknown = vm.peek_r(this, UNKNOWN)
+    if all.is_empty() and unknown == NULL {
+        return
+    }
+    let component = new_component(mut vm, n.copy())
+    var i: usize = 0
+    while i < all.len() {
+        if vm.is_a(component, vm.peek_i(all[i], 0)) {
+            if all[i + 1] != NULL {
+                let text = try (vm.hooks.apply)(mut vm, all[i + 1], component)
+                try says(mut vm, to, text, whole)
+                return
+            }
+            let sink = new_styled(mut vm, COMPONENT_FLATTENER_IMPL_NESTED, whole.copy())
+            vm.put_r(sink, 0, this)
+            vm.put_r(sink, 1, to)
+            vm.put_i(sink, 0, depth)
+            vm.put_i(sink, 1, nested)
+            try (vm.hooks.accept_two)(mut vm, all[i + 2], component, sink)
+            return
+        }
+        i += 3
+    }
+    if unknown != NULL {
+        let text = try (vm.hooks.apply)(mut vm, unknown, component)
+        try says(mut vm, to, text, whole)
+    }
+}
+
+/// What a plugin's mapper gives a component to that goes in place of the one it got.
+//@ net/kyori/adventure/text/flattener/ComponentFlattenerImpl$Nested.accept(Ljava/lang/Object;)V
+pub fn nested_accept(vm: mut Vm, sink: Ref, component: Ref) ! Thrown {
+    let this = try vm.get_r(sink, 0)
+    let to = vm.peek_r(sink, 1)
+    let nested = vm.peek_i(sink, 1) + 1
+    let depth = vm.peek_i(sink, 0) + 1
+    let around = (try node_of(vm, sink)).style
+    try begin(mut vm, this, component, to, around, depth, nested)
+}
+
+fn begin(vm: mut Vm, this: Ref, component: Ref, to: Ref, around: Style, depth: i32, nested: i32) ! Thrown {
+    try need(mut vm, component, "input")
+    let n = try node_of(vm, component)
+    if n.is_nothing() {
+        return
+    }
+    let limit = vm.peek_i(this, LIMIT)
+    if limit != -1 and nested > limit {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Exceeded maximum nesting depth of {limit} while attempting to flatten components!")
+    }
+    try walk(mut vm, this, n, to, around, depth, nested)
+}
+
+//@ net/kyori/adventure/text/flattener/ComponentFlattener.flatten(Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/text/flattener/FlattenerListener;)V
+pub fn flatten(vm: mut Vm, this: Ref, component: Ref, listener: Ref) ! Thrown {
+    try vm.not_null(this)
+    try need(mut vm, component, "input")
+    try need(mut vm, listener, "listener")
+    try begin(mut vm, this, component, listener, Style(), 0, 0)
+}
+
+/// Each text a component says through a flattener, or through Paper's own for null, with the style it's shown in.
+pub fn said_runs(vm: mut Vm, flattener: Ref, component: Ref) -> List<(String, Style)> ! Thrown {
+    var out: List<(String, Style)> = []
+    if flattener == NULL {
+        let n = try node_of(vm, component)
+        with_words(mut vm, n).runs(Style(), mut out)
+        return out
+    }
+    let to = new_styled(mut vm, COMPONENT_FLATTENER_IMPL_RUNS, Style())
+    try begin(mut vm, flattener, component, to, Style(), 0, 0)
+    for piece in (try node_of(vm, to)).extra {
+        out.push((piece.own_text(), piece.style.copy()))
+    }
+    return out
+}
+
+// What a listener that leaves these out does.
+
+//@ net/kyori/adventure/text/flattener/FlattenerListener.pushStyle(Lnet/kyori/adventure/text/format/Style;)V
+//@ net/kyori/adventure/text/flattener/FlattenerListener.popStyle(Lnet/kyori/adventure/text/format/Style;)V
+pub fn no_style(_this: Ref, _style: Ref) {}
+
+//@ net/kyori/adventure/text/flattener/FlattenerListener.shouldContinue()Z
+pub fn goes_on(_this: Ref) -> bool {
+    return true
+}
