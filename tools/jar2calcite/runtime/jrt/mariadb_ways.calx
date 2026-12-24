@@ -12,26 +12,113 @@ import jrt.vm.{Vm}
 const START: str = "jdbc:mariadb:"
 const OF_MYSQL: str = "jdbc:mysql:"
 
-/// `jdbc:mariadb://host:port/database?key=value&key=value`, or none for an address that isn't this driver's. It
-/// takes one of MySQL's driver too if that has `permitMysqlScheme`.
+// How several servers share the work. Here they're tried in their order.
+const KINDS: [str; 5] = ["replication:", "loadbalance:", "sequential:", "load-balance-read:", "failover:"]
+
+/// Whether an address is for this driver, which says what's wrong with one it can't read. It takes one of MySQL's
+/// driver too if that has `permitMysqlScheme`.
+pub fn is_marias(url: String) -> bool {
+    return url.starts_with(START) or (url.starts_with(OF_MYSQL) and url.contains("permitMysqlScheme"))
+}
+
+/// `jdbc:mariadb://host:port/database?key=value&key=value`, or none for an address that isn't this driver's.
 pub fn maria_address_of(url: String) -> Address? {
-    var rest = url.trim_prefix(START).copy()
-    if rest.len() == url.len() {
-        if not url.starts_with(OF_MYSQL) or not url.contains("permitMysqlScheme") {
-            return none
-        }
-        rest = url[OF_MYSQL.len()..].copy()
+    if not is_marias(url) {
+        return none
     }
-    // How several servers share the work. Here they're tried in their order.
-    for kind in ["replication:", "loadbalance:", "sequential:", "load-balance-read:"] {
+    var rest = after_name(url)
+    for kind in KINDS {
         rest = rest.trim_prefix(kind).copy()
     }
     return address_after(rest)
 }
 
+fn after_name(url: String) -> String {
+    return url[if url.starts_with(START) { START.len() } else { OF_MYSQL.len() }..].copy()
+}
+
+/// What the driver says of an address it can't read, and what its cause says, where there's one.
+pub fn wrong_in(url: String) -> (String, String)? {
+    let (kind, rest) = after_name(url).split_once("//") else {
+        let words = "url parsing error : '//' is not present in the url {url}"
+        return some(("error parsing url: {words}", words))
+    }
+    if not kind.is_empty() and not KINDS.any(|k| k == kind) {
+        let words = "wrong failover parameter format in connection String {url}"
+        return some(("error parsing url: {words}", words))
+    }
+    let (before, _) = rest.split_once("?") ?? (rest.copy(), String())
+    let (places, _) = before.split_once("/") ?? (before.copy(), String())
+    if places.is_empty() {
+        return some(("host, pipe or local socket must be set to connect socket", String()))
+    }
+    if places.contains("(") or places.contains("[") {
+        return none
+    }
+    for place in places.split(",") {
+        let parts = place.split(":")
+        if parts.len() > 1 and i32.parse(parts[1]) == none {
+            return some(("Incorrect port value : {parts[1]}", String()))
+        }
+    }
+    return none
+}
+
+// The settings that are a number or a yes or no, by what the driver says of one that isn't.
+const NUMBERS: [str; 9] = ["connectTimeout", "socketTimeout", "prepStmtCacheSize", "maxPoolSize", "minPoolSize", "maxIdleTime", "poolValidMinDelay", "retriesAllDown", "defaultFetchSize"]
+const SWITCHES: [str; 12] = [
+    "autocommit", "allowMultiQueries", "useServerPrepStmts", "cachePrepStmts", "rewriteBatchedStatements", "tinyInt1isBit", "transformedBitIsBoolean", "yearIsDateType", "useAffectedRows", "createDatabaseIfNotExist",
+    "allowPublicKeyRetrieval", "useBulkStmts",
+]
+const MODES: [str; 6] = ["trust", "disable", "disabled", "required", "verify-ca", "verify-full"]
+const LEVELS: [(str, i32); 4] = [("READ-UNCOMMITTED", 1), ("READ-COMMITTED", 2), ("REPEATABLE-READ", 4), ("SERIALIZABLE", 8)]
+
+/// What the driver says of the first setting that has a value it can't have.
+pub fn wrong_setting(given: List<(String, String)>) -> String? {
+    for (key, text) in given {
+        if text.is_empty() {
+            continue
+        }
+        let name = key.to_lower_root()
+        if let i = NUMBERS.position(|n| n.to_lower_root() == name) {
+            if i64.parse(text) == none {
+                return some("Optional parameter {NUMBERS[i]} must be Integer, was '{text}'")
+            }
+        }
+        if let i = SWITCHES.position(|n| n.to_lower_root() == name) {
+            let said = text.to_lower_root()
+            if said != "true" and said != "false" and said != "0" and said != "1" {
+                return some("Optional parameter {SWITCHES[i]} must be boolean (true/false or 0/1) was '{text}'")
+            }
+        }
+        if name == "sslmode" and not MODES.any(|m| m == text.to_lower_root()) {
+            return some("Wrong argument value '{text}' for SslMode")
+        }
+        if name == "transactionisolation" and level_named(text) == 0 {
+            return some("Wrong argument value '{text}' for TransactionIsolation")
+        }
+    }
+    return none
+}
+
+/// The isolation of Java's that a setting names, or 0.
+pub fn level_named(text: String) -> i32 {
+    for (name, number) in LEVELS {
+        if text.to_upper_root() == name {
+            return number
+        }
+    }
+    return 0
+}
+
+pub const AUTO: str = "autocommit"
+pub const ISOLATION: str = "transactionIsolation"
+
 // The settings that both drivers have, with MySQL's name for each and what this one takes where nothing is said.
-// GUESSED: `transformedBitIsBoolean`, `preserveInstants`, `prepStmtCacheSqlLimit`
-const SAME: [(str, str, str); 22] = [
+// GUESSED: `preserveInstants`, `prepStmtCacheSqlLimit`
+const SAME: [(str, str, str); 24] = [
+    // MySQL's has no name for these two.
+    ("autocommit", AUTO, ""), ("transactionIsolation", ISOLATION, ""),
     ("user", "user", ""), ("password", "password", ""), ("connectTimeout", "connectTimeout", "30000"), ("socketTimeout", "socketTimeout", ""), ("useAffectedRows", "useAffectedRows", ""),
     ("allowMultiQueries", "allowMultiQueries", ""), ("allowPublicKeyRetrieval", "allowPublicKeyRetrieval", ""), ("useServerPrepStmts", "useServerPrepStmts", ""), ("cachePrepStmts", "cachePrepStmts", "true"),
     ("prepStmtCacheSize", "prepStmtCacheSize", "250"), ("prepStmtCacheSqlLimit", "prepStmtCacheSqlLimit", "8192"), ("rewriteBatchedStatements", "rewriteBatchedStatements", ""),
@@ -64,6 +151,7 @@ pub fn maria_settings_of(vm: mut Vm, address: Address, info: Ref) -> Ref ! Throw
     known.push(("sslMode", secrecy_word(given)))
     // Only MySQL's driver has values that don't fit refused by itself.
     known.push(("jdbcCompliantTruncation", "false"))
+    known.push(("treatMysqlDatetimeAsTimestamp", "true"))
     let all = vm.new_object(PROPERTIES)
     try properties.init(mut vm, all)
     for (key, text) in known {
