@@ -554,3 +554,32 @@ No calcite.properties, lidas quando o servidor inicia e de novo antes de cada in
 Mantenha `restart: unless-stopped` ou `Restart=on-failure`. O supervisor trata os crashes sozinho. Ele só termina quando o servidor para, com o status do servidor, ou com status 1 quando recebe a ordem de parar depois de ter deixado o servidor parado. Dê tempo ao `docker stop` para salvar, como antes: `--stop-timeout 60`.
 
 Assim como o Java, o Calcite aumenta seu limite de arquivos abertos até onde o sistema permite. Se ainda ficar abaixo de 4096, o log avisa quando o servidor inicia. Aumente-o com `LimitNOFILE=` na unit do systemd ou com `docker run --ulimit nofile=`.
+
+## Sono profundo {#deep-sleep}
+
+Com `deep-sleep=true` no `calcite.properties`, o servidor desliga enquanto ninguém está online e inicia de novo quando alguém entra. Vem desativado por padrão. Foi feito para máquinas que rodam muitos servidores: em um mundo novo, um servidor apenas pausado (`pause-when-empty-seconds`) ocupava 120 MB de memória, e um dormindo no Linux, menos de 0,1 MB. No Linux, um servidor dormindo não usa nada de processador até alguém se conectar. No macOS, ou quando o sistema proíbe `execveat` ou `memfd_create`, o supervisor inteiro continua na memória, o que no Linux ocupa cerca de 11 MB.
+
+Quando ninguém fica online por `deep-sleep-after-seconds`, o servidor salva e para, como o `stop` faz. O [supervisor](#when-the-server-crashes) continua rodando com o mesmo ID de processo, então um painel de hospedagem ou um contêiner ainda vê o servidor como em execução. Enquanto o servidor dorme, o supervisor:
+
+- responde à lista de servidores com o último status do servidor, que aparece online e sem ninguém;
+- inicia o servidor quando um jogador entra. Ele espera na tela de login até o servidor ficar pronto: menos de um segundo em um mundo plano pequeno, e o tempo que o servidor costuma levar para iniciar em um mundo maior;
+- inicia o servidor quando algo é digitado no console, que então é executado, e com SIGUSR2;
+- termina com status 0 ao receber SIGTERM, SIGINT ou SIGHUP.
+
+Ver o servidor na lista de servidores não o acorda, nem uma verificação de saúde que só se conecta. Qualquer login acorda, inclusive o de um bot ou de um jogador que não está na lista de permissões.
+
+Antes de ativar:
+
+- **O mundo fica parado.** Nada cresce nem se move, como quando o servidor está pausado.
+- **Os plugins também param.** Eles são descarregados quando o servidor dorme e carregados de novo quando ele acorda, então não fazem nada nesse intervalo, e o servidor não procura atualizações. Se um plugin muda o que a lista de servidores mostra, aparece a última resposta que ele deu sem ninguém online.
+- **O RCON, o query e o servidor de gerenciamento precisam estar desativados**, pois nada responderia a eles. Com um deles ativado, o servidor continua acordado e avisa no log.
+- **O supervisor precisa segurar as conexões**: Linux ou macOS, com `crash-guard` e `crash-keep-players` ativados e `record-inputs` desativado. Fora disso, o servidor continua acordado e avisa no log.
+- Um comando digitado enquanto o servidor salva para dormir se perde. O `stop` não.
+- O servidor não dorme enquanto procura ou baixa uma atualização. Se 10 minutos depois de começar a parar ele ainda não tiver terminado, o supervisor o encerra à força e o inicia de novo, como depois de um [crash](#when-the-server-crashes). `crash-hang-seconds=0` desativa esse limite.
+
+As duas configurações ficam no calcite.properties e são lidas quando o servidor inicia:
+
+| Configuração | Padrão | O que faz |
+| --- | --- | --- |
+| `deep-sleep` | `false` | `true` desliga o servidor enquanto ninguém está online e o inicia de novo quando alguém entra |
+| `deep-sleep-after-seconds` | 60 | Quantos segundos sem ninguém online até o servidor dormir, no mínimo 1 |

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 23u
-#define CALCITE_V1_ABI_VERSION 0x10017u
-#define CALCITE_V1_FN_COUNT 424u
+#define CALCITE_V1_ABI_MINOR 24u
+#define CALCITE_V1_ABI_VERSION 0x10018u
+#define CALCITE_V1_FN_COUNT 425u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2289,6 +2289,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_guarded)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t* out);
     int32_t (*world_state)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_move_by)(void* host, uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -4216,6 +4217,11 @@ CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, ui
  * 423)
  */
 CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
+/* Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client
+ * adds it to wherever it is by then, and keeps walking and looking around as it was, which
+ * `player_teleport` stops. Otherwise it works like `player_teleport`. (ID 424)
+ */
+CALCITE_V1_IMPORT("player_move_by") int32_t calcite_v1_player_move_by(uint64_t ctx, uint64_t player, const uint8_t* by_ptr, size_t by_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
