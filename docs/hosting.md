@@ -118,6 +118,7 @@ A setting changed before the restart, or a new build, can mean the new process w
 | `motd`, `server-icon.png` | The server's data |
 | `bug-report-link` | The server's links |
 | `resource-pack`, `resource-pack-sha1`, `resource-pack-id`, `resource-pack-prompt`, `require-resource-pack` | The old pack taken away and the new one offered. Declining a required pack disconnects, as it does at login |
+| The pack made from plugins' `assets/` folders, `plugin-resource-pack-assets` | Where its contents changed, the old pack taken away and the new one offered. Otherwise players keep the one they have |
 | `max-world-size`, the world border | The world border |
 | `hide-ores`, `hide-ores-decoys`, `hide-ores-raycast`, `hide-ores-extra-blocks` | Their chunks again, nearest first, as much data as when they join. With `hide-ores-decoys` on every hot restart does this, as each process places its own decoys |
 | Tags, recipes and advancements, from data packs or a new build | The tags, the recipes, the recipe book and the advancements |
@@ -351,6 +352,10 @@ If the original storage is gone for good, restore a matching backup if you have 
 | `rescue-interval-ticks` | 5 | Ticks between the journal's writes, from 1 to 1200. 5 is a quarter second |
 | `rescue-journal-max-mb` | 256 | Size in MiB past which the journal is compacted to each file's and chunk's last copy, from 16 to 65536. Until that's done it can take about twice as much on the disk, and more if it fails |
 
+If the disk can't take the journal for a while, such as when it's full, the server goes on and says so in the log, with the reason. What's missing is kept in memory and tried again, after a second at first and every 30 seconds in the end, and the log says when it's written. Until then chunks and players' files aren't written to the world either, so a crash loses what came since, and `save-all` says it couldn't save. A player's file that can't be written is tried again the same way and holds up nothing else.
+
+If you stop the server meanwhile, it saves the world without the journal. It first leaves an empty file in the world folder, `rescue-past-…`, which tells the next start that the journal is older than the world. Leave it there: the next start removes it.
+
 What it costs, measured with 20 bots walking and a few chunks changing every second: at the default quarter second, about 110 KiB/s written and 3.5 syncs a second; at a second (`rescue-interval-ticks=20`), about 45 KiB/s and 1 sync. Each write takes the server's tick about a millisecond at the default with 20 players, and about 5 at a second, where it holds more. With 100 players in 8 places it's about 2.8 MiB/s and 4 syncs a second at the default, and each write takes about 3 milliseconds of a tick. Chunks are saved to the world when vanilla saves them, and each is written to the disk once the journal's next write is, most often within a quarter second, so the world is never ahead of the journal.
 
 ### What a crash loses
@@ -364,7 +369,7 @@ What it costs, measured with 20 bots walking and a few chunks changing every sec
 | Entities near a player, or that moved between chunks: pets, dropped items, item frames, minecarts | about a quarter second |
 | Other entities' place and state, such as a mob wandering inside its chunk | 10 seconds |
 
-A write comes later when more chunks have changed than a tick has time to copy, or when the last two aren't on the disk yet. With 100 players, 99 of 100 writes came within 6 ticks (0.3 seconds) of the one before, and within 8 (0.4 seconds) while all of them were joining. The longest gap was 40 ticks (2 seconds), during an autosave, which the journal waits for. With a third of the time to copy, to stand in for a slower machine, 99 of 100 came within 7 ticks, and within 10 while joining, and the longest gap was 17.
+A write comes later when more chunks have changed than a tick has time to copy, or when the last two aren't on the disk yet. With 100 players, 99 of 100 writes came within 6 ticks (0.3 seconds) of the one before, and within 8 (0.4 seconds) while all of them were joining. The longest gaps come from the disk: on a machine busy with other work, one write took 3 seconds. An autosave hardly makes them longer, as the journal goes on while its files are written. With a third of the time to copy, to stand in for a slower machine, 99 of 100 came within 7 ticks, and within 10 while joining, and the longest gap was 17.
 
 With `rescue-journal=false` a crash loses what vanilla's does: blocks about 10 seconds, everything else the time since the last autosave (up to 5 minutes), and items moved into a chest in the last minutes come back in both places. The measured numbers, with and without it, are in [What a crash costs a player](#what-a-crash-costs-a-player).
 

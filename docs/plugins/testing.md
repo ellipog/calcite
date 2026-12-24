@@ -7,6 +7,8 @@ description: Check a plugin's notices and logs, then test its behavior in both r
 
 Start with [Your first native Calx plugin](first-plugin.md). Use its temporary directory and `src/try_hello.calx` runner, not a live server's `plugins` directory.
 
+A world generator can also be [drawn and checked](../guide/maps.md#check-a-generator) without a test program.
+
 ## Check notices and logs
 
 Call `PluginHost.start` with the test plugin's settings. Take notices immediately after startup and after each call you test. Fail on `Notice.Refused` or `Notice.Faulted`. Assert that `Notice.Loaded` names the expected plugin and version, and that `Notice.Log` has the expected plugin ID and message. For `hello`, expect `0.1.0` and `Hello from Calx!`. Compare those fields, not the console's formatted line or a timestamp. Shut the host down at the end.

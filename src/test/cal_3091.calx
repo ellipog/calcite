@@ -1,0 +1,470 @@
+/// CAL-3091: a player whom a hot restart keeps has the resource pack made of the plugins' assets from the
+/// server before. The new server sends them its own only where that's another, takes the one they have
+/// away where it has none, and shows blocks and entities with a model of their own to those whose game
+/// had loaded it, with nothing of the old server's left behind. So it is for those it has configure
+/// again, who are told only as they join. What a game says of the pack counts whenever it says it, and one
+/// the restart kept from getting it is told once more. A replay of what such a server recorded does the
+/// same.
+module test.cal_3091
+
+import java.uuid.{Uuid}
+import plugin.bundle.{native_ext, target}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.codec.{Codec}
+import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundResourcePack}
+import protocol.play.{ClientboundAddEntity, ClientboundLogin, ClientboundRemoveEntities}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.configuration.{ResourcePack}
+import server.handoff.{HandedServer, Received, from_blob}
+import server.link.{Link}
+import server.plugin_resource_pack.{settings as pack_settings}
+import std.bytes.{hex}
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Client, Rig, Vanilla, VanillaBoot, answer, open_server_on, packet, stopped}
+import test.support.plugin_compiler.{has_wasm_ld}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const LAMPS: str = #"
+import calcite.{AbiError, GlobalCtx, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+import std.nbt.{encode_any, parse_snbt}
+
+@plugin(id: "lamps", api: "1.10")
+pub struct Lamps {
+    content: Content
+}
+
+pub struct Content {}
+
+fn nbt(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    if let ok(t) = parse_snbt(String(snbt)) { encode_any(t, mut out) }
+    return out
+}
+
+impl Part for Content {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.registry_register(REGISTRY_BLOCK, "lamp", nbt("\{template: 'minecraft:stone', display: 'lamps:lamp'\}"))
+        _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "zone", nbt("\{template: 'minecraft:interaction', display: 'lamps:lamp', width: 0f, height: 0f\}"))
+        // more
+    }
+}
+"#
+
+// Registered as well after a reload that has everyone configure again.
+const MORE: str = #"_ = try ctx.registry_register(REGISTRY_BLOCK, "lantern", nbt("\{template: 'minecraft:stone'\}"))"#
+
+// The pack a server requires of its players, where it has one.
+const SERVERS_OWN: str = "https://example.com/pack.zip"
+
+fn servers_own() -> Uuid { return Uuid.new(1, 2) }
+
+/// What a player's game has, by what it's been sent: the packs it holds and the displays it shows, and the
+/// packs it was told to get since that was last asked.
+struct Game {
+    packs: List<(Uuid, String)> = []
+    displays: List<i32> = []
+    told: usize = 0
+    last: Uuid? = none
+}
+
+struct Play {
+    boot: VanillaBoot
+    dir: String
+    runtime: String
+    built: String
+    rig: Rig
+    games: List<Game>
+}
+
+// The plugin in `built` with the model `model` in its assets, or without any.
+fn bundled(dir: String, built: String, runtime: String, model: str?) {
+    let ext = if runtime == "wasm" { "wasm" } else { native_ext() }
+    var zip = ZipWriter.new()
+    zip.add("plugin.toml", read(join(built.copy(), "lamps.toml"))!)
+    zip.add(if runtime == "wasm" { String("plugin.wasm") } else { "native/{target()}.{ext}" }, read(join(built, "lamps.{ext}"))!)
+    if let name = model { zip.add("assets/lamps/items/lamp.json", "\{\"model\":\{\"type\":\"minecraft:model\",\"model\":\"minecraft:block/{name}\"\}\}".to_bytes()) }
+    let bundles = join(dir, "bundles")
+    make_dir_all(bundles.copy())!
+    write(join(bundles, "lamps.calcite"), zip.finish())!
+}
+
+// The plugin loaded, and what a server with it starts from. Each load takes the plugin's library out into
+// a folder of its own, as a process loads one only once.
+fn loaded(boot: VanillaBoot, dir: String, runtime: String, replays: bool) -> (PluginHost, Vanilla) {
+    let bundles = join(dir.copy(), "bundles")
+    var settings = Settings { dir: bundles.copy(), cache: join(dir.copy(), "cache-{hex(random_bytes(4))}"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replays, resource_assets: true }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) } else { settings.trusted = ["lamps"] }
+    write_text(join(bundles, "capabilities.toml"), "[plugins.lamps]\ngrant = [\"registries\"]\n")!
+    var host = PluginHost.boot(settings, [], some(boot.registries.copy()))
+    let told = host.take_notices()
+    assert(host.load_order == [String("lamps")] and host.plugins[0].runtime == runtime, "{runtime}: {told}")
+    let custom = host.bindings.custom.copy()
+    return (host, boot.world_with(custom.value.with_items(boot.registries.copy())!, some(custom.copy())))
+}
+
+// A server on the world in `dir`, made anew where `wipe`, that saves its players, and `records` what it's
+// handed. Where `requires`, it has a pack of its own that players must have.
+fn served(boot: VanillaBoot, dir: String, runtime: String, now: u64, wipe: bool, records: bool, requires: bool = false) -> Rig {
+    let (host, plain) = loaded(boot, dir.copy(), runtime, false)
+    var vanilla = plain
+    if requires { vanilla.configuration.pack = some(ResourcePack { id: servers_own(), url: SERVERS_OWN, hash: "", required: true, prompt: none }) }
+    let net = Net.new()!
+    let world = join(dir.copy(), "world")
+    var server = open_server_on(vanilla, if records { Link.record(net) } else { Link.live(net) }, world.copy(), wipe)
+    let files = PlayerFiles { folder: join(world.copy(), "players/data") }
+    make_dir_all(files.folder.copy())!
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    server.open_saving(files, world)
+    server.set_restart_secret_path(join(dir, "restart.secret"))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    return rig
+}
+
+fn ended(rig: mut Rig) {
+    rig.server.stop_plugin_resource_pack()
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// Everything the server hands over, once it's ready to.
+fn handed_over(rig: mut Rig) -> HandedServer {
+    rig.server.freeze_for_restart(rig.now)
+    let start = unsafe { Instant.now() }
+    while not rig.server.restart_settled() {
+        assert(not rig.server.restart_failed() and unsafe { Instant.now() }.secs_since(start) < 60.0, "the restart's saves didn't settle")
+        rig.wait_step()
+    }
+    rig.settle()
+    return rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+}
+
+// Has the server offer the pack: from the game's port, or where `elsewhere` from a listener of its own
+// at an address of its own.
+fn offered(rig: mut Rig, elsewhere: bool) {
+    if elsewhere {
+        let reserved = Net.new()!
+        let http = reserved.listen("127.0.0.1", 0)!
+        reserved.free()
+        rig.server.start_plugin_resource_pack(pack_settings("127.0.0.1:{http}", "http://127.0.0.1:{http}/packs/")!!)
+    } else {
+        rig.server.offer_plugin_assets()
+    }
+}
+
+impl Play {
+    // What each client was sent since it was last asked, on its game.
+    fn watch(mut self) {
+        self.rig.settle()
+        let display = self.rig.server.entity_type_for_test("minecraft:item_display")
+        for at in 0..self.games.len() {
+            let raw = self.rig.clients[at].play_bytes.take() ?? List<(i32, List<u8>)>()
+            self.rig.clients[at].play_bytes = some([])
+            for (id, body) in raw {
+                var r = Reader.new(body.copy())
+                if id == ClientboundResourcePackPush.id(State.Play) {
+                    let p = ClientboundResourcePackPush.read(mut r)!
+                    if p.url == SERVERS_OWN { continue }
+                    self.games[at].told += 1
+                    self.games[at].packs = self.games[at].packs.filter(|k| k.0 != p.pack)
+                    self.games[at].packs.push((p.pack, p.hash.copy()))
+                    self.games[at].last = some(p.pack)
+                } else if id == ClientboundResourcePackPop.id(State.Play) {
+                    let gone = ClientboundResourcePackPop.read(mut r)!.pack
+                    self.games[at].packs = self.games[at].packs.filter(|k| gone != none and gone != some(k.0))
+                } else if id == ClientboundAddEntity.id(State.Play) {
+                    let add = ClientboundAddEntity.read(mut r)!
+                    var kind = Reader.new(add.body.copy())
+                    _ = kind.uuid()!
+                    if kind.varint()! == display { self.games[at].displays.push(add.entity_id) }
+                } else if id == ClientboundRemoveEntities.id(State.Play) {
+                    let gone = ClientboundRemoveEntities.read(mut r)!.entity_ids
+                    self.games[at].displays = self.games[at].displays.filter(|k| not gone.contains(k))
+                } else if id == ClientboundLogin.id(State.Play) {
+                    self.games[at].displays.clear()
+                }
+            }
+        }
+    }
+
+    // Checks the packs each game was told to get since this was last asked, those it holds, and the
+    // displays it shows: Steve's, Alex's, Wes's and Pat's.
+    fn shows(mut self, what: str, want: str) {
+        self.rig.tick_n(5)
+        self.watch()
+        for at in 0..self.games.len() { assert(not self.rig.clients[at].closed, "{self.runtime}, {what}: {self.rig.clients[at].name} was cut off") }
+        var out = List<String>()
+        for g in mut self.games {
+            out.push("{g.told} {g.packs.len()} {g.displays.len()}")
+            g.told = 0
+        }
+        let got = out.join(", ")
+        assert(got == want, "{self.runtime}, {what}: {got}, not {want}")
+    }
+
+    // Has the client at `at` say `said` of the pack it was last told to get.
+    fn says(mut self, at: usize, said: ResourcePackAction, state: State = State.Play) {
+        self.watch()
+        let id = self.games[at].last ?? panic("{self.rig.clients[at].name} was never told to get a pack")
+        // The game lets go of one it couldn't get, or wasn't let.
+        if said.is_terminal() and said != ResourcePackAction.SuccessfullyLoaded { self.games[at].packs = self.games[at].packs.filter(|k| k.0 != id) }
+        self.answers(at, id, said, state)
+    }
+
+    fn answers(mut self, at: usize, pack: Uuid, said: ResourcePackAction, state: State) {
+        self.rig.send(at, packet(ServerboundResourcePack { pack: pack, action: said }, state))
+        self.rig.tick_n(3)
+        let problems = self.rig.server.take_logs().filter(|e| e.message.contains("Failed to handle packet"))
+        if not problems.is_empty() { panic("{self.rig.clients[at].name}'s answer: {problems[0].message}") }
+    }
+
+    // Has the client at `at`, which was asked to, configure again. Meanwhile it says `said` of the plugins'
+    // pack, and then `servers` of the one the server requires.
+    fn configures(mut self, at: usize, said: ResourcePackAction? = none, servers: ResourcePackAction? = none) {
+        self.rig.begin_reconfigure(at)
+        self.rig.tick_n(3)
+        if let action = said { self.says(at, action, State.Configuration) }
+        if let action = servers {
+            assert(not self.rig.clients[at].finished, "{self.rig.clients[at].name} was let in before it had the server's own pack")
+            self.answers(at, servers_own(), action, State.Configuration)
+        }
+        self.rig.until_finished(at)
+        if not self.rig.clients[at].closed { self.rig.finish_join(at) }
+    }
+
+    // The plugin's assets changed to the model `model` as the server runs.
+    fn reloaded(mut self, model: str) {
+        bundled(self.dir.copy(), self.built.copy(), self.runtime.copy(), some(model))
+        if let d = mut self.rig.server.driver.value {
+            let ReloadAsked.Readying(_) = d.host.ask_reload(some(["lamps"]), false) else panic("the reload isn't getting ready")
+        }
+        let start = unsafe { Instant.now() }
+        while self.rig.server.driver.value!.host.reloading() {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the reload didn't finish")
+            self.rig.tick()
+            self.rig.wait_step()
+        }
+        self.rig.tick_n(2)
+        let on = mut self.rig.server.driver.value else panic("no plugins")
+        let told = on.host.take_notices()
+        assert(told.any(|n| match n {
+            Notice.Reloaded(_, _, _, _, _) => true,
+            _ => false,
+        }), "{told}")
+    }
+
+    // Replays what the server recorded since it started: everyone is sent the same.
+    fn replayed(mut self) {
+        self.rig.settle()
+        _ = self.rig.server.take_logs()
+        let tape = self.rig.server.take_log()
+        let (host, vanilla) = loaded(self.boot, self.dir.copy(), self.runtime.copy(), true)
+        var again = open_server_on(vanilla, Link.replay(tape)!, join(self.dir.copy(), "replay"), true, false)
+        again.install_plugins(host)
+        assert(again.replay_adoption(), "the takeover wasn't replayed: {again.report().to_string()}")
+        again.offer_plugin_assets()
+        let report = again.replay_all()
+        assert(report.same() and report.compared > 0, "{self.runtime}: {report.to_string()}")
+        println("{self.runtime}: {report.to_string()}")
+        if let d = mut again.driver.value { d.host.shutdown() }
+    }
+
+    // A hot restart into a server that offers the pack as `offered` does, and `records` what it's handed.
+    // `changes` is what else changed, which with the registries the clients are told only as they configure.
+    // Where `requires`, the server has a pack of its own, and where `without`, it offers the plugins' to nobody.
+    // Where `older`, the server before is one that doesn't say what pack they have.
+    fn restarted(mut self, elsewhere: bool = false, changes: List<String> = [], records: bool = false, requires: bool = false, without: bool = false, older: bool = false) {
+        self.watch()
+        var said = handed_over(mut self.rig)
+        if older {
+            for p in mut said.players {
+                p.pack = none
+                p.pack_known = false
+            }
+        }
+        let blob = said.to_blob()
+        // The format comes after the blob's name.
+        let format = blob[1 + 15 + 3]
+        assert(format == if older { 13 } else { 14 }, "{self.runtime}: handed over in format {format}")
+        let Received.Handed(parsed) = from_blob(blob) else panic("the handoff doesn't read")
+        var handed = parsed
+        ended(mut self.rig)
+        var rig = served(self.boot, self.dir.copy(), self.runtime.copy(), self.rig.now, false, records, requires)
+        rig.server.continue_counts(handed)
+        for p in mut handed.players {
+            let (conn, socket) = rig.net.pair()!
+            p.socket = socket
+            rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy(), play_bytes: some([]) })
+        }
+        rig.server.stage_handed(handed.players, rig.now)
+        let start = unsafe { Instant.now() }
+        while not rig.server.staged_ready() {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "the players weren't staged")
+            rig.wait_step()
+        }
+        assert(rig.server.adopt_handed(rig.net, handed.players, changes, rig.now) == handed.players.len(), "the players weren't taken over")
+        rig.server.settle_carried_plugins()
+        if without { rig.server.offer_no_plugin_assets() } else { offered(mut rig, elsewhere) }
+        rig.settle()
+        self.rig = rig
+    }
+}
+
+fn kept(boot: VanillaBoot, runtime: String) {
+    let dir = temp_dir()!
+    let wasm = runtime == "wasm"
+    let more = join(dir.copy(), "more")
+    assert(build_plugin(dir.copy(), "lamps", String(LAMPS), "\"registries\"", wasm, "1.10"), "building the plugin needs calx")
+    assert(build_plugin(more.copy(), "lamps", LAMPS.replace("// more", MORE), "\"registries\"", wasm, "1.10"), "building the plugin needs calx")
+    let built = join(dir.copy(), "plugins")
+    bundled(dir.copy(), built.copy(), runtime.copy(), some("stone"))
+    var first = served(boot, dir.copy(), runtime.copy(), 0, true, false)
+    offered(mut first, false)
+    var play = Play { boot: boot.copy(), dir: dir.copy(), runtime: runtime.copy(), built: built, rig: first, games: [] }
+    for name in ["Steve", "Alex", "Wes", "Pat"] {
+        let at = play.rig.configure(name)
+        play.rig.clients[at].play_bytes = some([])
+        play.rig.finish_join(at)
+        play.games.push(Game {})
+    }
+    let (steve, alex, wes, pat) = (0usize, 1usize, 2usize, 3usize)
+    let (got, getting, unwanted, failed) = (ResourcePackAction.SuccessfullyLoaded, ResourcePackAction.Accepted, ResourcePackAction.Declined, ResourcePackAction.FailedDownload)
+    _ = answer(mut play.rig, "setblock 1 -59 1 lamps:lamp")
+    let made = answer(mut play.rig, "summon lamps:zone 2.0 -60 2.0")
+    assert(made.starts_with("Summoned"), made)
+    play.shows("as they join", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+
+    // Changed as the server runs, so the pack has an ID a new server wouldn't give it. Steve's game loads
+    // it, Alex's and Pat's are at it and Wes doesn't want it.
+    play.reloaded("dirt")
+    play.shows("after a reload", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.says(alex, getting)
+    play.says(wes, unwanted)
+    play.says(pat, getting)
+    play.shows("once Steve's game loaded it", "0 1 2, 0 1 0, 0 0 0, 0 1 0")
+
+    // The same pack at another address. Pat's game can't get it from the one it was told, so it's told the
+    // new one, once.
+    play.restarted(elsewhere: true)
+    play.shows("after a restart with the same pack", "0 1 2, 0 1 0, 0 0 0, 0 1 0")
+    play.says(alex, got)
+    play.says(pat, failed)
+    play.shows("once Alex's game loaded it and Pat's failed to", "0 1 2, 0 1 2, 0 0 0, 1 1 0")
+    play.says(pat, failed)
+    _ = answer(mut play.rig, "setblock 3 -59 1 lamps:lamp")
+    play.shows("with one more lamp, and Pat's failed again", "0 1 3, 0 1 3, 0 0 0, 0 0 0")
+
+    // Changed as this one runs: what they have goes, by the ID they have it by.
+    play.reloaded("gravel")
+    play.shows("after a reload on the new server", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+
+    // The same pack, and a block more, which everyone configures again for. Steve's game says it loaded
+    // before it knows of that, and Alex's as it configures.
+    play.built = join(more, "plugins")
+    play.rig.server.allow_registry_reload(true)
+    play.reloaded("gravel")
+    play.says(steve, got)
+    play.configures(steve)
+    play.configures(alex, some(got))
+    play.configures(wes)
+    play.configures(pat)
+    play.shows("after a reload with another block", "0 1 3, 0 1 3, 0 1 0, 0 1 0")
+
+    // Changed over the restart.
+    bundled(dir.copy(), play.built.copy(), play.runtime.copy(), some("sand"))
+    play.restarted(records: true)
+    play.shows("after a restart with another pack", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.says(wes, unwanted)
+    play.shows("once Steve's game loaded that one", "0 1 3, 0 1 0, 0 0 0, 0 1 0")
+    play.replayed()
+
+    // The same one, and each configures again. Pat's game says it failed before it knows of that, so it's
+    // told once more as it joins, and Alex's says it loaded as it configures.
+    play.restarted(changes: ["registries"], records: true)
+    play.says(pat, failed)
+    play.configures(steve)
+    play.configures(alex, some(got))
+    play.configures(wes)
+    play.configures(pat)
+    play.shows("after they configured again", "0 1 3, 0 1 3, 0 0 0, 1 1 0")
+    play.replayed()
+
+    // Gone over the restart, into a server that requires a pack of its own: what Pat's game says of the one
+    // it had isn't about that.
+    bundled(dir.copy(), play.built.copy(), play.runtime.copy(), none)
+    play.restarted(elsewhere: true, requires: true)
+    play.says(pat, unwanted)
+    play.shows("after a restart without a pack", "0 0 0, 0 0 0, 0 0 0, 0 0 0")
+
+    // There again after the next.
+    bundled(dir.copy(), play.built.copy(), play.runtime.copy(), some("sand"))
+    play.restarted()
+    play.shows("after a restart with a pack again", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.shows("once Steve's game loaded it again", "0 1 3, 0 1 0, 0 1 0, 0 1 0")
+
+    // The server's own pack changed, for which every pack a game has goes.
+    play.restarted(changes: ["resource pack"], requires: true)
+    play.shows("after a restart with another pack of the server's own", "1 1 0, 1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.shows("once Steve's game loaded it after that", "0 1 3, 0 1 0, 0 1 0, 0 1 0")
+
+    // Each configures again on a server that requires a pack of its own. Wes may turn the plugins' one down,
+    // which isn't that one, but Pat is thrown out for turning that one down.
+    play.restarted(changes: ["registries"], requires: true)
+    play.configures(steve, servers: some(got))
+    play.configures(alex, some(got), some(got))
+    play.configures(wes, some(unwanted), some(got))
+    play.configures(pat, servers: some(unwanted))
+    let out = play.rig.clients.filter(|c| c.closed).map(|c| c.name.copy())
+    assert(out == ["Pat"], "{play.runtime}: {out} thrown out for turning a pack down, not Pat alone")
+    _ = play.games.pop()
+    play.shows("after they configured again for a server with a pack of its own", "0 1 3, 0 1 3, 0 0 0")
+
+    // From a build that doesn't say what they have, they're taken to have the one at the same address, and
+    // the restart after sends it again, as this one can't say either.
+    play.restarted(older: true)
+    play.shows("after a restart from an older build", "0 1 0, 0 1 0, 0 0 0")
+    play.restarted()
+    play.shows("after the restart after that", "1 1 0, 1 1 0, 1 1 0")
+    play.says(steve, got)
+    play.shows("once Steve's game loaded it once more", "0 1 3, 0 1 0, 0 1 0")
+
+    // Nobody is offered it any more.
+    play.restarted(without: true)
+    play.shows("after a restart with the pack off", "0 0 0, 0 0 0, 0 0 0")
+
+    ended(mut play.rig)
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    // Net.pair is Unix-only, and so is a hot restart.
+    if os() == "windows" {
+        println("ok")
+        return
+    }
+    let boot = VanillaBoot.load()
+    let runtimes: List<str> = if has_wasm_ld() { ["native", "wasm"] } else { ["native"] }
+    for runtime in runtimes { kept(boot, String(runtime)) }
+    println("ok")
+}

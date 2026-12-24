@@ -1,0 +1,158 @@
+/// Whether two saved chunks are the same, and where they first aren't (CAL-2493).
+module render.compare
+
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import std.palette.{BitStorage}
+
+/// What's different between two chunks that aren't the same.
+pub enum Difference {
+    /// The first block that is, from the bottom up, then from the north and the west: where it is in
+    /// the chunk, and what each has there.
+    Block(i32, i32, i32, String, String)
+    /// The first biome that is, where every block is the same.
+    Biome(i32, i32, i32, String, String)
+    /// Where the blocks and biomes are the same, the names of what isn't in the chunk's NBT.
+    Parts(List<String>)
+}
+
+/// What's different between the chunks whose NBT is `first` and `now`, or none if nothing is. The
+/// order of a compound's keys, which means nothing, is left out of it, and so is how a palette's laid
+/// out.
+pub fn difference(first: List<u8>, now: List<u8>) -> Difference? {
+    if first == now {
+        return none
+    }
+    let a = root(first)
+    let b = root(now)
+    let was = layers(a)
+    let is = layers(b)
+    for (key, across) in [("block_states", 16), ("biomes", 4)] {
+        for (y, before) in was {
+            for (other, after) in is {
+                if other != y {
+                    continue
+                }
+                if let (i, from, to) = first_change(container(before, key, across), container(after, key, across), across) {
+                    let each = 16 / across
+                    let at = (i % across * each, y * 16 + i / (across * across) * each, i / across % across * each)
+                    return some(if key == "biomes" { Difference.Biome(at.0, at.1, at.2, from, to) } else { Difference.Block(at.0, at.1, at.2, from, to) })
+                }
+            }
+        }
+    }
+    var parts = List<String>()
+    for (key, value) in a {
+        let same = if let other = b.find(key) { value == other or (key == "sections" and alike(was, is)) } else { false }
+        if not same {
+            parts.push(key.copy())
+        }
+    }
+    for (key, _) in b {
+        if not a.contains(key) {
+            parts.push(key.copy())
+        }
+    }
+    if parts.is_empty() {
+        return none
+    }
+    parts.sort()
+    return some(Difference.Parts(parts))
+}
+
+fn root(bytes: List<u8>) -> JavaHashMap<String, Tag> {
+    var at: usize = 0
+    var accounter = Accounter.unlimited()
+    return match read_unnamed(bytes, mut at, mut accounter) {
+        ok(Tag.Compound(m)) => m,
+        _ => JavaHashMap<String, Tag>(),
+    }
+}
+
+// The chunk's sections, each with its height in sections, from the bottom up.
+fn layers(chunk: JavaHashMap<String, Tag>) -> List<(i32, JavaHashMap<String, Tag>)> {
+    var out = List<(i32, JavaHashMap<String, Tag>)>()
+    let saved = chunk.find("sections") else return out
+    let Tag.List(items) = saved else return out
+    for item in items {
+        if let Tag.Compound(m) = item {
+            let y = if let t = m.find("Y") { i32(t.byte_value() ?? 0) } else { 0 }
+            out.push((y, m.copy()))
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    return out
+}
+
+// Whether two chunks' sections, whose blocks and biomes are the same, are the same in the rest.
+fn alike(was: List<(i32, JavaHashMap<String, Tag>)>, is: List<(i32, JavaHashMap<String, Tag>)>) -> bool {
+    if was.len() != is.len() {
+        return false
+    }
+    for i in 0..was.len() {
+        let (y, before) = was[i]
+        let (other, after) = is[i]
+        if y != other or before.len() != after.len() {
+            return false
+        }
+        for (key, value) in before {
+            let there = after.find(key) else return false
+            if key != "block_states" and key != "biomes" and value != there {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// The first place, of the `across` × `across` × `across` in a section, where `before` and `after`
+// don't have the same, and what each has there.
+fn first_change(before: Container, after: Container, across: i32) -> (i32, String, String)? {
+    for i in 0..across * across * across {
+        let a = before.at(i)
+        let b = after.at(i)
+        if a != b {
+            return some((i, a.copy(), b.copy()))
+        }
+    }
+    return none
+}
+
+struct Container {
+    names: List<String>
+    which: BitStorage?
+}
+
+impl Container {
+    fn at(self, i: i32) -> String {
+        let n = if let bits = self.which { usize(bits.get(usize.wrap(i))) } else { 0usize }
+        return if n < self.names.len() { self.names[n].copy() } else { String("?") }
+    }
+}
+
+// What the section has under `key`, its blocks or its biomes.
+fn container(section: JavaHashMap<String, Tag>, key: str, across: i32) -> Container {
+    var out = Container { names: List<String>(), which: none }
+    let tag = section.find(key) else return out
+    let Tag.Compound(fields) = tag else return out
+    let palette = fields.find("palette") else return out
+    let Tag.List(entries) = palette else return out
+    for e in entries {
+        out.names.push(match e {
+            Tag.Str(s) => s.copy(),
+            other => other.to_snbt(),
+        })
+    }
+    if out.names.len() < 2 {
+        return out
+    }
+    var bits = if across == 16 { 4 } else { 1 }
+    while (1usize << usize.wrap(bits)) < out.names.len() {
+        bits += 1
+    }
+    let data = fields.find("data") else return out
+    let Tag.LongArray(longs) = data else return out
+    if let ok(which) = BitStorage.from_longs(bits, usize.wrap(across * across * across), longs.copy()) {
+        out.which = some(which)
+    }
+    return out
+}
