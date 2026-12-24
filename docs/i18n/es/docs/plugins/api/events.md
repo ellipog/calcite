@@ -438,6 +438,9 @@ Un jugador o una criatura está a punto de recibir daño. Si lo cancelas, es com
 | `amount` | `f32` | sí | El daño antes del escudo y la armadura. Durante el enfriamiento de daño es solo lo que supera al golpe anterior. Finito y como mínimo 0. |
 | `knockback` | `f64` | sí | La intensidad del empujón que acompaña al daño. Finita y como mínimo 0. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Lo envían los servidores desde la 1.21. Opcional. |
+| `guards` | `nbt` | no | Lo que lo protege, cada parte un double, que falta si no hace nada. Lo que aún se quitará de `amount`, en este orden: `shield`, la parte que para un escudo levantado; `armor` y `toughness`, sus puntos; `resistance` y `enchantments`, la parte que quita cada uno; y `absorption`, sus puntos. Lo que `amount` ya incluye: `last`, lo que cubre el golpe anterior; `cold`, cuánto más daño le hace el frío; y `hat`, la parte que quita su casco. Añadido en Calcite 1.21. Opcional. |
+| `final` | `f32` | sí | No se envía nunca. Indícalo para que se quite exactamente esa cantidad, lo proteja lo que lo proteja, aunque la absorción toma antes su parte. Finito y como mínimo 0. Añadido en Calcite 1.21. Opcional. |
+| `critical` | `bool` | no | Si es el golpe crítico de un jugador. Añadido en Calcite 1.21. Opcional. |
 
 ## entity_death
 
@@ -1790,7 +1793,7 @@ Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evi
 | `face` | [`enum:Face`](types.md#face) | no | La cara de ese bloque. Opcional. |
 | `lingering` | `bool` | no | Si es una poción persistente. |
 | `targets` | [`list:handle:entity`](README.md#handles) | sí | Quienes reciben sus efectos, si los tiene: criaturas y jugadores cercanos. Un manejador puede añadir otros del mismo mundo. Vacía para una poción persistente. |
-| `strengths` | `nbt` | sí | Una lista de números decimales, uno por cada uno de `targets`: con qué fuerza les llega, hasta 1. Los que tienen 0 no reciben nada. |
+| `strengths` | `list:f64` | sí | Una lista de números decimales, uno por cada uno de `targets`: con qué fuerza les llega, hasta 1. Los que tienen 0 no reciben nada. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | sí | A quienes daña su agua. Un manejador puede quitar algunos y añadir otras criaturas. Opcional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | sí | Quienes arden y su agua apaga. Opcional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | sí | Los ajolotes a los que su agua da aire. Opcional. |

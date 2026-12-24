@@ -162,7 +162,7 @@ import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
-import world.living.{use_duration, BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HEARS_KNOCKBACK, HIT_FULL, HIT_IGNORE, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
+import world.living.{use_duration, BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_HEAL, HEARS_KNOCKBACK, HIT_FULL, HIT_IGNORE, HitLeft, HURT_PUSH, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import plugin.text.{markup as rank_text}
@@ -4099,9 +4099,9 @@ impl CombatCalls for CombatCaller {
         return answer
     }
 
-    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
+    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft? {
         var turn = unsafe { turn_at(self.at) }
-        var left: (f32, f64)? = some((amount, push))
+        var left: HitLeft? = some(HitLeft { deals: amount, push: push })
         if let frame = turn.value.combat.copy() {
             var fields = JavaHashMap<String, Tag>()
             fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(victim.id))))
@@ -4112,6 +4112,8 @@ impl CombatCalls for CombatCaller {
             note_direct(mut fields, d.direct, d.cause)
             fields.insert(String("amount"), Tag.Float(amount))
             fields.insert(String("knockback"), Tag.Double(push))
+            fields.insert(String("guards"), guards.copy())
+            if d.critical { fields.insert(String("critical"), Tag.Byte(1i8)) }
             if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_DAMAGE, fields, attacker) { left = hurt_left(outcome, amount, push) }
         }
         unsafe { _ = turn.into_ptr() }
@@ -4134,6 +4136,16 @@ impl CombatCalls for CombatCaller {
 fn knocked_to(k: Knock, was: (f64, f64, f64), on_ground: bool, answer: (f64, f64, f64)?) -> (f64, f64, f64) {
     let to = knock_motion(k, was.0, was.1, was.2, on_ground) else return was
     return answer ?? to
+}
+
+// What a player blocks a hit with: the stack, its `blocks_attacks`, the `damage_reductions` of that, how
+// far the hit comes from where they face, and whether something living dealt it itself.
+struct ShieldUp {
+    stack: Tag
+    blocks: JavaHashMap<String, Tag>
+    reductions: List<JavaHashMap<String, Tag>>
+    angle: f64
+    by_living: bool
 }
 
 // What a push is told as, `entity_knockback`'s `why`, by its kind, a `KNOCK_*`.
@@ -4217,12 +4229,13 @@ fn heal_left(outcome: EventOutcome, amount: f32) -> f32? {
 
 // What the handlers of an `entity_damage` left of the `amount` and the push `push` they were asked
 // about: none where one cancelled it (CAL-2822).
-fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
+fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> HitLeft? {
     if outcome.cancelled { return none }
-    var (left, pushed) = (amount, push)
-    if let Tag.Float(a) = outcome.field("amount") ?? Tag.End { left = a }
-    if let Tag.Double(p) = outcome.field("knockback") ?? Tag.End { pushed = p }
-    return some((left, pushed))
+    var left = HitLeft { deals: amount, push: push }
+    if let Tag.Float(a) = outcome.field("amount") ?? Tag.End { left.deals = a }
+    if let Tag.Double(p) = outcome.field("knockback") ?? Tag.End { left.push = p }
+    if let Tag.Float(t) = outcome.field("final") ?? Tag.End { left.taken = some(t) }
+    return some(left)
 }
 
 // The region event `event` of `victim`, the mob at the address `mob`, 0 where it isn't known,
@@ -127146,6 +127159,7 @@ impl Network {
                 crit = answer.critical
             }
         }
+        source.critical = crit
         return some(Struck { hurt: false, dies: false, full: full, knockback_attack: knockback_attack, sweep: sweep, crit: crit, target: body.id, per: none, old_health: old_health, base: base, strength: strength, source: source, enchanted: enchanted, magic: magic, armored: armored })
     }
 
@@ -161801,13 +161815,15 @@ impl Network {
         // Plugins' `entity_damage`, before anything of the hit is done: cancelled, it never came
         // (CAL-2822).
         var pushed: f64? = none
+        var fixed = source.fixed
         if asks {
-            let (left, push) = self.player_hurt_left(mut con, lf, source, damage, striker) else {
+            let (left, push, taken) = self.player_hurt_left(mut con, lf, source, damage, striker) else {
                 self.hit_cancelled = true
                 return false
             }
             damage = left
             pushed = push
+            fixed = taken ?? fixed
             self.shoulders_off_lent(mut con, lf)
             if not self.consuming {
                 self.give_kept_stacks(mut con)
@@ -161869,13 +161885,13 @@ impl Network {
                 return false
             }
             let more = damage - con.player.last_hurt
-            self.actually_hurt(mut con, lf.damage, source, if left == dealt { more } else { more.max(0.0f32) }, blame)
+            self.actually_hurt(mut con, lf.damage, source, if left == dealt { more } else { more.max(0.0f32) }, fixed, blame)
             con.player.last_hurt = came
             whole = false
         } else {
             con.player.last_hurt = came
             con.player.damage_cooldown = cooled.1
-            self.actually_hurt(mut con, lf.damage, source, damage, blame)
+            self.actually_hurt(mut con, lf.damage, source, damage, fixed, blame)
             // `hurtDuration` and `hurtTime`, 10 (CAL-1135).
             con.player.hurt_time = 10
         }
@@ -162038,18 +162054,19 @@ impl Network {
     // where they changed that; none where one cancelled it. They're asked about what it would deal
     // unblocked and before armor, only what's past the last hit where that one's cooldown has yet to
     // end; and not at all about a hit the cooldown would come to nothing, unless a `combat` claim
-    // decides that.
-    fn player_hurt_left(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32, striker: Striker?) -> (f32, f64?)? {
+    // decides that. Last what they'd have it take in the end, whatever protects them (CAL-2835).
+    fn player_hurt_left(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32, striker: Striker?) -> (f32, f64?, f32?)? {
         let hit = self.unblocked(con, lf, source.kind, damage)
         let (rule, _) = cooldown_rule(hit, con.player.last_hurt, con.player.damage_cooldown, lf.damage.is(source.kind, BYPASSES_COOLDOWN), con.player.most_unhurt)
         let claimed = self.player_chain(con.player.dim, COMBAT_COOLDOWN) != none
-        if rule == HIT_IGNORE and not claimed { return some((damage, none)) }
+        if rule == HIT_IGNORE and not claimed { return some((damage, none, none)) }
         let full = rule == HIT_FULL or claimed
         let amount = if full { hit } else { hit - con.player.last_hurt }
         let push = if full and not lf.damage.is(source.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
         let entity = player_handle(mut con.player, mut self.plugin_entities)
         let attacker = self.attacker_handle(mut con, source, striker)
-        if not self.lend_player(con) { return some((damage, none)) }
+        let guards = self.player_guards(con, lf, source, damage, amount, if full { none } else { some(con.player.last_hurt) })
+        if not self.lend_player(con) { return some((damage, none, none)) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
         fields.insert(String("source"), Tag.Long(i64.wrap(entry_handle(REGISTRY_DAMAGE_TYPE, u32.wrap(source.kind)).raw)))
@@ -162057,16 +162074,38 @@ impl Network {
         note_direct(mut fields, source.direct, source.cause)
         fields.insert(String("amount"), Tag.Float(amount))
         fields.insert(String("knockback"), Tag.Double(push))
+        fields.insert(String("guards"), Tag.Compound(guards))
+        if source.critical { fields.insert(String("critical"), Tag.Byte(1i8)) }
         let queued = self.levels[con.player.dim].queue.len()
         let outcome = self.slot_event(con.conn.slot(), EVENT_ENTITY_DAMAGE, fields, striker: striker)
         self.take_lent(mut con, true)
         // Behind what plugins asked for of the projectile's hit it's part of, where that waits.
         self.after_hit(con.player.dim, queued)
-        let (left, pushed) = hurt_left(outcome, amount, push) else return none
+        let left = hurt_left(outcome, amount, push) else return none
         // The hit that would deal what they left, unblocked.
         let before = if full { 0.0f32 } else { con.player.last_hurt }
-        let goes_on = if left == amount { damage } else { (before + left) / self.unblocked(con, lf, source.kind, 1.0f32) }
-        return some((goes_on, if pushed == push { none } else { some(pushed) }))
+        let goes_on = if left.deals == amount { damage } else { (before + left.deals) / self.unblocked(con, lf, source.kind, 1.0f32) }
+        return some((goes_on, if left.push == push { none } else { some(left.push) }, left.taken))
+    }
+
+    // What protects the player `con` from the hit of `damage` by `source`, that's to deal them `amount`
+    // before their shield and armor, only what's past `last`, their last hit, where that's given: the
+    // `guards` of an `entity_damage` (CAL-2835).
+    fn player_guards(mut self, con: Connection, lf: LivingFacts, source: Damage, damage: f32, amount: f32, last: f32?) -> JavaHashMap<String, Tag> {
+        var worn = player_worn(con)
+        worn.cooldown = 0
+        if lf.damage.is(source.kind, IS_FREEZING) {
+            if let pk = self.entity_type_id(String("minecraft:player")) { worn.cold = lf.freeze_hurts_extra.contains(pk) }
+        }
+        var guards = damage_parts(lf.damage, source.kind, amount, worn) ?? JavaHashMap<String, Tag>()
+        if let l = last { guards.insert(String("last"), Tag.Double(f64(l))) }
+        if damage > 0.0f32 {
+            if let up = self.shield_up(con, source) {
+                let part = f64(self.shield_takes(up, source.kind, damage)) / f64(damage)
+                if part > 0.0 { guards.insert(String("shield"), Tag.Double(part.min(1.0))) }
+            }
+        }
+        return guards
     }
 
     // The `PLAYER_HURT_ENTITY` of the player of the UUID `who`, whose projectile `projectile` hurt
@@ -170303,7 +170342,7 @@ impl Network {
     // dealt it, `blame` (D442). Resistance takes a fifth of it a level first, unless it bypasses
     // resistance (D514). What resistance took, what absorption took and what's taken off their
     // health are counted, `DAMAGE_RESISTED`, `DAMAGE_ABSORBED` and `DAMAGE_TAKEN` (CAL-164).
-    fn actually_hurt(mut self, con: mut Connection, types: DamageTypes, source: Damage, damage: f32, blame: Blame) {
+    fn actually_hurt(mut self, con: mut Connection, types: DamageTypes, source: Damage, damage: f32, fixed: f32?, blame: Blame) {
         let kind = source.kind
         if self.spares(con, types, source) {
             return
@@ -170364,8 +170403,8 @@ impl Network {
                 }
             }
         }
-        // What a plugin made of it in the end (CAL-2835).
-        if let fixed = source.fixed { dealt = fixed }
+        // What a plugin made of it in the end, `fixed` (CAL-2835).
+        if let in_the_end = fixed { dealt = in_the_end }
         let (max_health, max_absorption) = player_maxes(con.player.attributes)
         let absorption = con.player.entity_data.float(ABSORPTION)
         let original = dealt
@@ -170454,6 +170493,60 @@ impl Network {
         return self.shield_block(mut con, lf, source, damage, event)
     }
 
+    // What the player `con` blocks the hit of `source` with (CAL-214), or none where they don't, as
+    // `shield_block` says it: nothing in use or not for long enough, a type that passes it by, or an
+    // arrow that pierces.
+    fn shield_up(mut self, con: Connection, source: Damage) -> ShieldUp? {
+        if not using_item(con) { return none }
+        let stack = con.player.use_item.copy() else return none
+        let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return none
+        let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
+        if con.player.use_duration - con.player.use_remaining < round_float(delay * 20.0f32) { return none }
+        if c.contains("bypassed_by") and self.damage_set_has(c["bypassed_by"], source.kind) { return none }
+        let (pierces, by_living) = if let piercing = source.arrow_piercing { (piercing, false) } else { self.direct_marks(con.player.dim, source.direct) }
+        if pierces { return none }
+        var angle = f64(3.1415927f32)
+        if let (sx, _, sz) = source.at {
+            let (vx, _, vz) = view_vector(0.0f32, con.player.y_head_rot)
+            let (tx, tz) = (sx - con.player.x, sz - con.player.z)
+            let length = (tx * tx + tz * tz).sqrt()
+            let (nx, nz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (tx / length, tz / length) }
+            angle = strict_acos(nx * vx + nz * vz)
+        }
+        var reductions = List<JavaHashMap<String, Tag>>()
+        if c.contains("damage_reductions") {
+            if let Tag.List(list) = c["damage_reductions"] {
+                for r in list {
+                    if let Tag.Compound(m) = r { reductions.push(m.copy()) }
+                }
+            }
+        } else {
+            var plain = JavaHashMap<String, Tag>()
+            plain.insert(String("base"), Tag.Float(0.0f32))
+            plain.insert(String("factor"), Tag.Float(1.0f32))
+            reductions.push(plain)
+        }
+        return some(ShieldUp { stack: stack, blocks: c.copy(), reductions: reductions, angle: angle, by_living: by_living })
+    }
+
+    // How much of a hit of `damage`, more than 0, of the type `kind` what's `up` takes.
+    fn shield_takes(self, up: ShieldUp, kind: i32, damage: f32) -> f32 {
+        var warded = 0.0f32
+        for r in up.reductions {
+            let widest = if r.contains("horizontal_blocking_angle") { r["horizontal_blocking_angle"].number_float() ?? 90.0f32 } else { 90.0f32 }
+            if up.angle > f64(0.017453292f32 * widest) {
+                continue
+            }
+            if r.contains("type") and not self.damage_set_has(r["type"], kind) {
+                continue
+            }
+            let base = if r.contains("base") { r["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
+            let factor = if r.contains("factor") { r["factor"].number_float() ?? 0.0f32 } else { 0.0f32 }
+            warded = warded + (base + factor * damage).max(0.0f32).min(damage)
+        }
+        return warded.max(0.0f32).min(damage)
+    }
+
     // `LivingEntity.applyItemBlocking` of `damage` of `source` by what the player uses
     // (CAL-214), with the living facts `lf`: none where it's none or they aren't blocking,
     // `getItemBlockingWith`, its `blocks_attacks` begun once it's been used its
@@ -170473,80 +170566,14 @@ impl Network {
     // so far is its use's ticks, `getUseDuration`, less those left (CAL-1068). What it took,
     // and whether the wear used up what they block with.
     fn shield_block(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32, event: str) -> (bool, f32, bool) {
-        if not using_item(con) {
-            return (false, 0.0f32, false)
-        }
-        let stack = con.player.use_item.copy() else return (false, 0.0f32, false)
-        let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return (false, 0.0f32, false)
-        let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
-        if con.player.use_duration - con.player.use_remaining < round_float(delay * 20.0f32) {
-            return (false, 0.0f32, false)
+        let up = self.shield_up(con, source) else return (false, 0.0f32, false)
+        if damage <= 0.0f32 {
+            return (source.zero_damage_knockback and self.shield_takes(up, source.kind, 1.0f32) > 0.0f32, 0.0f32, false)
         }
         let d = con.player.dim
-        if c.contains("bypassed_by") and self.damage_set_has(c["bypassed_by"], source.kind) {
-            return (false, 0.0f32, false)
-        }
-        let (pierces, direct_living) = if let piercing = source.arrow_piercing { (piercing, false) } else { self.direct_marks(d, source.direct) }
-        if pierces {
-            return (false, 0.0f32, false)
-        }
-        var angle = f64(3.1415927f32)
-        if let (sx, _, sz) = source.at {
-            let (vx, _, vz) = view_vector(0.0f32, con.player.y_head_rot)
-            let (tx, tz) = (sx - con.player.x, sz - con.player.z)
-            let length = (tx * tx + tz * tz).sqrt()
-            let (nx, nz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (tx / length, tz / length) }
-            angle = strict_acos(nx * vx + nz * vz)
-        }
-        var reductions = List<JavaHashMap<String, Tag>>()
-        if c.contains("damage_reductions") {
-            if let Tag.List(list) = c["damage_reductions"] {
-                for r in list {
-                    if let Tag.Compound(m) = r {
-                        reductions.push(m.copy())
-                    }
-                }
-            }
-        } else {
-            var plain = JavaHashMap<String, Tag>()
-            plain.insert(String("base"), Tag.Float(0.0f32))
-            plain.insert(String("factor"), Tag.Float(1.0f32))
-            reductions.push(plain)
-        }
-        if damage <= 0.0f32 {
-            if not source.zero_damage_knockback {
-                return (false, 0.0f32, false)
-            }
-            var zero_warded = 0.0f32
-            for r in reductions {
-                let widest = if r.contains("horizontal_blocking_angle") { r["horizontal_blocking_angle"].number_float() ?? 90.0f32 } else { 90.0f32 }
-                if angle > f64(0.017453292f32 * widest) {
-                    continue
-                }
-                if r.contains("type") and not self.damage_set_has(r["type"], source.kind) {
-                    continue
-                }
-                let base = if r.contains("base") { r["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
-                let factor = if r.contains("factor") { r["factor"].number_float() ?? 0.0f32 } else { 0.0f32 }
-                zero_warded = zero_warded + (base + factor * 1.0f32).max(0.0f32).min(1.0f32)
-            }
-            return (zero_warded > 0.0f32, 0.0f32, false)
-        }
-        var warded = 0.0f32
-        for r in reductions {
-            let widest = if r.contains("horizontal_blocking_angle") { r["horizontal_blocking_angle"].number_float() ?? 90.0f32 } else { 90.0f32 }
-            if angle > f64(0.017453292f32 * widest) {
-                continue
-            }
-            if r.contains("type") and not self.damage_set_has(r["type"], source.kind) {
-                continue
-            }
-            let base = if r.contains("base") { r["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
-            let factor = if r.contains("factor") { r["factor"].number_float() ?? 0.0f32 } else { 0.0f32 }
-            warded = warded + (base + factor * damage).max(0.0f32).min(damage)
-        }
+        let (stack, c, direct_living) = (up.stack.copy(), up.blocks.copy(), up.by_living)
+        let warded = self.shield_takes(up, source.kind, damage)
         let blocked = warded > 0.0f32
-        warded = warded.max(0.0f32).min(damage)
         // `hurtBlockingItem`.
         if let Tag.Compound(s) = stack.copy() {
             if s.contains("id") {
@@ -170601,82 +170628,16 @@ impl Network {
     }
 
     fn shield_block_claimed(mut self, con: mut Connection, lf: LivingFacts, source: Damage, damage: f32, event: str) -> (bool, f32, bool) {
-        if not using_item(con) {
-            return (false, 0.0f32, false)
-        }
-        let stack = con.player.use_item.copy() else return (false, 0.0f32, false)
-        let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return (false, 0.0f32, false)
-        let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
-        if con.player.use_duration - con.player.use_remaining < round_float(delay * 20.0f32) {
-            return (false, 0.0f32, false)
+        let up = self.shield_up(con, source) else return (false, 0.0f32, false)
+        if damage <= 0.0f32 {
+            return (source.zero_damage_knockback and self.shield_takes(up, source.kind, 1.0f32) > 0.0f32, 0.0f32, false)
         }
         let d = con.player.dim
-        if c.contains("bypassed_by") and self.damage_set_has(c["bypassed_by"], source.kind) {
-            return (false, 0.0f32, false)
-        }
-        let (pierces, direct_living) = if let piercing = source.arrow_piercing { (piercing, false) } else { self.direct_marks(d, source.direct) }
-        if pierces {
-            return (false, 0.0f32, false)
-        }
-        var angle = f64(3.1415927f32)
-        if let (sx, _, sz) = source.at {
-            let (vx, _, vz) = view_vector(0.0f32, con.player.y_head_rot)
-            let (tx, tz) = (sx - con.player.x, sz - con.player.z)
-            let length = (tx * tx + tz * tz).sqrt()
-            let (nx, nz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (tx / length, tz / length) }
-            angle = strict_acos(nx * vx + nz * vz)
-        }
-        var reductions = List<JavaHashMap<String, Tag>>()
-        if c.contains("damage_reductions") {
-            if let Tag.List(list) = c["damage_reductions"] {
-                for r in list {
-                    if let Tag.Compound(m) = r {
-                        reductions.push(m.copy())
-                    }
-                }
-            }
-        } else {
-            var plain = JavaHashMap<String, Tag>()
-            plain.insert(String("base"), Tag.Float(0.0f32))
-            plain.insert(String("factor"), Tag.Float(1.0f32))
-            reductions.push(plain)
-        }
-        if damage <= 0.0f32 {
-            if not source.zero_damage_knockback {
-                return (false, 0.0f32, false)
-            }
-            var zero_warded = 0.0f32
-            for r in reductions {
-                let widest = if r.contains("horizontal_blocking_angle") { r["horizontal_blocking_angle"].number_float() ?? 90.0f32 } else { 90.0f32 }
-                if angle > f64(0.017453292f32 * widest) {
-                    continue
-                }
-                if r.contains("type") and not self.damage_set_has(r["type"], source.kind) {
-                    continue
-                }
-                let base = if r.contains("base") { r["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
-                let factor = if r.contains("factor") { r["factor"].number_float() ?? 0.0f32 } else { 0.0f32 }
-                zero_warded = zero_warded + (base + factor * 1.0f32).max(0.0f32).min(1.0f32)
-            }
-            return (zero_warded > 0.0f32, 0.0f32, false)
-        }
-        var warded = 0.0f32
-        for r in reductions {
-            let widest = if r.contains("horizontal_blocking_angle") { r["horizontal_blocking_angle"].number_float() ?? 90.0f32 } else { 90.0f32 }
-            if angle > f64(0.017453292f32 * widest) {
-                continue
-            }
-            if r.contains("type") and not self.damage_set_has(r["type"], source.kind) {
-                continue
-            }
-            let base = if r.contains("base") { r["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
-            let factor = if r.contains("factor") { r["factor"].number_float() ?? 0.0f32 } else { 0.0f32 }
-            warded = warded + (base + factor * damage).max(0.0f32).min(damage)
-        }
+        let (stack, c, direct_living) = (up.stack.copy(), up.blocks.copy(), up.by_living)
+        var warded = self.shield_takes(up, source.kind, damage)
         var blocked = warded > 0.0f32
-        warded = warded.max(0.0f32).min(damage)
         var disable: f32? = none
-        if let (blocked_amount, seconds) = self.route_shield(mut con, source, damage, angle, reductions, warded, direct_living, lf.damage) {
+        if let (blocked_amount, seconds) = self.route_shield(mut con, source, damage, up.angle, up.reductions, warded, direct_living, lf.damage) {
             warded = blocked_amount
             blocked = warded > 0.0f32
             disable = some(seconds)

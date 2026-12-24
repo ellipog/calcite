@@ -438,6 +438,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
 | `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。1.21 以降のホストが送ります。 省略できます。 |
+| `guards` | `nbt` | いいえ | それを守るもの。それぞれ double で、何もしないものは含まれません。これから `amount` から引かれるもの（この順）：構えた盾が防ぐ割合の `shield`、防具の値の `armor` と `toughness`、それぞれが引く割合の `resistance` と `enchantments`、衝撃吸収の値の `absorption`。`amount` にすでに含まれるもの：前回の攻撃が覆う分の `last`、寒さで増える倍率の `cold`、ヘルメットが引く割合の `hat`。Calcite 1.21 で追加。 省略できます。 |
+| `final` | `f32` | はい | 送られることはありません。設定すると、何に守られていてもちょうどその量が減ります。ただし、衝撃吸収は先にその分を引きます。0 以上の有限の値。Calcite 1.21 で追加。 省略できます。 |
+| `critical` | `bool` | いいえ | プレイヤーのクリティカルヒットかどうか。Calcite 1.21 で追加。 省略できます。 |
 
 ## entity_death
 
@@ -1790,7 +1793,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | そのブロックの面。 省略できます。 |
 | `lingering` | `bool` | いいえ | 残留ポーションかどうか。 |
 | `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果があれば、それを受けるもの。近くのモブとプレイヤーです。同じワールドのほかのものをハンドラーで加えられます。残留ポーションでは空です。 |
-| `strengths` | `nbt` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
+| `strengths` | `list:f64` | はい | `targets` のそれぞれに 1 つずつ対応する小数のリスト。どれだけ強く届くかを 1 までで表します。0 のものには何も起こりません。 |
 | `hurt` | [`list:handle:entity`](README.md#handles) | はい | 水でダメージを受けるもの。ハンドラーで外したり、ほかのモブを加えたりできます。 省略できます。 |
 | `put_out` | [`list:handle:entity`](README.md#handles) | はい | 燃えていて、水で火が消えるもの。 省略できます。 |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | はい | 水で空気が回復するウーパールーパー。 省略できます。 |

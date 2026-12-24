@@ -55,7 +55,7 @@ import world.consume_effects.{ConsumeEffect, ConsumeSound, death_effects}
 import world.digging.{java_int, shrunk, value_effect}
 import registry.builtin.{builtin_entries}
 import world.effects.{ABSORBS, ABSORPTION, ActiveEffect, CONDUIT_POWER, FREEZES, FREEZING, HASTE, MINING_FATIGUE, DOLPHINS_GRACE, EffectFacts, GLOWING, HARMS_NOW, HEALS, HEALS_NOW, INFESTED, INVISIBILITY, JUMP_BOOST, LEVITATION, MAGIC_HURT, NO_HURT, OOZING, POISON, POISONS, REGENERATION, RESISTANCE, SLOW_FALLING, WEAKNESS, WEAVING, WIND_CHARGED, WITHER, WITHERS, WITHER_HURT, effect_facts, effect_names, jump_boost_power}
-import world.damage_worn.{Worn}
+import world.damage_worn.{Worn, damage_parts}
 import world.damage.{Aim, DAMAGES_HELMET, ALWAYS_KILLS_ARMOR_STANDS, BURNS_ARMOR_STANDS, BYPASSES_ARMOR, BYPASSES_WOLF_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, CAN_BREAK_ARMOR_STAND, Damage, DamageTypes, IGNITES_ARMOR_STANDS, IS_EXPLOSION, IS_FALL, IS_FIRE, IS_FREEZING, NO_ANGER, NO_IMPACT, NO_KNOCKBACK, WITCH_RESISTANT_TO}
 import world.experience_orb.{Follower}
 import world.entity_data.{AIR_SUPPLY, ARROW_COUNT, STINGER_COUNT, ARMS_FLAG, LIVING_FLAGS, BODY_POSE, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, DYING, EFFECT_AMBIENCE, EFFECT_PARTICLES, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HEAD_POSE, HEALTH, INVISIBLE_FLAG, LEFT_ARM_POSE, LEFT_LEG_POSE, MARKER_FLAG, NO_BASE_PLATE_FLAG, NO_GRAVITY, ON_FIRE_FLAG, POSE_ID, RIGHT_ARM_POSE, RIGHT_LEG_POSE, SHARED_FLAGS, SILENT, SLEEPING, SLEEPING_POS, SMALL_FLAG, STAND_FLAGS, SWIMMING_FLAG, TICKS_FROZEN, Value, armor_stand_data}
@@ -3295,8 +3295,13 @@ impl Living {
         let full = rule == HIT_FULL
         let deals = if full { damage } else { damage - self.last_hurt }
         let push = if full and not types.is(d.kind, NO_KNOCKBACK) { HURT_PUSH } else { 0.0 }
-        let (left, pushed) = blocks.ask_hurt(mob, self.victim(), d, deals, push) else return none
-        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left, push: pushed })
+        // What protects it, for them to work out what's taken in the end; the cooldown is `rule`'s.
+        var worn = self.worn_against(types.is(d.kind, IS_FREEZING) and lf.freeze_hurts_extra.contains(self.kind))
+        worn.cooldown = 0
+        var guards = damage_parts(types, d.kind, deals, worn) ?? JavaHashMap<String, Tag>()
+        if not full { guards.insert(String("last"), Tag.Double(f64(self.last_hurt))) }
+        let left = blocks.ask_hurt(mob, self.victim(), d, deals, push, Tag.Compound(guards)) else return none
+        return some(AskedHit { damage: damage, rule: rule, cooldown: cooldown, deals: left.deals, push: left.push, taken: left.taken })
     }
 
     pub fn hurt_server<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, now: i64, fire_resistant: bool, fire_immune: bool, ward: Ward, blocks: B, random: mut R, sounds: mut List<EntitySound>, missing: mut List<String>, asked: AskedHit? = none, mob: u64 = 0) -> Hurt {
@@ -3326,7 +3331,8 @@ impl Living {
         if out.full {
             self.damage_cooldown = hit.1
         }
-        let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, deals, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
+        let fixed = (if let a = asked { a.taken } else { none }) ?? d.fixed
+        let (resisted, absorbed, ran) = self.actually_hurt(lf, types, d, deals, fixed, fire_immune, ward, blocks, mut random, sounds.len(), mut missing)
         out.resisted = resisted
         out.absorbed = absorbed
         out.actually = ran
@@ -3528,7 +3534,7 @@ impl Living {
     // took and what absorption took, for the player who caused it to count (CAL-164). What its
     // level tells it of its enchantments, `blocks`, draws from the level's random, `random`, and
     // what the level can't tell is said in `missing`.
-    fn actually_hurt<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, fire_immune: bool, ward: Ward, blocks: B, random: mut R, heard: usize, missing: mut List<String>) -> (f32, f32, bool) {
+    fn actually_hurt<B: Warding, R: RandomSource>(mut self, lf: LivingFacts, types: DamageTypes, d: Damage, amount: f32, fixed: f32?, fire_immune: bool, ward: Ward, blocks: B, random: mut R, heard: usize, missing: mut List<String>) -> (f32, f32, bool) {
         if self.stands_on_hurt {
             // A camel's `standUpInstantly`'s `ENTITY_ACTION`, before the rest (CAL-950).
             self.post(String("minecraft:entity_action"), none, heard)
@@ -3646,8 +3652,8 @@ impl Living {
         if blocks.combat_asks(self.kind, COMBAT_DAMAGE) {
             if let answer = blocks.combat_damage(self.victim(), d, types, r) { damage = answer }
         }
-        // What a plugin made of it in the end (CAL-2835).
-        if let fixed = d.fixed { damage = fixed }
+        // What a plugin made of it in the end, `fixed` (CAL-2835).
+        if let in_the_end = fixed { damage = in_the_end }
         let original = damage
         damage = (damage - self.absorption).max(0.0f32)
         let absorbed = self.absorption - (original - damage)
@@ -8349,6 +8355,15 @@ pub struct AskedHit {
     pub cooldown: i32
     pub deals: f32
     pub push: f64
+    /// What's taken in the end, before absorption, where one of them set that (CAL-2835).
+    pub taken: f32? = none
+}
+
+/// What plugins' `entity_damage` leaves of a hit, as `AskedHit` has it (CAL-2822).
+pub struct HitLeft {
+    pub deals: f32
+    pub push: f64
+    pub taken: f32? = none
 }
 
 /// What a hit does against its victim's damage cooldown, the ABI's `HitCooldown` (CAL-2186):
@@ -8523,7 +8538,7 @@ pub interface CombatCalls {
     fn damage(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, r: Reductions) -> f32?
     fn cooldown(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, damage: f32, last_hurt: f32, cooldown: i32) -> (u32, i32)?
     fn knockback(self, here: u64, victim: Victim, d: Damage, types: DamageTypes, k: Knock) -> (f64, f64, f64)?
-    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)?
+    fn hurt(self, here: u64, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft?
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, reason: str) -> f32?
 }
 
@@ -8655,10 +8670,10 @@ pub interface Warding {
         return false
     }
     /// What plugins' `entity_damage` leaves of a hit by `d` on `victim`, the mob at the address
-    /// `mob`, that's to deal it `amount` and push it by `push`: none where one cancels it
-    /// (CAL-2822).
-    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
-        return some((amount, push))
+    /// `mob`, that's to deal it `amount` and push it by `push`, with `guards` to protect it, as the
+    /// event has them: none where one cancels it (CAL-2822).
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64, guards: Tag) -> HitLeft? {
+        return some(HitLeft { deals: amount, push: push })
     }
     /// What plugins' `entity_heal` leaves of a heal of `amount` of `victim`, the mob at the address
     /// `mob`, `reason` why: none where one cancels it (CAL-2822).
