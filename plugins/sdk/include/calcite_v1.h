@@ -3462,7 +3462,8 @@ CALCITE_V1_IMPORT("menu_set_offers") int32_t calcite_v1_menu_set_offers(uint64_t
 /* An entry of a registry that data packs define, such as an enchantment, a song or a painting. It
  * stays the same until the server restarts. `not_found` if there's no such registry or entry, and
  * `unsupported` for one the server only has the ID of: those the game defines in code, such as
- * items, and most of what worldgen uses. (ID 349)
+ * items, and most of what worldgen uses. A mob effect is there: its `category`, `color` and
+ * `instant`, and its `attribute_modifiers` at the first level, as an item has them. (ID 349)
  */
 CALCITE_V1_IMPORT("registry_read") int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
 /* What an entity is right now that its saved data doesn't say, a player too, as an NBT compound:
