@@ -44266,7 +44266,7 @@ impl Network {
 
     fn virtual_menu_event(mut self, con: mut Connection, view: VirtualMenu, phase: u32, click: (i32, i32, i32)? = none) {
         if not self.menu_owner_live(view) { return }
-        if con.closing or con.gone or not player_alive(con) or con.player.awaiting or player_id(con) != view.uuid {
+        if con.closing or con.gone or not player_alive(con) or player_id(con) != view.uuid {
             if click == none { self.virtual_menu_gone(view, phase) }
             return
         }
@@ -44297,7 +44297,7 @@ impl Network {
     }
 
     fn apply_menu_change(mut self, con: mut Connection, change: VirtualInventoryOpen, view: VirtualMenu) {
-        if not player_alive(con) or con.player.awaiting or con.closing or con.gone or player_id(con) != view.uuid { return }
+        if not player_alive(con) or con.closing or con.gone or player_id(con) != view.uuid { return }
         if not self.menu_owner_live(view) { return }
         if let open = con.player.container {
             let current = open.tracked else return
@@ -44882,8 +44882,10 @@ impl Network {
         self.send_offers(mut con, offers, 1, 0, false)
     }
 
+    // Has the player `con` open the menu a plugin asked for. One whose client still owes where a teleport put it does
+    // too, as somebody who's just joining: that holds back only what the client does with their body.
     fn open_for_plugin(mut self, con: mut Connection, o: MenuOpening) {
-        if not player_alive(con) or con.player.awaiting or con.closing or con.gone { return }
+        if not player_alive(con) or con.closing or con.gone { return }
         con.menu_asked = o.number
         if let MenuSource.Bag(BagKey.Entity(raw)) = o.source {
             // The entity's own way of opening, which asks what vanilla does.
@@ -45343,7 +45345,7 @@ impl Network {
                 continue
             }
             let eligible = if let view = queued_open.tracked { not queued_open.failed and self.menu_owner_live(view) and player_id(con) == view.uuid } else { true }
-            if eligible and player_alive(con) and not con.player.awaiting {
+            if eligible and player_alive(con) {
                 let kind = match queued_open.menu {
                     "minecraft:anvil" => ANVIL_MENU,
                     "minecraft:hopper" => HOPPER_MENU,
@@ -58883,9 +58885,10 @@ impl Network {
     // `Player.openMenu` of the container `o` opens (CAL-144): `menu_opening`, then `open_made`.
     fn open_container(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none, virtual_slots: List<Tag?> = [], menu_view: VirtualMenu? = none) -> OpenResult {
         let d = con.player.dim
+        let teleport = con.player.teleport_id
         let replacing = self.menu_close_callbacks(con)
         if self.menu_opening(mut con) {
-            if replacing and not can_replace_menu(con, d) {
+            if replacing and not can_replace_menu(con, d, teleport) {
                 if let trader = o.trader {
                     if not self.plugins_listen(EVENT_CONTAINER_OPEN) { self.stop_trading(d, trader) }
                 }
@@ -58894,7 +58897,7 @@ impl Network {
             if not virtual_slots.is_empty() {
                 if self.plugins_listen(EVENT_CONTAINER_OPEN) {
                     if self.container_open_event(mut con, none, virtual_slots.copy(), false, none).cancelled { return OpenResult.PluginCancelled }
-                    if not self.open_still_reachable(con, d, o, none) { return OpenResult.PluginCancelled }
+                    if not self.open_still_reachable(con, d, o, none, teleport) { return OpenResult.PluginCancelled }
                 }
                 if let view = menu_view {
                     if not self.menu_owner_live(view) or con.player.container != none { return OpenResult.PluginCancelled }
@@ -58943,6 +58946,7 @@ impl Network {
     // A lock still consumes the click.
     fn open_made(mut self, con: mut Connection, o: Opening, clicked: (i32, i32, i32)? = none) -> OpenResult {
         let d = con.player.dim
+        let teleport = con.player.teleport_id
         let shared = self.levels[d].shared_env() else return OpenResult.Accepted
         let Env { facts: f, .. } = shared.value
         // A spectator's refused a container block whose loot's yet to be made, its loot table still
@@ -58992,7 +58996,7 @@ impl Network {
             retitled = outcome_title(outcome)
             // One a plugin opens to stay is open wherever its place is (CAL-2839).
             let from: (i32, i32, i32)? = if o.free { none } else { clicked ?? pos }
-            if not self.open_still_reachable(con, d, o, from) { return OpenResult.PluginCancelled }
+            if not self.open_still_reachable(con, d, o, from, teleport) { return OpenResult.PluginCancelled }
             if not outcome.container_slots.is_empty() {
                 for i in 0..o.parts.len() {
                     let p = o.parts[i]
@@ -59106,9 +59110,9 @@ impl Network {
         self.send_container(mut con)
     }
 
-    fn open_still_reachable(self, con: Connection, d: usize, o: Opening, pos: (i32, i32, i32)?) -> bool {
+    fn open_still_reachable(self, con: Connection, d: usize, o: Opening, pos: (i32, i32, i32)?, teleport: i32) -> bool {
         // A view queued on close can open while container_open runs.
-        if not can_replace_menu(con, d) { return false }
+        if not can_replace_menu(con, d, teleport) { return false }
         let pose = con.player.entity_data.number(POSE_ID)
         if let (x, y, z) = pos {
             return in_reach(con.player.attributes, pose, con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
@@ -59221,11 +59225,12 @@ impl Network {
             }
         }
         if con.player.container != none or con.player.live_menu != none {
+            let teleport = con.player.teleport_id
             let replacing = self.menu_close_callbacks(con)
             if con.menu_number == number { con.menu_number = was }
             con.close_reason = "open_new"
             self.close_and_tell(mut con)
-            if replacing and not can_replace_menu(con, d) { return }
+            if replacing and not can_replace_menu(con, d, teleport) { return }
         }
         con.menu_number = number
         con.player.container_counter = con.player.container_counter % 100 + 1
@@ -123286,10 +123291,12 @@ impl Network {
         fields.insert(String("state"), Tag.Int(i32.wrap(state)))
         fields.insert(String("against"), Tag.IntArray([against.x, against.y, against.z]))
         fields.insert(String("hand"), Tag.Int(hand))
+        // Only a teleport of the plugin's counts: a lily pad goes on water while their client still owes an older one.
+        let teleport = con.player.teleport_id
         let outcome = self.slot_event(con.conn.slot(), EVENT_BLOCK_PLACE, fields, true)
         let live = self.plugin_teleport_slot(player) != none
         self.take_lent(mut con, true)
-        if outcome.cancelled or not live or con.player.awaiting or con.player.dim != d or held_in(con, hand) != some(held) {
+        if outcome.cancelled or not live or con.player.teleport_id != teleport or con.player.dim != d or held_in(con, hand) != some(held) {
             if live {
                 self.send_inventory(mut con)
                 if con.player.dim == d {
@@ -132169,11 +132176,12 @@ impl Network {
         // `openMenu` closes the menu they have open and moves the container ID on before
         // `createMenu` unpacks the loot (CAL-731). Where there's loot to unpack, a spectator gets
         // no menu, and `container.spectatorCantOpen` in red over their hotbar.
+        let teleport = con.player.teleport_id
         let replacing = self.menu_close_callbacks(con)
         if not self.menu_opening(mut con) {
             return true
         }
-        if replacing and not can_replace_menu(con, d) { return false }
+        if replacing and not can_replace_menu(con, d, teleport) { return false }
         if looted {
             if con.player.mode == GameType.Spectator {
                 self.send(mut con, ClientboundSystemChat { content: Component.translatable("container.spectatorCantOpen", []).colored("red"), overlay: true }, State.Play)
@@ -185332,9 +185340,10 @@ fn drop_cursor(con: Connection) -> (i32, Tag?) {
     return (con.player.menu_state, con.player.menu.carried_marked())
 }
 
-// A close callback can move the player while the next screen is being prepared.
-fn can_replace_menu(con: Connection, d: usize) -> bool {
-    return not con.closing and not con.gone and player_alive(con) and not con.player.awaiting and con.player.dim == d and con.player.container == none
+// A close callback can move the player while the next screen is being prepared: `teleport` is their last teleport from
+// before that. One their client still owes from earlier doesn't count (CAL-2835).
+fn can_replace_menu(con: Connection, d: usize, teleport: i32) -> bool {
+    return not con.closing and not con.gone and player_alive(con) and con.player.teleport_id == teleport and con.player.dim == d and con.player.container == none
 }
 
 // Whether the player's alive, `isAlive`: in their level, with health left (D434).
