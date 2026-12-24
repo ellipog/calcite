@@ -839,7 +839,7 @@ En spelare bad om ett kommandos förslag. Värden skickar de första 1000 som fi
 | `suggestions` | `list:str` | ja | Förslagen, som vart och ett ersätter samma del av kommandot. |
 | `from` | `i32` | ja | Var den delen börjar i `command`, räknat i UTF-16-enheter. Den hålls inom kommandot. Tillagt i Calcite 1.23. |
 | `length` | `i32` | ja | Hur lång den delen är, i UTF-16-enheter. Tillagt i Calcite 1.23. |
-| `tooltips` | `nbt` | ja | Det klienten visar om ett förslag under pekaren: en lista med compounds, var och en med förslaget som `text` och en textkomponent som `tooltip`. Förslag utan en sådan text är inte med. Tillagt i Calcite 1.23. |
+| `tooltips` | `list:nbt` | ja | Det klienten visar om ett förslag under pekaren: en lista med compounds, var och en med förslaget som `text` och en textkomponent som `tooltip`. Förslag utan en sådan text är inte med. Tillagt i Calcite 1.23. |
 
 ## virtual_interact
 

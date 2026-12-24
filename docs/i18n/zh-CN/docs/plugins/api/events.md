@@ -839,7 +839,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | `suggestions` | `list:str` | 是 | 命令补全建议，每条都替换命令中的同一段。 |
 | `from` | `i32` | 是 | 该部分在 `command` 中的起始位置，以 UTF-16 单元计。会被限制在命令范围内。在 Calcite 1.23 中添加。 |
 | `length` | `i32` | 是 | 该部分的长度，以 UTF-16 单元计。在 Calcite 1.23 中添加。 |
-| `tooltips` | `nbt` | 是 | 客户端在指针悬停于某条建议时显示的内容：一个 compound 列表，每个包含作为 `text` 的建议和作为 `tooltip` 的文本组件。没有提示文字的建议不在其中。在 Calcite 1.23 中添加。 |
+| `tooltips` | `list:nbt` | 是 | 客户端在指针悬停于某条建议时显示的内容：一个 compound 列表，每个包含作为 `text` 的建议和作为 `tooltip` 的文本组件。没有提示文字的建议不在其中。在 Calcite 1.23 中添加。 |
 
 ## virtual_interact
 

@@ -839,7 +839,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `suggestions` | `list:str` | はい | 補完候補。どの候補もコマンドの同じ範囲を置き換えます。 |
 | `from` | `i32` | はい | その部分が `command` のどこから始まるか。UTF-16 の単位で数えます。コマンドの範囲内に収められます。Calcite 1.23 で追加。 |
 | `length` | `i32` | はい | その部分の長さ。UTF-16 の単位。Calcite 1.23 で追加。 |
-| `tooltips` | `nbt` | はい | ポインターを合わせた候補についてクライアントが表示するもの。候補の `text` とテキストコンポーネントの `tooltip` を持つ compound のリストです。ツールチップのない候補は入りません。Calcite 1.23 で追加。 |
+| `tooltips` | `list:nbt` | はい | ポインターを合わせた候補についてクライアントが表示するもの。候補の `text` とテキストコンポーネントの `tooltip` を持つ compound のリストです。ツールチップのない候補は入りません。Calcite 1.23 で追加。 |
 
 ## virtual_interact
 
