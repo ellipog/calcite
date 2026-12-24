@@ -1,0 +1,337 @@
+module jrt.loot
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{state_of}
+import jrt.classes.{CRAFT_ENTITY, CRAFT_LOOT_TABLE, ILLEGAL_ARGUMENT_EXCEPTION, LIVING_ENTITY}
+import jrt.damage.{CAUSING, DIRECT, TYPE}
+import jrt.entities.{here, kind_of, set_value, value}
+import jrt.entity_enums.{item_key}
+import jrt.enums_bukkit.{new_key, whole_key}
+import jrt.game.{need}
+import jrt.ids.{lent_seed, seed_back}
+import jrt.items.{stack_nbt, stack_ref}
+import jrt.locations.{spot}
+import jrt.loot_contexts.{build, context_key, names_in, part_of, to_builder, with_random, world_in}
+import jrt.loot_host.{loot_kind, roll_loot}
+import jrt.object.{same}
+import jrt.outside.{Uuid}
+import jrt.sets.{fixed_set}
+import jrt.slots.{SIZE, put_in, stacks_in}
+import jrt.stack.{Stack, listed_tags}
+import jrt.tile_data.{field, fields, put_field}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+import std.nbt.{Tag}
+
+// Loot tables: `LootTable`, and `Lootable` for the blocks, mobs and carts that have one. The server has the
+// tables, from its data packs, and rolls them.
+
+/// What each kind of table has to be told, and after the `/` what it can be told, as Minecraft's own code
+/// has it. A table that doesn't say its kind is a `generic` one.
+const KINDS: str = "empty:/ generic:this_entity,last_damage_player,damage_source,attacking_entity,direct_attacking_entity,origin,block_state,block_entity,tool,explosion_radius,additional_cost_component_allowed,container,interacting_entity,target_entity,enchantment_active,enchantment_level/ chest:origin/this_entity fishing:origin,tool/this_entity entity:this_entity,origin,damage_source/attacking_entity,direct_attacking_entity,last_damage_player equipment:origin,this_entity/ archaeology:origin,this_entity,tool/ gift:origin,this_entity/ barter:this_entity/ vault:origin/this_entity,tool advancement_reward:this_entity,origin/ advancement_entity:this_entity,origin/ advancement_location:this_entity,origin,tool,block_state/block_entity block_use:this_entity,origin,block_state/ block:block_state,origin,tool/this_entity,block_entity,explosion_radius shearing:origin,this_entity,tool/ entity_interact:target_entity,tool/interacting_entity block_interact:block_state,origin/block_entity,interacting_entity,tool command:origin/this_entity selector:origin,this_entity/ villager_trade:origin,this_entity,additional_cost_component_allowed/ command_predicate:origin/this_entity command_modifier:origin/this_entity command_slot_source:origin,container/this_entity container_process:block_entity,block_state,container,origin/ enchanted_damage:this_entity,enchantment_level,origin,damage_source/direct_attacking_entity,attacking_entity enchanted_item:tool,enchantment_level/ enchanted_location:this_entity,enchantment_level,origin,enchantment_active/ enchanted_entity:this_entity,enchantment_level,origin/ hit_block:this_entity,enchantment_level,origin,block_state/"
+
+/// A `LootTable` by its whole ID, whether there is one or not.
+pub fn table_ref(vm: mut Vm, id: String) -> Ref {
+    let (namespace, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    let key = new_key(mut vm, namespace, path)
+    let o = vm.new_object(CRAFT_LOOT_TABLE)
+    vm.put_r(o, 0, key)
+    return o
+}
+
+fn id_of_table(vm: Vm, table: Ref) -> String ! Thrown {
+    return try whole_key(vm, try vm.get_r(table, 0))
+}
+
+/// Null for a table the server hasn't got.
+//@ org/bukkit/Bukkit.getLootTable(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/loot/LootTable;
+pub fn get_loot_table(vm: mut Vm, key: Ref) -> Ref ! Thrown {
+    try need(mut vm, key, "NamespacedKey cannot be null")
+    let id = try whole_key(vm, key)
+    return if loot_kind(vm.host, id) == none { NULL } else { table_ref(mut vm, id) }
+}
+
+//@ org/bukkit/Server.getLootTable(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/loot/LootTable;
+pub fn server_loot_table(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    return try get_loot_table(mut vm, key)
+}
+
+//@ org/bukkit/loot/LootTable.getKey()Lorg/bukkit/NamespacedKey;
+//@ org/bukkit/loot/LootTable.key()Lnet/kyori/adventure/key/Key;
+pub fn table_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/craftbukkit/CraftLootTable.equals(Ljava/lang/Object;)Z
+pub fn table_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let key = try vm.get_r(this, 0)
+    if not vm.is_a(other, CRAFT_LOOT_TABLE) {
+        return false
+    }
+    let theirs = vm.peek_r(other, 0)
+    return try same(mut vm, key, theirs)
+}
+
+//@ org/bukkit/craftbukkit/CraftLootTable.hashCode()I
+pub fn table_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try id_of_table(vm, this)).java_hash()
+}
+
+//@ org/bukkit/craftbukkit/CraftLootTable.toString()Ljava/lang/String;
+pub fn table_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let id = try id_of_table(vm, this)
+    return vm.new_text(id)
+}
+
+// What a table has to be told, and what it can be told besides.
+fn told(vm: Vm, table: Ref) -> (List<String>, List<String>) ! Thrown {
+    let id = try id_of_table(vm, table)
+    let start = "{loot_kind(vm.host, id) ?? "empty"}:"
+    for word in KINDS.split(" ") {
+        if word.starts_with(start) {
+            let (required, optional) = word[start.len()..].split_once("/") else return ([], [])
+            return (names(required), names(optional))
+        }
+    }
+    return ([], [])
+}
+
+fn names(all: String) -> List<String> {
+    return if all.is_empty() { [] } else { all.split(",").map(|n| n.copy()) }
+}
+
+fn keys_of(vm: mut Vm, all: List<String>) -> Ref ! Thrown {
+    var keys: List<Ref> = []
+    for name in all {
+        // Paper has no key for what a container is.
+        let key = context_key(mut vm, name)
+        if key != NULL {
+            keys.push(key)
+        }
+    }
+    return try fixed_set(mut vm, keys, false)
+}
+
+//@ org/bukkit/loot/LootTable.requiredContextKeys()Ljava/util/Set;
+pub fn required_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (required, _) = try told(vm, this)
+    return try keys_of(mut vm, required)
+}
+
+//@ org/bukkit/loot/LootTable.allowedContextKeys()Ljava/util/Set;
+pub fn allowed_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (required, optional) = try told(vm, this)
+    var all = required.copy()
+    for name in optional {
+        all.push(name.copy())
+    }
+    return try keys_of(mut vm, all)
+}
+
+//@ org/bukkit/loot/LootTable.isValidContext(Lorg/bukkit/loot/LootContext;)Z
+//@ org/bukkit/loot/LootTable.isValidContext(Lorg/bukkit/loot/LootContext$Builder;)Z
+pub fn is_valid(vm: Vm, this: Ref, context: Ref) -> bool ! Thrown {
+    let (required, optional) = try told(vm, this)
+    let had = try names_in(vm, context)
+    return required.all(|n| had.contains(n)) and had.all(|n| required.contains(n) or optional.contains(n))
+}
+
+// Rolling.
+
+// Has the server roll a table, for the slots of a container if `filled` has them.
+fn roll(vm: mut Vm, table: Ref, context: Ref, filled: List<i8>?) -> Tag ! Thrown {
+    try need(mut vm, context, "LootContext cannot be null")
+    if not try is_valid(vm, table, context) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The context doesn't have what the loot table needs")
+    }
+    var with = LinkedMap<String, Tag>()
+    let origin = try part_of(mut vm, context, "origin")
+    if origin != NULL {
+        let (x, y, z) = try spot(vm, origin)
+        with.insert("at", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    }
+    with.insert("luck", Tag.Float(vm.peek_f(context, 0)))
+    var parties: List<(str, Uuid)> = []
+    for (part, name) in [("this", "this_entity"), ("interacting", "interacting_entity"), ("target", "target_entity"), ("player", "last_damage_player"), ("attacker", "attacking_entity"), ("direct", "direct_attacking_entity")] {
+        let who = try part_of(mut vm, context, name)
+        if who != NULL {
+            if let id = try here(mut vm, who) {
+                parties.push((part, id))
+            }
+        }
+    }
+    let source = try part_of(mut vm, context, "damage_source")
+    if source != NULL {
+        let kind = try vm.get_r(source, TYPE)
+        with.insert("damage", Tag.String(try item_key(vm, kind)))
+        // Those who did it are in the source too, for a context that doesn't have them of its own.
+        for (part, at) in [("attacker", CAUSING), ("direct", DIRECT)] {
+            let who = vm.peek_r(source, at)
+            if who != NULL and not parties.any(|p| p.0 == part) {
+                if let id = try here(mut vm, who) {
+                    parties.push((part, id))
+                }
+            }
+        }
+    }
+    let tool = try part_of(mut vm, context, "tool")
+    if tool != NULL {
+        with.insert("tool", (try stack_nbt(vm, tool)) ?? Tag.End)
+    }
+    let block = try part_of(mut vm, context, "block_state")
+    if block != NULL {
+        with.insert("block", Tag.Int(try state_of(vm, block)))
+    }
+    let tile = try part_of(mut vm, context, "block_entity")
+    if tile != NULL {
+        with.insert("block_data", Tag.Compound(try fields(vm, tile)))
+    }
+    let radius = try part_of(mut vm, context, "explosion_radius")
+    if radius != NULL {
+        with.insert("explosion_radius", Tag.Float(try vm.get_f(radius, 0)))
+    }
+    let active = try part_of(mut vm, context, "enchantment_active")
+    if active != NULL {
+        with.insert("enchantment_active", Tag.Byte(if (try vm.get_i(active, 0)) != 0 { 1 } else { 0 }))
+    }
+    if (try part_of(mut vm, context, "additional_cost_component_allowed")) != NULL {
+        with.insert("additional_cost", Tag.Byte(1))
+    }
+    if let slots = filled {
+        with.insert("filled", Tag.ByteArray(slots.copy()))
+    }
+    let random = vm.peek_r(context, 2)
+    if random != NULL {
+        with.insert("random", Tag.Long(try lent_seed(mut vm, random)))
+    }
+    let world = try id_of(vm, try world_in(vm, context))
+    let id = try id_of_table(vm, table)
+    let said = roll_loot(mut vm.host, world, id, parties, with) ?? Tag.End
+    if random != NULL {
+        if let Long(state) = said.get("random") ?? Tag.End {
+            try seed_back(mut vm, random, state)
+        }
+    }
+    return said
+}
+
+// The context with another random.
+fn seeded(vm: mut Vm, context: Ref, random: Ref) -> Ref ! Thrown {
+    try need(mut vm, context, "LootContext cannot be null")
+    let again = try to_builder(mut vm, context)
+    _ = try with_random(mut vm, again, random)
+    return try build(mut vm, again)
+}
+
+//@ org/bukkit/loot/LootTable.populateLoot(Lorg/bukkit/loot/LootContext;)Ljava/util/Collection;
+pub fn populate(vm: mut Vm, this: Ref, context: Ref) -> Ref ! Thrown {
+    let said = try roll(mut vm, this, context, none)
+    var items: List<Ref> = []
+    for t in listed_tags(said.get("items")) {
+        items.push(stack_ref(mut vm, t))
+    }
+    return vm.new_list(items)
+}
+
+//@ org/bukkit/loot/LootTable.populateLoot(Ljava/util/Random;Lorg/bukkit/loot/LootContext;)Ljava/util/Collection;
+pub fn populate_from(vm: mut Vm, this: Ref, random: Ref, context: Ref) -> Ref ! Thrown {
+    let told_so = try seeded(mut vm, context, random)
+    return try populate(mut vm, this, told_so)
+}
+
+/// Puts it in the slots that are free, spread about as in a chest. What there's no room for is lost.
+//@ org/bukkit/loot/LootTable.fillInventory(Lorg/bukkit/inventory/Inventory;Lorg/bukkit/loot/LootContext;)V
+pub fn fill(vm: mut Vm, this: Ref, inventory: Ref, context: Ref) ! Thrown {
+    try need(mut vm, inventory, "Inventory cannot be null")
+    let had = stacks_in(mut vm, inventory)
+    let said = try roll(mut vm, this, context, some(had.map(|s| if s == none { 0i8 } else { 1i8 })))
+    let IntArray(slots) = said.get("slots") ?? Tag.End else return
+    let size = vm.peek_i(inventory, SIZE)
+    for (at, t) in listed_tags(said.get("items")).enumerate() {
+        if at < slots.len() and slots[at] >= 0 and slots[at] < size {
+            put_in(mut vm, inventory, slots[at], some(Stack.from_nbt(t)))
+        }
+    }
+}
+
+//@ org/bukkit/loot/LootTable.fillInventory(Lorg/bukkit/inventory/Inventory;Ljava/util/Random;Lorg/bukkit/loot/LootContext;)V
+pub fn fill_from(vm: mut Vm, this: Ref, inventory: Ref, random: Ref, context: Ref) ! Thrown {
+    let told_so = try seeded(mut vm, context, random)
+    try fill(mut vm, this, inventory, told_so)
+}
+
+// `Lootable`: loot a block or a cart has that isn't in it yet, and what a mob drops.
+
+// The names a thing's table and its seed are saved by.
+fn saved_as(vm: Vm, o: Ref) -> (str, str) {
+    return if vm.is_a(o, LIVING_ENTITY) { ("DeathLootTable", "DeathLootTableSeed") } else { ("LootTable", "LootTableSeed") }
+}
+
+fn of_it(vm: mut Vm, this: Ref, name: str) -> Tag? ! Thrown {
+    try vm.not_null(this)
+    return if vm.is_a(this, CRAFT_ENTITY) { try value(mut vm, this, name) } else { try field(vm, this, name) }
+}
+
+fn set_on(vm: mut Vm, this: Ref, name: str, to: own Tag?) ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, CRAFT_ENTITY) {
+        _ = try set_value(mut vm, this, name, to ?? Tag.End)
+    } else {
+        try put_field(mut vm, this, name, to)
+    }
+}
+
+/// A mob that none was set for has its kind's.
+//@ org/bukkit/loot/Lootable.getLootTable()Lorg/bukkit/loot/LootTable;
+pub fn loot_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (name, _) = saved_as(vm, this)
+    let had = (try of_it(mut vm, this, name))?.as_str() ?? ""
+    if not had.is_empty() {
+        return table_ref(mut vm, had)
+    }
+    if not vm.is_a(this, LIVING_ENTITY) {
+        return NULL
+    }
+    let kind = try kind_of(mut vm, this)
+    return table_ref(mut vm, "minecraft:entities/{kind.trim_prefix("minecraft:")}")
+}
+
+//@ org/bukkit/loot/Lootable.hasLootTable()Z
+pub fn has_loot(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try loot_of(mut vm, this)) != NULL
+}
+
+//@ org/bukkit/loot/Lootable.getSeed()J
+pub fn get_seed(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let (_, name) = saved_as(vm, this)
+    return (try of_it(mut vm, this, name))?.as_int() ?? 0
+}
+
+//@ org/bukkit/loot/Lootable.setSeed(J)V
+pub fn set_seed(vm: mut Vm, this: Ref, seed: i64) ! Thrown {
+    let (_, name) = saved_as(vm, this)
+    try set_on(mut vm, this, name, if seed == 0 { none } else { some(Tag.Long(seed)) })
+}
+
+//@ org/bukkit/loot/Lootable.setLootTable(Lorg/bukkit/loot/LootTable;J)V
+pub fn set_loot_seeded(vm: mut Vm, this: Ref, table: Ref, seed: i64) ! Thrown {
+    let (name, _) = saved_as(vm, this)
+    var id: Tag? = none
+    if table != NULL {
+        // One of the plugin's own has only to say its key.
+        let key = try (vm.hooks.keyed_key)(mut vm, table)
+        id = some(Tag.String(try whole_key(vm, key)))
+    }
+    try set_on(mut vm, this, name, id)
+    try set_seed(mut vm, this, seed)
+}
+
+//@ org/bukkit/loot/Lootable.setLootTable(Lorg/bukkit/loot/LootTable;)V
+pub fn set_loot(vm: mut Vm, this: Ref, table: Ref) ! Thrown {
+    try set_loot_seeded(mut vm, this, table, 0)
+}
+
+//@ org/bukkit/loot/Lootable.clearLootTable()V
+pub fn clear_loot(vm: mut Vm, this: Ref) ! Thrown {
+    try set_loot(mut vm, this, NULL)
+}

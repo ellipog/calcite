@@ -1,0 +1,256 @@
+module jrt.loot_contexts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{LINKED_HASH_MAP, LOOT_CONTEXT, LOOT_CONTEXT_BUILDER, LOOT_NON_VALUED_KEY, LOOT_VALUED_KEY, NO_SUCH_ELEMENT_EXCEPTION}
+import jrt.entries.{KEY, all_entries, entry_constant, entry_key, find_entry}
+import jrt.game.{need}
+import jrt.locations.{new_location, spot, world_of}
+import jrt.object.{new_table, table_entries, table_get, table_put, table_remove}
+import jrt.positions.{fine_position}
+import jrt.sets.{fixed_set}
+import jrt.vm.{Vm}
+
+// What a loot table is told: `LootContext`, its builder and Paper's keys of what's in one.
+
+/// The keys as Minecraft names them, in the order of its class, but for the one without a value. What
+/// Minecraft calls a block's state is `BLOCK_DATA` in Paper.
+const VALUED: str = "this_entity interacting_entity target_entity last_damage_player damage_source attacking_entity direct_attacking_entity origin block_state block_entity tool explosion_radius enchantment_level enchantment_active"
+const NON_VALUED: str = "additional_cost_component_allowed"
+
+// The places of a context, which a builder has too.
+const WORLD: usize = 0
+/// A map from the keys to what there is of them. The one without a value has itself.
+const PARTS: usize = 1
+const RANDOM: usize = 2
+const LUCK: usize = 0
+const LOOTING: usize = 1
+
+/// The key with this name, without `minecraft:`, or null.
+pub fn context_key(vm: mut Vm, name: String) -> Ref {
+    let had = find_entry(mut vm, LOOT_VALUED_KEY, VALUED, name)
+    return if had != NULL { had } else { find_entry(mut vm, LOOT_NON_VALUED_KEY, NON_VALUED, name) }
+}
+
+/// Every key, the one without a value last.
+pub fn context_keys(vm: mut Vm) -> List<Ref> {
+    var all = all_entries(mut vm, LOOT_VALUED_KEY, VALUED)
+    for one in all_entries(mut vm, LOOT_NON_VALUED_KEY, NON_VALUED) {
+        all.push(one)
+    }
+    return all
+}
+
+//@ io/papermc/paper/loot/LootContextKeys.*:Lio/papermc/paper/loot/LootContextKey$Valued;
+pub fn valued_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    return try entry_constant(mut vm, LOOT_VALUED_KEY, VALUED, if name == "BLOCK_DATA" { "BLOCK_STATE" } else { name.copy() })
+}
+
+//@ io/papermc/paper/loot/LootContextKeys.ADDITIONAL_COST_COMPONENT_ALLOWED:Lio/papermc/paper/loot/LootContextKey$NonValued;
+pub fn cost_allowed(vm: mut Vm) -> Ref {
+    return find_entry(mut vm, LOOT_NON_VALUED_KEY, NON_VALUED, NON_VALUED)
+}
+
+//@ io/papermc/paper/loot/LootContextKey.key()Lnet/kyori/adventure/key/Key;
+pub fn key_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KEY)
+}
+
+// The context.
+
+/// What's in a context under the name of a key, or null.
+pub fn part_of(vm: mut Vm, context: Ref, name: str) -> Ref ! Thrown {
+    let key = context_key(mut vm, name)
+    let parts = try vm.get_r(context, PARTS)
+    return try table_get(mut vm, parts, key)
+}
+
+/// The names of what's in a context, without `minecraft:`.
+pub fn names_in(vm: Vm, context: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    for (key, _) in try table_entries(vm, try vm.get_r(context, PARTS)) {
+        out.push((try entry_key(vm, key)).trim_prefix("minecraft:").copy())
+    }
+    return out
+}
+
+pub fn world_in(vm: Vm, context: Ref) -> Ref ! Thrown {
+    return try vm.get_r(context, WORLD)
+}
+
+fn new_context(vm: mut Vm, class: i32, world: Ref) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_r(o, WORLD, world)
+    let parts = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(o, PARTS, parts)
+    vm.put_i(o, LOOTING, -1)
+    return o
+}
+
+// Another of `class` with all that `of` has.
+fn copied(vm: mut Vm, class: i32, of: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(of, WORLD)
+    let o = new_context(mut vm, class, world)
+    let parts = vm.peek_r(o, PARTS)
+    for (key, value) in try table_entries(vm, vm.peek_r(of, PARTS)) {
+        _ = try table_put(mut vm, parts, key, value)
+    }
+    let random = vm.peek_r(of, RANDOM)
+    vm.put_r(o, RANDOM, random)
+    let its_luck = vm.peek_f(of, LUCK)
+    vm.put_f(o, LUCK, its_luck)
+    let its_looting = vm.peek_i(of, LOOTING)
+    vm.put_i(o, LOOTING, its_looting)
+    return o
+}
+
+//@ org/bukkit/loot/LootContext.DEFAULT_LOOT_MODIFIER:I
+pub fn no_looting(_vm: Vm) -> i32 {
+    return -1
+}
+
+//@ org/bukkit/loot/LootContext.keySet()Ljava/util/Set;
+pub fn key_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var keys: List<Ref> = []
+    for (key, _) in try table_entries(vm, try vm.get_r(this, PARTS)) {
+        keys.push(key)
+    }
+    return try fixed_set(mut vm, keys, false)
+}
+
+//@ org/bukkit/loot/LootContext.has(Lio/papermc/paper/loot/LootContextKey;)Z
+pub fn has(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    return (try get(mut vm, this, key)) != NULL
+}
+
+//@ org/bukkit/loot/LootContext.get(Lio/papermc/paper/loot/LootContextKey$Valued;)Ljava/lang/Object;
+pub fn get(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let parts = try vm.get_r(this, PARTS)
+    return try table_get(mut vm, parts, key)
+}
+
+//@ org/bukkit/loot/LootContext.getOrThrow(Lio/papermc/paper/loot/LootContextKey$Valued;)Ljava/lang/Object;
+pub fn get_or_throw(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    let found = try get(mut vm, this, key)
+    if found == NULL {
+        let name = try entry_key(vm, key)
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value for {name}")
+    }
+    return found
+}
+
+//@ org/bukkit/loot/LootContext.getRandom()Ljava/util/Random; = 2
+//@ org/bukkit/loot/LootContext.getWorld()Lorg/bukkit/World; = 0
+pub fn get_part(vm: Vm, what: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(what) ?? 0)
+}
+
+//@ org/bukkit/loot/LootContext.getLocation()Lorg/bukkit/Location;
+pub fn get_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(this, WORLD)
+    let origin = context_key(mut vm, "origin")
+    let there = try get_or_throw(mut vm, this, origin)
+    let at = try spot(vm, there)
+    return new_location(mut vm, world, at, 0.0, 0.0)
+}
+
+//@ org/bukkit/loot/LootContext.getLuck()F
+pub fn get_luck(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, LUCK)
+}
+
+//@ org/bukkit/loot/LootContext.getLootingModifier()I
+pub fn get_looting(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LOOTING)
+}
+
+//@ org/bukkit/loot/LootContext.getLootedEntity()Lorg/bukkit/entity/Entity; = this_entity
+//@ org/bukkit/loot/LootContext.getKiller()Lorg/bukkit/entity/HumanEntity; = last_damage_player
+pub fn get_who(vm: mut Vm, what: str, this: Ref) -> Ref ! Thrown {
+    return try part_of(mut vm, this, what)
+}
+
+//@ org/bukkit/loot/LootContext.toBuilder()Lorg/bukkit/loot/LootContext$Builder;
+pub fn to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copied(mut vm, LOOT_CONTEXT_BUILDER, this)
+}
+
+//@ org/bukkit/loot/LootContext.builder(Lorg/bukkit/World;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn builder(vm: mut Vm, world: Ref) -> Ref ! Thrown {
+    try need(mut vm, world, "world cannot be null")
+    return new_context(mut vm, LOOT_CONTEXT_BUILDER, world)
+}
+
+// Its builder.
+
+//@ org/bukkit/loot/LootContext$Builder.<init>(Lorg/bukkit/Location;)V
+pub fn new_builder(vm: mut Vm, this: Ref, at: Ref) ! Thrown {
+    try need(mut vm, at, "location cannot be null")
+    let world = try world_of(mut vm, at)
+    try need(mut vm, world, "world cannot be null")
+    let start = new_context(mut vm, LOOT_CONTEXT_BUILDER, world)
+    let parts = vm.peek_r(start, PARTS)
+    vm.put_r(this, WORLD, world)
+    vm.put_r(this, PARTS, parts)
+    vm.put_i(this, LOOTING, -1)
+    let (x, y, z) = try spot(vm, at)
+    let there = fine_position(mut vm, x, y, z)
+    try put(mut vm, this, "origin", there)
+}
+
+// Has the builder tell it something, or nothing of the kind for null.
+fn put(vm: mut Vm, this: Ref, name: str, value: Ref) ! Thrown {
+    let key = context_key(mut vm, name)
+    _ = try with(mut vm, this, key, value)
+}
+
+//@ org/bukkit/loot/LootContext$Builder.with(Lio/papermc/paper/loot/LootContextKey$Valued;Ljava/lang/Object;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn with(vm: mut Vm, this: Ref, key: Ref, value: Ref) -> Ref ! Thrown {
+    let parts = try vm.get_r(this, PARTS)
+    try need(mut vm, key, "key cannot be null")
+    if value == NULL {
+        _ = try table_remove(mut vm, parts, key)
+    } else {
+        _ = try table_put(mut vm, parts, key, value)
+    }
+    return this
+}
+
+//@ org/bukkit/loot/LootContext$Builder.with(Lio/papermc/paper/loot/LootContextKey$NonValued;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn with_key(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try with(mut vm, this, key, key)
+}
+
+//@ org/bukkit/loot/LootContext$Builder.without(Lio/papermc/paper/loot/LootContextKey;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn without(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try with(mut vm, this, key, NULL)
+}
+
+//@ org/bukkit/loot/LootContext$Builder.withRandom(Ljava/util/Random;)Lorg/bukkit/loot/LootContext$Builder;
+pub fn with_random(vm: mut Vm, this: Ref, random: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, RANDOM, random)
+    return this
+}
+
+//@ org/bukkit/loot/LootContext$Builder.luck(F)Lorg/bukkit/loot/LootContext$Builder;
+pub fn luck(vm: mut Vm, this: Ref, to: f32) -> Ref ! Thrown {
+    try vm.set_f(this, LUCK, to)
+    return this
+}
+
+//@ org/bukkit/loot/LootContext$Builder.lootingModifier(I)Lorg/bukkit/loot/LootContext$Builder;
+pub fn looting(vm: mut Vm, this: Ref, to: i32) -> Ref ! Thrown {
+    try vm.set_i(this, LOOTING, to)
+    return this
+}
+
+//@ org/bukkit/loot/LootContext$Builder.lootedEntity(Lorg/bukkit/entity/Entity;)Lorg/bukkit/loot/LootContext$Builder; = this_entity
+//@ org/bukkit/loot/LootContext$Builder.killer(Lorg/bukkit/entity/HumanEntity;)Lorg/bukkit/loot/LootContext$Builder; = last_damage_player
+pub fn with_who(vm: mut Vm, what: str, this: Ref, who: Ref) -> Ref ! Thrown {
+    try put(mut vm, this, what, who)
+    return this
+}
+
+//@ org/bukkit/loot/LootContext$Builder.build()Lorg/bukkit/loot/LootContext;
+pub fn build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copied(mut vm, LOOT_CONTEXT, this)
+}
