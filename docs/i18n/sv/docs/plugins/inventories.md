@@ -306,7 +306,7 @@ Den begär `commands`, `world_write` och `whole_world`. Det som ligger i den är
 | `menu_set_title`, `menu_refresh` | Ändrar titeln, och skickar allt i menyn till spelaren igen. |
 | `menu_property`, `menu_set_property` | Ett tal den visar, till exempel vad ett städ kostar. |
 | `menu_set_offers` | Vad menyn hos en köpman som pluginen öppnade säljer. |
-| `inventory_find`, `inventory_read` | Inventariet för allt som har ett, och alla dess platser i ett anrop. |
+| `inventory_find`, `inventory_read` | Inventariet för allt som har ett, och alla dess platser i ett anrop. En behållare som samma anrop placerade går att fylla. |
 | `container_revision` | Om en av pluginens behållare har ändrats sedan den tittade sist. |
 | `player_select_slot` | Får en spelare att hålla en annan plats i snabbfältet. |
 | `player_cooldown`, `player_set_cooldown` | Hur länge en spelare måste vänta innan ett föremål kan användas igen. |

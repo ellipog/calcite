@@ -306,7 +306,7 @@ Solicita `commands`, `world_write` y `whole_world`. Lo que tiene desaparece cuan
 | `menu_set_title`, `menu_refresh` | Cambia su título, y envía de nuevo al jugador todo lo que contiene. |
 | `menu_property`, `menu_set_property` | Un número que muestra, como el coste de un yunque. |
 | `menu_set_offers` | Lo que vende el menú de un comerciante que abrió el plugin. |
-| `inventory_find`, `inventory_read` | El inventario de cualquier cosa que tenga uno, y todas sus ranuras en una llamada. |
+| `inventory_find`, `inventory_read` | El inventario de cualquier cosa que tenga uno, y todas sus ranuras en una llamada. Un contenedor que la misma llamada colocó se puede llenar. |
 | `container_revision` | Si un contenedor del plugin ha cambiado desde que lo miró por última vez. |
 | `player_select_slot` | Hace que un jugador sostenga otra ranura de la barra rápida. |
 | `player_cooldown`, `player_set_cooldown` | Cuánto falta para que un jugador pueda volver a usar un objeto. |

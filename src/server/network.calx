@@ -42995,8 +42995,10 @@ impl Network {
             }
             take_players(mut d.host)
         }
-        // Queued before the break it fired for goes on, set as the packet ends (CAL-2200, D2372).
+        // Queued before the break it fired for goes on, set as the packet ends (CAL-2200, D2372). What's in
+        // the block drops with it, so what was put in or taken out is so already (D2972).
         self.give_back_draws(drawn)
+        self.apply_block_puts(none)
         self.queue_plugin_writes()
         self.take_lent(mut con, lent)
         return outcome
@@ -43908,12 +43910,11 @@ impl Network {
     fn block_bag(mut self, d: usize, x: i32, y: i32, z: i32) -> List<(i32, i32, i32, usize)> {
         var out = List<(i32, i32, i32, usize)>()
         let f = self.block_facts(d) else return out
-        if let o = self.levels[d].chest_opening(f, x, y, z) {
-            for p in o.parts { out.push((p.x, p.y, p.z, p.slots)) }
-            return out
-        }
-        if let size = self.levels[d].container_size_at(x, y, z) {
-            if size > 0 { out.push((x, y, z, size)) }
+        // A plugin reaches into a chest that something's on, which nobody can open.
+        for p in self.levels[d].chest_places(f, x, y, z) {
+            if let size = self.levels[d].container_size_at(p.0, p.1, p.2) {
+                if size > 0 { out.push((p.0, p.1, p.2, size)) }
+            }
         }
         return out
     }
@@ -44431,19 +44432,26 @@ impl Network {
             },
             BagKey.Block(world, x, y, z) => {
                 let d = self.plugin_world_slot(world) else return
-                var first = 0usize
-                for (px, py, pz, size) in self.block_bag(d, x, y, z) {
-                    if at < first + size {
-                        _ = self.levels[d].set_container_slot_at(px, py, pz, at - first, stack.copy())
-                        self.send_level_events(d)
-                        return
-                    }
-                    first += size
-                }
+                self.put_in_block(d, x, y, z, at, stack)
+                self.send_level_events(d)
             },
             BagKey.Entity(raw) => self.put_in_entity(raw, at, stack, false, false),
             BagKey.Gear(raw) => self.put_in_entity(raw, at, stack, true, false),
             BagKey.QuietGear(raw) => self.put_in_entity(raw, at, stack, true, true),
+        }
+    }
+
+    // Slot `at` of the container at x, y, z of the level `d`, both halves of a large chest, holding `stack`. A
+    // level nobody's in is given what that reads first, as `plugin_set` does it.
+    fn put_in_block(mut self, d: usize, x: i32, y: i32, z: i32, at: usize, stack: Tag?) {
+        self.give_env(d)
+        var first = 0usize
+        for (px, py, pz, size) in self.block_bag(d, x, y, z) {
+            if at < first + size {
+                _ = self.levels[d].set_container_slot_at(px, py, pz, at - first, stack.copy())
+                return
+            }
+            first += size
         }
     }
 
@@ -47321,6 +47329,12 @@ impl Network {
             entities = d.host.entity_orders.copy()
             d.host.entity_orders.clear()
         }
+        // What a call put in a block before it did something else to it is there first (D2972).
+        if self.puts_wait() {
+            var near = Set<(u64, i32, i32, i32)>()
+            for w in writes { near.insert((w.world, w.x, w.y, w.z)) }
+            self.apply_block_puts(some(near))
+        }
         for w in writes {
             let dim = self.plugin_world_slot(w.world) else continue
             self.levels[dim].queue.push(LevelEntry.Set(PluginBlock { x: w.x, y: w.y, z: w.z, state: w.state, flags: w.flags, decay_leaves: w.decay_leaves, loot: w.loot.copy(), nbt: w.nbt.copy(), biomes: w.biomes.copy(), deed: w.deed.copy(), plugin: w.plugin.copy() }))
@@ -47925,6 +47939,25 @@ impl Network {
         let all = self.unlisted.copy()
         self.unlisted.clear()
         return all
+    }
+
+    // Whether calls put anything in a block's slots that isn't there yet.
+    fn puts_wait(self) -> bool {
+        let d = self.driver.value else return false
+        return d.host.menu_ops.any(|op| if let MenuOp.Put(BagKey.Block(_, _, _, _), _, _) = op { true } else { false })
+    }
+
+    // Puts what calls put in blocks' slots there, before the rest of what they did to menus (D2972): only in
+    // those that are, or are beside, one of `near` where that's given. Nothing that comes of it is told yet.
+    fn apply_block_puts(mut self, near: Set<(u64, i32, i32, i32)>?) {
+        if not self.puts_wait() { return }
+        var puts = List<MenuOp>()
+        if let d = mut self.driver.value { puts = d.host.take_block_puts(near) }
+        for op in puts {
+            if let MenuOp.Put(BagKey.Block(world, x, y, z), at, stack) = op {
+                if let d = self.plugin_world_slot(world) { self.put_in_block(d, x, y, z, usize.wrap(at), stack) }
+            }
+        }
     }
 
     // Does what plugins' calls did so far, which waited for the call to end.
@@ -50851,6 +50884,7 @@ impl Network {
                 let takes: List<bool> = [true; self.biome_count()]
                 if self.levels[d].fill_biomes(pos, (x, y, z), (x, y, z), biome, takes) > 0 { self.show_biomes(d, pos) }
             },
+            BlockDeed.Slot(at, stack) => _ = self.levels[d].set_container_slot_at(x, y, z, at, stack.copy()),
             BlockDeed.Data(all) => {
                 let at = Accessor.Block(d, x, y, z)
                 let Tag.Compound(saved) = self.data_read(at) else return
@@ -87099,6 +87133,7 @@ impl Network {
             fields.insert(String("entities"), Tag.List(self.blast_handles(d, e)))
             fields.insert(String("cause"), Tag.Int(cause.kind))
             let outcome = self.located_region_event(d, EVENT_EXPLOSION, fields, mth_floor(e.x), mth_floor(e.z), none, 0)
+            self.apply_block_puts(none)
             if outcome.cancelled { return none }
             if let said = outcome.field("fire") { if let on = said.number_int() { fire = on != 0 } }
             if let Tag.Float(power) = outcome.field("power") {
@@ -87181,6 +87216,7 @@ impl Network {
         fields.insert(String("effect"), Tag.Str(String(effect)))
         fields.insert(String("yield"), Tag.Float(part))
         let outcome = self.located_region_event(d, EVENT_EXPLOSION_BLOCKS, fields, mth_floor(e.x), mth_floor(e.z), none, 0)
+        self.apply_block_puts(none)
         if outcome.cancelled { return false }
         if let Tag.Float(now) = outcome.field("yield") {
             if now != part { e.kept = some(now) }

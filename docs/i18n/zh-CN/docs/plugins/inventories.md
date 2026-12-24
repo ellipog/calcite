@@ -306,7 +306,7 @@ pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
 | `menu_set_title`、`menu_refresh` | 更改标题，以及将菜单内容重新发送给玩家。 |
 | `menu_property`、`menu_set_property` | 菜单显示的数值，例如铁砧的花费。 |
 | `menu_set_offers` | 插件打开的商人菜单所出售的内容。 |
-| `inventory_find`、`inventory_read` | 任何拥有物品栏的对象的物品栏，以及一次读取其全部槽位。 |
+| `inventory_find`、`inventory_read` | 任何拥有物品栏的对象的物品栏，以及一次读取其全部槽位。同一次调用中放置的容器也可以放入物品。 |
 | `container_revision` | 插件的容器自上次查看后是否有变化。 |
 | `player_select_slot` | 让玩家手持快捷栏的另一个槽位。 |
 | `player_cooldown`、`player_set_cooldown` | 玩家还要多久才能再次使用某物品。 |

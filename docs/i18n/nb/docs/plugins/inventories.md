@@ -306,7 +306,7 @@ Den ber om `commands`, `world_write` og `whole_world`. Det som ligger i den, er 
 | `menu_set_title`, `menu_refresh` | Endrer tittelen, og sender spilleren alt i menyen på nytt. |
 | `menu_property`, `menu_set_property` | Et tall den viser, for eksempel hva en ambolt koster. |
 | `menu_set_offers` | Hva menyen til en handelsmann som pluginen åpnet, selger. |
-| `inventory_find`, `inventory_read` | Inventaret til alt som har et, og alle plassene i det i ett kall. |
+| `inventory_find`, `inventory_read` | Inventaret til alt som har et, og alle plassene i det i ett kall. En beholder som samme kall plasserte, kan fylles. |
 | `container_revision` | Om en av pluginens beholdere er endret siden den så sist. |
 | `player_select_slot` | Får en spiller til å holde en annen plass på hurtiglinjen. |
 | `player_cooldown`, `player_set_cooldown` | Hvor lenge en spiller må vente før et item kan brukes igjen. |

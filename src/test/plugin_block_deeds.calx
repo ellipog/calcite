@@ -15,7 +15,7 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSystemChat}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerAction}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -28,11 +28,12 @@ import std.process.{Command, current_exe}
 import storage.players.{PlayerFiles}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.pos.{BlockPos}
 
 const MASON: str = #"
-import calcite.{AbiError, BlockPos, REGISTRY_BIOME, RegistryEntry, ServerCtx, World}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Greedy, Phrase, Text}
+import calcite.{AbiError, BlockPos, Inventory, REGISTRY_BIOME, RegionCtx, RegistryEntry, ServerCtx, World}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Phrase, Text}
 import std.bytes.{u32_le, u64_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 
@@ -51,6 +52,8 @@ pub struct Mason {
     laid: Laid
     outline: Outline
     seek: Seek
+    store: Store
+    mined: Mined
 }
 
 fn code(e: AbiError) -> Text {
@@ -117,6 +120,79 @@ pub fn chest(ctx: ServerCtx, x: i32, y: i32, z: i32) -> Text ! Text {
     let ok(tag) = parse_snbt("\{act:\"data\",data:\{CustomName:\"Box\",Items:[\{Slot:4b,id:\"minecraft:stick\",count:3\}]\}\}") else fail Text.plain("that isn't SNBT.")
     if let err(e) = ctx.block_act(w, at, written(tag)) { fail code(e) }
     return Text.plain("placed {fresh} then {try held(ctx, w, at)}.")
+}
+
+fn put(ctx: ServerCtx, inside: Inventory, slot: u32, stack: String) ! Text {
+    let ok(item) = parse_snbt("\{id:\"minecraft:{stack}\",count:1\}") else fail Text.plain("no {stack}.")
+    if let err(e) = ctx.inventory_set(inside, slot, if stack.is_empty() { [] } else { written(item) }) { fail code(e) }
+}
+
+fn inside_of(ctx: ServerCtx, w: World, at: BlockPos) -> Inventory ! Text {
+    var name: LinkedMap<String, Tag> = LinkedMap()
+    name.insert("block", Tag.IntArray([at.x, at.y, at.z]))
+    name.insert("world", Tag.Long(i64.wrap(w.raw)))
+    return match ctx.inventory_find(written(Tag.Compound(name))) { ok(i) => i, err(e) => fail code(e) }
+}
+
+// Every slot of an inventory that has something, with what it is.
+fn listed(ctx: ServerCtx, inside: Inventory) -> String ! Text {
+    let bytes = match ctx.inventory_read(inside) { ok(b) => b, err(e) => fail code(e) }
+    var at: usize = 0
+    let Tag.List(all) = decode_any(bytes, mut at)! else fail Text.plain("no list.")
+    var out: List<String> = ["{all.len()}"]
+    for (n, one) in all.enumerate() {
+        let Tag.Compound(fields) = one else continue
+        if let Tag.String(id) = fields.find("id") { out.push("{n}:{id.trim_prefix("minecraft:")}") }
+    }
+    return out.join(" ")
+}
+
+// What a call does to a chest and what's in it, one thing after another: `s` with a state sets the block and `f`
+// the one east of it, `d` sets it too and lets what was there drop what it held, `p` with a slot and an item puts that in, `n` names it, `b` breaks it with what it holds
+// and `r` reads what it has.
+@command("store")
+pub fn store(ctx: ServerCtx, x: i32, y: i32, z: i32, steps: Greedy) -> Text ! Text {
+    let w = try overworld(ctx)
+    let at = BlockPos { x: x, y: y, z: z }
+    var said: List<String> = []
+    for step in steps.text.split(";") {
+        let words = step.split(" ")
+        if words[0] == "s" or words[0] == "d" or words[0] == "f" {
+            let of = match ctx.block_state_resolve("minecraft:{words[1]}") { ok(n) => n, err(e) => fail code(e) }
+            let to = if words[0] != "f" { at } else { BlockPos { x: x + 1, y: y, z: z } }
+            if let err(e) = ctx.block_set(w, to, of, if words[0] == "d" { 3 } else { 259 }) { fail code(e) }
+        } else if words[0] == "p" {
+            try put(ctx, try inside_of(ctx, w, at), u32.parse(words[1]) ?? 0, if words.len() > 2 { words[2].copy() } else { String() })
+        } else if words[0] == "r" {
+            said.push(try listed(ctx, try inside_of(ctx, w, at)))
+        } else {
+            let deed = if words[0] == "b" { String("\{act:\"break\",drop:1b\}") } else {
+                let Tag.Compound(had) = (match ctx.block_entity_nbt_read(w, at) { ok(b) => tag_of(b), err(e) => fail code(e) }) else fail Text.plain("no data.")
+                var all = had.copy()
+                all.insert("CustomName", Tag.String("Box"))
+                "\{act:\"data\",data:{Tag.Compound(all).to_snbt()}\}"
+            }
+            let ok(how) = parse_snbt(deed) else fail Text.plain("that isn't SNBT.")
+            if let err(e) = ctx.block_act(w, at, written(how)) { fail code(e) }
+        }
+    }
+    return Text.plain("stored {said.join(", ")}.")
+}
+
+// Empties the first slot of the container at one place before a player breaks it, so that isn't dropped.
+@on("block_break")
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else return
+    if pos != [-2, -60, 3] { return }
+    let whole = ServerCtx { token: ctx.token }
+    let w = try whole.world_by_name("minecraft:overworld")
+    let ok(inside) = inside_of(whole, w, BlockPos { x: pos[0], y: pos[1], z: pos[2] }) else fail AbiError { code: -1 }
+    try whole.inventory_set(inside, 0, [])
+}
+
+fn tag_of(bytes: List<u8>) -> Tag {
+    var at: usize = 0
+    return decode_any(bytes, mut at)!
 }
 
 // The biome of the 4 by 4 by 4 blocks the block is one of.
@@ -301,6 +377,59 @@ fn holds(rig: mut Rig, what: String) -> bool {
     return answer(mut rig, "execute if {what}").contains("Test passed")
 }
 
+// What one call puts in a container goes with what it does to the block, in the order it does it, and it
+// reads both (D2972).
+fn stores(rig: mut Rig, steve: usize) {
+    let has = "data get block 2 -60 20 Items"
+    rig.console(String("kill @e[type=item]"))
+    // Placed and filled.
+    expect(mut rig, steve, String("mason:store 2 -60 20 s chest;p 4 stick;p 0 apple;r"), String("stored 27 0:apple 4:stick."))
+    let filled = answer(mut rig, String(has))
+    check(filled.contains("minecraft:stick") and filled.contains("minecraft:apple"), "a chest filled as it's placed: {filled}")
+    // Filled and then named by its whole data, which has what was put in it.
+    expect(mut rig, steve, String("mason:store 2 -60 20 p 5 bread;p 0;n;r"), String("stored 27 4:stick 5:bread."))
+    let named = answer(mut rig, String("data get block 2 -60 20"))
+    check(named.contains("bread") and named.contains("stick") and not named.contains("apple") and named.contains("CustomName: \"Box\""), "a chest filled and named: {named}")
+    // Another block in its place has nothing, and what comes after is that one's.
+    expect(mut rig, steve, String("mason:store 2 -60 20 p 1 clay;s air;s barrel;r;p 2 brick;r"), String("stored 27, 27 2:brick."))
+    let other = answer(mut rig, String(has))
+    check(other.contains("brick") and not other.contains("clay") and not other.contains("stick"), "a barrel in its place: {other}")
+    check(not holds(mut rig, String("entity @e[type=item]")), String("the chest it replaced dropped what it held"))
+    // Filled and replaced in one call, it drops what it was filled with.
+    expect(mut rig, steve, String("mason:store 4 -60 20 s chest;p 0 bone;d stone"), String("stored ."))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:bone\"\}\}]")), String("a chest filled and replaced dropped nothing"))
+    // Emptied and broken, it drops itself alone, and filled and broken it drops that.
+    rig.console(String("kill @e[type=item]"))
+    expect(mut rig, steve, String("mason:store 2 -60 20 p 2;b"), String("stored ."))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:barrel\"\}\}]")), String("a barrel broken dropped nothing"))
+    check(not holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:brick\"\}\}]")), String("an emptied barrel dropped what it had"))
+    expect(mut rig, steve, String("mason:store 2 -60 20 s barrel;p 9 clay;b"), String("stored ."))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:clay\"\}\}]")), String("a barrel filled and broken lost what it had"))
+    // Both halves of a large chest, the first of which is the one to the east, also under a block that keeps
+    // it shut.
+    rig.console(String("setblock 2 -59 20 minecraft:stone"))
+    expect(mut rig, steve, String("mason:store 2 -60 20 s chest[facing=north,type=left];f chest[facing=north,type=right];p 0 apple;p 30 stick;r"), String("stored 54 0:apple 30:stick."))
+    let (first, second) = (answer(mut rig, String("data get block 3 -60 20 Items")), answer(mut rig, String(has)))
+    check(first.contains("apple") and second.contains("stick") and second.contains("Slot: 3b"), "a large chest: {first} and {second}")
+    expect(mut rig, steve, String("mason:store 3 -60 20 p 31 clay;r"), String("stored 54 0:apple 30:stick 31:clay."))
+    expect(mut rig, steve, String("mason:store 2 -60 20 r"), String("stored 54 0:apple 30:stick 31:clay."))
+    // Emptied as a player breaks it, it doesn't drop what was taken out, and drops the rest.
+    rig.console(String("setblock -2 -60 3 minecraft:barrel\{Items:[\{Slot:0b,id:\"minecraft:brick\"\},\{Slot:1b,id:\"minecraft:bone\"\}]\}"))
+    rig.tick_n(2)
+    rig.send(steve, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: -2, y: -60, z: 3 }, direction: 1u8, sequence: 1 }, State.Play))
+    rig.tick_n(3)
+    check(holds(mut rig, String("block -2 -60 3 minecraft:air")), String("Steve broke no barrel"))
+    check(holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:bone\"\}\}]")), String("a barrel broken lost what nobody took out"))
+    check(not holds(mut rig, String("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:brick\"\}\}]")), String("a barrel broken dropped what a plugin took out"))
+    // A pot and a jukebox have a field for theirs, and a stone has nothing.
+    expect(mut rig, steve, String("mason:store 6 -60 20 s decorated_pot;p 0 stick;r"), String("stored 1 0:stick."))
+    let pot = answer(mut rig, String("data get block 6 -60 20 item"))
+    check(pot.contains("minecraft:stick"), "a pot: {pot}")
+    expect(mut rig, steve, String("mason:store 8 -60 20 s jukebox;p 0 music_disc_cat;r"), String("stored 1 0:music_disc_cat."))
+    expect(mut rig, steve, String("mason:store 10 -60 20 s stone;r"), String("refused "))
+    rig.console(String("kill @e[type=item]"))
+}
+
 fn exercise(dir: String, runtime: String) {
     var rig = started(dir, runtime == "wasm")
     for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set noon"] { rig.console(String(c)) }
@@ -409,6 +538,7 @@ fn exercise(dir: String, runtime: String) {
     expect(mut rig, steve, String("mason:act 2 -60 2 \"\{act:'dance'\}\""), String("refused "))
     expect(mut rig, steve, String("mason:act 2 -60 2 \"\{\}\""), String("refused "))
 
+    stores(mut rig, steve)
     works(mut rig, steve)
 
     rig.console(String("kill @e[type=item]"))
