@@ -29,7 +29,7 @@ int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 ## world_name
 
-世界的维度 ID。
+世界的维度 ID。已关闭的世界在它的 `world_unload` 中，以及在不得不离开它的玩家的 `player_change_world` 中，仍能取得该 ID。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

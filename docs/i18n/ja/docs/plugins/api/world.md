@@ -29,7 +29,7 @@ int32_t calcite_v1_world_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 ## world_name
 
-ワールドのディメンション ID。
+ワールドのディメンション ID。閉じられたワールドでも、その `world_unload` と、そこから出されたプレイヤーの `player_change_world` ではまだ取得できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

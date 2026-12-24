@@ -29,7 +29,7 @@ Resultado: [`handle:world`](README.md#handles). O mundo.
 
 ## world_name
 
-O ID de dimensão de um mundo.
+O ID de dimensão de um mundo. Um mundo fechado ainda o tem no seu `world_unload` e no `player_change_world` dos jogadores que tiveram de sair dele.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

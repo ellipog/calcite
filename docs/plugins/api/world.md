@@ -29,7 +29,7 @@ Result: [`handle:world`](README.md#handles). The world.
 
 ## world_name
 
-A world's dimension ID.
+A world's dimension ID. A closed one still has it in its `world_unload` and in the `player_change_world` of players who had to leave it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -29,7 +29,7 @@ Resultat: [`handle:world`](README.md#handles). Verdenen.
 
 ## world_name
 
-Dimensjons-ID-en til en verden.
+Dimensjons-ID-en til en verden. En lukket verden har den fortsatt i sin `world_unload` og i `player_change_world` for spillere som måtte forlate den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

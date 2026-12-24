@@ -29,7 +29,7 @@ Resultat: [`handle:world`](README.md#handles). Världen.
 
 ## world_name
 
-En världs dimensions-id.
+En världs dimensions-id. En stängd värld har det fortfarande i sin `world_unload` och i `player_change_world` för spelare som var tvungna att lämna den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
