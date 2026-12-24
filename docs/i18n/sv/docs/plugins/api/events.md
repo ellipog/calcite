@@ -1661,6 +1661,7 @@ En spelares klient är på väg att få kommandona som den visar och komplettera
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `commands` | `list:str` | ja | Kommandonas namn, utan `/`. |
+| `trees` | `list:nbt` | ja | Argumenten som klienten visar för dina kommandon i stället för dem de registrerades med: en lista, tom från början, där du lägger till compounds med `commands`, deras handtag, och `nodes`. Utan noder visar klienten inget av dem. Servern läser fortfarande ett kommando så som det registrerades. |
 
 ## client_options
 
@@ -3357,3 +3358,20 @@ Det är avgjort vem en klient är, av sessionsservern, autentiseringsleverantör
 | `uuid` | `str` | ja | UUID som text. Bara ett plugin med `auth` kan ändra det. |
 | `properties` | `list:nbt` | ja | Det sessionsservern säger om dem, en lista med compounds med `name`, `value` och, om den är signerad, `signature`. Skinnet finns i den som heter `textures`. |
 | `reason` | `text` | ja | Varför den avvisas, om händelsen avbryts. |
+
+## brew_mix
+
+Frågar om en stapel i ett bryggställ, för en blandning som `brew_mix_add` fick med `calcite:asks`. Ett svar gäller den sortens stapel i det stället i en sekund.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Bryggstället. |
+| `mix` | `str` | nej | Blandningens ID. Låt andra plugins blandningar vara. |
+| `ingredient` | `bool` | nej | Om den ligger i ingrediensens plats, och inte i en för flaskor. |
+| `item` | `item` | nej | Stapeln. |
+| `takes` | `bool` | ja | Om blandningen tar den. Till en början är det falskt. |

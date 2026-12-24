@@ -1,0 +1,551 @@
+/// Commands a plugin runs (D2905), on Wasmtime. Where no command runs, as in a handler of chat, one runs before
+/// the call goes on: what the call did goes first and what it does next comes after, it reads what came of it, and
+/// it hears what's said. As a player, an entity and a command block. While a command runs, as in the plugin's own
+/// or in the handler of an event it set off, one goes into that one's queue. One waits where a plugin listens to
+/// what it sets off, where the server is in the middle of something, where it's another plugin's, and always for a
+/// native plugin, and the answer says why. Then every kind of command is run while a plugin listens to everything,
+/// so `command_events` lacks none of what they set off.
+module test.plugin_commands_now
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundSystemChat, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, make_dir_all, remove_dir_all, remove_file, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer_fast, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
+
+const RUNS: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegistryEntry, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Greedy, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "runs", api: "1.21")
+pub struct Runs {
+    act: Act
+    inner: Inner
+    on_chat: OnChat
+    on_toggle: OnToggle
+    on_teleport: OnTeleport
+    on_hurt: OnHurt
+}
+
+fn say(ctx: ServerCtx, what: str, answer: List<u8>) ! AbiError {
+    let ok(Tag.Compound(m)) = from_bytes(answer) else return
+    var parts = List<String>()
+    for key in ["later", "known", "fault", "success", "result"] {
+        if let v = m.find(key) {
+            parts.push("{key} {if let Tag.String(s) = v { s.copy() } else { "{v.as_int() ?? -1}" }}")
+        }
+    }
+    if let said = m.find("said") {
+        if let Tag.List(all) = said { parts.push("said {all.len()}") }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{what}: {parts.join(", ")}")
+}
+
+fn from(fields: List<(str, Tag)>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    for (key, value) in fields { m.insert(String(key), value.copy()) }
+    return to_bytes(Tag.Compound(m))
+}
+
+// What's in the first slot, as the plugin reads it itself.
+fn first(ctx: ServerCtx, p: Player) -> String ! AbiError {
+    let stack = try ctx.inventory_get(try ctx.player_inventory(p), 0)
+    let ok(Tag.Compound(m)) = from_bytes(stack) else return "nothing"
+    let id = if let v = m.find("id") { v.as_str() ?? "?" } else { return "nothing" }
+    let count = if let v = m.find("count") { v.as_int() ?? 0 } else { 1 }
+    return "{count} {id}"
+}
+
+// Within a command, `/runs:act now give Ann stone`, and outside one, as she says `now give Ann stone` in chat.
+@command("act")
+pub fn act(ctx: ServerCtx, src: Source, line: Greedy) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    try does(ctx, p, line.text)
+    return Text.plain("done")
+}
+
+@on("player_chat")
+pub fn on_chat(ctx: ServerCtx, e: Event) ! AbiError {
+    let who = e.get<u64>("player") else return
+    let sent = e.fields.find(String("message")) else return
+    let Tag.String(said) = sent else return
+    try Event.cancel(ctx, true)
+    try does(ctx, Player { raw: who }, said)
+}
+
+fn does(ctx: ServerCtx, p: Player, all: String) ! AbiError {
+    let at = all.find(" ") ?? all.len()
+    let what = all[..at].copy()
+    let line = all[at..].trim().copy()
+    match what {
+        "now" => try say(ctx, "now", try ctx.command_run_now([], line)),
+        "hears" => try say(ctx, "hears", try ctx.command_run_now(from([("hears", Tag.Byte(1))]), line)),
+        "mine" => try say(ctx, "mine", try ctx.player_run_command_now(p, line)),
+        "check" => {
+            try say(ctx, "check", try ctx.command_check([], line))
+            try say(ctx, "hers", try ctx.command_check(from([("player", Tag.Long(i64.wrap(p.raw)))]), line))
+        },
+        "pig" => {
+            let world = try ctx.world_by_name("minecraft:overworld")
+            for raw in try ctx.world_entities(world) {
+                if (try ctx.id_name(RegistryEntry { raw: raw.kind })) == "minecraft:pig" {
+                    try say(ctx, "pig", try ctx.command_run_now(from([("entity", Tag.Long(i64.wrap(raw.entity))), ("level", Tag.Int(2)), ("hears", Tag.Byte(1))]), line))
+                }
+            }
+        },
+        "block" => {
+            let world = try ctx.world_by_name("minecraft:overworld")
+            try say(ctx, "block", try ctx.command_run_now(from([("block", Tag.IntArray([3, -60, 0])), ("world", Tag.Long(i64.wrap(world.raw)))]), line))
+        },
+        "turns" => try turns(ctx, p),
+        "order" => {
+            // The first is one somebody listens to.
+            try say(ctx, "first", try ctx.command_run_now([], "execute store success score Ann out run time set day"))
+            try say(ctx, "second", try ctx.player_run_command_now(p, "scoreboard players add @s out 4"))
+            try say(ctx, "third", try ctx.command_run_now([], "scoreboard players operation Ann out += Ann out"))
+            try say(ctx, "none", try ctx.command_run_now([], "nothere a"))
+        },
+        "stages" => try stages(ctx, p),
+        "outer" => {
+            // One of the plugin's own, another plugin's, one there isn't and two of the game's.
+            try say(ctx, "own", try ctx.command_run_now([], "runs:inner"))
+            try say(ctx, "theirs", try ctx.command_run_now([], "other:hello"))
+            try say(ctx, "none", try ctx.command_run_now([], "nothere a"))
+            try say(ctx, "score", try ctx.command_run_now([], "scoreboard players add Ann runs 5"))
+            try say(ctx, "more", try ctx.player_run_command_now(p, "scoreboard players operation Ann out = Ann runs"))
+        },
+        _ => {},
+    }
+}
+
+// Text, a command and an item, each after what came before it, and what the next line reads.
+fn turns(ctx: ServerCtx, p: Player) ! AbiError {
+    try ctx.player_send(p, try Text.plain("one").component(ctx), false)
+    try say(ctx, "tellraw", try ctx.command_run_now([], "tellraw Ann 'two'"))
+    try ctx.player_send(p, try Text.plain("three").component(ctx), false)
+    try ctx.log(LOG_LEVEL_INFO, "before {try first(ctx, p)}")
+    try say(ctx, "give", try ctx.command_run_now([], "give Ann stone 3"))
+    try ctx.log(LOG_LEVEL_INFO, "after {try first(ctx, p)}")
+    try say(ctx, "clear", try ctx.command_run_now([], "clear Ann stone 1"))
+    try ctx.log(LOG_LEVEL_INFO, "then {try first(ctx, p)}")
+    try ctx.player_send(p, try Text.plain("four").component(ctx), false)
+}
+
+// Another stack and more experience, which go before the command.
+fn stages(ctx: ServerCtx, p: Player) ! AbiError {
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:diamond"))
+    stack.insert("count", Tag.Int(3))
+    try ctx.inventory_set(try ctx.player_inventory(p), 4, to_bytes(Tag.Compound(stack)))
+    try ctx.player_give_experience(p, 5)
+    try say(ctx, "now", try ctx.command_run_now([], "seed"))
+}
+
+@command("inner")
+pub fn inner(ctx: ServerCtx) -> Text ! Text {
+    try ctx.log(LOG_LEVEL_INFO, "inner runs")
+    return Text.plain("done")
+}
+
+// A command that moves somebody runs still.
+@on("player_teleport")
+pub fn on_teleport(ctx: ServerCtx, _e: Event) ! AbiError {
+    try say(ctx, "moves", try ctx.command_run_now([], "say moved"))
+}
+
+@on("player_toggle")
+pub fn on_toggle(ctx: ServerCtx, e: Event) ! AbiError {
+    let who = e.get<u64>("player") else return
+    if e.get<bool>("on") ?? false {
+        try say(ctx, "sneaks", try ctx.command_run_now([], "give Ann dirt 2"))
+        try ctx.log(LOG_LEVEL_INFO, "sneaking with {try first(ctx, Player { raw: who })}")
+    }
+}
+
+// The server is in the middle of the blow.
+@on("entity_damage")
+pub fn on_hurt(ctx: ServerCtx, _e: Event) ! AbiError {
+    try say(ctx, "hurt", try ctx.command_run_now([], "say ouch"))
+}
+"#
+
+const OTHER: str = #"
+import calcite.{AbiError, CAP_COMMANDS, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "other", api: "1.21")
+pub struct Other {
+    hello: Hello
+    on_time: OnTime
+    on_slot: OnSlot
+}
+
+@command("hello")
+pub fn hello(ctx: ServerCtx) -> Text ! Text {
+    assert(try ctx.has_capability(CAP_COMMANDS))
+    try ctx.log(1, "hello runs")
+    return Text.plain("hello")
+}
+
+@on("time_skip")
+pub fn on_time(ctx: ServerCtx, _e: Event) ! AbiError {
+    try ctx.log(1, "time")
+}
+
+@on("inventory_slot_change")
+pub fn on_slot(ctx: ServerCtx, _e: Event) ! AbiError {
+    try ctx.log(1, "slot")
+}
+"#
+
+// Every built-in event, so the server has nothing to pass over.
+const LISTENER: str = #"
+import calcite.{PRIORITY_NORMAL, STATUS_OK}
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+pub fn on_load(ctx: u64) -> i32 {
+    var handle: u64 = 0
+    for event in 0u32..256 {
+        _ = abi.event_subscribe(ctx, event, PRIORITY_NORMAL, mut handle)
+    }
+    return STATUS_OK
+}
+
+@export_c("calcite_v1_on_unload")
+pub fn on_unload(ctx: u64) -> i32 {
+    _ = ctx
+    return STATUS_OK
+}
+
+@export_c("calcite_v1_on_call", on_panic: -19)
+pub fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    _ = (ctx, kind, target, input_len)
+    return STATUS_OK
+}
+"#
+
+// One of each kind of command, on a flat world with Ann, a pig and a chest.
+const KINDS: [str; 75] = [
+    "stages",
+    "advancement grant Ann only minecraft:story/root", "advancement revoke Ann everything", "attribute Ann minecraft:max_health base set 30",
+    "bossbar add runs:bar 'bar'", "bossbar set runs:bar players Ann", "bossbar remove runs:bar", "clone 0 -61 0 1 -61 1 4 -58 4", "damage Ann 1", "damage @e[type=pig,limit=1] 1",
+    "data get entity Ann Health", "data merge entity @e[type=pig,limit=1] \{Fire:20s\}", "data merge storage runs:s \{a:1\}", "data merge block 3 -60 3 \{CustomName:'box'\}", "defaultgamemode survival",
+    "difficulty easy", "difficulty peaceful", "effect give Ann speed 5", "effect give Ann instant_health", "effect give Ann instant_damage", "effect clear Ann", "enchant Ann sharpness",
+    "execute as Ann at @s run say hi", "execute as @e[type=pig] run data get entity @s Health", "execute summon armor_stand run kill @s", "experience add Ann 100", "experience set Ann 0 levels",
+    "fill 6 -60 6 7 -60 7 stone", "fill 6 -60 6 7 -60 7 air destroy", "fillbiome 0 -60 0 1 -60 1 desert", "forceload add 0 0", "forceload remove all", "gamemode creative Ann", "gamemode survival Ann", "gamerule show_death_messages false",
+    "give Ann stone 64", "give Ann stone 6400", "clear Ann", "item replace entity Ann armor.head with iron_helmet", "item replace block 3 -60 3 container.0 with stone 5", "loot give Ann loot minecraft:chests/igloo_chest",
+    "loot spawn 0 -60 0 loot minecraft:chests/igloo_chest", "me waves", "msg Ann hi", "particle flame 0 -60 0", "place feature minecraft:oak", "playsound minecraft:block.stone.break master Ann", "random value 1..5",
+    "recipe give Ann *", "recipe take Ann *", "ride Ann mount @e[type=pig,limit=1]", "ride Ann dismount", "rotate Ann 0 0", "say hi", "schedule function runs:none 1t", "scoreboard players set Ann runs 1", "seed",
+    "setblock 5 -60 5 tnt", "setblock 5 -60 5 water", "setblock 5 -60 5 air destroy", "setworldspawn 0 -60 0", "spawnpoint Ann", "spreadplayers 0 0 1 5 false Ann", "summon pig 8 -60 8", "summon creeper 8 -60 8 \{ignited:1b\}", "tag Ann add runs",
+    "team add runs", "team join runs Ann", "teleport Ann 0 -60 0", "execute in the_nether run teleport Ann 0 100 0", "execute in overworld run teleport Ann 0 -60 0", "time set day", "weather rain", "kill @e[type=pig]", "kill Ann",
+]
+
+fn chats(rig: mut Rig, at: usize) -> List<String> {
+    let packets: List<(i32, List<u8>)> = rig.clients[at].play_bytes.take() ?? []
+    rig.clients[at].play_bytes = some([])
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<String>()
+    for (id, body) in packets {
+        if names[usize.wrap(id)] != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        out.push(ClientboundSystemChat.read(mut r)!.content.to_json().replace("\"", ""))
+    }
+    return out
+}
+
+// What the plugin logged since the last time.
+fn told(rig: mut Rig) -> List<String> {
+    return lines(mut rig).filter(|l| l.0 == "runs").map(|l| l.1.copy())
+}
+
+// What any plugin did, by its ID.
+fn lines(rig: mut Rig) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Log(id, _, line) = n { out.push((id.copy(), line.copy())) }
+        }
+    }
+    return out
+}
+
+/// A server with the plugins, and what went wrong with them so far, so that one run tells of all of it.
+struct Case {
+    rig: Rig
+    wrong: List<String> = []
+}
+
+impl Case {
+    fn want(mut self, is_so: bool, what: String) {
+        if not is_so { self.wrong.push(what.copy()) }
+    }
+
+    fn same(mut self, got: List<String>, wanted: List<str>, what: str) {
+        self.want(got == wanted.map(|w| String(w)), "{what}: {got}, not {wanted}")
+    }
+
+    /// The plugin logs exactly `wanted` as Ann says `line`, where no command runs.
+    fn asks(mut self, line: str, wanted: List<str>, what: str) {
+        self.sees(says(line), wanted, what)
+    }
+
+    /// It logs one line for that, which begins so.
+    fn begins(mut self, line: str, start: str, what: str) {
+        _ = told(mut self.rig)
+        self.rig.send(0, says(line))
+        self.rig.tick_n(2)
+        let got = told(mut self.rig)
+        self.want(got.len() == 1 and got[0].starts_with(start), "{what}: {got}")
+    }
+
+    /// The same as she gives it to the plugin's command.
+    fn types(mut self, line: str, wanted: List<str>, what: str) {
+        self.sees(packet(ServerboundChatCommand { command: "runs:act {line}" }, State.Play), wanted, what)
+    }
+
+    // If it logs something else, all the server logged and Ann was told is told of too.
+    fn sees(mut self, sent: own List<u8>, wanted: List<str>, what: str) {
+        _ = self.rig.server.take_logs()
+        _ = told(mut self.rig)
+        self.rig.send(0, sent)
+        self.rig.tick_n(2)
+        let got = told(mut self.rig)
+        if got != wanted.map(|w| String(w)) {
+            let all = self.rig.server.take_logs().map(|e| e.message.copy())
+            let heard = chats(mut self.rig, 0)
+            self.wrong.push("{what}: {got}, not {wanted}; the log: {all}; Ann is told: {heard}")
+        }
+    }
+
+    /// The scoreboard's score of Ann's.
+    fn score(mut self, of: str) -> String {
+        return answer_fast(mut self.rig, "scoreboard players get Ann {of}")
+    }
+}
+
+fn says(line: str, rest: str = "") -> List<u8> {
+    return packet(ServerboundChat { message: "{line}{rest}", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play)
+}
+
+fn started(dir: String, runtime: String, ids: List<str>) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    vanilla.world.settings.chat_spam_threshold_seconds = 0
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: ids.map(|i| String(i)) }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == ids.len(), "{host.plugins.len()} plugins")
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    let ann = rig.configure("Ann")
+    rig.clients[ann].play_bytes = some([])
+    rig.finish_join(ann)
+    rig.tick_n(3)
+    for line in ["op Ann", "scoreboard objectives add runs dummy", "scoreboard objectives add out dummy", "setblock 3 -60 0 command_block", "setblock 3 -60 3 chest", "summon pig 4 -60 4 \{NoAI:1b,Silent:1b\}", "tp Ann 0 -60 0"] { rig.console(line) }
+    rig.accept_pending(ann)
+    rig.tick_n(2)
+    return rig
+}
+
+fn exercise(dir: String, runtime: String) {
+    var t = Case { rig: started(dir, runtime, ["runs", "other"]) }
+    if runtime != "wasm" {
+        // All a native plugin asks for waits, and is done after its call.
+        t.asks("now give Ann stone 3", ["now: later native"], "a native plugin's")
+        let has = answer_fast(mut t.rig, "clear Ann stone 0")
+        t.want(has.contains("3"), "it's done: {has}")
+        finished(mut t.rig)
+        assert(t.wrong.is_empty(), t.wrong.join("\n"))
+        return
+    }
+    // No command runs.
+    _ = chats(mut t.rig, 0)
+    t.asks("turns", ["tellraw: known 1, success 1, result 1", "before nothing", "give: known 1, success 1, result 1", "after 3 minecraft:stone", "clear: known 1, success 1, result 1", "then 2 minecraft:stone"], "one after the other")
+    let said = chats(mut t.rig, 0).filter(|c| not c.contains("commands."))
+    t.same(said, ["one", "two", "three", "four"], "in the order it said it")
+    t.rig.console("clear Ann")
+    // Somebody listens to slots, which doesn't keep a command that gives something: they hear of it after.
+    _ = lines(mut t.rig)
+    t.rig.send(0, says("now give Ann stone 1"))
+    t.rig.tick_n(2)
+    let both = lines(mut t.rig).map(|l| "{l.0} {l.1}")
+    let ran = both.position(|l| l == "runs now: known 1, success 1, result 1")
+    let slot = both.position(|l| l == "other slot")
+    t.want(ran != none and slot != none and slot > ran, "a new item, and who listens to slots: {both}")
+    t.rig.console("clear Ann")
+
+    t.asks("now nothere a b", ["now: known 0"], "one there isn't")
+    t.asks("check give Ann stone", ["check: known 1", "hers: known 1"], "one there is")
+    t.asks("check nothere", ["check: known 0", "hers: known 0"], "and one there isn't")
+    // As vanilla's exception says it, and nobody's told, not even where it would have waited.
+    _ = chats(mut t.rig, 0)
+    t.asks("check give Ann nothing_like_it", ["check: known 1, fault Unknown item 'minecraft:nothing_like_it' at position 9: give Ann <--[HERE]", "hers: known 1, fault Unknown item 'minecraft:nothing_like_it' at position 9: give Ann <--[HERE]"], "one that can't be read")
+    t.asks("now give Ann nothing_like_it", ["now: known 1, fault Unknown item 'minecraft:nothing_like_it' at position 9: give Ann <--[HERE]"], "and run")
+    t.asks("mine give Ann nothing_like_it", ["mine: known 1, fault Unknown item 'minecraft:nothing_like_it' at position 9: give Ann <--[HERE]"], "and run as herself")
+    t.begins("now time nothing_like_it", "now: known 1, fault ", "one that would wait")
+    let nobody = chats(mut t.rig, 0)
+    t.want(not nobody.any(|c| c.contains("nothing_like_it")), "nobody's told: {nobody}")
+    t.asks("hears list", ["hears: known 1, success 1, result 1, said 1"], "one that's heard")
+    t.asks("hears give Ann nothing_like_it", ["hears: known 1, fault Unknown item 'minecraft:nothing_like_it' at position 9: give Ann <--[HERE]"], "one that's heard and can't be read")
+    t.asks("hears clear Ann bedrock", ["hears: known 1, success 0, result 0, said 1"], "why it failed")
+    t.asks("mine give @s dirt", ["mine: known 1, success 1, result 1"], "as herself")
+    t.asks("pig data get entity @s Air", ["pig: known 1, success 1, result 300, said 1"], "as a pig")
+    t.asks("block say hi", ["block: known 1, success 1, result 1"], "as a command block")
+    let last = answer_fast(mut t.rig, "data get block 3 -60 0 LastOutput")
+    t.want(last.contains("hi") or last.contains("no elements"), "the block heard: {last}")
+
+    // Another plugin's, and one somebody listens to.
+    t.asks("now other:hello", ["now: later plugin"], "another plugin's")
+    t.asks("now time set day", ["now: later heard"], "one that's listened to")
+    // Those after it wait too, whoever runs them, and then each runs in its turn.
+    t.asks("order", ["first: later heard", "second: later before", "third: later before", "none: known 0"], "after one that waits")
+    let turned = t.score("out")
+    t.want(turned.contains("has 10"), "in the order they were given: {turned}")
+    t.begins("now time query day", "now: known 1, success 1, ", "one like it that isn't")
+    t.asks("now reload", ["now: later busy"], "one that can't run in a call")
+
+    // From other handlers.
+    t.rig.console("op Ann")
+    t.rig.console("clear Ann")
+    _ = told(mut t.rig)
+    t.rig.send(0, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    t.rig.tick_n(2)
+    let sneaks = told(mut t.rig)
+    t.same(sneaks, ["sneaks: known 1, success 1, result 1", "sneaking with 2 minecraft:dirt"], "from a handler")
+    t.rig.console("gamemode survival Ann")
+    _ = told(mut t.rig)
+    t.rig.console("clear Ann")
+    t.rig.tick_n(2)
+
+    // While a command runs, all of it goes into that one's queue, as recorded on Paper 26.4.1. What the call does
+    // goes first, and then each in its order, the plugin's own and another's too.
+    _ = chats(mut t.rig, 0)
+    t.types("turns", ["tellraw: later command, known 1", "before nothing", "give: later command, known 1", "after nothing", "clear: later command, known 1", "then nothing"], "in the queue")
+    let queued = chats(mut t.rig, 0).filter(|c| not c.contains("commands."))
+    t.same(queued, ["one", "three", "four", "done", "two"], "what the call says goes before what waits")
+    let left = answer_fast(mut t.rig, "clear Ann stone 0")
+    t.want(left.contains("2"), "then they're done: {left}")
+    _ = lines(mut t.rig)
+    t.rig.send(0, packet(ServerboundChatCommand { command: "runs:act outer" }, State.Play))
+    t.rig.tick_n(2)
+    let all = lines(mut t.rig).filter(|l| l.1 != "slot").map(|l| "{l.0} {l.1}")
+    t.same(all, ["runs own: later command, known 1", "runs theirs: later command, known 1", "runs none: known 0", "runs score: later command, known 1", "runs more: later command, known 1", "runs inner runs", "other hello runs"], "each in its turn")
+    let (runs, out) = (t.score("runs"), t.score("out"))
+    t.want(runs.contains("has 5") and out.contains("has 5"), "the last one read what the one before did: {runs} {out}")
+    // One that can't be read never waits.
+    t.types("now give Ann nothing_like_it", ["now: known 1, fault Unknown item 'minecraft:nothing_like_it' at position 9: give Ann <--[HERE]"], "one that can't be read, in the queue")
+    t.types("hears list", ["hears: known 1, success 1, result 1, said 1"], "one that's heard doesn't wait")
+    _ = told(mut t.rig)
+    t.rig.console("tp Ann 1 -60 1")
+    t.rig.accept_pending(0)
+    t.rig.tick_n(2)
+    let moves = told(mut t.rig)
+    t.same(moves, ["moves: later command, known 1"], "in an event that a command sets off")
+
+    // The server is in the middle of the blow, and no command runs.
+    t.rig.console("effect give Ann poison 3")
+    t.rig.tick_n(40)
+    let hurt = told(mut t.rig)
+    t.want(hurt.contains("hurt: later busy"), "in the middle of a blow: {hurt}")
+    finished(mut t.rig)
+    assert(t.wrong.is_empty(), t.wrong.join("\n"))
+}
+
+fn finished(rig: mut Rig) {
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// Every kind of command while a plugin listens to everything there is.
+fn sweep(dir: String, runtime: String) {
+    var rig = started(dir, runtime, ["runs", "listener"])
+    rig.server.check_command_events()
+    var missing = List<String>()
+    var told_why = false
+    for line in KINDS {
+        _ = told(mut rig)
+        rig.send(0, if line == "stages" { says(line) } else { says("now ", line) })
+        rig.tick()
+        rig.accept_pending(0)
+        let said = told(mut rig)
+        if not said.any(|l| l.starts_with("now: known 1") or l == "now: later heard") {
+            // The first one says all there is to know, and the others are often for the same reason.
+            let because = if told_why { String() } else { "; the log: {rig.server.take_logs().map(|e| e.message.copy())}; Ann is told: {chats(mut rig, 0)}; she's gone: {rig.clients[0].closed}" }
+            told_why = true
+            missing.push("{line} didn't run: {said}{because}")
+        }
+        missing.extend(rig.server.take_unlisted())
+    }
+    assert(missing.is_empty(), "events `command_events` lacks:\n{missing.join("\n")}")
+    finished(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_COMMANDS_NOW_DIR") {
+        set_workers(case_workers())
+        let runtime = variable("CALCITE_COMMANDS_NOW_RUNTIME")!
+        if variable("CALCITE_COMMANDS_NOW_CASE") == some(String("sweep")) { sweep(dir, runtime) } else { exercise(dir, runtime) }
+        return
+    }
+    let prebuilt = variable("CALCITE_COMMANDS_NOW_FIXTURES")
+    let publish = "CALCITE_BUILD_COMMANDS_NOW_FIXTURES"
+    var wrong = List<String>()
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["runs", "other", "listener"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "runs", String(RUNS), "\"commands\", \"events\", \"world_write\", \"whole_world\", \"console\", \"player_admin\"", wasm, "1.21"), "building runs needs calx")
+            assert(build_plugin(dir.copy(), "other", String(OTHER), "\"commands\", \"events\", \"whole_world\"", wasm, "1.21"), "building other needs calx")
+            assert(build_plugin(dir.copy(), "listener", String(LISTENER), "\"commands\", \"events\", \"virtual\", \"whole_world\", \"world_write\", \"action_audit\", \"raw_packets\", \"auth\", \"moderation\", \"terrain\"", wasm, "1.21"), "building listener needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for (case, skipped) in [("runs", "listener"), ("sweep", "other")] {
+                if case == "sweep" and runtime != "wasm" { continue }
+                let home = temp_dir()!
+                copy_dir_all(plugins.copy(), join(home.copy(), "plugins"))!
+                for ext in ["toml", "wasm", "so", "dylib", "dll"] {
+                    let file = join(home.copy(), "plugins/{skipped}.{ext}")
+                    if is_file(file) { remove_file(file)! }
+                }
+                let done = Command.new(current_exe()).arg("plugin_commands_now").env("CALCITE_COMMANDS_NOW_DIR", home.copy()).env("CALCITE_COMMANDS_NOW_RUNTIME", String(runtime)).env("CALCITE_COMMANDS_NOW_CASE", String(case)).output()!
+                if not done.status.success() { wrong.push("{runtime} {case}: {done.text()}{done.error_text()}") }
+                println("{runtime} {case}")
+                remove_dir_all(home)!
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+    println("ok")
+}

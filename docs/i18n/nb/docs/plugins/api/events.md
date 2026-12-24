@@ -1661,6 +1661,7 @@ Klienten til en spiller er i ferd med å få sendt kommandoene den viser og full
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `commands` | `list:str` | ja | Navnene på kommandoene, uten `/`. |
+| `trees` | `list:nbt` | ja | Argumentene klienten viser for kommandoene dine i stedet for dem de ble registrert med: en liste, tom til å begynne med, der du legger til compounds med `commands`, handlene deres, og `nodes`. Uten noder viser klienten ingen av dem. Serveren leser fortsatt en kommando slik den ble registrert. |
 
 ## client_options
 
@@ -3357,3 +3358,20 @@ Det er avgjort hvem en klient er, av øktserveren, autentiseringsleverandøren, 
 | `uuid` | `str` | ja | UUID-en som tekst. Bare en plugin med `auth` kan endre den. |
 | `properties` | `list:nbt` | ja | Det øktserveren sier om dem, en liste over compounder med `name`, `value` og, hvis den er signert, `signature`. Skinnet er i den som heter `textures`. |
 | `reason` | `text` | ja | Hvorfor den avvises, hvis hendelsen avbrytes. |
+
+## brew_mix
+
+Spør om en stabel i et bryggestativ, for en blanding `brew_mix_add` fikk med `calcite:asks`. Et svar gjelder den slags stabel i det stativet i ett sekund.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Bryggestativet. |
+| `mix` | `str` | nei | ID-en til blandingen. La blandingene til andre plugins være. |
+| `ingredient` | `bool` | nei | Om den er i plassen til ingrediensen, og ikke i en til flasker. |
+| `item` | `item` | nei | Stabelen. |
+| `takes` | `bool` | ja | Om blandingen tar den. Til å begynne med er det usant. |

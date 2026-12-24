@@ -1661,6 +1661,7 @@ A player's client is about to be sent the commands it shows and completes. A nam
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `commands` | `list:str` | yes | The commands' names, without the `/`. |
+| `trees` | `list:nbt` | yes | The arguments the client shows of your commands in place of those they were registered with: a list, empty at first, to add compounds of `commands`, their handles, and `nodes` to. With no nodes, the client is shown none of them. The server still reads a command as it was registered. |
 
 ## client_options
 
@@ -1793,7 +1794,7 @@ A thrown potion broke, before it does anything to anybody. Cancelling keeps its 
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Optional. |
 | `lingering` | `bool` | no | Whether it's a lingering potion. |
 | `targets` | [`list:handle:entity`](README.md#handles) | yes | Who gets its effects, if it has any: mobs and players near it. A handler can add others in the same world. Empty for a lingering potion. |
-| `strengths` | `list:f64` | yes | One for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
+| `strengths` | `list:f64` | yes | A list of doubles, one for each of `targets`: how strongly it reaches them, up to 1. Those at 0 get nothing. |
 | `hurt` | [`list:handle:entity`](README.md#handles) | yes | Those its water hurts. A handler can take some out and add other mobs. Optional. |
 | `put_out` | [`list:handle:entity`](README.md#handles) | yes | Those on fire that its water puts out. Optional. |
 | `refreshed` | [`list:handle:entity`](README.md#handles) | yes | The axolotls that its water gives air. Optional. |
@@ -3357,3 +3358,20 @@ It's settled who a client is, by the session server, the authentication provider
 | `uuid` | `str` | yes | The UUID as text. Only a plugin with `auth` can change it. |
 | `properties` | `list:nbt` | yes | What the session server says of them, a list of compounds with `name`, `value` and, if it's signed, `signature`. The skin is in the one named `textures`. |
 | `reason` | `text` | yes | Why it's turned away, if cancelled. |
+
+## brew_mix
+
+Asks about a stack in a brewing stand, for a mix `brew_mix_add` got with `calcite:asks`. An answer is good for that kind of stack in that stand for a second.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The brewing stand. |
+| `mix` | `str` | no | The mix's ID. Leave out those of other plugins. |
+| `ingredient` | `bool` | no | Whether it's in the ingredient's slot, and not in one for bottles. |
+| `item` | `item` | no | The stack. |
+| `takes` | `bool` | yes | Whether the mix takes it, which is false to begin with. |

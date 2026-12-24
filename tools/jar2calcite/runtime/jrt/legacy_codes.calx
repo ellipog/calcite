@@ -1,0 +1,340 @@
+module jrt.legacy_codes
+
+import jrt.chat.{BOLD, COLOR_VALUES, ITALIC, Node, OBFUSCATED, STRIKETHROUGH, Style, UNDERLINED, color_name, nearest_color, nearest_of}
+
+// Text with codes, as Adventure's `LegacyComponentSerializer` reads and writes it. It follows
+// adventure-text-serializer-legacy 5.2.0 (MIT, see licences/kyori.txt).
+
+/// The letters of Minecraft's codes: the colors, the decorations and the reset.
+pub const CODES: str = "0123456789abcdefklmnor"
+
+/// The place in `CODES` of a code's letter, in either case.
+pub fn code_at(r: rune) -> usize? {
+    let small = if r >= 'A' and r <= 'Z' { rune.try_from(u32(r) + 32) ?? r } else { r }
+    return CODES.find("{small}")
+}
+
+/// The decoration a code from `k` to `o` stands for.
+pub fn mark_for(at: usize) -> usize {
+    return match at {
+        16 => OBFUSCATED,
+        17 => BOLD,
+        18 => STRIKETHROUGH,
+        19 => UNDERLINED,
+        _ => ITALIC,
+    }
+}
+
+/// What a code says.
+pub enum Code {
+    Color(i32)
+    Mark(usize)
+    Reset
+}
+
+fn vanilla(at: usize) -> Code {
+    return if at < 16 { Code.Color(COLOR_VALUES[at]) } else if at < 21 { Code.Mark(mark_for(at)) } else { Code.Reset }
+}
+
+/// How one reads and writes: its character, the one before a hex color, whether it writes those
+/// colors, and whether as `x` and a code for each digit.
+pub struct Legacy {
+    pub character: rune = '§'
+    pub hex_character: rune = '#'
+    pub writes_hex: bool = false
+    pub writes_x: bool = false
+    /// The letters a plugin wants instead of Minecraft's, and what each says. A letter in both cases is
+    /// there twice.
+    pub letters: List<(rune, Code)>? = none
+}
+
+impl Legacy {
+    fn code_of(self, letter: rune) -> Code? {
+        if let own_letters = self.letters {
+            let at = own_letters.position(|l| l.0 == letter) else return none
+            return some(own_letters[at].1)
+        }
+        let at = code_at(letter) else return none
+        return some(vanilla(at))
+    }
+
+    // The letter that says it, or none if no letter does.
+    fn letter_of(self, code: Code) -> rune? {
+        if let own_letters = self.letters {
+            let at = own_letters.position(|l| l.1 == code) else return none
+            return some(own_letters[at].0)
+        }
+        var at = 0usize
+        for r in CODES.runes() {
+            if vanilla(at) == code {
+                return some(r)
+            }
+            at += 1
+        }
+        return none
+    }
+
+    // The color of its own that looks most like this one.
+    fn nearest(self, color: i32) -> i32 {
+        let own_letters = self.letters else return nearest_color(color)
+        var colors: List<i32> = []
+        for (_, code) in own_letters {
+            if let Color(c) = code {
+                colors.push(c)
+            }
+        }
+        return if colors.is_empty() { color } else { nearest_of(color, colors) }
+    }
+
+    /// The component in a text with codes.
+    pub fn read(self, text: String) -> Node {
+        var runes: List<rune> = []
+        for r in text.runes() {
+            runes.push(r)
+        }
+        // From the end back, so that a color covers only what no other color comes before.
+        var parts: List<Node> = []
+        var current: Node? = none
+        var is_done = false
+        var end = runes.len()
+        var at = runes.len()
+        while at > 0 {
+            at -= 1
+            if runes[at] != self.character or at + 1 >= runes.len() {
+                continue
+            }
+            let (code, before, after) = self.code_in(runes, at) else continue
+            var piece = current.take()
+            if at + after != end {
+                if let had = piece {
+                    if is_done {
+                        parts.push(had)
+                        is_done = false
+                        piece = some(Node.text(""))
+                    } else {
+                        piece = some(Node { contents: Node.text("").contents, extra: [had] })
+                    }
+                }
+                var next = piece ?? Node.text("")
+                next.contents = Node.text(text_of_runes(runes, at + after, end)).contents
+                piece = some(next)
+            }
+            var made = piece ?? Node.text("")
+            if not is_done {
+                match code {
+                    Color(c) => {
+                        made.style.color = made.style.color ?? some(c)
+                        is_done = true
+                    },
+                    Mark(i) => made.style.marks[i] = some(true),
+                    Reset => is_done = true,
+                }
+            }
+            current = some(made)
+            at -= before
+            end = at
+        }
+        if let last = current {
+            parts.push(last)
+        }
+        if parts.len() == 1 and end == 0 {
+            return parts[0].copy()
+        }
+        parts.reverse()
+        var out = Node.text(text_of_runes(runes, 0, end))
+        for p in parts {
+            out.add(p.copy())
+        }
+        return out
+    }
+
+    // The code at `at`, how much before `at` belongs to it, and how much from `at` on.
+    fn code_in(self, runes: List<rune>, at: usize) -> (Code, usize, usize)? {
+        let letter = runes[at + 1]
+        // The last of `§x§R§R§G§G§B§B`, whose digits are codes too.
+        if at >= 12 and runes[at - 12] == self.character and runes[at - 11] == 'x' {
+            var digits = String()
+            for i in 0usize..6 {
+                digits.push(runes[at - 9 + i * 2])
+            }
+            let c = hex_digits(digits) else return none
+            return some((Code.Color(c), 12, 2))
+        }
+        if letter == self.hex_character and at + 8 <= runes.len() {
+            let c = hex_digits(text_of_runes(runes, at + 2, at + 8)) else return none
+            return some((Code.Color(c), 0, 8))
+        }
+        let code = self.code_of(letter) else return none
+        return some((code, 0, 2))
+    }
+
+    /// A component as text with codes. Only what a code can say is left.
+    pub fn write(self, n: Node) -> String {
+        var w = Written()
+        self.write_node(mut w, n)
+        return w.out.copy()
+    }
+
+    fn write_node(self, w: mut Written, n: Node) {
+        w.push(n.style)
+        _ = self.write_text(mut w, n.own_text())
+        for e in n.extra {
+            self.write_node(mut w, e)
+        }
+        _ = w.pop()
+    }
+
+    /// Writes a text in the style on top. False if there's none.
+    pub fn write_text(self, w: mut Written, text: String) -> bool {
+        if text.is_empty() {
+            return true
+        }
+        if w.depth == 0 {
+            return false
+        }
+        let at = w.depth - 1
+        let look = w.looks[at]
+        let color_changed = look.color != w.color
+        if look.needs_reset {
+            if not color_changed {
+                self.write_code(mut w, Code.Reset)
+            }
+            w.looks[at].needs_reset = false
+        }
+        var loses = false
+        for i in 0usize..5 {
+            loses = loses or (w.marks[i] and not look.marks[i])
+        }
+        // Nothing turns a decoration off but a color or a reset, which turn them all off.
+        let is_whole = color_changed or w.last == none or loses
+        if is_whole {
+            let first = if let c = look.color { Code.Color(c) } else { Code.Reset }
+            self.write_code(mut w, first)
+            w.color = look.color
+        }
+        for code in 16usize..21 {
+            let i = mark_for(code)
+            if look.marks[i] and (is_whole or not w.marks[i]) {
+                self.write_code(mut w, Code.Mark(i))
+            }
+        }
+        w.marks = look.marks
+        w.out.push_str(text)
+        return true
+    }
+
+    fn write_code(self, w: mut Written, code: Code) {
+        let said: Code? = if code == Code.Reset { none } else { some(code) }
+        if w.last != said {
+            let letters = self.text_of(code) else return
+            w.out.push(self.character)
+            w.out.push_str(letters)
+        }
+        w.last = said
+    }
+
+    // What comes after the character for a code, or none if it has no letter.
+    fn text_of(self, code: Code) -> String? {
+        var said = code
+        if let Color(c) = code {
+            if color_name(c) == none {
+                if self.writes_hex {
+                    return some(self.hex_text(c))
+                }
+                said = Code.Color(self.nearest(c))
+            }
+        }
+        let letter = self.letter_of(said) else return none
+        return some("{letter}")
+    }
+
+    fn hex_text(self, color: i32) -> String {
+        let digits = "{color:06x}"
+        if not self.writes_x {
+            return "{self.hex_character}{digits}"
+        }
+        var out = String("x")
+        for r in digits.runes() {
+            out.push(self.character)
+            out.push(r)
+        }
+        return out
+    }
+}
+
+/// How a text would look at one depth of a component.
+struct Look {
+    color: i32? = none
+    marks: [bool; 5] = [false; 5]
+    /// Whether a decoration was turned off since the last text at this depth.
+    needs_reset: bool = false
+}
+
+/// What has been written of a component so far.
+pub struct Written {
+    pub out: String = String()
+    looks: List<Look> = []
+    depth: usize = 0
+    /// What the last code said, none before any and after a reset.
+    last: Code? = none
+    color: i32? = none
+    marks: [bool; 5] = [false; 5]
+}
+
+impl Written {
+    /// A component's style, around what comes until it's popped.
+    pub fn push(mut self, style: Style) {
+        let at = self.depth
+        self.depth += 1
+        if at == self.looks.len() {
+            self.looks.push(Look())
+        }
+        var color: i32? = none
+        var marks = [false; 5]
+        if at > 0 {
+            color = self.looks[at - 1].color
+            marks = self.looks[at - 1].marks
+        }
+        for i in 0usize..5 {
+            if let on = style.marks[i] {
+                if marks[i] and not on {
+                    self.looks[at].needs_reset = true
+                }
+                marks[i] = on
+            }
+        }
+        self.looks[at].color = style.color ?? color
+        self.looks[at].marks = marks
+    }
+
+    /// False if there's none to pop.
+    pub fn pop(mut self) -> bool {
+        if self.depth == 0 {
+            return false
+        }
+        self.depth -= 1
+        return true
+    }
+}
+
+// Six digits as a color, as `Integer.parseInt` reads them, so with a sign too.
+fn hex_digits(text: String) -> i32? {
+    var rest = text.trim_prefix("+")
+    let is_less = rest.len() == text.len() and text.starts_with("-")
+    if is_less {
+        rest = text[1..]
+    }
+    if rest.starts_with("+") or rest.starts_with("-") {
+        return none
+    }
+    let value = i32.parse_radix(rest, 16) else return none
+    return some((if is_less { -value } else { value }) & 0xffffff)
+}
+
+pub fn text_of_runes(runes: List<rune>, from: usize, to: usize) -> String {
+    var out = String()
+    for i in from..to {
+        out.push(runes[i])
+    }
+    return out
+}

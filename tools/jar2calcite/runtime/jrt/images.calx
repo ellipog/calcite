@@ -1,7 +1,7 @@
 module jrt.images
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, BUFFERED_IMAGE, GRAPHICS_IMPL, IIOEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, NO_SUCH_METHOD_ERROR, RASTER_FORMAT_EXCEPTION, STRING_ARRAY}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, BUFFERED_IMAGE, BYTE_ARRAY, GRAPHICS_IMPL, IIOEXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INT_ARRAY, NO_SUCH_METHOD_ERROR, RASTER_FORMAT_EXCEPTION, STRING_ARRAY}
 import jrt.data.{Data}
 import jrt.files.{file_path, read_path, write_path}
 import jrt.net.{open_stream}
@@ -11,44 +11,63 @@ import std.image.png
 import std.math.{pow}
 
 // `BufferedImage`, what `ImageIO` reads into one, and drawing one image onto another. A plugin has them for
-// height maps, for pictures of players' heads and for maps. It has an `int[]` with a number for each pixel:
-// what `getRGB` gives, or in a gray image how light it is, from 0 to 255.
+// height maps, for pictures of players' heads and for maps. Its pixels are in an array as Java has them for the
+// image's type, since a plugin can ask for that array and change it: an `int[]` with a number for each pixel, or a
+// `byte[]` with one for each of its colors. The few types nobody can make, only read, have an `int[]` too, of colors
+// as `getRGB` gives them.
 
-const PIXELS: usize = 0
-const WIDTH: usize = 0
-const HEIGHT: usize = 1
-const TYPE: usize = 2
-/// Where its first pixel is, and how far on the one below that.
-const FIRST: usize = 3
-const ACROSS: usize = 4
+pub const PIXELS: usize = 0
+/// The `IndexColorModel` of an image whose pixels are places in a palette, or null.
+pub const MODEL: usize = 1
+/// The one `WritableRaster` of an image, once somebody has asked for it.
+pub const RASTER: usize = 2
+pub const WIDTH: usize = 0
+pub const HEIGHT: usize = 1
+pub const TYPE: usize = 2
+/// Where its first pixel is, and how far on the one below that, in pixels.
+pub const FIRST: usize = 3
+pub const ACROSS: usize = 4
 
 // The types an image can have, by `BufferedImage`'s numbers. The rest pack pixels in fewer bits than these,
 // or have their alpha worked into their colors.
 const CUSTOM: i32 = 0
-const INT_RGB: i32 = 1
-const INT_ARGB: i32 = 2
-const INT_BGR: i32 = 4
-const BYTES_BGR: i32 = 5
-const BYTES_ABGR: i32 = 6
-const GRAY: i32 = 10
+pub const INT_RGB: i32 = 1
+pub const INT_ARGB: i32 = 2
+pub const INT_BGR: i32 = 4
+pub const BYTES_BGR: i32 = 5
+pub const BYTES_ABGR: i32 = 6
+pub const GRAY: i32 = 10
 const WIDE_GRAY: i32 = 11
 const FEW_COLORS: i32 = 12
-const INDEXED: i32 = 13
+pub const INDEXED: i32 = 13
+
+const SOLID: i32 = -16777216
 
 // What a picture can't do here, as the call of a method that isn't there is told of.
-fn cannot(vm: mut Vm, what: String) -> Thrown {
+pub fn cannot(vm: mut Vm, what: String) -> Thrown {
     return vm.raise(NO_SUCH_METHOD_ERROR, what)
 }
 
-fn is_gray(kind: i32) -> bool {
+pub fn is_gray(kind: i32) -> bool {
     return kind == GRAY or kind == WIDE_GRAY
 }
 
-fn is_solid(kind: i32) -> bool {
+pub fn is_solid(kind: i32) -> bool {
     return kind == INT_RGB or kind == INT_BGR or kind == BYTES_BGR
 }
 
-fn new_image(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, pixels: Ref) {
+/// How many bytes a pixel has, or 0 where it's a number of an `int[]`.
+pub fn bytes_each(vm: Vm, this: Ref) -> usize {
+    return if vm.class_at(vm.peek_r(this, PIXELS)) != BYTE_ARRAY { 0 } else {
+        match vm.peek_i(this, TYPE) {
+            BYTES_BGR => 3,
+            BYTES_ABGR => 4,
+            _ => 1,
+        }
+    }
+}
+
+pub fn new_image(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, pixels: Ref) {
     vm.put_i(this, WIDTH, w)
     vm.put_i(this, HEIGHT, h)
     vm.put_i(this, TYPE, kind)
@@ -57,15 +76,117 @@ fn new_image(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32, pixels: Ref) {
     vm.put_r(this, PIXELS, pixels)
 }
 
+// A number from an image's `int[]` as a color, and a color as such a number.
+fn from_int(kind: i32, v: i32) -> i32 {
+    return match kind {
+        INT_RGB => v | SOLID,
+        INT_BGR => SOLID | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff),
+        _ => v,
+    }
+}
+
+fn to_int(kind: i32, v: i32) -> i32 {
+    return match kind {
+        INT_RGB => v & 0xffffff,
+        INT_BGR => ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff),
+        _ => v,
+    }
+}
+
+/// Part of an image's pixels, row by row: colors as `getRGB` gives them, but for a gray image how light each is, from 0
+/// to 255, and for one with a palette the places in that. All of it has to be in the image.
+pub fn taken(vm: Vm, this: Ref, x: i32, y: i32, w: i32, h: i32) -> List<i32> {
+    let array = vm.peek_r(this, PIXELS)
+    let kind = vm.peek_i(this, TYPE)
+    let n = bytes_each(vm, this)
+    var out = List<i32>()
+    out.reserve(usize.wrap(w.max(0)) * usize.wrap(h.max(0)))
+    for row in y..y + h {
+        let from = usize.wrap(vm.peek_i(this, FIRST) + row * vm.peek_i(this, ACROSS) + x)
+        let to = from + usize.wrap(w)
+        match vm.objects[array.page()].value[array.slot()].data {
+            Ints(xs) => {
+                for at in from..to { out.push(if at < xs.len() { from_int(kind, xs[at]) } else { 0 }) }
+            },
+            Bytes(xs) => {
+                for i in from..to {
+                    let at = i * n
+                    if at + n > xs.len() {
+                        out.push(0)
+                        continue
+                    }
+                    out.push(match n {
+                        3 => SOLID | (i32(u8.wrap(xs[at + 2])) << 16) | (i32(u8.wrap(xs[at + 1])) << 8) | i32(u8.wrap(xs[at])),
+                        4 => (i32(u8.wrap(xs[at])) << 24) | (i32(u8.wrap(xs[at + 3])) << 16) | (i32(u8.wrap(xs[at + 2])) << 8) | i32(u8.wrap(xs[at + 1])),
+                        _ => i32(u8.wrap(xs[at])),
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+/// Puts back what `taken` gives.
+pub fn put_back(vm: mut Vm, this: Ref, x: i32, y: i32, w: i32, h: i32, pixels: List<i32>) {
+    let array = vm.peek_r(this, PIXELS)
+    let kind = vm.peek_i(this, TYPE)
+    let n = bytes_each(vm, this)
+    let (first, across) = (vm.peek_i(this, FIRST), vm.peek_i(this, ACROSS))
+    var next: usize = 0
+    for row in y..y + h {
+        let from = usize.wrap(first + row * across + x)
+        let to = from + usize.wrap(w)
+        match mut vm.objects[array.page()].value[array.slot()].data {
+            Ints(xs) => {
+                for at in from..to {
+                    if at < xs.len() { xs[at] = to_int(kind, pixels[next]) }
+                    next += 1
+                }
+            },
+            Bytes(xs) => {
+                for i in from..to {
+                    let at = i * n
+                    let v = pixels[next]
+                    next += 1
+                    if at + n > xs.len() {
+                        continue
+                    }
+                    if n == 1 {
+                        xs[at] = i8.wrap(v)
+                        continue
+                    }
+                    let colors = at + n - 3
+                    if n == 4 { xs[at] = i8.wrap(v >> 24) }
+                    xs[colors] = i8.wrap(v)
+                    xs[colors + 1] = i8.wrap(v >> 8)
+                    xs[colors + 2] = i8.wrap(v >> 16)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 // All of an image's pixels, row by row.
 fn pixels_of(vm: Vm, this: Ref) -> List<i32> {
-    let array = vm.peek_r(this, PIXELS)
-    let w = usize.wrap(vm.peek_i(this, WIDTH))
+    return taken(vm, this, 0, 0, vm.peek_i(this, WIDTH), vm.peek_i(this, HEIGHT))
+}
+
+/// The colors of a palette's image, by its model's, or its pixels as they are for any other.
+pub fn as_colors(vm: Vm, this: Ref, pixels: own List<i32>) -> List<i32> {
+    let model = vm.peek_r(this, MODEL)
+    if model == NULL {
+        return pixels
+    }
+    let palette = vm.peek_r(model, 0)
     var out = List<i32>()
-    if let Ints(xs) = vm.objects[array.page()].value[array.slot()].data {
-        for row in 0..usize.wrap(vm.peek_i(this, HEIGHT)) {
-            let at = usize.wrap(vm.peek_i(this, FIRST)) + row * usize.wrap(vm.peek_i(this, ACROSS))
-            out.extend(xs[at..at + w])
+    out.reserve(pixels.len())
+    if let Ints(xs) = vm.objects[palette.page()].value[palette.slot()].data {
+        for v in pixels {
+            let at = usize.wrap(v)
+            out.push(if at < xs.len() { xs[at] } else { SOLID })
         }
     }
     return out
@@ -74,33 +195,36 @@ fn pixels_of(vm: Vm, this: Ref) -> List<i32> {
 /// An image's width and its pixels row by row, a color each, as they are when they're drawn onto colors.
 pub fn colors_of(vm: Vm, this: Ref) -> (i32, List<i32>) ! Thrown {
     let w = try vm.get_i(this, WIDTH)
-    let all = pixels_of(vm, this)
+    let all = as_colors(vm, this, pixels_of(vm, this))
     return (w, if is_gray(vm.peek_i(this, TYPE)) { all.map(|v| gray(v)) } else { all })
+}
+
+fn check_size(vm: mut Vm, w: i32, h: i32, each: i64) ! Thrown {
+    if w <= 0 or h <= 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Width ({w}) and height ({h}) must be > 0")
+    }
+    if i64(w) * i64(h) * each > i64(i32.MAX) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) are too large")
+    }
 }
 
 //@ java/awt/image/BufferedImage.<init>(III)V
 pub fn init(vm: mut Vm, this: Ref, w: i32, h: i32, kind: i32) ! Thrown {
-    if w <= 0 or h <= 0 {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Width ({w}) and height ({h}) must be > 0")
+    let each = match kind {
+        BYTES_BGR => 3,
+        BYTES_ABGR => 4,
+        GRAY => 1,
+        _ => 0,
     }
-    if i64(w) * i64(h) > i64(i32.MAX) {
-        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Dimensions (width={w} height={h}) are too large")
-    }
+    try check_size(mut vm, w, h, i64(each).max(1))
     if kind < INT_RGB or kind > INDEXED {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown image type {kind}")
     }
     if not is_solid(kind) and kind != INT_ARGB and kind != BYTES_ABGR and kind != GRAY {
         fail cannot(mut vm, "a java/awt/image/BufferedImage of the type {kind}")
     }
-    let empty: i32 = if is_solid(kind) { i32.wrap(0xff000000u32) } else { 0 }
     // The machine says how much memory there is before that much is taken.
-    let ints = vm.class_named("[I")
-    let pixels = try vm.new_ints(ints, w * h)
-    if empty != 0 {
-        if let Ints(xs) = mut vm.objects[pixels.page()].value[pixels.slot()].data {
-            for i in 0..xs.len() { xs[i] = empty }
-        }
-    }
+    let pixels = if each == 0 { try vm.new_ints(INT_ARRAY, w * h) } else { try vm.new_bytes(BYTE_ARRAY, w * h * each) }
     new_image(mut vm, this, w, h, kind, pixels)
 }
 
@@ -129,24 +253,16 @@ pub fn image_type(vm: Vm, this: Ref) -> i32 ! Thrown {
     return try vm.get_i(this, TYPE)
 }
 
-// The place of a pixel.
-fn place(vm: mut Vm, this: Ref, x: i32, y: i32) -> usize ! Thrown {
+/// Whether a pixel is in the image, or in the raster.
+pub fn check_place(vm: mut Vm, this: Ref, x: i32, y: i32) ! Thrown {
     let w = try vm.get_i(this, WIDTH)
     if x < 0 or y < 0 or x >= w or y >= vm.peek_i(this, HEIGHT) {
         fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Coordinate out of bounds!")
     }
-    return usize.wrap(vm.peek_i(this, FIRST) + y * vm.peek_i(this, ACROSS) + x)
 }
 
-fn pixel(vm: Vm, this: Ref, at: usize) -> i32 {
-    let array = vm.peek_r(this, PIXELS)
-    if let Ints(xs) = vm.objects[array.page()].value[array.slot()].data {
-        return if at < xs.len() { xs[at] } else { 0 }
-    }
-    return 0
-}
-
-fn gray(v: i32) -> i32 {
+/// A gray's color, as a number for each of red, green and blue.
+pub fn gray(v: i32) -> i32 {
     return i32.wrap(0xff000000u32) | (v << 16) | (v << 8) | v
 }
 
@@ -160,26 +276,50 @@ fn as_color(v: i32) -> i32 {
 
 //@ java/awt/image/BufferedImage.getRGB(II)I
 pub fn get_color(vm: mut Vm, this: Ref, x: i32, y: i32) -> i32 ! Thrown {
-    let at = try place(mut vm, this, x, y)
-    let v = pixel(vm, this, at)
+    try check_place(mut vm, this, x, y)
+    let v = as_colors(vm, this, taken(vm, this, x, y, 1, 1))[0]
     return if is_gray(vm.peek_i(this, TYPE)) { as_color(v) } else { v }
 }
 
 //@ java/awt/image/BufferedImage.setRGB(III)V
 pub fn set_color(vm: mut Vm, this: Ref, x: i32, y: i32, v: i32) ! Thrown {
-    let at = try place(mut vm, this, x, y)
+    try check_place(mut vm, this, x, y)
     let kind = vm.peek_i(this, TYPE)
+    let model = vm.peek_r(this, MODEL)
+    if model != NULL {
+        let nearest = nearest_in(vm, model, v)
+        put_back(mut vm, this, x, y, 1, 1, [nearest])
+        return
+    }
     if is_gray(kind) or kind == FEW_COLORS or kind == INDEXED {
         fail cannot(mut vm, "java/awt/image/BufferedImage.setRGB(III)V in an image of the type {kind}")
     }
-    put(mut vm, this, at, if is_solid(kind) { v | i32.wrap(0xff000000u32) } else { v })
+    put_back(mut vm, this, x, y, 1, 1, [v])
 }
 
-fn put(vm: mut Vm, this: Ref, at: usize, v: i32) {
-    let array = vm.peek_r(this, PIXELS)
-    if let Ints(xs) = mut vm.objects[array.page()].value[array.slot()].data {
-        if at < xs.len() { xs[at] = v }
+/// The place in a palette of the color nearest to `v`: one that's clear for one that's nearly so, and otherwise the
+/// one with the least between their colors.
+pub fn nearest_in(vm: Vm, model: Ref, v: i32) -> i32 {
+    let palette = vm.peek_r(model, 0)
+    let Ints(xs) = vm.objects[palette.page()].value[palette.slot()].data else return 0
+    let solid = (v >> 24) & 0xff
+    var best = 0
+    var least = i32.MAX
+    for (i, p) in xs.enumerate() {
+        let its_solid = (p >> 24) & 0xff
+        var apart = (solid - its_solid) * (solid - its_solid)
+        if solid != 0 or its_solid != 0 {
+            for shift in [16u32, 8, 0] {
+                let d = ((v >> shift) & 0xff) - ((p >> shift) & 0xff)
+                apart += d * d
+            }
+        }
+        if apart < least {
+            least = apart
+            best = i32.wrap(i)
+        }
     }
+    return best
 }
 
 /// Part of a picture as one of its own. They have the same pixels, so what's drawn on one is on the other.
@@ -243,6 +383,9 @@ pub fn graphics(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     let made = vm.new_object(GRAPHICS_IMPL)
     vm.put_r(made, 0, this)
+    // The transform that changes nothing, by its columns.
+    vm.put_d(made, 0, 1.0)
+    vm.put_d(made, 3, 1.0)
     return made
 }
 
@@ -252,19 +395,8 @@ pub fn dispose(vm: mut Vm, this: Ref) ! Thrown {
     try vm.set_r(this, 0, NULL)
 }
 
-//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IILjava/awt/image/ImageObserver;)Z
-pub fn draw(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, observer: Ref) -> bool ! Thrown {
-    if from == NULL {
-        try vm.not_null(this)
-        return true
-    }
-    let w = try vm.get_i(from, WIDTH)
-    let h = vm.peek_i(from, HEIGHT)
-    return try draw_scaled(mut vm, this, from, x, y, w, h, observer)
-}
-
-// `over` drawn on `under`, by how solid it is.
-fn mixed(over: i32, under: i32) -> i32 {
+/// `over` drawn on `under`, by how solid it is.
+pub fn mixed(over: i32, under: i32) -> i32 {
     let a = (over >> 24) & 0xff
     let b = (under >> 24) & 0xff
     if a == 255 or b == 0 {
@@ -285,8 +417,7 @@ fn mixed(over: i32, under: i32) -> i32 {
 }
 
 /// Each pixel is that of the other image its middle falls on, which is what Java does unless it's told of
-/// a better way.
-//@ java/awt/Graphics.drawImage(Ljava/awt/Image;IIIILjava/awt/image/ImageObserver;)Z
+/// a better way. It's what the library itself draws with, and `jrt.drawing` is what plugins do.
 pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: i32, _observer: Ref) -> bool ! Thrown {
     let to = try vm.get_r(this, 0)
     if from == NULL or to == NULL or w == 0 or h == 0 {
@@ -302,21 +433,25 @@ pub fn draw_scaled(vm: mut Vm, this: Ref, from: Ref, x: i32, y: i32, w: i32, h: 
     }
     let (across, down) = (vm.peek_i(from, WIDTH), vm.peek_i(from, HEIGHT))
     let (most_x, most_y) = (vm.peek_i(to, WIDTH), vm.peek_i(to, HEIGHT))
-    let source = pixels_of(vm, from)
-    let (first, stride) = (usize.wrap(vm.peek_i(to, FIRST)), usize.wrap(vm.peek_i(to, ACROSS)))
-    let array = vm.peek_r(to, PIXELS)
-    if let Ints(xs) = mut vm.objects[array.page()].value[array.slot()].data {
-        for row in 0.max(y)..most_y.min(y.saturating_add(h)) {
-            let its_row = (2 * i64(row - y) + 1) * i64(down) / (2 * i64(h))
-            for column in 0.max(x)..most_x.min(x.saturating_add(w)) {
-                let its_column = (2 * i64(column - x) + 1) * i64(across) / (2 * i64(w))
-                let v = source[usize.wrap(its_row * i64(across) + its_column)]
-                let at = first + usize.wrap(row) * stride + usize.wrap(column)
-                // Drawn onto colors, a gray stays the number it is.
-                xs[at] = if is_gray(kind) { v } else { mixed(if gray_from { gray(v) } else { v }, xs[at]) }
-            }
+    let source = as_colors(vm, from, pixels_of(vm, from))
+    let (left, top) = (0.max(x), 0.max(y))
+    let (wide, high) = (most_x.min(x.saturating_add(w)) - left, most_y.min(y.saturating_add(h)) - top)
+    if wide <= 0 or high <= 0 {
+        return true
+    }
+    var under = taken(vm, to, left, top, wide, high)
+    var at: usize = 0
+    for row in top..top + high {
+        let its_row = (2 * i64(row - y) + 1) * i64(down) / (2 * i64(h))
+        for column in left..left + wide {
+            let its_column = (2 * i64(column - x) + 1) * i64(across) / (2 * i64(w))
+            let v = source[usize.wrap(its_row * i64(across) + its_column)]
+            // Drawn onto colors, a gray stays the number it is.
+            under[at] = if is_gray(kind) { v } else { mixed(if gray_from { gray(v) } else { v }, under[at]) }
+            at += 1
         }
     }
+    put_back(mut vm, to, left, top, wide, high, under)
     return true
 }
 
@@ -349,7 +484,7 @@ fn other_kind(bytes: List<u8>) -> str? {
 }
 
 // The image in a file's bytes, or null if they aren't of any kind there's a reader for.
-fn read_bytes(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+pub fn read_bytes(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
     if let kind = other_kind(bytes) {
         fail vm.raise(IIOEXCEPTION, "Calcite can't read a {kind}, only a PNG")
     }
@@ -374,9 +509,14 @@ fn read_bytes(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
         })
     }
     let made = vm.new_object(BUFFERED_IMAGE)
-    let ints = vm.class_named("[I")
-    let array = vm.new_with(ints, Data.Ints(pixels))
-    new_image(mut vm, made, i32.wrap(image.width), i32.wrap(image.height), kind, array)
+    let (w, h) = (i32.wrap(image.width), i32.wrap(image.height))
+    if kind != GRAY and kind != BYTES_BGR and kind != BYTES_ABGR {
+        let array = vm.new_with(INT_ARRAY, Data.Ints(pixels))
+        new_image(mut vm, made, w, h, kind, array)
+        return made
+    }
+    try init(mut vm, made, w, h, kind)
+    put_back(mut vm, made, 0, 0, w, h, pixels)
     return made
 }
 
@@ -440,10 +580,15 @@ fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
     if name != "png" {
         return none
     }
+    return some(try png_of(vm, image))
+}
+
+/// An image as the bytes of a PNG.
+pub fn png_of(vm: Vm, image: Ref) -> List<u8> ! Thrown {
     let kind = try vm.get_i(image, TYPE)
     let n: usize = if is_gray(kind) { 1 } else if is_solid(kind) { 3 } else { 4 }
     var pixels = List<u8>()
-    for v in pixels_of(vm, image) {
+    for v in as_colors(vm, image, pixels_of(vm, image)) {
         if n == 1 {
             pixels.push(u8.wrap(v))
             continue
@@ -451,7 +596,7 @@ fn written(vm: mut Vm, image: Ref, format: Ref, to: Ref) -> List<u8>? ! Thrown {
         for shift in [16u32, 8, 0] { pixels.push(u8.wrap(v >> shift)) }
         if n == 4 { pixels.push(u8.wrap(v >> 24)) }
     }
-    return some(png.encode(usize.wrap(vm.peek_i(image, WIDTH)), usize.wrap(vm.peek_i(image, HEIGHT)), n, pixels))
+    return png.encode(usize.wrap(vm.peek_i(image, WIDTH)), usize.wrap(vm.peek_i(image, HEIGHT)), n, pixels)
 }
 
 //@ javax/imageio/ImageIO.write(Ljava/awt/image/RenderedImage;Ljava/lang/String;Ljava/io/File;)Z

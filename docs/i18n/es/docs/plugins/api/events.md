@@ -1661,6 +1661,7 @@ El cliente de un jugador está a punto de recibir los comandos que muestra y com
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `commands` | `list:str` | sí | Los nombres de los comandos, sin la `/`. |
+| `trees` | `list:nbt` | sí | Los argumentos que el cliente muestra de tus comandos en lugar de aquellos con los que se registraron: una lista, vacía al principio, a la que se añaden compuestos de `commands`, sus identificadores, y `nodes`. Sin nodos, el cliente no muestra ninguno de ellos. El servidor sigue leyendo cada comando como se registró. |
 
 ## client_options
 
@@ -3357,3 +3358,20 @@ Ya se sabe quién es un cliente, por el servidor de sesiones, el proveedor de au
 | `uuid` | `str` | sí | El UUID como texto. Solo un plugin con `auth` puede cambiarlo. |
 | `properties` | `list:nbt` | sí | Lo que dice de él el servidor de sesiones, una lista de compuestos con `name`, `value` y, si está firmada, `signature`. La skin está en la llamada `textures`. |
 | `reason` | `text` | sí | Por qué se rechaza, si se cancela. |
+
+## brew_mix
+
+Pregunta por una pila en un soporte para pociones, para una mezcla que `brew_mix_add` recibió con `calcite:asks`. Una respuesta vale un segundo para ese tipo de pila en ese soporte.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 300 | 1.21 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El soporte para pociones. |
+| `mix` | `str` | no | El ID de la mezcla. Deja sin tocar las de otros plugins. |
+| `ingredient` | `bool` | no | Si está en la casilla del ingrediente y no en una de las botellas. |
+| `item` | `item` | no | La pila. |
+| `takes` | `bool` | sí | Si la mezcla la acepta. Al principio es falso. |
