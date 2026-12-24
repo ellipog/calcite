@@ -1,0 +1,218 @@
+/// What a plugin and its operator read when a call fails, the same for a WebAssembly plugin as for a
+/// native one. `last_error` names the function and why it was refused (CAL-2904). A call that's
+/// stopped for its time says how much CPU time and real time it took and which limit that was
+/// (CAL-2801), and one that ran out of fuel says so (CAL-2751).
+module test.plugin_error_words
+
+import plugin.abi_v1.{CALL_KIND_TASK, SCOPE_REGION}
+import plugin.isolation.{Budget, Fault, FaultKind}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig, WasmLimits}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
+
+const NAME: str = "plugin_error_words"
+
+// The time a call has, and how long the machine may hold it up, in milliseconds.
+const BUDGET_MS: i32 = 20
+const BACKSTOP_MS: i32 = 80
+// How many calls may be held up by a busy machine till one is stopped for its CPU time.
+const TRIES: i32 = 50
+
+// Makes the calls in its input, a line each, and answers with what `last_error` says after each. As
+// target 1 it calls the host for ever, and as target 2 it counts, which burns fuel far faster.
+const GUEST: str = #"
+import calcite.abi
+
+@MISSING@
+
+fn asked(ctx: u64, what: String) {
+    var out = List<u8>()
+    if what == "log" { _ = abi.log(ctx, 2, "fine") }
+    if what == "flood" { _ = abi.log(ctx, 2, "x".repeat(70000)) }
+    if what == "mode" { _ = abi.player_set_game_mode(ctx, 0, 1) }
+    if what == "read" { _ = abi.data_folder_read(ctx, "none.yml", mut out) }
+    if what == "missing" { _ = missing(ctx) }
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(_ctx: u64) -> i32 { return 0 }
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var n = 0u64
+    var tick = 0i64
+    while target == 1 and n < u64.MAX {
+        n += 1
+        _ = abi.server_tick(ctx, mut tick)
+    }
+    var x = 1u64
+    while target == 2 and x != 0 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+    }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 { return -1 }
+    var words = List<String>()
+    for line in (String.from_utf8(input) ?? String()).split("\n") {
+        asked(ctx, line)
+        var said = List<u8>()
+        _ = abi.last_error(ctx, mut said)
+        words.push(String.from_utf8(said) ?? String("not text"))
+    }
+    return abi.invocation_output(ctx, words.join("\n").to_bytes())
+}
+"#
+
+// A function of a later version than this server's, which a native library can't be linked to.
+const LATER: str = #"
+@import_module("calcite_v1", "teleport_galaxy")
+extern "C" fn calcite_v1_teleport_galaxy(ctx: u64, x: u32) -> i32
+
+fn missing(ctx: u64) -> i32 { return unsafe { calcite_v1_teleport_galaxy(ctx, 5) } }
+"#
+
+const NEVER: str = "fn missing(_ctx: u64) -> i32 \{ return 0 \}"
+
+fn build(dir: String, wasm: bool) {
+    let code = String(GUEST).replace("@MISSING@", if wasm { LATER } else { NEVER })
+    assert(build_plugin(dir.copy(), "words", code, "", wasm, own_unsafe: wasm, interrupt: not wasm), "building the plugin needs calx")
+    write_text("{dir}/plugins/words.toml", "id = \"words\"\nversion = \"1.0.0\"\napi_version = \"1.20\"\ncapabilities = [\"data_folder\"]\ndata_folder = \"Words\"\n")!
+}
+
+fn is_wasm(dir: String) -> bool { return is_file("{dir}/plugins/words.wasm") }
+
+// The plugin started, a WebAssembly one with `fuel` fuel a millisecond.
+fn started(dir: String, name: str, fuel: u64) -> PluginHost {
+    make_dir_all("{dir}/{name}")!
+    copy_dir_all("{dir}/plugins", "{dir}/{name}/plugins")!
+    var settings = Settings { dir: "{dir}/{name}/plugins", cache: "{dir}/{name}/cache", reports: "{dir}/{name}/reports", universe: "{dir}/{name}/universe", trusted: ["words"], fault_limit: 1000 }
+    settings.budgets.tick_ms = BUDGET_MS
+    if is_wasm(dir) { settings.wasm = some(WasmConfig { allow_download: true, limits: WasmLimits { fuel_per_ms: fuel } }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins[host.find("words")!].runtime == (if is_wasm(dir) { "wasm" } else { "native" }))
+    return host
+}
+
+// What `last_error` said after each of `calls`, made in one call of the plugin.
+fn says(host: mut PluginHost, calls: String, want: String) {
+    host.new_tick()
+    let i = host.find("words")!
+    let out = host.call(i, "script", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, 0, calls.to_bytes())
+    assert(out.fault == none and out.status == some(0), "`{calls}`: {out.status} {out.fault}")
+    let got = String.from_utf8(host.output(i))!
+    assert(got == want, "after `{calls}` last_error says `{got}`, not `{want}`")
+}
+
+fn words(dir: String) {
+    let wasm = is_wasm(dir)
+    var host = started(dir, "words", WasmLimits {}.fuel_per_ms)
+    // Only fuel stops a call on a set clock, however busy the machine is.
+    host.use_set_clock()
+    let mode = "player_set_game_mode: missing_capability"
+    let read = "plugins/Words/none.yml: not found"
+    let flood = "log: budget_exceeded"
+    says(mut host, "none", "")
+    says(mut host, "log", "")
+    // What failed last stays, whatever has worked since, in one call and not into the next.
+    says(mut host, "mode\nlog\nflood\nlog", "{mode}\n{mode}\n{flood}\n{flood}")
+    says(mut host, "none\nmode", "\n{mode}")
+    // A call that has words of its own, before and after one that hasn't.
+    says(mut host, "mode\nread\nlog\nmode\nflood\nread", "{mode}\n{read}\n{read}\n{mode}\n{flood}\n{read}")
+    if wasm { says(mut host, "mode\nmissing\nread", "{mode}\nunknown: unsupported\n{read}") }
+
+    let (fault, _) = stopped(mut host, 2)
+    assert(fault.kind == FaultKind.OutOfFuel and fault.message == "ran out of fuel, the instructions its {BUDGET_MS} ms budget allows", "out of fuel: {fault.kind.name()}, {fault.message}")
+    // The next call begins with none of a stopped one's.
+    says(mut host, "none", "")
+    host.shutdown()
+}
+
+// The fault that stopped the plugin's endless call as `target`, and its crash report.
+fn stopped(host: mut PluginHost, target: u64) -> (Fault, String) {
+    host.new_tick()
+    let i = host.find("words")!
+    let out = host.call(i, "endless", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, target, [])
+    let fault = out.fault else panic("an endless call ended: {out.status}")
+    host.flush_reports()
+    return (fault.copy(), read_text(fault.report!)!!)
+}
+
+// The number of milliseconds at the start of `text`.
+fn ms(text: String) -> f64 {
+    return f64.parse(text.split(" ")[0].copy()) ?? panic("no number in {text}")
+}
+
+fn times(dir: String) {
+    // Fuel for hours, so only the clock stops it.
+    var host = started(dir, "times", 1000000000000)
+    var worked = false
+    for _ in 0..TRIES {
+        let (fault, report) = stopped(mut host, 1)
+        assert(fault.kind == FaultKind.OverBudget and report.contains(fault.message), "{fault.kind.name()}, {fault.message}, in {report}")
+        if fault.message.contains(" ms on the wall clock / ") {
+            held_up(fault.message)
+            continue
+        }
+        let parts = fault.message.split(": ")
+        assert(parts.len() == 2 and parts[0] == "ran past its {BUDGET_MS} ms budget", fault.message)
+        let took = parts[1].split(", ")
+        assert(took.len() == 2 and took[0].ends_with(" ms on the CPU") and took[1].ends_with(" ms on the wall clock"), fault.message)
+        assert(ms(took[0]) > f64(BUDGET_MS) and ms(took[1]) > 0.0, fault.message)
+        worked = true
+        break
+    }
+    assert(worked, "the machine held up {TRIES} calls")
+
+    // Then the host's own thread waits in a call for longer than it may be held up.
+    host.bindings.stall_ns = 200000000
+    let (fault, report) = stopped(mut host, 1)
+    assert(fault.kind == FaultKind.OverBudget and report.contains(fault.message), "{fault.kind.name()}, {fault.message}, in {report}")
+    held_up(fault.message)
+    host.shutdown()
+}
+
+// Checks what's said of a call that had CPU time to spare: "W ms on the wall clock / 80 ms, C ms on the
+// CPU".
+fn held_up(message: String) {
+    let parts = message.split(" ms on the wall clock / {BACKSTOP_MS} ms, ")
+    assert(parts.len() == 2 and parts[1].ends_with(" ms on the CPU"), message)
+    assert(ms(parts[0]) > f64(BACKSTOP_MS) and ms(parts[1]) <= f64(BUDGET_MS), message)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ERROR_WORDS_WORDS") {
+        words(dir)
+        return
+    }
+    if let dir = variable("CALCITE_ERROR_WORDS_TIMES") {
+        times(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_ERROR_WORDS_FIXTURES")
+    let publish = "CALCITE_BUILD_ERROR_WORDS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["plugins/words"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all("{root}/{runtime}", dir.copy())!
+        } else {
+            build(dir.copy(), runtime == "wasm")
+        }
+        if let root = variable(publish) {
+            copy_dir_all("{dir}/plugins", "{root}/{runtime}/plugins")!
+            remove_dir_all(dir)!
+            continue
+        }
+        run_child(NAME, "CALCITE_ERROR_WORDS_WORDS", dir.copy(), true)
+        run_child(NAME, "CALCITE_ERROR_WORDS_TIMES", dir)
+        println("{runtime} calls say why they failed")
+    }
+    println("ok")
+}
