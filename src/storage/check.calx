@@ -20,7 +20,7 @@ module storage.check
 import json.tree.{parse as parse_json}
 import nbt.tag.{Accounter, Tag}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, is_file, read, read_text, walk}
+import std.fs.{FsError, Kind, read, read_text, walk}
 import std.path
 import storage.region.{External, show, stored_in}
 import storage.regions.{unpack_root}
@@ -36,6 +36,14 @@ const SECTOR: usize = 4096
 pub struct Problem {
     pub path: String
     pub what: String
+    /// The chunk of a region file it's with, if it's with one.
+    pub chunk: ChunkPos? = none
+    /// Whether it's only that a file couldn't be read now, as another program may have it.
+    pub unread: bool = false
+    /// Whether it's only that the chunk shares sectors with another. It may read well all the same.
+    pub shares: bool = false
+    /// Whether it's only that the file of its own, which a chunk of over 255 sectors has, can't be read.
+    pub own_file: bool = false
 }
 
 /// What a check found.
@@ -86,6 +94,14 @@ impl Checked {
 
     fn problem(mut self, file: String, what: String) {
         self.problems.push(Problem { path: file.copy(), what: what.copy() })
+    }
+
+    fn unread(mut self, file: String, e: FsError) {
+        self.problems.push(Problem { path: file.copy(), what: "can't be read: {fs_text(e)}", unread: true })
+    }
+
+    fn chunk_problem(mut self, file: String, pos: ChunkPos, what: String) {
+        self.problems.push(Problem { path: file.copy(), what: "chunk {show(pos)}: {what}", chunk: some(pos) })
     }
 }
 
@@ -152,7 +168,7 @@ pub fn check_nbt(file: String, rel: String, out: mut Checked) {
     let bytes = match read(file.copy()) {
         ok(b) => b,
         err(e) => {
-            out.problem(rel, "can't be read: {fs_text(e)}")
+            out.unread(rel, e)
             return
         },
     }
@@ -186,7 +202,7 @@ pub fn check_json(file: String, rel: String, out: mut Checked) {
             return
         },
         err(e) => {
-            out.problem(rel, "can't be read: {fs_text(e)}")
+            out.unread(rel, e)
             return
         },
     }
@@ -196,13 +212,13 @@ pub fn check_json(file: String, rel: String, out: mut Checked) {
 }
 
 /// Reads a region file and every chunk in it, as the module's top says. `rel` is the path the
-/// problems are given under.
-pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checked) {
+/// problems are given under. A chunk's own file is looked for beside it, or in `owned`.
+pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checked, owned: String? = none) {
     out.files += 1
     let bytes = match read(file.copy()) {
         ok(b) => b,
         err(e) => {
-            out.problem(rel, "can't be read: {fs_text(e)}")
+            out.unread(rel, e)
             return
         },
     }
@@ -217,7 +233,7 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         out.problem(rel, String("isn't named r.X.Z.mca"))
         return
     }
-    let folder = path.parent_dir(file.copy()) ?? String(".")
+    let folder = owned.copy() ?? path.parent_dir(file.copy()) ?? String(".")
     let sectors = (bytes.len() + SECTOR - 1) / SECTOR
     // Which chunk has each sector, by its index, or -1.
     var owner: List<i32> = [-1; sectors]
@@ -230,15 +246,15 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         let sector = usize.wrap((offset >> 8) & 0xFFFFFF)
         let count = usize.wrap(offset & 0xFF)
         if sector < 2 {
-            out.problem(rel.copy(), "chunk {show(pos)}: its place, sector {sector}, is in the header")
+            out.chunk_problem(rel, pos, "its place, sector {sector}, is in the header")
             continue
         }
         if count == 0 {
-            out.problem(rel.copy(), "chunk {show(pos)}: its place has no sectors")
+            out.chunk_problem(rel, pos, String("its place has no sectors"))
             continue
         }
         if sector * SECTOR > bytes.len() {
-            out.problem(rel.copy(), "chunk {show(pos)}: its place, sector {sector}, is past the file's end")
+            out.chunk_problem(rel, pos, "its place, sector {sector}, is past the file's end")
             continue
         }
         var shared: i32 = -1
@@ -257,7 +273,7 @@ pub fn check_region(file: String, rel: String, kind: RegionKind, out: mut Checke
         if shared >= 0 {
             let k = usize.wrap(shared)
             let other = ChunkPos { x: region.x * 32 + i32.wrap(k % 32), z: region.z * 32 + i32.wrap(k / 32) }
-            out.problem(rel.copy(), "chunk {show(pos)}: shares sectors with chunk {show(other)}")
+            out.problems.push(Problem { path: rel.copy(), what: "chunk {show(pos)}: shares sectors with chunk {show(other)}", chunk: some(pos), shares: true })
         }
         check_chunk(bytes, i, pos, folder, rel, kind, mut out)
     }
@@ -270,16 +286,13 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
     match stored.external {
         External.Missing(_) => {
             let own_file = path.join(folder.copy(), "c.{pos.x}.{pos.z}.mcc")
-            if is_file(own_file.copy()) {
-                match read(own_file.copy()) {
-                    ok(b) => stored.external = External.Bytes(b),
-                    err(e) => {
-                        out.problem(rel, "chunk {show(pos)}: its own file can't be read: {fs_text(e)}")
-                        return
-                    },
-                }
-            } else {
-                stored.external = External.Missing(own_file)
+            match read(own_file.copy()) {
+                ok(b) => stored.external = External.Bytes(b),
+                err(FsError.NotFound) => stored.external = External.Missing(own_file),
+                err(e) => {
+                    out.problems.push(Problem { path: rel.copy(), what: "chunk {show(pos)}: its own file can't be read: {fs_text(e)}", chunk: some(pos), unread: true, own_file: true })
+                    return
+                },
             }
         },
         _ => {},
@@ -288,18 +301,18 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
     let root = match unpack_root(pos, stored, mut lines) {
         ok(r) => r,
         err(e) => {
-            out.problem(rel, "chunk {show(pos)}: {e.exception}: {e.message}")
+            out.chunk_problem(rel, pos, "{e.exception}: {e.message}")
             return
         },
     }
     for l in lines {
-        out.problem(rel.copy(), "chunk {show(pos)}: {l.message}")
+        out.chunk_problem(rel, pos, l.message)
     }
     let found = root else return
     let m = match found {
         Tag.Compound(m) => m,
         _ => {
-            out.problem(rel, "chunk {show(pos)}: isn't a compound")
+            out.chunk_problem(rel, pos, String("isn't a compound"))
             return
         },
     }
@@ -308,9 +321,9 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
             let x = int_in(m, "xPos")
             let z = int_in(m, "zPos")
             if x == none or z == none {
-                out.problem(rel, "chunk {show(pos)}: has no xPos and zPos")
+                out.chunk_problem(rel, pos, String("has no xPos and zPos"))
             } else if x != some(pos.x) or z != some(pos.z) {
-                out.problem(rel, "chunk {show(pos)}: says it's [{x ?? 0}, {z ?? 0}]")
+                out.chunk_problem(rel, pos, "says it's [{x ?? 0}, {z ?? 0}]")
             }
         },
         RegionKind.Entities => {
@@ -321,12 +334,12 @@ fn check_chunk(bytes: List<u8>, index: usize, pos: ChunkPos, folder: String, rel
             match said {
                 some(a) => {
                     if a.len() != 2 {
-                        out.problem(rel, "chunk {show(pos)}: its Position has {a.len()} ints")
+                        out.chunk_problem(rel, pos, "its Position has {a.len()} ints")
                     } else if a[0] != pos.x or a[1] != pos.z {
-                        out.problem(rel, "chunk {show(pos)}: says it's [{a[0]}, {a[1]}]")
+                        out.chunk_problem(rel, pos, "says it's [{a[0]}, {a[1]}]")
                     }
                 },
-                none => out.problem(rel, "chunk {show(pos)}: has no Position"),
+                none => out.chunk_problem(rel, pos, String("has no Position")),
             }
         },
         RegionKind.Poi => {},
