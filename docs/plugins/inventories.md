@@ -306,7 +306,7 @@ It requests `commands`, `world_write` and `whole_world`. What's in it is gone on
 | `menu_set_title`, `menu_refresh` | Changes its title, and sends the player everything in it again. |
 | `menu_property`, `menu_set_property` | A number it shows, such as an anvil's cost. |
 | `menu_set_offers` | What a merchant's menu the plugin opened sells. |
-| `inventory_find`, `inventory_read` | The inventory of anything that has one, and all its slots in one call. |
+| `inventory_find`, `inventory_read` | The inventory of anything that has one, and all its slots in one call. A container that the same call placed can be filled. |
 | `container_revision` | Whether a container of the plugin's changed since it last looked. |
 | `player_select_slot` | Has a player hold another hotbar slot. |
 | `player_cooldown`, `player_set_cooldown` | How long a player can't use an item again. |

@@ -7,8 +7,9 @@ import jrt.bag_host.{BagHost}
 import jrt.bags.{Bag}
 import jrt.block_host.{BlockHost}
 import jrt.block_table.{FULL_COLLISION}
-import jrt.tile_items.{items_of, with_items}
-import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, Shown, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
+import jrt.awaited_blocks.{Shown}
+import jrt.tile_items.{block_name, items_of, slots_in, with_items}
+import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TerrainWanted, TitleTimes, Uuid, WorldDone, WorldInfo, turned_spot}
 import jrt.waits.{HttpAsk, HttpFailure, HttpResult}
 import jrt.packet_host.{PacketHost}
 import std.nbt.{Tag, parse_snbt}
@@ -57,8 +58,7 @@ pub struct Host {
     /// The words the server has under its translation keys, and how often it was asked for some.
     pub words: Map<String, String> = Map()
     pub words_asked: i32 = 0
-    /// The blocks the plugin sees another way while an event goes on.
-    shown: List<Shown> = []
+
     /// The boxes a state is outlined with, where those are more than what there is to bump into.
     pub outlines: Map<i32, List<f64>> = Map()
     /// Paths from the server's folder, such as `plugins/SetHome/homes.yml`.
@@ -544,30 +544,6 @@ fn tag_text(t: Tag) -> String {
         Int(n) => "{n}",
         Float(x) => "{x}",
         _ => "{t}",
-    }
-}
-
-// A block's ID without its properties.
-fn block_name(state: String) -> String {
-    return state[..state.find("[") ?? state.len()]
-}
-
-// How many slots a block of this kind has.
-fn slots_in(kind: String) -> i32 {
-    if kind.ends_with("shulker_box") {
-        return 27
-    }
-    if kind.ends_with("_shelf") {
-        return 3
-    }
-    return match kind[..] {
-        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel" => 27,
-        "minecraft:dispenser" | "minecraft:dropper" | "minecraft:crafter" => 9,
-        "minecraft:chiseled_bookshelf" => 6,
-        "minecraft:hopper" | "minecraft:brewing_stand" => 5,
-        "minecraft:furnace" | "minecraft:smoker" | "minecraft:blast_furnace" => 3,
-        "minecraft:jukebox" | "minecraft:lectern" | "minecraft:decorated_pot" => 1,
-        _ => 0,
     }
 }
 
@@ -1291,7 +1267,7 @@ impl Host {
         if y < info.min_y or y >= info.min_y + info.height {
             return some("minecraft:void_air")
         }
-        if let s = self.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
             return some(s.text.copy())
         }
         if let state = self.worlds[at].blocks.find((x, y, z)) {
@@ -1300,15 +1276,16 @@ impl Host {
         return some("minecraft:air")
     }
 
-    /// Shows the plugin a block in the state it's about to have, till `take_shown`.
-    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32) {
-        self.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.blocks.table().value.text(state) })
+    /// Shows the plugin a block in the state it's about to have, with what its block entity will have,
+    /// till `take_shown`.
+    pub fn show_block(mut self, world: String, at: (i32, i32, i32), state: i32, data: Tag?) {
+        self.bags.shown.push(Shown { world: world.copy(), at: at, state: state, text: self.blocks.table().value.text(state), data: data.copy() })
     }
 
     /// The blocks that were shown, as the plugin left them, and shows them no more.
     pub fn take_shown(mut self) -> List<Shown> {
-        let all = self.shown.copy()
-        self.shown.clear()
+        let all = self.bags.shown.copy()
+        self.bags.shown.clear()
         return all
     }
 
@@ -1319,10 +1296,9 @@ impl Host {
         if (self.block(id, x, y, z) ?? "minecraft:void_air") == "minecraft:void_air" {
             return false
         }
-        if let i = self.shown.position(|s| s.at == (x, y, z) and s.world == id) {
-            self.shown[i].state = self.blocks.table().value.parse(state) ?? 0
-            self.shown[i].text = state.copy()
-            self.shown[i].is_changed = true
+        if let i = self.bags.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            let number = self.blocks.table().value.parse(state) ?? 0
+            self.bags.shown[i].turn(number, state)
             return true
         }
         // Another block starts with its own slots, and with nothing of what the last one had.
@@ -1424,8 +1400,14 @@ impl Host {
     /// interface takes it. False where that can't be.
     pub fn act(mut self, id: String, x: i32, y: i32, z: i32, act: Tag) -> bool {
         let at = self.world_at(id) else return false
-        self.done.push("act {id} {x} {y} {z} {act.to_snbt()}")
         let Compound(given) = act else return false
+        if let i = self.bags.shown.position(|s| s.at == (x, y, z) and s.world == id) {
+            if let data = given.find("data") {
+                self.bags.shown[i].give(data)
+                return true
+            }
+        }
+        self.done.push("act {id} {x} {y} {z} {act.to_snbt()}")
         if let String(what) = given.find("act") {
             if what == "break" {
                 _ = self.worlds[at].blocks.remove((x, y, z))
@@ -1460,6 +1442,9 @@ impl Host {
     /// What the block entity at a place has, or `none` without one.
     pub fn tile(self, id: String, x: i32, y: i32, z: i32) -> Tag? {
         let at = self.world_at(id) else return none
+        if let s = self.bags.shown.find(|s| s.at == (x, y, z) and s.world == id) {
+            return s.data.copy()
+        }
         let kept = if let data = self.worlds[at].tiles.find((x, y, z)) { some(data.copy()) } else { none }
         let bag = Bag.Block(id.copy(), x, y, z)
         let slots = self.bags.own_slots(bag) else return kept

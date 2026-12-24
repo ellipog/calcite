@@ -263,6 +263,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `state` | `u32` | はい | そのブロック状態の実行時 ID。 |
 | `against` | `block_pos` | いいえ | 設置面になったブロック。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | ブロックを持っている手。1.23 から。 |
+| `data` | `nbt` | はい | ブロックエンティティが持つことになるデータ。アイテムが与えるとおりで、`block_entity_nbt_read` が示す形と同じです。ブロックエンティティのないブロックにはありません。ハンドラーが設定した内容は、ブロックが設置されたあとに渡されます。その `id`、`x`、`y`、`z` は変更できません。1.23 から。 省略できます。 |
 
 ## item_drop
 
