@@ -77,6 +77,7 @@ What a converted plugin gets that a running Paper 26.4.1 was recorded to do othe
 | `spigot().respawn()` brings a player back before it returns, also in `PlayerDeathEvent`. | It does in a command, a task and the like. In the handler of an event it's once the event is over. | A respawn in the middle of a hit. |
 | `sleep` and `wakeup` have `PlayerBedEnterEvent` and `PlayerBedLeaveEvent` told while they run, and one that refuses the first keeps the player up. | The player lies down or gets up all the same, and nobody hears of it. | The server asking the other plugins in the middle of a call, as it does for a respawn. |
 | `getLastPlayed`, `getFirstPlayed`, `getLastLogin` and `getLastSeen` of a player who isn't on the server are 0 where the file has no `bukkit` or `Paper` tag. | They're the time the file was last written. | Nothing: a plugin that removes who's been away for long would remove everybody a server had before it changed to Calcite. |
+| `PrePlayerAttackEntityEvent` for an item frame, a painting or a leash knot comes once that's broken, so it isn't in the world any more. | It comes just before, and it's still there. It's cancelled from the start on both, and nothing a listener does to it changes anything. | The server telling plugins of the hit after what it did. |
 
 ## Libraries that plugins load
 
