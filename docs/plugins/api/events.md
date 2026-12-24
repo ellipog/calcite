@@ -2269,7 +2269,7 @@ A cloud of effects, such as a lingering potion's, is about to give them to those
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The cloud. |
-| `targets` | [`list:handle:entity`](README.md#handles) | yes | Those who get its effects. A handler can take some out and add others in the same world. |
+| `targets` | [`list:handle:entity`](README.md#handles) | yes | Those who get its effects. A handler can take some out and add others in the same world. Empty where those in it get none. |
 
 ## entity_moved
 

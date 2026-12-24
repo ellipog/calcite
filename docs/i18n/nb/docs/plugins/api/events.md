@@ -2269,7 +2269,7 @@ En sky av effekter, for eksempel fra en dvelende eliksir, skal til å gi dem til
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Skyen. |
-| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene. En håndterer kan ta bort noen og legge til andre i samme verden. |
+| `targets` | [`list:handle:entity`](README.md#handles) | ja | De som får effektene. En håndterer kan ta bort noen og legge til andre i samme verden. Tom når ingen av dem som er i den, får dem. |
 
 ## entity_moved
 

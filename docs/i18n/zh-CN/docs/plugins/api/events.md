@@ -2269,7 +2269,7 @@ description: calcite_v1 的所有事件，以及其处理器运行的作用域�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 效果云。 |
-| `targets` | [`list:handle:entity`](README.md#handles) | 是 | 受到效果的对象。处理程序可以去掉一部分，也可以加入同一世界的其他对象。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | 是 | 受到效果的对象。处理程序可以去掉一部分，也可以加入同一世界的其他对象。云中没有对象受到效果时为空。 |
 
 ## entity_moved
 

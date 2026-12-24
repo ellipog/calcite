@@ -2269,7 +2269,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 雲。 |
-| `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果を受けるもの。ハンドラーで一部を外したり、同じワールドのほかのものを加えたりできます。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | はい | 効果を受けるもの。ハンドラーで一部を外したり、同じワールドのほかのものを加えたりできます。中にいるものがどれも受けないときは空です。 |
 
 ## entity_moved
 

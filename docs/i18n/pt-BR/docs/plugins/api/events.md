@@ -2269,7 +2269,7 @@ Uma nuvem de efeitos, como a de uma poção prolongada, está prestes a dá-los 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A nuvem. |
-| `targets` | [`list:handle:entity`](README.md#handles) | sim | Quem recebe os efeitos. Um manipulador pode tirar alguns e acrescentar outros do mesmo mundo. |
+| `targets` | [`list:handle:entity`](README.md#handles) | sim | Quem recebe os efeitos. Um manipulador pode tirar alguns e acrescentar outros do mesmo mundo. Vazia se nenhum dos que estão dentro os recebe. |
 
 ## entity_moved
 
